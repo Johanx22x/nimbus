@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Desktop application entry point. The window arrives with spike S1.
+//! Desktop application entry point.
 
-use domain::product;
+use std::process::ExitCode;
 
-fn main() {
-    println!("{} {}", product::NAME, env!("CARGO_PKG_VERSION"));
+fn main() -> ExitCode {
+    app::shell::run()
 }
 
 #[cfg(test)]

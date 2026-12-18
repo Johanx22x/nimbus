@@ -17,20 +17,26 @@ spike has proposed a change that the maintainer has not decided yet.
 
 | Component | Licence | Use | Status |
 |---|---|---|---|
-| GPUI, gpui_platform | Apache-2.0 | UI framework | planned (S1) |
-| GPUI Kit | Apache-2.0 | UI components | planned (S1) |
+| GPUI, gpui_platform | Apache-2.0 | UI framework | in use (app) |
+| GPUI Kit | Apache-2.0 | UI components | planned (S1); evaluated for the app shell and not adopted yet: its styled components would pre-empt the M1 design, and it brings its own i18n and many dependencies |
 | librqbit | Apache-2.0 | BitTorrent engine | planned (S3) |
 | anitomy-ng | MPL-2.0 | Release-name parsing | planned (M2) |
 | rusqlite, SQLite | MIT; SQLite is public domain | Storage | planned (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations | planned (M1) |
 | cynic | MPL-2.0 | GraphQL client | planned; under review: S4 proposes hand-written queries instead (docs/spikes/s4.md, decision G) |
-| image, fast_image_resize | MIT OR Apache-2.0 | Image decoding and thumbnails | planned (M1) |
+| image | MIT OR Apache-2.0 | Image decoding (PNG, JPEG, WebP) | in use (app) |
+| fast_image_resize | MIT OR Apache-2.0 | Thumbnails | planned (M1) |
 | zip | MIT | CBZ archives | planned (M1) |
 | rbook | Apache-2.0 | EPUB | planned (M1) |
 | keyring-core | MIT OR Apache-2.0 | Token storage | planned; under review: S4 proposes oo7 (decision D) |
 | oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak) | under review (S4, decision D) |
-| directories, toml, serde | MIT OR Apache-2.0 | Paths, config | planned (M1) |
-| tracing | MIT | Logs | planned (M1) |
+| directories, toml, serde | MIT OR Apache-2.0 | Paths, config | in use (app settings) |
+| tracing, tracing-subscriber | MIT | Logs | in use (app) |
+| zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
+| fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
+| async-channel | Apache-2.0 OR MIT | Hands D-Bus and socket events to the UI thread | in use (app) |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`) | in use (app) |
+| zeroize | Apache-2.0 OR MIT | Wipes received login links from memory | in use (app) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
 The licences above were read from each project's published metadata on

@@ -1,0 +1,263 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Start-up: single instance, settings, globals, key bindings and the main
+//! window.
+
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
+
+use domain::product;
+use gpui::{
+    App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
+    actions, point, px, size,
+};
+
+use crate::{
+    desktop::{
+        instance::{self, Bus, InstanceConfig, InstanceEvent, Request, Startup},
+        portal,
+    },
+    i18n::Translate,
+    images::{DEFAULT_BUDGET, ImageCache},
+    prefs::{self, Prefs},
+    settings::{Settings, SettingsStore, WindowGeometry},
+    theme::{FONT_PREFERENCE, Theme, pick_font},
+    ui::root::AppRoot,
+};
+
+actions!(
+    shell,
+    [
+        /// Go to the previous screen.
+        GoBack,
+        /// Go to the next screen.
+        GoForward,
+        /// Show the library.
+        ShowLibrary,
+        /// Show the settings.
+        ShowSettings,
+        /// Show the tracker account.
+        ShowAccount,
+        /// Quit the app.
+        Quit,
+    ]
+);
+
+/// The default key bindings. `alt-left`/`alt-right` match browsers and file
+/// managers; the mouse's back and forward buttons work too.
+#[must_use]
+pub fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("alt-left", GoBack, None),
+        KeyBinding::new("alt-right", GoForward, None),
+        KeyBinding::new("ctrl-1", ShowLibrary, None),
+        KeyBinding::new("ctrl-,", ShowSettings, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+    ]
+}
+
+/// Default window size when nothing was saved.
+const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
+
+/// The command line: links to open, and the flag D-Bus activation passes.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Request {
+    let mut request = Request::default();
+    for arg in args {
+        match arg.as_str() {
+            // The service file starts us this way (GApplication's
+            // convention); the Activate or Open call follows on the bus.
+            "--gapplication-service" => {}
+            flag if flag.starts_with('-') => tracing::warn!("unknown option {flag:?} ignored"),
+            _ => request.uris.push(arg),
+        }
+    }
+    request.activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("DESKTOP_STARTUP_ID").ok())
+        .filter(|t| !t.is_empty());
+    request
+}
+
+/// Runs the app. Returns when the last window closes, or at once when
+/// another instance took over.
+pub fn run() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,app=info")),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .init();
+
+    let request = parse_args(std::env::args().skip(1));
+    let (events_tx, events_rx) = async_channel::unbounded::<InstanceEvent>();
+    let sink: instance::EventSink = Arc::new(move |event| {
+        let _ = events_tx.try_send(event);
+    });
+    let config = InstanceConfig {
+        app_id: product::APP_ID.to_owned(),
+        bus: Bus::Session,
+        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    };
+    let primary = match instance::start(&config, request, &sink) {
+        Ok(Startup::Primary(primary)) => primary,
+        Ok(Startup::HandedOff) => return ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{}: {err}", product::BINARY);
+            return ExitCode::FAILURE;
+        }
+    };
+    tracing::info!(
+        bus_name = primary.owns_bus_name(),
+        socket = primary.serves_socket(),
+        "running instance"
+    );
+
+    let store =
+        SettingsStore::default_path().map_or_else(SettingsStore::memory, SettingsStore::load);
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        // The handoff must outlive the window: it owns the bus name.
+        cx.set_global(InstanceGuard(primary));
+        cx.set_global(Prefs::new(store));
+        prefs::apply(cx);
+        let font = pick_font(FONT_PREFERENCE, &cx.text_system().all_font_names());
+        tracing::info!("UI font: {font}");
+        cx.set_global(Theme::placeholder_dark(font));
+        cx.bind_keys(key_bindings());
+        cx.on_action(|_: &Quit, cx| {
+            // Quitting skips the close handler, so save the geometry here.
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, cx| {
+                    let geometry = geometry(window.window_bounds());
+                    Prefs::record(cx, |s| s.window = Some(geometry));
+                });
+            }
+            cx.quit();
+        });
+
+        // The portal answers in milliseconds, but may need starting first.
+        let motion = cx
+            .background_executor()
+            .spawn(async { portal::read_motion_preference() });
+        cx.spawn(async move |cx| {
+            let preference = motion.await;
+            cx.update(|cx| Prefs::set_system_motion(preference, cx));
+        })
+        .detach();
+
+        let images = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let options = window_options(Prefs::settings(cx), cx);
+        let opening = cx.open_window(options, |window, cx| {
+            window.on_window_should_close(cx, |window, cx| {
+                let geometry = geometry(window.window_bounds());
+                Prefs::record(cx, |s| s.window = Some(geometry));
+                true
+            });
+            cx.new(|cx| AppRoot::new(images, window, cx))
+        });
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |cx| {
+            let window = match opening.await {
+                Ok(window) => window,
+                Err(err) => {
+                    tracing::error!("cannot open the main window: {err:#}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            };
+            while let Ok(event) = events_rx.recv().await {
+                let delivered = window.update(cx, |root, window, cx| {
+                    root.handle_instance_event(event, window, cx);
+                });
+                if delivered.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    });
+    ExitCode::SUCCESS
+}
+
+/// Keeps the running instance's bus name and socket for the app's lifetime.
+struct InstanceGuard(#[allow(dead_code)] instance::PrimaryInstance);
+
+impl gpui::Global for InstanceGuard {}
+
+/// The main window's options: restored geometry, the frame pacing setting
+/// and the app id that matches the desktop entry.
+fn window_options(settings: &Settings, cx: &App) -> WindowOptions {
+    let defaults = WindowOptions::default();
+    let bounds = settings.window().map_or_else(
+        || {
+            WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)),
+                cx,
+            ))
+        },
+        |g| {
+            let bounds = Bounds::new(point(px(g.x), px(g.y)), size(px(g.width), px(g.height)));
+            if g.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            }
+        },
+    );
+    WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some(cx.t("window-title")),
+            ..Default::default()
+        }),
+        app_id: Some(product::APP_ID.to_owned()),
+        inactive_frame_interval: settings.inactive_frame_interval(defaults.inactive_frame_interval),
+        ..defaults
+    }
+}
+
+fn geometry(bounds: WindowBounds) -> WindowGeometry {
+    let (b, maximized) = match bounds {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+    };
+    WindowGeometry {
+        x: b.origin.x.as_f32(),
+        y: b.origin.y.as_f32(),
+        width: b.size.width.as_f32(),
+        height: b.size.height.as_f32(),
+        maximized,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_become_links_and_the_service_flag_is_ignored() {
+        let request = parse_args(
+            ["--gapplication-service", "--weird", "x://y"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert_eq!(request.uris, ["x://y"]);
+    }
+
+    #[test]
+    fn window_geometry_round_trips() {
+        let b = Bounds::new(point(px(5.0), px(6.0)), size(px(700.0), px(500.0)));
+        let g = geometry(WindowBounds::Maximized(b));
+        assert!(g.maximized);
+        assert_eq!((g.x, g.y, g.width, g.height), (5.0, 6.0, 700.0, 500.0));
+    }
+}

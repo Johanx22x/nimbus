@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Smooth wheel scrolling for every scrollable view (issue #3).
+//!
+//! GPUI 0.3.0 moves the content by a whole notch in one frame. Wrap any
+//! scroll container in [`smooth_scroll`] to ease wheel notches instead:
+//!
+//! ```ignore
+//! let scroll = SmoothScrollHandle::new();
+//! smooth_scroll(&scroll, div().id("list").overflow_y_scroll().track_scroll(scroll.handle()))
+//! ```
+//!
+//! The wrapper intercepts wheel events in the capture phase, before the
+//! container sees them, and drives the container's [`ScrollHandle`] frame
+//! by frame. Events it does not smooth (touchpad and touch by default, or
+//! everything when the setting is off) pass through untouched.
+
+pub mod easing;
+
+use std::{
+    cell::RefCell,
+    panic::Location,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    AnyElement, App, Bounds, DispatchPhase, Element, ElementId, Global, GlobalElementId,
+    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Pixels, Point, ScrollDelta,
+    ScrollEvent, ScrollHandle, ScrollSource, Window, point, px,
+};
+
+use easing::{AxisEase, DEFAULT_SETTLE};
+
+/// What gets smoothed, as an app-wide GPUI global. The settings screen and
+/// the reduce-motion preference update it (see `crate::settings`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollMotion {
+    /// Ease mouse-wheel notches (`ScrollDelta::Lines`).
+    pub wheel: bool,
+    /// Also ease touchpad deltas (`ScrollDelta::Pixels`). Off by default:
+    /// they already arrive once per frame and easing adds latency.
+    pub touchpad: bool,
+    /// How long a motion lasts after the last notch.
+    pub settle: Duration,
+}
+
+impl Default for ScrollMotion {
+    fn default() -> Self {
+        Self {
+            wheel: true,
+            touchpad: false,
+            settle: DEFAULT_SETTLE,
+        }
+    }
+}
+
+impl Global for ScrollMotion {}
+
+impl ScrollMotion {
+    /// Whether this event should be eased rather than applied at once.
+    #[must_use]
+    pub fn smooths(&self, event: &ScrollEvent) -> bool {
+        if event.source == ScrollSource::Touch {
+            // GPUI already animates touch pans and their momentum.
+            return false;
+        }
+        if event.delta.precise() {
+            self.touchpad
+        } else {
+            self.wheel
+        }
+    }
+}
+
+/// The time source for scroll animations. Real time in the app; tests
+/// install a synthetic clock so they can step through a motion.
+#[derive(Clone)]
+pub struct ScrollClock(Rc<dyn Fn() -> Instant>);
+
+impl ScrollClock {
+    /// A clock that reads `now` from the given function.
+    pub fn new(now: impl Fn() -> Instant + 'static) -> Self {
+        Self(Rc::new(now))
+    }
+
+    fn now(cx: &App) -> Instant {
+        cx.try_global::<Self>()
+            .map_or_else(Instant::now, |clock| (clock.0)())
+    }
+}
+
+impl Global for ScrollClock {}
+
+/// A [`ScrollHandle`] plus the easing state that drives it. Clone it into
+/// the view that owns the scroll container; clones share their state.
+#[derive(Clone, Default)]
+pub struct SmoothScrollHandle {
+    handle: ScrollHandle,
+    state: Rc<RefCell<EaseState>>,
+}
+
+#[derive(Default)]
+struct EaseState {
+    axes: Option<[AxisEase; 2]>,
+    /// The offset this wrapper wrote last. Anything else found on the handle
+    /// was set by someone else, and the motion yields to it.
+    written: Option<Point<Pixels>>,
+}
+
+impl SmoothScrollHandle {
+    /// A handle with its own new [`ScrollHandle`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wraps an existing handle, for example the `base_handle` of a
+    /// `UniformListScrollHandle`.
+    #[must_use]
+    pub fn from_handle(handle: ScrollHandle) -> Self {
+        Self {
+            handle,
+            state: Rc::default(),
+        }
+    }
+
+    /// The handle to pass to the container's `track_scroll`.
+    #[must_use]
+    pub fn handle(&self) -> &ScrollHandle {
+        &self.handle
+    }
+
+    /// Where the current motion ends; the current offset when at rest.
+    #[must_use]
+    pub fn target(&self) -> Point<Pixels> {
+        let state = self.state.borrow();
+        state.axes.as_ref().map_or_else(
+            || self.handle.offset(),
+            |[x, y]| point(px(x.target()), px(y.target())),
+        )
+    }
+}
+
+/// Wraps a scroll container so that wheel input on it is eased.
+pub fn smooth_scroll(handle: &SmoothScrollHandle, child: impl IntoElement) -> SmoothScroll {
+    SmoothScroll {
+        handle: handle.clone(),
+        child: child.into_any_element(),
+    }
+}
+
+/// The element returned by [`smooth_scroll`]. It takes its child's layout.
+pub struct SmoothScroll {
+    handle: SmoothScrollHandle,
+    child: AnyElement,
+}
+
+impl Element for SmoothScroll {
+    type RequestLayoutState = ();
+    type PrepaintState = gpui::Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> gpui::Hitbox {
+        // Set the offset before the child lays out its content with it.
+        let now = ScrollClock::now(cx);
+        let handle = &self.handle.handle;
+        let mut state = self.handle.state.borrow_mut();
+        let current = handle.offset();
+        if state.written != Some(current) {
+            // Moved by something else (layout clamping, a touchpad, code):
+            // follow it instead of fighting it.
+            if let Some([x, y]) = state.axes.as_mut() {
+                x.jump_to(current.x.as_f32());
+                y.jump_to(current.y.as_f32());
+            }
+        }
+        if let Some([x, y]) = state.axes.as_ref() {
+            let shown = point(px(x.sample(now)), px(y.sample(now)));
+            if !(x.is_settled(now) && y.is_settled(now)) {
+                window.request_animation_frame();
+            }
+            handle.set_offset(shown);
+            state.written = Some(shown);
+        }
+        drop(state);
+
+        self.child.prepaint(window, cx);
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        hitbox: &mut gpui::Hitbox,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let motion = cx.try_global::<ScrollMotion>().copied().unwrap_or_default();
+        let hitbox = hitbox.clone();
+        let smooth = self.handle.clone();
+        let view = window.current_view();
+        let line_height = window.line_height();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture
+                || !hitbox.should_handle_scroll(window)
+                || !motion.smooths(event)
+            {
+                return;
+            }
+            let now = ScrollClock::now(cx);
+            if push(&smooth, event.delta, line_height, motion.settle, now) {
+                // Handled here: the container must not apply it again.
+                cx.stop_propagation();
+                cx.notify(view);
+            }
+        });
+        self.child.paint(window, cx);
+    }
+}
+
+/// Adds one event to the motion. Returns false when the view is already at
+/// the bound in that direction, so the event can reach an outer view.
+fn push(
+    smooth: &SmoothScrollHandle,
+    delta: ScrollDelta,
+    line_height: Pixels,
+    settle: Duration,
+    now: Instant,
+) -> bool {
+    let handle = &smooth.handle;
+    let delta = delta.pixel_delta(line_height);
+    let max = handle.max_offset();
+    let current = handle.offset();
+    let mut state = smooth.state.borrow_mut();
+    let [x, y] = state.axes.get_or_insert_with(|| {
+        [
+            AxisEase::at(current.x.as_f32(), settle),
+            AxisEase::at(current.y.as_f32(), settle),
+        ]
+    });
+    // Offsets run from 0 (top) down to -max (bottom).
+    let moved_x = x.push(delta.x.as_f32(), now, -max.x.as_f32(), 0.0);
+    let moved_y = y.push(delta.y.as_f32(), now, -max.y.as_f32(), 0.0);
+    if state.written.is_none() {
+        state.written = Some(current);
+    }
+    moved_x || moved_y
+}
+
+#[cfg(test)]
+#[allow(clippy::float_cmp)]
+mod tests;
