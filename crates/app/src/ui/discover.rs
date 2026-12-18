@@ -861,19 +861,27 @@ impl DiscoverView {
         let hidden = self.feed().is_some_and(|f| f.hidden() > 0);
         match state {
             FeedState::Loading => {
-                let cards: Vec<_> = (0..SKELETONS)
-                    .map(|ix| Self::skeleton(ix, card_w, cover_h, cx))
+                // Laid out as the grid will be, row by row, with whole
+                // rows of placeholders.
+                let rows: Vec<_> = (0..grid.rows(SKELETONS))
+                    .map(|row| {
+                        let cards = (row * grid.cols..(row + 1) * grid.cols)
+                            .map(|ix| Self::skeleton(ix, card_w, cover_h, cx));
+                        div()
+                            .h(row_h)
+                            .pt(row_top)
+                            .flex()
+                            .gap(grid.gap)
+                            .children(cards)
+                    })
                     .collect();
                 return page_row(
                     cb,
                     div()
                         .debug_selector(|| "discover-loading".into())
-                        .pt(row_top)
                         .flex()
-                        .flex_wrap()
-                        .gap_x(grid.gap)
-                        .gap_y(theme.layout.grid_gap_y)
-                        .children(cards),
+                        .flex_col()
+                        .children(rows),
                 )
                 .into_any_element();
             }
@@ -1643,7 +1651,24 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        assert!(cx.debug_bounds("discover-skeleton-0").is_some());
+        let first = cx.debug_bounds("discover-skeleton-0").expect("skeletons");
+        // Whole rows, laid out as the grid: never a card pushed alone to
+        // a row of its own.
+        let skeleton = |ix: usize, cx: &mut VisualTestContext| {
+            let selector: &'static str = format!("discover-skeleton-{ix}").leak();
+            cx.debug_bounds(selector)
+        };
+        let drawn: Vec<_> = (0..64).map_while(|ix| skeleton(ix, cx)).collect();
+        let cols = drawn.iter().filter(|b| b.top() == first.top()).count();
+        assert!(
+            cols > 1 && drawn.len() % cols == 0,
+            "{cols} {}",
+            drawn.len()
+        );
+        let box_ = cx
+            .debug_bounds("discover-loading")
+            .expect("the loading box");
+        assert!(drawn.iter().all(|b| b.right() <= box_.right() + px(0.5)));
         cx.run_until_parked();
         assert!(cx.debug_bounds("discover-skeleton-0").is_none());
         assert!(cx.debug_bounds("discover-empty").is_some());
