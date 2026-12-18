@@ -81,7 +81,7 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
 | Archives | Zip bombs, path traversal | Read in memory with size and ratio caps; never extracted to arbitrary paths |
 | Images | Decoder bombs | Dimension and memory caps before decoding |
 | Local stream server | Other programs or web pages reading the stream | Bound to 127.0.0.1, random per-session token, Host header checked |
-| Tracker token | Theft from disk or logs | System keyring, never logged; a 0600 file only as fallback |
+| Tracker token | Theft from disk or logs | Secret Service, never logged; in memory only when there is none, never in a file (ADR 0006) |
 | Network | Snooping, tampering | HTTPS only for APIs; no telemetry |
 
 ## Public repository rules

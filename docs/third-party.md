@@ -23,13 +23,22 @@ spike has proposed a change that the maintainer has not decided yet.
 | anitomy-ng | MPL-2.0 | Release-name parsing | planned (M2) |
 | rusqlite, SQLite | MIT; SQLite is public domain | Storage | planned (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations | planned (M1) |
-| cynic | MPL-2.0 | GraphQL client | planned; under review: S4 proposes hand-written queries instead (docs/spikes/s4.md, decision G) |
 | image, fast_image_resize | MIT OR Apache-2.0 | Image decoding and thumbnails | planned (M1) |
 | zip | MIT | CBZ archives | planned (M1) |
 | rbook | Apache-2.0 | EPUB | planned (M1) |
-| keyring-core | MIT OR Apache-2.0 | Token storage | planned; under review: S4 proposes oo7 (decision D) |
-| oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak) | under review (S4, decision D) |
-| directories, toml, serde | MIT OR Apache-2.0 | Paths, config | planned (M1) |
+| oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006 | in use (`tracker`) |
+| futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`) |
+| ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API | in use (`tracker`) |
+| rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`) |
+| aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`) |
+| rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`) |
+| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies | in use (`tracker`) |
+| form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
+| base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
+| getrandom | MIT OR Apache-2.0 | Login state from the OS random source | in use (`tracker`) |
+| zeroize | Apache-2.0 OR MIT | Wipes tokens from memory | in use (`tracker`) |
+| directories, toml | MIT OR Apache-2.0 | Paths, config | planned (M1) |
+| serde | MIT OR Apache-2.0 | Serialisation | in use (`tracker`) |
 | tracing | MIT | Logs | planned (M1) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
@@ -47,6 +56,6 @@ The licences above were read from each project's published metadata on
 
 | Service | Terms | Use | Status |
 |---|---|---|---|
-| AniList | AniList API terms of use: free for non-commercial use; no hoarding or mass collection; no use within competing list or tracker services; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | planned (S4) |
+| AniList | AniList API terms of use: free for non-commercial use; no hoarding or mass collection; no use within competing list or tracker services; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | in use (`tracker`, M1) |
 
 Teno is not affiliated with or endorsed by any service listed here.
