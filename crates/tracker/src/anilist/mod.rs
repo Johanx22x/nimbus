@@ -16,6 +16,7 @@
 //!   degraded; the client follows `X-RateLimit-*` and `Retry-After`.
 //!   <https://docs.anilist.co/guide/rate-limiting>
 
+pub mod catalog;
 mod lists;
 pub mod queries;
 #[cfg(test)]
@@ -31,6 +32,7 @@ use crate::{
     Media, MediaKind, Progress, RemoteId, Score, Title, Tracker, UserId, Viewer,
     error::clean,
     http::{self, Http},
+    text::single_line,
 };
 
 /// [`Tracker::id`] of this adapter.
@@ -324,10 +326,13 @@ impl WireMedia {
                 )));
             }
         };
+        // Titles are shown as they are: made single-line and free of
+        // invisible or reordering characters first.
+        let line = |t: Option<String>| t.map(|t| single_line(&t)).filter(|t| !t.is_empty());
         let title = self.title.map_or_else(Title::default, |t| Title {
-            romaji: t.romaji,
-            english: t.english,
-            native: t.native,
+            romaji: line(t.romaji),
+            english: line(t.english),
+            native: line(t.native),
         });
         Ok(Media {
             id: RemoteId(self.id),
@@ -338,6 +343,8 @@ impl WireMedia {
                 .unwrap_or_default()
                 .into_iter()
                 .flatten()
+                .map(|s| single_line(&s))
+                .filter(|s| !s.is_empty())
                 .collect(),
             episodes: self.episodes,
             chapters: self.chapters,
@@ -346,7 +353,7 @@ impl WireMedia {
                 .start_date
                 .and_then(|d| d.year)
                 .and_then(|y| u16::try_from(y).ok()),
-            is_adult: self.is_adult.unwrap_or(false),
+            is_adult: self.is_adult,
         })
     }
 }
@@ -627,6 +634,44 @@ impl Tracker for Client {
         self.save(token, update.kind, vars)
     }
 
+    fn media_details(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        adult: crate::AdultContent,
+    ) -> Result<crate::MediaDetails, Error> {
+        self.read_details(token, kind, id, adult)
+    }
+
+    fn search_page(
+        &self,
+        token: Option<&AccessToken>,
+        query: &crate::SearchQuery,
+    ) -> Result<crate::ResultPage<crate::MediaCard>, Error> {
+        self.read_search_page(token, query)
+    }
+
+    fn browse(
+        &self,
+        token: Option<&AccessToken>,
+        query: &crate::BrowseQuery,
+    ) -> Result<crate::ResultPage<crate::MediaCard>, Error> {
+        self.read_browse(token, query)
+    }
+
+    fn genres(&self) -> Result<Vec<String>, Error> {
+        self.read_genres()
+    }
+
+    fn airing(
+        &self,
+        token: Option<&AccessToken>,
+        query: &crate::AiringQuery,
+    ) -> Result<crate::ResultPage<crate::AiringEpisode>, Error> {
+        self.read_airing(token, query)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             custom_lists: true,
@@ -789,6 +834,8 @@ fn saved_entry(kind: MediaKind, data: Value) -> Result<ListEntry, Error> {
         .ok_or_else(|| Error::Decode("the saved entry has no media".into()))
 }
 
+#[cfg(test)]
+mod catalog_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]

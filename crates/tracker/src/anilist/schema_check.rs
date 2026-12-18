@@ -291,6 +291,41 @@ pub(super) fn round_trip_drift(schema: &Schema) -> Vec<String> {
     out
 }
 
+/// Where the enums the catalogue reads differ from the adapter's tables:
+/// the sets of formats, release statuses and seasons must be equal (a new
+/// value would otherwise read as unknown), and every sort value sent must
+/// exist.
+pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
+    use super::catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS};
+    fn names<T>(t: &[(&str, T)]) -> BTreeSet<String> {
+        t.iter().map(|(n, _)| (*n).to_owned()).collect()
+    }
+    let mut out = Vec::new();
+    for (ty, ours) in [
+        ("MediaFormat", names(&FORMATS)),
+        ("MediaStatus", names(&RELEASE_STATUSES)),
+        ("MediaSeason", names(&SEASONS)),
+    ] {
+        let have = schema.enum_values(ty);
+        if have != ours {
+            out.push(format!("{ty} is now {have:?}"));
+        }
+    }
+    let sorts = [
+        ("MediaSort", MEDIA_SORTS_USED.concat()),
+        ("AiringSort", AIRING_SORTS_USED.to_vec()),
+    ];
+    for (ty, used) in sorts {
+        let have = schema.enum_values(ty);
+        for v in used {
+            if !have.contains(v) {
+                out.push(format!("{ty} has no {v}"));
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Operations.
 
@@ -860,6 +895,58 @@ mod tests {
         assert_eq!(selected, super::super::lists::ROUND_TRIP_FIELDS);
     }
 
+    fn firsts<T>(t: &[(&'static str, T)]) -> Vec<&'static str> {
+        t.iter().map(|(n, _)| *n).collect()
+    }
+
+    fn enums_schema(drop: &str) -> Schema {
+        use super::super::catalog::{
+            AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS,
+        };
+        let values = |names: Vec<&str>| -> Vec<Value> {
+            names
+                .into_iter()
+                .filter(|n| *n != drop)
+                .map(|n| json!({ "name": n, "isDeprecated": false }))
+                .collect()
+        };
+        let enum_type = |name: &str, v: Vec<Value>| json!({ "name": name, "kind": "ENUM", "fields": null, "enumValues": v });
+        let data = json!({ "__schema": {
+            "queryType": { "name": "Query" },
+            "mutationType": null,
+            "types": [
+                { "name": "Query", "kind": "OBJECT", "enumValues": null, "fields": [] },
+                enum_type("MediaFormat", values(firsts(&FORMATS))),
+                enum_type("MediaStatus", values(firsts(&RELEASE_STATUSES))),
+                enum_type("MediaSeason", values(firsts(&SEASONS))),
+                enum_type("MediaSort", values(MEDIA_SORTS_USED.concat())),
+                enum_type("AiringSort", values(AIRING_SORTS_USED.to_vec())),
+            ]
+        }});
+        Schema::from_introspection(&data).unwrap()
+    }
+
+    #[test]
+    fn the_catalogue_enum_check_catches_drift() {
+        assert_eq!(
+            catalogue_enum_drift(&enums_schema("")),
+            Vec::<String>::new()
+        );
+        let e = catalogue_enum_drift(&enums_schema("ONE_SHOT"));
+        assert_eq!(e.len(), 1);
+        assert!(e[0].starts_with("MediaFormat is now"), "{e:?}");
+        assert_eq!(
+            catalogue_enum_drift(&enums_schema("TRENDING_DESC")),
+            vec!["MediaSort has no TRENDING_DESC"]
+        );
+        assert_eq!(
+            catalogue_enum_drift(&enums_schema("TIME")),
+            vec!["AiringSort has no TIME"]
+        );
+        assert!(catalogue_enum_drift(&enums_schema("HIATUS"))[0].starts_with("MediaStatus"));
+        assert!(catalogue_enum_drift(&enums_schema("FALL"))[0].starts_with("MediaSeason"));
+    }
+
     #[test]
     fn our_operations_parse() {
         for (name, src) in super::super::queries::ALL {
@@ -919,6 +1006,7 @@ mod live {
         // SET_LIST_OPTIONS sends whole input objects in variables, which
         // the operation check cannot see.
         failures.extend(round_trip_drift(&schema));
+        failures.extend(catalogue_enum_drift(&schema));
         let kinds = schema.enum_values("MediaType");
         if !(kinds.contains("ANIME") && kinds.contains("MANGA")) {
             failures.push(format!("MediaType is now {kinds:?}"));
@@ -928,6 +1016,117 @@ mod live {
             "schema drift:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    #[ignore = "live API; set TRACKER_LIVE_TESTS=1"]
+    fn live_catalogue_reads_decode() {
+        use crate::{
+            AdultContent, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters, DiscoverList,
+            PageRequest, SearchQuery, TimeRange,
+        };
+        if !enabled() {
+            return;
+        }
+        let client = Client::new(ClientIds::default());
+        let genres = client.genres().expect("genres");
+        assert!(!genres.is_empty(), "no genres");
+
+        let mut q = BrowseQuery {
+            kind: MediaKind::Anime,
+            list: DiscoverList::Trending,
+            filters: DiscoverFilters::default(),
+            adult: AdultContent::Exclude,
+            page: PageRequest::first(5),
+        };
+        let trending = client.browse(None, &q).expect("trending");
+        assert_eq!(trending.items.len(), 5);
+        assert!(trending.has_next);
+        assert!(
+            trending
+                .items
+                .iter()
+                .all(|c| c.media.is_adult == Some(false))
+        );
+        // Images on an unlisted host would be dropped silently: some cover
+        // must survive, or the allowlist is out of date.
+        assert!(
+            trending.items.iter().any(|c| c.cover.large.is_some()),
+            "every cover was dropped; check IMAGE_HOSTS"
+        );
+
+        // The year filter's bounds keep exactly that year.
+        q.list = DiscoverList::AllTimeTop;
+        q.kind = MediaKind::Manga;
+        q.filters.year = Some(2020);
+        let top = client.browse(None, &q).expect("top of a year");
+        assert_ne!(top.items.len(), 0, "no works of 2020");
+        for c in &top.items {
+            assert_eq!(c.media.start_year, Some(2020), "{:?}", c.media.id);
+        }
+
+        // The work pages of the trending works: at least one must have a
+        // synopsis, so the markup check below is never skipped.
+        let mut checked = 0;
+        for card in &trending.items {
+            let d = client
+                .media_details(None, MediaKind::Anime, card.media.id, AdultContent::Exclude)
+                .expect("details");
+            assert_eq!(d.card.media.id, card.media.id);
+            assert_eq!(d.list_entry, None);
+            let Some(s) = &d.synopsis else { continue };
+            assert!(
+                !s.contains("<br") && !s.contains("<i>") && !s.contains("</"),
+                "markup left: {s}"
+            );
+            assert!(
+                !s.contains("&lt;") && !s.contains("&amp;"),
+                "undecoded: {s}"
+            );
+            checked += 1;
+            break;
+        }
+        assert_eq!(checked, 1, "no trending work has a synopsis");
+
+        let search = client
+            .search_page(
+                None,
+                &SearchQuery {
+                    kind: MediaKind::Manga,
+                    text: "a".into(),
+                    adult: AdultContent::Exclude,
+                    page: PageRequest::first(5),
+                },
+            )
+            .expect("search page");
+        assert_ne!(search.items.len(), 0, "a search for \"a\" found nothing");
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let range = TimeRange {
+            start: now,
+            end: now + 7 * 86_400,
+        };
+        let week = client
+            .airing(
+                None,
+                &AiringQuery {
+                    range,
+                    scope: AiringScope::All,
+                    adult: AdultContent::Include,
+                    page: PageRequest::first(10),
+                },
+            )
+            .expect("airing");
+        assert!(!week.items.is_empty(), "nothing airs in a week");
+        let mut last = 0;
+        for e in &week.items {
+            assert!((range.start..range.end).contains(&e.airing_at));
+            assert!(e.airing_at >= last, "not in time order");
+            last = e.airing_at;
+        }
     }
 
     #[test]
