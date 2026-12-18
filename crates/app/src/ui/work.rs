@@ -1320,6 +1320,9 @@ impl WorkView {
             .debug_selector(|| "work-page".into())
             .size_full()
             .overflow_y_scroll()
+            // Only up and down: a sideways swipe over a row of cards
+            // scrolls the row, never the page.
+            .restrict_scroll_to_axis()
             .track_scroll(self.scroll.handle())
             .flex()
             .flex_col()
