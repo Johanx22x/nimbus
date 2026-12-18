@@ -158,22 +158,25 @@ pub enum ButtonKind {
     Ghost,
 }
 
-/// The focus ring: a 2 px accent outline 2 px outside the element, as the
-/// prototype's `:focus-visible`. Drawn as two hard shadows, so it follows
-/// the corner radius. Shown for keyboard focus only.
+/// How far the focus ring reaches outside its element: a row that clips
+/// its children leaves this much room around them.
+pub const FOCUS_RING: gpui::Pixels = gpui::px(2.0);
+
+/// The focus ring: a 2 px accent outline around the element, for the
+/// prototype's `:focus-visible`. Drawn as a hard shadow, so it follows the
+/// corner radius. The prototype leaves a 2 px gap that shows what is
+/// behind; a shadow cannot be clear, and a gap in any one colour shows as
+/// a band on every other surface, so the ring sits on the edge. Shown for
+/// keyboard focus only.
 #[must_use]
 pub fn focus_ring(theme: &Theme) -> Vec<gpui::BoxShadow> {
-    let ring = |color: gpui::Rgba, spread: f32| gpui::BoxShadow {
-        color: color.into(),
+    vec![gpui::BoxShadow {
+        color: theme.colors.accent.into(),
         offset: gpui::point(gpui::px(0.0), gpui::px(0.0)),
         blur_radius: gpui::px(0.0),
-        spread_radius: gpui::px(spread),
+        spread_radius: FOCUS_RING,
         inset: false,
-    };
-    vec![
-        ring(theme.colors.accent, 4.0),
-        ring(theme.colors.background, 2.0),
-    ]
+    }]
 }
 
 /// Makes `el` reachable with Tab, pressable with Enter and Space, and

@@ -826,10 +826,17 @@ impl HomeView {
                 .child(section_title(cx.t("home-recent"), cx))
                 .child(
                     div()
+                        .debug_selector(|| "home-recent-row".into())
                         .flex()
                         .gap(theme.layout.grid_gap_x)
-                        // Room for a card lifted under the pointer.
+                        // Room for a card lifted under the pointer, and
+                        // for the focus ring around the cards, which
+                        // stay in line with the title.
                         .pt(px(6.0))
+                        .px(super::FOCUS_RING)
+                        .pb(super::FOCUS_RING)
+                        .mx(-super::FOCUS_RING)
+                        .mb(-super::FOCUS_RING)
                         .overflow_hidden()
                         .children(cards),
                 )
@@ -1338,6 +1345,41 @@ mod tests {
             "the spotlight's banner"
         );
         assert!(recorder.asked(&url("list-cover/1.png")), "the cards' cover");
+    }
+
+    #[gpui::test]
+    fn the_recent_row_leaves_room_for_the_focus_ring(cx: &mut TestAppContext) {
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        let remote = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Anime,
+                1,
+                "Show 1",
+                ListStatus::Current,
+                1,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| HomeView::new(services, images, window, cx));
+        cx.run_until_parked();
+        // Recently added needs files on disk; the spotlight's work stands in.
+        view.update(cx, |v, cx| {
+            v.recent = v.slides.iter().map(|s| s.item.clone()).collect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("home-recent-row")
+            .expect("the row is drawn");
+        let card = cx.debug_bounds("recent-0").expect("a card is drawn");
+        let ring = crate::ui::FOCUS_RING;
+        assert!(row.left() <= card.left() - ring, "{row:?} {card:?}");
+        assert!(row.bottom() >= card.bottom() + ring, "{row:?} {card:?}");
+        assert!(row.top() <= card.top() - ring, "{row:?} {card:?}");
     }
 
     #[gpui::test]
