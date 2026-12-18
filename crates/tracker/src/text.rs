@@ -559,3 +559,89 @@ mod tests {
         assert_eq!(label("short", 64), "short");
     }
 }
+
+/// Properties of the sanitiser over generated input: markup, references,
+/// invisible and control characters, and plain text, mixed.
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{MAX_ENTITY, MAX_INPUT, convert, is_invisible, label, plain_text, single_line, tidy};
+
+    /// Pieces the converter branches on, and characters it must remove.
+    const PIECES: &[&str] = &[
+        "<", ">", "/", "<br>", "<br/>", "<p>", "</p>", "<div>", "</div>", "<b>", "</b>",
+        "<a href=\"x\">", "<script>", "</script>", "<style>", "</style>", "<!--", "-->", "<!x",
+        "&", ";", "#", "&amp;", "&lt;", "&gt;", "&nbsp;", "&#38;", "&#x26;", "&#x202E;",
+        "&#27;", "&#xFEFF;", "&#1114112;", "&hellip;", "&bogus;", "\n", "\r\n", " ", "\t",
+        "\u{0}", "\u{1b}", "\u{85}", "\u{2028}", "\u{202e}", "\u{2066}", "\u{200b}",
+        "\u{200d}", "\u{feff}", "\u{ad}", "\u{3164}", "\u{115f}", "\u{fe00}", "\u{fe0f}",
+        "\u{fffa}", "\u{e0041}", "a", "Kite", "é", "語", "\u{2764}",
+    ];
+
+    fn markup() -> impl Strategy<Value = String> {
+        let piece = prop_oneof![
+            3 => proptest::sample::select(PIECES).prop_map(str::to_owned),
+            1 => any::<char>().prop_map(String::from),
+        ];
+        proptest::collection::vec(piece, 0..120).prop_map(|p| p.concat())
+    }
+
+    /// No invisible character, no control character but the line break,
+    /// and no more than two line breaks in a row.
+    fn assert_clean(out: &str) -> Result<(), TestCaseError> {
+        for c in out.chars() {
+            prop_assert!(!is_invisible(c), "{c:?} in {out:?}");
+            prop_assert!(c == '\n' || !c.is_control(), "{c:?} in {out:?}");
+        }
+        prop_assert!(!out.contains("\n\n\n"), "{out:?}");
+        prop_assert_eq!(out, out.trim());
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn plain_text_is_clean_bounded_and_already_tidy(html in markup()) {
+            let out = plain_text(&html);
+            assert_clean(&out)?;
+            prop_assert!(out.len() <= html.len().min(MAX_INPUT));
+            // Sanitising the output again changes nothing.
+            prop_assert_eq!(tidy(&out), out.clone());
+            // Text with no markup, references or line breaks (which HTML
+            // reads as spaces) converts to itself.
+            if !out.contains(['<', '&', '\n']) {
+                prop_assert_eq!(plain_text(&out), out);
+            }
+        }
+
+        #[test]
+        fn input_past_the_cap_is_cut(html in markup(), pad in 0usize..8) {
+            let long = format!("{}{html}", "a".repeat(MAX_INPUT - pad));
+            let out = plain_text(&long);
+            assert_clean(&out)?;
+            prop_assert!(out.len() <= MAX_INPUT);
+        }
+
+        #[test]
+        fn the_work_is_linear(html in markup()) {
+            super::SCANNED.with(|c| c.set(0));
+            let _ = convert(&html);
+            let work = super::SCANNED.with(std::cell::Cell::get);
+            prop_assert!(work <= html.len() * (4 + MAX_ENTITY + 2));
+        }
+
+        #[test]
+        fn labels_are_one_clean_line_within_the_cap(s in markup(), max in 0usize..40) {
+            let line = single_line(&s);
+            assert_clean(&line)?;
+            prop_assert!(!line.contains('\n'));
+            prop_assert!(!line.contains("  "));
+            prop_assert_eq!(single_line(&line), line.clone());
+
+            let cut = label(&s, max);
+            prop_assert!(cut.chars().count() <= max);
+            prop_assert!(line.starts_with(&cut));
+            prop_assert_eq!(label(&cut, max), cut);
+        }
+    }
+}

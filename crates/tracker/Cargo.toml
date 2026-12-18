@@ -35,6 +35,10 @@ zeroize = "1"
 oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "2"
 
+[dev-dependencies]
+# Already in the lock file through the parser and reader crates.
+proptest = "1.12.0"
+
 [features]
 # An in-memory tracker for other crates' tests (`fake`). Never on in
 # release builds.
