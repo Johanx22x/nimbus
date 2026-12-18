@@ -12,7 +12,6 @@
 
 use std::{
     collections::HashMap,
-    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -44,11 +43,10 @@ use crate::{
     prefs::Prefs,
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
-        Changed, Services,
-        catalog::ReadTag,
-        discover::{self, Discover, FeedKey, FeedState, Mode, Request, seasons_at},
+        Changed, Services, discover,
         home::{self, AiringStatus, Chip, Day, LOOKBACK, Slide},
         library::{self, Item},
+        trending::{Trending, TrendingState},
         upstream::Upstream,
     },
     settings::HomeSection,
@@ -71,13 +69,36 @@ const RECENT: usize = 16;
 /// [`CacheTimes::retry_after`]: crate::services::airing::CacheTimes::retry_after
 const AIRING_RETRY: Duration = Duration::from_mins(2);
 
-/// The list "Trending now" shows: Discover's trending anime.
-fn trending_key() -> FeedKey {
-    FeedKey {
-        tab: MediaKind::Anime,
-        mode: Mode::Trending,
-        genre: None,
+/// The line under a "Trending now" card. The row mixes anime and manga,
+/// so it names the medium, then what the work holds when known ("Anime ·
+/// 12 episodes", "Manga · 40 chapters"), else Discover's line.
+fn trending_meta(card: &MediaCard, cx: &App) -> SharedString {
+    let anime = card.media.kind == tracker::MediaKind::Anime;
+    let count = if anime {
+        card.media.episodes
+    } else {
+        card.media.chapters
     }
+    .filter(|n| *n > 0);
+    let Some(count) = count else {
+        return super::discover::card_meta(card, cx);
+    };
+    let mut args = FluentArgs::new();
+    args.set("count", count);
+    let what = cx.t_args(
+        if anime {
+            "card-episodes"
+        } else {
+            "card-chapters"
+        },
+        &args,
+    );
+    let kind = cx.t(if anime {
+        "trending-kind-anime"
+    } else {
+        "trending-kind-manga"
+    });
+    format!("{kind} · {what}").into()
 }
 
 /// Asks to open Discover on its trending list: "View all" of "Trending
@@ -115,11 +136,8 @@ pub struct HomeView {
     recent: Vec<Item>,
     /// The library's works by tracker key, for "Trending now".
     index: HashMap<RemoteKey, Item>,
-    /// "Trending now": the first page of Discover's trending list.
-    trending: Discover,
-    trending_read: Option<Task<()>>,
-    /// When the last trending read failed, so a retry waits its turn.
-    trending_failed: Option<Instant>,
+    /// "Trending now", shared with the other screens that show it.
+    trending: Entity<Trending>,
     carousel: Carousel,
     customizing: bool,
     /// Home is the screen on top.
@@ -162,14 +180,34 @@ fn spotlight_shown(cx: &App) -> bool {
 }
 
 impl HomeView {
-    /// Home over `services`, drawing art through `images`.
+    /// Home over `services`, drawing art through `images`, with its own
+    /// trending list.
     pub fn new(
         services: Entity<Services>,
         images: Entity<ImageCache>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let trending = gpui::AppContext::new(cx, |cx| Trending::new(services.clone(), cx));
+        Self::with_trending(services, images, trending, window, cx)
+    }
+
+    /// Home over `services`, drawing art through `images`, showing the
+    /// app's shared `trending` list.
+    pub fn with_trending(
+        services: Entity<Services>,
+        images: Entity<ImageCache>,
+        trending: Entity<Trending>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        // A read that ended, or a change of account that dropped the list.
+        cx.observe(&trending, |this, _, cx| {
+            this.ensure_trending(cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&services, |this, _, changed, cx| {
             // New airing times come in as upstream changes.
             if matches!(*changed, Changed::Library | Changed::Upstream) {
@@ -197,7 +235,6 @@ impl HomeView {
             this.sync_playing(cx);
         })
         .detach();
-        let tag = Self::tag_of(&services, cx);
         let mut this = Self {
             services,
             images,
@@ -206,9 +243,7 @@ impl HomeView {
             week_status: AiringStatus::Ready,
             recent: Vec::new(),
             index: HashMap::new(),
-            trending: Discover::new(tag, seasons_at(SystemTime::now())),
-            trending_read: None,
-            trending_failed: None,
+            trending,
             carousel: Carousel {
                 index: 0,
                 previous: None,
@@ -467,111 +502,19 @@ impl HomeView {
         }
     }
 
-    /// The tag a read made now would carry; anonymous, and so without
-    /// adult works, without a tracker.
-    fn tag_of(services: &Entity<Services>, cx: &App) -> ReadTag {
-        services
-            .read(cx)
-            .catalog()
-            .map_or_else(ReadTag::anonymous, |c| c.tag())
-    }
-
-    fn tag(&self, cx: &App) -> ReadTag {
-        Self::tag_of(&self.services, cx)
-    }
-
-    /// The trending works read for "Trending now", in the tracker's order,
-    /// before the row's own cut and policy check.
+    /// The works "Trending now" can show, before the row's own cut.
     #[must_use]
-    pub fn trending_cards(&self) -> Vec<MediaCard> {
-        self.trending
-            .feed(&trending_key())
-            .map_or_else(Vec::new, |f| f.items().to_vec())
+    pub fn trending_cards(&self, cx: &App) -> Vec<MediaCard> {
+        self.trending.read(cx).cards(cx)
     }
 
-    /// Reads "Trending now" if Home shows it and has not read it yet. A
-    /// hidden Home, or one with the section off, reads nothing. A change
-    /// of account or policy drops what was read, and reads again.
+    /// Asks the shared list for "Trending now" if Home shows it. A hidden
+    /// Home, or one with the section off, reads nothing; the list keeps
+    /// what it read and its own retry rules.
     fn ensure_trending(&mut self, cx: &mut Context<Self>) {
-        let tag = self.tag(cx);
-        if self
-            .trending
-            .reset_if_changed(tag, seasons_at(SystemTime::now()))
-        {
-            self.trending_read = None;
+        if self.visible && section_shown(HomeSection::Trending, cx) {
+            self.trending.update(cx, Trending::want);
         }
-        if !self.visible
-            || self.trending_read.is_some()
-            || !section_shown(HomeSection::Trending, cx)
-            || self.services.read(cx).catalog().is_none()
-        {
-            return;
-        }
-        let key = trending_key();
-        if let Some(r) = self.trending.open(&key) {
-            self.run_trending(r, cx);
-            return;
-        }
-        // Failed before: read again, but not sooner than the back-off.
-        let now = cx.background_executor().now();
-        let due = self
-            .trending_failed
-            .is_none_or(|at| now.saturating_duration_since(at) >= AIRING_RETRY);
-        if due
-            && self
-                .trending
-                .feed(&key)
-                .and_then(discover::Feed::failure)
-                .is_some()
-            && let Some(r) = self.trending.retry(&key)
-        {
-            self.run_trending(r, cx);
-        }
-    }
-
-    fn run_trending(&mut self, r: Request, cx: &mut Context<Self>) {
-        let Some(catalog) = self.services.read(cx).catalog().cloned() else {
-            return;
-        };
-        let Request {
-            key,
-            generation,
-            kind,
-            list,
-            filters,
-            page,
-        } = r;
-        // A blocking read: on the catalogue's own runner, as Discover's.
-        let (tx, rx) = async_channel::bounded(1);
-        let reader = Arc::clone(&catalog);
-        catalog.run(Box::new(move || {
-            let _ = tx.send_blocking(reader.browse(kind, list, &filters, page));
-        }));
-        self.trending_read = Some(cx.spawn(async move |this, cx| {
-            let answer = rx.recv().await.ok();
-            let _ = this.update(cx, |this, cx| {
-                this.trending_read = None;
-                let done = if let Some(answer) = answer {
-                    this.trending.finish(&key, generation, answer)
-                } else {
-                    tracing::warn!("a trending read ended without an answer");
-                    this.trending.lost(&key, generation)
-                };
-                let failed = this
-                    .trending
-                    .feed(&key)
-                    .and_then(discover::Feed::failure)
-                    .is_some();
-                this.trending_failed = failed.then(|| cx.background_executor().now());
-                if done && !failed {
-                    // A first page the policy emptied reads the next.
-                    this.ensure_trending(cx);
-                }
-                if done {
-                    cx.notify();
-                }
-            });
-        }));
     }
 
     /// "View all" of "Trending now": Discover, on its trending list.
@@ -1404,33 +1347,24 @@ impl HomeView {
     /// failed or found nothing: Home says nothing about a list it cannot
     /// show.
     fn trending(&self, width: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.services.read(cx).catalog()?;
         let theme = Theme::get(cx).clone();
         let grid = Grid::covers(width, theme.layout.card_min, &theme);
-        let feed = self.trending.feed(&trending_key());
-        let state = feed.map_or(FeedState::Loading, discover::Feed::state);
-        let adult = self.tag(cx).adult;
-        let cards: Vec<AnyElement> = match state {
-            FeedState::Loading => (0..grid.cols)
+        let cards: Vec<AnyElement> = match self.trending.read(cx).state(cx) {
+            TrendingState::Loading => (0..grid.cols)
                 .map(|ix| Self::trending_skeleton(ix, grid.card, cx))
                 .collect(),
-            FeedState::Ready => {
-                let shown: Vec<MediaCard> = feed.map_or_else(Vec::new, |f| {
-                    f.items()
-                        .iter()
-                        // Held to the policy again, as Discover does.
-                        .filter(|c| discover::allowed(c, adult))
-                        .take(grid.cols)
-                        .cloned()
-                        .collect()
-                });
+            TrendingState::Ready => {
+                let mut shown = self.trending_cards(cx);
+                shown.truncate(grid.cols);
                 shown
                     .iter()
                     .enumerate()
                     .map(|(ix, card)| self.trending_card(ix, card, grid.card, cx))
                     .collect()
             }
-            FeedState::Empty | FeedState::Failed(_) => return None,
+            TrendingState::Unavailable | TrendingState::Empty | TrendingState::Failed => {
+                return None;
+            }
         };
         if cards.is_empty() {
             return None;
@@ -1489,7 +1423,7 @@ impl HomeView {
             art,
             title.into(),
         )
-        .meta(super::discover::card_meta(card, cx))
+        .meta(trending_meta(card, cx))
         .status(status, tab)
         .render(cx)
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
@@ -2187,9 +2121,11 @@ mod tests {
     #[gpui::test]
     fn a_failed_trending_read_is_tried_again_after_the_back_off(cx: &mut TestAppContext) {
         let (services, fake) = trending_fixture(&[(1, false)], false, cx);
+        // Both reads fail: anime and manga.
+        fake.fail_next(tracker::Error::Transport("offline".into()));
         fake.fail_next(tracker::Error::Transport("offline".into()));
         let (view, cx) = sized(services, 1600.0, 900.0, cx);
-        assert_eq!(fake.count("browse"), 1);
+        assert_eq!(fake.count("browse"), 2);
         assert!(cx.debug_bounds("home-trending-open").is_none(), "hidden");
         let show_again = |cx: &mut VisualTestContext| {
             view.update(cx, |v, cx| v.set_visible(false, cx));
@@ -2197,10 +2133,10 @@ mod tests {
             cx.run_until_parked();
         };
         show_again(cx);
-        assert_eq!(fake.count("browse"), 1, "too soon");
+        assert_eq!(fake.count("browse"), 2, "too soon");
         wait(cx, AIRING_RETRY);
         show_again(cx);
-        assert_eq!(fake.count("browse"), 2, "read again");
+        assert_eq!(fake.count("browse"), 4, "both read again");
         assert!(cx.debug_bounds("trending-0").is_some());
     }
 
@@ -2559,8 +2495,8 @@ mod tests {
         // The fake leaves adult works in, as a broken adapter would.
         let (services, _) = trending_fixture(&[(1, true), (2, false), (3, true)], true, cx);
         let (view, cx) = sized(services, 1600.0, 900.0, cx);
-        let ids: Vec<u64> = view.read_with(cx, |v, _| {
-            v.trending_cards().iter().map(|c| c.media.id.0).collect()
+        let ids: Vec<u64> = view.read_with(cx, |v, cx| {
+            v.trending_cards(cx).iter().map(|c| c.media.id.0).collect()
         });
         assert_eq!(ids, [2]);
         assert!(cx.debug_bounds("trending-0").is_some());
@@ -2602,8 +2538,34 @@ mod tests {
         assert_eq!(fake.count("browse"), 0, "on, but Home is hidden");
         view.update(cx, |v, cx| v.set_visible(true, cx));
         cx.run_until_parked();
-        assert_eq!(fake.count("browse"), 1, "shown and on: read once");
+        assert_eq!(
+            fake.count("browse"),
+            2,
+            "shown and on: anime and manga, once"
+        );
         assert!(cx.debug_bounds("trending-0").is_some());
+    }
+
+    #[gpui::test]
+    fn trending_mixes_anime_and_manga_and_says_which(cx: &mut TestAppContext) {
+        let (services, fake) = trending_fixture(&[(1, false), (2, false)], false, cx);
+        fake.put_work(RKind::Manga, 10, "Paper Trend", false);
+        let (view, cx) = sized(services, 1600.0, 900.0, cx);
+        let lines: Vec<(u64, String)> = view.read_with(cx, |v, cx| {
+            v.trending_cards(cx)
+                .iter()
+                .map(|c| (c.media.id.0, trending_meta(c, cx).to_string()))
+                .collect()
+        });
+        assert_eq!(
+            lines,
+            [
+                (1, "Anime · 12 episodes".to_owned()),
+                (10, "Manga · 40 chapters".to_owned()),
+                (2, "Anime · 12 episodes".to_owned()),
+            ]
+        );
+        assert!(cx.debug_bounds("trending-2").is_some(), "all three drawn");
     }
 
     #[gpui::test]

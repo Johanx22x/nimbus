@@ -45,6 +45,7 @@ use crate::{
     services::{
         Services, convert,
         library::{self as lib, ListSel},
+        trending::Trending,
     },
     shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
     theme::Theme,
@@ -56,6 +57,8 @@ pub struct AppRoot {
     focus: FocusHandle,
     services: Entity<Services>,
     home: Entity<HomeView>,
+    /// The shared trending list, for every screen that shows it.
+    trending: Entity<Trending>,
     schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
     discover: Entity<DiscoverView>,
@@ -103,7 +106,17 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> Self {
         let inbox = cx.new(|_| LinkInbox::default());
-        let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
+        // What is trending, read once and shared by the screens showing it.
+        let trending = cx.new(|cx| Trending::new(services.clone(), cx));
+        let home = cx.new(|cx| {
+            HomeView::with_trending(
+                services.clone(),
+                images.clone(),
+                trending.clone(),
+                window,
+                cx,
+            )
+        });
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
         let schedule = cx.new(|cx| ScheduleView::new(services.clone(), images.clone(), cx));
         let discover = cx.new(|cx| DiscoverView::new(services.clone(), images.clone(), cx));
@@ -224,6 +237,7 @@ impl AppRoot {
             account,
             settings,
             first_run,
+            trending,
             inbox,
             dialog: None,
             palette: None,
@@ -319,6 +333,13 @@ impl AppRoot {
     #[must_use]
     pub fn settings_view(&self) -> &Entity<SettingsView> {
         &self.settings
+    }
+
+    /// The shared trending list, for the screens that show it: Home now,
+    /// Discover once it is wired to it.
+    #[must_use]
+    pub fn trending(&self) -> &Entity<Trending> {
+        &self.trending
     }
 
     /// The Discover screen, for tests.
@@ -1851,9 +1872,9 @@ mod tests {
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
         cx.run_until_parked();
-        // The one read so far is Home's "Trending now" row: Discover,
-        // behind Home, read nothing.
-        assert_eq!(fake.count("browse"), 1, "only Home's trending row");
+        // The reads so far are Home's "Trending now", anime and manga:
+        // Discover, behind Home, read nothing.
+        assert_eq!(fake.count("browse"), 2, "only Home's trending row");
         let entry = cx
             .debug_bounds("nav-discover")
             .expect("the sidebar links Discover");
@@ -1862,7 +1883,8 @@ mod tests {
         root.read_with(cx, |r, _| {
             assert_eq!(r.history().current(), Route::Discover);
         });
-        assert_eq!(fake.count("browse"), 2, "Discover read its list on top");
+        // Discover reads its own list until it is wired to the shared one.
+        assert_eq!(fake.count("browse"), 3, "Discover read its list on top");
         assert!(cx.debug_bounds("discover-card-0").is_some());
         cx.simulate_keystrokes("ctrl-1");
         root.update(cx, |r, cx| {
@@ -1871,7 +1893,7 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        assert_eq!(fake.count("browse"), 2, "no read behind the library");
+        assert_eq!(fake.count("browse"), 3, "no read behind the library");
     }
 
     #[gpui::test]
