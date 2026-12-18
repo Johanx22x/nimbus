@@ -50,6 +50,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread | in use (app) |
 | rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`) | in use (app, `reader`) |
+| jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI) | in use (app) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
 Considered and left out: AVIF page decoding. The image crate decodes

@@ -6,11 +6,14 @@
 //! threads; [`Services`] is the GPUI entity the screens read.
 
 pub mod convert;
+pub mod home;
 pub mod library;
 pub mod model;
 pub mod scan;
+pub mod search;
 pub mod session;
 pub mod sync;
+pub mod upstream;
 pub mod worker;
 
 use std::{

@@ -8,12 +8,15 @@
 pub mod cover;
 pub mod first_run;
 pub mod folders;
+pub mod home;
 pub mod input;
 pub mod library;
 pub mod lists;
 pub mod login;
+pub mod palette;
 pub mod reader;
 pub mod root;
+pub mod schedule;
 pub mod settings;
 pub mod work;
 

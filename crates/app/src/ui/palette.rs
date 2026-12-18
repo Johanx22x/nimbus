@@ -1,0 +1,534 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The command palette, opened with Ctrl+K from any screen or with the
+//! sidebar's search button: a text field over grouped results. "Your
+//! library" ranks local works and tracker entries as you type; "From the
+//! tracker" asks the [`SearchSource`](crate::services::search::SearchSource)
+//! once the typing pauses for [`DEBOUNCE`]; "Go to" lists the screens.
+//! A tracker hit outside the library shows greyed out: the page for such
+//! a work comes later.
+//!
+//! ↑ and ↓ move between the results that open, Enter opens, Esc or a
+//! click outside closes. Focus stays inside while it is open, and the
+//! root view puts it back where it was when it closes, or on the new
+//! screen when a result opened one.
+
+use std::time::Duration;
+
+use gpui::{
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, actions, div,
+    prelude::FluentBuilder as _, px,
+};
+
+use super::{input::FieldEvent, input::TextField, kind_badge, library::progress_line};
+use crate::{
+    i18n::Translate,
+    nav::{MediaKind, Route, WorkKey},
+    services::{
+        Changed, Services, convert,
+        library::{self, Item},
+        search::{self, LibraryIndex, RemoteHit},
+        upstream::Upstream,
+    },
+    theme::Theme,
+};
+use tracker::sync::WorkKey as RemoteKey;
+
+actions!(
+    palette,
+    [
+        /// Open the command palette, or close it if it is open.
+        TogglePalette,
+    ]
+);
+
+/// How long the typing must pause before the tracker is asked.
+pub const DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Most results per group.
+const PER_GROUP: usize = 6;
+
+/// Longest query, in characters.
+const MAX_QUERY: usize = 120;
+
+/// What the palette asks its host for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteEvent {
+    /// Close and show this screen.
+    Open(Route),
+    /// Close without going anywhere.
+    Dismiss,
+}
+
+/// One result, by index into what the palette holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    /// A work in the library or the user's lists: an index into the
+    /// library index.
+    Library(usize),
+    /// A work the tracker found that is not in the library: an index into
+    /// the tracker hits. Not openable until the app can show such a work.
+    Tracker(usize),
+    /// A screen, with its label.
+    Go(Route, &'static str),
+}
+
+/// What a row stands for, kept across updates of the results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowId {
+    Work(WorkKey),
+    Remote(RemoteKey),
+    Go(Route),
+}
+
+/// The screens "Go to" lists, with their labels.
+const COMMANDS: [(Route, &str); 5] = [
+    (Route::Home, "nav-home"),
+    (Route::Library, "nav-library"),
+    (Route::Schedule, "nav-schedule"),
+    (Route::Settings, "nav-settings"),
+    (Route::Login, "nav-account"),
+];
+
+/// The palette.
+pub struct Palette {
+    field: Entity<TextField>,
+    focus: FocusHandle,
+    /// The library, indexed once and again only when it changes.
+    index: LibraryIndex,
+    library: Vec<usize>,
+    tracker: Vec<RemoteHit>,
+    commands: Vec<Row>,
+    selected: usize,
+    searching: bool,
+    search: Option<Task<()>>,
+    /// Counts queries, so an answer for an older one is dropped.
+    generation: u64,
+    closed: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<PaletteEvent> for Palette {}
+
+impl Focusable for Palette {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn index_of(services: &Services) -> LibraryIndex {
+    LibraryIndex::new(
+        MediaKind::ALL
+            .into_iter()
+            .flat_map(|tab| library::items(services.local(), services.remote(), tab))
+            .collect(),
+    )
+}
+
+impl Palette {
+    /// A palette over `services`, with the field focused.
+    pub fn new(services: &Entity<Services>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let field = cx.new(|cx| TextField::new(cx.t("palette-placeholder"), MAX_QUERY, cx));
+        let focus = Focusable::focus_handle(field.read(cx), cx);
+        window.focus(&focus, cx);
+        let changes = cx.subscribe(&field, |this, _, event, cx| match event {
+            FieldEvent::Changed => this.query_changed(cx),
+            FieldEvent::Submit => this.open_selected(cx),
+            FieldEvent::Cancel => cx.emit(PaletteEvent::Dismiss),
+        });
+        let library = cx.subscribe(services, |this, services, changed, cx| {
+            if *changed == Changed::Library {
+                this.index = index_of(services.read(cx));
+                this.refresh_local(cx);
+            }
+        });
+        // The focus trap: whatever takes focus while the palette is open,
+        // it comes back to the field.
+        let trap = cx.on_focus_out(&focus, window, |this, _, window, cx| {
+            if !this.closed {
+                window.focus(&this.focus, cx);
+            }
+        });
+        let mut this = Self {
+            field,
+            focus,
+            index: index_of(services.read(cx)),
+            library: Vec::new(),
+            tracker: Vec::new(),
+            commands: Vec::new(),
+            selected: 0,
+            searching: false,
+            search: None,
+            generation: 0,
+            closed: false,
+            _subscriptions: vec![changes, library, trap],
+        };
+        this.refresh_local(cx);
+        this
+    }
+
+    /// Lets focus go, for the host that is closing the palette.
+    pub fn release(&mut self) {
+        self.closed = true;
+        self.search = None;
+    }
+
+    /// What was typed.
+    #[must_use]
+    pub fn query(&self, cx: &gpui::App) -> String {
+        self.field.read(cx).text().to_owned()
+    }
+
+    /// Every result, in display order.
+    #[must_use]
+    pub fn rows(&self) -> Vec<Row> {
+        self.library
+            .iter()
+            .map(|ix| Row::Library(*ix))
+            .chain((0..self.tracker.len()).map(Row::Tracker))
+            .chain(self.commands.iter().copied())
+            .collect()
+    }
+
+    /// The item behind a [`Row::Library`].
+    #[must_use]
+    pub fn item(&self, ix: usize) -> Option<&Item> {
+        self.index.items().get(ix)
+    }
+
+    /// The hit behind a [`Row::Tracker`].
+    #[must_use]
+    pub fn hit(&self, ix: usize) -> Option<&RemoteHit> {
+        self.tracker.get(ix)
+    }
+
+    /// The highlighted result.
+    #[must_use]
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Whether a tracker search is pending.
+    #[must_use]
+    pub fn searching(&self) -> bool {
+        self.searching
+    }
+
+    /// The screen a row opens, if it opens one.
+    fn route(&self, row: Row) -> Option<Route> {
+        match row {
+            Row::Library(ix) => self.item(ix).map(|i| Route::Work(i.key)),
+            Row::Tracker(_) => None,
+            Row::Go(route, _) => Some(route),
+        }
+    }
+
+    fn row_id(&self, row: Row) -> Option<RowId> {
+        match row {
+            Row::Library(ix) => self.item(ix).map(|i| RowId::Work(i.key)),
+            Row::Tracker(ix) => self.hit(ix).map(|h| RowId::Remote(h.key)),
+            Row::Go(route, _) => Some(RowId::Go(route)),
+        }
+    }
+
+    /// Ranks the library and the commands for the current query: at once,
+    /// with no I/O. The highlight stays on the same result if it is still
+    /// there, else on the first one that opens.
+    fn refresh_local(&mut self, cx: &mut Context<Self>) {
+        let keep = self.selected_id();
+        self.rank_local(keep, cx);
+    }
+
+    fn selected_id(&self) -> Option<RowId> {
+        self.rows().get(self.selected).and_then(|r| self.row_id(*r))
+    }
+
+    fn rank_local(&mut self, keep: Option<RowId>, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        let items = self.index.items();
+        self.library = if query.trim().is_empty() {
+            // Nothing typed: the most recent works.
+            let mut recent: Vec<usize> = (0..items.len())
+                .filter(|ix| items[*ix].activity.is_some())
+                .collect();
+            recent.sort_by_key(|ix| std::cmp::Reverse(items[*ix].activity));
+            recent.truncate(PER_GROUP);
+            recent
+        } else {
+            let mut ranked = self.index.rank(&query);
+            ranked.truncate(PER_GROUP);
+            ranked
+        };
+        self.tracker
+            .retain(|hit| !items.iter().any(|i| i.remote == Some(hit.key)));
+        self.commands = COMMANDS
+            .iter()
+            .filter(|(_, label)| query.trim().is_empty() || search::matches(&query, &cx.t(label)))
+            .map(|(route, label)| Row::Go(*route, label))
+            .collect();
+        let rows = self.rows();
+        self.selected = keep
+            .and_then(|id| rows.iter().position(|r| self.row_id(*r) == Some(id)))
+            .filter(|ix| self.route(rows[*ix]).is_some())
+            .or_else(|| rows.iter().position(|r| self.route(*r).is_some()))
+            .unwrap_or(0);
+        cx.notify();
+    }
+
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.tracker.clear();
+        // A new query starts on its best match, not on what the last one
+        // had highlighted.
+        self.rank_local(None, cx);
+        let query = self.query(cx);
+        if query.trim().is_empty() {
+            self.search = None;
+            self.searching = false;
+            return;
+        }
+        self.searching = true;
+        let source = Upstream::get(cx).search;
+        let generation = self.generation;
+        // Replacing the task drops the previous one: only the last
+        // keystroke's search runs.
+        self.search = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DEBOUNCE).await;
+            let hits = cx
+                .background_spawn(async move { source.search(&query) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.apply_hits(generation, hits, cx));
+        }));
+    }
+
+    /// Takes the tracker's answer to query number `generation`; an answer
+    /// to an older query than the one typed now is dropped.
+    pub(crate) fn apply_hits(
+        &mut self,
+        generation: u64,
+        hits: Vec<RemoteHit>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
+        let keep = self.selected_id();
+        self.tracker = hits.into_iter().take(PER_GROUP).collect();
+        self.searching = false;
+        self.rank_local(keep, cx);
+    }
+
+    /// The number of the query typed now.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Moves the highlight by `by` openable rows, stopping at the ends.
+    pub fn move_selection(&mut self, by: isize, cx: &mut Context<Self>) {
+        let rows = self.rows();
+        let openable: Vec<usize> = (0..rows.len())
+            .filter(|ix| self.route(rows[*ix]).is_some())
+            .collect();
+        let Some(at) = openable.iter().position(|ix| *ix == self.selected) else {
+            if let Some(first) = openable.first() {
+                self.selected = *first;
+                cx.notify();
+            }
+            return;
+        };
+        let to = at
+            .saturating_add_signed(by)
+            .min(openable.len().saturating_sub(1));
+        self.selected = openable[to];
+        cx.notify();
+    }
+
+    fn open(&self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(route) = self.rows().get(ix).and_then(|r| self.route(*r)) {
+            cx.emit(PaletteEvent::Open(route));
+        }
+    }
+
+    fn open_selected(&mut self, cx: &mut Context<Self>) {
+        self.open(self.selected, cx);
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "up" => self.move_selection(-1, cx),
+            "down" => self.move_selection(1, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn heading(text: SharedString, cx: &gpui::App) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .px(theme.spacing.md)
+            .pt(theme.spacing.md)
+            .pb(theme.spacing.xs)
+            .text_size(theme.text.small)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.colors.text_muted)
+            .child(text)
+    }
+
+    fn row(&self, ix: usize, row: Row, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let openable = self.route(row).is_some();
+        // With nothing that opens, nothing shows as highlighted.
+        let on = ix == self.selected && openable;
+        let (title, detail, tab): (SharedString, SharedString, Option<MediaKind>) = match row {
+            Row::Library(i) => match self.item(i) {
+                Some(item) => (
+                    item.title.clone().into(),
+                    progress_line(item, cx),
+                    Some(item.tab),
+                ),
+                None => return div().into_any_element(),
+            },
+            Row::Tracker(h) => match self.hit(h) {
+                Some(hit) => {
+                    let mut note = cx.t("palette-not-in-lists").to_string();
+                    if let Some(year) = hit.year {
+                        note = format!("{year} · {note}");
+                    }
+                    (
+                        hit.title.clone().into(),
+                        note.into(),
+                        Some(convert::remote_tab(hit.key.kind)),
+                    )
+                }
+                None => return div().into_any_element(),
+            },
+            Row::Go(_, label) => (cx.t(label), SharedString::default(), None),
+        };
+        div()
+            .id(("palette-row", ix))
+            .debug_selector(move || format!("palette-row-{ix}"))
+            .min_h(px(40.0))
+            .px(theme.spacing.md)
+            .flex()
+            .items_center()
+            .gap(theme.spacing.md)
+            .rounded(theme.radii.md)
+            .when(on, |d| d.bg(c.surface_raised))
+            .when(openable, |d| {
+                d.hover(move |s| s.bg(c.surface_raised))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.open(ix, cx)))
+            })
+            // Greyed out: the app cannot show this work yet.
+            .when(!openable, |d| d.opacity(0.55))
+            .when_some(tab, |d, tab| d.child(kind_badge(tab, cx)))
+            .when(tab.is_none(), |d| {
+                d.child(div().text_color(c.accent).child("→"))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if on { c.text } else { c.text_sub })
+                    .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(theme.text.small)
+                    .text_color(c.text_muted)
+                    .child(detail),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for Palette {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let rows = self.rows();
+        let groups = [
+            ("palette-library", 0, self.library.len()),
+            ("palette-tracker", self.library.len(), self.tracker.len()),
+            (
+                "palette-goto",
+                self.library.len() + self.tracker.len(),
+                self.commands.len(),
+            ),
+        ];
+        let mut list: Vec<gpui::AnyElement> = Vec::new();
+        for (heading, start, len) in groups {
+            if len == 0 {
+                continue;
+            }
+            list.push(Self::heading(cx.t(heading), cx).into_any_element());
+            for (ix, row) in rows.iter().enumerate().skip(start).take(len) {
+                list.push(self.row(ix, *row, cx));
+            }
+        }
+        if self.searching && self.tracker.is_empty() {
+            list.push(
+                div()
+                    .px(theme.spacing.md)
+                    .py(theme.spacing.sm)
+                    .text_size(theme.text.small)
+                    .text_color(c.text_muted)
+                    .child(cx.t("palette-searching"))
+                    .into_any_element(),
+            );
+        }
+        if rows.is_empty() && !self.searching {
+            list.push(
+                div()
+                    .p(theme.spacing.md)
+                    .text_color(c.text_muted)
+                    .child(cx.t("palette-nothing"))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .id("palette")
+            .debug_selector(|| "palette".into())
+            .key_context("palette")
+            .capture_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .w(px(620.0))
+            .max_h(px(520.0))
+            .flex()
+            .flex_col()
+            .rounded(theme.radii.xl)
+            .border_1()
+            .border_color(c.border_strong)
+            .bg(c.surface)
+            .shadow_lg()
+            .overflow_hidden()
+            .child(div().p(theme.spacing.md).child(self.field.clone()))
+            .child(
+                div()
+                    .id("palette-results")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(theme.spacing.sm)
+                    .pb(theme.spacing.sm)
+                    .children(list),
+            )
+            .child(
+                div()
+                    .px(theme.spacing.lg)
+                    .py(theme.spacing.sm)
+                    .border_t_1()
+                    .border_color(c.border)
+                    .text_size(theme.text.small)
+                    .text_color(c.text_muted)
+                    .child(cx.t("palette-keys")),
+            )
+    }
+}
