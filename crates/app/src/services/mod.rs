@@ -8,6 +8,9 @@
 pub mod activity;
 pub mod airing;
 pub mod catalog;
+pub mod catalog_cache;
+#[cfg(test)]
+mod catalog_cache_tests;
 pub mod convert;
 pub mod covers;
 pub mod discover;
@@ -489,7 +492,7 @@ impl Services {
         let reader = Arc::clone(catalog);
         catalog.run(Box::new(move || {
             let _done = done;
-            let _ = reader.genres();
+            reader.probe();
         }));
     }
 
