@@ -9,6 +9,7 @@ pub mod airing;
 pub mod catalog;
 pub mod convert;
 pub mod covers;
+pub mod discover;
 #[cfg(test)]
 pub(crate) mod fake_catalog;
 pub mod home;
