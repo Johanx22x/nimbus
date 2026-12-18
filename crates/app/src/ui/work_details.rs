@@ -1314,15 +1314,18 @@ fn cover_section<V: TrackedHost>(
                         .child(art)
                         .children(chip),
                 )
-                .child(
+                .child({
+                    // The title as drawn, for the title-language tests.
+                    let shown = title.clone();
                     div()
+                        .debug_selector(move || format!("{selector}-{i}-title:{shown}"))
                         .text_size(theme.text.caption)
                         .font_weight(theme.weights.semibold)
                         .line_height(gpui::relative(1.35))
                         .line_clamp(2)
                         .text_ellipsis()
-                        .child(title),
-                )
+                        .child(title)
+                })
                 .children(meta.map(|meta| {
                     div()
                         .text_size(theme.text.small)

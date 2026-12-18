@@ -85,6 +85,15 @@ fn sign_in(shared: &SharedSession, language: Option<TitleLanguage>) {
 
 /// Services over `shared`, with the lists of [`entry`] and a catalogue.
 fn services(shared: &SharedSession, cx: &mut TestAppContext) -> Entity<Services> {
+    services_over(shared, catalogue(), cx)
+}
+
+/// [`services`] over the catalogue `fake`.
+fn services_over(
+    shared: &SharedSession,
+    fake: Arc<CatalogFake>,
+    cx: &mut TestAppContext,
+) -> Entity<Services> {
     crate::ui::library::tests::init(cx);
     cx.update(|cx| {
         cx.set_global(Upstream {
@@ -93,7 +102,7 @@ fn services(shared: &SharedSession, cx: &mut TestAppContext) -> Entity<Services>
         });
     });
     let catalog = Arc::new(Catalog::new(
-        catalogue(),
+        fake,
         shared.clone(),
         inline_runner(),
         Arc::new(|| {}),
@@ -473,4 +482,121 @@ fn the_account_panel_names_the_accounts_title_language(cx: &mut TestAppContext) 
     sign_in(&shared, None);
     tell(&services, cx);
     assert!(cx.debug_bounds("login-title-language").is_none());
+}
+
+/// [`catalogue`] with the tracker's page of work 1: a related work and a
+/// recommendation, each with a title in every language.
+fn catalogue_with_page() -> Arc<CatalogFake> {
+    let fake = catalogue();
+    let mut page = crate::ui::work_details::tests::page(RKind::Anime);
+    let titled = |card: &mut tracker::MediaCard, [romaji, english, native]: [&str; 3]| {
+        card.media.title = tracker::Title {
+            romaji: Some(romaji.into()),
+            english: Some(english.into()),
+            native: Some(native.into()),
+        };
+    };
+    titled(
+        &mut page.facts.related[0].card,
+        ["Kami no Kaze", "Paper Wind", "紙の風"],
+    );
+    titled(
+        &mut page.facts.recommendations[0],
+        ["Minato no Kane", "Harbor Bells", "港の鐘"],
+    );
+    fake.put_page(1, page);
+    fake
+}
+
+/// Which title the card `selector` draws, of `titles` (romaji, English,
+/// native).
+fn drawn_of(
+    selector: &str,
+    titles: [&'static str; 3],
+    cx: &mut VisualTestContext,
+) -> Option<&'static str> {
+    titles.into_iter().find(|t| {
+        let name: &'static str = String::leak(format!("{selector}:{t}"));
+        cx.debug_bounds(name).is_some()
+    })
+}
+
+const RELATED: [&str; 3] = ["Kami no Kaze", "Paper Wind", "紙の風"];
+const RECOMMENDED: [&str; 3] = ["Minato no Kane", "Harbor Bells", "港の鐘"];
+
+#[gpui::test]
+fn the_tracker_details_title_related_and_recommended_works_in_the_accounts_language(
+    cx: &mut TestAppContext,
+) {
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    let services = services_over(&shared, catalogue_with_page(), cx);
+    services.update(cx, |s, cx| s.apply(Event::Network, cx));
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let key = tracker::sync::WorkKey {
+        kind: RKind::Anime,
+        id: tracker::RemoteId(1),
+    };
+    let s = services.clone();
+    let (view, cx) = cx.add_window_view(|_, cx| RemoteWorkView::new(s, images, cx));
+    cx.simulate_resize(gpui::size(gpui::px(1600.0), gpui::px(3000.0)));
+    view.update(cx, |v, cx| {
+        v.set_visible(true, cx);
+        v.open(key, "Discover".into(), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(drawn("remote-work-title", cx), Some(NATIVE));
+    assert_eq!(
+        drawn_of("work-related-0-title", RELATED, cx),
+        Some(RELATED[2])
+    );
+    assert_eq!(
+        drawn_of("work-recommendations-0-title", RECOMMENDED, cx),
+        Some(RECOMMENDED[2])
+    );
+    sign_in(&shared, Some(TitleLanguage::Romaji));
+    tell(&services, cx);
+    assert_eq!(drawn("remote-work-title", cx), Some(ROMAJI));
+    assert_eq!(
+        drawn_of("work-related-0-title", RELATED, cx),
+        Some(RELATED[0])
+    );
+    assert_eq!(
+        drawn_of("work-recommendations-0-title", RECOMMENDED, cx),
+        Some(RECOMMENDED[0])
+    );
+}
+
+#[gpui::test]
+fn the_listed_work_pages_related_works_follow_the_accounts_language(cx: &mut TestAppContext) {
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::English));
+    let services = services_over(&shared, catalogue_with_page(), cx);
+    services.update(cx, |s, cx| s.apply(Event::Network, cx));
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let key = WorkKey::Remote(tracker::sync::WorkKey {
+        kind: RKind::Anime,
+        id: tracker::RemoteId(1),
+    });
+    let s = services.clone();
+    let (view, cx) = cx.add_window_view(|_, cx| WorkView::new(s, images, cx));
+    cx.simulate_resize(gpui::size(gpui::px(1600.0), gpui::px(3000.0)));
+    view.update(cx, |v, cx| v.open(key, "Library".into(), cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("work-title", cx), Some(ENGLISH));
+    assert_eq!(
+        drawn_of("work-related-0-title", RELATED, cx),
+        Some(RELATED[1])
+    );
+    sign_in(&shared, Some(TitleLanguage::Native));
+    tell(&services, cx);
+    assert_eq!(drawn("work-title", cx), Some(NATIVE));
+    assert_eq!(
+        drawn_of("work-related-0-title", RELATED, cx),
+        Some(RELATED[2])
+    );
+    assert_eq!(
+        drawn_of("work-recommendations-0-title", RECOMMENDED, cx),
+        Some(RECOMMENDED[2])
+    );
 }
