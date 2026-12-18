@@ -104,6 +104,10 @@ pub struct LibraryView {
     shown: Rc<[usize]>,
     grid: UniformListScrollHandle,
     smooth: SmoothScrollHandle,
+    /// How many times the screen was drawn, so tests can tell a cached
+    /// frame from a fresh one.
+    #[cfg(test)]
+    pub(crate) renders: usize,
 }
 
 impl EventEmitter<Navigate> for LibraryView {}
@@ -136,6 +140,8 @@ impl LibraryView {
             shown: Rc::from([]),
             grid,
             smooth,
+            #[cfg(test)]
+            renders: 0,
         };
         this.rebuild(cx);
         this
@@ -390,6 +396,10 @@ impl LibraryView {
 impl Render for LibraryView {
     #[allow(clippy::too_many_lines)] // The screen's layout tree, top to bottom.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let (cols, card) = Self::grid_geometry(window, &theme);

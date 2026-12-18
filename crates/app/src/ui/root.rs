@@ -1982,4 +1982,49 @@ mod tests {
             assert_eq!(r.history().current(), Route::Settings);
         });
     }
+
+    #[gpui::test]
+    fn a_cached_screen_redraws_for_its_data_and_not_for_the_sidebar(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let services = cx.new(|_| Services::detached());
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        // Not by a key: the first mouse move after a key switches the input
+        // mode, and that redraws the whole window on purpose.
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        cx.run_until_parked();
+        let library = root.read_with(cx, |r, _| r.library.clone());
+        let sidebar = root.read_with(cx, |r, _| r.sidebar.clone());
+        let renders = |cx: &mut gpui::VisualTestContext| {
+            (
+                library.read_with(cx, |l, _| l.renders),
+                sidebar.read_with(cx, |s, _| s.renders),
+            )
+        };
+        assert!(cx.debug_bounds("card-0").is_none(), "the library is empty");
+
+        // New data from the services: the screen notifies itself, so its
+        // cached frame is dropped and the new work is drawn.
+        let before = renders(cx);
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
+        cx.run_until_parked();
+        assert!(renders(cx).0 > before.0, "the library drew again");
+        assert!(
+            cx.debug_bounds("card-0").is_some(),
+            "the new work is on screen"
+        );
+
+        // A hover in the sidebar redraws the sidebar and the window, but
+        // the library keeps its cached frame.
+        let before = renders(cx);
+        let home = cx.debug_bounds("nav-home").expect("the entry is drawn");
+        cx.simulate_mouse_move(home.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let after = renders(cx);
+        assert!(after.1 > before.1, "the sidebar drew the hover");
+        assert_eq!(after.0, before.0, "the library was not drawn again");
+        assert!(cx.debug_bounds("card-0").is_some(), "its frame is reused");
+    }
 }

@@ -152,6 +152,9 @@ pub struct Sidebar {
     pill: Pill,
     /// The entry under the pointer.
     nav_hover: Option<Route>,
+    /// How many times the sidebar was drawn, for tests.
+    #[cfg(test)]
+    pub(crate) renders: usize,
 }
 
 impl EventEmitter<Navigate> for Sidebar {}
@@ -166,6 +169,8 @@ impl Sidebar {
             activity,
             pill: Pill::default(),
             nav_hover: None,
+            #[cfg(test)]
+            renders: 0,
         }
     }
 
@@ -395,6 +400,10 @@ impl Sidebar {
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         self.draw(window, cx)
     }
 }
