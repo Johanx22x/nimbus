@@ -318,6 +318,10 @@ impl Engine {
         self.session = None;
         self.state = SessionState::Unknown;
         self.refused = None;
+        // The user asked for another try: refused changes get one too.
+        if let Err(e) = self.store.outbox_reset_attempts(&self.key) {
+            tracing::warn!("cannot reset the outbox attempts: {e}");
+        }
     }
 
     /// Keeps a new, already checked token in the secret store and drops
@@ -517,10 +521,12 @@ impl Engine {
             })
         };
         let taken: BTreeSet<WorkKey> = links.iter().filter_map(|(w, l)| work_key(w, l)).collect();
+        let mut linked_now = BTreeSet::new();
         for (work, entry) in auto_link(&unlinked, &remote.entries, &taken) {
             let link = link_from(work, key, entry, now);
             store.set_link(link.clone())?;
             links.insert(work, link);
+            linked_now.insert(work);
             links_changed = true;
         }
         let by_work: BTreeMap<WorkId, WorkKey> = links
@@ -539,10 +545,9 @@ impl Engine {
             })
             .collect();
 
-        // Progress read here and not on the tracker is queued, whether it
-        // was read before the work was linked or a crash lost its update.
-        // The outbox merges by taking the larger value, so a pending
-        // update is never lowered or doubled.
+        // Progress read before a work was linked is queued once, in the
+        // pass that links it. Later, only reading queues updates, so a
+        // progress the user lowered on the tracker stays lowered.
         let mut local = Vec::new();
         for (work, wk) in &by_work {
             let link = &links[work];
@@ -550,7 +555,8 @@ impl Engine {
                 .work_progress(*work)?
                 .highest_completed
                 .map_or(0, domain::library::Number::floor);
-            if entries.get(wk).is_some_and(|e| read > e.progress.count) {
+            let caught_up = linked_now.contains(work);
+            if caught_up && entries.get(wk).is_some_and(|e| read > e.progress.count) {
                 let update = ProgressUpdate {
                     chapters: read,
                     volumes: None,
@@ -569,11 +575,16 @@ impl Engine {
             });
         }
 
-        // Changes refused too often are kept but no longer sent.
+        // Changes refused too often still go to the plan, so they settle
+        // once the tracker matches them, but they are never pushed.
         let outbox = store.outbox_dequeue(key, OUTBOX_BATCH)?;
+        let given_up: BTreeSet<u64> = outbox
+            .iter()
+            .filter(|o| o.attempts >= MAX_ATTEMPTS)
+            .filter_map(|o| u64::try_from(o.id.raw()).ok())
+            .collect();
         let changes: Vec<OutboxChange> = outbox
             .iter()
-            .filter(|o| o.attempts < MAX_ATTEMPTS)
             .filter_map(|o| {
                 let wk = by_work.get(&o.work)?;
                 Some(OutboxChange {
@@ -609,7 +620,11 @@ impl Engine {
         // stops the batch, and those rows wait without counting a try.
         let mut stopped_by = None;
         let mut refusal = None;
-        for push in &plan.push {
+        let sendable = plan
+            .push
+            .iter()
+            .filter(|p| !p.outbox_ids.iter().any(|id| given_up.contains(id)));
+        for push in sendable {
             let sent = plan_sync::push(
                 self.tracker.as_ref(),
                 &s.token,
@@ -699,30 +714,45 @@ impl Engine {
         progress: ChapterProgress,
     ) -> storage::Result<bool> {
         let store = &self.store;
-        if !store.set_progress(chapter, progress)? || !progress.completed {
-            return Ok(false);
-        }
+        let queue = if progress.completed {
+            self.update_for(chapter)?
+        } else {
+            None
+        };
+        // Progress and its update are written in one transaction, so a
+        // crash never keeps one without the other.
+        let (_, queued) = store.set_progress_and_enqueue(
+            chapter,
+            progress,
+            queue.map(|u| (self.key.clone(), u)),
+        )?;
+        Ok(queued.is_some_and(|q| q.applied))
+    }
+
+    /// The update finishing `chapter` would queue: the work's highest
+    /// read chapter with this one, if the work is linked and that is
+    /// above the tracker's progress.
+    fn update_for(&self, chapter: ChapterId) -> storage::Result<Option<ProgressUpdate>> {
+        let store = &self.store;
         let Some(ch) = store.chapter(chapter)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(link) = store.link(ch.work, &self.key)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let read = store
             .work_progress(ch.work)?
             .highest_completed
+            .max(ch.number)
             .map_or(0, domain::library::Number::floor);
         if link.remote_progress.is_some_and(|r| r >= read) {
-            return Ok(false);
+            return Ok(None);
         }
-        let update = ProgressUpdate {
+        Ok(Some(ProgressUpdate {
             chapters: read,
             volumes: None,
             status: None,
-        };
-        Ok(store
-            .outbox_enqueue(ch.work, &self.key, update, progress.updated_at)?
-            .applied)
+        }))
     }
 
     /// The session for a list edit built from lists read for `owner`:
