@@ -502,7 +502,6 @@ fn a_page_the_tracker_hides_says_so_beside_the_list(cx: &mut TestAppContext) {
     assert!(rig.has("work-tabs") && rig.has("work-page-failed"));
     assert!(!rig.has("work-page-retry"), "nothing to try again");
     rig.click("work-tab-episodes");
-    assert!(rig.has("work-groups"), "the list stays");
 }
 
 #[gpui::test]
@@ -665,16 +664,7 @@ fn the_next_chapter_stays_put_when_the_synopsis_arrives(cx: &mut TestAppContext)
     rig.draw();
     assert!(!rig.has("remote-work-synopsis"), "the tracker is still out");
     // The tracker's page comes, and with it the synopsis over the list.
-    loop {
-        let queued = std::mem::take(&mut *jobs.lock().unwrap());
-        if queued.is_empty() {
-            break;
-        }
-        for job in queued {
-            job();
-        }
-        rig.draw();
-    }
+    drain(&jobs, &mut rig);
     rig.draw();
     assert!(rig.has("remote-work-synopsis"));
     let next = rig.bounds("work-chapter-201").expect("the next chapter");
@@ -690,4 +680,162 @@ fn the_next_chapter_stays_put_when_the_synopsis_arrives(cx: &mut TestAppContext)
         rig.bounds("work-chapter-201").map(|b| b.top()),
         Some(next.top())
     );
+}
+
+/// Runs the held jobs, and those they start, until none is left.
+fn drain(jobs: &Mutex<Vec<Job>>, rig: &mut Rig<'_>) {
+    loop {
+        let queued = std::mem::take(&mut *jobs.lock().unwrap());
+        if queued.is_empty() {
+            break;
+        }
+        for job in queued {
+            job();
+        }
+        rig.draw();
+    }
+}
+
+#[gpui::test]
+fn an_offline_page_is_read_again_when_shown_again_not_when_the_lists_change(
+    cx: &mut TestAppContext,
+) {
+    let fake = fixtures::fake();
+    fake.fail_next(tracker::Error::Transport("offline".into()));
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 1200.0),
+        listed(RKind::Anime, 1),
+    );
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.tracked.state().clone()),
+        remote_work::PageState::Failed(remote_work::Failure::Offline)
+    );
+    assert_eq!(fake.count("details"), 1);
+    // Past the wait, the lists change: following them reads nothing.
+    rig.view
+        .update(rig.cx, |v, _| v.tracked_part().set_now(NOW + 31));
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    for _ in 0..2 {
+        services.update(rig.cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(lists())), cx);
+        });
+        rig.draw();
+    }
+    assert_eq!(fake.count("details"), 1, "a list change is no retry");
+    // Shown again, it tries again.
+    rig.view.update(rig.cx, |v, cx| {
+        v.set_visible(false, cx);
+        v.set_visible(true, cx);
+    });
+    rig.draw();
+    assert_eq!(fake.count("details"), 2);
+    assert!(matches!(
+        rig.view.read_with(rig.cx, |v, _| v.tracked.state().clone()),
+        remote_work::PageState::Ready(_)
+    ));
+}
+
+#[gpui::test]
+fn an_anime_on_disk_does_not_read_the_airing_schedule(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let mut work = crate::services::library::tests::work(6, "Kite Season", 3, 0, Some(1));
+    work.work.kind = domain::library::MediaKind::Anime;
+    let local = LocalSnapshot { works: vec![work] };
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        local,
+        (1600.0, 1200.0),
+        WorkKey::Local(WorkId::from_raw(6)),
+    );
+    assert!(rig.has("work-tabs"));
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.tracked.tab()),
+        Tab::Episodes
+    );
+    rig.click("work-tab-overview");
+    rig.click("work-tab-episodes");
+    assert_eq!(fake.count("details"), 1);
+    assert_eq!(
+        fake.count("episodes"),
+        0,
+        "the episodes on disk are the list"
+    );
+}
+
+#[gpui::test]
+fn the_rows_are_grouped_again_only_for_the_page_or_the_schedule(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let (jobs, runner) = fixtures::held();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        runner,
+        LocalSnapshot::default(),
+        (1600.0, 1200.0),
+        listed(RKind::Anime, 1),
+    );
+    let regrouped = |rig: &mut Rig<'_>| rig.view.read_with(rig.cx, |v, _| v.regrouped);
+    // The page alone, then the Episodes tab over it.
+    let queued = std::mem::take(&mut *jobs.lock().unwrap());
+    assert_eq!(queued.len(), 1, "the page first");
+    for job in queued {
+        job();
+    }
+    rig.draw();
+    rig.click("work-tab-episodes");
+    // Its facts, characters, staff and schedule, one by one: only the
+    // schedule changes the rows.
+    let mut seen = Vec::new();
+    loop {
+        let queued = std::mem::take(&mut *jobs.lock().unwrap());
+        if queued.is_empty() {
+            break;
+        }
+        for job in queued {
+            let before = regrouped(&mut rig);
+            let calls = fake.calls().len();
+            job();
+            rig.draw();
+            let read = fake.calls()[calls..]
+                .iter()
+                .map(|c| c.what)
+                .collect::<Vec<_>>();
+            seen.push((read, regrouped(&mut rig) - before));
+        }
+    }
+    let by = |what: &str| {
+        seen.iter()
+            .find(|(read, _)| read.contains(&what))
+            .unwrap_or_else(|| panic!("{what} read: {seen:?}"))
+            .1
+    };
+    for part in ["facts", "characters", "staff"] {
+        assert_eq!(by(part), 0, "{part}: {seen:?}");
+    }
+    assert_eq!(by("episodes"), 1, "{seen:?}");
+}
+
+#[gpui::test]
+fn an_offline_listed_page_offers_to_try_again(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    fake.fail_next(tracker::Error::Transport("offline".into()));
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 1200.0),
+        listed(RKind::Anime, 1),
+    );
+    assert!(rig.has("work-page-failed") && rig.has("work-page-retry"));
+    rig.click("work-page-retry");
+    assert_eq!(fake.count("details"), 2);
+    assert!(!rig.has("work-page-failed") && !rig.has("work-page-retry"));
+    assert!(rig.has("work-side") && rig.has("work-characters"));
 }

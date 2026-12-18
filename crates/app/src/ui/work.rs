@@ -409,6 +409,8 @@ pub struct WorkView {
     /// groups every frame drew them for, for tests.
     drawn: Vec<std::ops::Range<usize>>,
     drawn_spans: Vec<(f32, f32)>,
+    /// How many times the rows were grouped, for tests.
+    regrouped: usize,
     /// Cards to a grid row in the last frame, for tests.
     drawn_cols: usize,
     /// A new work was opened: the layout the scroll handle recorded is
@@ -485,6 +487,7 @@ impl WorkView {
             groups: None,
             drawn: Vec::new(),
             drawn_spans: Vec::new(),
+            regrouped: 0,
             drawn_cols: 1,
             layout_stale: false,
             list_top: Rc::default(),
@@ -669,6 +672,7 @@ impl WorkView {
             Vec::new()
         });
         self.groups = Some((language, Rc::clone(&groups)));
+        self.regrouped += 1;
         groups
     }
 
