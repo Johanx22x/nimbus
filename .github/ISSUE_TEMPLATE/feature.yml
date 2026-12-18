@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose something new
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Requests to add built-in sources, indexes or scrapers are closed: Teno ships no sources (ADR 0004).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you cannot do today, without naming a solution yet
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
