@@ -112,14 +112,25 @@ fn about_shows_the_version_and_the_licences(cx: &mut TestAppContext) {
     let (view, cx) = open(&services, cx);
     view.update(cx, |v, cx| v.show(Section::About, cx));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("about-version").is_some());
-    let list = cx
-        .debug_bounds("about-licences")
-        .expect("the list is drawn");
+    let (lines, components) = cx.update(|_, cx| SettingsView::about_text(cx));
+    assert!(lines[0].contains(env!("CARGO_PKG_VERSION")), "{}", lines[0]);
+    assert!(lines[1].contains("GNU General Public License, version 3 or later"));
+    assert!(lines[2].contains("no content sources"), "{}", lines[2]);
     assert!(
-        list.size.height > gpui::px(100.0),
-        "one row per component: {list:?}"
+        components
+            .iter()
+            .any(|c| c.name.starts_with("GPUI") && c.licence == "Apache-2.0")
     );
+    assert!(cx.debug_bounds("about-version").is_some());
+    let last = components.len() - 1;
+    assert!(cx.debug_bounds("about-licence-0").is_some());
+    let drawn = (0..=last + 1)
+        .filter(|i| {
+            let id: &'static str = Box::leak(format!("about-licence-{i}").into_boxed_str());
+            cx.debug_bounds(id).is_some()
+        })
+        .count();
+    assert_eq!(drawn, components.len(), "one row per component");
 }
 
 #[gpui::test]

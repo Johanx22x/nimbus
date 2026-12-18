@@ -318,13 +318,31 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// What the About section says, in order: version, licence, the
+    /// no-sources statement, and the components with their licences.
+    #[must_use]
+    pub fn about_text(cx: &gpui::App) -> (Vec<SharedString>, Vec<licences::Component>) {
+        let mut version = FluentArgs::new();
+        version.set("version", env!("CARGO_PKG_VERSION"));
+        (
+            vec![
+                cx.t_args("about-version", &version),
+                cx.t("about-licence"),
+                cx.t("about-no-sources"),
+            ],
+            licences::components(),
+        )
+    }
+
     fn about(cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let mut version = FluentArgs::new();
-        version.set("version", env!("CARGO_PKG_VERSION"));
-        let rows = licences::components().into_iter().map(|component| {
+        let (lines, components) = Self::about_text(cx);
+        let [version, licence, no_sources] =
+            <[SharedString; 3]>::try_from(lines).unwrap_or_else(|_| unreachable!("three lines"));
+        let rows = components.into_iter().enumerate().map(|(i, component)| {
             div()
+                .debug_selector(move || format!("about-licence-{i}"))
                 .flex()
                 .justify_between()
                 .gap(theme.spacing.lg)
@@ -344,10 +362,10 @@ impl SettingsView {
                 div()
                     .debug_selector(|| "about-version".into())
                     .text_color(c.text)
-                    .child(cx.t_args("about-version", &version)),
+                    .child(version),
             )
-            .child(muted(cx.t("about-licence"), cx))
-            .child(muted(cx.t("about-no-sources"), cx))
+            .child(muted(licence, cx))
+            .child(muted(no_sources, cx))
             .child(
                 div()
                     .pt(theme.spacing.md)
