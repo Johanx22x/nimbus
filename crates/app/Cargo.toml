@@ -29,6 +29,8 @@ fluent-bundle = "0.16"
 # Pinned exactly: GPUI upgrades are deliberate (ADR 0002). Features as in spike S1.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+# Local days and times for the airing schedule; already in the tree through GPUI.
+jiff = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rustix = { version = "1", features = ["net", "process"] }
 serde = { version = "1", features = ["derive"] }

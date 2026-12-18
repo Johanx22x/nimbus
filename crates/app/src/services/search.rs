@@ -1,0 +1,261 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Search for the command palette: fuzzy ranking of library items by their
+//! titles and synonyms, and [`SearchSource`], the seam for the tracker's
+//! search. Pure: no I/O, no GPUI.
+//!
+//! The tracker's search is not built yet, so the app uses [`NoSearch`];
+//! tests use [`FixedSearch`].
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tracker::{Media, sync::WorkKey as RemoteKey};
+
+use super::{library::Item, sync::normalise};
+
+/// One work the tracker found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHit {
+    /// The work on the tracker.
+    pub key: RemoteKey,
+    /// Its display title.
+    pub title: String,
+    /// The year it started, if known.
+    pub year: Option<u16>,
+}
+
+impl RemoteHit {
+    /// A hit for `media`.
+    #[must_use]
+    pub fn from_media(media: &Media) -> Self {
+        Self {
+            key: RemoteKey {
+                kind: media.kind,
+                id: media.id,
+            },
+            title: media.title.preferred().unwrap_or("?").to_owned(),
+            year: media.start_year,
+        }
+    }
+}
+
+/// Where tracker search results come from.
+///
+/// A call may block on the network: the palette makes it off the UI
+/// thread, after the typing has paused.
+pub trait SearchSource: Send + Sync {
+    /// Works matching `query`, best first.
+    fn search(&self, query: &str) -> Vec<RemoteHit>;
+}
+
+/// No tracker search: what the app uses until the real one lands.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoSearch;
+
+impl SearchSource for NoSearch {
+    fn search(&self, _: &str) -> Vec<RemoteHit> {
+        Vec::new()
+    }
+}
+
+/// A fixed catalogue searched by [`score`], counting its calls: for tests
+/// and previews.
+#[derive(Debug, Default)]
+pub struct FixedSearch {
+    catalogue: Vec<Media>,
+    calls: AtomicUsize,
+}
+
+impl FixedSearch {
+    /// A source over `catalogue`.
+    #[must_use]
+    pub fn new(catalogue: Vec<Media>) -> Self {
+        Self {
+            catalogue,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    /// How many searches were made.
+    #[must_use]
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl SearchSource for FixedSearch {
+    fn search(&self, query: &str) -> Vec<RemoteHit> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let want = normalise(query);
+        let mut hits: Vec<(u32, &Media)> = self
+            .catalogue
+            .iter()
+            .filter_map(|m| best(&want, media_names(m)).map(|s| (s, m)))
+            .collect();
+        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        hits.into_iter()
+            .map(|(_, m)| RemoteHit::from_media(m))
+            .collect()
+    }
+}
+
+fn media_names(m: &Media) -> impl Iterator<Item = &str> {
+    let t = &m.title;
+    [&t.english, &t.romaji, &t.native]
+        .into_iter()
+        .flatten()
+        .chain(&m.synonyms)
+        .map(String::as_str)
+}
+
+/// How well `name` matches `query`, both normalised; `None` when it does
+/// not. Higher is better: the whole name, then a prefix, then the start
+/// of a word, then anywhere inside, then the letters in order with gaps.
+#[must_use]
+pub fn score(query: &str, name: &str) -> Option<u32> {
+    if query.is_empty() {
+        return None;
+    }
+    let shorter = |base: u32| {
+        let extra = u32::try_from(name.len().saturating_sub(query.len())).unwrap_or(u32::MAX);
+        base.saturating_sub(extra.min(99))
+    };
+    if name == query {
+        return Some(1000);
+    }
+    if name.starts_with(query) {
+        return Some(shorter(900));
+    }
+    if name.split(' ').any(|w| w.starts_with(query)) || name.contains(&format!(" {query}")) {
+        return Some(shorter(700));
+    }
+    if let Some(at) = name.find(query) {
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
+        return Some(500u32.saturating_sub(at.min(99)));
+    }
+    let mut gaps = 0u32;
+    let mut rest = name.chars();
+    for want in query.chars().filter(|c| *c != ' ') {
+        loop {
+            match rest.next() {
+                Some(c) if c == want => break,
+                Some(_) => gaps += 1,
+                None => return None,
+            }
+        }
+    }
+    Some(300u32.saturating_sub(gaps.min(299)))
+}
+
+/// The best score of any of `names` against a normalised query.
+fn best<'a>(query: &str, names: impl Iterator<Item = &'a str>) -> Option<u32> {
+    names.filter_map(|n| score(query, &normalise(n))).max()
+}
+
+/// The names an item is known by: its title, and the tracker's titles and
+/// synonyms when it has an entry.
+fn item_names(item: &Item) -> impl Iterator<Item = &str> {
+    std::iter::once(item.title.as_str())
+        .chain(item.entry.iter().flat_map(|e| media_names(&e.media)))
+}
+
+/// The items matching `query`, best first; ties go to the most recent
+/// activity, then the title. An empty query matches nothing.
+#[must_use]
+pub fn rank<'a>(items: &'a [Item], query: &str) -> Vec<&'a Item> {
+    let want = normalise(query);
+    let mut hits: Vec<(u32, &Item)> = items
+        .iter()
+        .filter_map(|i| best(&want, item_names(i)).map(|s| (s, i)))
+        .collect();
+    hits.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.activity.cmp(&a.1.activity))
+            .then_with(|| a.1.title.cmp(&b.1.title))
+    });
+    hits.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Whether a label matches `query`, for the palette's commands.
+#[must_use]
+pub fn matches(query: &str, label: &str) -> bool {
+    score(&normalise(query), &normalise(label)).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use tracker::{ListStatus, MediaKind as RKind, fake};
+
+    use super::*;
+    use crate::{
+        nav::MediaKind,
+        services::{
+            library,
+            model::{LocalSnapshot, RemoteSnapshot},
+        },
+    };
+
+    fn items() -> Vec<Item> {
+        let mut orchard = fake::entry(RKind::Anime, 3, "Garasu no Kaju-en", ListStatus::Current, 1);
+        orchard.media.title.english = Some("Glass Orchard".into());
+        orchard.media.synonyms = vec!["The Orchard of Glass".into()];
+        let remote = RemoteSnapshot {
+            entries: vec![
+                fake::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 3),
+                fake::entry(RKind::Anime, 2, "Kitchen Tales", ListStatus::Planning, 0),
+                fake::entry(RKind::Anime, 4, "Skies of Kites", ListStatus::Planning, 0),
+                orchard,
+                fake::entry(RKind::Anime, 5, "Quiet Station", ListStatus::Current, 3),
+            ],
+            ..RemoteSnapshot::default()
+        };
+        library::items(&LocalSnapshot::default(), &remote, MediaKind::Anime)
+    }
+
+    fn titles(v: &[&Item]) -> Vec<String> {
+        v.iter().map(|i| i.title.clone()).collect()
+    }
+
+    #[test]
+    fn prefixes_beat_words_beat_letters_in_order() {
+        let all = items();
+        assert_eq!(
+            titles(&rank(&all, "kit")),
+            ["Kite Season", "Kitchen Tales", "Skies of Kites"]
+        );
+        // Letters in order, with gaps: k-t-s.
+        assert_eq!(titles(&rank(&all, "kts"))[0], "Kite Season");
+        assert_eq!(rank(&all, "zzz").len(), 0);
+        assert_eq!(rank(&all, "").len(), 0);
+    }
+
+    #[test]
+    fn synonyms_and_other_titles_match_with_the_shared_normalisation() {
+        let all = items();
+        assert_eq!(titles(&rank(&all, "ORCHARD of")), ["Glass Orchard"]);
+        assert_eq!(titles(&rank(&all, "kaju-en")), ["Glass Orchard"]);
+        assert_eq!(titles(&rank(&all, "quiet   station!")), ["Quiet Station"]);
+    }
+
+    #[test]
+    fn the_fixed_search_ranks_its_catalogue_and_counts_calls() {
+        let mut a = fake::entry(RKind::Manga, 7, "Ember Library", ListStatus::Current, 0).media;
+        a.synonyms = vec!["Hoshi no Toshokan".into()];
+        let b = fake::entry(RKind::Manga, 8, "Library of Embers", ListStatus::Current, 0).media;
+        let source = FixedSearch::new(vec![b, a]);
+        let hits = source.search("ember");
+        assert_eq!(hits[0].title, "Ember Library");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(source.search("toshokan")[0].title, "Ember Library");
+        assert_eq!(source.calls(), 2);
+        assert_eq!(NoSearch.search("ember"), []);
+    }
+
+    #[test]
+    fn commands_match_by_label() {
+        assert!(matches("sett", "Settings"));
+        assert!(matches("sch", "Schedule"));
+        assert!(!matches("lib", "Settings"));
+    }
+}

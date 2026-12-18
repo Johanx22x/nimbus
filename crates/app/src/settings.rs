@@ -31,6 +31,77 @@ pub struct Settings {
     pub window: Option<WindowGeometry>,
     /// The library folders.
     pub library: LibrarySettings,
+    /// Which Home sections show, in which order.
+    pub home: HomeSettings,
+}
+
+/// A section of Home.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeSection {
+    /// The Spotlight carousel.
+    Spotlight,
+    /// Seven days of episodes from the user's lists.
+    ThisWeek,
+    /// What is new in the library folders.
+    RecentlyAdded,
+    /// A section this version does not know, from a newer one's file.
+    #[serde(other)]
+    Unknown,
+}
+
+impl HomeSection {
+    /// Every section, in the default order.
+    pub const ALL: [Self; 3] = [Self::Spotlight, Self::ThisWeek, Self::RecentlyAdded];
+}
+
+/// Home's layout. Sections missing from `order` follow in the default
+/// order, so a section added later shows up without a migration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeSettings {
+    /// Sections in the order the user put them.
+    pub order: Vec<HomeSection>,
+    /// Sections the user hid.
+    pub hidden: Vec<HomeSection>,
+}
+
+impl HomeSettings {
+    /// Every known section once, in display order, with whether it shows.
+    #[must_use]
+    pub fn layout(&self) -> Vec<(HomeSection, bool)> {
+        let mut out: Vec<HomeSection> = Vec::new();
+        for s in self.order.iter().chain(&HomeSection::ALL) {
+            if *s != HomeSection::Unknown && !out.contains(s) {
+                out.push(*s);
+            }
+        }
+        out.into_iter()
+            .map(|s| (s, !self.hidden.contains(&s)))
+            .collect()
+    }
+
+    /// Shows a hidden section, or hides a shown one.
+    pub fn toggle(&mut self, section: HomeSection) {
+        if let Some(at) = self.hidden.iter().position(|s| *s == section) {
+            self.hidden.remove(at);
+        } else {
+            self.hidden.push(section);
+        }
+    }
+
+    /// Moves `section` one place up (`by` -1) or down (`by` 1), if it can.
+    pub fn shift(&mut self, section: HomeSection, by: isize) {
+        let mut order: Vec<HomeSection> = self.layout().into_iter().map(|(s, _)| s).collect();
+        let Some(at) = order.iter().position(|s| *s == section) else {
+            return;
+        };
+        let Some(to) = at.checked_add_signed(by).filter(|to| *to < order.len()) else {
+            return;
+        };
+        order.swap(at, to);
+        self.order = order;
+    }
 }
 
 /// The library folders, scanned at start. The settings screen (phase 2)
@@ -241,6 +312,33 @@ mod tests {
         store.update(|s| s.language = Some("en".into()));
         store.save().unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), "this is = = not toml");
+    }
+
+    #[test]
+    fn home_sections_keep_their_order_and_new_ones_follow() {
+        let mut home: HomeSettings =
+            toml::from_str("order = [\"recently_added\", \"from_the_future\"]\n").unwrap();
+        assert_eq!(
+            home.layout(),
+            [
+                (HomeSection::RecentlyAdded, true),
+                (HomeSection::Spotlight, true),
+                (HomeSection::ThisWeek, true)
+            ]
+        );
+        home.toggle(HomeSection::Spotlight);
+        home.shift(HomeSection::ThisWeek, -1);
+        home.shift(HomeSection::RecentlyAdded, -1);
+        assert_eq!(
+            home.layout(),
+            [
+                (HomeSection::RecentlyAdded, true),
+                (HomeSection::ThisWeek, true),
+                (HomeSection::Spotlight, false)
+            ]
+        );
+        home.toggle(HomeSection::Spotlight);
+        assert!(home.layout().iter().all(|(_, shown)| *shown));
     }
 
     #[test]

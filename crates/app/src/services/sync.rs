@@ -134,7 +134,7 @@ pub fn tracker_key(tracker: &dyn Tracker) -> TrackerKey {
 
 /// A title in the form titles are compared in: lowercase letters and
 /// digits of any script, single spaces.
-fn normalise(title: &str) -> String {
+pub(crate) fn normalise(title: &str) -> String {
     title
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })

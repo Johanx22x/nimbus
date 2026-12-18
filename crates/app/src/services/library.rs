@@ -49,6 +49,8 @@ pub struct Item {
     pub cover: Option<PathBuf>,
     /// The last change, for "last read" order.
     pub activity: Option<SystemTime>,
+    /// When its newest file arrived on disk, for "recently added".
+    pub added: Option<SystemTime>,
 }
 
 /// Which list is selected.
@@ -188,6 +190,7 @@ pub fn items(local: &LocalSnapshot, remote: &RemoteSnapshot, tab: MediaKind) -> 
             local: Some(w.clone()),
             cover: w.cover.clone(),
             activity: local_activity.max(entry.and_then(|e| e.updated_at)),
+            added: w.added.map(convert::to_system_time),
         });
     }
     for e in remote
@@ -209,6 +212,7 @@ pub fn items(local: &LocalSnapshot, remote: &RemoteSnapshot, tab: MediaKind) -> 
             local: None,
             cover: None,
             activity: e.updated_at,
+            added: None,
         });
     }
     out
@@ -301,6 +305,7 @@ mod tests {
                 synced_at: None,
             }),
             cover: None,
+            added: None,
         }
     }
 
