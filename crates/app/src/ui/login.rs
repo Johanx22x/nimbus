@@ -301,8 +301,10 @@ impl LoginView {
             Phase::Checking => Self::busy("login-checking", cx),
             Phase::Saving => Self::busy("login-saving", cx),
             Phase::SigningOut => Self::busy("login-signing-out", cx),
-            Phase::Confirm { name, avatar } => {
-                let avatar = self.avatar(&name, avatar.as_ref(), cx);
+            Phase::Confirm { name } => {
+                // The initial only: the picture is fetched once the
+                // account is confirmed.
+                let avatar = initial(&name, cx);
                 let theme = Theme::get(cx);
                 let (yes, no) = (self.account.clone(), self.account.clone());
                 let mut args = FluentArgs::new();

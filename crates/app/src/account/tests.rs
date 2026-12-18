@@ -263,8 +263,7 @@ fn a_pasted_code_shows_its_account_before_it_is_kept(cx: &mut TestAppContext) {
     assert_eq!(
         phase(&h, cx),
         Phase::Confirm {
-            name: "example-reader".into(),
-            avatar: None,
+            name: "example-reader".into()
         }
     );
     assert_eq!(h.secrets.state().saves, 0, "nothing is kept before confirm");

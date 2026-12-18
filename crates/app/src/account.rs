@@ -50,10 +50,9 @@ pub enum Phase {
     Checking,
     /// A pasted code belongs to this account: sign in as it?
     Confirm {
-        /// The account name.
+        /// The account name. Its picture is not shown, so nothing is
+        /// fetched for an account the user has not confirmed.
         name: String,
-        /// The account's profile picture, if it has one.
-        avatar: Option<ImageUrl>,
     },
     /// The token is being stored.
     Saving,
@@ -304,10 +303,10 @@ impl Account {
             let answer = asked.await;
             let _ = this.update(cx, |this, cx| match answer {
                 Ok((viewer, token)) if confirm => {
-                    let (name, avatar) = (viewer.name.clone(), viewer.avatar.clone());
+                    let name = viewer.name.clone();
                     this.held = Some((token, viewer));
                     this.arm_timeout(cx);
-                    this.set(Phase::Confirm { name, avatar }, None, cx);
+                    this.set(Phase::Confirm { name }, None, cx);
                 }
                 Ok((viewer, token)) => this.save(token, viewer, cx),
                 Err(e) => {
