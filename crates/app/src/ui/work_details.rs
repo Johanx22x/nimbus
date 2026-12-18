@@ -31,7 +31,8 @@ use super::{
     discover::season_label,
     icons::{Icon, icon},
     muted,
-    remote_work::{self, Failure, RemoteWorkView},
+    remote_work::{self, Failure},
+    tracked::TrackedHost,
     work_header,
 };
 use crate::{
@@ -650,11 +651,11 @@ fn section(selector: &'static str, heading: gpui::Div, body: impl IntoElement) -
 }
 
 /// A link-styled text button in the accent colour.
-fn text_button(
+fn text_button<V: TrackedHost>(
     id: &'static str,
     label: SharedString,
-    cx: &mut Context<RemoteWorkView>,
-    on_click: impl Fn(&mut RemoteWorkView, &mut Context<RemoteWorkView>) + 'static,
+    cx: &mut Context<V>,
+    on_click: impl Fn(&mut V, &mut Context<V>) + 'static,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
@@ -695,7 +696,7 @@ fn skeleton(part: Part, count: usize, w: Pixels, h: Pixels, cx: &App) -> AnyElem
 }
 
 /// A section's failure: what happened and a way to try again.
-fn failed(part: Part, failure: Failure, cx: &mut Context<RemoteWorkView>) -> AnyElement {
+fn failed<V: TrackedHost>(part: Part, failure: Failure, cx: &mut Context<V>) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let id: &'static str = match part {
         Part::Facts => "work-retry-facts",
@@ -706,7 +707,7 @@ fn failed(part: Part, failure: Failure, cx: &mut Context<RemoteWorkView>) -> Any
     let retry = (failure != Failure::Hidden).then(|| {
         action_button(id, cx.t("remote-work-retry"), ButtonKind::Secondary, cx)
             .debug_selector(move || id.into())
-            .on_click(cx.listener(move |this, _, _, cx| this.retry(part, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.tracked().retry(part, cx)))
     });
     div()
         .debug_selector(move || format!("work-failed-{}", part.name()))
@@ -726,7 +727,7 @@ fn failed(part: Part, failure: Failure, cx: &mut Context<RemoteWorkView>) -> Any
 }
 
 /// The tabs row.
-pub fn tabs(current: Tab, kind: RemoteKind, cx: &mut Context<RemoteWorkView>) -> AnyElement {
+pub fn tabs<V: TrackedHost>(current: Tab, kind: RemoteKind, cx: &mut Context<V>) -> AnyElement {
     let options: Vec<(&'static str, SharedString)> = Tab::ALL
         .iter()
         .map(|t| (t.id(), cx.t(t.label(kind))))
@@ -738,17 +739,17 @@ pub fn tabs(current: Tab, kind: RemoteKind, cx: &mut Context<RemoteWorkView>) ->
         .mt(px(28.0))
         .flex()
         .child(super::segmented(&options, selected, cx, move |ix, cx| {
-            let _ = view.update(cx, |v, cx| v.pick_tab(Tab::ALL[ix], cx));
+            let _ = view.update(cx, |v, cx| v.tracked().pick_tab(Tab::ALL[ix], cx));
         }))
         .into_any_element()
 }
 
 /// The side panel: rankings, facts and tags.
-pub fn side_panel(
+pub fn side_panel<V: TrackedHost>(
     d: &MediaDetails,
     sections: &Sections,
     spoilers: bool,
-    cx: &mut Context<RemoteWorkView>,
+    cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
@@ -841,7 +842,7 @@ fn tag_colors(spoiler: bool, c: &crate::theme::Colors) -> (Rgba, Rgba) {
     }
 }
 
-fn tags_panel(tags: &[WorkTag], spoilers: bool, cx: &mut Context<RemoteWorkView>) -> AnyElement {
+fn tags_panel<V: TrackedHost>(tags: &[WorkTag], spoilers: bool, cx: &mut Context<V>) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
     let toggle = tags.iter().any(|t| t.spoiler).then(|| {
@@ -857,7 +858,7 @@ fn tags_panel(tags: &[WorkTag], spoilers: bool, cx: &mut Context<RemoteWorkView>
             .text_color(c.text_muted)
             .cursor_pointer()
             .hover(move |s| s.text_color(c.text))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_spoilers(cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.tracked().toggle_spoilers(cx)));
         super::focusable(el, &theme).child(label)
     });
     let rows = shown_tags(tags, spoilers)
@@ -947,7 +948,7 @@ pub struct Main<'a> {
 
 /// The overview: the countdown, related works, characters, staff, the
 /// trailer and recommendations.
-pub fn overview(m: &Main<'_>, cx: &mut Context<RemoteWorkView>) -> Vec<AnyElement> {
+pub fn overview<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> Vec<AnyElement> {
     let mut out = Vec::new();
     out.extend(countdown(m, cx));
     match &m.sections.facts {
@@ -1070,13 +1071,13 @@ fn card_meta(card: &MediaCard, cx: &App) -> SharedString {
 }
 
 /// A grid of small covers that open their work.
-fn cover_section(
+fn cover_section<V: TrackedHost>(
     selector: &'static str,
     title: SharedString,
     cards: &[(&MediaCard, Option<Relation>)],
     width: Pixels,
     images: &Entity<ImageCache>,
-    cx: &mut Context<RemoteWorkView>,
+    cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
@@ -1164,13 +1165,13 @@ fn cover_section(
 }
 
 /// A portrait `w` × `h`, generated art without one.
-fn portrait(
+fn portrait<V: TrackedHost>(
     name: &str,
     image: Option<&tracker::ImageUrl>,
     w: Pixels,
     h: Pixels,
     images: &Entity<ImageCache>,
-    cx: &mut Context<RemoteWorkView>,
+    cx: &mut Context<V>,
 ) -> AnyElement {
     let art = cover::art(
         name,
@@ -1189,12 +1190,12 @@ fn portrait(
         .into_any_element()
 }
 
-fn character_card(
+fn character_card<V: TrackedHost>(
     i: usize,
     ch: &CharacterCredit,
     w: Pixels,
     images: &Entity<ImageCache>,
-    cx: &mut Context<RemoteWorkView>,
+    cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
@@ -1270,12 +1271,12 @@ fn character_card(
     card.into_any_element()
 }
 
-fn staff_card(
+fn staff_card<V: TrackedHost>(
     i: usize,
     s: &StaffCredit,
     w: Pixels,
     images: &Entity<ImageCache>,
-    cx: &mut Context<RemoteWorkView>,
+    cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
@@ -1327,7 +1328,11 @@ fn staff_card(
 
 /// The characters: six on the overview with "View all", or every one
 /// read so far on their tab, with "Show more".
-pub fn characters(m: &Main<'_>, all: bool, cx: &mut Context<RemoteWorkView>) -> Option<AnyElement> {
+pub fn characters<V: TrackedHost>(
+    m: &Main<'_>,
+    all: bool,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
     let list = &m.sections.characters;
     let gap = px(CARD_GAP);
     let cols = cols_for(m.width, 300.0, CARD_GAP, 1, 2);
@@ -1384,7 +1389,7 @@ pub fn characters(m: &Main<'_>, all: bool, cx: &mut Context<RemoteWorkView>) -> 
 }
 
 /// The staff: three on the overview, or everyone read so far on their tab.
-pub fn staff(m: &Main<'_>, all: bool, cx: &mut Context<RemoteWorkView>) -> Option<AnyElement> {
+pub fn staff<V: TrackedHost>(m: &Main<'_>, all: bool, cx: &mut Context<V>) -> Option<AnyElement> {
     let list = &m.sections.staff;
     let gap = px(CARD_GAP);
     let cols = cols_for(m.width, 220.0, CARD_GAP, 1, 3);
@@ -1428,21 +1433,23 @@ pub fn staff(m: &Main<'_>, all: bool, cx: &mut Context<RemoteWorkView>) -> Optio
     ))
 }
 
-fn view_all(
+fn view_all<V: TrackedHost>(
     id: &'static str,
     count: usize,
     tab: Tab,
-    cx: &mut Context<RemoteWorkView>,
+    cx: &mut Context<V>,
 ) -> AnyElement {
     let mut args = FluentArgs::new();
     args.set("count", count);
     let label = cx.t_args("remote-work-view-all", &args);
-    text_button(id, label, cx, move |this, cx| this.pick_tab(tab, cx))
+    text_button(id, label, cx, move |this, cx| {
+        this.tracked().pick_tab(tab, cx);
+    })
 }
 
 /// "Show more" under a list with another page, a skeleton while that
 /// loads, or its failure.
-fn more<T>(part: Part, list: &Paged<T>, cx: &mut Context<RemoteWorkView>) -> Option<AnyElement> {
+fn more<T, V: TrackedHost>(part: Part, list: &Paged<T>, cx: &mut Context<V>) -> Option<AnyElement> {
     match &list.state {
         Load::Loading => Some(skeleton(part, 1, px(200.0), px(36.0), cx)),
         Load::Failed(why) => Some(failed(part, *why, cx)),
@@ -1457,7 +1464,9 @@ fn more<T>(part: Part, list: &Paged<T>, cx: &mut Context<RemoteWorkView>) -> Opt
                     .child(
                         action_button(id, cx.t("remote-work-show-more"), ButtonKind::Secondary, cx)
                             .debug_selector(move || id.into())
-                            .on_click(cx.listener(move |this, _, _, cx| this.more(part, cx))),
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.tracked().more(part, cx)),
+                            ),
                     )
                     .into_any_element(),
             )
@@ -1466,12 +1475,12 @@ fn more<T>(part: Part, list: &Paged<T>, cx: &mut Context<RemoteWorkView>) -> Opt
 }
 
 /// The trailer: a still with a play mark; a click opens the browser.
-fn trailer(
+fn trailer<V: TrackedHost>(
     d: &MediaDetails,
     t: &tracker::Trailer,
     width: Pixels,
     images: &Entity<ImageCache>,
-    cx: &mut Context<RemoteWorkView>,
+    cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
@@ -1616,7 +1625,7 @@ pub fn rows(d: &MediaDetails, episodes: Option<&[EpisodeInfo]>, now: u64) -> Vec
 }
 
 /// The Episodes (or Chapters) tab.
-pub fn episodes_tab(m: &Main<'_>, cx: &mut Context<RemoteWorkView>) -> AnyElement {
+pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
     let kind = m.details.card.media.kind;
@@ -1672,7 +1681,7 @@ pub fn episodes_tab(m: &Main<'_>, cx: &mut Context<RemoteWorkView>) -> AnyElemen
                     cx,
                 )
                 .debug_selector(|| "work-more-rows".into())
-                .on_click(cx.listener(|this, _, _, cx| this.more_rows(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.tracked().more_rows(cx))),
             )
             .into_any_element()
     });
@@ -1811,7 +1820,7 @@ fn episode_row(r: &Row, kind: RemoteKind, cx: &App) -> AnyElement {
 }
 
 /// The Characters or Staff tab.
-pub fn credits_tab(m: &Main<'_>, tab: Tab, cx: &mut Context<RemoteWorkView>) -> AnyElement {
+pub fn credits_tab<V: TrackedHost>(m: &Main<'_>, tab: Tab, cx: &mut Context<V>) -> AnyElement {
     let el = match tab {
         Tab::Staff => staff(m, true, cx),
         _ => characters(m, true, cx),
