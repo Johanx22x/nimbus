@@ -1642,6 +1642,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fetch"
+version = "0.0.0"
+dependencies = [
+ "domain",
+ "rustls",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
