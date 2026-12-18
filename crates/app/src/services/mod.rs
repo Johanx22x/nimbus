@@ -472,16 +472,24 @@ impl Services {
 
     /// Keeps a new token, already checked to belong to `viewer`, in the
     /// secret store; the sync state is `viewer`'s from then on. The reply
-    /// says where it went. `None` without a tracker or a library database.
+    /// says where it went, or that the sign-in was refused because the
+    /// sync state could not be claimed for `viewer`. `None` without a tracker or a library database.
     /// Call [`Services::sync_now`] after it.
     #[must_use]
     pub fn sign_in(
         &self,
         token: AccessToken,
         viewer: tracker::Viewer,
-    ) -> Option<Receiver<sync::SignedIn>> {
+    ) -> Option<Receiver<Result<sync::SignedIn, sync::SignInRefused>>> {
         let (tx, rx) = async_channel::bounded(1);
-        self.send(Command::SignIn(token, viewer, tx)).then_some(rx)
+        // Nothing read from now on is queued until the worker has claimed
+        // the sync state for `viewer` or refused the sign-in.
+        self.signed.begin_sign_in();
+        let sent = self.send(Command::SignIn(token, viewer, tx));
+        if !sent {
+            self.signed.finish_sign_in();
+        }
+        sent.then_some(rx)
     }
 
     /// Removes the token from the secret store and ends the session.
@@ -830,6 +838,42 @@ mod tests {
             (0, 0, Vec::new())
         );
         assert_eq!(services.read_with(cx, |s, _| s.remote().owner), None);
+    }
+
+    #[gpui::test]
+    fn reading_during_a_sign_in_waits_for_the_worker_to_claim(cx: &mut TestAppContext) {
+        use crate::services::session::Signed;
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        let viewer = f.fake.viewer(&fixtures::token()).unwrap();
+        let reply = services
+            .read_with(cx, |s, _| s.sign_in(fixtures::token(), viewer))
+            .unwrap();
+        // Asked for, not yet handled by the worker.
+        let signed = services.read_with(cx, |s, _| s.signed.clone());
+        assert_eq!(signed.get(), Signed::SigningIn);
+        worker.pump();
+        assert!(matches!(reply.try_recv(), Ok(Ok(_))));
+        assert_eq!(
+            signed.get(),
+            Signed::Account(sync::account_id(fixtures::OWNER))
+        );
     }
 
     /// Counts how often the cover cache was emptied.

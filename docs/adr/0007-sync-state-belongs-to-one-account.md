@@ -53,13 +53,13 @@ Two things on the device are not the same kind of data:
 
 The per-tracker state records its owner (`tracker_state.owner`), and
 every outbox row records the account it was queued for. At sign-in,
-before the reply and before any pass, and again whenever a session
-opens, before anything is read or sent, the engine claims the state for
-the account in one transaction:
+before the token is kept, the reply and any pass, and again whenever a
+session opens, before anything is read or sent, the engine claims the
+state for the account in one transaction:
 
 | The state's owner | What happens |
 |---|---|
-| None yet | The account adopts it: the links, and the rows queued before any account signed in. The device's reading before it counts as its own, since nobody else was signed in. |
+| None yet | The account adopts it: the links, and any rows queued before any account signed in. The device's reading before it counts as its own, since nobody else was signed in. |
 | The same account | Nothing. |
 | Another account | Every link to the tracker is removed, with the status, score, progress and sync time it mirrored. The old account's rows stay, tagged with it. The new owner is recorded with the time it took over: now, or just after the newest completion stored if the clock ran ahead. |
 
@@ -81,11 +81,20 @@ Then:
   signing in.
 - **Reading belongs to whoever is signed in when it happens**, never only
   to the owner on record. While an account is signed in, its reading is
-  queued for it, and only once the state is claimed for it: if the claim
-  failed, nothing is queued until a pass claims it. While nobody is
-  signed in, reading belongs to the first account on the device (the
-  adopter rule), and only the chapter finished counts, unless the owner
-  on record is that first account.
+  queued for it, and only once the state is claimed for it. From the
+  moment a sign-in is asked for until the claim is written, and while
+  nobody is signed in, nothing is queued for anyone: the reading stays
+  on the device. The first account to sign in on a device still gets
+  that reading, as it adopts the state and all the reading there counts
+  as its own; an account that takes the state over does not.
+- **A sign-in whose claim cannot be written is refused.** No token is
+  kept and nothing changes; the login screen says sign-in is not
+  available. So a kept token is always the owner's on record, and at
+  start, before the first session opens, reading is queued for the
+  owner on record. A crash between the claim and keeping the token
+  leaves the new owner on record with no token of its own: the next start
+  finds no token, nobody is signed in, and signing in again finds the
+  state already claimed.
 - **An update is tagged with the account it was worked out for.** If
   another account takes over between working it out and writing it, it
   is held for the first one. An update worked out before any account
@@ -114,6 +123,10 @@ Then:
 - An account that took over does not get the earlier reading on this
   device, even if it is the same person with a second account. Reading a
   chapter again, or setting progress on the tracker, is the way.
+- Reading done while signed out, on a work already linked, is queued for
+  no one. The same account signing in again gets it with the next
+  chapter it finishes, since that update carries its highest chapter;
+  another account never gets it.
 - Databases from before this change have no owner: the first account to
   open a session adopts what is there. Before this change there was no
   release, so this only concerns development databases.

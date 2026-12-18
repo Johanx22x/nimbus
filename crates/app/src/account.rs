@@ -339,12 +339,14 @@ impl Account {
         self.task = Some(cx.spawn(async move |this, cx| {
             let stored = reply.recv().await;
             let _ = this.update(cx, |this, cx| match stored {
-                Ok(SignedIn { stored, kept }) => {
+                Ok(Ok(SignedIn { stored, kept })) => {
                     services.read(cx).sync_now();
                     let problem = (!kept).then_some(Problem::SignInNotKept);
                     this.set(Phase::Done { name, stored }, problem, cx);
                 }
-                Err(_) => this.set(Phase::Idle, Some(Problem::Unavailable), cx),
+                // Refused: the sync state could not be claimed for the
+                // account, so nothing was kept.
+                Ok(Err(_)) | Err(_) => this.set(Phase::Idle, Some(Problem::Unavailable), cx),
             });
         }));
         self.set(Phase::Saving, None, cx);

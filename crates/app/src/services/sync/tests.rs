@@ -21,7 +21,7 @@ use tracker::{
 };
 
 use super::*;
-use crate::services::session::Fixed;
+use crate::services::session::{FakeSecrets, Fixed, Signed};
 
 pub(crate) struct Fixture {
     pub dir: tempfile::TempDir,
@@ -121,9 +121,24 @@ pub(crate) fn engine(f: &Fixture, signed_in: bool) -> Engine {
     )
 }
 
+/// An engine whose token is kept in `secrets`, which outlive it.
+fn engine_with(f: &Fixture, secrets: &FakeSecrets) -> Engine {
+    Engine::new(
+        f.store.clone(),
+        f.fake.clone(),
+        Box::new(secrets.clone()),
+        f.backups.clone(),
+    )
+}
+
 /// Signs in with the fixture's token, as whoever the fake has signed in,
 /// as the login screen does after it checked the account.
 pub(crate) fn sign_in(f: &Fixture, e: &mut Engine) -> SignedIn {
+    try_sign_in(f, e).expect("the sign-in is kept")
+}
+
+/// [`sign_in`], which may be refused.
+fn try_sign_in(f: &Fixture, e: &mut Engine) -> Result<SignedIn, SignInRefused> {
     let viewer = f.fake.viewer(&token()).unwrap();
     e.sign_in(&token(), &viewer, now())
 }
@@ -1127,7 +1142,7 @@ fn reading_right_after_a_sign_in_is_the_new_accounts_never_the_last_ones() {
 }
 
 #[test]
-fn reading_while_nobody_is_signed_in_goes_to_the_first_account_alone() {
+fn reading_while_nobody_is_signed_in_goes_to_no_one() {
     let f = fixture();
     f.fake.put_entry(fake::entry(
         MediaKind::Manga,
@@ -1153,35 +1168,164 @@ fn reading_while_nobody_is_signed_in_goes_to_the_first_account_alone() {
     e.record_progress(chapters[1], read_now()).unwrap();
     e.cycle(now());
     e.sign_out();
-    // Nobody is signed in: chapter 1 is read.
-    assert!(e.record_progress(chapters[0], read_now()).unwrap());
-    assert_eq!(e.current_status().held, 1, "the first account's");
+    // Nobody is signed in: chapter 1 is read, and kept on the device only.
+    assert!(!e.record_progress(chapters[0], read_now()).unwrap());
+    let status = e.current_status();
+    assert_eq!((status.pending, status.held), (0, 0));
 
-    // The first account gets that chapter, not the second's chapter 2.
+    // The first account takes the state back: it gets neither that
+    // chapter nor the second account's chapter 2.
     f.fake.switch_account(viewer(OWNER, "example-reader"));
     let before = f.fake.writes().len();
     sign_in(&f, &mut e);
     e.cycle(now());
-    let pushed = pushed_since(&f, before);
-    assert_eq!(pushed.len(), 1, "{pushed:?}");
-    assert_eq!(pushed[0].progress.map(|p| p.count), Some(1));
+    assert_eq!(pushed_since(&f, before), Vec::<EntryUpdate>::new());
+    assert_eq!(f.fake.entries(MediaKind::Manga)[0].progress.count, 0);
 }
 
 #[test]
-fn a_sign_in_whose_claim_fails_queues_nothing_for_anyone() {
+fn a_sign_in_whose_claim_fails_is_refused_and_keeps_nothing() {
     let f = fixture();
-    let mut e = engine(&f, true);
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(token());
+    let mut e = engine_with(&f, &secrets);
     e.cycle(now());
     e.sign_out();
+    let saves = secrets.state().saves;
     f.fake.switch_account(viewer(OTHER, "second-reader"));
     sql(
         &f,
         "CREATE TRIGGER keep_owner BEFORE UPDATE OF owner ON tracker_state
          BEGIN SELECT RAISE(ABORT, 'refused'); END;",
     );
-    assert!(!sign_in(&f, &mut e).kept, "the sign-in says so");
+    assert_eq!(try_sign_in(&f, &mut e), Err(SignInRefused));
+    assert_eq!(secrets.state().saves, saves, "no token kept");
+    assert!(secrets.state().token.is_none());
+    assert_eq!(
+        e.signed_in_account().get(),
+        Signed::Nobody,
+        "still signed out"
+    );
     let chapters = chapters_of(&f.store, "Lantern Atlas");
     assert!(!e.record_progress(chapters[2], read_now()).unwrap());
     let status = e.current_status();
     assert_eq!((status.pending, status.held), (0, 0));
+    // Still signed out: a pass opens no session.
+    let before = f.fake.writes().len();
+    e.cycle(now());
+    assert_eq!(pushed_since(&f, before), Vec::<EntryUpdate>::new());
+}
+
+#[test]
+fn after_a_sign_in_a_restart_queues_reading_for_the_account_whose_token_is_kept() {
+    let f = fixture();
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(token());
+    let mut e = engine_with(&f, &secrets);
+    e.cycle(now());
+    e.sign_out();
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Planning,
+        0,
+    ));
+    sign_in(&f, &mut e);
+    assert!(secrets.state().token.is_some(), "the token kept");
+    e.cycle(now());
+    drop(e);
+
+    // The next start: not known yet who is signed in, so the owner on
+    // record counts, and that is the account whose token is kept.
+    let mut e = engine_with(&f, &secrets);
+    assert_eq!(e.signed_in_account().get(), Signed::OnRecord);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(e.record_progress(chapters[1], read_now()).unwrap());
+    let before = f.fake.writes().len();
+    let report = e.cycle(now());
+    let pushed = pushed_since(&f, before);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].progress.map(|p| p.count), Some(2));
+    assert_eq!(report.status.held, 0, "nothing for the first account");
+}
+
+#[test]
+fn a_crash_after_the_claim_and_before_the_token_is_kept_is_harmless() {
+    let f = fixture();
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(token());
+    let mut e = engine_with(&f, &secrets);
+    e.cycle(now());
+    e.sign_out();
+    // The second account's sign-in claimed the state, then the app died
+    // before the token was kept: no token, the sign-out still noted.
+    f.store
+        .claim_tracker(
+            e.key(),
+            &account_id(OTHER),
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    drop(e);
+    // The next start finds no token: nobody is signed in.
+    let mut e = engine_with(&f, &secrets);
+    e.cycle(now());
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(!e.record_progress(chapters[0], read_now()).unwrap());
+
+    // The user signs in as the second account again.
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Planning,
+        0,
+    ));
+    assert!(sign_in(&f, &mut e).kept);
+    // Not linked for it yet: its first pass links the work and catches up.
+    assert!(!e.record_progress(chapters[1], read_now()).unwrap());
+    let before = f.fake.writes().len();
+    let report = e.cycle(now());
+    let pushed = pushed_since(&f, before);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].progress.map(|p| p.count), Some(2));
+    assert_eq!((report.status.pending, report.status.held), (0, 0));
+
+    // The first account's list never moved.
+    f.fake.switch_account(viewer(OWNER, "example-reader"));
+    assert_eq!(f.fake.entries(MediaKind::Manga)[0].progress.count, 1);
+}
+
+#[test]
+fn a_start_after_a_noted_sign_out_knows_nobody_is_signed_in() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    drop(e);
+    let e = engine(&f, true);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(!e.record_progress(chapters[3], read_now()).unwrap());
+}
+
+#[test]
+fn a_sign_in_under_way_queues_nothing_until_the_worker_finishes_it() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let signed = e.signed_in_account();
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    // Asked for, not yet handled: a pass meanwhile does not undo it.
+    signed.begin_sign_in();
+    e.cycle(now());
+    assert_eq!(signed.get(), Signed::SigningIn);
+    assert!(!e.record_progress(chapters[1], read_now()).unwrap());
+    sign_in(&f, &mut e);
+    assert_eq!(signed.get(), Signed::Account(account_id(OWNER)));
+    assert!(e.record_progress(chapters[2], read_now()).unwrap());
 }

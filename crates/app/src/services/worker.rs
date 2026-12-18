@@ -57,7 +57,11 @@ pub enum Command {
     ),
     /// Keep a new token, already checked to be this account's; replies
     /// with where it went.
-    SignIn(AccessToken, tracker::Viewer, Sender<super::sync::SignedIn>),
+    SignIn(
+        AccessToken,
+        tracker::Viewer,
+        Sender<Result<super::sync::SignedIn, super::sync::SignInRefused>>,
+    ),
     /// Remove the token and end the session.
     SignOut(Sender<super::sync::SignOut>),
 }
@@ -195,12 +199,12 @@ fn handle(
             let _ = reply.send_blocking(result);
         }
         Command::SignIn(token, viewer, reply) => {
-            let stored = engine.sign_in(&token, &viewer, SystemTime::now());
+            let signed_in = engine.sign_in(&token, &viewer, SystemTime::now());
             // The old session's state goes first, so nothing reads it as
             // the new one's.
             send_ended(engine, events);
             let _ = events.send_blocking(Event::Status(engine.current_status()));
-            let _ = reply.send_blocking(stored);
+            let _ = reply.send_blocking(signed_in);
         }
         Command::SignOut(reply) => {
             let removed = engine.sign_out();
@@ -655,6 +659,43 @@ mod tests {
             }
         }
         assert_eq!(order, ["cleared", "ended", "new lists"]);
+    }
+
+    #[test]
+    fn a_sign_in_as_another_account_ends_the_old_session_before_its_status() {
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let mut engine = fixtures::engine(&f, true);
+        let (tx, rx) = async_channel::unbounded();
+        let mut schedule = Schedule::default();
+        run_pass(&mut engine, &tx, &mut schedule);
+        while rx.try_recv().is_ok() {}
+
+        let viewer = tracker::Viewer {
+            id: tracker::UserId(8),
+            name: "second-reader".into(),
+            display_adult: None,
+        };
+        f.fake.switch_account(viewer.clone());
+        let (reply, answer) = async_channel::bounded(1);
+        handle(
+            &mut engine,
+            Command::SignIn(fixtures::token(), viewer, reply),
+            &tx,
+            &mut schedule,
+            Duration::ZERO,
+        );
+        assert!(matches!(answer.try_recv(), Ok(Ok(_))));
+        let mut order = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Event::Remote(_) => order.push("cleared"),
+                Event::Ended(_) => order.push("ended"),
+                Event::Status(_) => order.push("status"),
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["cleared", "ended", "status"]);
     }
 
     /// Waits up to five seconds for an event that `want` accepts.
