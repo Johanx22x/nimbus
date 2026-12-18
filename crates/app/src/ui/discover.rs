@@ -2045,13 +2045,24 @@ mod tests {
         assert_eq!(f.fake.count("browse"), 1);
         let field = view.read_with(cx, |v, _| v.controls.search.clone());
         cx.update(|window, cx| window.focus(&field.read(cx).focus_handle(cx), cx));
+        // Keys further apart than the switch debounce, closer than the
+        // search's: the search waits for the word.
+        let gap = SEARCH_DEBOUNCE * 2 / 3;
+        assert!(gap > DEBOUNCE);
         for ch in ["k", "i", "t", "e"] {
             cx.simulate_input(ch);
-            cx.executor().advance_clock(SEARCH_DEBOUNCE / 3);
+            cx.executor().advance_clock(gap);
             cx.run_until_parked();
+            view.read_with(cx, |v, _| assert_eq!(v.filters().search, None, "{ch}"));
         }
         assert_eq!(f.fake.count("browse"), 1, "not while typing");
-        cx.executor().advance_clock(SEARCH_DEBOUNCE + DEBOUNCE);
+        cx.executor()
+            .advance_clock(SEARCH_DEBOUNCE.saturating_sub(gap));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.filters().search.as_deref(), Some("kite"));
+        });
+        cx.executor().advance_clock(DEBOUNCE);
         cx.run_until_parked();
         assert_eq!(f.fake.count("browse"), 2, "one read for the word");
         let last = f.fake.browses().pop().unwrap();
