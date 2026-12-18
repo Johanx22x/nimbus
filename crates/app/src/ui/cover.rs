@@ -193,7 +193,7 @@ pub fn cover<V: 'static>(
     )
 }
 
-/// The cover of `item`, filling its parent; see [`art_of`].
+/// The cover of `item`, filling its parent; see [`cover_sources`].
 pub fn item_cover<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
