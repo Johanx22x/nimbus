@@ -60,6 +60,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
 
 /// The command line: links to open, and the flag D-Bus activation passes.
+///
+/// Reads the activation token too, for a hand-off to a running instance.
+/// GPUI takes the same token for its own first window, so this must run
+/// before the platform is created.
 fn parse_args(args: impl IntoIterator<Item = String>) -> Request {
     let mut request = Request::default();
     for arg in args {
@@ -91,6 +95,10 @@ pub fn run() -> ExitCode {
         .init();
 
     let request = parse_args(std::env::args().skip(1));
+    // Before any thread starts: creating the platform takes the activation
+    // token out of the environment (`remove_var`, sound only while this is
+    // the sole thread). The zbus and socket threads come after it.
+    let application = gpui_platform::application();
     let (events_tx, events_rx) = async_channel::unbounded::<InstanceEvent>();
     let sink: instance::EventSink = Arc::new(move |event| {
         let _ = events_tx.try_send(event);
@@ -117,7 +125,7 @@ pub fn run() -> ExitCode {
     let store =
         SettingsStore::default_path().map_or_else(SettingsStore::memory, SettingsStore::load);
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    application.run(move |cx: &mut App| {
         // The handoff must outlive the window: it owns the bus name.
         cx.set_global(InstanceGuard(primary));
         cx.set_global(Prefs::new(store));
