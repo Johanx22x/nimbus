@@ -651,3 +651,91 @@ fn signing_out_forgets_the_accounts_answers_and_keeps_the_public_ones() {
     c.genres().unwrap();
     assert_eq!(c.requests().total(), before, "public, kept");
 }
+
+#[test]
+fn a_large_kept_schedule_is_read_off_the_ui_thread() {
+    let (fake, key, dir, clock) = fixture();
+    // Enough episodes for the kept answer to pass the inline limit.
+    for i in 2..=900 {
+        fake.put_work(MediaKind::Anime, i, &"Long Title ".repeat(4), false);
+        fake.put_airing(i, 1, T0 + 60 * i);
+    }
+    let mine = ScheduleScope::Works(vec![key]);
+    let all = ScheduleScope::Everything;
+    let (first, _) = schedule_run(&fake, dir.path(), &clock);
+    first.airing_view(&all, day());
+    first.airing_view(&mine, day());
+    drop(first);
+
+    let jobs: Arc<Mutex<Vec<super::catalog::Job>>> = Arc::default();
+    let q = Arc::clone(&jobs);
+    let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = Arc::clone(&notified);
+    let c = Arc::new(
+        Catalog::new(
+            fake.clone(),
+            SharedSession::default(),
+            Arc::new(move |job| lock(&q).push(job)),
+            Arc::new(move || {
+                n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        )
+        .keeping_in(disk(dir.path()))
+        .with_clock(clock.clock())
+        .with_waker(recorder().0),
+    );
+    // Small: drawn on the first call.
+    assert_eq!(c.airing_view(&mine, day()).state, AiringState::Ready);
+    assert!(lock(&jobs).is_empty());
+    // Large: not on this call, and no fetch either; it is read on the
+    // runner, and the screens are told.
+    let v = c.airing_view(&all, day());
+    assert_eq!(v.episodes.len(), 0);
+    assert_eq!(lock(&jobs).len(), 1);
+    c.airing_view(&all, day());
+    assert_eq!(lock(&jobs).len(), 1, "asked once");
+    for job in std::mem::take(&mut *lock(&jobs)) {
+        job();
+    }
+    assert_eq!(notified.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let v = c.airing_view(&all, day());
+    assert_eq!(v.state, AiringState::Ready);
+    assert!(v.episodes.len() > 800);
+    assert_eq!(c.requests().total(), 0, "{:?}", c.requests().all());
+}
+
+#[test]
+fn a_seed_dropped_unrun_lets_the_schedule_be_fetched() {
+    let (fake, _, dir, clock) = fixture();
+    for i in 2..=900 {
+        fake.put_work(MediaKind::Anime, i, &"Long Title ".repeat(4), false);
+        fake.put_airing(i, 1, T0 + 60 * i);
+    }
+    let (first, _) = schedule_run(&fake, dir.path(), &clock);
+    first.airing_view(&ScheduleScope::Everything, day());
+    drop(first);
+    let given = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let g = Arc::clone(&given);
+    let runner: super::catalog::Runner = Arc::new(move |job: super::catalog::Job| {
+        g.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(job);
+    });
+    let dropped = Arc::new(
+        Catalog::new(
+            fake.clone(),
+            SharedSession::default(),
+            runner,
+            Arc::new(|| {}),
+        )
+        .keeping_in(disk(dir.path()))
+        .with_clock(clock.clock())
+        .with_waker(recorder().0),
+    );
+    dropped.airing_view(&ScheduleScope::Everything, day());
+    dropped.airing_view(&ScheduleScope::Everything, day());
+    assert_eq!(
+        given.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "the request was let go: asked again"
+    );
+}

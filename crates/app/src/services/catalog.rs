@@ -797,6 +797,14 @@ impl Catalog {
         self.peek(&airing_key(scope, range))
     }
 
+    /// The bytes the airing read kept for `scope` and `range` takes, if
+    /// kept: to tell whether reading it would hold a frame up.
+    #[must_use]
+    pub fn airing_kept_size(&self, scope: &AiringScope, range: TimeRange) -> Option<u64> {
+        self.disk
+            .size_of(&airing_key(scope, range).stored(self.tag()))
+    }
+
     fn read_airing(
         &self,
         scope: &AiringScope,

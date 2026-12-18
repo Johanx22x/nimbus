@@ -40,6 +40,7 @@ use tracker::{AiringEpisode, AiringScope, Error, MediaCard, MediaKind, RemoteId,
 
 use super::{
     catalog::{AiringFetch, Catalog, ReadTag, lock},
+    catalog_cache::{Kept, PEEK_INLINE_MAX},
     covers,
     home::{Airing, AiringAnswer, AiringSource, AiringStatus},
     schedule::{Listing, Query, Schedule, ScheduleError, ScheduleSource},
@@ -381,7 +382,7 @@ impl Catalog {
         let generation = cache.generation;
         let times = cache.times;
         let now = Instant::now();
-        self.seed_from_disk(&mut cache, tag, &key, want, now);
+        let seed = self.seed_from_disk(&mut cache, tag, &key, want, now);
         let covering = |s: &&Slot| s.tag == tag && s.key.covers(&key) && covers(s.range, want);
         // The newest data that covers the request, and the newest failure.
         let data = cache
@@ -444,6 +445,9 @@ impl Catalog {
         } else {
             drop(cache);
         }
+        if let Some(job) = seed {
+            (self.runner)(Box::new(move || job.run()));
+        }
         let episodes = data
             .as_ref()
             .map_or_else(Vec::new, |(_, (e, _, _))| pick(e, &key, want));
@@ -461,15 +465,17 @@ impl Catalog {
     }
 
     /// With nothing in memory for the request and nothing asked, puts in
-    /// what the last run kept on disk for it, fresh or not.
+    /// what the last run kept on disk for it, fresh or not: at once when
+    /// it is small ([`PEEK_INLINE_MAX`]), else from the runner, with a
+    /// notify when it is in.
     fn seed_from_disk(
-        &self,
+        self: &Arc<Self>,
         cache: &mut AiringCache,
         tag: ReadTag,
         key: &Key,
         want: TimeRange,
         now: Instant,
-    ) {
+    ) -> Option<SeedJob> {
         let known = cache
             .slots
             .iter()
@@ -479,21 +485,32 @@ impl Catalog {
                 .iter()
                 .any(|(k, r)| k == key || (k.covers(key) && covers(*r, want)));
         if known {
-            return;
+            return None;
         }
         let range = padded(want);
-        if let Some(k) = self.peek_airing(&key.scope(), range) {
-            cache.slots.push(Slot {
-                tag,
-                key: key.clone(),
-                range,
-                at: now,
-                found: Found::Episodes {
-                    episodes: Arc::new(k.value.episodes),
-                    complete: k.value.complete,
-                    fresh_until: k.fresh_until,
-                },
-            });
+        let scope = key.scope();
+        match self.airing_kept_size(&scope, range) {
+            None => None,
+            // Small: read now, for this frame.
+            Some(size) if size <= PEEK_INLINE_MAX => {
+                if let Some(k) = self.peek_airing(&scope, range) {
+                    cache.slots.push(seeded(tag, key.clone(), range, now, k));
+                }
+                None
+            }
+            // Large: read on the runner, so the frame is not held up; the
+            // request waits as pending, so no fetch starts meanwhile.
+            Some(_) => {
+                cache.pending.push((key.clone(), range));
+                Some(SeedJob {
+                    catalog: Arc::clone(self),
+                    key: key.clone(),
+                    range,
+                    tag,
+                    generation: cache.generation,
+                    done: false,
+                })
+            }
         }
     }
 
@@ -550,6 +567,63 @@ impl Catalog {
             cache.store(tag, key, range, found);
         }
         (self.notify)();
+    }
+}
+
+/// A slot from what the disk kept.
+fn seeded(tag: ReadTag, key: Key, range: TimeRange, at: Instant, k: Kept<AiringFetch>) -> Slot {
+    Slot {
+        tag,
+        key,
+        range,
+        at,
+        found: Found::Episodes {
+            episodes: Arc::new(k.value.episodes),
+            complete: k.value.complete,
+            fresh_until: k.fresh_until,
+        },
+    }
+}
+
+/// A large kept schedule read off the UI thread. Dropped unrun, it still
+/// lets the request go, so a fetch can start.
+struct SeedJob {
+    catalog: Arc<Catalog>,
+    key: Key,
+    range: TimeRange,
+    tag: ReadTag,
+    generation: u64,
+    done: bool,
+}
+
+impl SeedJob {
+    fn run(mut self) {
+        let kept = self.catalog.peek_airing(&self.key.scope(), self.range);
+        self.finish(kept);
+        self.done = true;
+        (self.catalog.notify)();
+    }
+
+    fn finish(&self, kept: Option<Kept<AiringFetch>>) {
+        let mut cache = lock(&self.catalog.airing);
+        if cache.generation != self.generation {
+            return;
+        }
+        cache
+            .pending
+            .retain(|(k, r)| !(*k == self.key && *r == self.range));
+        if let Some(k) = kept {
+            let slot = seeded(self.tag, self.key.clone(), self.range, Instant::now(), k);
+            cache.slots.push(slot);
+        }
+    }
+}
+
+impl Drop for SeedJob {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish(None);
+        }
     }
 }
 
