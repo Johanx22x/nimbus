@@ -630,6 +630,9 @@ schedule-premieres = Estrenos
 schedule-premieres-all = Series nuevas que empiezan esta semana
 schedule-premieres-mine = Estrenos de tus listas
 schedule-premiere-at = Estreno · { $day } { $time }
+schedule-premiere-add = ＋ Añadir a Pendiente
+schedule-premiere-adding = Añadiendo…
+schedule-premiere-in = ✓ En { $status }
 schedule-episodes = { $count ->
     [one] 1 episodio
    *[other] { $count } episodios

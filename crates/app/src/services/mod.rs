@@ -27,7 +27,7 @@ pub mod upstream;
 pub mod worker;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
@@ -163,6 +163,8 @@ pub struct Services {
     /// Adds that did not happen, and why, until the work is added again
     /// or the session ends.
     add_failed: BTreeMap<WorkKey, AddFailure>,
+    /// Works whose page is being read before they are added.
+    add_reads: BTreeSet<WorkKey>,
 }
 
 /// Why a work could not be added to the lists, or why it was taken off
@@ -245,6 +247,7 @@ impl Services {
             session: SharedSession::default(),
             adding: BTreeMap::new(),
             add_failed: BTreeMap::new(),
+            add_reads: BTreeSet::new(),
         }
     }
 
@@ -781,21 +784,116 @@ impl Services {
     ///
     /// [`AddBlocked`].
     pub fn can_add(&self, media: &tracker::Media) -> Result<UserId, AddBlocked> {
-        if self.sync.is_none() {
-            return Err(AddBlocked::Unavailable);
-        }
-        let Some(session) = self.session.get(std::time::SystemTime::now()) else {
-            return Err(match self.status.session {
-                session::SessionState::Unverified | session::SessionState::Unknown => {
-                    AddBlocked::Unconfirmed
-                }
-                _ => AddBlocked::SignedOut,
-            });
-        };
+        let session = self.add_session()?;
         if media.is_adult != Some(false) && session.viewer.display_adult != Some(true) {
             return Err(AddBlocked::Hidden);
         }
         Ok(session.viewer.id)
+    }
+
+    /// Whether adds may be offered at all now, before the work is known:
+    /// a sync worker and an open session.
+    ///
+    /// # Errors
+    ///
+    /// [`AddBlocked`], never [`AddBlocked::Hidden`].
+    pub fn can_offer_add(&self) -> Result<UserId, AddBlocked> {
+        self.add_session().map(|s| s.viewer.id)
+    }
+
+    fn add_session(&self) -> Result<session::Session, AddBlocked> {
+        if self.sync.is_none() {
+            return Err(AddBlocked::Unavailable);
+        }
+        self.session
+            .get(std::time::SystemTime::now())
+            .ok_or(match self.status.session {
+                session::SessionState::Unverified | session::SessionState::Unknown => {
+                    AddBlocked::Unconfirmed
+                }
+                _ => AddBlocked::SignedOut,
+            })
+    }
+
+    /// Whether the work's page is being read for an add
+    /// ([`Services::add_by_key`]).
+    #[must_use]
+    pub fn add_reading(&self, key: WorkKey) -> bool {
+        self.add_reads.contains(&key)
+    }
+
+    /// Adds the work `key` with `status`, for a screen that knows only
+    /// the work's key, such as the Schedule: its page is read first
+    /// through the catalogue, for its record and whether it is safe for
+    /// the account, and then it is added as [`Services::add_to_list`]
+    /// does, under the rules of [`Services::can_add`]. Nothing is
+    /// guessed: a work the read cannot vouch for is not added, and
+    /// [`Services::add_failure`] says why. A work already in the lists is
+    /// left as it is.
+    pub fn add_by_key(
+        &mut self,
+        key: WorkKey,
+        status: tracker::ListStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.add_reads.contains(&key) || self.adding.contains_key(&key) {
+            return;
+        }
+        if self.listed(key).is_some() || self.can_offer_add().is_err() {
+            return;
+        }
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        self.add_failed.remove(&key);
+        self.add_reads.insert(key);
+        let (tx, rx) = async_channel::bounded(1);
+        let reader = Arc::clone(&catalog);
+        catalog.run(Box::new(move || {
+            let _ = tx.send_blocking(reader.details(key));
+        }));
+        cx.spawn(async move |this, cx| {
+            let read = rx.recv().await;
+            let _ = this.update(cx, |s, cx| {
+                s.add_reads.remove(&key);
+                match read {
+                    Ok(Ok(d)) if d.list_entry.is_some() => {}
+                    Ok(Ok(d)) => match s.can_add(&d.card.media) {
+                        Ok(owner) => s.add_to_list(
+                            &ListAdd {
+                                media: d.card.media.clone(),
+                                status,
+                                cover: covers::best(&d.card.cover),
+                                banner: d.banner.clone(),
+                                owner,
+                            },
+                            cx,
+                        ),
+                        Err(AddBlocked::Hidden) => {
+                            s.add_failed.insert(key, AddFailure::Hidden);
+                        }
+                        Err(_) => {
+                            s.add_failed.insert(key, AddFailure::SignedOut);
+                        }
+                    },
+                    Ok(Err(tracker::Error::AdultHidden)) => {
+                        s.add_failed.insert(key, AddFailure::Hidden);
+                    }
+                    Ok(Err(e)) => {
+                        tracing::info!("cannot read a work to add it: {e}");
+                        s.add_failed.insert(key, AddFailure::Failed);
+                    }
+                    Err(_) => {
+                        s.add_failed.insert(key, AddFailure::Failed);
+                    }
+                }
+                cx.emit(Changed::Library);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.emit(Changed::Library);
+        cx.notify();
     }
 
     /// Why the last add of a work did not happen, if it did not.

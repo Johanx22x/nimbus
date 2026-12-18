@@ -628,6 +628,9 @@ schedule-premieres = Premieres
 schedule-premieres-all = New series starting this week
 schedule-premieres-mine = Premieres on your lists
 schedule-premiere-at = Premiere · { $day } { $time }
+schedule-premiere-add = ＋ Add to Planning
+schedule-premiere-adding = Adding…
+schedule-premiere-in = ✓ In { $status }
 schedule-episodes = { $count ->
     [one] 1 episode
    *[other] { $count } episodes
