@@ -755,7 +755,7 @@ fn the_planned_panel_holds_the_text_as_it_wraps(cx: &mut TestAppContext) {
             settle_in(cx);
             panel_holds_its_content(w, cx);
             // At its narrowest the note wraps: the check is not idle.
-            if w == 880.0 {
+            if w < 900.0 {
                 let note = cx.debug_bounds("discover-advanced-note").unwrap();
                 let line = cx.update(|_, cx| {
                     let t = Theme::get(cx);
