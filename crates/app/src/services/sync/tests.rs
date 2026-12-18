@@ -1548,3 +1548,247 @@ fn a_sign_out_whose_note_cannot_be_written_still_closes_the_session() {
     assert_eq!(e.signed_in_account().get(), Signed::Nobody);
     assert!(!session_open(&f, &e));
 }
+
+/// "Lantern Atlas" linked at 1, read to 3 here, and reset to 0 on the
+/// tracker meanwhile (ADR 0016): both changed the progress, one down.
+fn reset_while_reading(f: &Fixture, e: &mut Engine) {
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Repeating,
+        0,
+    ));
+}
+
+fn atlas(f: &Fixture) -> WorkId {
+    f.store
+        .works(None)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.title == "Lantern Atlas")
+        .unwrap()
+        .id
+}
+
+#[test]
+fn a_reset_on_the_tracker_against_reading_here_waits_for_the_user() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    let report = e.cycle(now());
+    e.cycle(now());
+    assert_eq!(update_counts(&f), Vec::<u32>::new(), "nothing was sent");
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(c[0].work, atlas(&f));
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (3, 0));
+    assert_eq!(c[0].base.progress, 1);
+    assert!(
+        c[0].progress && !c[0].status,
+        "the status followed the tracker"
+    );
+    assert!(c[0].device.changed_at.is_some());
+    // Held, not dropped.
+    assert_eq!(report.status.pending, 1);
+    // The link keeps the base the conflict was found against.
+    let link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_progress, Some(1));
+}
+
+#[test]
+fn a_waiting_conflict_outlives_a_restart() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    e.cycle(now());
+    drop(e);
+    // A new run, before any pass or any call to the tracker.
+    let calls = f.fake.calls();
+    let e = engine(&f, true);
+    assert_eq!(e.current_status().conflicts.len(), 1);
+    assert_eq!(f.fake.calls(), calls);
+}
+
+#[test]
+fn keeping_this_device_sends_its_progress() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    e.cycle(now());
+    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [3]);
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    assert_eq!(f.fake.entries(MediaKind::Manga)[0].progress.count, 3);
+}
+
+#[test]
+fn keeping_the_tracker_drops_the_held_change() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    e.cycle(now());
+    assert!(e.resolve_conflict(atlas(&f), Keep::Tracker, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), Vec::<u32>::new());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    let link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_progress, Some(0));
+    assert!(
+        !e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap(),
+        "nothing left to settle"
+    );
+}
+
+#[test]
+fn two_statuses_chosen_on_both_sides_wait_for_the_user() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    f.store
+        .outbox_enqueue(
+            atlas(&f),
+            e.key(),
+            ProgressUpdate {
+                chapters: 1,
+                volumes: None,
+                status: Some(domain::tracker::ListStatus::Paused),
+            },
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Dropped,
+        1,
+    ));
+    let report = e.cycle(now());
+    assert_eq!(f.fake.writes(), Vec::<FakeWrite>::new());
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1);
+    assert!(c[0].status && !c[0].progress);
+    assert_eq!(
+        (c[0].device.status, c[0].tracker.status),
+        (
+            domain::tracker::ListStatus::Paused,
+            domain::tracker::ListStatus::Dropped
+        )
+    );
+}
+
+#[test]
+fn progress_raised_on_both_sides_goes_up_without_asking() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(4)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        2,
+    ));
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(update_counts(&f), [4]);
+}
+
+#[test]
+fn another_accounts_conflicts_are_never_shown_or_settled() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    assert_eq!(e.cycle(now()).status.conflicts.len(), 1);
+    e.sign_out();
+    assert_eq!(e.current_status().conflicts, [], "nobody is signed in");
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    sign_in(&f, &mut e);
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    assert!(!e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
+    // The first account back finds it waiting.
+    e.sign_out();
+    f.fake.switch_account(viewer(OWNER, "example-reader"));
+    sign_in(&f, &mut e);
+    assert_eq!(e.current_status().conflicts.len(), 1);
+}
+
+/// One pass keeps the lists: a later run shows them before it asks the
+/// tracker anything (ADR 0016).
+#[test]
+fn a_new_run_shows_the_lists_last_seen_without_calling_the_tracker() {
+    let f = fixture();
+    let mut cover = fake::entry(MediaKind::Anime, 12, "Kite Season", ListStatus::Current, 3);
+    cover.cover = tracker::ImageUrl::parse(
+        &format!("https://{}/cover/12.jpg", fake::IMAGE_HOST),
+        &[fake::IMAGE_HOST],
+    );
+    f.fake.put_entry(cover.clone());
+    engine(&f, true).cycle(now());
+    let calls = f.fake.calls();
+    let mut e = engine(&f, true);
+    let lists = e.warm_start().expect("the lists last seen");
+    assert_eq!(f.fake.calls(), calls, "no call to the tracker");
+    assert_eq!(lists.owner, Some(OWNER));
+    assert_eq!(lists.entries.len(), 3);
+    let kite = lists
+        .entries
+        .iter()
+        .find(|x| x.media.id == RemoteId(12))
+        .expect("the tracker-only work");
+    assert_eq!(kite.cover, cover.cover);
+    assert_eq!(lists.custom_lists[&MediaKind::Manga], ["Weekend reads"]);
+    // The pass replaces them, and keeps the session.
+    let report = e.cycle(now());
+    assert!(report.remote.is_some());
+    assert_eq!(e.take_ended(), None);
+}
+
+#[test]
+fn signing_out_forgets_the_lists_last_seen() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    assert!(engine(&f, true).warm_start().is_none());
+}
+
+#[test]
+fn another_account_never_starts_with_the_last_ones_lists() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    switch_to_the_second_account(&f, &mut e);
+    assert!(
+        engine(&f, true).warm_start().is_none(),
+        "the first account's lists went with the switch"
+    );
+    e.cycle(now());
+    let lists = engine(&f, true).warm_start().unwrap();
+    assert_eq!(lists.owner, Some(OTHER));
+    assert_eq!(lists.entries.len(), 1);
+}
+
+#[test]
+fn lists_shown_at_start_go_when_no_session_opens() {
+    let f = fixture();
+    engine(&f, true).cycle(now());
+    // The token is gone from the secret store.
+    let mut e = engine(&f, false);
+    assert!(e.warm_start().is_some());
+    e.cycle(now());
+    assert_eq!(e.take_ended().map(|x| x.account_gone), Some(true));
+}

@@ -29,6 +29,9 @@ use crate::{
     UserId, Viewer, WorkFacts, same_list_name, valid_list_name,
 };
 
+/// The host the fake's image addresses are on.
+pub const IMAGE_HOST: &str = "img.example.test";
+
 /// A write the fake accepted, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FakeWrite {
@@ -464,6 +467,10 @@ impl Tracker for FakeTracker {
             custom_lists: true,
             remove_entries: false,
         }
+    }
+
+    fn image_hosts(&self) -> &'static [&'static str] {
+        &[IMAGE_HOST]
     }
 
     fn entry(

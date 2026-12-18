@@ -172,6 +172,7 @@ fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
                 last_error: Some("the tracker is busy".into()),
                 sign_out_pending: false,
                 held: 0,
+                conflicts: Vec::new(),
             }),
             cx,
         );

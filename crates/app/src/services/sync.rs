@@ -35,6 +35,7 @@ use std::{
 };
 
 use domain::{
+    conflict::{ConflictBase, ConflictSide, Keep, SyncConflict},
     ids::{ChapterId, WorkId},
     library,
     outbox::ProgressUpdate,
@@ -49,13 +50,13 @@ use tracker::{
     UserId, Viewer,
     editor::{Applied, ListEditor},
     secret::{StoreError, StoreStatus, Unavailable},
-    sync::{self as plan_sync, Input, Limits, LocalEntry, OutboxChange, WorkKey},
+    sync::{self as plan_sync, Base, Conflict, Input, Limits, LocalEntry, OutboxChange, WorkKey},
     token::Expiry,
 };
 
 use super::{
     activity::Reach,
-    convert,
+    convert, last_lists,
     model::RemoteSnapshot,
     session::{
         self, Opened, Session, SessionState, SharedSession, Signed, SignedInAccount, TokenSource,
@@ -88,6 +89,10 @@ pub struct SyncStatus {
     /// sync state now: kept, and sent only once that account signs in
     /// again (ADR 0007).
     pub held: usize,
+    /// Works both this device and the tracker changed in ways only the
+    /// user can settle (ADR 0016), by work. Their changes are held until
+    /// then. Only the signed-in account's.
+    pub conflicts: Vec<SyncConflict>,
 }
 
 /// What one pass did.
@@ -248,6 +253,9 @@ pub struct Engine {
     ended: Option<Ended>,
     /// Who is signed in, for the progress writes off this thread.
     signed: SignedInAccount,
+    /// The lists last kept were sent to the screens at start, before any
+    /// session opened: if none opens, they must go.
+    warm: bool,
 }
 
 /// How a sign-in was kept.
@@ -422,7 +430,60 @@ impl Engine {
                 }
                 signed
             },
+            warm: false,
         }
+    }
+
+    /// The lists the last pass kept, for the screens to show at start
+    /// before the tracker answers (ADR 0016). Only while an account is
+    /// on record as signed in, and only that account's: never another's.
+    /// The first pass replaces them, or drops them if no session opens.
+    pub fn warm_start(&mut self) -> Option<Arc<RemoteSnapshot>> {
+        if !matches!(self.signed.get(), Signed::OnRecord | Signed::Account(_)) || self.signed_out {
+            return None;
+        }
+        let lists = self.last_lists()?;
+        self.remote = lists;
+        self.warm = true;
+        Some(Arc::new(self.remote.clone()))
+    }
+
+    /// The lists kept for the owner on record, decoded.
+    fn last_lists(&self) -> Option<RemoteSnapshot> {
+        let (owner, text) = self
+            .store
+            .remote_lists(&self.key)
+            .inspect_err(|e| tracing::warn!("cannot read the lists last seen: {e}"))
+            .ok()??;
+        let user = UserId(owner.as_str().parse().ok()?);
+        Some(last_lists::decode(&text, user, self.tracker.image_hosts()))
+    }
+
+    /// The lists shown at start belonged to a session that did not open.
+    fn drop_warm(&mut self, account_gone: bool) {
+        if self.warm {
+            self.end(account_gone);
+        }
+    }
+
+    /// Settles the conflict of `work` as the user chose (ADR 0016). Only
+    /// the signed-in account's conflicts can be settled. Returns whether
+    /// there was one.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub fn resolve_conflict(
+        &self,
+        work: WorkId,
+        keep: Keep,
+        now: SystemTime,
+    ) -> storage::Result<bool> {
+        if !matches!(self.signed.get(), Signed::OnRecord | Signed::Account(_)) {
+            return Ok(false);
+        }
+        self.store
+            .resolve_sync_conflict(&self.key, work, keep, Timestamp::from_system_time(now))
     }
 
     /// Who is signed in, as the progress writes read it.
@@ -447,6 +508,7 @@ impl Engine {
         // too, in defence, so nothing built from it later (a list edit's
         // answer) can bring the old account's lists back.
         self.remote = RemoteSnapshot::default();
+        self.warm = false;
         let ended = Ended {
             account_gone,
             adult,
@@ -596,6 +658,10 @@ impl Engine {
         if let Err(e) = self.store.clear_link_state(&self.key) {
             tracing::warn!("cannot forget the signed-out account's list state: {e}");
         }
+        if let Err(e) = self.store.clear_remote_lists(&self.key) {
+            tracing::warn!("cannot forget the signed-out account's lists: {e}");
+        }
+        self.warm = false;
         match removed {
             Ok(()) => {
                 self.note_sign_out(false);
@@ -656,6 +722,11 @@ impl Engine {
             last_error,
             sign_out_pending: self.delete_pending,
             held: self.store.outbox_held(&self.key).unwrap_or_default(),
+            conflicts: if matches!(self.signed.get(), Signed::OnRecord | Signed::Account(_)) {
+                self.store.sync_conflicts(&self.key).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -723,11 +794,13 @@ impl Engine {
             }
             self.state = SessionState::SignedOut;
             self.signed.set(Signed::Nobody);
+            self.drop_warm(true);
             return Err(Box::new(self.signed_out_report(None, None)));
         }
         let Some(token) = self.tokens.load() else {
             self.state = SessionState::SignedOut;
             self.close_session();
+            self.drop_warm(true);
             return Err(Box::new(self.signed_out_report(None, None)));
         };
         let token_digest = digest(&token);
@@ -753,6 +826,7 @@ impl Engine {
                     avatar: s.viewer.avatar.clone(),
                 };
                 self.refused = None;
+                self.warm = false;
                 self.set_session(Some(s.clone()));
                 Ok(s)
             }
@@ -764,6 +838,7 @@ impl Engine {
                 // closed: either way nobody is signed in now.
                 if state == SessionState::Expired {
                     self.close_session();
+                    self.drop_warm(false);
                 }
                 let retry_in = err.as_ref().filter(|e| e.is_transient()).map(retry_after);
                 let reach = err.as_ref().map_or(Reach::NotTried, Reach::of_error);
@@ -923,10 +998,50 @@ impl Engine {
             .iter()
             .filter_map(|(w, l)| Some((*w, work_key(w, l)?)))
             .collect();
+        // What the last sync saw, field by field (ADR 0016): a work waiting
+        // for the user keeps the base its conflict was found against; else
+        // the lists the last pass kept; else what the link mirrors.
+        let waiting: BTreeMap<WorkId, SyncConflict> = store
+            .sync_conflicts(key)?
+            .into_iter()
+            .map(|c| (c.work, c))
+            .collect();
+        let seen: BTreeMap<WorkKey, Base> = self.last_lists().map_or_default(|l| {
+            l.entries
+                .iter()
+                .map(|e| {
+                    (
+                        WorkKey {
+                            kind: e.media.kind,
+                            id: e.media.id,
+                        },
+                        Base {
+                            count: e.progress.count,
+                            status: e.status,
+                        },
+                    )
+                })
+                .collect()
+        });
         let mut local = Vec::new();
         for (work, wk) in &by_work {
             let link = &links[work];
             let read = counted_read(store, *work, owner.as_ref(), None)?;
+            let mirrored = link
+                .status
+                .zip(link.remote_progress)
+                .map(|(status, count)| Base {
+                    count,
+                    status: convert::to_remote_status(status),
+                });
+            let base = waiting
+                .get(work)
+                .map(|c| Base {
+                    count: c.base.progress,
+                    status: convert::to_remote_status(c.base.status),
+                })
+                .or_else(|| seen.get(wk).copied())
+                .or(mirrored);
             local.push(LocalEntry {
                 key: *wk,
                 progress: Progress {
@@ -935,6 +1050,7 @@ impl Engine {
                 },
                 status: link.status.map(convert::to_remote_status),
                 status_changed_at: link.synced_at.map(convert::to_system_time),
+                base,
             });
         }
 
@@ -987,6 +1103,7 @@ impl Engine {
         // stops the batch, and those rows wait without counting a try.
         let mut stopped_by = None;
         let mut refusal = None;
+        let mut conflicts: Vec<Conflict> = plan.conflicts.clone();
         let sendable = plan
             .push
             .iter()
@@ -1004,6 +1121,7 @@ impl Engine {
             for entry in sent.updated {
                 remote.upsert(entry);
             }
+            conflicts.extend(sent.conflicts);
             match sent.stopped_by {
                 None => {}
                 Some(e) if e.needs_login() || e.is_transient() => {
@@ -1020,6 +1138,17 @@ impl Engine {
             }
         }
 
+        // Works waiting for the user, kept for the next start and the
+        // indicator. Their links keep the base they were found against.
+        let held: Vec<SyncConflict> = by_work
+            .iter()
+            .filter_map(|(work, wk)| {
+                let c = conflicts.iter().find(|c| c.key == *wk)?;
+                Some(domain_conflict(*work, c))
+            })
+            .collect();
+        store.set_sync_conflicts(key, &account, held.clone())?;
+
         // Mirror the tracker's state into the links of linked works.
         let entries: BTreeMap<WorkKey, &ListEntry> = remote
             .entries
@@ -1035,6 +1164,9 @@ impl Engine {
             })
             .collect();
         for (work, wk) in &by_work {
+            if held.iter().any(|c| c.work == *work) {
+                continue;
+            }
             if let Some(entry) = entries.get(wk) {
                 let fresh = link_from(*work, key, entry, now);
                 if !same_state(&fresh, &links[work]) {
@@ -1044,6 +1176,16 @@ impl Engine {
             }
         }
 
+        // The lists as they are now: shown at the next start before the
+        // tracker answers, and the next pass's base.
+        if let Err(e) = store.set_remote_lists(
+            key,
+            &account,
+            last_lists::encode(&remote),
+            Timestamp::from_system_time(now),
+        ) {
+            tracing::warn!("cannot keep the lists for the next start: {e}");
+        }
         self.remote = remote;
         let reach = stopped_by.as_ref().map_or(Reach::Answered, Reach::of_error);
         let (error, retry_in) = match stopped_by {
@@ -1286,6 +1428,26 @@ fn update_for(
             status: None,
         },
     }))
+}
+
+/// The domain's record of a conflict the planner found for `work`.
+fn domain_conflict(work: WorkId, c: &Conflict) -> SyncConflict {
+    let side = |s: &plan_sync::Side| ConflictSide {
+        progress: s.count,
+        status: convert::to_domain_status(s.status),
+        changed_at: s.changed_at.map(Timestamp::from_system_time),
+    };
+    SyncConflict {
+        work,
+        base: ConflictBase {
+            progress: c.base.count,
+            status: convert::to_domain_status(c.base.status),
+        },
+        device: side(&c.local),
+        tracker: side(&c.remote),
+        progress: c.progress,
+        status: c.status,
+    }
 }
 
 /// How long to wait after a failure that may pass.

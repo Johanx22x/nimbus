@@ -66,6 +66,8 @@ pub enum Command {
     ),
     /// Remove the token and end the session.
     SignOut(Sender<super::sync::SignOut>),
+    /// Settle a sync conflict as the user chose (ADR 0016).
+    ResolveConflict(domain::ids::WorkId, domain::conflict::Keep),
 }
 
 /// What the workers tell the UI.
@@ -152,6 +154,7 @@ pub fn spawn_sync(
     thread::Builder::new()
         .name("sync-worker".into())
         .spawn(move || {
+            warm_start(&mut engine, &events);
             let mut schedule = Schedule::default();
             schedule.now(Instant::now());
             loop {
@@ -219,6 +222,15 @@ fn handle(
             let _ = events.send_blocking(Event::Status(engine.current_status()));
             let _ = reply.send_blocking(signed_in);
         }
+        Command::ResolveConflict(work, keep) => {
+            match engine.resolve_conflict(work, keep, SystemTime::now()) {
+                // This device's values go out with the next pass.
+                Ok(true) => schedule.now(now),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("cannot settle the conflict: {e}"),
+            }
+            let _ = events.send_blocking(Event::Status(engine.current_status()));
+        }
         Command::SignOut(reply) => {
             let removed = engine.sign_out();
             send_ended(engine, events);
@@ -228,6 +240,15 @@ fn handle(
     }
     // A list edit can find the token refused.
     send_ended(engine, events);
+}
+
+/// Shows the lists the last pass kept, and what waits for the user,
+/// before the first pass: the screens need not wait for the tracker.
+fn warm_start(engine: &mut Engine, events: &Sender<Event>) {
+    if let Some(lists) = engine.warm_start() {
+        let _ = events.send_blocking(Event::Remote(lists));
+    }
+    let _ = events.send_blocking(Event::Status(engine.current_status()));
 }
 
 /// Tells the screens a session ended, if one did: its lists go first,
@@ -626,10 +647,11 @@ pub(crate) struct Inline {
 #[cfg(test)]
 impl Inline {
     pub(crate) fn new(
-        engine: Engine,
+        mut engine: Engine,
         commands: mpsc::Receiver<Command>,
         events: Sender<Event>,
     ) -> Self {
+        warm_start(&mut engine, &events);
         Self {
             engine,
             commands,

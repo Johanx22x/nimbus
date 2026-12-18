@@ -824,6 +824,10 @@ impl Tracker for Client {
         }
     }
 
+    fn image_hosts(&self) -> &'static [&'static str] {
+        catalog::IMAGE_HOSTS
+    }
+
     fn entry(
         &self,
         token: &AccessToken,

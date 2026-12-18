@@ -976,6 +976,7 @@ mod tests {
             last_error: None,
             sign_out_pending: false,
             held: 0,
+            conflicts: Vec::new(),
         })
     }
 
