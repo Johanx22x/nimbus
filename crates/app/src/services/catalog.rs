@@ -709,10 +709,16 @@ impl Catalog {
                 },
             )
         };
-        // A text search is always the tracker's answer now: never read
-        // from the disk nor written to it.
-        if filters.search.is_some() {
-            let (result, tag) = self.read(ReadKind::Search, read);
+        // A text search is always the tracker's answer now, and a list
+        // narrowed to the user's lists (or away from them) says what is
+        // in them: neither is read from the disk nor written to it.
+        if filters.search.is_some() || filters.on_list.is_some() {
+            let counted = if filters.search.is_some() {
+                ReadKind::Search
+            } else {
+                ReadKind::DiscoverList
+            };
+            let (result, tag) = self.read(counted, read);
             if let Ok(found) = &result {
                 self.expire_changed(&found.items, tag);
             }
@@ -733,7 +739,7 @@ impl Catalog {
         filters: &DiscoverFilters,
         page: PageRequest,
     ) -> Option<Kept<ResultPage<MediaCard>>> {
-        if filters.search.is_some() {
+        if filters.search.is_some() || filters.on_list.is_some() {
             return None;
         }
         self.peek(&browse_key(kind, list, filters, page))
@@ -976,11 +982,36 @@ pub(super) fn browse_key(
     } else {
         ReadKind::DiscoverList
     };
-    CacheKey::new(read)
+    // Up to two thousand ids (a studio's works) would make a key of
+    // kilobytes: they go in as a digest of the set.
+    let mut filters = filters.clone();
+    let ids = filters.ids.take();
+    let key = CacheKey::new(read)
         .var("kind", &kind)
         .var("list", &list)
-        .var("filters", filters)
-        .var("page", &page)
+        .var("filters", &filters)
+        .var("page", &page);
+    match ids {
+        Some(ids) => key.var("ids", &ids_digest(&ids)),
+        None => key,
+    }
+}
+
+/// A digest of a set of work ids: the same for the same set in any order.
+fn ids_digest(ids: &[RemoteId]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let set: std::collections::BTreeSet<u64> = ids.iter().map(|id| id.0).collect();
+    let mut hash = Sha256::new();
+    for id in set {
+        hash.update(id.to_be_bytes());
+    }
+    hash.finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 fn airing_key(scope: &AiringScope, range: TimeRange) -> CacheKey {

@@ -211,8 +211,11 @@ pub struct CacheKey {
     vars: BTreeMap<&'static str, serde_json::Value>,
 }
 
-/// The version of the key format, written into every key.
-pub const KEY_FORMAT: u32 = 2;
+/// The version of the key format, written into every key. Bumped when a
+/// kept type or a key's meaning changes (3: a work's studios carry their
+/// ids, seasons are calendar quarters, and a list of ids goes in as a
+/// digest), so answers kept before are never read as current.
+pub const KEY_FORMAT: u32 = 3;
 
 /// `value` as JSON text with the keys of every object in byte order and
 /// no spaces: one text for one value.
@@ -731,7 +734,7 @@ mod tests {
         assert_eq!(
             key.canonical(t),
             concat!(
-                r#"{"adult":"exclude","format":2,"kind":"discover_list","#,
+                r#"{"adult":"exclude","format":3,"kind":"discover_list","#,
                 r#""vars":{"genres":["Comedy","Drama"],"kind":"anime","#,
                 r#""page":{"page":1,"per_page":20}},"viewer":7}"#
             )
@@ -740,12 +743,12 @@ mod tests {
         let anonymous = CacheKey::new(ReadKind::Genres).canonical(tag(None, AdultContent::Include));
         assert_eq!(
             anonymous,
-            r#"{"adult":"include","format":2,"kind":"genres","vars":{},"viewer":null}"#
+            r#"{"adult":"include","format":3,"kind":"genres","vars":{},"viewer":null}"#
         );
     }
 
     const GOLDEN_STORED: &str =
-        "discover_list:64b015dd8fe340f6d10b0a1c1a5f3a7c1a17516602f76fce37bc74928d61150c";
+        "discover_list:78f5787602380013c76fd8433b6e6e37709a8b41d0da73e96efeff33364cd8ed";
 
     #[test]
     fn canonical_json_sorts_nested_keys() {

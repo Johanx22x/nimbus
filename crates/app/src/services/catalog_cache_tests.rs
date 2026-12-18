@@ -828,3 +828,50 @@ fn the_screens_are_woken_for_an_episode_twelve_hours_on_but_not_later() {
     }
     assert_eq!(lock(&asked).len(), 1, "a second past it waits");
 }
+
+#[test]
+fn a_list_of_ids_goes_into_the_key_as_a_digest_of_the_set() {
+    use tracker::RemoteId;
+    let key = |ids: Option<Vec<u64>>| {
+        let filters = DiscoverFilters {
+            ids: ids.map(|ids| ids.into_iter().map(RemoteId).collect()),
+            ..DiscoverFilters::default()
+        };
+        super::catalog::browse_key(
+            Some(MediaKind::Anime),
+            DiscoverList::Browse,
+            &filters,
+            PageRequest::first(20),
+        )
+        .canonical(super::catalog::ReadTag::anonymous())
+    };
+    let many: Vec<u64> = (1..=2000).collect();
+    let mut shuffled = many.clone();
+    shuffled.reverse();
+    let long = key(Some(many.clone()));
+    assert!(long.len() < 1000, "{} bytes", long.len());
+    assert_eq!(long, key(Some(shuffled)), "the same set, any order");
+    assert_ne!(long, key(Some(many[1..].to_vec())), "another set");
+    assert_ne!(key(Some(Vec::new())), key(None), "none is not no filter");
+}
+
+#[test]
+fn a_list_narrowed_by_the_users_lists_is_never_kept() {
+    let (fake, _, dir, clock) = fixture();
+    let (c, _) = run(&fake, dir.path(), &clock, Some(session_of(7, Some(true))));
+    let filters = DiscoverFilters {
+        on_list: Some(false),
+        ..DiscoverFilters::default()
+    };
+    let page = PageRequest::first(20);
+    for _ in 0..2 {
+        c.browse(MediaKind::Anime, DiscoverList::Browse, &filters, page)
+            .0
+            .unwrap();
+    }
+    assert_eq!(c.requests().total(), 2, "the tracker each time");
+    assert!(
+        c.peek_browse(Some(MediaKind::Anime), DiscoverList::Browse, &filters, page)
+            .is_none()
+    );
+}
