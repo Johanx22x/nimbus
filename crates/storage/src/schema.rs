@@ -153,7 +153,8 @@ UPDATE chapter_progress SET completed_at = updated_at WHERE completed = 1;
 /// entry: it carries the status to create it with, and is dropped
 /// without a write when the tracker already has an entry. SQLite cannot
 /// relax a `NOT NULL` column, so the table is rebuilt with its rows,
-/// ids and queue order kept.
+/// ids and queue order kept, and with its id sequence: an id is never
+/// reused, even one whose row is gone.
 const V4: &str = r"
 CREATE TABLE outbox_v4 (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -179,8 +180,15 @@ INSERT INTO outbox_v4
     SELECT id, work_id, tracker, chapters, volumes, status, enqueued_at, attempts, last_error,
            owner
     FROM outbox;
+CREATE TEMP TABLE outbox_seq AS
+    SELECT coalesce((SELECT max(seq) FROM sqlite_sequence WHERE name = 'outbox'), 0) AS seq;
 DROP TABLE outbox;
 ALTER TABLE outbox_v4 RENAME TO outbox;
+DELETE FROM sqlite_sequence WHERE name = 'outbox';
+INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'outbox', max((SELECT seq FROM temp.outbox_seq),
+                         coalesce((SELECT max(id) FROM outbox), 0));
+DROP TABLE temp.outbox_seq;
 CREATE INDEX outbox_target ON outbox (tracker, work_id);
 CREATE INDEX outbox_remote ON outbox (tracker, remote_kind, remote_id);
 CREATE INDEX outbox_owner ON outbox (tracker, owner);
@@ -284,6 +292,32 @@ mod tests {
 
     #[test]
     fn a_version_3_database_keeps_its_queue_and_takes_remote_works() {
+        // Also: an empty queue keeps its sequence.
+        let mut empty = rusqlite::Connection::open_in_memory().unwrap();
+        Migrations::from_slice(&LIST[..3])
+            .to_latest(&mut empty)
+            .unwrap();
+        empty
+            .execute_batch(
+                "INSERT INTO folders (id, path) VALUES (1, x'2f');
+                 INSERT INTO works (id, folder_id, kind, title, path)
+                     VALUES (1, 1, 'manga', 'W', x'57');
+                 INSERT INTO outbox (id, work_id, tracker, chapters, enqueued_at)
+                     VALUES (9, 1, 't', 1, 1);
+                 DELETE FROM outbox;",
+            )
+            .unwrap();
+        MIGRATIONS.to_latest(&mut empty).unwrap();
+        let id: i64 = empty
+            .query_row(
+                "INSERT INTO outbox (work_id, tracker, chapters, enqueued_at)
+                 VALUES (1, 't', 1, 1) RETURNING id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(id, 10);
+
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         Migrations::from_slice(&LIST[..3])
@@ -294,7 +328,9 @@ mod tests {
              INSERT INTO works (id, folder_id, kind, title, path)
                  VALUES (1, 1, 'manga', 'W', x'57');
              INSERT INTO outbox (id, work_id, tracker, chapters, enqueued_at, attempts, owner)
-                 VALUES (7, 1, 't', 3, 40, 2, 'a');",
+                 VALUES (7, 1, 't', 3, 40, 2, 'a'),
+                        (20, 1, 't', 4, 41, 0, 'a');
+             DELETE FROM outbox WHERE id = 20;",
         )
         .unwrap();
         MIGRATIONS.to_latest(&mut conn).unwrap();
@@ -316,7 +352,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(next > 7);
+        assert_eq!(
+            next, 21,
+            "the last id given out was 20, even with its row gone"
+        );
         let bad = [
             // Both a local and a remote work.
             "INSERT INTO outbox (work_id, remote_kind, remote_id, tracker, chapters, enqueued_at)
