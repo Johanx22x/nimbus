@@ -265,6 +265,7 @@ pub fn entry(kind: MediaKind, id: u64, title: &str, status: ListStatus, count: u
         hidden_from_status_lists: false,
         details: EntryDetails::default(),
         cover: None,
+        cover_color: None,
         banner: None,
     }
 }

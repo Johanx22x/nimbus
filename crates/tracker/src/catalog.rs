@@ -587,6 +587,7 @@ mod tests {
             hidden_from_status_lists: false,
             details: crate::EntryDetails::default(),
             cover: None,
+            cover_color: None,
             banner: None,
         };
         let entries = [
