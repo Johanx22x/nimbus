@@ -19,6 +19,52 @@ use crate::schema;
 /// File name of the database inside the data directory.
 const FILE_NAME: &str = "library.sqlite3";
 
+/// The database holds the account's lists, notes aside, and reading
+/// history: only its owner may read it, its folder included.
+const DIR_MODE: u32 = 0o700;
+/// See [`DIR_MODE`].
+const FILE_MODE: u32 = 0o600;
+
+/// Sets `path` to `mode`, if it exists.
+fn tighten(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r.map_err(|source| Error::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// Makes the database's folder and file, if missing, readable by the
+/// user only, and tightens them if an older run left them open to others.
+/// The file is made before SQLite opens it, so it is never readable by
+/// others even for a moment.
+fn keep_private(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let io = |path: &Path| {
+        let path = path.to_owned();
+        move |source| Error::Io { path, source }
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(DIR_MODE)
+            .create(parent)
+            .map_err(io(parent))?;
+        tighten(parent, DIR_MODE)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(FILE_MODE)
+        .open(path)
+        .map_err(io(path))?;
+    tighten(path, FILE_MODE)
+}
+
 /// Settings for [`Store::open_with`].
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -118,13 +164,15 @@ impl Store {
     /// - [`Error::Io`] if the folder cannot be created.
     pub fn open_with(path: impl Into<PathBuf>, options: Options) -> Result<Self> {
         let path = path.into();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|source| Error::Io {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
+        keep_private(&path)?;
         let conn = open_writer(&path, &options).map_err(|e| e.classify(&path))?;
+        // SQLite made the WAL and its index with the database's mode; an
+        // older run may have left them more open.
+        for suffix in ["-wal", "-shm"] {
+            let mut name = path.clone().into_os_string();
+            name.push(suffix);
+            tighten(Path::new(&name), FILE_MODE)?;
+        }
         let (sender, receiver) = mpsc::channel::<Job>();
         let thread = std::thread::Builder::new()
             .name("storage-writer".into())

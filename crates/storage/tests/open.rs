@@ -224,3 +224,43 @@ fn the_default_path_is_in_the_app_data_directory() {
     assert!(path.ends_with(&expected), "{}", path.display());
     assert!(path.is_absolute());
 }
+
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The database holds the account's lists and reading: only its owner
+/// may read it. The test cannot change the process umask (no unsafe
+/// code), so it covers both a fresh folder under whatever umask runs it
+/// and files an older run left at 0644 in a 0755 folder, as umask 022
+/// makes them.
+#[test]
+fn the_database_and_its_folder_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data").join("library.sqlite3");
+    let store = Store::open(&path).unwrap();
+    store.check_integrity().unwrap();
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(mode(&path), 0o600);
+    drop(store);
+
+    let set = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    set(path.parent().unwrap(), 0o755);
+    set(&path, 0o644);
+    let wal = path.with_file_name("library.sqlite3-wal");
+    std::fs::write(&wal, b"").unwrap();
+    set(&wal, 0o644);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&wal), 0o600);
+    let shm = path.with_file_name("library.sqlite3-shm");
+    if shm.exists() {
+        assert_eq!(mode(&shm), 0o600);
+    }
+    drop(store);
+}

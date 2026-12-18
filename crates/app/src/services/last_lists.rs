@@ -6,6 +6,9 @@
 //! Library never waits for the network, and the base the next pass
 //! compares with.
 //!
+//! Only what the screens show is kept: the entry's notes, dates,
+//! priority and section scores are not.
+//!
 //! The encoding is JSON and lenient: a missing field takes its default,
 //! an unknown one is ignored, an entry that does not decode is left out, and image addresses are checked again against the adapter's
 //! hosts, as when they came from the tracker. A row that does not decode
@@ -58,7 +61,6 @@ struct StoredEntry {
     updated_at: Option<u64>,
     custom_lists: Vec<String>,
     hidden: bool,
-    details: Option<EntryDetails>,
     cover: Option<String>,
     cover_color: Option<String>,
     banner: Option<String>,
@@ -90,7 +92,6 @@ impl StoredEntry {
             updated_at: e.updated_at.and_then(millis),
             custom_lists: e.custom_lists.clone(),
             hidden: e.hidden_from_status_lists,
-            details: Some(e.details.clone()),
             cover: e.cover.as_ref().map(|u| u.as_str().to_owned()),
             cover_color: e
                 .cover_color
@@ -131,7 +132,9 @@ impl StoredEntry {
                 .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
             custom_lists: self.custom_lists,
             hidden_from_status_lists: self.hidden,
-            details: self.details.unwrap_or_default(),
+            // Notes, dates and the rest are never kept: no screen shows
+            // them, and they are the account's most private data.
+            details: EntryDetails::default(),
             cover: url(self.cover),
             cover_color: self
                 .cover_color
@@ -214,6 +217,17 @@ mod tests {
     fn lists_come_back_as_they_were_kept() {
         let kept = lists();
         assert_eq!(decode(&encode(&kept), UserId(7), HOSTS), kept);
+    }
+
+    #[test]
+    fn notes_and_the_rest_of_the_details_are_never_kept() {
+        let mut kept = lists();
+        kept.entries[0].details.notes = Some("a private note".into());
+        kept.entries[0].details.private = true;
+        let text = encode(&kept);
+        assert!(!text.contains("a private note"), "{text}");
+        let back = decode(&text, UserId(7), HOSTS);
+        assert_eq!(back.entries[0].details, EntryDetails::default());
     }
 
     #[test]
