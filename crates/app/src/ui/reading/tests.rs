@@ -887,3 +887,26 @@ fn opening_a_chapter_the_last_account_finished_reads_nothing_for_the_next(cx: &m
         0
     );
 }
+
+#[gpui::test]
+fn the_mini_card_never_covers_the_sidebar(cx: &mut TestAppContext) {
+    use crate::reader_view::Corner;
+    let mut app = app(cx);
+    app.continue_reading();
+    app.present(Presentation::Mini);
+    let view = app.view().unwrap();
+    view.update(app.cx, |v, cx| v.set_corner(Corner::BottomLeft, cx));
+    app.draw();
+    app.draw();
+    let card = app.cx.debug_bounds("mini-card").expect("the card");
+    let chip = app
+        .cx
+        .debug_bounds("activity-chip")
+        .or_else(|| app.cx.debug_bounds("activity-mark"))
+        .expect("the activity indicator");
+    let sidebar = app.cx.update(|window, cx| {
+        crate::ui::sidebar::sidebar_width(window, crate::theme::Theme::get(cx))
+    });
+    assert!(card.left() >= sidebar, "{card:?} over the sidebar");
+    assert!(card.left() > chip.right(), "{card:?} covers {chip:?}");
+}

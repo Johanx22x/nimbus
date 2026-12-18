@@ -593,12 +593,18 @@ impl Reading {
 
     /// The reader's element and where it goes: the full reader covers the
     /// window, the docked one is a column beside the screen, and the mini
-    /// card floats over everything. `None` without a session.
-    pub fn layer(&mut self, cx: &mut Context<Self>) -> Option<(Presentation, AnyElement)> {
+    /// card floats over the screens, beside the sidebar, so that it never
+    /// covers the sidebar's foot and the activity indicator there. `None`
+    /// without a session.
+    pub fn layer(
+        &mut self,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Presentation, AnyElement)> {
         let view = self.view()?.clone();
         let presentation = view.read(cx).presentation();
         let next = (self.offers_next() && presentation != Presentation::Mini)
-            .then(|| Self::next_button(cx));
+            .then(|| Self::next_button(presentation, cx));
         let element = match presentation {
             Presentation::Full => div()
                 .id("reader-layer")
@@ -615,20 +621,37 @@ impl Reading {
                 .child(view)
                 .children(next)
                 .into_any_element(),
-            Presentation::Mini => view.into_any_element(),
+            Presentation::Mini => {
+                let sidebar = super::sidebar::sidebar_width(window, Theme::get(cx));
+                div()
+                    .debug_selector(|| "reader-mini-area".into())
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .left(sidebar)
+                    .child(view)
+                    .into_any_element()
+            }
         };
         Some((presentation, element))
     }
 
-    fn next_button(cx: &mut Context<Self>) -> AnyElement {
+    /// "Next chapter", above the bottom bar of the full reader or the
+    /// footer of the docked one.
+    fn next_button(presentation: Presentation, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
+        let above = match presentation {
+            Presentation::Docked => px(56.0),
+            _ => px(82.0),
+        };
         div()
             .id("reader-next-chapter")
             .debug_selector(|| "reader-next-chapter".into())
             .absolute()
             .right(theme.spacing.lg)
-            .bottom(px(72.0))
+            .bottom(above + theme.spacing.lg)
             .h(theme.layout.control)
             .px(theme.spacing.lg)
             .flex()
@@ -638,7 +661,7 @@ impl Reading {
             .text_color(c.on_accent)
             .text_size(theme.text.body)
             .font_weight(FontWeight::SEMIBOLD)
-            .shadow_lg()
+            .shadow(theme.shadows.hero.clone())
             .hover(move |s| s.bg(c.accent_hover))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.next_chapter(cx)))
