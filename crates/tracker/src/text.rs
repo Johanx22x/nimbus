@@ -42,6 +42,7 @@ pub fn plain_text(html: &str) -> String {
 
 /// [`plain_text`] without the input cap.
 fn convert(html: &str) -> String {
+    scanned(2 * html.len());
     let ends = Ends {
         tag: html.rfind('>'),
         comment: html.rfind("-->"),
@@ -105,7 +106,7 @@ impl Tag {
             if ends.comment.is_none_or(|e| e < at + 4) {
                 return None;
             }
-            let end = comment.find("-->")?;
+            let end = find_str(comment, "-->")?;
             return Some(Self {
                 name: String::new(),
                 closing: false,
@@ -123,7 +124,7 @@ impl Tag {
         if ends.tag.is_none_or(|e| e <= at) {
             return None;
         }
-        let end = after.find('>')?;
+        let end = find_str(after, ">")?;
         let name = body
             .chars()
             .take_while(char::is_ascii_alphanumeric)
@@ -144,7 +145,7 @@ impl Tag {
 /// tag, so the search for its `>` runs only for the real closing tag.
 fn skip_to_close<'a>(s: &'a str, offset: usize, ends: Ends, name: &str) -> &'a str {
     let mut at = 0;
-    while let Some(i) = s[at..].find("</") {
+    while let Some(i) = find_str(&s[at..], "</") {
         let start = at + i;
         let after = &s[start + 2..];
         let named = after
@@ -165,15 +166,34 @@ fn skip_to_close<'a>(s: &'a str, offset: usize, ends: Ends, name: &str) -> &'a s
     ""
 }
 
+/// `hay.find(pat)`, with the bytes it looked at counted in tests.
+fn find_str(hay: &str, pat: &str) -> Option<usize> {
+    let found = hay.find(pat);
+    scanned(found.map_or(hay.len(), |i| i + pat.len()));
+    found
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes looked at by every search on this thread, for the test that
+    /// the work stays linear.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn scanned(n: usize) {
+    SCANNED.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(not(test))]
+fn scanned(_: usize) {}
+
 /// The character reference at the start of `s` and its length in bytes.
 fn entity(s: &str) -> Option<(char, usize)> {
     // Looked for only as far as the longest reference reaches.
-    let semi = s
-        .bytes()
-        .skip(1)
-        .take(MAX_ENTITY + 2)
-        .position(|b| b == b';')?
-        + 1;
+    let window = &s.as_bytes()[1..s.len().min(MAX_ENTITY + 3)];
+    scanned(window.len());
+    let semi = window.iter().position(|b| *b == b';')? + 1;
     let body = &s[1..semi];
     let c = if let Some(num) = body.strip_prefix('#') {
         // Digits only: the integer parsers would also take a sign.
@@ -391,24 +411,45 @@ mod tests {
         assert_eq!(plain_text(&s), "a".repeat(MAX_INPUT - 1));
     }
 
-    /// Each hostile shape, at 1 MB, must convert in linear time. The
-    /// limit is generous for unoptimised builds; the quadratic version
-    /// took tens of seconds on the comment case.
+    /// Each hostile shape must convert with linear work. The bytes every
+    /// search looks at are counted, so a quadratic regression fails at
+    /// once, whatever the build, instead of running for minutes.
+    #[test]
+    fn hostile_input_takes_linear_work() {
+        let n = 64 * 1024;
+        let shapes = [
+            "<!--".repeat(n / 4),
+            "&".repeat(n),
+            "&a".repeat(n / 2),
+            "&#".repeat(n / 2),
+            "<a".repeat(n / 2),
+            "<!x".repeat(n / 3),
+            format!("<script>{}", "</a".repeat(n / 3)),
+            format!("<script>{}>", "</scriptx".repeat(n / 9)),
+            format!("{}>", "<a".repeat(n / 2)),
+            format!("{}-->", "<!--".repeat(n / 4)),
+            "a".repeat(n),
+        ];
+        for s in shapes {
+            super::SCANNED.with(|c| c.set(0));
+            let _ = super::convert(&s);
+            let work = super::SCANNED.with(std::cell::Cell::get);
+            // Two reverse searches, each byte in at most one forward
+            // search, and a reference window per byte.
+            let bound = s.len() * (4 + super::MAX_ENTITY + 2);
+            assert!(work <= bound, "{:?}…: {work} > {bound}", &s[..12]);
+        }
+    }
+
+    /// The same shapes at 1 MB, timed, as a check of the real cost.
     #[test]
     fn hostile_input_takes_linear_time() {
         let mb = 1 << 20;
-        let shapes = [
+        for s in [
             "<!--".repeat(mb / 4),
-            "&".repeat(mb),
-            "&a".repeat(mb / 2),
             "<a".repeat(mb / 2),
-            "<!x".repeat(mb / 3),
             format!("<script>{}", "</a".repeat(mb / 3)),
-            format!("<script>{}>", "</scriptx".repeat(mb / 9)),
-            format!("{}>", "<a".repeat(mb / 2)),
-            format!("{}-->", "<!--".repeat(mb / 4)),
-        ];
-        for s in shapes {
+        ] {
             let t = std::time::Instant::now();
             let _ = super::convert(&s);
             let took = t.elapsed();

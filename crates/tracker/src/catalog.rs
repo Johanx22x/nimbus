@@ -226,7 +226,8 @@ impl PageRequest {
 pub struct ResultPage<T> {
     /// The results, in the order asked for. May be shorter than the page
     /// size, e.g. when adult works or malformed items were left out after
-    /// the fact.
+    /// the fact, and longer when an airing schedule was read in chunks
+    /// (see [`AiringScope::Media`]).
     pub items: Vec<T>,
     /// The page number these are.
     pub page: u32,
@@ -323,7 +324,8 @@ pub enum AiringScope {
     /// Only these works, e.g. the user's list from [`Self::from_list`].
     /// Empty means no results. An adapter that takes fewer works per
     /// request reads the same page of each chunk and merges them by time,
-    /// so the order holds within a page, not across pages.
+    /// so the order holds within a page, not across pages, and a page
+    /// over N chunks can hold up to N × `per_page` items.
     Media(Vec<RemoteId>),
 }
 

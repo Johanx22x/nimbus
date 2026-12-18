@@ -837,12 +837,16 @@ fn more_works_than_one_request_takes_are_chunked_and_merged_by_time() {
         airing_json(1, 1_900_000_300, 1, Some(&card_json(1, false, None))),
         airing_json(2, 1_900_000_100, 1, Some(&card_json(2, false, None))),
     ];
-    let second = [airing_json(
-        10_001,
-        1_900_000_200,
-        1,
-        Some(&card_json(10_001, false, None)),
-    )];
+    // One malformed item in the second chunk: counted in the merged page.
+    let second = [
+        airing_json(
+            10_001,
+            1_900_000_200,
+            1,
+            Some(&card_json(10_001, false, None)),
+        ),
+        airing_json(10_001, -1, 2, Some(&card_json(10_001, false, None))),
+    ];
     let (c, server) = client(vec![
         Canned::json(200, &page_json("airingSchedules", &first, false)),
         Canned::json(200, &page_json("airingSchedules", &second, true)),
@@ -856,6 +860,7 @@ fn more_works_than_one_request_takes_are_chunked_and_merged_by_time() {
     let got: Vec<u64> = p.items.iter().map(|e| e.media_id.0).collect();
     assert_eq!(got, [2, 10_001, 1]);
     assert!(p.has_next);
+    assert_eq!(p.skipped, 1);
     let sizes: Vec<usize> = (0..2)
         .map(|i| {
             sent(&server, i)["variables"]["mediaIds"]
