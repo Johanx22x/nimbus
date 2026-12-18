@@ -10,6 +10,23 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WorkKey(pub u64);
 
+/// Which kind of work a media switch shows. Every screen with one (the
+/// library, discovery, and the home sections later) lists the tabs in
+/// [`MediaKind::ALL`] order and opens on [`MediaKind::default`]: anime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    /// Series to watch. The default tab.
+    #[default]
+    Anime,
+    /// Books to read.
+    Manga,
+}
+
+impl MediaKind {
+    /// The tabs of a media switch, in display order.
+    pub const ALL: [Self; 2] = [Self::Anime, Self::Manga];
+}
+
 /// A screen the app can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
@@ -111,6 +128,12 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anime_is_the_default_media_tab_and_comes_first() {
+        assert_eq!(MediaKind::default(), MediaKind::Anime);
+        assert_eq!(MediaKind::ALL, [MediaKind::Anime, MediaKind::Manga]);
+    }
 
     #[test]
     fn back_and_forward_walk_the_history() {
