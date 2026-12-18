@@ -408,6 +408,15 @@ impl Catalog {
         (result, tag)
     }
 
+    /// Forgets what the disk keeps for every account, for a sign-out or
+    /// a switch of account; anonymous answers stay. Every account's, not
+    /// all but the one signed in now: at a switch the session this sees
+    /// may still be the old one, and the new one loses only some reads.
+    /// Reads under way when it runs do not write. Blocking.
+    pub fn forget_accounts(&self) {
+        self.disk.forget_accounts_except(None);
+    }
+
     /// [`Catalog::cached`], saying until when the answer may be shown
     /// without asking again: its freshness, or after a failed read that
     /// served a stale answer, the back-off before the next try.
@@ -425,13 +434,24 @@ impl Catalog {
             Some(k) if k.fresh => return (Ok(k.value), tag, k.fresh_until),
             other => other,
         };
+        let generation = self.disk.generation();
         let (result, used) = self.read(key.kind(), read);
         let mut until = now;
         match &result {
             Ok(value) => {
                 until = fresh(value, now);
-                self.disk
-                    .put(&key.stored(used), value, now, until, version(value));
+                let owner = kept::owner_of(used);
+                self.disk.put(
+                    &key.stored(used),
+                    value,
+                    kept::PutMeta {
+                        now,
+                        fresh_until: until,
+                        version: version(value),
+                        owner: owner.as_deref(),
+                        generation,
+                    },
+                );
             }
             Err(Error::NotFound | Error::AdultHidden) => self.disk.remove(&stored),
             Err(e) => {

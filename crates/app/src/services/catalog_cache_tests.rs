@@ -618,3 +618,36 @@ fn a_discover_text_search_is_never_kept() {
         .unwrap();
     assert_eq!(c.requests().total(), 3, "the plain list kept");
 }
+
+#[test]
+fn signing_out_forgets_the_accounts_answers_and_keeps_the_public_ones() {
+    let (fake, key, dir, clock) = fixture();
+    let (c, shared) = run(&fake, dir.path(), &clock, Some(session_of(7, Some(true))));
+    let mine = AiringScope::Media(vec![tracker::RemoteId(1)]);
+    let range = TimeRange {
+        start: T0,
+        end: T0 + 86_400,
+    };
+    c.details_tagged(key).0.unwrap();
+    c.airing_fetch(&mine, range).0.unwrap();
+    shared.set(None);
+    c.details_tagged(key).0.unwrap();
+    c.genres().unwrap();
+    shared.set(Some(session_of(7, Some(true))));
+    let account = super::catalog_cache::owner_of(c.tag()).unwrap();
+    shared.set(None);
+    // The account's rows say whose they are, not who: a digest.
+    let raw = std::fs::read(dir.path().join("catalog.sqlite3")).unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&raw).contains("example-reader"));
+    assert_eq!(account.len(), 32);
+
+    c.forget_accounts();
+    assert!(c.peek_details(key).is_some_and(|k| k.fresh), "public stays");
+    shared.set(Some(session_of(7, Some(true))));
+    assert!(c.peek_details(key).is_none(), "the account's page is gone");
+    assert!(c.peek_airing(&mine, range).is_none(), "and its schedule");
+    shared.set(None);
+    let before = c.requests().total();
+    c.genres().unwrap();
+    assert_eq!(c.requests().total(), before, "public, kept");
+}

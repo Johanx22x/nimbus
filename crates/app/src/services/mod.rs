@@ -348,6 +348,9 @@ impl Services {
                 // The last good sync and a pending retry were the old
                 // session's.
                 self.sync_activity.session_ended();
+                if ended.account_gone {
+                    self.forget_accounts();
+                }
                 Self::session_ended(ended, cx);
                 Changed::Upstream
             }
@@ -546,6 +549,17 @@ impl Services {
                 );
             }
         }));
+    }
+
+    /// Drops, in the background, what the catalogue's disk cache keeps
+    /// for accounts: one that signed out, or that another replaced,
+    /// leaves no trace of which works it looked at or follows.
+    fn forget_accounts(&self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        let reader = Arc::clone(catalog);
+        catalog.run(Box::new(move || reader.forget_accounts()));
     }
 
     /// The bytes the catalogue's disk cache takes; 0 without one.
@@ -826,6 +840,48 @@ mod tests {
         session::{Fixed, SessionState},
         sync::tests as fixtures,
     };
+
+    #[gpui::test]
+    fn an_account_gone_takes_its_kept_answers_with_it(cx: &mut TestAppContext) {
+        use crate::services::{
+            catalog::{Catalog, inline_runner, tests::session_of},
+            catalog_cache::DiskCache,
+            fake_catalog,
+            session::SharedSession,
+        };
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(tracker::MediaKind::Anime, 1, "Kite Season", false);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(
+            storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+        );
+        let shared = SharedSession::default();
+        shared.set(Some(session_of(7, Some(true))));
+        let catalog = Arc::new(
+            Catalog::new(
+                fake.clone(),
+                shared.clone(),
+                inline_runner(),
+                Arc::new(|| {}),
+            )
+            .keeping_in(disk),
+        );
+        catalog.details_tagged(key).0.unwrap();
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(Arc::clone(&catalog)));
+        let ended = |account_gone| {
+            worker::Event::Ended(sync::Ended {
+                account_gone,
+                adult: false,
+            })
+        };
+        // Only the token went: the account's answers stay for it.
+        services.update(cx, |s, cx| s.apply(ended(false), cx));
+        assert!(catalog.peek_details(key).is_some());
+        services.update(cx, |s, cx| s.apply(ended(true), cx));
+        cx.run_until_parked();
+        assert!(catalog.peek_details(key).is_none(), "signed out: gone");
+    }
 
     #[gpui::test]
     fn a_scan_counts_skipped_files_and_a_removed_folder_keeps_its_data(cx: &mut TestAppContext) {

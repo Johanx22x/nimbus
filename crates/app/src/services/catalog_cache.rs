@@ -356,6 +356,21 @@ impl RequestCounts {
     }
 }
 
+/// What goes with a value into [`DiskCache::put`].
+#[derive(Debug, Clone, Copy)]
+pub struct PutMeta<'a> {
+    /// When it was read, in Unix seconds.
+    pub now: u64,
+    /// Until when it is fresh.
+    pub fresh_until: u64,
+    /// The tracker's version of it.
+    pub version: Option<u64>,
+    /// The account it was read for ([`owner_of`]).
+    pub owner: Option<&'a str>,
+    /// [`DiskCache::generation`] when the read started.
+    pub generation: u64,
+}
+
 /// One answer read back from disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept<T> {
@@ -377,6 +392,27 @@ pub struct DiskCache {
     store: Option<Arc<storage::CatalogCache>>,
     warned: Arc<std::sync::atomic::AtomicBool>,
     resets_logged: Arc<std::sync::atomic::AtomicU32>,
+    /// Counts clears and removals of accounts: a read that started
+    /// before one does not write its answer after it.
+    generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Values larger than this are read on a background thread, not for a
+/// screen's first frame: decoding them would hold the frame up.
+pub const PEEK_INLINE_MAX: u64 = 64 * 1024;
+
+/// The owner a row read under `tag` is written for: a digest of the
+/// account, or none for an anonymous read. Rows of an account are
+/// dropped when it signs out or another signs in.
+#[must_use]
+pub fn owner_of(tag: ReadTag) -> Option<String> {
+    let viewer = tag.viewer?;
+    let digest = Sha256::digest(format!("teno-catalog-owner:{}", viewer.0).as_bytes());
+    Some(digest.iter().take(16).fold(String::new(), |mut s, b| {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+        s
+    }))
 }
 
 impl DiskCache {
@@ -462,15 +498,19 @@ impl DiskCache {
 
     /// Keeps `value` under `key`, read at `now` and fresh until
     /// `fresh_until`.
-    pub fn put<T: Serialize>(
-        &self,
-        key: &str,
-        value: &T,
-        now: u64,
-        fresh_until: u64,
-        version: Option<u64>,
-    ) {
+    pub fn put<T: Serialize>(&self, key: &str, value: &T, meta: PutMeta<'_>) {
+        let PutMeta {
+            now,
+            fresh_until,
+            version,
+            owner,
+            generation,
+        } = meta;
         let Some(store) = &self.store else { return };
+        if generation != self.generation() {
+            // Cleared, or its account forgotten, while it was read.
+            return;
+        }
         let bytes = match serde_json::to_vec(value) {
             Ok(b) => b,
             Err(e) => {
@@ -479,7 +519,7 @@ impl DiskCache {
             }
         };
         let version = version.and_then(|v| i64::try_from(v).ok());
-        if let Err(e) = store.put(key, &bytes, secs(now), secs(fresh_until), version) {
+        if let Err(e) = store.put(key, &bytes, secs(now), secs(fresh_until), version, owner) {
             self.failed(&e);
         }
         self.log_resets();
@@ -514,10 +554,40 @@ impl DiskCache {
     ///
     /// The store's, in words.
     pub fn clear(&self) -> Result<(), String> {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let Some(store) = &self.store else {
             return Ok(());
         };
         store.clear().map_err(|e| e.to_string())
+    }
+
+    /// The count of clears and removals so far: what a read takes before
+    /// it starts and hands back to [`DiskCache::put`].
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The bytes the row under `key` takes, if there is one.
+    #[must_use]
+    pub fn size_of(&self, key: &str) -> Option<u64> {
+        let store = self.store.as_ref()?;
+        store.size_of(key).unwrap_or_else(|e| {
+            self.failed(&e);
+            None
+        })
+    }
+
+    /// Forgets the rows of every account but `keep`'s ([`owner_of`]);
+    /// anonymous rows stay.
+    pub fn forget_accounts_except(&self, keep: Option<&str>) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let Some(store) = &self.store else { return };
+        if let Err(e) = store.remove_owned_except(keep) {
+            self.failed(&e);
+        }
     }
 
     /// The bytes kept on disk.
@@ -536,6 +606,34 @@ mod tests {
     use tracker::{AdultContent, UserId};
 
     use super::*;
+
+    #[test]
+    fn a_read_started_before_a_clear_or_a_sign_out_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(
+            storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+        );
+        let meta = |generation| PutMeta {
+            now: 10,
+            fresh_until: 20,
+            version: None,
+            owner: None,
+            generation,
+        };
+        let before = disk.generation();
+        disk.clear().unwrap();
+        disk.put("k", &1u32, meta(before));
+        assert!(
+            disk.get::<u32>("k", 11).is_none(),
+            "started before the clear"
+        );
+        let before = disk.generation();
+        disk.forget_accounts_except(None);
+        disk.put("k", &1u32, meta(before));
+        assert!(disk.get::<u32>("k", 11).is_none(), "before the sign-out");
+        disk.put("k", &1u32, meta(disk.generation()));
+        assert_eq!(disk.get::<u32>("k", 11).map(|k| k.value), Some(1));
+    }
 
     fn tag(viewer: Option<u64>, adult: AdultContent) -> ReadTag {
         ReadTag {
