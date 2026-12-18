@@ -91,6 +91,25 @@ impl FakeServer {
         Self { port, requests }
     }
 
+    /// Answers every connection with what `respond` makes of the
+    /// request, until the test ends.
+    pub fn respond_with(mut respond: impl FnMut(&Recorded) -> Canned + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let Some(req) = read_request(&stream) else {
+                    continue;
+                };
+                log.lock().unwrap().push(req.clone());
+                reply(stream, &respond(&req));
+            }
+        });
+        Self { port, requests }
+    }
+
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/", self.port)
     }
@@ -101,6 +120,15 @@ impl FakeServer {
 }
 
 fn serve(stream: TcpStream, canned: &Canned, log: &Mutex<Vec<Recorded>>) -> Option<()> {
+    let req = read_request(&stream)?;
+    // Recorded before answering, so the client never sees a response
+    // whose request is not in the log yet.
+    log.lock().unwrap().push(req);
+    reply(stream, canned);
+    Some(())
+}
+
+fn read_request(stream: &TcpStream) -> Option<Recorded> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -123,13 +151,14 @@ fn serve(stream: TcpStream, canned: &Canned, log: &Mutex<Vec<Recorded>>) -> Opti
         .unwrap_or(0);
     let mut body = vec![0; len];
     reader.read_exact(&mut body).ok()?;
-    // Recorded before answering, so the client never sees a response
-    // whose request is not in the log yet.
-    log.lock().unwrap().push(Recorded {
+    Some(Recorded {
         method,
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
-    });
+    })
+}
+
+fn reply(stream: TcpStream, canned: &Canned) {
     if let Some(d) = canned.delay {
         thread::sleep(d);
     }
@@ -146,5 +175,4 @@ fn serve(stream: TcpStream, canned: &Canned, log: &Mutex<Vec<Recorded>>) -> Opti
     let mut stream = stream;
     // The client may have given up already (timeout tests).
     let _ = stream.write_all(out.as_bytes());
-    Some(())
 }

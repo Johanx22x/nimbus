@@ -25,10 +25,31 @@ macro_rules! entry_fields {
     };
 }
 
-/// The selection of the custom list names, both kinds.
-macro_rules! custom_list_fields {
+/// Every list option that can be both read and written, per kind. Must
+/// match [`super::lists::ROUND_TRIP_FIELDS`]; the schema check compares
+/// both with the live schema.
+macro_rules! type_option_fields {
     () => {
-        "mediaListOptions { animeList { customLists } mangaList { customLists } }"
+        "sectionOrder splitCompletedSectionByFormat customLists advancedScoring advancedScoringEnabled"
+    };
+}
+
+/// The per-kind selection, for the test that it matches the round trip.
+#[cfg(test)]
+pub const TYPE_OPTION_FIELDS: &str = type_option_fields!();
+
+/// The whole list options selection: the per-kind options plus the
+/// settings that only `UpdateUser`'s top-level arguments write, which are
+/// read to check that nothing else changed.
+macro_rules! list_option_fields {
+    () => {
+        concat!(
+            "mediaListOptions { scoreFormat rowOrder animeList { ",
+            type_option_fields!(),
+            " } mangaList { ",
+            type_option_fields!(),
+            " } }"
+        )
     };
 }
 /// Who the token belongs to.
@@ -70,10 +91,10 @@ pub const ENTRY: &str = concat!(
     " } } }"
 );
 
-/// The names of the user's custom lists, both kinds.
-pub const CUSTOM_LISTS: &str = concat!(
-    "query CustomLists { Viewer { ",
-    custom_list_fields!(),
+/// The user's whole list options, both kinds.
+pub const LIST_OPTIONS: &str = concat!(
+    "query ListOptions { Viewer { ",
+    list_option_fields!(),
     " } }"
 );
 
@@ -91,12 +112,13 @@ pub const SAVE_ENTRY: &str = concat!(
     " } }"
 );
 
-/// Replaces the set of custom list names of one kind: only the variable of
-/// that kind is sent. Always preceded by a fresh read of the names.
-pub const SET_CUSTOM_LISTS: &str = concat!(
-    "mutation SetLists($anime: MediaListOptionsInput, $manga: MediaListOptionsInput) { ",
+/// Writes the list options of both kinds, each sent whole as just read,
+/// with only the intended `customLists` changed. Always preceded and
+/// followed by a read of [`LIST_OPTIONS`].
+pub const SET_LIST_OPTIONS: &str = concat!(
+    "mutation SetListOptions($anime: MediaListOptionsInput, $manga: MediaListOptionsInput) { ",
     "UpdateUser(animeListOptions: $anime, mangaListOptions: $manga) { ",
-    custom_list_fields!(),
+    list_option_fields!(),
     " } }"
 );
 
@@ -115,9 +137,9 @@ pub const ALL: [(&str, &str); 10] = [
     ("MEDIA", MEDIA),
     ("SEARCH", SEARCH),
     ("ENTRY", ENTRY),
-    ("CUSTOM_LISTS", CUSTOM_LISTS),
+    ("LIST_OPTIONS", LIST_OPTIONS),
     ("SAVE_ENTRY", SAVE_ENTRY),
-    ("SET_CUSTOM_LISTS", SET_CUSTOM_LISTS),
+    ("SET_LIST_OPTIONS", SET_LIST_OPTIONS),
     ("DELETE_CUSTOM_LIST", DELETE_CUSTOM_LIST),
     ("DELETE_ENTRY", DELETE_ENTRY),
 ];

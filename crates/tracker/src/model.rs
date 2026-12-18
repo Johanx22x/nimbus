@@ -6,7 +6,10 @@
 use std::time::SystemTime;
 
 /// Anime or manga: trackers keep a separate list for each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum MediaKind {
     /// Progress counts episodes.
     Anime,
@@ -82,7 +85,8 @@ pub struct Media {
 }
 
 /// Where a work sits in the user's list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ListStatus {
     /// Watching or reading now.
     Current,
@@ -187,11 +191,53 @@ pub struct Capabilities {
 /// Longest custom list name accepted, in characters.
 pub const MAX_LIST_NAME: usize = 64;
 
-/// Checks a custom list name: trimmed, 1 to [`MAX_LIST_NAME`] characters,
-/// no control characters. Returns the trimmed name.
+/// Checks a custom list name: 1 to [`MAX_LIST_NAME`] characters, no
+/// control characters, and no whitespace at either end (refused rather
+/// than trimmed, so what is sent is exactly what the user typed). Returns
+/// the name.
+///
+/// The tracker's own rules are unknown; writes also check that the name
+/// came back unchanged.
 #[must_use]
 pub fn valid_list_name(name: &str) -> Option<&str> {
-    let n = name.trim();
-    (!n.is_empty() && n.chars().count() <= MAX_LIST_NAME && !n.chars().any(char::is_control))
-        .then_some(n)
+    let ok = !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= MAX_LIST_NAME
+        && !name.chars().any(char::is_control);
+    ok.then_some(name)
+}
+
+/// Whether two list names are the same when case is ignored, which is how
+/// duplicates are judged.
+#[must_use]
+pub fn same_list_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_names_are_taken_as_typed_or_refused() {
+        assert_eq!(valid_list_name("Shelf A"), Some("Shelf A"));
+        assert_eq!(
+            valid_list_name(&"x".repeat(MAX_LIST_NAME)).map(str::len),
+            Some(MAX_LIST_NAME)
+        );
+        for bad in [
+            "",
+            " ",
+            " Shelf",
+            "Shelf ",
+            "a\tb",
+            "a\u{7}b",
+            &"x".repeat(MAX_LIST_NAME + 1),
+        ] {
+            assert_eq!(valid_list_name(bad), None, "{bad:?}");
+        }
+        assert!(same_list_name("Shelf A", "shelf a"));
+        assert!(same_list_name("ÉTÉ", "été"));
+        assert!(!same_list_name("Shelf A", "Shelf B"));
+    }
 }

@@ -45,6 +45,31 @@ pub enum Error {
     /// The change would collide with something that exists, e.g. a list
     /// with that name.
     Conflict(&'static str),
+    /// A write changed more than it should have. Nothing was undone: the
+    /// report shows what to check by hand.
+    UnexpectedChange(Box<UnexpectedChange>),
+    /// The tracker stored a list name other than the one sent.
+    NameAltered {
+        /// The name sent.
+        sent: String,
+        /// What the tracker holds instead, if anything resembling it.
+        stored: Option<String>,
+    },
+    /// The backup before a list write failed, so the write was not made.
+    Backup(String),
+}
+
+/// What a list write changed beyond its intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnexpectedChange {
+    /// The operation, e.g. `"UpdateUser"`.
+    pub operation: &'static str,
+    /// Each field that differs, in words.
+    pub differences: Vec<String>,
+    /// The state read before the write.
+    pub before: serde_json::Value,
+    /// The state read after it.
+    pub after: serde_json::Value,
 }
 
 impl Error {
@@ -84,6 +109,17 @@ impl fmt::Display for Error {
             Self::Invalid(m) => write!(f, "request refused: {m}"),
             Self::Unsupported(what) => write!(f, "this tracker does not support {what}"),
             Self::Conflict(m) => write!(f, "conflict: {m}"),
+            Self::UnexpectedChange(c) => write!(
+                f,
+                "{} changed more than intended: {}",
+                c.operation,
+                c.differences.join("; ")
+            ),
+            Self::NameAltered { sent, stored } => match stored {
+                Some(s) => write!(f, "the tracker stored the list name {s:?} for {sent:?}"),
+                None => write!(f, "the tracker did not store the list name {sent:?}"),
+            },
+            Self::Backup(m) => write!(f, "backup failed, nothing was changed: {m}"),
         }
     }
 }

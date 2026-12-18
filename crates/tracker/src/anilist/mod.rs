@@ -16,6 +16,7 @@
 //!   degraded; the client follows `X-RateLimit-*` and `Retry-After`.
 //!   <https://docs.anilist.co/guide/rate-limiting>
 
+mod lists;
 pub mod queries;
 #[cfg(test)]
 mod schema_check;
@@ -30,7 +31,6 @@ use crate::{
     Media, MediaKind, Progress, RemoteId, Score, Title, Tracker, UserId, Viewer,
     error::clean,
     http::{self, Http},
-    valid_list_name,
 };
 
 /// [`Tracker::id`] of this adapter.
@@ -653,13 +653,7 @@ impl Tracker for Client {
     }
 
     fn custom_lists(&self, token: &AccessToken, kind: MediaKind) -> Result<Vec<String>, Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct Data {
-            viewer: Option<WireListOwner>,
-        }
-        let d: Data = self.run(queries::CUSTOM_LISTS, &json!({}), Some(token))?;
-        Ok(d.viewer.ok_or(Error::Unauthorized)?.names(kind))
+        Ok(lists::names(&self.read_options(token)?, kind))
     }
 
     fn create_custom_list(
@@ -668,21 +662,8 @@ impl Tracker for Client {
         kind: MediaKind,
         name: &str,
     ) -> Result<Vec<String>, Error> {
-        let name = valid_list_name(name).ok_or(Error::Invalid("not a valid list name"))?;
-        // A fresh read right before the write: the write replaces the whole
-        // set, so a list made on the site meanwhile must be in it.
-        let mut names = self.custom_lists(token, kind)?;
-        if names.iter().any(|n| n == name) {
-            return Ok(names);
-        }
-        names.push(name.to_owned());
-        let now = self.write_custom_lists(token, kind, &names)?;
-        if !now.iter().any(|n| n == name) {
-            return Err(Error::Decode(
-                "the tracker did not keep the new list".into(),
-            ));
-        }
-        Ok(now)
+        let p = self.plan_create(token, kind, name)?;
+        self.run_create(token, kind, &p)
     }
 
     fn rename_custom_list(
@@ -694,85 +675,23 @@ impl Tracker for Client {
         to: &str,
         resume: bool,
     ) -> Result<Vec<String>, Error> {
-        let to = valid_list_name(to).ok_or(Error::Invalid("not a valid list name"))?;
-        let from = from.trim();
-        if from == to {
-            return self.custom_lists(token, kind);
+        match self.plan_rename(token, user, kind, from, to, resume)? {
+            None => self.custom_lists(token, kind),
+            Some(p) => self.run_rename(token, user, kind, &p),
         }
-        let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
-        // Add-then-delete would be unsafe for a change of case: if the
-        // tracker compares names without case, deleting `from` could
-        // delete the new list too.
-        if same(from, to) {
-            return Err(Error::Invalid(
-                "a rename that only changes case is not supported",
-            ));
-        }
-        // Not a rewrite of the name set: whether the tracker carries the
-        // entries over to a renamed name is not documented. Instead: add
-        // the new list, put every entry of the old one in it, then delete
-        // the old one, whose documented effect is to remove only the list.
-        // Each step is safe to repeat, so a rename that stopped resumes.
-        let names = self.custom_lists(token, kind)?;
-        let has_from = names.iter().any(|n| n == from);
-        let has_to = names.iter().any(|n| n == to);
-        let name_in_use = names.iter().any(|n| n != from && same(n, to));
-        // Only an exact `to` can be the target of a resume; anything else
-        // that matches it in some case is another list.
-        if name_in_use && !(resume && has_to) {
-            return Err(Error::Conflict("a list with that name already exists"));
-        }
-        if !has_from && !has_to {
-            return Err(Error::NotFound);
-        }
-        if !has_to {
-            let mut with_new = names;
-            with_new.push(to.to_owned());
-            let now = self.write_custom_lists(token, kind, &with_new)?;
-            if !now.iter().any(|n| n == to) {
-                return Err(Error::Decode(
-                    "the tracker did not keep the new list".into(),
-                ));
-            }
-        }
-        if has_from {
-            for e in self.list(token, user, kind)? {
-                let inside = |n: &str| e.custom_lists.iter().any(|l| l == n);
-                if inside(from) && !inside(to) {
-                    let mut lists = e.custom_lists.clone();
-                    lists.push(to.to_owned());
-                    self.save_lists(token, kind, &e, &lists)?;
-                }
-            }
-            self.delete_custom_list(token, kind, from)?;
-        }
-        self.custom_lists(token, kind)
     }
 
     fn delete_custom_list(
         &self,
         token: &AccessToken,
+        user: UserId,
         kind: MediaKind,
         name: &str,
     ) -> Result<bool, Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct Data {
-            delete_custom_list: Option<Deleted>,
+        match self.plan_delete(token, user, kind, name)? {
+            None => Ok(false),
+            Some(p) => self.run_delete(token, user, kind, &p),
         }
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(Error::Invalid("not a valid list name"));
-        }
-        // A delete of one name, not a rewrite of the set: nothing made on
-        // the site meanwhile can be lost.
-        let d: Data = self.run(
-            queries::DELETE_CUSTOM_LIST,
-            &json!({ "name": name, "type": kind_name(kind) }),
-            Some(token),
-        )?;
-        Ok(d.delete_custom_list
-            .is_some_and(|d| d.deleted == Some(true)))
     }
 
     fn set_entry_lists(
@@ -783,78 +702,27 @@ impl Tracker for Client {
         media: RemoteId,
         lists: &[String],
     ) -> Result<ListEntry, Error> {
-        let mut wanted: Vec<String> = Vec::new();
-        for l in lists {
-            let n = valid_list_name(l).ok_or(Error::Invalid("not a valid list name"))?;
-            if !wanted.iter().any(|w| w == n) {
-                wanted.push(n.to_owned());
-            }
-        }
-        if let Some(e) = self.entry(token, user, kind, media)? {
-            return self.save_lists(token, kind, &e, &wanted);
-        }
-        // Not in the list yet: added as planned.
-        let mut vars = Map::new();
-        vars.insert("mediaId".into(), json!(media.0));
-        vars.insert("status".into(), json!(status_name(ListStatus::Planning)));
-        vars.insert("customLists".into(), json!(wanted));
-        let saved = self.save(token, kind, vars)?;
-        check_lists(&saved, &wanted)?;
-        Ok(saved)
+        let p = self.plan_set_lists(token, user, kind, media, lists)?;
+        self.run_set_lists(token, kind, &p)
+    }
+
+    fn list_settings(&self, token: &AccessToken) -> Result<Value, Error> {
+        self.read_options(token)
+    }
+
+    fn dry_run(
+        &self,
+        token: &AccessToken,
+        user: UserId,
+        op: &crate::ListOp,
+    ) -> Result<Vec<crate::PlannedMutation>, Error> {
+        self.plan_op(token, user, op)
     }
 }
 
 #[derive(Deserialize)]
 struct Deleted {
     deleted: Option<bool>,
-}
-
-/// A user's list options, as `Viewer` and `UpdateUser` return them.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WireListOwner {
-    media_list_options: Option<WireListOptions>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WireListOptions {
-    anime_list: Option<WireTypeOptions>,
-    manga_list: Option<WireTypeOptions>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WireTypeOptions {
-    custom_lists: Option<Vec<Option<String>>>,
-}
-
-impl WireListOwner {
-    fn names(self, kind: MediaKind) -> Vec<String> {
-        let of_kind = self.media_list_options.and_then(|o| match kind {
-            MediaKind::Anime => o.anime_list,
-            MediaKind::Manga => o.manga_list,
-        });
-        of_kind
-            .and_then(|t| t.custom_lists)
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-}
-
-/// The saved entry must be in exactly the lists asked for.
-fn check_lists(saved: &ListEntry, wanted: &[String]) -> Result<(), Error> {
-    let mut want = wanted.to_vec();
-    want.sort();
-    if saved.custom_lists == want {
-        Ok(())
-    } else {
-        Err(Error::Decode(
-            "the tracker kept a different set of lists for the entry".into(),
-        ))
-    }
 }
 
 impl Client {
@@ -865,62 +733,26 @@ impl Client {
         kind: MediaKind,
         vars: Map<String, Value>,
     ) -> Result<ListEntry, Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct Data {
-            save_media_list_entry: Option<WireEntry>,
-        }
-        let d: Data = self.run(queries::SAVE_ENTRY, &Value::Object(vars), Some(token))?;
-        d.save_media_list_entry
-            .ok_or_else(|| Error::Decode("no entry in the response".into()))?
-            .into_entry(kind)?
-            .ok_or_else(|| Error::Decode("the saved entry has no media".into()))
-    }
-
-    /// Sets an existing entry's custom lists, by its own id.
-    fn save_lists(
-        &self,
-        token: &AccessToken,
-        kind: MediaKind,
-        e: &ListEntry,
-        lists: &[String],
-    ) -> Result<ListEntry, Error> {
-        let mut vars = Map::new();
-        vars.insert("mediaId".into(), json!(e.media.id.0));
-        if let Some(id) = e.entry_id {
-            vars.insert("id".into(), json!(id.0));
-        }
-        vars.insert("customLists".into(), json!(lists));
-        let saved = self.save(token, kind, vars)?;
-        check_lists(&saved, lists)?;
-        Ok(saved)
-    }
-
-    /// Replaces the set of custom list names of one kind. Callers read the
-    /// set right before. Returns the names as the tracker now has them.
-    fn write_custom_lists(
-        &self,
-        token: &AccessToken,
-        kind: MediaKind,
-        names: &[String],
-    ) -> Result<Vec<String>, Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct Data {
-            update_user: Option<WireListOwner>,
-        }
-        let key = match kind {
-            MediaKind::Anime => "anime",
-            MediaKind::Manga => "manga",
-        };
-        let mut vars = Map::new();
-        vars.insert(key.into(), json!({ "customLists": names }));
-        let d: Data = self.run(queries::SET_CUSTOM_LISTS, &Value::Object(vars), Some(token))?;
-        Ok(d.update_user
-            .ok_or_else(|| Error::Decode("no user in the response".into()))?
-            .names(kind))
+        let data: Value = self.run(queries::SAVE_ENTRY, &Value::Object(vars), Some(token))?;
+        saved_entry(kind, data)
     }
 }
 
+/// The entry in a `SaveMediaListEntry` response.
+fn saved_entry(kind: MediaKind, data: Value) -> Result<ListEntry, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Data {
+        save_media_list_entry: Option<WireEntry>,
+    }
+    let d: Data = serde_json::from_value(data).map_err(|e| Error::Decode(clean(&e.to_string())))?;
+    d.save_media_list_entry
+        .ok_or_else(|| Error::Decode("no entry in the response".into()))?
+        .into_entry(kind)?
+        .ok_or_else(|| Error::Decode("the saved entry has no media".into()))
+}
+
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod tests;

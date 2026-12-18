@@ -221,11 +221,22 @@ impl Schema {
         })
     }
 
-    /// Whether an input object type has this field.
-    pub(super) fn has_input_field(&self, ty: &str, field: &str) -> bool {
+    /// The output fields of a type, deprecated ones excluded.
+    pub(super) fn field_names(&self, ty: &str) -> BTreeSet<String> {
+        self.types.get(ty).map_or_else(BTreeSet::new, |t| {
+            t.fields
+                .iter()
+                .filter(|(_, f)| !f.deprecated)
+                .map(|(n, _)| n.clone())
+                .collect()
+        })
+    }
+
+    /// The fields of an input type.
+    pub(super) fn input_field_names(&self, ty: &str) -> BTreeSet<String> {
         self.types
             .get(ty)
-            .is_some_and(|t| t.input_fields.contains(field))
+            .map_or_else(BTreeSet::new, |t| t.input_fields.clone())
     }
 
     /// The values of an enum type, deprecated ones excluded.
@@ -238,6 +249,46 @@ impl Schema {
                 .collect()
         })
     }
+}
+
+/// Where the list options round trip no longer covers the schema: a
+/// field that can be read but is not sent, one that is sent but cannot be
+/// read, or a new field that can only be written.
+pub(super) fn round_trip_drift(schema: &Schema) -> Vec<String> {
+    use super::lists::{COMPARED_SETTINGS, ROUND_TRIP_FIELDS, WRITE_ONLY_FIELDS};
+    let ours: BTreeSet<String> = ROUND_TRIP_FIELDS.iter().map(|s| (*s).to_owned()).collect();
+    let read = schema.field_names("MediaListTypeOptions");
+    let written = schema.input_field_names("MediaListOptionsInput");
+    let mut out = Vec::new();
+    for f in read.difference(&ours) {
+        out.push(format!(
+            "MediaListTypeOptions.{f} can be read but is not sent"
+        ));
+    }
+    for f in ours.difference(&read) {
+        out.push(format!(
+            "{f} is sent but MediaListTypeOptions cannot read it"
+        ));
+    }
+    for f in ours.difference(&written) {
+        out.push(format!(
+            "{f} is sent but MediaListOptionsInput has no such field"
+        ));
+    }
+    for f in written.difference(&read) {
+        if !WRITE_ONLY_FIELDS.contains(&f.as_str()) {
+            out.push(format!(
+                "MediaListOptionsInput.{f} is new and cannot be read back"
+            ));
+        }
+    }
+    let options = schema.field_names("MediaListOptions");
+    for s in COMPARED_SETTINGS {
+        if !options.contains(s) {
+            out.push(format!("MediaListOptions has no {s}"));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -745,6 +796,70 @@ mod tests {
         );
     }
 
+    fn list_options_schema(read: &[&str], written: &[&str]) -> Schema {
+        let fields = |names: &[&str]| -> Vec<Value> {
+            names
+                .iter()
+                .map(|n| field(n, named("SCALAR", "String"), json!([])))
+                .collect()
+        };
+        let input: Vec<Value> = written.iter().map(|n| json!({ "name": n })).collect();
+        let data = json!({ "__schema": {
+            "queryType": { "name": "Query" },
+            "mutationType": null,
+            "types": [
+                { "name": "Query", "kind": "OBJECT", "enumValues": null, "fields": [] },
+                { "name": "MediaListTypeOptions", "kind": "OBJECT", "enumValues": null,
+                  "fields": fields(read) },
+                { "name": "MediaListOptions", "kind": "OBJECT", "enumValues": null,
+                  "fields": fields(&["scoreFormat", "rowOrder", "animeList", "mangaList"]) },
+                { "name": "MediaListOptionsInput", "kind": "INPUT_OBJECT", "enumValues": null,
+                  "fields": null, "inputFields": input },
+            ]
+        }});
+        Schema::from_introspection(&data).unwrap()
+    }
+
+    #[test]
+    fn the_round_trip_check_catches_each_kind_of_new_field() {
+        use super::super::lists::ROUND_TRIP_FIELDS as OURS;
+        let with = |extra: &'static str| -> Vec<&'static str> {
+            OURS.iter().copied().chain([extra]).collect()
+        };
+        // Today's shape: our fields both ways, plus the write-only theme.
+        let ok = list_options_schema(&OURS, &with("theme"));
+        assert_eq!(round_trip_drift(&ok), Vec::<String>::new());
+        // A new field on both sides that we would not send.
+        let both = list_options_schema(&with("newToggle"), &with("newToggle"));
+        assert_eq!(
+            round_trip_drift(&both),
+            vec!["MediaListTypeOptions.newToggle can be read but is not sent"]
+        );
+        // A field we send that can no longer be read.
+        let gone = list_options_schema(&OURS[1..], &OURS);
+        assert_eq!(
+            round_trip_drift(&gone),
+            vec![
+                "sectionOrder is sent but MediaListTypeOptions cannot read it",
+                "MediaListOptionsInput.sectionOrder is new and cannot be read back",
+            ]
+        );
+        // A new write-only field.
+        let blind = list_options_schema(&OURS, &with("hidden"));
+        assert_eq!(
+            round_trip_drift(&blind),
+            vec!["MediaListOptionsInput.hidden is new and cannot be read back"]
+        );
+    }
+
+    #[test]
+    fn the_selection_sends_exactly_the_round_trip_fields() {
+        let selected: Vec<&str> = super::super::queries::TYPE_OPTION_FIELDS
+            .split_whitespace()
+            .collect();
+        assert_eq!(selected, super::super::lists::ROUND_TRIP_FIELDS);
+    }
+
     #[test]
     fn our_operations_parse() {
         for (name, src) in super::super::queries::ALL {
@@ -801,11 +916,9 @@ mod live {
         if have != want {
             failures.push(format!("MediaListStatus is now {have:?}"));
         }
-        // SET_CUSTOM_LISTS sends `{ customLists: [...] }` in a variable,
-        // which the operation check cannot see.
-        if !schema.has_input_field("MediaListOptionsInput", "customLists") {
-            failures.push("MediaListOptionsInput has no customLists".into());
-        }
+        // SET_LIST_OPTIONS sends whole input objects in variables, which
+        // the operation check cannot see.
+        failures.extend(round_trip_drift(&schema));
         let kinds = schema.enum_values("MediaType");
         if !(kinds.contains("ANIME") && kinds.contains("MANGA")) {
             failures.push(format!("MediaType is now {kinds:?}"));

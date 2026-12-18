@@ -17,6 +17,8 @@
 //! bounded bodies and timeouts.
 
 pub mod anilist;
+pub mod backup;
+pub mod editor;
 mod error;
 mod http;
 pub mod limiter;
@@ -28,10 +30,11 @@ pub mod sync;
 mod test_server;
 pub mod token;
 
-pub use error::Error;
+pub use editor::{ListOp, PlannedMutation};
+pub use error::{Error, UnexpectedChange};
 pub use model::{
     Capabilities, EntryId, EntryUpdate, ListEntry, ListStatus, MAX_LIST_NAME, Media, MediaKind,
-    Progress, RemoteId, Score, Title, UserId, Viewer, valid_list_name,
+    Progress, RemoteId, Score, Title, UserId, Viewer, same_list_name, valid_list_name,
 };
 pub use token::AccessToken;
 
@@ -161,11 +164,14 @@ pub trait Tracker: Send + Sync {
     }
 
     /// Creates a custom list. Returns the names as the tracker now has
-    /// them. An existing name is not an error.
+    /// them. Use [`editor::ListEditor`], which backs up first.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a name [`valid_list_name`] refuses.
+    /// - [`Error::Invalid`] for a name [`valid_list_name`] refuses.
+    /// - [`Error::Conflict`] when a list of that name exists, in any case.
+    /// - [`Error::NameAltered`] when the tracker stored another name.
+    /// - [`Error::UnexpectedChange`] when the write changed anything else.
     fn create_custom_list(
         &self,
         _token: &AccessToken,
@@ -211,10 +217,12 @@ pub trait Tracker: Send + Sync {
     ///
     /// # Errors
     ///
-    /// See [`Error`].
+    /// [`Error::UnexpectedChange`] when the delete changed anything but
+    /// that list and the entries' membership of it.
     fn delete_custom_list(
         &self,
         _token: &AccessToken,
+        _user: UserId,
         _kind: MediaKind,
         _name: &str,
     ) -> Result<bool, Error> {
@@ -226,7 +234,11 @@ pub trait Tracker: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a name [`valid_list_name`] refuses.
+    /// - [`Error::Invalid`] for a name [`valid_list_name`] refuses, or two
+    ///   names that differ only in case.
+    /// - [`Error::NotFound`] for a name that is not one of the user's
+    ///   lists.
+    /// - [`Error::UnexpectedChange`] when the save changed anything else.
     fn set_entry_lists(
         &self,
         _token: &AccessToken,
@@ -235,6 +247,33 @@ pub trait Tracker: Send + Sync {
         _media: RemoteId,
         _lists: &[String],
     ) -> Result<ListEntry, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// The user's list settings as the tracker holds them, in the
+    /// adapter's own shape, for backups and for showing the user.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without [`Capabilities::custom_lists`].
+    fn list_settings(&self, _token: &AccessToken) -> Result<serde_json::Value, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Runs the reads and the planning of `op` and returns the exact
+    /// mutations it would send, with their variables, sending nothing.
+    /// The token is never part of the result.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `op` that are found before writing, e.g.
+    /// [`Error::Conflict`] or [`Error::Invalid`].
+    fn dry_run(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        _op: &ListOp,
+    ) -> Result<Vec<PlannedMutation>, Error> {
         Err(Error::Unsupported("custom lists"))
     }
 }
