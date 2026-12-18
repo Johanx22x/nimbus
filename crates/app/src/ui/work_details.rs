@@ -1815,10 +1815,14 @@ pub fn rows_at(
         .collect()
 }
 
-/// The airing times and titles of `episodes`, by number. A title the
-/// tracker numbers past the work's `count` is a later season's numbering
-/// ("Episode 13" of a second cour of 12): when every such title is past
-/// it, they are numbered again from 1; otherwise they are left out.
+/// The airing times and titles of `episodes`, by number.
+///
+/// A title the tracker numbers past the work's `count` with no airing of
+/// that number is a later season's numbering ("Episode 13" of a second
+/// cour of 12). When the lowest title (episode 0 aside) is exactly
+/// `count + 1`, the titles are numbered again from 1; other titles past
+/// the count are left out, as the offset is not known. A title whose
+/// number the airing schedule also uses is kept as numbered.
 fn episode_info(
     episodes: &[EpisodeInfo],
     count: Option<u32>,
@@ -1832,17 +1836,21 @@ fn episode_info(
         .filter_map(|e| Some((e.number, e.title.as_deref()?)));
     let titles = match count {
         Some(count) if count > 0 => {
-            let past = |n: u32| n > count && !airing.contains_key(&n);
-            let first = named.clone().map(|(n, _)| n).min();
+            let scheduled = |n: u32| airing.contains_key(&n);
+            let past = |n: u32| n > count && !scheduled(n);
+            let first = named.clone().map(|(n, _)| n).filter(|n| *n > 0).min();
             let shift = match first {
-                // Every title past the count: a later season's numbering.
-                Some(first) if past(first) => first - 1,
+                Some(first) if past(first) && first == count + 1 => count,
                 _ => 0,
             };
             named
                 .filter_map(|(n, t)| {
-                    let n = if past(n) { n.checked_sub(shift)? } else { n };
-                    (1..=count).contains(&n).then_some((n, t))
+                    if past(n) {
+                        let n = n.checked_sub(shift)?;
+                        (shift > 0 && (1..=count).contains(&n)).then_some((n, t))
+                    } else {
+                        ((1..=count).contains(&n) || scheduled(n)).then_some((n, t))
+                    }
                 })
                 .collect()
         }

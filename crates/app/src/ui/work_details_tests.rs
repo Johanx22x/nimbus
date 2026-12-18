@@ -749,6 +749,32 @@ fn rows_follow_the_progress_and_the_airing_schedule() {
     assert_eq!(rows.len(), 12);
     assert_eq!(rows[0].title.as_deref(), Some("Part 13"));
     assert!(rows[1..].iter().all(|r| r.title.is_none()));
+    // An episode-0 title does not keep the others from being renumbered.
+    let mut zero = cour.clone();
+    zero.push(EpisodeInfo {
+        number: 0,
+        title: Some("Recap".into()),
+        airing_at: None,
+    });
+    let rows = super::rows(&d, Some(&zero), NOW);
+    assert_eq!(rows[0].title.as_deref(), Some("Part 13"));
+    assert_eq!(rows[11].title.as_deref(), Some("Part 24"));
+    // A later season titled from 15, with 13 and 14 missing: the offset
+    // is not known, so the titles are left out rather than put 2 early.
+    let gap: Vec<EpisodeInfo> = cour.iter().filter(|e| e.number >= 15).cloned().collect();
+    let rows = super::rows(&d, Some(&gap), NOW);
+    assert_eq!(rows.len(), 12);
+    assert!(rows.iter().all(|r| r.title.is_none()), "{rows:?}");
+    // A schedule that goes on from 13 to 24: its titles keep its numbers.
+    let mut continued = cour.clone();
+    for e in &mut continued {
+        e.airing_at = Some(NOW - 86_400 * u64::from(30 - e.number));
+    }
+    let rows = super::rows(&d, Some(&continued), NOW);
+    assert_eq!(rows.len(), 24);
+    assert_eq!(rows[12].title.as_deref(), Some("Part 13"));
+    assert_eq!(rows[23].title.as_deref(), Some("Part 24"));
+    assert!(rows[..12].iter().all(|r| r.title.is_none()));
     // A manga without a chapter count lists what was read.
     let manga = fake.details(2);
     let mut open_ended = manga.clone();
