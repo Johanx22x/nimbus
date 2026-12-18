@@ -30,7 +30,7 @@ use jiff::{
 use tracker::{MediaCard, sync::WorkKey as RemoteKey};
 
 use super::{
-    ButtonKind, Navigate, action_button, cover,
+    ButtonKind, Navigate, action_button, art_frame, cover,
     icons::{Icon, icon},
     kind_badge,
     layout::{self, CardFocus, ContentBox, Grid, page_row},
@@ -632,6 +632,26 @@ fn shade(alpha: f32) -> gpui::Rgba {
     }
 }
 
+/// The width of [`spot_edge`]: twice the banner's inset, so its inner
+/// edge falls on the banner's solid pixels.
+const SPOT_EDGE: Pixels = px(2.0);
+
+/// A ring of the window's background around the Spotlight's whole box,
+/// over the banner and its shades. The banner sits a hairline inside the
+/// box, so the ring's outer edge is over nothing and its solid part over
+/// the banner's anti-aliased edge, which then never blends with a shade
+/// on any side: where there is no shade (the top right), the ring is the
+/// background the banner's edge would show anyway.
+fn spot_edge(cx: &App) -> gpui::Div {
+    div()
+        .debug_selector(|| "spot-edge".into())
+        .absolute()
+        .inset_0()
+        .rounded(SPOT_RADIUS)
+        .border(SPOT_EDGE)
+        .border_color(Theme::get(cx).colors.background)
+}
+
 /// Narrowest a day of "This week" gets: a 30 px cover beside two lines
 /// of a title still holds about 15 characters a line.
 const DAY_MIN: Pixels = px(160.0);
@@ -741,14 +761,19 @@ impl HomeView {
             .into_any_element()
     }
 
+    /// A slide's banner. It sits a hairline inside the Spotlight's box,
+    /// rounded that much less, under [`spot_edge`], which covers its
+    /// anti-aliased edge all round: a shade laid over the same edge would
+    /// blend with it and let its colour show along the rounded corners.
     fn banner(&self, slide: &Slide, cx: &mut Context<Self>) -> AnyElement {
         div()
+            .debug_selector(|| "spot-art".into())
             .absolute()
-            .inset_0()
+            .inset(art_frame::HAIRLINE)
             .child(cover::item_banner(
                 &slide.item,
                 &self.images,
-                SPOT_RADIUS,
+                art_frame::inner_radius(SPOT_RADIUS, art_frame::HAIRLINE),
                 cx,
             ))
             .into_any_element()
@@ -802,8 +827,9 @@ impl HomeView {
                 .flex_none()
                 .w(px(64.0))
                 .h(px(96.0))
+                // The art fills it, placeholder and all: no fill under it
+                // to fringe its corners.
                 .rounded(r)
-                .bg(c.placeholder)
                 .opacity(if on { 1.0 } else { 0.55 })
                 .hover(|s| s.opacity(1.0))
                 .when(on, |d| d.top(px(-6.0)).shadow(ring))
@@ -1014,8 +1040,9 @@ impl HomeView {
                 .w_full()
                 .h(height)
                 .flex_none()
+                // The banner fills it, its placeholder too, so nothing is
+                // drawn under its rounded corners to fringe them.
                 .rounded(SPOT_RADIUS)
-                .bg(c.surface)
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.set_hovered(*hovered, cx);
                 }))
@@ -1023,6 +1050,7 @@ impl HomeView {
                 .child(current)
                 .children(shades)
                 .child(bottom)
+                .child(spot_edge(cx))
                 .child(
                     div()
                         .debug_selector(|| "spot-body".into())
@@ -1180,7 +1208,6 @@ impl HomeView {
                                 .w(px(30.0))
                                 .h(px(45.0))
                                 .rounded(px(4.0))
-                                .bg(c.placeholder)
                                 .child(art),
                         )
                         .child(
@@ -1677,6 +1704,9 @@ impl HomeView {
             .id("home")
             .size_full()
             .overflow_y_scroll()
+            // Only up and down: a sideways swipe over a row of cards
+            // scrolls the row, never the page.
+            .restrict_scroll_to_axis()
             .track_scroll(self.scroll.handle())
             .flex()
             .flex_col()
@@ -1779,6 +1809,21 @@ mod tests {
         assert_eq!(index(&view, cx), 0);
         wait(cx, Duration::from_secs(1));
         assert_eq!(index(&view, cx), 1);
+    }
+
+    #[gpui::test]
+    fn the_spotlights_edge_covers_its_banners_edge_all_round(cx: &mut TestAppContext) {
+        let (_, cx) = home(cx, 2);
+        let spot = cx.debug_bounds("spotlight").expect("the spotlight");
+        let edge = cx.debug_bounds("spot-edge").expect("its edge");
+        let art = cx.debug_bounds("spot-art").expect("its banner");
+        assert_eq!(edge, spot, "the ring runs round the whole box");
+        // The banner a hairline in on every side: its edge lies under the
+        // ring's solid part, not under the ring's own edge.
+        let h = art_frame::HAIRLINE;
+        assert_eq!(art.origin, spot.origin + gpui::point(h, h));
+        assert_eq!(art.size, spot.size - gpui::size(h * 2.0, h * 2.0));
+        assert!(SPOT_EDGE > h, "the ring reaches past the banner's edge");
     }
 
     #[gpui::test]

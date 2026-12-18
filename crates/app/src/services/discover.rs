@@ -72,7 +72,7 @@ pub const MIN_SHARED: usize = 24;
 /// Most lists kept in memory; the least recently shown goes first.
 pub const MAX_FEEDS: usize = 24;
 
-/// The season now and the one after, by the tracker's calendar.
+/// The season now and the one after, by calendar quarter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Seasons {
     /// The season `now` is in.
@@ -81,9 +81,9 @@ pub struct Seasons {
     pub next: SeasonYear,
 }
 
-/// The seasons at `now`, by the tracker's convention: December counts as
-/// the next year's winter, so December 2026 is Winter 2027 and the next
-/// season is Spring 2027. `None` before 1970 or past the last year.
+/// The seasons at `now`, by calendar quarter (UTC): Winter is January to
+/// March of its own year, so December 2026 is Fall 2026 and the next
+/// season is Winter 2027. `None` before 1970 or past the last year.
 #[must_use]
 pub fn seasons_at(now: SystemTime) -> Option<Seasons> {
     let current = SeasonYear::at(now)?;
@@ -105,19 +105,18 @@ pub fn next_season(s: SeasonYear) -> Option<SeasonYear> {
     Some(SeasonYear { season, year })
 }
 
-/// When the season `now` is in ends, by the tracker's calendar (UTC):
-/// the first day of the next season's first month. `None` where
+/// When the season `now` is in ends, by calendar quarter (UTC): the
+/// first day of the next season's first month. `None` where
 /// [`seasons_at`] has none.
 #[must_use]
 pub fn season_ends_at(now: SystemTime) -> Option<SystemTime> {
     let next = seasons_at(now)?.next;
     let year = i64::from(next.year);
     let (year, month) = match next.season {
-        // Winter starts in the December before its year.
-        Season::Winter => (year - 1, 12),
-        Season::Spring => (year, 3),
-        Season::Summer => (year, 6),
-        Season::Fall => (year, 9),
+        Season::Winter => (year, 1),
+        Season::Spring => (year, 4),
+        Season::Summer => (year, 7),
+        Season::Fall => (year, 10),
     };
     let days = u64::try_from(days_from_civil(year, month)).ok()?;
     Some(UNIX_EPOCH + Duration::from_secs(days * 86_400))
@@ -465,12 +464,12 @@ pub struct FeedKey {
 }
 
 /// The year a season picked without one stands for, in `seasons`: the
-/// most recent time that season started, the current one included. A
-/// winter's year is the year of its January, and it starts the December
-/// before. In December 2026 (Winter 2027), "Winter" is Winter 2027 and
-/// "Spring", "Summer" and "Fall" are those of 2026; in July 2026 (Summer
-/// 2026), "Fall" is Fall 2025. Never a season still to come, so a list
-/// opened with a season and no year is never one of works not out yet.
+/// most recent time that season started, the current one included.
+/// Seasons are calendar quarters of their own year. In December 2026
+/// (Fall 2026), every season is that of 2026; in February 2027 (Winter
+/// 2027), "Winter" is Winter 2027 and the others are those of 2026. Never
+/// a season still to come, so a list opened with a season and no year is
+/// never one of works not out yet.
 #[must_use]
 pub fn season_year(season: Season, seasons: Seasons) -> Option<u16> {
     let order = |s: Season| match s {
@@ -1608,21 +1607,50 @@ mod tests {
     }
 
     #[test]
-    fn december_counts_as_the_next_winter() {
+    fn seasons_are_calendar_quarters() {
+        // 2026-12-18: Fall 2026, followed by Winter 2027.
         assert_eq!(
             now(),
             Seasons {
-                current: sy(Season::Winter, 2027),
-                next: sy(Season::Spring, 2027),
-            }
-        );
-        // 2026-11-30T23:59:59Z is still Fall 2026, followed by Winter 2027.
-        assert_eq!(
-            seasons_at(at(1_796_083_199)),
-            Some(Seasons {
                 current: sy(Season::Fall, 2026),
                 next: sy(Season::Winter, 2027),
-            })
+            }
+        );
+        let current = |secs: u64| seasons_at(at(secs)).map(|s| s.current);
+        // Each boundary: the last second of a quarter and the next one.
+        let boundaries = [
+            // 2026-03-31T23:59:59Z / 2026-04-01T00:00:00Z.
+            (
+                1_775_001_599,
+                sy(Season::Winter, 2026),
+                sy(Season::Spring, 2026),
+            ),
+            // 2026-06-30T23:59:59Z / 2026-07-01T00:00:00Z.
+            (
+                1_782_863_999,
+                sy(Season::Spring, 2026),
+                sy(Season::Summer, 2026),
+            ),
+            // 2026-09-30T23:59:59Z / 2026-10-01T00:00:00Z.
+            (
+                1_790_812_799,
+                sy(Season::Summer, 2026),
+                sy(Season::Fall, 2026),
+            ),
+            // 2026-12-31T23:59:59Z / 2027-01-01T00:00:00Z.
+            (
+                1_798_761_599,
+                sy(Season::Fall, 2026),
+                sy(Season::Winter, 2027),
+            ),
+        ];
+        for (last, before, after) in boundaries {
+            assert_eq!(current(last), Some(before), "{last}");
+            assert_eq!(current(last + 1), Some(after), "{last} + 1");
+        }
+        assert_eq!(
+            seasons_at(at(1_798_761_600)).map(|s| s.next),
+            Some(sy(Season::Spring, 2027))
         );
         assert_eq!(
             next_season(sy(Season::Summer, 2027)),
@@ -1679,15 +1707,16 @@ mod tests {
             }
         );
         // A season without a year: the most recent of that name that has
-        // started. In December 2026 that is Winter 2027, Fall 2026.
+        // started. In December 2026 that is Winter 2026, Fall 2026.
         let mut winter = key(MediaKind::Anime, DiscoverSort::Popularity);
         winter.filters.season = Some(Season::Winter);
         assert_eq!(
             (query(&winter).1.season, query(&winter).1.year),
-            (Some(Season::Winter), Some(2027))
+            (Some(Season::Winter), Some(2026)),
+            "never a winter to come"
         );
         winter.filters.season = Some(Season::Fall);
-        assert_eq!(query(&winter).1.year, Some(2026), "never a fall to come");
+        assert_eq!(query(&winter).1.year, Some(2026), "the current fall");
         winter.filters.year = Some(2019);
         assert_eq!(query(&winter).1.year, Some(2019), "a year picked wins");
         // Manga has no seasons, and a format of the other kind goes.
@@ -1709,24 +1738,25 @@ mod tests {
         use Season::{Fall, Spring, Summer, Winter};
         let year = |secs: u64, s: Season| season_year(s, seasons_at(at(secs)).unwrap());
         let all = |secs: u64| [Winter, Spring, Summer, Fall].map(|s| year(secs, s));
-        // 2026-12-18: Winter 2027 has started, the rest are 2026's.
+        // 2026-12-18, Fall 2026: every season is 2026's.
         let dec = all(DEC_2026);
-        assert_eq!(dec, [Some(2027), Some(2026), Some(2026), Some(2026)]);
-        // 2026-12-01T00:00:00Z, the first moment of Winter 2027.
-        assert_eq!(all(1_796_083_200), dec);
-        // 2026-11-30T23:59:59Z, still Fall 2026: Winter 2027 is to come.
-        let nov = all(1_796_083_199);
-        assert_eq!(nov, [Some(2026), Some(2026), Some(2026), Some(2026)]);
-        // 2027-01-01T00:00:00Z: still Winter 2027.
-        assert_eq!(all(1_798_761_600), dec);
+        assert_eq!(dec, [Some(2026), Some(2026), Some(2026), Some(2026)]);
+        // 2026-12-31T23:59:59Z: still Fall 2026, Winter 2027 is to come.
+        assert_eq!(all(1_798_761_599), dec);
+        // 2027-01-01T00:00:00Z, the first moment of Winter 2027.
+        let jan = all(1_798_761_600);
+        assert_eq!(jan, [Some(2027), Some(2026), Some(2026), Some(2026)]);
+        // 2027-02-10T00:00:00Z, Winter 2027: Fall is last year's.
+        assert_eq!(year(1_802_217_600, Fall), Some(2026));
+        assert_eq!(year(1_802_217_600, Winter), Some(2027));
         // 2026-07-15T12:00:00Z, Summer 2026: Fall is last year's.
         let jul = all(1_784_116_800);
         assert_eq!(jul, [Some(2026), Some(2026), Some(2026), Some(2025)]);
-        // 2026-02-28T23:59:59Z, Winter 2026, then Spring 2026 a second on.
-        let feb = all(1_772_323_199);
-        assert_eq!(feb, [Some(2026), Some(2025), Some(2025), Some(2025)]);
-        let mar = all(1_772_323_200);
-        assert_eq!(mar, [Some(2026), Some(2026), Some(2025), Some(2025)]);
+        // 2026-03-31T23:59:59Z, Winter 2026, then Spring 2026 a second on.
+        let mar = all(1_775_001_599);
+        assert_eq!(mar, [Some(2026), Some(2025), Some(2025), Some(2025)]);
+        let apr = all(1_775_001_600);
+        assert_eq!(apr, [Some(2026), Some(2026), Some(2025), Some(2025)]);
         // None before the first year.
         let first = Seasons {
             current: sy(Winter, 0),
@@ -2034,7 +2064,8 @@ mod tests {
         d.finish(&k, r.generation, ok(page(0..2, 1, false)));
         assert!(!d.reset_if_changed(ReadTag::anonymous(), Some(now())));
         assert!(d.open(&k).is_none(), "cached");
-        let spring = seasons_at(at(DEC_2026 + 90 * 86_400));
+        // 2027-04-02, Spring 2027.
+        let spring = seasons_at(at(DEC_2026 + 105 * 86_400));
         assert!(d.reset_if_changed(ReadTag::anonymous(), spring));
         let r = d.open(&k).unwrap();
         assert_eq!(r.filters.year, Some(2027), "this spring, now it began");
@@ -2207,16 +2238,13 @@ mod tests {
 
     #[test]
     fn a_season_ends_on_the_first_day_of_the_next_one() {
-        // Winter 2027 ends on 2027-03-01T00:00:00Z.
-        assert_eq!(season_ends_at(at(DEC_2026)), Some(at(1_803_859_200)));
-        // Fall 2026 ends on 2026-12-01T00:00:00Z, where Winter 2027 starts.
-        assert_eq!(season_ends_at(at(1_796_083_199)), Some(at(1_796_083_200)));
-        assert_eq!(
-            seasons_at(at(1_796_083_200)).map(|s| s.current),
-            Some(sy(Season::Winter, 2027))
-        );
-        // Summer 2026 (July) ends on 2026-09-01T00:00:00Z.
-        assert_eq!(season_ends_at(at(1_783_000_000)), Some(at(1_788_220_800)));
+        // Fall 2026 ends on 2027-01-01T00:00:00Z, where Winter 2027 starts.
+        assert_eq!(season_ends_at(at(DEC_2026)), Some(at(1_798_761_600)));
+        assert_eq!(season_ends_at(at(1_798_761_599)), Some(at(1_798_761_600)));
+        // Winter 2027 ends on 2027-04-01T00:00:00Z.
+        assert_eq!(season_ends_at(at(1_798_761_600)), Some(at(1_806_537_600)));
+        // Summer 2026 (July) ends on 2026-10-01T00:00:00Z.
+        assert_eq!(season_ends_at(at(1_783_000_000)), Some(at(1_790_812_800)));
     }
 
     #[test]

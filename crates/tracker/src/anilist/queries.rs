@@ -28,7 +28,8 @@ macro_rules! card_fields {
 }
 
 /// The fields read for every list entry, with the two cover sizes the
-/// app draws (the largest, and the next as a fallback) and the banner, so
+/// app draws (the largest, and the next as a fallback), the cover's
+/// colour for its placeholder, and the banner, so
 /// a work in the user's list shows its art without a catalogue read.
 macro_rules! entry_fields {
     () => {
@@ -37,7 +38,7 @@ macro_rules! entry_fields {
             "hiddenFromStatusLists customLists repeat priority private notes advancedScores ",
             "startedAt { year month day } completedAt { year month day } media { ",
             media_fields!(),
-            " coverImage { extraLarge large } bannerImage }"
+            " coverImage { extraLarge large color } bannerImage }"
         )
     };
 }
@@ -70,9 +71,9 @@ macro_rules! list_option_fields {
     };
 }
 /// Who the token belongs to, with the account's own adult content and
-/// title language options, so the app can follow them.
-pub const VIEWER: &str =
-    "query Viewer { Viewer { id name options { displayAdultContent titleLanguage } } }";
+/// title language options, so the app can follow them, and its profile
+/// picture.
+pub const VIEWER: &str = "query Viewer { Viewer { id name options { displayAdultContent titleLanguage } avatar { large medium } } }";
 
 /// A user's whole list of one type, grouped by status (and custom lists).
 pub const LIST: &str = concat!(

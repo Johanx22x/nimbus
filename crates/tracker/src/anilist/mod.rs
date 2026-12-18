@@ -291,6 +291,25 @@ struct WireViewer {
     id: u64,
     name: String,
     options: Option<WireUserOptions>,
+    /// Kept as any JSON value, like the title language: a profile picture
+    /// of an unexpected shape reads as none, not as a failed sign-in.
+    avatar: Option<Value>,
+}
+
+/// The last path segment of the picture the tracker gives an account
+/// that has none of its own, in every size folder (measured 2026-12-18).
+const DEFAULT_AVATAR: &str = "default.png";
+
+/// The account's profile picture in `avatar`: the large size, else the
+/// medium one, if either passes [`catalog::image`]. The tracker's generic
+/// picture for an account without one is no picture, so the app's own
+/// placeholder shows instead.
+fn viewer_avatar(avatar: Option<&Value>) -> Option<ImageUrl> {
+    let avatar = avatar?;
+    ["large", "medium"].into_iter().find_map(|size| {
+        catalog::image(avatar.get(size).and_then(Value::as_str))
+            .filter(|url| url.path().rsplit('/').next() != Some(DEFAULT_AVATAR))
+    })
 }
 
 #[derive(Deserialize)]
@@ -451,6 +470,12 @@ impl WireEntryMedia {
         let c = self.cover_image.as_ref()?;
         loose_image(c.get("extraLarge")).or_else(|| loose_image(c.get("large")))
     }
+
+    /// The cover's colour, if it is a `#rrggbb` string.
+    fn cover_color(&self) -> Option<crate::Rgb> {
+        let c = self.cover_image.as_ref()?;
+        crate::Rgb::parse_hex(c.get("color")?.as_str()?)
+    }
 }
 
 #[derive(Deserialize)]
@@ -499,6 +524,7 @@ impl WireEntry {
             return Ok(None);
         };
         let cover = wire.cover();
+        let cover_color = wire.cover_color();
         let banner = loose_image(wire.banner_image.as_ref());
         let media = wire.media.into_media(kind)?;
         let status = parse_status(
@@ -536,6 +562,7 @@ impl WireEntry {
                 advanced_scores: self.advanced_scores.filter(|v| !v.is_null()),
             },
             cover,
+            cover_color,
             banner,
         }))
     }
@@ -583,6 +610,7 @@ impl Tracker for Client {
             id: UserId(v.id),
             name: label(&v.name, MAX_NAME_CHARS),
             display_adult: v.options.as_ref().and_then(|o| o.display_adult_content),
+            avatar: viewer_avatar(v.avatar.as_ref()),
             title_language: v
                 .options
                 .and_then(|o| o.title_language)

@@ -64,6 +64,13 @@ impl Item {
         self.entry.as_ref().and_then(|e| e.cover.as_ref())
     }
 
+    /// The cover's dominant colour the tracker sent with its list entry,
+    /// if any: the cover's placeholder before it was ever downloaded.
+    #[must_use]
+    pub fn list_cover_color(&self) -> Option<tracker::Rgb> {
+        self.entry.as_ref().and_then(|e| e.cover_color)
+    }
+
     /// The banner the tracker sent with its list entry, if any.
     #[must_use]
     pub fn list_banner(&self) -> Option<&tracker::ImageUrl> {

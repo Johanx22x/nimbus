@@ -265,6 +265,7 @@ pub fn entry(kind: MediaKind, id: u64, title: &str, status: ListStatus, count: u
         hidden_from_status_lists: false,
         details: EntryDetails::default(),
         cover: None,
+        cover_color: None,
         banner: None,
     }
 }
@@ -574,6 +575,7 @@ mod tests {
             name: "example-reader".into(),
             display_adult: None,
             title_language: None,
+            avatar: None,
         });
         let person = |i: u64| StaffCredit {
             person: Person {
@@ -622,6 +624,7 @@ mod tests {
             name: "example-reader".into(),
             display_adult: None,
             title_language: None,
+            avatar: None,
         });
         let url = fake.authorize_url(LoginFlow::Pin, "s123").unwrap();
         assert!(url.starts_with("https://tracker.invalid/"), "{url}");
@@ -638,6 +641,7 @@ mod tests {
             name: "example-reader".into(),
             display_adult: None,
             title_language: None,
+            avatar: None,
         };
         let fake = FakeTracker::new(viewer);
         fake.put_entry(entry(
@@ -686,6 +690,7 @@ mod tests {
             name: "example-reader".into(),
             display_adult: None,
             title_language: None,
+            avatar: None,
         });
         let update = |id| EntryUpdate {
             entry: None,

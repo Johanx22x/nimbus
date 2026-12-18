@@ -189,30 +189,30 @@ impl Render for Host {
     }
 }
 
-struct Rig<'a> {
-    view: Entity<RemoteWorkView>,
-    left: Pixels,
-    right: Pixels,
-    cx: &'a mut VisualTestContext,
+pub(crate) struct Rig<'a> {
+    pub(crate) view: Entity<RemoteWorkView>,
+    pub(crate) left: Pixels,
+    pub(crate) right: Pixels,
+    pub(crate) cx: &'a mut VisualTestContext,
 }
 
 impl Rig<'_> {
-    fn draw(&mut self) {
+    pub(crate) fn draw(&mut self) {
         self.cx.run_until_parked();
         self.cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
     }
 
-    fn bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
+    pub(crate) fn bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
         self.cx.debug_bounds(selector)
     }
 
-    fn has(&mut self, selector: &'static str) -> bool {
+    pub(crate) fn has(&mut self, selector: &'static str) -> bool {
         self.bounds(selector).is_some()
     }
 
-    fn click(&mut self, selector: &'static str) {
+    pub(crate) fn click(&mut self, selector: &'static str) {
         let b = self
             .bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is drawn"));
@@ -229,7 +229,7 @@ impl Rig<'_> {
 
 /// The page over `fake` in a window `w` × `h`, with `open` open, its
 /// reads run on `runner`, signed in without adult works.
-fn rig_with<'a>(
+pub(crate) fn rig_with<'a>(
     cx: &'a mut TestAppContext,
     fake: &Arc<CatalogFake>,
     runner: Runner,
@@ -300,18 +300,21 @@ fn on_a_wide_window_everything_is_centred_in_the_content_box(cx: &mut TestAppCon
     let (mut rig, _) = rig(cx, 2560.0, 1440.0, key(MediaKind::Anime, 1));
     let banner = rig.bounds("work-banner").expect("the banner");
     assert!(
-        (banner.size.width - px(1500.0)).abs() < px(1.0),
+        (banner.left() - rig.left).abs() <= px(1.0)
+            && (banner.right() - rig.right).abs() <= px(1.0),
         "{banner:?}"
     );
-    let margins = (banner.left() - rig.left, rig.right - banner.right());
+    let page = rig.bounds("work-top").expect("the header");
+    assert!((page.size.width - px(1500.0)).abs() < px(1.0), "{page:?}");
+    let margins = (page.left() - rig.left, rig.right - page.right());
     assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
     for selector in PARTS.iter().chain(&["work-recommendations"]) {
         let b = rig
             .bounds(selector)
             .unwrap_or_else(|| panic!("{selector} drawn"));
         assert!(
-            b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
-            "{selector}: {b:?} outside {banner:?}"
+            b.left() >= page.left() - px(0.5) && b.right() <= page.right() + px(0.5),
+            "{selector}: {b:?} outside {page:?}"
         );
     }
     // The side panel is 260 px, left of the sections, level with them.
@@ -349,6 +352,58 @@ fn at_the_minimum_window_nothing_overflows_and_the_panel_goes_under(cx: &mut Tes
     let side = rig.bounds("work-side").unwrap();
     let staff = rig.bounds("work-staff").unwrap();
     assert!(side.top() >= staff.bottom(), "{side:?} under {staff:?}");
+}
+
+/// Whether `inner` lies inside `outer` less a hairline on every side:
+/// flush with a bordered card's inner edge, not over its border.
+fn inside_the_border(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+    let e = px(0.01);
+    let h = art_frame::HAIRLINE;
+    inner.left() >= outer.left() + h - e
+        && inner.top() >= outer.top() + h - e
+        && inner.right() <= outer.right() - h + e
+        && inner.bottom() <= outer.bottom() - h + e
+}
+
+#[gpui::test]
+fn portraits_sit_inside_their_cards_border(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig(cx, 1600.0, 3200.0, key(MediaKind::Anime, 1));
+    let card = rig.bounds("work-character-0").expect("a character");
+    let face = rig.bounds("work-character-0-face").expect("their face");
+    let voice = rig
+        .bounds("work-character-0-voice")
+        .expect("the voice's face");
+    for b in [face, voice] {
+        assert!(inside_the_border(b, card), "{b:?} in {card:?}");
+        // As tall as the card's inside, so no band of the card shows
+        // above or below it.
+        let inside = card.size.height - art_frame::HAIRLINE * 2.0;
+        assert!((b.size.height - inside).abs() < px(0.01), "{b:?}");
+    }
+    // Flush with the card's sides: the character left, the voice right.
+    assert!((face.left() - card.left() - art_frame::HAIRLINE).abs() < px(0.01));
+    assert!((card.right() - voice.right() - art_frame::HAIRLINE).abs() < px(0.01));
+    let card = rig.bounds("work-staff-0").expect("a credit");
+    let face = rig.bounds("work-staff-0-face").expect("their face");
+    assert!(inside_the_border(face, card), "{face:?} in {card:?}");
+}
+
+#[gpui::test]
+fn the_trailers_shade_covers_exactly_its_thumbnail(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig(cx, 1600.0, 3200.0, key(MediaKind::Anime, 1));
+    let card = rig.bounds("work-trailer-open").expect("the trailer");
+    let art = rig.bounds("work-trailer-art").expect("its thumbnail");
+    let shade = rig.bounds("work-trailer-shade").expect("its shade");
+    assert_eq!(art, card);
+    assert_eq!(shade, art);
+    // Both rounded as the card, on every corner.
+    let r = crate::theme::Theme::shelf_dark("sans-serif".into())
+        .radii
+        .card;
+    let want = art_frame::testing::expected(art_frame::all(r));
+    for part in ["work-trailer-art", "work-trailer-shade"] {
+        assert_eq!(art_frame::testing::corners_of(part), Some(want), "{part}");
+    }
 }
 
 #[gpui::test]
@@ -915,102 +970,40 @@ fn cover_grids_keep_six_columns_until_they_get_narrow() {
     assert_eq!(cover_cols(px(100.0)), 2);
 }
 
-#[test]
-fn the_rows_shown_start_a_little_before_the_next_one() {
-    let row = |number: u32, state| Row {
-        number,
-        title: None,
-        airing_at: None,
-        state,
-    };
-    let all: Vec<Row> = (1..=500)
-        .map(|n| {
-            row(
-                n,
-                if n <= 300 {
-                    RowState::Done
-                } else {
-                    RowState::Open
-                },
-            )
-        })
-        .collect();
-    assert_eq!(row_window(&all, 0, 100), (290, 390, 300));
-    assert_eq!(row_window(&all, 100, 100), (190, 390, 300));
-    // Near the start, as before: from the first.
-    assert_eq!(row_window(&all[..5], 0, 100), (0, 5, 4));
-    let fresh: Vec<Row> = (1..=500).map(|n| row(n, RowState::Open)).collect();
-    assert_eq!(row_window(&fresh, 0, 100), (0, 100, 0));
-}
-
 #[gpui::test]
 fn a_long_runner_opens_around_the_next_episode(cx: &mut TestAppContext) {
-    let fake = fake();
-    let mut p = page(MediaKind::Anime);
-    p.episodes = (1..=1200)
-        .map(|n| EpisodeInfo {
-            number: n,
-            title: None,
-            airing_at: Some(NOW - 86_400 * u64::from(1300 - n)),
-        })
-        .collect();
-    fake.put_page(1, p);
-    fake.edit_work(1, |d| {
-        d.card.media.episodes = None;
-        d.card.next_airing = None;
-        if let Some(e) = d.list_entry.as_mut() {
-            e.progress.count = 1080;
-        }
-    });
-    let mut rig = rig_with(
-        cx,
-        &fake,
-        inline_runner(),
-        1600.0,
-        900.0,
-        key(MediaKind::Anime, 1),
-    );
-    rig.click("work-tab-episodes");
-    rig.draw();
-    assert!(rig.has("work-row-1071") && rig.has("work-row-1081"));
-    assert!(!rig.has("work-row-1070") && !rig.has("work-row-1"));
+    let mut rig = runner_at(cx, 1080, 1200, (1600.0, 900.0));
+    assert!(rig.has("work-row-1081"), "the next episode is drawn");
+    assert!(!rig.has("work-row-1"), "the first ones are far above");
     let page = rig.bounds("remote-work").expect("the page");
     let next = rig.bounds("work-row-1081").expect("the next episode");
     assert!(
         next.top() >= page.top() && next.bottom() <= page.bottom(),
         "{next:?} in {page:?}"
     );
-    // Back up to the button above them.
-    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll_handle());
-    let button = rig.bounds("work-earlier-rows").expect("Show earlier");
-    let y = scroll.offset().y + (page.top() + px(100.0) - button.top());
-    scroll.set_offset(gpui::point(px(0.0), y.min(px(0.0))));
-    rig.view.update(rig.cx, |_, cx| cx.notify());
-    rig.draw();
-    rig.click("work-earlier-rows");
-    assert!(rig.has("work-row-971") && !rig.has("work-row-970"));
+    // A third of the way down, as the list opens.
+    let third = page.top() + page.size.height / 3.0;
+    assert!(
+        (next.top() - third).abs() <= px(1.0),
+        "{next:?} at {third:?}"
+    );
 }
 
-/// The first row of the window whose top is inside the page, and its y.
-fn top_row(rig: &mut Rig<'_>, rows: std::ops::RangeInclusive<u32>) -> (u32, Pixels) {
-    let page = rig.bounds("remote-work").expect("the page");
-    rows.filter_map(|n| {
-        let id: &'static str = Box::leak(format!("work-row-{n}").into_boxed_str());
-        rig.bounds(id).map(|b| (n, b.top()))
-    })
-    .find(|(_, top)| *top >= page.top())
-    .expect("a row on screen")
-}
-
-/// A runner whose list stands at `progress` of 1200 aired episodes.
-fn runner_at(cx: &mut TestAppContext, progress: u32) -> Rig<'_> {
+/// A runner of `count` aired episodes, the list at `progress`, open on
+/// its Episodes tab in a window `size`.
+pub(crate) fn runner_at(
+    cx: &mut TestAppContext,
+    progress: u32,
+    count: u32,
+    (w, h): (f32, f32),
+) -> Rig<'_> {
     let fake = fake();
     let mut p = page(MediaKind::Anime);
-    p.episodes = (1..=1200)
+    p.episodes = (1..=count)
         .map(|n| EpisodeInfo {
             number: n,
             title: None,
-            airing_at: Some(NOW - 86_400 * u64::from(1300 - n)),
+            airing_at: Some(NOW - 86_400 * u64::from(count + 100 - n)),
         })
         .collect();
     fake.put_page(1, p);
@@ -1021,108 +1014,270 @@ fn runner_at(cx: &mut TestAppContext, progress: u32) -> Rig<'_> {
             e.progress.count = progress;
         }
     });
-    let mut rig = rig_with(
-        cx,
-        &fake,
-        inline_runner(),
-        1600.0,
-        900.0,
-        key(MediaKind::Anime, 1),
-    );
+    let mut rig = rig_with(cx, &fake, inline_runner(), w, h, key(MediaKind::Anime, 1));
     rig.click("work-tab-episodes");
     rig.draw();
     rig
 }
 
-/// Scrolls so the "Show earlier" button sits 100 px under the page top.
-fn scroll_to_earlier(rig: &mut Rig<'_>) {
-    let page = rig.bounds("remote-work").expect("the page");
-    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll_handle());
-    let button = rig.bounds("work-earlier-rows").expect("Show earlier");
-    let y = scroll.offset().y + (page.top() + px(100.0) - button.top());
-    scroll.set_offset(gpui::point(px(0.0), y.min(px(0.0))));
-    rig.view.update(rig.cx, |_, cx| cx.notify());
-    rig.draw();
+/// [`fake`] with fourteen related works and fourteen recommendations on
+/// the anime, more than any window fits in a row.
+pub(crate) fn fake_with_many() -> Arc<CatalogFake> {
+    let fake = fake();
+    let mut p = page(MediaKind::Anime);
+    p.facts.related = (0..14)
+        .map(|i| RelatedWork {
+            relation: Relation::Sequel,
+            card: card(300 + i, MediaKind::Anime, &format!("Related {i}")),
+        })
+        .collect();
+    p.facts.recommendations = (0..14)
+        .map(|i| card(400 + i, MediaKind::Anime, &format!("Liked {i}")))
+        .collect();
+    fake.put_page(1, p);
+    fake
 }
 
-#[gpui::test]
-fn showing_earlier_rows_keeps_the_row_on_screen_where_it_was(cx: &mut TestAppContext) {
-    let mut rig = runner_at(cx, 1080);
-    scroll_to_earlier(&mut rig);
-    let before = top_row(&mut rig, 1071..=1100);
-    rig.click("work-earlier-rows");
-    rig.draw();
-    assert!(rig.has("work-row-971"), "the rows above were added");
-    // The row that was on top is where it was; the added rows fill
-    // the button's place above it.
-    let id: &'static str = Box::leak(format!("work-row-{}", before.0).into_boxed_str());
-    assert_eq!(rig.bounds(id).map(|b| b.top()), Some(before.1));
-    assert!(top_row(&mut rig, 971..=1100).0 < before.0);
+/// The bounds of `selector`, built at run time.
+pub(crate) fn named(cx: &mut VisualTestContext, selector: String) -> Option<Bounds<Pixels>> {
+    cx.debug_bounds(Box::leak(selector.into_boxed_str()))
 }
 
-#[gpui::test]
-fn the_first_frame_after_showing_earlier_rows_is_already_in_place(cx: &mut TestAppContext) {
-    let mut rig = runner_at(cx, 1080);
-    scroll_to_earlier(&mut rig);
-    let before = top_row(&mut rig, 1071..=1100);
-    let button = rig.bounds("work-earlier-rows").expect("Show earlier");
-    rig.cx
-        .simulate_click(button.center(), gpui::Modifiers::none());
-    rig.draw();
-    // No frame had to move the rows back: the first one drawn after the
-    // click already had them in place.
-    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.rows_corrected()), 0.0);
-    let id: &'static str = Box::leak(format!("work-row-{}", before.0).into_boxed_str());
-    assert_eq!(rig.bounds(id).map(|b| b.top()), Some(before.1));
+/// Lets the page settle and draws it.
+fn redraw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
 }
 
-#[gpui::test]
-fn a_wheel_scroll_right_after_showing_earlier_rows_is_kept(cx: &mut TestAppContext) {
-    let mut rig = runner_at(cx, 1080);
-    scroll_to_earlier(&mut rig);
-    let before = top_row(&mut rig, 1071..=1100);
-    rig.view.update(rig.cx, RemoteWorkView::show_earlier);
-    // Scrolled 200 px down before the next frame.
-    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll_handle());
-    let o = scroll.offset();
-    scroll.set_offset(gpui::point(o.x, o.y - px(200.0)));
-    rig.view.update(rig.cx, |_, cx| cx.notify());
-    rig.draw();
-    assert!(rig.has("work-row-971"), "the rows above were added");
-    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.rows_corrected()), 0.0);
-    let id: &'static str = Box::leak(format!("work-row-{}", before.0).into_boxed_str());
-    assert_eq!(rig.bounds(id).map(|b| b.top()), Some(before.1 - px(200.0)));
-}
-
-#[gpui::test]
-fn the_last_earlier_rows_hand_focus_to_the_first_row_in_view(cx: &mut TestAppContext) {
-    // From 141: one click shows 41.., the next reaches episode 1.
-    let mut rig = runner_at(cx, 150);
-    scroll_to_earlier(&mut rig);
-    rig.click("work-earlier-rows");
-    rig.draw();
-    let (focus, _) = rig.view.read_with(rig.cx, |v, _| v.row_focus());
-    assert!(!rig.cx.update(|window, _| focus.is_focused(window)));
-    scroll_to_earlier(&mut rig);
-    let (number, y) = top_row(&mut rig, 41..=200);
-    rig.click("work-earlier-rows");
-    rig.draw();
-    assert!(!rig.has("work-earlier-rows"), "nothing is left above");
-    // The row that was first in view holds focus, where it was: the
-    // view did not move to episode 1.
-    let (focus, at) = rig.view.read_with(rig.cx, |v, _| v.row_focus());
-    assert_eq!(at, Some(number as usize - 1), "episode {number}");
-    let (focused, drawn) = rig
-        .cx
-        .update(|window, _| (focus.is_focused(window), focus.is_rendered(window)));
-    assert!(focused && drawn, "focused {focused}, drawn {drawn}");
-    let id: &'static str = Box::leak(format!("work-row-{number}").into_boxed_str());
-    let row = rig.bounds(id).expect("the focused row");
-    let page = rig.bounds("remote-work").expect("the page");
-    assert_eq!(row.top(), y, "the view stayed");
+/// Checks that the `section`'s cards are one row inside the page box,
+/// then walks focus along it with the Right key to its last card, which
+/// ends in view.
+pub(crate) fn one_row_to_the_end(cx: &mut VisualTestContext, section: &str, row: &CoverRow) {
+    let page = cx.debug_bounds("work-top").expect("the header");
+    let strip = named(cx, format!("{section}-row")).expect("the row");
     assert!(
-        row.top() >= page.top() && row.bottom() <= page.bottom(),
-        "{row:?} in {page:?}"
+        strip.left() >= page.left() - px(0.5) && strip.right() <= page.right() + px(0.5),
+        "{section}: {strip:?} past {page:?}"
+    );
+    let first = named(cx, format!("{section}-0")).expect("a card");
+    for i in 1..14 {
+        let b = named(cx, format!("{section}-{i}")).expect("every card is drawn");
+        assert_eq!(b.top(), first.top(), "{section}-{i} is on the first row");
+        assert!(b.left() > first.left());
+    }
+    let last = named(cx, format!("{section}-13")).expect("the last card");
+    assert!(
+        last.right() > strip.right(),
+        "the last card starts out of view"
+    );
+    // At rest the cards line up with the row's left edge.
+    assert!(
+        (first.left() - strip.left()).abs() < px(0.01),
+        "{first:?} {strip:?}"
+    );
+    assert!(
+        named(cx, format!("{section}-row-on")).is_some(),
+        "an arrow says there is more"
+    );
+    assert!(
+        named(cx, format!("{section}-row-back")).is_none(),
+        "nothing before the start"
+    );
+    let h = cx.update(|_, cx| row.handle(0, cx));
+    cx.update(|window, cx| h.focus(window, cx));
+    redraw(cx);
+    for _ in 0..13 {
+        cx.simulate_keystrokes("right");
+        redraw(cx);
+    }
+    let last_focus = cx.update(|_, cx| row.handle(13, cx));
+    assert!(cx.update(|window, _| last_focus.is_focused(window)));
+    let last = named(cx, format!("{section}-13")).expect("the last card");
+    // In view with its whole focus ring, inside the strip that scrolls.
+    let focus_ring = crate::ui::FOCUS_RING;
+    let strip = named(cx, format!("{section}-row-strip")).expect("the strip");
+    assert!(
+        last.left() - focus_ring >= strip.left() - px(0.01)
+            && last.right() + focus_ring <= strip.right() + px(0.01),
+        "{section}: {last:?} and its ring in view of {strip:?}"
+    );
+    // At the end, the arrow on is gone and the one back is there.
+    assert!(named(cx, format!("{section}-row-on")).is_none());
+    assert!(named(cx, format!("{section}-row-back")).is_some());
+}
+
+#[gpui::test]
+fn related_works_and_recommendations_are_one_row_on_a_wide_window(cx: &mut TestAppContext) {
+    let fake = fake_with_many();
+    let rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        2560.0,
+        1440.0,
+        key(MediaKind::Anime, 1),
+    );
+    let rows = rig.view.update(rig.cx, |v, _| {
+        (
+            v.tracked().related_row().clone(),
+            v.tracked().recommended_row().clone(),
+        )
+    });
+    one_row_to_the_end(rig.cx, "work-related", &rows.0);
+    one_row_to_the_end(rig.cx, "work-recommendations", &rows.1);
+}
+
+#[gpui::test]
+fn related_works_and_recommendations_are_one_row_at_the_minimum_window(cx: &mut TestAppContext) {
+    let fake = fake_with_many();
+    let rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        880.0,
+        600.0,
+        key(MediaKind::Anime, 1),
+    );
+    let rows = rig.view.update(rig.cx, |v, _| {
+        (
+            v.tracked().related_row().clone(),
+            v.tracked().recommended_row().clone(),
+        )
+    });
+    one_row_to_the_end(rig.cx, "work-related", &rows.0);
+    one_row_to_the_end(rig.cx, "work-recommendations", &rows.1);
+}
+
+#[gpui::test]
+fn the_arrows_page_the_row_to_its_end_and_back(cx: &mut TestAppContext) {
+    let fake = fake_with_many();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        1600.0,
+        3200.0,
+        key(MediaKind::Anime, 1),
+    );
+    let row = rig
+        .view
+        .update(rig.cx, |v, _| v.tracked().related_row().clone());
+    assert!(
+        !rig.has("work-related-row-back"),
+        "nothing before the start"
+    );
+    let mut clicks = 0;
+    while rig.has("work-related-row-on") {
+        rig.click("work-related-row-on");
+        clicks += 1;
+        assert!(clicks < 20, "the arrow on goes at the end");
+    }
+    assert!(clicks > 1, "the row takes more than one page");
+    let strip = rig.bounds("work-related-row").expect("the row");
+    let last = rig.bounds("work-related-13").expect("the last card");
+    assert!(
+        last.right() <= strip.right() + px(0.5),
+        "{last:?} in {strip:?}"
+    );
+    assert_eq!(row.scroll().offset().x, -row.scroll().max_offset().x);
+    let mut clicks = 0;
+    while rig.has("work-related-row-back") {
+        rig.click("work-related-row-back");
+        clicks += 1;
+        assert!(clicks < 20, "the arrow back goes at the start");
+    }
+    assert!(rig.has("work-related-row-on"));
+    assert_eq!(row.scroll().offset().x, px(0.0));
+    let first = rig.bounds("work-related-0").expect("the first card");
+    assert!(first.left() >= strip.left() - px(0.5));
+}
+
+/// The page over [`fake_with_many`] `w` × `h`, with its related works'
+/// row.
+fn many_rig(cx: &mut TestAppContext, w: f32, h: f32) -> (Rig<'_>, CoverRow) {
+    let fake = fake_with_many();
+    let rig = rig_with(cx, &fake, inline_runner(), w, h, key(MediaKind::Anime, 1));
+    let row = rig
+        .view
+        .update(rig.cx, |v, _| v.tracked().related_row().clone());
+    (rig, row)
+}
+
+/// The related card `ix` that has focus, if one does.
+fn focused_card(rig: &mut Rig<'_>, row: &CoverRow) -> Option<usize> {
+    (0..14).find(|&ix| {
+        let h = rig.cx.update(|_, cx| row.handle(ix, cx));
+        rig.cx.update(|window, _| h.is_focused(window))
+    })
+}
+
+#[gpui::test]
+fn another_work_starts_its_row_at_the_start_and_unfocused(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    let eighth = rig.cx.update(|_, cx| row.handle(8, cx));
+    rig.cx.update(|window, cx| eighth.focus(window, cx));
+    rig.draw();
+    assert!(
+        row.scroll().offset().x < px(0.0),
+        "the eighth card was brought in"
+    );
+    rig.view.update(rig.cx, |v, cx| {
+        v.open(key(MediaKind::Manga, 2), "Discover".into(), cx);
+    });
+    rig.draw();
+    rig.draw();
+    assert_eq!(row.scroll().offset().x, px(0.0));
+    assert!(
+        !rig.cx.update(|window, _| eighth.is_focused(window)),
+        "the old card let go"
+    );
+    assert_eq!(focused_card(&mut rig, &row), None);
+}
+
+#[gpui::test]
+fn the_row_is_one_tab_stop_that_comes_back_to_the_card_focused_last(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    let first = rig.cx.update(|_, cx| row.handle(0, cx));
+    rig.cx.update(|window, cx| first.focus(window, cx));
+    rig.draw();
+    for _ in 0..3 {
+        rig.cx.simulate_keystrokes("right");
+        rig.draw();
+    }
+    assert_eq!(focused_card(&mut rig, &row), Some(3));
+    // One Tab leaves the row, whatever card it was on.
+    rig.cx.update(gpui::Window::focus_next);
+    rig.draw();
+    assert_eq!(focused_card(&mut rig, &row), None, "Tab left the row");
+    // And one back comes in at the card focused last.
+    rig.cx.update(gpui::Window::focus_prev);
+    rig.draw();
+    assert_eq!(focused_card(&mut rig, &row), Some(3));
+}
+
+#[gpui::test]
+fn a_click_on_a_card_half_out_of_view_brings_it_in_with_its_ring(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    // The first card half out past the row's start.
+    let card = rig.bounds("work-related-0").expect("the first card");
+    row.scroll()
+        .set_offset(gpui::point(-card.size.width / 2.0, px(0.0)));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    let strip = rig.bounds("work-related-row-strip").expect("the strip");
+    let card = rig.bounds("work-related-0").expect("the first card");
+    assert!(card.left() < strip.left(), "{card:?} starts out of view");
+    let at = gpui::point(card.right() - px(10.0), card.top() + px(20.0));
+    rig.cx.simulate_click(at, gpui::Modifiers::none());
+    rig.draw();
+    assert_eq!(focused_card(&mut rig, &row), Some(0));
+    let card = rig.bounds("work-related-0").expect("the card");
+    let focus_ring = crate::ui::FOCUS_RING;
+    assert!(
+        card.left() - focus_ring >= strip.left() - px(0.01),
+        "{card:?} and its ring in view of {strip:?}"
     );
 }
 
@@ -1166,4 +1321,81 @@ fn discover_links_read_as_links_at_rest_and_take_the_accent_on_hover(cx: &mut Te
             }
         );
     });
+}
+
+#[gpui::test]
+fn the_arrows_follow_a_scroll_made_in_the_strips_own_layout(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    assert!(!rig.has("work-related-row-back"));
+    // A scroll the strip applies while it lays out, after the frame chose
+    // its arrows: one frame draws the old ones...
+    row.scroll().scroll_to_item(13);
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(row.scroll().offset().x < px(0.0), "the strip scrolled");
+    assert!(!rig.has("work-related-row-back"), "drawn before the scroll");
+    // ...and asks for the next, which draws the right ones, with nothing
+    // else notifying the page.
+    let frames = rig.cx.update(gpui::Window::simulate_next_frame);
+    assert!(frames > 0, "a frame was asked for");
+    rig.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(rig.has("work-related-row-back"));
+}
+
+/// Scrolls the page so the related row is in view, high in the window,
+/// and gives the row's centre and the page's scroll handle.
+fn row_in_view(rig: &mut Rig<'_>) -> (gpui::Point<Pixels>, gpui::ScrollHandle) {
+    let page = rig.view.read_with(rig.cx, |v, _| v.scroll_handle());
+    let strip = rig.bounds("work-related-row-strip").expect("the strip");
+    page.set_offset(gpui::point(px(0.0), -(strip.top() - px(150.0))));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    let strip = rig.bounds("work-related-row-strip").expect("the strip");
+    assert!(
+        page.max_offset().y > -page.offset().y + px(100.0),
+        "the page can still scroll down, so a stray move would show"
+    );
+    (strip.center(), page)
+}
+
+#[gpui::test]
+fn a_sideways_swipe_over_the_row_scrolls_the_row_not_the_page(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 900.0);
+    let (at, page) = row_in_view(&mut rig);
+    let before = page.offset().y;
+    rig.cx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-60.0), px(0.0))),
+        ..Default::default()
+    });
+    rig.draw();
+    assert!(row.scroll().offset().x < px(0.0), "the row scrolled");
+    assert_eq!(page.offset().y, before, "the page stayed");
+}
+
+#[gpui::test]
+fn with_reduced_motion_shift_and_the_wheel_scroll_only_the_row(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 900.0);
+    rig.cx.update(|_, cx| {
+        cx.set_global(crate::scroll::ScrollMotion {
+            wheel: false,
+            ..crate::scroll::ScrollMotion::default()
+        });
+    });
+    let (at, page) = row_in_view(&mut rig);
+    let before = page.offset().y;
+    // Shift and the wheel: the platform sends the notch sideways.
+    rig.cx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Lines(gpui::point(-1.0, 0.0)),
+        modifiers: gpui::Modifiers::shift(),
+        ..Default::default()
+    });
+    rig.draw();
+    assert!(row.scroll().offset().x < px(0.0), "the row scrolled");
+    assert_eq!(page.offset().y, before, "the page stayed");
 }

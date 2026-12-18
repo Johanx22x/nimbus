@@ -83,6 +83,7 @@ impl CatalogFake {
                 name: "example-reader".into(),
                 display_adult: None,
                 title_language: None,
+                avatar: None,
             }),
             state: Mutex::new(State::default()),
         }
