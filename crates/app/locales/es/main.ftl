@@ -52,6 +52,10 @@ sync-waiting = { $count ->
     [one] 1 cambio pendiente de sincronizar
    *[other] { $count } cambios pendientes de sincronizar
 }
+sync-refused = { $count ->
+    [one] 1 cambio rechazado por el tracker
+   *[other] { $count } cambios rechazados por el tracker
+}
 sync-expired = Vuelve a iniciar sesión para sincronizar
 
 ## Work detail
@@ -112,6 +116,7 @@ list-error-invalid-name = Usa de 1 a 64 caracteres, sin espacios al principio ni
 list-error-backup = No se pudo hacer copia de tus listas, así que no se envió nada.
 list-error-account = El tracker respondió por otra cuenta, así que no se envió nada.
 list-error-unexpected = El tracker cambió algo más. Revisa tus listas allí.
+list-error-changed = Tus listas cambiaron en el tracker desde la revisión. Revísalo otra vez.
 list-error-other = No ha funcionado: { $detail }
 dialog-cancel = Cancelar
 dialog-back = Atrás

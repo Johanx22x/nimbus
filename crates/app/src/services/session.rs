@@ -139,6 +139,12 @@ pub fn open(tokens: &mut dyn TokenSource, tracker: &dyn Tracker, now: SystemTime
     let Some(token) = tokens.load() else {
         return Opened::Not(SessionState::SignedOut, None);
     };
+    check(token, tracker, now)
+}
+
+/// Checks a loaded token: not past its expiry, and accepted by the
+/// tracker. An expired token is not sent at all.
+pub fn check(token: AccessToken, tracker: &dyn Tracker, now: SystemTime) -> Opened {
     if matches!(token.expiry(now), Expiry::Expired { .. }) {
         return Opened::Not(SessionState::Expired, None);
     }

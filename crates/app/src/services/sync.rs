@@ -23,7 +23,7 @@
 //! tracker has it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -37,12 +37,15 @@ use domain::{
     time::Timestamp,
     tracker::{TrackerKey, TrackerLink},
 };
+use sha2::{Digest, Sha256};
 use storage::Store;
 use tracker::{
-    AccessToken, Error, ListEntry, ListOp, MediaKind, PlannedMutation, Progress, Tracker,
+    AccessToken, Error, ListEntry, ListOp, MediaKind, PlannedMutation, Progress, RemoteId, Tracker,
+    UserId,
     editor::{Applied, ListEditor},
     secret::{StoreError, StoreStatus},
     sync::{self as plan_sync, Input, Limits, LocalEntry, OutboxChange, WorkKey},
+    token::Expiry,
 };
 
 use super::{
@@ -54,11 +57,17 @@ use super::{
 /// Outbox rows read per pass.
 const OUTBOX_BATCH: usize = 200;
 
+/// Failed attempts after which a change the tracker refuses for good is
+/// no longer sent. It stays in the outbox, counted as refused.
+pub const MAX_ATTEMPTS: u32 = 5;
+
 /// The quiet sidebar line, when there is one to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
     /// Changes wait in the outbox.
     Waiting(usize),
+    /// The tracker refused changes for good; they are no longer sent.
+    Refused(usize),
     /// The tracker refused the token: sign in again.
     SignInExpired,
 }
@@ -68,19 +77,24 @@ pub enum Notice {
 pub struct SyncStatus {
     /// The session.
     pub session: SessionState,
-    /// Changes in the outbox.
+    /// Changes in the outbox that will still be sent.
     pub pending: usize,
+    /// Changes the tracker refused [`MAX_ATTEMPTS`] times: kept, not sent.
+    pub refused: usize,
     /// The last pass's error, for logs and the settings screen.
     pub last_error: Option<String>,
 }
 
 impl SyncStatus {
     /// What the sidebar says: nothing while healthy. An expired sign-in
-    /// wins over waiting changes, because signing in is what sends them.
+    /// wins over the rest, because signing in is what sends changes;
+    /// refused changes win over waiting ones, because they need a look.
     #[must_use]
     pub fn notice(&self) -> Option<Notice> {
         if self.session == SessionState::Expired {
             Some(Notice::SignInExpired)
+        } else if self.refused > 0 {
+            Some(Notice::Refused(self.refused))
         } else if self.pending > 0 {
             Some(Notice::Waiting(self.pending))
         } else {
@@ -109,6 +123,48 @@ pub enum ListError {
     SignedOut,
     /// The tracker, the backup or a safety check refused it.
     Tracker(Error),
+    /// The lists changed since the dry run the user reviewed: nothing
+    /// was sent. Review it again.
+    Changed,
+}
+
+/// A list edit, as the user asks for it. Adding to or removing from a
+/// list is turned into the work's full set of lists from a fresh read of
+/// its entry, so a list added elsewhere since the last sync is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListEdit {
+    /// Make a list.
+    Create {
+        /// Anime or manga.
+        kind: MediaKind,
+        /// Its name.
+        name: String,
+    },
+    /// Put a work in one more list.
+    Add {
+        /// Anime or manga.
+        kind: MediaKind,
+        /// The work.
+        media: RemoteId,
+        /// The list's name.
+        list: String,
+    },
+    /// Take a work out of one list.
+    Remove {
+        /// Anime or manga.
+        kind: MediaKind,
+        /// The work.
+        media: RemoteId,
+        /// The list's name.
+        list: String,
+    },
+}
+
+/// A token's digest, to remember a refused token without keeping it.
+type TokenDigest = [u8; 32];
+
+fn digest(token: &AccessToken) -> TokenDigest {
+    Sha256::digest(token.expose().as_bytes()).into()
 }
 
 /// The engine. Owned by the worker thread.
@@ -122,6 +178,9 @@ pub struct Engine {
     /// The user signed out: no token is loaded until the next sign-in,
     /// even if the store could not remove the old one.
     signed_out: bool,
+    /// The last token the tracker refused: not sent again until another
+    /// is stored or the user asks for a sync.
+    refused: Option<TokenDigest>,
     backup_dir: PathBuf,
     remote: RemoteSnapshot,
 }
@@ -150,34 +209,53 @@ fn normalise(title: &str) -> String {
 }
 
 /// Pairs unlinked local works with list entries of the same kind whose
-/// title or synonym matches theirs, when exactly one entry matches. Never
-/// guesses: two candidates, or none, leave the work unlinked.
+/// title or synonym matches theirs. Never guesses: a work matching two
+/// entries, or an entry matched by two works, links nothing, and an entry
+/// already linked (in `linked`) is not offered again.
 #[must_use]
 pub fn auto_link<'a>(
     works: &[(WorkId, library::MediaKind, String)],
     remote: &'a [ListEntry],
+    linked: &BTreeSet<WorkKey>,
 ) -> Vec<(WorkId, &'a ListEntry)> {
-    let mut out = Vec::new();
+    // Every name of every free entry, normalised once.
+    let mut by_name: HashMap<(MediaKind, String), BTreeSet<usize>> = HashMap::new();
+    for (i, e) in remote.iter().enumerate() {
+        let key = WorkKey {
+            kind: e.media.kind,
+            id: e.media.id,
+        };
+        if linked.contains(&key) {
+            continue;
+        }
+        let t = &e.media.title;
+        for name in [&t.romaji, &t.english, &t.native]
+            .into_iter()
+            .flatten()
+            .chain(&e.media.synonyms)
+        {
+            let n = normalise(name);
+            if !n.is_empty() {
+                by_name.entry((e.media.kind, n)).or_default().insert(i);
+            }
+        }
+    }
+    let mut picked: BTreeMap<usize, Vec<WorkId>> = BTreeMap::new();
     for (id, kind, title) in works {
         let want = normalise(title);
         if want.is_empty() {
             continue;
         }
-        let kind = convert::to_remote_kind(*kind);
-        let mut found = remote.iter().filter(|e| {
-            let t = &e.media.title;
-            e.media.kind == kind
-                && [&t.romaji, &t.english, &t.native]
-                    .into_iter()
-                    .flatten()
-                    .chain(&e.media.synonyms)
-                    .any(|n| normalise(n) == want)
-        });
-        if let (Some(entry), None) = (found.next(), found.next()) {
-            out.push((*id, entry));
+        let found = by_name.get(&(convert::to_remote_kind(*kind), want));
+        if let Some(&entry) = found.filter(|f| f.len() == 1).and_then(BTreeSet::first) {
+            picked.entry(entry).or_default().push(*id);
         }
     }
-    out
+    picked
+        .into_iter()
+        .filter(|(_, works)| works.len() == 1)
+        .map(|(entry, works)| (works[0], &remote[entry]))
+        .collect()
 }
 
 fn link_from(work: WorkId, key: &TrackerKey, entry: &ListEntry, now: SystemTime) -> TrackerLink {
@@ -216,6 +294,7 @@ impl Engine {
             session: None,
             state: SessionState::Unknown,
             signed_out: false,
+            refused: None,
             backup_dir,
             remote: RemoteSnapshot::default(),
         }
@@ -238,6 +317,7 @@ impl Engine {
     pub fn reset_session(&mut self) {
         self.session = None;
         self.state = SessionState::Unknown;
+        self.refused = None;
     }
 
     /// Keeps a new, already checked token in the secret store and drops
@@ -269,17 +349,40 @@ impl Engine {
         self.status(None)
     }
 
-    fn pending(&self) -> usize {
-        self.store
+    /// Changes still to send, and changes refused for good.
+    fn counts(&self) -> (usize, usize) {
+        let rows = self
+            .store
             .outbox_dequeue(&self.key, usize::MAX >> 1)
-            .map_or(0, |v| v.len())
+            .unwrap_or_default();
+        let refused = rows.iter().filter(|r| r.attempts >= MAX_ATTEMPTS).count();
+        (rows.len() - refused, refused)
     }
 
     fn status(&self, last_error: Option<String>) -> SyncStatus {
+        let (pending, refused) = self.counts();
         SyncStatus {
             session: self.state.clone(),
-            pending: self.pending(),
+            pending,
+            refused,
             last_error,
+        }
+    }
+
+    /// The session's token was refused: forget the session, and the
+    /// token, until another one is stored or the user asks for a sync.
+    fn token_refused(&mut self) {
+        if let Some(s) = self.session.take() {
+            self.refused = Some(digest(&s.token));
+        }
+        self.state = SessionState::Expired;
+    }
+
+    fn signed_out_report(&self, retry_in: Option<Duration>, error: Option<String>) -> Report {
+        Report {
+            status: self.status(error),
+            retry_in,
+            ..Report::default()
         }
     }
 
@@ -287,31 +390,45 @@ impl Engine {
     /// to return.
     fn ensure_session(&mut self, now: SystemTime) -> Result<Session, Box<Report>> {
         if let Some(s) = &self.session {
-            return Ok(s.clone());
+            // A kept session's token can run out while the app is open.
+            if !matches!(s.token.expiry(now), Expiry::Expired { .. }) {
+                return Ok(s.clone());
+            }
+            self.session = None;
+            self.state = SessionState::Expired;
+            return Err(Box::new(self.signed_out_report(None, None)));
         }
         if self.signed_out {
             self.state = SessionState::SignedOut;
-            return Err(Box::new(Report {
-                status: self.status(None),
-                ..Report::default()
-            }));
+            return Err(Box::new(self.signed_out_report(None, None)));
         }
-        match session::open(self.tokens.as_mut(), self.tracker.as_ref(), now) {
+        let Some(token) = self.tokens.load() else {
+            self.state = SessionState::SignedOut;
+            return Err(Box::new(self.signed_out_report(None, None)));
+        };
+        let token_digest = digest(&token);
+        if self.refused == Some(token_digest) {
+            self.state = SessionState::Expired;
+            return Err(Box::new(self.signed_out_report(None, None)));
+        }
+        match session::check(token, self.tracker.as_ref(), now) {
             Opened::Ready(s) => {
                 self.state = SessionState::SignedIn {
                     name: s.viewer.name.clone(),
                 };
+                self.refused = None;
                 self.session = Some(s.clone());
                 Ok(s)
             }
             Opened::Not(state, err) => {
+                if err.as_ref().is_some_and(Error::needs_login) {
+                    self.refused = Some(token_digest);
+                }
                 let retry_in = err.as_ref().filter(|e| e.is_transient()).map(retry_after);
                 self.state = state;
-                Err(Box::new(Report {
-                    status: self.status(err.map(|e| e.to_string())),
-                    retry_in,
-                    ..Report::default()
-                }))
+                Err(Box::new(
+                    self.signed_out_report(retry_in, err.map(|e| e.to_string())),
+                ))
             }
         }
     }
@@ -319,8 +436,7 @@ impl Engine {
     /// A failed call: the session is dropped if the token was refused.
     fn failed(&mut self, e: &Error) -> Report {
         if e.needs_login() {
-            self.session = None;
-            self.state = SessionState::Expired;
+            self.token_refused();
         }
         Report {
             status: self.status(Some(e.to_string())),
@@ -330,7 +446,10 @@ impl Engine {
     }
 
     fn read_remote(&self, s: &Session) -> Result<RemoteSnapshot, Error> {
-        let mut snap = RemoteSnapshot::default();
+        let mut snap = RemoteSnapshot {
+            owner: Some(s.viewer.id),
+            ..RemoteSnapshot::default()
+        };
         let lists = self.tracker.capabilities().custom_lists;
         for kind in [MediaKind::Anime, MediaKind::Manga] {
             snap.entries
@@ -380,8 +499,10 @@ impl Engine {
 
         // Links of every local work, after linking new ones.
         let mut links: BTreeMap<WorkId, TrackerLink> = BTreeMap::new();
+        let mut kinds: BTreeMap<WorkId, library::MediaKind> = BTreeMap::new();
         let mut unlinked = Vec::new();
         for work in store.works(None)? {
+            kinds.insert(work.id, work.kind);
             match store.link(work.id, key)? {
                 Some(l) => {
                     links.insert(work.id, l);
@@ -389,28 +510,39 @@ impl Engine {
                 None => unlinked.push((work.id, work.kind, work.title)),
             }
         }
-        for (work, entry) in auto_link(&unlinked, &remote.entries) {
+        let work_key = |w: &WorkId, l: &TrackerLink| {
+            Some(WorkKey {
+                kind: convert::to_remote_kind(*kinds.get(w)?),
+                id: convert::to_remote_id(&l.remote_id)?,
+            })
+        };
+        let taken: BTreeSet<WorkKey> = links.iter().filter_map(|(w, l)| work_key(w, l)).collect();
+        for (work, entry) in auto_link(&unlinked, &remote.entries, &taken) {
             let link = link_from(work, key, entry, now);
             store.set_link(link.clone())?;
             links.insert(work, link);
             links_changed = true;
         }
-
         let by_work: BTreeMap<WorkId, WorkKey> = links
             .iter()
-            .filter_map(|(w, l)| {
-                let id = convert::to_remote_id(&l.remote_id)?;
-                let kind = store.work(*w).ok().flatten()?.kind;
-                Some((
-                    *w,
-                    WorkKey {
-                        kind: convert::to_remote_kind(kind),
-                        id,
-                    },
-                ))
+            .filter_map(|(w, l)| Some((*w, work_key(w, l)?)))
+            .collect();
+        let entries: BTreeMap<WorkKey, &ListEntry> = remote
+            .entries
+            .iter()
+            .map(|e| {
+                let k = WorkKey {
+                    kind: e.media.kind,
+                    id: e.media.id,
+                };
+                (k, e)
             })
             .collect();
 
+        // Progress read here and not on the tracker is queued, whether it
+        // was read before the work was linked or a crash lost its update.
+        // The outbox merges by taking the larger value, so a pending
+        // update is never lowered or doubled.
         let mut local = Vec::new();
         for (work, wk) in &by_work {
             let link = &links[work];
@@ -418,6 +550,14 @@ impl Engine {
                 .work_progress(*work)?
                 .highest_completed
                 .map_or(0, domain::library::Number::floor);
+            if entries.get(wk).is_some_and(|e| read > e.progress.count) {
+                let update = ProgressUpdate {
+                    chapters: read,
+                    volumes: None,
+                    status: None,
+                };
+                store.outbox_enqueue(*work, key, update, Timestamp::from_system_time(now))?;
+            }
             local.push(LocalEntry {
                 key: *wk,
                 progress: Progress {
@@ -429,9 +569,11 @@ impl Engine {
             });
         }
 
+        // Changes refused too often are kept but no longer sent.
         let outbox = store.outbox_dequeue(key, OUTBOX_BATCH)?;
         let changes: Vec<OutboxChange> = outbox
             .iter()
+            .filter(|o| o.attempts < MAX_ATTEMPTS)
             .filter_map(|o| {
                 let wk = by_work.get(&o.work)?;
                 Some(OutboxChange {
@@ -456,20 +598,44 @@ impl Engine {
             },
             Limits::default(),
         );
-        let report = plan_sync::push(self.tracker.as_ref(), &s.token, s.viewer.id, &plan.push);
-
         let outbox_id =
             |id: &u64| domain::ids::OutboxId::from_raw(i64::try_from(*id).unwrap_or(-1));
-        for id in plan.settled.iter().chain(&report.done) {
+        for id in &plan.settled {
             store.outbox_ack(outbox_id(id))?;
         }
-        if let Some(e) = &report.stopped_by {
-            for id in &report.remaining {
-                store.outbox_fail(outbox_id(id), &e.to_string())?;
+
+        // One push at a time: a change refused for good fails alone and
+        // the rest still go; a lost session or a failure that may pass
+        // stops the batch, and those rows wait without counting a try.
+        let mut stopped_by = None;
+        let mut refusal = None;
+        for push in &plan.push {
+            let sent = plan_sync::push(
+                self.tracker.as_ref(),
+                &s.token,
+                s.viewer.id,
+                std::slice::from_ref(push),
+            );
+            for id in &sent.done {
+                store.outbox_ack(outbox_id(id))?;
             }
-        }
-        for entry in &report.updated {
-            remote.upsert(entry.clone());
+            for entry in sent.updated {
+                remote.upsert(entry);
+            }
+            match sent.stopped_by {
+                None => {}
+                Some(e) if e.needs_login() || e.is_transient() => {
+                    stopped_by = Some(e);
+                    break;
+                }
+                Some(e) => {
+                    tracing::info!("the tracker refused a change: {e}");
+                    for id in &sent.remaining {
+                        store.outbox_fail(outbox_id(id), &e.to_string())?;
+                    }
+                    refusal = Some(e);
+                }
+            }
         }
 
         // Mirror the tracker's state into the links of linked works.
@@ -497,17 +663,20 @@ impl Engine {
         }
 
         self.remote = remote;
-        let (error, retry_in) = match report.stopped_by {
+        let (error, retry_in) = match stopped_by {
             Some(e) => {
                 let retry = (!e.needs_login()).then(|| retry_after(&e));
                 if e.needs_login() {
-                    self.session = None;
-                    self.state = SessionState::Expired;
+                    self.token_refused();
                 }
                 (Some(e.to_string()), retry)
             }
-            None if !plan.deferred.is_empty() => (None, Some(Duration::from_secs(60))),
-            None => (None, None),
+            // A refusal is not retried on a timer: the next pass, from
+            // new progress or the user, tries again up to MAX_ATTEMPTS.
+            None if !plan.deferred.is_empty() => {
+                (refusal.map(|e| e.to_string()), Some(Duration::from_mins(1)))
+            }
+            None => (refusal.map(|e| e.to_string()), None),
         };
         Ok(Report {
             status: self.status(error),
@@ -556,50 +725,91 @@ impl Engine {
             .applied)
     }
 
-    fn editor_session(&mut self, now: SystemTime) -> Result<Session, ListError> {
-        self.ensure_session(now).map_err(|_| ListError::SignedOut)
+    /// The session for a list edit built from lists read for `owner`:
+    /// the token must still be that account's.
+    fn editor_session(&mut self, owner: UserId, now: SystemTime) -> Result<Session, ListError> {
+        let s = self.ensure_session(now).map_err(|_| ListError::SignedOut)?;
+        if s.viewer.id != owner {
+            return Err(ListError::Tracker(Error::WrongAccount {
+                expected: owner.0,
+                token_owner: s.viewer.id.0,
+            }));
+        }
+        Ok(s)
     }
 
-    /// The mutations `op` would send, after the editor's account check.
+    /// The editor's operation for `edit`, from a fresh read of the entry
+    /// when the edit adds to or removes from a list.
+    fn resolve(&mut self, s: &Session, edit: &ListEdit) -> Result<ListOp, ListError> {
+        let (kind, media, list, add) = match edit {
+            ListEdit::Create { kind, name } => {
+                return Ok(ListOp::CreateList {
+                    kind: *kind,
+                    name: name.clone(),
+                });
+            }
+            ListEdit::Add { kind, media, list } => (*kind, *media, list, true),
+            ListEdit::Remove { kind, media, list } => (*kind, *media, list, false),
+        };
+        let entry = self
+            .tracker
+            .entry(&s.token, s.viewer.id, kind, media)
+            .map_err(|e| self.list_failed(e))?
+            .ok_or(ListError::Tracker(Error::NotFound))?;
+        let mut lists = entry.custom_lists;
+        if add {
+            if !lists.contains(list) {
+                lists.push(list.clone());
+            }
+        } else {
+            lists.retain(|l| l != list);
+        }
+        Ok(ListOp::SetEntryLists { kind, media, lists })
+    }
+
+    /// The mutations `edit` would send, for the lists of `owner`.
     ///
     /// # Errors
     ///
     /// [`ListError`].
     pub fn plan_list(
         &mut self,
-        op: &ListOp,
+        edit: &ListEdit,
+        owner: UserId,
         now: SystemTime,
     ) -> Result<Vec<PlannedMutation>, ListError> {
-        let s = self.editor_session(now)?;
-        let editor = ListEditor::new(
-            self.tracker.as_ref(),
-            &s.token,
-            s.viewer.id,
-            &self.backup_dir,
-        );
-        editor.dry_run(op).map_err(|e| self.list_failed(e))
+        let s = self.editor_session(owner, now)?;
+        let op = self.resolve(&s, edit)?;
+        let tracker = Arc::clone(&self.tracker);
+        let editor = ListEditor::new(tracker.as_ref(), &s.token, s.viewer.id, &self.backup_dir);
+        editor.dry_run(&op).map_err(|e| self.list_failed(e))
     }
 
-    /// Applies `op` through the editor (backup first), and returns the
-    /// lists as they are after it.
+    /// Applies `edit` through the editor (backup first), if it still comes
+    /// to exactly the `reviewed` mutations, and returns the lists as they
+    /// are after it.
     ///
     /// # Errors
     ///
-    /// [`ListError`].
+    /// [`ListError::Changed`] when the dry run now differs from what was
+    /// reviewed, and the rest of [`ListError`].
     pub fn apply_list(
         &mut self,
-        op: &ListOp,
+        edit: &ListEdit,
+        owner: UserId,
+        reviewed: &[PlannedMutation],
         now: SystemTime,
     ) -> Result<Arc<RemoteSnapshot>, ListError> {
-        let s = self.editor_session(now)?;
-        let editor = ListEditor::new(
-            self.tracker.as_ref(),
-            &s.token,
-            s.viewer.id,
-            &self.backup_dir,
-        );
-        let applied = editor.apply(op).map_err(|e| self.list_failed(e))?;
-        match (op, applied) {
+        let s = self.editor_session(owner, now)?;
+        let op = self.resolve(&s, edit)?;
+        let tracker = Arc::clone(&self.tracker);
+        let editor = ListEditor::new(tracker.as_ref(), &s.token, s.viewer.id, &self.backup_dir);
+        let fresh = editor.dry_run(&op).map_err(|e| self.list_failed(e))?;
+        if fresh != reviewed {
+            return Err(ListError::Changed);
+        }
+        let applied = editor.apply(&op).map_err(|e| self.list_failed(e))?;
+        match (&op, applied) {
             (ListOp::CreateList { kind, .. }, Applied::Names(names)) => {
                 self.remote.custom_lists.insert(*kind, names);
             }
@@ -611,8 +821,7 @@ impl Engine {
 
     fn list_failed(&mut self, e: Error) -> ListError {
         if e.needs_login() {
-            self.session = None;
-            self.state = SessionState::Expired;
+            self.token_refused();
         }
         ListError::Tracker(e)
     }

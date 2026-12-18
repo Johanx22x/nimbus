@@ -308,6 +308,11 @@ impl AppRoot {
                 args.set("count", n);
                 (cx.t_args("sync-waiting", &args), Route::Settings)
             }
+            Notice::Refused(n) => {
+                let mut args = FluentArgs::new();
+                args.set("count", n);
+                (cx.t_args("sync-refused", &args), Route::Settings)
+            }
             Notice::SignInExpired => (cx.t("sync-expired"), Route::Login),
         };
         div()
@@ -610,6 +615,7 @@ mod tests {
         Event::Status(SyncStatus {
             session,
             pending,
+            refused: 0,
             last_error: None,
         })
     }
@@ -640,6 +646,21 @@ mod tests {
         root.read_with(cx, |root, _| {
             assert_eq!(root.history().current(), Route::Settings);
         });
+
+        services.update(cx, |s, cx| {
+            let refused = SyncStatus {
+                session: signed_in(),
+                pending: 0,
+                refused: 2,
+                last_error: None,
+            };
+            s.apply(Event::Status(refused), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("sync-notice").is_some(),
+            "refused changes show"
+        );
 
         services.update(cx, |s, cx| s.apply(status(SessionState::Expired, 3), cx));
         cx.run_until_parked();
@@ -709,6 +730,7 @@ mod tests {
                 3,
             )],
             custom_lists: std::collections::BTreeMap::default(),
+            owner: None,
         }
     }
 
@@ -838,15 +860,37 @@ mod tests {
     #[gpui::test]
     fn cancel_closes_the_dialog_without_sending(cx: &mut TestAppContext) {
         init(cx);
+        let f = crate::services::sync::tests::fixture();
+        let fake = f.fake.clone();
+        let config = crate::services::Config {
+            store: Some(f.store.clone()),
+            tracker: Some(fake.clone()),
+            tokens: Box::new(Fixed(Some(crate::services::sync::tests::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: std::time::Duration::ZERO,
+        };
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
-        let services = cx.new(|_| Services::detached());
-        services.update(cx, |s, cx| s.apply(status(signed_in(), 0), cx));
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        worker.pump();
+        worker.pass();
         cx.run_until_parked();
         let new = cx.debug_bounds("list-new").unwrap();
         cx.simulate_click(new.center(), gpui::Modifiers::none());
+        cx.simulate_input("Rainy days");
         cx.simulate_keystrokes("escape");
         assert!(root.read_with(cx, |root, _| root.dialog().is_none()));
+        assert_eq!(worker.pump(), 0, "nothing was asked of the tracker");
+        cx.run_until_parked();
+        assert_eq!(fake.writes(), Vec::<FakeWrite>::new());
+        assert!(!f.backups.exists());
     }
 }

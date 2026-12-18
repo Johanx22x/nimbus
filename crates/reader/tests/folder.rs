@@ -180,3 +180,30 @@ fn open_picks_the_format() {
         Err(ReaderError::MalformedArchive(_))
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn open_refuses_links_fifos_and_devices_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path().join("book.cbz");
+    write(dir.path(), "book.cbz", &zip(&[stored("1.png", png(1, 1))]));
+    assert!(reader::open(&book, BookLimits::default()).is_ok());
+
+    let link = dir.path().join("link.cbz");
+    std::os::unix::fs::symlink(&book, &link).unwrap();
+    assert!(reader::open(&link, BookLimits::default()).is_err());
+    let folder_link = dir.path().join("pages");
+    std::os::unix::fs::symlink(dir.path(), &folder_link).unwrap();
+    assert!(reader::open(&folder_link, BookLimits::default()).is_err());
+
+    // A plain open of a FIFO with no writer blocks forever.
+    let fifo = dir.path().join("fifo.cbz");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert!(reader::open(&fifo, BookLimits::default()).is_err());
+    assert!(reader::ArchiveSource::open(&fifo, BookLimits::default()).is_err());
+    assert!(reader::open(Path::new("/dev/zero"), BookLimits::default()).is_err());
+}

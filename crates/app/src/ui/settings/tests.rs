@@ -150,6 +150,7 @@ fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
                     name: "example-reader".into(),
                 },
                 pending: 2,
+                refused: 0,
                 last_error: Some("the tracker is busy".into()),
             }),
             cx,

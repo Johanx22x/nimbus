@@ -43,6 +43,12 @@ use sha2::{Digest, Sha256};
 /// Most readable items one scan takes; the rest are left out and logged.
 pub const MAX_ITEMS: usize = 50_000;
 
+/// Most entries read from one folder; the rest are left out and logged.
+pub const MAX_DIR_ENTRIES: usize = 20_000;
+
+/// Largest file hashed, in bytes; larger ones are skipped and logged.
+pub const MAX_FILE_BYTES: u64 = 8 << 30;
+
 /// Archive extensions read as chapters, in lowercase.
 const ARCHIVES: &[&str] = &["cbz", "zip", "epub"];
 /// Image extensions that make a folder a chapter, in lowercase.
@@ -82,18 +88,50 @@ struct Item {
 }
 
 /// Entries of `dir` that are not hidden and not links, sorted by name.
+/// An entry that cannot be read, or whose name is not UTF-8, is skipped
+/// and logged; at most [`MAX_DIR_ENTRIES`] are read.
 fn entries(dir: &Path) -> io::Result<Vec<(String, PathBuf, fs::Metadata)>> {
+    entries_up_to(dir, MAX_DIR_ENTRIES)
+}
+
+fn entries_up_to(dir: &Path, cap: usize) -> io::Result<Vec<(String, PathBuf, fs::Metadata)>> {
     let mut out = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
+    for (seen, entry) in fs::read_dir(dir)?.enumerate() {
+        if seen == cap {
+            tracing::warn!(
+                "{} holds more than {cap} entries; the rest are left out",
+                dir.display()
+            );
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::warn!("cannot read an entry of {}: {err}", dir.display());
+                continue;
+            }
+        };
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(raw) => {
+                tracing::warn!(
+                    "skipped {}: its name is not valid UTF-8",
+                    dir.join(&raw).display()
+                );
+                continue;
+            }
         };
         if hidden(&name) {
             continue;
         }
         // `DirEntry::metadata` does not follow links.
-        let meta = entry.metadata()?;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(err) => {
+                tracing::warn!("cannot read {}: {err}", entry.path().display());
+                continue;
+            }
+        };
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -121,9 +159,24 @@ fn timestamp(meta: &fs::Metadata) -> Timestamp {
         .map_or(Timestamp::EPOCH, Timestamp::from_system_time)
 }
 
-/// SHA-256 of a file's content.
-fn hash_file(path: &Path) -> io::Result<ContentHash> {
-    let mut file = fs::File::open(path)?;
+/// SHA-256 of a file's content. `listed` is what the listing saw: the
+/// file opened must still be that regular file (no link, FIFO or device
+/// swapped in since), no larger than [`MAX_FILE_BYTES`], and only its
+/// listed length is read.
+fn hash_file(path: &Path, listed: &fs::Metadata) -> io::Result<ContentHash> {
+    hash_file_up_to(path, listed, MAX_FILE_BYTES)
+}
+
+fn hash_file_up_to(path: &Path, listed: &fs::Metadata, cap: u64) -> io::Result<ContentHash> {
+    let file = reader::open_file(path)?;
+    let meta = file.metadata()?;
+    if !same_file(&meta, listed) {
+        return Err(io::Error::other("the file changed while scanning"));
+    }
+    if meta.len() > cap {
+        return Err(io::Error::other(format!("larger than {cap} bytes")));
+    }
+    let mut file = file.take(meta.len());
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 256 * 1024];
     loop {
@@ -134,6 +187,17 @@ fn hash_file(path: &Path) -> io::Result<ContentHash> {
         hasher.update(&buf[..n]);
     }
     Ok(ContentHash::from_bytes(hasher.finalize().into()))
+}
+
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.len() == b.len()
 }
 
 /// A folder chapter: its total size, newest modification time and the
@@ -158,16 +222,24 @@ fn folder_file(dir: &Path) -> io::Result<(u64, Timestamp, ContentHash)> {
     ))
 }
 
-fn number(p: &manga::Parsed) -> Number {
+/// A parsed number, or `None` when it does not fit in thousandths.
+fn number(p: &manga::Parsed) -> Option<Number> {
     let n = p.range.start;
-    Number::from_thousandths(n.whole.saturating_mul(1000) + u32::from(n.thousandths))
+    n.whole
+        .checked_mul(1000)
+        .and_then(|w| w.checked_add(u32::from(n.thousandths)))
+        .map(Number::from_thousandths)
 }
 
 /// Volume and chapter numbers of a parsed name. A number with no unit,
 /// left so by the group, is taken as a chapter.
 fn numbers(name: &MangaName) -> (Option<Number>, Option<Number>) {
-    let volume = name.volume.as_ref().map(number);
-    let chapter = name.chapter.as_ref().or(name.unmarked.as_ref()).map(number);
+    let volume = name.volume.as_ref().and_then(number);
+    let chapter = name
+        .chapter
+        .as_ref()
+        .or(name.unmarked.as_ref())
+        .and_then(number);
     (volume, chapter)
 }
 
@@ -219,7 +291,7 @@ fn chapter_file(item: &Item, rel: &Path, known: &KnownFiles) -> io::Result<Chapt
     let (size, modified) = (meta.len(), timestamp(&meta));
     let hash = match known.get(rel) {
         Some(k) if k.size == size && k.modified == modified => k.hash,
-        _ => hash_file(&item.path)?,
+        _ => hash_file(&item.path, &meta)?,
     };
     Ok(ChapterFile {
         path: rel.to_owned(),
@@ -286,7 +358,10 @@ pub fn scan(root: &Path, known: &KnownFiles) -> io::Result<ScannedLibrary> {
 pub fn scan_counted(root: &Path, known: &KnownFiles) -> io::Result<(ScannedLibrary, usize)> {
     let mut skipped = 0;
     let mut budget = MAX_ITEMS;
-    let mut works = Vec::new();
+    // Series by their path relative to `root`: a folder's name, or the
+    // title of loose archives. Loose archives whose title is a series
+    // folder's name join that series, so no two works share a path.
+    let mut series: BTreeMap<String, (String, Vec<Item>)> = BTreeMap::new();
     let mut loose: BTreeMap<String, (String, Vec<Item>)> = BTreeMap::new();
     for (name, path, meta) in entries(root)? {
         if meta.is_dir() && !holds_images(&path) {
@@ -298,15 +373,7 @@ pub fn scan_counted(root: &Path, known: &KnownFiles) -> io::Result<(ScannedLibra
                     continue;
                 }
             };
-            let chapters = chapters(root, &name, &found, known, &mut skipped);
-            if !chapters.is_empty() {
-                works.push(ScannedWork {
-                    path: PathBuf::from(&name),
-                    title: series_title(&name),
-                    kind: MediaKind::Manga,
-                    chapters,
-                });
-            }
+            series.insert(name.clone(), (series_title(&name), found));
         } else if (meta.is_file() && is_archive(&path)) || meta.is_dir() {
             if budget == 0 {
                 skipped += 1;
@@ -328,10 +395,18 @@ pub fn scan_counted(root: &Path, known: &KnownFiles) -> io::Result<(ScannedLibra
         }
     }
     for (title, found) in loose.into_values() {
+        let (_, items) = series
+            .entry(title.clone())
+            .or_insert_with(|| (title, Vec::new()));
+        items.extend(found);
+    }
+    let mut works = Vec::new();
+    for (path, (title, mut found)) in series {
+        found.sort_by(|a, b| reader::natural_cmp(&a.name, &b.name));
         let chapters = chapters(root, &title, &found, known, &mut skipped);
         if !chapters.is_empty() {
             works.push(ScannedWork {
-                path: PathBuf::from(&title),
+                path: PathBuf::from(path),
                 title,
                 kind: MediaKind::Manga,
                 chapters,
@@ -466,5 +541,80 @@ mod tests {
         .unwrap();
         let works = scan(dir.path(), &KnownFiles::new()).unwrap().works;
         assert_eq!(works.len(), 0, "{works:?}");
+    }
+
+    #[test]
+    fn loose_archives_join_the_series_folder_of_the_same_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("Salt Road/Salt Road v01.cbz"), b"one");
+        write(&root.join("Salt Road v02.cbz"), b"two");
+        let scan = scan(root, &KnownFiles::new()).unwrap();
+        assert_eq!(scan.works.len(), 1, "{scan:#?}");
+        let work = &scan.works[0];
+        assert_eq!(work.path, PathBuf::from("Salt Road"));
+        let mut files: Vec<_> = work.chapters.iter().map(|c| c.file.path.clone()).collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                PathBuf::from("Salt Road/Salt Road v01.cbz"),
+                PathBuf::from("Salt Road v02.cbz")
+            ]
+        );
+        // The store takes it: no two works share a path.
+        let store = storage::Store::open(root.join("db.sqlite3")).unwrap();
+        store
+            .upsert_library(scan, Timestamp::from_millis(1))
+            .unwrap();
+    }
+
+    #[test]
+    fn numbers_too_large_for_thousandths_are_no_number() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("Kite/Kite c4294967.5.cbz"), b"x");
+        let scan = scan(dir.path(), &KnownFiles::new()).unwrap();
+        assert_eq!(scan.works[0].chapters[0].number, None);
+    }
+
+    #[test]
+    fn hashing_refuses_a_swapped_file_and_files_over_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.cbz");
+        let b = dir.path().join("b.cbz");
+        write(&a, b"aaaa");
+        write(&b, b"bbbb");
+        let listed = fs::symlink_metadata(&a).unwrap();
+        assert!(hash_file(&a, &listed).is_ok());
+        // `b` now sits where `a` was listed.
+        fs::rename(&b, &a).unwrap();
+        assert!(hash_file(&a, &listed).is_err());
+        let listed = fs::symlink_metadata(&a).unwrap();
+        assert!(hash_file_up_to(&a, &listed, 3).is_err());
+        assert!(hash_file_up_to(&a, &listed, 4).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hashing_a_fifo_fails_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("x.cbz");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let listed = fs::symlink_metadata(&fifo).unwrap();
+        assert!(hash_file(&fifo, &listed).is_err());
+    }
+
+    #[test]
+    fn a_folder_is_read_up_to_its_entry_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..5 {
+            write(&dir.path().join(format!("{n}.cbz")), b"x");
+        }
+        assert_eq!(entries_up_to(dir.path(), 3).unwrap().len(), 3);
+        assert_eq!(entries_up_to(dir.path(), 10).unwrap().len(), 5);
     }
 }

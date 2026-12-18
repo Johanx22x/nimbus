@@ -52,6 +52,7 @@ struct State {
     lists: BTreeMap<MediaKind, Vec<ListEntry>>,
     custom: BTreeMap<MediaKind, Vec<String>>,
     failures: VecDeque<Error>,
+    refused: BTreeMap<RemoteId, Error>,
     offline: bool,
     writes: Vec<FakeWrite>,
     calls: usize,
@@ -113,6 +114,17 @@ impl FakeTracker {
     /// Makes the next call fail with `error`. Several queue up in order.
     pub fn fail_next(&self, error: Error) {
         self.lock().failures.push_back(error);
+    }
+
+    /// Every update of `media` fails with `error`, until cleared with
+    /// [`clear_refusals`](Self::clear_refusals). Other calls go through.
+    pub fn refuse_updates(&self, media: RemoteId, error: Error) {
+        self.lock().refused.insert(media, error);
+    }
+
+    /// Ends every [`refuse_updates`](Self::refuse_updates).
+    pub fn clear_refusals(&self) {
+        self.lock().refused.clear();
     }
 
     /// While on, every call fails with [`Error::Transport`].
@@ -271,6 +283,9 @@ impl Tracker for FakeTracker {
 
     fn update_entry(&self, _token: &AccessToken, update: &EntryUpdate) -> Result<ListEntry, Error> {
         let mut s = self.call()?;
+        if let Some(e) = s.refused.get(&update.media) {
+            return Err(e.clone());
+        }
         s.writes.push(FakeWrite::UpdateEntry(update.clone()));
         let now = SystemTime::now();
         if find(&mut s, update.kind, update.media).is_none() {
@@ -462,5 +477,34 @@ mod tests {
                 .unwrap_err()
                 .is_transient()
         );
+    }
+
+    #[test]
+    fn refused_media_fail_every_update_and_nothing_else() {
+        let fake = FakeTracker::new(Viewer {
+            id: UserId(7),
+            name: "example-reader".into(),
+        });
+        let update = |id| EntryUpdate {
+            entry: None,
+            kind: MediaKind::Manga,
+            media: RemoteId(id),
+            status: None,
+            progress: Some(Progress {
+                count: 1,
+                volumes: 0,
+            }),
+        };
+        fake.refuse_updates(RemoteId(1), Error::NotFound);
+        for _ in 0..2 {
+            assert_eq!(
+                fake.update_entry(&token(), &update(1)),
+                Err(Error::NotFound)
+            );
+        }
+        assert!(fake.update_entry(&token(), &update(2)).is_ok());
+        fake.clear_refusals();
+        assert!(fake.update_entry(&token(), &update(1)).is_ok());
+        assert_eq!(fake.writes().len(), 2);
     }
 }
