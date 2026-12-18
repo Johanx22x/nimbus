@@ -601,8 +601,9 @@ impl CoverCard {
             })
             .when_some(self.progress, |d, f| d.child(progress_bar(f, theme)));
         let selector = self.selector.clone();
-        // Names the drawn title, so tests can tell which one is shown.
-        let title_selector = format!("{}-title:{}", self.selector, self.title);
+        // Names the drawn title, so tests can tell which one is shown;
+        // built only when the selector is asked for.
+        let title_selector = (self.selector.clone(), self.title.clone());
         let card = div()
             .id(self.id)
             .debug_selector(move || selector.clone())
@@ -623,7 +624,9 @@ impl CoverCard {
                     .text_color(c.text)
                     .line_clamp(2)
                     .text_ellipsis()
-                    .debug_selector(move || title_selector)
+                    .debug_selector(move || {
+                        format!("{}-title:{}", title_selector.0, title_selector.1)
+                    })
                     .child(self.title),
             )
             .when_some(self.meta, |d, meta| {
