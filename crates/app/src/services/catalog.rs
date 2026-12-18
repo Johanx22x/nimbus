@@ -466,6 +466,7 @@ pub(crate) mod tests {
                 name: "example-reader".into(),
                 display_adult,
                 title_language: None,
+                avatar: None,
             },
         }
     }
@@ -634,6 +635,7 @@ pub(crate) mod tests {
                 name: "example-reader".into(),
                 display_adult: viewer.as_ref().ok().copied().flatten(),
                 title_language: None,
+                avatar: None,
             }));
             if let Err(e) = viewer {
                 fake.fail_next(e);

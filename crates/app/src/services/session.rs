@@ -408,6 +408,7 @@ mod tests {
                 name: "example-reader".into(),
                 display_adult: Some(true),
                 title_language: None,
+                avatar: None,
             },
         }));
         let at = |s| UNIX_EPOCH + Duration::from_secs(s);

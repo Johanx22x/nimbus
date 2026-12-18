@@ -82,6 +82,7 @@ fn viewer_is_read_and_sends_the_query() {
             name: "FictionalUser".into(),
             display_adult: None,
             title_language: None,
+            avatar: None,
         }
     );
     assert_eq!(sent(&server, 0)["query"], queries::VIEWER);
@@ -169,6 +170,48 @@ fn the_viewer_carries_the_accounts_title_language() {
         r#"{"data":{"Viewer":{"id":1,"name":"A","options":{}}}}"#,
     )]);
     assert_eq!(c.viewer(&token()).unwrap().title_language, None);
+}
+
+#[test]
+fn the_viewer_carries_the_accounts_avatar_when_it_has_one() {
+    let host = catalog::IMAGE_HOSTS[0];
+    let large = format!("https://{host}/fictional/avatar/large/a1.png");
+    let medium = format!("https://{host}/fictional/avatar/medium/a1.png");
+    let url = |s: &str| ImageUrl::parse(s, catalog::IMAGE_HOSTS);
+    let cases: Vec<(Value, Option<ImageUrl>)> = vec![
+        (json!({ "large": large, "medium": medium }), url(&large)),
+        // The medium size stands in for a missing or refused large one.
+        (json!({ "large": null, "medium": medium }), url(&medium)),
+        (
+            json!({ "large": "https://elsewhere.example.test/a.png", "medium": medium }),
+            url(&medium),
+        ),
+        (json!({ "medium": medium }), url(&medium)),
+        // No picture, or one of an unexpected shape: none, and the rest
+        // of the viewer still reads.
+        (json!({ "large": null, "medium": null }), None),
+        (json!({}), None),
+        (Value::Null, None),
+        (json!({ "large": format!("http://{host}/a.png") }), None),
+        (json!({ "large": 7, "medium": ["x"] }), None),
+        (json!(large), None),
+        (json!([large]), None),
+    ];
+    for (avatar, want) in cases {
+        let body = json!({ "data": { "Viewer": {
+            "id": 1, "name": "A", "options": { "displayAdultContent": true }, "avatar": avatar
+        } } });
+        let (c, _server) = client(vec![Canned::json(200, &body.to_string())]);
+        let v = c.viewer(&token()).unwrap();
+        assert_eq!(v.avatar, want, "{avatar}");
+        assert_eq!((v.id, v.display_adult), (UserId(1), Some(true)), "{avatar}");
+    }
+    // A response without the field at all, as older answers had.
+    let (c, _server) = client(vec![Canned::json(
+        200,
+        r#"{"data":{"Viewer":{"id":1,"name":"A"}}}"#,
+    )]);
+    assert_eq!(c.viewer(&token()).unwrap().avatar, None);
 }
 
 #[test]

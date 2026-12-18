@@ -94,6 +94,7 @@ pub(crate) fn fixture() -> Fixture {
         name: "example-reader".into(),
         display_adult: None,
         title_language: None,
+        avatar: None,
     }));
     fake.put_entry(fake::entry(
         MediaKind::Manga,
@@ -531,6 +532,7 @@ fn given_up_changes_never_crowd_out_new_ones() {
         name: "example-reader".into(),
         display_adult: None,
         title_language: None,
+        avatar: None,
     }));
     for n in 1..=22 {
         fake.put_entry(fake::entry(
@@ -879,6 +881,7 @@ fn viewer(id: UserId, name: &str) -> Viewer {
         name: name.into(),
         display_adult: None,
         title_language: None,
+        avatar: None,
     }
 }
 

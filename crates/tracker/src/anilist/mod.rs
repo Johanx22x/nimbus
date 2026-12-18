@@ -291,6 +291,18 @@ struct WireViewer {
     id: u64,
     name: String,
     options: Option<WireUserOptions>,
+    /// Kept as any JSON value, like the title language: a profile picture
+    /// of an unexpected shape reads as none, not as a failed sign-in.
+    avatar: Option<Value>,
+}
+
+/// The account's profile picture in `avatar`: the large size, else the
+/// medium one, if either passes [`catalog::image`].
+fn viewer_avatar(avatar: Option<&Value>) -> Option<ImageUrl> {
+    let avatar = avatar?;
+    ["large", "medium"]
+        .into_iter()
+        .find_map(|size| catalog::image(avatar.get(size).and_then(Value::as_str)))
 }
 
 #[derive(Deserialize)]
@@ -583,6 +595,7 @@ impl Tracker for Client {
             id: UserId(v.id),
             name: label(&v.name, MAX_NAME_CHARS),
             display_adult: v.options.as_ref().and_then(|o| o.display_adult_content),
+            avatar: viewer_avatar(v.avatar.as_ref()),
             title_language: v
                 .options
                 .and_then(|o| o.title_language)
