@@ -21,8 +21,14 @@ patterns=$(mktemp)
 trap 'rm -f "$patterns"' EXIT
 grep -v -e '^\s*$' -e '^\s*#' "$list" >"$patterns" || exit 0
 
+# 0 = match, 1 = none, more = a grep error, which blocks the commit too.
 # No -q: an early exit would race with pipefail and could miss a match.
-if grep -v '^#' "$msg" | grep -i -E -f "$patterns" >/dev/null; then
+rc=0
+grep -v '^#' "$msg" | grep -i -E -f "$patterns" >/dev/null 2>&1 || rc=$?
+if ((rc == 0)); then
     echo "commit-msg: the message matches the content denylist; commit blocked" >&2
+    exit 1
+elif ((rc > 1)); then
+    echo "commit-msg: the denylist has an invalid pattern; commit blocked" >&2
     exit 1
 fi
