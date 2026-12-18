@@ -538,6 +538,7 @@ pub struct CoverCard {
     status: Option<(ListStatus, MediaKind)>,
     progress: Option<f32>,
     focus: Option<gpui::FocusHandle>,
+    quick: Option<AnyElement>,
 }
 
 impl CoverCard {
@@ -563,7 +564,17 @@ impl CoverCard {
             status: None,
             progress: None,
             focus: None,
+            quick: None,
         }
+    }
+
+    /// A quick action along the bottom of the cover, shown while the card
+    /// is hovered, as the prototype's `.quick`. The action stops its own
+    /// click from opening the card.
+    #[must_use]
+    pub fn quick(mut self, action: Option<AnyElement>) -> Self {
+        self.quick = action;
+        self
     }
 
     /// The line under the title.
@@ -682,7 +693,8 @@ impl CoverCard {
             .when_some(self.progress, |d, f| {
                 let selector = format!("{}-bar", self.selector);
                 d.child(progress_bar(f, theme).debug_selector(move || selector.clone()))
-            });
+            })
+            .children(self.quick.map(|a| quick_slot(a, &group, inset)));
         let selector = self.selector.clone();
         // Names the drawn title, so tests can tell which one is shown;
         // built only when the selector is asked for.
@@ -729,6 +741,19 @@ impl CoverCard {
         };
         super::focusable(card, theme)
     }
+}
+
+/// Where a card's quick action sits: along the bottom of the cover,
+/// shown while the card (`group`) is hovered.
+fn quick_slot(action: AnyElement, group: &SharedString, inset: Pixels) -> gpui::Div {
+    div()
+        .absolute()
+        .left(inset)
+        .right(inset)
+        .bottom(px(10.0))
+        .opacity(0.0)
+        .group_hover(group.clone(), |s| s.opacity(1.0))
+        .child(action)
 }
 
 /// Space between a card's title and its meta line: the prototype's 8 px

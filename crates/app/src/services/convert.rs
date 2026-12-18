@@ -20,6 +20,15 @@ pub fn to_remote_kind(kind: library::MediaKind) -> tracker::MediaKind {
     }
 }
 
+/// The local kind for the tracker's.
+#[must_use]
+pub fn to_local_kind(kind: tracker::MediaKind) -> library::MediaKind {
+    match kind {
+        tracker::MediaKind::Anime => library::MediaKind::Anime,
+        tracker::MediaKind::Manga => library::MediaKind::Manga,
+    }
+}
+
 /// The media tab a local work shows under.
 #[must_use]
 pub fn local_tab(kind: library::MediaKind) -> nav::MediaKind {

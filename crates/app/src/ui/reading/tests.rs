@@ -331,7 +331,7 @@ impl App<'_> {
             .outbox_dequeue(&self.key, 10)
             .unwrap()
             .into_iter()
-            .filter(|o| o.work == self.work)
+            .filter(|o| o.work() == Some(self.work))
             .map(|o| o.update.chapters)
             .max()
     }

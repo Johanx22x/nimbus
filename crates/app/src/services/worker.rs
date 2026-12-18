@@ -66,6 +66,11 @@ pub enum Command {
     ),
     /// Remove the token and end the session.
     SignOut(Sender<super::sync::SignOut>),
+    /// Queue adding a work to the lists, show it there and send it.
+    AddToList(
+        super::sync::ListAdd,
+        Sender<Result<(), super::sync::AddError>>,
+    ),
 }
 
 /// What the workers tell the UI.
@@ -94,6 +99,9 @@ pub enum Event {
     /// The downloads, as the download engine reports them. Nothing sends
     /// this yet: downloads are a later milestone.
     Downloads(Vec<Download>),
+    /// The tracker refused an add: the work is off the lists again. An
+    /// [`Event::Remote`] without it comes before.
+    AddRefused(super::sync::AddRefused),
 }
 
 /// When the next pass is due, if one is.
@@ -225,6 +233,16 @@ fn handle(
             let _ = events.send_blocking(Event::Status(engine.current_status()));
             let _ = reply.send_blocking(removed);
         }
+        Command::AddToList(add, reply) => {
+            let result = engine.queue_add(&add, SystemTime::now()).map(|remote| {
+                // Shown first, then counted, then sent with the next pass:
+                // at once, and retried as every change is.
+                let _ = events.send_blocking(Event::Remote(remote));
+                let _ = events.send_blocking(Event::Status(engine.current_status()));
+                schedule.now(now);
+            });
+            let _ = reply.send_blocking(result);
+        }
     }
     // A list edit can find the token refused.
     send_ended(engine, events);
@@ -300,6 +318,9 @@ fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule
     }
     if report.links_changed {
         send_local(engine, events);
+    }
+    for refused in report.refused_adds {
+        let _ = events.send_blocking(Event::AddRefused(refused));
     }
     if let Some(e) = &report.status.last_error {
         tracing::info!("sync pass stopped: {e}");
