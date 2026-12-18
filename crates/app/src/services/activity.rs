@@ -345,6 +345,7 @@ mod tests {
         SyncStatus {
             session: SessionState::SignedIn {
                 name: "example-reader".into(),
+                avatar: None,
             },
             pending,
             ..SyncStatus::default()

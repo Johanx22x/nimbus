@@ -14,7 +14,7 @@ use std::{
 };
 
 use tracker::{
-    AccessToken, Tracker, Viewer,
+    AccessToken, ImageUrl, Tracker, Viewer,
     secret::{SessionStore, StoreError, StoreStatus, Unavailable},
     token::Expiry,
 };
@@ -112,6 +112,9 @@ pub enum SessionState {
     SignedIn {
         /// The account name.
         name: String,
+        /// The account's profile picture, if it has one; read again with
+        /// the account at every check.
+        avatar: Option<ImageUrl>,
     },
     /// A token is kept but the tracker could not be asked yet (offline).
     Unverified,

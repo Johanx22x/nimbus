@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use gpui::{App, Context, Entity, Task};
 use tracker::{
-    AccessToken, LoginFlow,
+    AccessToken, ImageUrl, LoginFlow,
     login::{LOGIN_TTL, LoginError, PendingLogin, RedirectTarget},
     secret::StoreStatus,
 };
@@ -52,6 +52,8 @@ pub enum Phase {
     Confirm {
         /// The account name.
         name: String,
+        /// The account's profile picture, if it has one.
+        avatar: Option<ImageUrl>,
     },
     /// The token is being stored.
     Saving,
@@ -61,6 +63,8 @@ pub enum Phase {
     Done {
         /// The account name.
         name: String,
+        /// The account's profile picture, if it has one.
+        avatar: Option<ImageUrl>,
         /// Where the token went.
         stored: StoreStatus,
     },
@@ -300,10 +304,10 @@ impl Account {
             let answer = asked.await;
             let _ = this.update(cx, |this, cx| match answer {
                 Ok((viewer, token)) if confirm => {
-                    let name = viewer.name.clone();
+                    let (name, avatar) = (viewer.name.clone(), viewer.avatar.clone());
                     this.held = Some((token, viewer));
                     this.arm_timeout(cx);
-                    this.set(Phase::Confirm { name }, None, cx);
+                    this.set(Phase::Confirm { name, avatar }, None, cx);
                 }
                 Ok((viewer, token)) => this.save(token, viewer, cx),
                 Err(e) => {
@@ -332,7 +336,7 @@ impl Account {
 
     fn save(&mut self, token: AccessToken, viewer: tracker::Viewer, cx: &mut Context<Self>) {
         let services = self.services.clone();
-        let name = viewer.name.clone();
+        let (name, avatar) = (viewer.name.clone(), viewer.avatar.clone());
         let Some(reply) = services.read(cx).sign_in(token, viewer) else {
             return self.set(Phase::Idle, Some(Problem::Unavailable), cx);
         };
@@ -342,7 +346,15 @@ impl Account {
                 Ok(Ok(SignedIn { stored, kept })) => {
                     services.read(cx).sync_now();
                     let problem = (!kept).then_some(Problem::SignInNotKept);
-                    this.set(Phase::Done { name, stored }, problem, cx);
+                    this.set(
+                        Phase::Done {
+                            name,
+                            avatar,
+                            stored,
+                        },
+                        problem,
+                        cx,
+                    );
                 }
                 // Refused: the sync state could not be claimed for the
                 // account, so nothing was kept.

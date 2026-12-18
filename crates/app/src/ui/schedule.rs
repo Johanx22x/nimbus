@@ -1794,6 +1794,7 @@ mod tests {
     fn signed_in() -> SessionState {
         SessionState::SignedIn {
             name: "example-reader".into(),
+            avatar: None,
         }
     }
 

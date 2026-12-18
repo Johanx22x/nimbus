@@ -750,6 +750,7 @@ impl Engine {
                 self.signed.set(Signed::Account(account_id(s.viewer.id)));
                 self.state = SessionState::SignedIn {
                     name: s.viewer.name.clone(),
+                    avatar: s.viewer.avatar.clone(),
                 };
                 self.refused = None;
                 self.set_session(Some(s.clone()));
