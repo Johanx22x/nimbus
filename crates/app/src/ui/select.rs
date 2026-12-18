@@ -97,6 +97,12 @@ impl Select {
         cx.notify();
     }
 
+    /// The options, for tests.
+    #[cfg(test)]
+    pub(crate) fn options(&self) -> &[SharedString] {
+        &self.options
+    }
+
     /// Replaces the options, keeping the choice if it is still one of them.
     pub fn set_options(&mut self, options: Vec<SharedString>, cx: &mut Context<Self>) {
         self.options = options;

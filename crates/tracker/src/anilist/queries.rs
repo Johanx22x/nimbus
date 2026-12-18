@@ -156,7 +156,7 @@ pub const AIRING: &str = concat!(
     "mediaId_in: $mediaIds, sort: $sort) { ",
     "id airingAt episode mediaId media { ",
     card_fields!(),
-    " } } } }"
+    " bannerImage } } } }"
 );
 
 /// Every genre name the tracker filters by.

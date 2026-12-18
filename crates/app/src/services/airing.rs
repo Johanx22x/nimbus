@@ -68,6 +68,8 @@ pub struct ScheduledEpisode {
     /// a work outside the user's lists is drawn from. `None` when the
     /// tracker sent no work with the episode.
     pub card: Option<Arc<MediaCard>>,
+    /// The work's wide banner, if the tracker sent one.
+    pub banner: Option<tracker::ImageUrl>,
 }
 
 /// How far the answer can be trusted.
@@ -320,6 +322,7 @@ fn scheduled(e: &AiringEpisode) -> ScheduledEpisode {
             at: UNIX_EPOCH + Duration::from_secs(e.airing_at),
         },
         card: e.card.clone().map(Arc::new),
+        banner: e.banner.clone(),
     }
 }
 
@@ -537,6 +540,9 @@ impl ScheduleSource for CatalogSchedule {
                     .and_then(|c| c.media.title.preferred())
                     .map(str::to_owned),
                 cover: e.card.as_ref().and_then(|c| covers::best(&c.cover)),
+                banner: e.banner,
+                episodes: e.card.as_ref().and_then(|c| c.media.episodes),
+                format: e.card.as_ref().and_then(|c| c.format),
                 airing: e.airing,
             })
             .collect();

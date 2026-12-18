@@ -93,6 +93,8 @@ pub struct Colors {
     pub anime: (Rgba, Rgba),
     /// The manga kind badge: text and fill.
     pub manga: (Rgba, Rgba),
+    /// The schedule's Finale tag: its fill and the text on it.
+    pub finale: (Rgba, Rgba),
     /// One colour per list status.
     pub status: StatusColors,
 }
@@ -418,6 +420,7 @@ impl Theme {
                 unread_ring: rgb(0x0055_5c63),
                 anime: (rgb(0x009c_c9f5), rgb(0x0015_263a)),
                 manga: (rgb(0x00f6_c27a), rgb(0x002e_2615)),
+                finale: (rgb(0x00c9_a0f0), rgb(0x001d_1226)),
                 status: StatusColors {
                     current: rgb(0x0062_d296),
                     planning: rgb(0x007d_b9f5),

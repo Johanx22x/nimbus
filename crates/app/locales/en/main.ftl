@@ -281,7 +281,6 @@ settings-player = Player
 settings-feeds = Feeds
 settings-appearance = Appearance
 settings-about = About and licences
-settings-later = Later
 settings-sync = Sync
 settings-pending = { $count ->
     [0] No changes waiting
@@ -294,6 +293,10 @@ settings-refused = { $count ->
 }
 settings-last-error = Last sync error: { $detail }
 settings-sync-now = Sync now
+settings-pending-hint = Changes wait offline and are sent when the tracker can be reached.
+settings-refused-hint = They are kept here and not sent again.
+settings-language-hint = System default follows your computer's language.
+settings-later-title = Arrives in a later version
 settings-player-note = There is nothing to set yet. Playback arrives in a later version.
 settings-feeds-note = Feeds you add yourself arrive in a later version.
 reader-settings-note = The defaults for books you open. Each book can still change them.
@@ -340,6 +343,7 @@ folders-skipped = { $count ->
 
 ## First run
 
+app-name = { -app-name }
 first-run-welcome = Welcome to { -app-name }
 first-run-welcome-body = Read manga and watch anime from your own files, with your list tracker kept up to date. It takes a minute to set up.
 first-run-start = Get started
@@ -374,6 +378,10 @@ login-signed-in = Signed in as { $name }
 login-memory-only = No system keyring is available, so this sign-in lasts until you close the app.
 login-not-saved = Not saved; an earlier sign-in may load at the next start.
 login-sign-out = Sign out
+login-pitch = Connect your list tracker to keep your progress, scores and lists in sync. Changes wait offline and are sent when it can be reached.
+login-not-connected = Not connected
+login-waiting-title = Waiting for your tracker
+login-unverified-title = Signed in, not checked
 login-error-unavailable = Sign-in is not available: the library database or the tracker could not be opened.
 login-error-no-client = This build cannot sign in this way.
 login-error-random = Sign-in could not start. Try again.
@@ -465,9 +473,9 @@ schedule-week-range = { $from } – { $until }
 schedule-day-month = { $day } { $month }
 schedule-day-month-year = { $day } { $month } { $year }
 schedule-month-title = { $month } { $year }
-schedule-time-zone = Times are in your time zone.
-schedule-episode = Ep. { $episode }
-schedule-aired = Ep. { $episode } · aired
+schedule-time-zone = Times in your time zone · { $now }
+schedule-episode = Episode { $episode }
+schedule-aired = Aired
 schedule-nothing = Nothing airs
 schedule-more = +{ $count } more
 schedule-loading = Loading the schedule…
@@ -479,6 +487,25 @@ schedule-truncated = Not every episode in this period is shown: there are too ma
 schedule-needs-account = My lists needs a tracker account. Sign in, or see everything that airs.
 schedule-show-everything = Show everything
 schedule-sign-in = Sign in
+schedule-this-week = This week
+schedule-episode-of = Episode { $episode } of { $total }
+schedule-in-minutes = in { $minutes } min
+schedule-in-hours = in { $hours } h { $minutes } min
+schedule-in-days = in { $days } d { $hours } h
+schedule-premiere = Premiere
+schedule-finale = Finale
+schedule-legend-mine = On your lists
+schedule-premieres = Premieres
+schedule-premieres-all = New series starting this week
+schedule-premieres-mine = Premieres on your lists
+schedule-premiere-at = Premiere · { $day } { $time }
+schedule-episodes = { $count ->
+    [one] 1 episode
+   *[other] { $count } episodes
+}
+schedule-format-all = All formats
+schedule-needs-account-title = Your lists need an account
+schedule-error-title = Something went wrong
 month-1 = January
 month-2 = February
 month-3 = March
@@ -513,7 +540,9 @@ palette-goto = Go to
 palette-nothing = Nothing matches.
 palette-searching = Searching the tracker…
 palette-not-in-lists = Not in your lists yet
-palette-keys = ↑ ↓ move · Enter opens · Esc closes
+palette-key-move = move
+palette-key-open = opens
+palette-key-close = closes
 
 ## Discover
 

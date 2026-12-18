@@ -15,13 +15,23 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, Entity,
+    EventEmitter, InteractiveElement, IntoElement, ParentElement, Pixels, Render, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Task, Transformation, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use tracker::MediaFormat;
 
-use super::{Navigate, cover, ghost_button, headline, home::weekday, muted, primary_button};
+use super::{
+    Navigate, cover, focusable, ghost_button, headline, hint,
+    home::weekday,
+    icons::{Icon, icon},
+    layout::{self, ContentBox, Grid, page_row},
+    primary_button, segmented,
+    select::{Select, SelectEvent},
+    state_panel,
+};
 use crate::{
     i18n::Translate,
     images::ImageCache,
@@ -75,6 +85,12 @@ pub struct ScheduleView {
     images: Entity<ImageCache>,
     cursor: Cursor,
     scope: Scope,
+    /// Only works released so, when set.
+    format: Option<MediaFormat>,
+    /// The Format filter.
+    formats: Entity<Select>,
+    /// Redraws on the minute while a countdown is on screen.
+    clock: Option<Task<()>>,
     /// The source's answer for the window on screen, laid out; `None`
     /// while asked.
     answer: Option<Result<Timetable, ScheduleError>>,
@@ -106,6 +122,9 @@ pub struct ScheduleView {
     test_clock: Option<(SystemTime, Instant)>,
     tz: TimeZone,
     scroll: SmoothScrollHandle,
+    /// The countdowns the last frame drew, for tests.
+    #[cfg(test)]
+    drawn_countdowns: std::cell::RefCell<Vec<String>>,
 }
 
 impl EventEmitter<Navigate> for ScheduleView {}
@@ -141,6 +160,27 @@ impl ScheduleView {
             }
         })
         .detach();
+        let formats = cx.new(|cx| {
+            Select::new(
+                "schedule-format",
+                format_options(cx),
+                Some(0),
+                cx.t("schedule-format-all"),
+                cx,
+            )
+        });
+        // The filter's labels follow the language when it changes.
+        cx.observe_global::<crate::i18n::I18n>(|this, cx| {
+            let options = format_options(cx);
+            this.formats.update(cx, |f, cx| f.set_options(options, cx));
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&formats, |this, _, SelectEvent::Picked(ix), cx| {
+            let format = ix.checked_sub(1).and_then(|i| FORMATS.get(i).copied());
+            this.set_format(format, cx);
+        })
+        .detach();
         let session = Viewer::of(services.read(cx));
         let test_clock = fixed_now.map(|t| (t, cx.background_executor().now()));
         let today = home::local_date(fixed_now.unwrap_or_else(SystemTime::now), &tz)
@@ -151,6 +191,9 @@ impl ScheduleView {
             images,
             cursor: Cursor::new(today),
             scope: Scope::default(),
+            format: None,
+            formats,
+            clock: None,
             answer: None,
             generation: 0,
             fetch: None,
@@ -166,6 +209,8 @@ impl ScheduleView {
             test_clock,
             tz,
             scroll: SmoothScrollHandle::new(),
+            #[cfg(test)]
+            drawn_countdowns: std::cell::RefCell::default(),
         }
     }
 
@@ -189,6 +234,7 @@ impl ScheduleView {
         self.visible = visible;
         if !visible {
             self.refresh = None;
+            self.clock = None;
             return;
         }
         let today = self.today(cx);
@@ -270,14 +316,16 @@ impl ScheduleView {
         let source = Schedules::get(cx);
         let today = self.today(cx);
         self.laid_out_on = today;
-        let (scope, cursor, tz) = (self.scope, self.cursor, self.tz.clone());
+        let (scope, format, cursor, tz) = (self.scope, self.format, self.cursor, self.tz.clone());
         // Replacing the task drops the request before it. The answer is
         // laid out off the UI thread too: a source may return a lot.
         self.fetch = Some(cx.spawn(async move |this, cx| {
             let answer = cx
                 .background_spawn(async move {
                     let answer = source.airing(&query, from, until)?;
-                    Ok(schedule::build(&items, scope, &answer, cursor, today, &tz))
+                    Ok(schedule::build_for(
+                        &items, scope, format, &answer, cursor, today, &tz,
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| this.apply(generation, answer, cx));
@@ -305,6 +353,7 @@ impl ScheduleView {
     /// Sets the timer for the next change on screen: an episode drawn
     /// turning "aired", or midnight.
     fn arm_refresh(&mut self, cx: &mut Context<Self>) {
+        self.arm_clock(cx);
         if !self.visible {
             self.refresh = None;
             return;
@@ -320,6 +369,40 @@ impl ScheduleView {
                 let _ = this.update(cx, Self::tick);
             })
         });
+    }
+
+    /// Whether the minute timer is set, for tests.
+    #[cfg(test)]
+    fn clock_armed(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    /// Sets the minute timer while the week shows an episode still to
+    /// air, so its countdown keeps up: it fires on the next minute and
+    /// sets itself again.
+    fn arm_clock(&mut self, cx: &mut Context<Self>) {
+        self.clock = None;
+        if !self.visible || self.cursor.view != View::Week {
+            return;
+        }
+        let now = self.now(cx);
+        // The cards and the premieres below them both count down.
+        let ahead = matches!(&self.answer, Some(Ok(t))
+            if t.drawn.iter().any(|a| a.at > now) || t.premieres.iter().any(|e| e.at > now));
+        if !ahead {
+            return;
+        }
+        let secs = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let wait = Duration::from_secs(60 - secs % 60);
+        self.clock = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                cx.notify();
+                this.arm_clock(cx);
+            });
+        }));
     }
 
     /// The refresh timer fired: redraw, and after midnight move the
@@ -466,296 +549,717 @@ fn period(cursor: Cursor, cx: &App) -> SharedString {
     }
 }
 
+/// The least a week column is wide: under seven of these the week is
+/// laid out as an agenda, one day under another.
+const COLUMN_MIN: Pixels = px(150.0);
+/// The space between the week's columns and between its cards.
+const WEEK_GAP: Pixels = px(12.0);
+/// The least an episode card is wide in the agenda.
+const AGENDA_MIN: Pixels = px(200.0);
+/// The least a premiere card is wide.
+const PREMIERE_MIN: Pixels = px(300.0);
+/// The space between the month's cells.
+const MONTH_GAP: Pixels = px(8.0);
+/// Under this a month cell shows its covers without their titles.
+const CELL_TITLES_MIN: Pixels = px(104.0);
+
+/// The formats the Format filter offers, after "All formats".
+const FORMATS: [MediaFormat; 7] = [
+    MediaFormat::Tv,
+    MediaFormat::TvShort,
+    MediaFormat::Movie,
+    MediaFormat::Special,
+    MediaFormat::Ova,
+    MediaFormat::Ona,
+    MediaFormat::Music,
+];
+
+fn format_label(f: MediaFormat) -> &'static str {
+    match f {
+        MediaFormat::Tv => "format-tv",
+        MediaFormat::TvShort => "format-tv-short",
+        MediaFormat::Movie => "format-movie",
+        MediaFormat::Special => "format-special",
+        MediaFormat::Ova => "format-ova",
+        MediaFormat::Ona => "format-ona",
+        MediaFormat::Music => "format-music",
+        MediaFormat::Manga => "format-manga",
+        MediaFormat::Novel => "format-novel",
+        MediaFormat::OneShot => "format-one-shot",
+    }
+}
+
+/// The Format filter's options: "All formats", then [`FORMATS`].
+fn format_options(cx: &App) -> Vec<SharedString> {
+    std::iter::once(cx.t("schedule-format-all"))
+        .chain(FORMATS.iter().map(|f| cx.t(format_label(*f))))
+        .collect()
+}
+
+/// What a narrow month cell's count says when pointed at: "4 episodes",
+/// and "· Premiere" when one of them is a first episode.
+fn tally_label(cell: &MonthCell, cx: &App) -> SharedString {
+    let mut args = FluentArgs::new();
+    args.set("count", cell.shown.len() + cell.more);
+    let count = cx.t_args("schedule-episodes", &args);
+    if cell.premiere {
+        format!("{count} · {}", cx.t("schedule-premiere")).into()
+    } else {
+        count
+    }
+}
+
+/// Whether the week is wide enough for seven columns.
+fn seven_columns(width: Pixels) -> bool {
+    width + px(0.01) >= COLUMN_MIN * 7.0 + WEEK_GAP * 6.0
+}
+
+/// "in 3 h 05 min", "in 2 d 4 h" or "in 12 min" from `now` to `at`;
+/// `None` once it has aired.
+fn until(at: SystemTime, now: SystemTime, cx: &App) -> Option<SharedString> {
+    let secs = at.duration_since(now).ok()?.as_secs();
+    let mins = secs.div_ceil(60);
+    if mins == 0 {
+        return None;
+    }
+    let (d, h, m) = (mins / 1440, mins % 1440 / 60, mins % 60);
+    let mut args = FluentArgs::new();
+    Some(if d > 0 {
+        args.set("days", d);
+        args.set("hours", h);
+        cx.t_args("schedule-in-days", &args)
+    } else if h > 0 {
+        args.set("hours", h);
+        args.set("minutes", format!("{m:02}"));
+        cx.t_args("schedule-in-hours", &args)
+    } else {
+        args.set("minutes", m);
+        cx.t_args("schedule-in-minutes", &args)
+    })
+}
+
+/// "Episode 11 of 12", or "Episode 11" when the count is not known.
+fn episode_line(e: &Entry, cx: &App) -> SharedString {
+    let mut args = FluentArgs::new();
+    args.set("episode", e.episode);
+    match e.episodes.filter(|n| *n > 0) {
+        Some(total) => {
+            args.set("total", total);
+            cx.t_args("schedule-episode-of", &args)
+        }
+        None => cx.t_args("schedule-episode", &args),
+    }
+}
+
+/// The tag an episode card wears, if any: premiere before finale.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tag {
+    Premiere,
+    Finale,
+}
+
+impl Tag {
+    fn of(e: &Entry) -> Option<Self> {
+        if e.premiere() {
+            Some(Self::Premiere)
+        } else if e.finale() {
+            Some(Self::Finale)
+        } else {
+            None
+        }
+    }
+
+    /// The tag's fill and text.
+    fn colours(self, theme: &Theme) -> (gpui::Rgba, gpui::Rgba) {
+        match self {
+            Self::Premiere => (theme.colors.accent, theme.colors.on_accent),
+            Self::Finale => theme.colors.finale,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Premiere => "schedule-premiere",
+            Self::Finale => "schedule-finale",
+        }
+    }
+}
+
 impl ScheduleView {
-    fn seg_button(
+    /// Shows only works released as `format`, or every work.
+    pub fn set_format(&mut self, format: Option<MediaFormat>, cx: &mut Context<Self>) {
+        if self.format != format {
+            self.format = format;
+            self.load(true, cx);
+        }
+    }
+
+    /// The format shown, if the filter is on.
+    #[must_use]
+    pub fn format(&self) -> Option<MediaFormat> {
+        self.format
+    }
+
+    /// One segment of the period group: an icon or a label, 34 px tall.
+    fn nav_button(
         id: &'static str,
-        label: SharedString,
         on: bool,
         cx: &mut Context<Self>,
-        pick: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
+        press: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
         let theme = Theme::get(cx);
         let c = theme.colors;
-        div()
+        let el = div()
             .id(id)
             .debug_selector(move || id.to_owned())
-            .h(px(32.0))
-            .px(px(14.0))
+            .h(theme.layout.chip)
+            .px(px(11.0))
             .flex()
             .items_center()
+            .justify_center()
             .rounded(px(7.0))
-            .text_size(theme.text.small)
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(theme.text.caption)
+            .line_height(relative(theme.line.control))
+            .font_weight(theme.weights.semibold)
+            .whitespace_nowrap()
             .when(on, |d| d.bg(c.border_strong).text_color(c.text))
             .when(!on, move |d| {
                 d.text_color(c.text_muted)
-                    .hover(move |s| s.text_color(c.text))
+                    .hover(move |s| s.text_color(c.text).bg(c.surface_raised))
             })
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| pick(this, cx)))
-            .child(label)
-            .into_any_element()
+            .on_click(cx.listener(move |this, _, _, cx| press(this, cx)));
+        focusable(el, theme)
     }
 
-    fn segment(buttons: Vec<AnyElement>, cx: &App) -> AnyElement {
-        let theme = Theme::get(cx);
-        div()
-            .flex()
-            .items_center()
-            .gap(px(3.0))
-            .p(theme.spacing.xs)
-            .rounded(theme.radii.lg)
-            .bg(theme.colors.surface)
-            .children(buttons)
-            .into_any_element()
+    /// What the centre of the period group says: "This week" on the
+    /// current week, else the week's dates or the month.
+    fn nav_label(&self, cx: &App) -> SharedString {
+        match self.cursor.view {
+            View::Week if self.cursor.on_today(self.today(cx)) => cx.t("schedule-this-week"),
+            _ => period(self.cursor, cx),
+        }
     }
 
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
-        let mine = self.scope == Scope::Mine;
-        let week = self.cursor.view == View::Week;
-        let scope = Self::segment(
-            vec![
-                Self::seg_button(
-                    "schedule-scope-mine",
-                    cx.t("schedule-scope-mine"),
-                    mine,
-                    cx,
-                    |this, cx| this.set_scope(Scope::Mine, cx),
-                ),
-                Self::seg_button(
-                    "schedule-scope-all",
-                    cx.t("schedule-scope-all"),
-                    !mine,
-                    cx,
-                    |this, cx| this.set_scope(Scope::Everything, cx),
-                ),
+        let c = theme.colors;
+        let this = cx.entity().downgrade();
+        let scope = segmented(
+            &[
+                ("schedule-scope-mine", cx.t("schedule-scope-mine")),
+                ("schedule-scope-all", cx.t("schedule-scope-all")),
             ],
+            usize::from(self.scope == Scope::Everything),
             cx,
+            {
+                let this = this.clone();
+                move |ix, cx| {
+                    let scope = if ix == 0 {
+                        Scope::Mine
+                    } else {
+                        Scope::Everything
+                    };
+                    let _ = this.update(cx, |v, cx| v.set_scope(scope, cx));
+                }
+            },
         );
-        let view = Self::segment(
-            vec![
-                Self::seg_button(
-                    "schedule-view-week",
-                    cx.t("schedule-view-week"),
-                    week,
-                    cx,
-                    |this, cx| this.set_view(View::Week, cx),
-                ),
-                Self::seg_button(
-                    "schedule-view-month",
-                    cx.t("schedule-view-month"),
-                    !week,
-                    cx,
-                    |this, cx| this.set_view(View::Month, cx),
-                ),
+        let view = segmented(
+            &[
+                ("schedule-view-week", cx.t("schedule-view-week")),
+                ("schedule-view-month", cx.t("schedule-view-month")),
             ],
+            usize::from(self.cursor.view == View::Month),
             cx,
+            move |ix, cx| {
+                let view = if ix == 0 { View::Week } else { View::Month };
+                let _ = this.update(cx, |v, cx| v.set_view(view, cx));
+            },
         );
-        let nav = Self::segment(
-            vec![
-                Self::seg_button("schedule-prev", "‹".into(), false, cx, |this, cx| {
-                    this.step(false, cx);
-                }),
-                Self::seg_button(
-                    "schedule-today",
-                    cx.t("schedule-today"),
-                    false,
-                    cx,
-                    Self::go_today,
+        let chevron = |turn: f32| {
+            icon(Icon::ChevronDown, 16.0, c.text_sub)
+                .with_transformation(Transformation::rotate(gpui::radians(turn)))
+        };
+        let label = self.nav_label(cx);
+        let nav = div()
+            .flex()
+            .flex_none()
+            .gap(px(3.0))
+            .p(theme.spacing.xs)
+            .rounded(theme.radii.lg)
+            .bg(c.surface)
+            .child(
+                Self::nav_button("schedule-prev", false, cx, |this, cx| this.step(false, cx))
+                    .child(chevron(std::f32::consts::FRAC_PI_2)),
+            )
+            .child(
+                Self::nav_button("schedule-today", true, cx, Self::go_today).child(
+                    div()
+                        .debug_selector(|| "schedule-period".into())
+                        .child(label),
                 ),
-                Self::seg_button("schedule-next", "›".into(), false, cx, |this, cx| {
-                    this.step(true, cx);
-                }),
-            ],
-            cx,
-        );
+            )
+            .child(
+                Self::nav_button("schedule-next", false, cx, |this, cx| this.step(true, cx))
+                    .child(chevron(-std::f32::consts::FRAC_PI_2)),
+            );
         div()
             .flex()
-            .flex_col()
-            .gap(theme.spacing.sm)
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.md)
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(theme.spacing.md)
-                    .child(div().flex_1().child(headline(cx.t("schedule-title"), cx)))
-                    .child(scope)
-                    .child(view)
-                    .child(nav),
+                    .flex_1()
+                    .min_w(px(160.0))
+                    .child(headline(cx.t("schedule-title"), cx)),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(theme.spacing.md)
-                    .child(
-                        div()
-                            .debug_selector(|| "schedule-period".into())
-                            .text_size(theme.text.title)
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.colors.text)
-                            .child(period(self.cursor, cx)),
-                    )
-                    .child(muted(cx.t("schedule-time-zone"), cx)),
-            )
+            .child(scope)
+            .child(view)
+            .child(nav)
+            .child(div().flex_none().w(px(176.0)).child(self.formats.clone()))
             .into_any_element()
     }
 
-    fn entry_card(&self, d: usize, n: usize, e: &Entry, cx: &mut Context<Self>) -> AnyElement {
+    /// The legend under the toolbar, and the time zone note with the time
+    /// now.
+    fn legend(&self, cx: &App) -> AnyElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let swatch = |color: gpui::Rgba, round: bool, label: SharedString| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(10.0))
+                        .rounded(if round { px(5.0) } else { px(3.0) })
+                        .bg(color),
+                )
+                .child(label)
+        };
+        let now = self.now(cx);
+        let today = self.today(cx);
+        let mut args = FluentArgs::new();
+        args.set(
+            "now",
+            format!(
+                "{} {}, {}",
+                weekday(today.weekday(), cx),
+                day_month(today, false, cx),
+                clock(now, &self.tz)
+            ),
+        );
+        div()
+            .debug_selector(|| "schedule-legend".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(theme.spacing.lg)
+            .gap_y(theme.spacing.xs)
+            .text_size(theme.text.small)
+            .line_height(relative(theme.line.base))
+            .text_color(c.text_muted)
+            .child(swatch(c.accent, false, cx.t("schedule-legend-mine")))
+            .child(swatch(c.accent, true, cx.t("schedule-premiere")))
+            .child(swatch(c.finale.0, true, cx.t("schedule-finale")))
+            .child(cx.t_args("schedule-time-zone", &args))
+            .into_any_element()
+    }
+
+    /// One episode of the week: a card `width` wide with the work's banner,
+    /// the time and any Premiere or Finale tag over it, then the title, the
+    /// episode and how long until it airs.
+    #[allow(clippy::too_many_lines)] // The card's parts, top to bottom.
+    fn slot(
+        &self,
+        d: usize,
+        n: usize,
+        e: &Entry,
+        width: Pixels,
+        today: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let route = e.route;
-        let aired = e.aired(self.now(cx));
+        let now = self.now(cx);
+        let left = until(e.at, now, cx);
+        let aired = left.is_none();
         let mark = e.mine && self.scope == Scope::Everything;
-        let mut args = FluentArgs::new();
-        args.set("episode", e.episode);
-        let line = if aired {
-            cx.t_args("schedule-aired", &args)
-        } else {
-            cx.t_args("schedule-episode", &args)
-        };
-        let art = cover::first_of(
+        let tag = Tag::of(e);
+        let art = cover::banner(
             &e.title,
+            e.banner.as_ref(),
             &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
             &self.images,
-            false,
-            theme.radii.sm,
+            theme.radii.card,
             cx,
-        );
-        div()
+        )
+        .art;
+        let chip = |text: SharedString, bg: gpui::Rgba, fg: gpui::Rgba| {
+            div()
+                .absolute()
+                .top(px(7.0))
+                .h(px(22.0))
+                .px(px(7.0))
+                .flex()
+                .items_center()
+                .rounded(px(11.0))
+                .bg(bg)
+                .text_color(fg)
+                .text_size(theme.text.micro)
+                .line_height(relative(theme.line.control))
+                .font_weight(theme.weights.bold)
+                .whitespace_nowrap()
+                .child(text)
+        };
+        let soon = today && !aired;
+        #[cfg(test)]
+        self.drawn_countdowns
+            .borrow_mut()
+            .extend(left.as_ref().map(ToString::to_string));
+        let el = div()
             .id((SharedString::from(format!("schedule-entry-{d}")), n))
             .debug_selector(move || format!("schedule-entry-{d}-{n}"))
+            .relative()
+            .w(width)
+            .flex_none()
             .flex()
-            .gap(theme.spacing.sm)
-            .p(theme.spacing.sm)
-            .rounded(theme.radii.md)
-            .bg(c.surface_raised)
+            .flex_col()
+            .rounded(theme.radii.card)
+            .bg(c.surface)
             .hover(move |s| s.bg(c.surface_raised))
             .when(aired, |d| d.opacity(0.55))
-            .when(mark, |d| d.border_l_2().border_color(c.accent))
             .cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
             .child(
                 div()
-                    .flex_none()
-                    .w(px(38.0))
-                    .h(px(54.0))
-                    .rounded(theme.radii.sm)
-                    .overflow_hidden()
-                    .child(art),
+                    .relative()
+                    .w_full()
+                    .h(width * (9.0 / 16.0))
+                    .child(art)
+                    .child(chip(clock(e.at, &self.tz).into(), c.overlay, c.text).left(px(7.0)))
+                    .when_some(tag, |d, tag| {
+                        let (bg, fg) = tag.colours(&theme);
+                        d.child(chip(cx.t(tag.label()), bg, fg).right(px(7.0)))
+                    }),
             )
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
+                    .pt(px(9.0))
+                    .px(px(10.0))
+                    .pb(px(11.0))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .child(
                         div()
-                            .text_size(theme.text.small)
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.accent)
-                            .child(clock(e.at, &self.tz)),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.text.small)
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(theme.text.caption)
+                            .line_height(relative(theme.line.card))
+                            .font_weight(theme.weights.semibold)
                             .text_color(c.text)
                             .line_clamp(2)
+                            .text_ellipsis()
                             .child(e.title.clone()),
                     )
                     .child(
                         div()
+                            .truncate()
                             .text_size(theme.text.small)
+                            .line_height(relative(theme.line.card))
                             .text_color(c.text_muted)
-                            .child(line),
+                            .child(episode_line(e, cx)),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme.text.small)
+                            .line_height(relative(theme.line.card))
+                            .text_color(if soon { c.accent } else { c.text_muted })
+                            .when(soon, |d| d.font_weight(theme.weights.semibold))
+                            .child(left.unwrap_or_else(|| cx.t("schedule-aired"))),
                     ),
+            )
+            .when(mark, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.0))
+                        .bg(c.accent),
+                )
+            });
+        focusable(el, &theme).into_any_element()
+    }
+
+    /// A day's heading: its name (or Today) and its date, over a rule.
+    fn day_head(day: &DayColumn, cx: &App) -> AnyElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let today = day.today;
+        let label: SharedString = if today {
+            cx.t("schedule-today")
+        } else {
+            weekday(day.date.weekday(), cx)
+        };
+        div()
+            .when(today, |d| {
+                d.debug_selector(|| "schedule-today-column".into())
+            })
+            .flex()
+            .items_baseline()
+            .gap(theme.spacing.sm)
+            .px(theme.spacing.xs)
+            .py(px(6.0))
+            .border_b_2()
+            .border_color(if today { c.accent } else { c.border_strong })
+            .child(
+                div()
+                    .text_size(theme.text.body)
+                    .font_weight(theme.weights.bold)
+                    .text_color(if today { c.accent } else { c.text })
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_size(theme.text.small)
+                    .text_color(c.text_muted)
+                    .child(day_month(day.date, false, cx)),
             )
             .into_any_element()
     }
 
-    fn week_view(&self, days: &[DayColumn], cx: &mut Context<Self>) -> AnyElement {
+    /// What a day lists under its heading: its cards `width` wide, "+N
+    /// more", or that nothing airs.
+    fn day_cards(
+        &self,
+        d: usize,
+        day: &DayColumn,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Option<AnyElement>) {
         let theme = Theme::get(cx).clone();
-        let c = theme.colors;
-        let columns: Vec<AnyElement> = days
+        let cards: Vec<AnyElement> = day
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(n, e)| self.slot(d, n, e, width, day.today, cx))
+            .collect();
+        let tail = if day.more > 0 {
+            let mut args = FluentArgs::new();
+            args.set("count", day.more);
+            Some(
+                div()
+                    .debug_selector(move || format!("schedule-column-more-{d}"))
+                    .px(theme.spacing.xs)
+                    .text_size(theme.text.small)
+                    .text_color(theme.colors.text_muted)
+                    .child(cx.t_args("schedule-more", &args))
+                    .into_any_element(),
+            )
+        } else if cards.is_empty() {
+            Some(
+                hint(cx.t("schedule-nothing"), cx)
+                    .px(theme.spacing.xs)
+                    .py(px(6.0))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        (cards, tail)
+    }
+
+    /// The week across `width`: seven columns when they fit at
+    /// [`COLUMN_MIN`], else an agenda of the days one under another, each
+    /// a wrapping row of cards.
+    fn week_view(&self, days: &[DayColumn], width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        if seven_columns(width) {
+            let col = ((width - WEEK_GAP * 6.0) / 7.0).floor();
+            let columns: Vec<AnyElement> = days
+                .iter()
+                .enumerate()
+                .map(|(d, day)| {
+                    let (cards, tail) = self.day_cards(d, day, col, cx);
+                    div()
+                        .w(col)
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(Self::day_head(day, cx))
+                        .children(cards)
+                        .children(tail)
+                        .into_any_element()
+                })
+                .collect();
+            return div()
+                .debug_selector(|| "schedule-week".into())
+                .flex()
+                .gap(WEEK_GAP)
+                .children(columns)
+                .into_any_element();
+        }
+        let grid = Grid::fit(width, AGENDA_MIN, WEEK_GAP);
+        let rows: Vec<AnyElement> = days
             .iter()
             .enumerate()
             .map(|(d, day)| {
-                let label: SharedString = if day.today {
-                    cx.t("schedule-today")
-                } else {
-                    weekday(day.date.weekday(), cx)
-                };
-                let cards: Vec<AnyElement> = day
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(n, e)| self.entry_card(d, n, e, cx))
-                    .collect();
-                let empty = cards.is_empty();
-                let today = day.today;
-                let more = day.more;
-                let mut more_args = FluentArgs::new();
-                more_args.set("count", more);
+                let (cards, tail) = self.day_cards(d, day, grid.card, cx);
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(theme.spacing.sm)
-                    .child(
-                        div()
-                            .when(today, |d| {
-                                d.debug_selector(|| "schedule-today-column".into())
-                            })
-                            .flex()
-                            .items_baseline()
-                            .gap(theme.spacing.sm)
-                            .px(theme.spacing.xs)
-                            .py(px(6.0))
-                            .border_b_2()
-                            .border_color(if today { c.accent } else { c.border_strong })
-                            .child(
-                                div()
-                                    .text_size(theme.text.body)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if today { c.accent } else { c.text })
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.text.small)
-                                    .text_color(c.text_muted)
-                                    .child(day_month(day.date, false, cx)),
-                            ),
-                    )
-                    .children(cards)
-                    .when(more > 0, |el| {
-                        el.child(
-                            div()
-                                .debug_selector(move || format!("schedule-column-more-{d}"))
-                                .px(theme.spacing.xs)
-                                .text_size(theme.text.small)
-                                .text_color(c.text_muted)
-                                .child(cx.t_args("schedule-more", &more_args)),
-                        )
+                    .gap(px(10.0))
+                    .child(Self::day_head(day, cx))
+                    .when(!cards.is_empty(), |el| {
+                        el.child(div().flex().flex_wrap().gap(WEEK_GAP).children(cards))
                     })
-                    .when(empty, |d| d.child(muted(cx.t("schedule-nothing"), cx)))
+                    .children(tail)
                     .into_any_element()
             })
             .collect();
         div()
+            .debug_selector(|| "schedule-agenda".into())
             .flex()
-            .gap(theme.spacing.md)
-            .children(columns)
+            .flex_col()
+            .gap(theme.spacing.xl)
+            .children(rows)
             .into_any_element()
     }
 
-    /// One episode in a month cell. A click opens the work, not the day.
+    /// The week's premieres: a card per first episode, cover, when, title
+    /// and what is known of the work. Read-only: adding one to a list is
+    /// the work page's.
+    #[allow(clippy::too_many_lines)] // One card's parts, then the section.
+    fn premieres(&self, list: &[Entry], width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let now = self.now(cx);
+        let grid = Grid::fit(width, PREMIERE_MIN, theme.spacing.lg);
+        let cards: Vec<AnyElement> = list
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let route = e.route;
+                let art = cover::first_of(
+                    &e.title,
+                    &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
+                    &self.images,
+                    false,
+                    px(7.0),
+                    cx,
+                );
+                let day = home::local_date(e.at, &self.tz)
+                    .map_or_else(SharedString::default, |d| weekday(d.weekday(), cx));
+                let mut args = FluentArgs::new();
+                args.set("day", day.to_string());
+                args.set("time", clock(e.at, &self.tz));
+                let when = cx.t_args("schedule-premiere-at", &args).to_uppercase();
+                let mut meta: Vec<String> = Vec::new();
+                if let Some(f) = e.format {
+                    meta.push(cx.t(format_label(f)).to_string());
+                }
+                if let Some(n) = e.episodes.filter(|n| *n > 0) {
+                    let mut args = FluentArgs::new();
+                    args.set("count", n);
+                    meta.push(cx.t_args("schedule-episodes", &args).to_string());
+                }
+                meta.push(
+                    until(e.at, now, cx)
+                        .unwrap_or_else(|| cx.t("schedule-aired"))
+                        .to_string(),
+                );
+                let el = div()
+                    .id(("schedule-premiere", i))
+                    .debug_selector(move || format!("schedule-premiere-{i}"))
+                    .w(grid.card)
+                    .flex_none()
+                    .flex()
+                    .gap(px(14.0))
+                    .p(theme.spacing.md)
+                    .rounded(theme.radii.xl)
+                    .bg(c.surface)
+                    .hover(move |s| s.bg(c.surface_raised))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
+                    .child(div().flex_none().w(px(84.0)).h(px(126.0)).child(art))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div().flex().child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(theme.spacing.xxs)
+                                        .rounded(theme.radii.sm)
+                                        .bg(c.anime.1)
+                                        .text_color(c.anime.0)
+                                        .text_size(theme.text.micro)
+                                        .line_height(relative(theme.line.control))
+                                        .font_weight(theme.weights.bold)
+                                        .whitespace_nowrap()
+                                        .child(when),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .line_height(relative(theme.line.card))
+                                    .font_weight(theme.weights.bold)
+                                    .text_color(c.text)
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .child(e.title.clone()),
+                            )
+                            .child(hint(meta.join(" · ").into(), cx)),
+                    );
+                focusable(el, &theme).into_any_element()
+            })
+            .collect();
+        let note = if self.scope == Scope::Everything {
+            "schedule-premieres-all"
+        } else {
+            "schedule-premieres-mine"
+        };
+        div()
+            .debug_selector(|| "schedule-premieres".into())
+            .pt(theme.layout.section_gap - theme.spacing.lg)
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(theme.spacing.md)
+                    .child(super::section_title(cx.t("schedule-premieres"), cx))
+                    .child(hint(cx.t(note), cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(theme.spacing.lg)
+                    .children(cards),
+            )
+            .into_any_element()
+    }
+
+    /// One episode in a month cell: a dot for a premiere or finale, the
+    /// cover and, when the cell has room, the title. A click opens the
+    /// work, not the day.
     fn mini(&self, i: usize, n: usize, e: &Entry, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
@@ -768,6 +1272,7 @@ impl ScheduleView {
             px(3.0),
             cx,
         );
+        let tag = Tag::of(e);
         div()
             .id((SharedString::from(format!("schedule-mini-{i}")), n))
             .debug_selector(move || format!("schedule-mini-{i}-{n}"))
@@ -777,43 +1282,93 @@ impl ScheduleView {
             .min_w_0()
             .rounded(theme.radii.sm)
             .hover(move |s| s.bg(c.surface_raised))
-            .text_size(px(11.0))
+            .text_size(theme.text.micro)
+            .line_height(relative(theme.line.control))
             .text_color(if e.mine { c.text } else { c.text_sub })
             .cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
                 cx.emit(Navigate(route));
             }))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(14.0))
-                    .h(px(20.0))
-                    .rounded(px(3.0))
-                    .overflow_hidden()
-                    .child(art),
-            )
-            .child(div().min_w_0().truncate().child(format!(
-                "{} {}",
-                clock(e.at, &self.tz),
-                e.title
-            )))
+            .when_some(tag, |d, tag| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(tag.colours(&theme).0),
+                )
+            })
+            .child(div().flex_none().w(px(18.0)).h(px(27.0)).child(art))
+            .child(div().min_w_0().truncate().child(e.title.clone()))
             .into_any_element()
     }
 
-    fn month_view(&self, cells: &[MonthCell], cx: &mut Context<Self>) -> AnyElement {
+    /// What a cell too narrow for titles shows: a dot per episode it
+    /// lists, in the premiere or finale colour when it is one, and how
+    /// many air that day. `None` on a day with none.
+    fn tally(i: usize, cell: &MonthCell, cx: &App) -> Option<AnyElement> {
+        let total = cell.shown.len() + cell.more;
+        if total == 0 {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let label = tally_label(cell, cx);
+        // A premiere anywhere that day, under +N more too, rings the count.
+        let count = div()
+            .flex_none()
+            .px(px(4.0))
+            .rounded(theme.radii.pill)
+            .border_1()
+            .text_size(theme.text.micro)
+            .line_height(relative(theme.line.control))
+            .map(|d| {
+                if cell.premiere {
+                    d.debug_selector(move || format!("schedule-count-premiere-{i}"))
+                        .border_color(c.accent)
+                        .text_color(c.accent)
+                } else {
+                    d.border_color(gpui::transparent_black())
+                        .text_color(c.text_muted)
+                }
+            })
+            .child(total.to_string());
+        Some(
+            div()
+                .id(("schedule-count", i))
+                .debug_selector(move || format!("schedule-count-{i}"))
+                .tooltip(super::activity::tooltip(label))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .children(cell.shown.iter().map(|e| {
+                    let color = Tag::of(e).map_or(c.text_muted, |t| t.colours(theme).0);
+                    div().flex_none().size(px(6.0)).rounded_full().bg(color)
+                }))
+                .child(count)
+                .into_any_element(),
+        )
+    }
+
+    /// The month grid across `width`.
+    #[allow(clippy::too_many_lines)] // The heads, then each cell's parts.
+    fn month_view(&self, cells: &[MonthCell], width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
+        let cell_w = ((width - MONTH_GAP * 6.0) / 7.0).floor();
+        let titled = cell_w >= CELL_TITLES_MIN;
         let heads: Vec<AnyElement> = cells
             .iter()
             .take(7)
             .map(|cell| {
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .w(cell_w)
+                    .flex_none()
                     .px(px(6.0))
                     .text_size(theme.text.small)
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(theme.weights.bold)
                     .text_color(c.text_muted)
                     .child(weekday(cell.date.weekday(), cx))
                     .into_any_element()
@@ -827,155 +1382,261 @@ impl ScheduleView {
                 .map(|(k, cell)| {
                     let i = r * 7 + k;
                     let date = cell.date;
-                    let minis: Vec<AnyElement> = cell
-                        .shown
-                        .iter()
-                        .enumerate()
-                        .map(|(n, e)| self.mini(i, n, e, cx))
-                        .collect();
+                    // Too narrow for titles, a cell shows no covers either:
+                    // a dot per episode and how many there are.
+                    let minis: Vec<AnyElement> = if titled {
+                        cell.shown
+                            .iter()
+                            .enumerate()
+                            .map(|(n, e)| self.mini(i, n, e, cx))
+                            .collect()
+                    } else {
+                        Self::tally(i, cell, cx).into_iter().collect()
+                    };
+                    let premiere = titled && cell.premiere;
                     let more = cell.more;
                     let mut args = FluentArgs::new();
                     args.set("count", more);
-                    div()
+                    let el = div()
                         .id(("schedule-cell", i))
                         .debug_selector(move || format!("schedule-cell-{i}"))
-                        .flex_1()
-                        .min_w_0()
-                        .min_h(px(110.0))
+                        .w(cell_w)
+                        .flex_none()
+                        .min_h(px(if titled { 128.0 } else { 80.0 }))
                         .p(theme.spacing.sm)
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
-                        .rounded(theme.radii.md)
+                        .gap(px(5.0))
+                        .rounded(theme.radii.card)
                         .bg(c.surface)
+                        // A ring on every cell, clear but today's, so
+                        // nothing moves.
+                        .border_1()
+                        .border_color(if cell.today {
+                            c.accent
+                        } else {
+                            gpui::transparent_black().into()
+                        })
                         .hover(move |s| s.bg(c.surface_raised))
-                        .when(cell.today, |d| d.border_1().border_color(c.accent))
                         .when(!cell.in_month, |d| d.opacity(0.35))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| this.open_day(date, cx)))
                         .child(
                             div()
-                                .text_size(theme.text.small)
-                                .font_weight(FontWeight::BOLD)
+                                .flex()
+                                .justify_between()
+                                .items_baseline()
+                                .gap(px(4.0))
+                                .text_size(theme.text.caption)
+                                .font_weight(theme.weights.bold)
                                 .text_color(if cell.today { c.accent } else { c.text })
-                                .child(date.day().to_string()),
+                                .child(date.day().to_string())
+                                .when(premiere, |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("schedule-premiere-mark-{i}")
+                                            })
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(theme.text.micro)
+                                            .text_color(c.accent)
+                                            .child(cx.t("schedule-premiere")),
+                                    )
+                                }),
                         )
                         .children(minis)
-                        .when(more > 0, |d| {
+                        .when(titled && more > 0, |d| {
                             d.child(
                                 div()
                                     .debug_selector(move || format!("schedule-more-{i}"))
-                                    .text_size(px(11.0))
+                                    .truncate()
+                                    .text_size(theme.text.micro)
                                     .text_color(c.text_muted)
                                     .child(cx.t_args("schedule-more", &args)),
                             )
-                        })
-                        .into_any_element()
+                        });
+                    focusable(el, &theme).into_any_element()
                 })
                 .collect();
-            rows.push(
-                div()
-                    .flex()
-                    .gap(theme.spacing.sm)
-                    .children(row)
-                    .into_any_element(),
-            );
+            rows.push(div().flex().gap(MONTH_GAP).children(row).into_any_element());
         }
         div()
+            .debug_selector(|| "schedule-month".into())
             .flex()
             .flex_col()
-            .gap(theme.spacing.sm)
-            .child(div().flex().gap(theme.spacing.sm).children(heads))
+            .gap(MONTH_GAP)
+            .child(div().flex().gap(MONTH_GAP).pb(px(4.0)).children(heads))
             .children(rows)
             .into_any_element()
     }
 
-    fn body(&self, state: State, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::get(cx).clone();
-        let message = |id: &'static str, key: &str, cx: &mut Context<Self>| {
+    /// Placeholder cards while the source has not answered, shaped as the
+    /// week or the month will be.
+    fn skeleton(&self, width: Pixels, cx: &App) -> AnyElement {
+        let theme = Theme::get(cx);
+        let fill = theme.colors.surface;
+        let block = |w: Pixels, h: Pixels| {
             div()
-                .debug_selector(move || id.to_owned())
-                .child(muted(cx.t(key), cx))
+                .w(w)
+                .h(h)
+                .flex_none()
+                .rounded(theme.radii.card)
+                .bg(fill)
         };
-        match state {
-            State::Loading => {
-                message("schedule-loading", "schedule-loading", cx).into_any_element()
-            }
-            State::NeedsAccount => div()
-                .flex()
-                .flex_col()
-                .gap(theme.spacing.md)
-                .child(message(
-                    "schedule-needs-account",
-                    "schedule-needs-account",
-                    cx,
-                ))
-                .child(
+        let el =
+            match self.cursor.view {
+                View::Month => {
+                    let cell = ((width - MONTH_GAP * 6.0) / 7.0).floor();
+                    let h = if cell >= CELL_TITLES_MIN { 128.0 } else { 80.0 };
                     div()
                         .flex()
-                        .gap(theme.spacing.sm)
-                        .child(primary_button(
-                            "schedule-show-everything",
-                            cx.t("schedule-show-everything"),
-                            cx,
-                            cx.listener(|this, _, _, cx| this.set_scope(Scope::Everything, cx)),
-                        ))
-                        .child(ghost_button(
-                            "schedule-sign-in",
-                            cx.t("schedule-sign-in"),
-                            cx,
-                            cx.listener(|_, _, _, cx| cx.emit(Navigate(Route::Login))),
-                        )),
-                )
-                .into_any_element(),
-            State::Failed => div()
+                        .flex_col()
+                        .gap(MONTH_GAP)
+                        .children((0..5).map(|_| {
+                            div()
+                                .flex()
+                                .gap(MONTH_GAP)
+                                .children((0..7).map(|_| block(cell, px(h))))
+                        }))
+                }
+                View::Week if seven_columns(width) => {
+                    let col = ((width - WEEK_GAP * 6.0) / 7.0).floor();
+                    div().flex().gap(WEEK_GAP).children((0..7).map(|_| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(block(col, px(34.0)))
+                            .children((0..3).map(|_| block(col, col * (9.0 / 16.0) + px(70.0))))
+                    }))
+                }
+                View::Week => {
+                    let grid = Grid::fit(width, AGENDA_MIN, WEEK_GAP);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.spacing.xl)
+                        .children((0..3).map(|_| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(block(width, px(34.0)))
+                                .child(div().flex().gap(WEEK_GAP).children(
+                                    (0..grid.cols.min(4)).map(|_| {
+                                        block(grid.card, grid.card * (9.0 / 16.0) + px(70.0))
+                                    }),
+                                ))
+                        }))
+                }
+            };
+        el.debug_selector(|| "schedule-loading".into())
+            .into_any_element()
+    }
+
+    fn body(&self, state: State, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let actions = || {
+            div()
+                .pt(theme.spacing.sm)
                 .flex()
-                .items_center()
-                .gap(theme.spacing.md)
-                .child(message("schedule-error", "schedule-error", cx))
-                .child(ghost_button(
-                    "schedule-retry",
-                    cx.t("schedule-retry"),
+                .flex_wrap()
+                .justify_center()
+                .gap(theme.spacing.sm)
+        };
+        match state {
+            State::Loading => self.skeleton(width, cx),
+            State::NeedsAccount => state_panel(
+                "schedule-needs-account",
+                Some(Icon::SignIn),
+                cx.t("schedule-needs-account-title"),
+                Some(cx.t("schedule-needs-account")),
+                cx,
+            )
+            .child(
+                actions()
+                    .child(primary_button(
+                        "schedule-show-everything",
+                        cx.t("schedule-show-everything"),
+                        cx,
+                        cx.listener(|this, _, _, cx| this.set_scope(Scope::Everything, cx)),
+                    ))
+                    .child(ghost_button(
+                        "schedule-sign-in",
+                        cx.t("schedule-sign-in"),
+                        cx,
+                        cx.listener(|_, _, _, cx| cx.emit(Navigate(Route::Login))),
+                    )),
+            )
+            .into_any_element(),
+            State::Failed => state_panel(
+                "schedule-error",
+                Some(Icon::Alert),
+                cx.t("schedule-error-title"),
+                Some(cx.t("schedule-error")),
+                cx,
+            )
+            .child(actions().child(ghost_button(
+                "schedule-retry",
+                cx.t("schedule-retry"),
+                cx,
+                cx.listener(|this, _, _, cx| this.load(true, cx)),
+            )))
+            .into_any_element(),
+            State::Empty(scope) => {
+                let id = match scope {
+                    Scope::Mine => "schedule-empty-mine",
+                    Scope::Everything => "schedule-empty-all",
+                };
+                state_panel(
+                    id,
+                    Some(Icon::Schedule),
+                    cx.t("schedule-nothing"),
+                    Some(cx.t(id)),
                     cx,
-                    cx.listener(|this, _, _, cx| this.load(true, cx)),
-                ))
-                .into_any_element(),
-            State::Empty(Scope::Mine) => {
-                message("schedule-empty-mine", "schedule-empty-mine", cx).into_any_element()
-            }
-            State::Empty(Scope::Everything) => {
-                message("schedule-empty-all", "schedule-empty-all", cx).into_any_element()
+                )
+                .into_any_element()
             }
             State::Ready => {
                 let Some(Ok(t)) = self.answer(self.services.read(cx)) else {
                     return div().into_any_element();
                 };
+                let t = t.clone();
                 let view = match &t.layout {
-                    Layout::Week(days) => self.week_view(days, cx),
-                    Layout::Month(cells) => self.month_view(cells, cx),
+                    Layout::Week(days) => self.week_view(days, width, cx),
+                    Layout::Month(cells) => self.month_view(cells, width, cx),
                 };
-                if !t.truncated {
-                    return view;
-                }
-                // Cut short by the source: what there is, and a quiet line.
+                let premieres =
+                    (!t.premieres.is_empty()).then(|| self.premieres(&t.premieres, width, cx));
                 div()
                     .flex()
                     .flex_col()
-                    .gap(theme.spacing.md)
-                    .child(message("schedule-truncated", "schedule-truncated", cx))
+                    .gap(theme.spacing.lg)
+                    .when(t.truncated, |d| {
+                        d.child(
+                            hint(cx.t("schedule-truncated"), cx)
+                                .debug_selector(|| "schedule-truncated".into()),
+                        )
+                    })
                     .child(view)
+                    .children(premieres)
                     .into_any_element()
             }
         }
     }
-}
 
-impl Render for ScheduleView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The screen in an area `area` wide: the toolbar, the legend and the
+    /// schedule, in the centred content box.
+    fn page(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
+        let cb = ContentBox::in_window(area, window, &theme);
+        #[cfg(test)]
+        self.drawn_countdowns.borrow_mut().clear();
         let header = self.header(cx);
+        let legend = self.legend(cx);
         let state = self.state(cx);
-        let body = self.body(state, cx);
+        let body = self.body(state, cb.width, cx);
         // A new window or scope fades in; a quiet refresh of the same one
         // does not, nor anything under reduced motion.
         let animation = (state == State::Ready).then(|| fade(cx)).flatten();
@@ -992,21 +1653,36 @@ impl Render for ScheduleView {
             None => body,
         };
         let content = div()
+            .debug_selector(|| "schedule-content".into())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.lg)
+            .child(header)
+            .child(legend)
+            .child(body);
+        let scroller = div()
             .id("schedule")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(self.scroll.handle())
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.lg)
-            .px(theme.spacing.xl + px(16.0))
-            .pt(px(26.0))
-            .pb(px(40.0))
-            .child(header)
-            .child(body);
+            .pt(theme.layout.page_top)
+            .pb(theme.layout.page_bottom)
+            .child(page_row(cb, content));
         div()
             .size_full()
-            .child(smooth_scroll(&self.scroll, content))
+            .child(smooth_scroll(&self.scroll, scroller))
+            .into_any_element()
+    }
+}
+
+impl Render for ScheduleView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        layout::measured(move |size, window, cx| {
+            view.update(cx, |this, cx| this.page(size.width, window, cx))
+        })
+        .size_full()
     }
 }
 
@@ -1059,6 +1735,9 @@ mod tests {
             },
             title: title.map(Into::into),
             cover: None,
+            banner: None,
+            episodes: None,
+            format: None,
         }
     }
 
@@ -1136,6 +1815,16 @@ mod tests {
     }
 
     fn rig(cx: &mut TestAppContext, answer: Result<Vec<Listing>, ScheduleError>) -> Rig<'_> {
+        rig_beside(cx, answer, None)
+    }
+
+    /// [`rig`] with the screen beside a panel `left` wide, as beside the
+    /// sidebar, when given.
+    fn rig_beside(
+        cx: &mut TestAppContext,
+        answer: Result<Vec<Listing>, ScheduleError>,
+        left: Option<gpui::Pixels>,
+    ) -> Rig<'_> {
         init(cx);
         let source = Arc::new(Switch::default());
         *source.answer.lock().unwrap() = Some(answer);
@@ -1155,9 +1844,22 @@ mod tests {
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
         let s = services.clone();
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            ScheduleView::with_clock(s, images, Some(noon()), TimeZone::UTC, cx)
-        });
+        let (view, cx) = match left {
+            None => cx.add_window_view(|_, cx| {
+                ScheduleView::with_clock(s, images, Some(noon()), TimeZone::UTC, cx)
+            }),
+            Some(left) => {
+                let view = cx
+                    .new(|cx| ScheduleView::with_clock(s, images, Some(noon()), TimeZone::UTC, cx));
+                let screen = view.clone();
+                let (_, cx) = cx.add_window_view(move |_, _| crate::ui::layout::testing::Beside {
+                    left,
+                    right: px(0.0),
+                    screen: screen.into(),
+                });
+                (view, cx)
+            }
+        };
         view.update(cx, |v, cx| v.set_visible(true, cx));
         let opened = Arc::new(Mutex::new(Vec::new()));
         let seen = opened.clone();
@@ -1199,6 +1901,274 @@ mod tests {
             self.cx.run_until_parked();
             self.cx.debug_bounds(selector).is_some()
         }
+    }
+
+    /// A busy week: three episodes a day, a premiere and a finale.
+    fn busy_week() -> Vec<Listing> {
+        (0..7_u32)
+            .flat_map(|d| {
+                (0..3_u32).map(move |k| Listing {
+                    episodes: Some(12),
+                    format: Some(MediaFormat::Tv),
+                    ..listing(
+                        u64::from(10 + d * 3 + k),
+                        if k == 0 { 1 } else { 12 },
+                        noon() + HOUR * (24 * d + 1 + k),
+                        Some("A rather long title that needs two lines to fit"),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn bounds(r: &mut Rig<'_>, selector: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+        r.cx.run_until_parked();
+        r.cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        r.cx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+    }
+
+    /// Every card, cell and heading drawn lies within `[from, to]`.
+    fn all_within(r: &mut Rig<'_>, from: gpui::Pixels, to: gpui::Pixels) -> usize {
+        let mut seen = 0;
+        let mut names: Vec<String> = Vec::new();
+        for d in 0..7 {
+            for n in 0..3 {
+                names.push(format!("schedule-entry-{d}-{n}"));
+            }
+        }
+        names.extend((0..42).map(|i| format!("schedule-cell-{i}")));
+        names.extend((0..7).map(|i| format!("schedule-premiere-{i}")));
+        names.extend(
+            [
+                "schedule-legend",
+                "schedule-period",
+                "schedule-format",
+                "schedule-next",
+                "schedule-view-month",
+            ]
+            .map(str::to_owned),
+        );
+        for name in names {
+            if let Some(b) = bounds(r, &name) {
+                seen += 1;
+                assert!(
+                    b.left() >= from - px(0.5) && b.right() <= to + px(0.5),
+                    "{name} {b:?} not within {from:?}..{to:?}"
+                );
+            }
+        }
+        seen
+    }
+
+    #[gpui::test]
+    fn on_a_wide_window_the_schedule_is_centred_in_its_box(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(busy_week()));
+        r.click("schedule-scope-all");
+        r.cx.simulate_resize(gpui::size(px(2560.0), px(1440.0)));
+        let content = bounds(&mut r, "schedule-content").expect("drawn");
+        assert!(content.size.width <= px(1500.0) + px(0.5), "{content:?}");
+        let (left, right) = (content.left(), px(2560.0) - content.right());
+        assert!((left - right).abs() <= px(1.0), "{left:?} {right:?}");
+        assert!(bounds(&mut r, "schedule-week").is_some(), "seven columns");
+        assert!(bounds(&mut r, "schedule-premieres").is_some());
+        assert!(all_within(&mut r, content.left(), content.right()) > 21);
+        // Each card is a column wide and shows its banner at 16:9.
+        let card = bounds(&mut r, "schedule-entry-0-0").unwrap();
+        let col = (content.size.width - px(12.0 * 6.0)) / 7.0;
+        assert!((card.size.width - col.floor()).abs() < px(1.0), "{card:?}");
+        r.click("schedule-view-month");
+        let content = bounds(&mut r, "schedule-content").expect("drawn");
+        assert!(bounds(&mut r, "schedule-month").is_some());
+        assert!(all_within(&mut r, content.left(), content.right()) > 35);
+        let (left, right) = (content.left(), px(2560.0) - content.right());
+        assert!((left - right).abs() <= px(1.0), "{left:?} {right:?}");
+    }
+
+    #[gpui::test]
+    fn at_the_smallest_window_nothing_runs_off_the_side(cx: &mut TestAppContext) {
+        let sidebar = px(232.0);
+        let mut r = rig_beside(cx, Ok(busy_week()), Some(sidebar));
+        r.click("schedule-scope-all");
+        r.cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+        let content = bounds(&mut r, "schedule-content").expect("drawn");
+        assert!(
+            content.left() > sidebar && content.right() < px(880.0),
+            "{content:?}"
+        );
+        assert!(
+            bounds(&mut r, "schedule-agenda").is_some(),
+            "too narrow for seven columns: the days stack"
+        );
+        assert!(all_within(&mut r, content.left(), content.right()) > 21);
+        r.click("schedule-view-month");
+        let content = bounds(&mut r, "schedule-content").expect("drawn");
+        assert!(all_within(&mut r, content.left(), content.right()) > 35);
+        assert!(
+            bounds(&mut r, "schedule-mini-0-0").is_none(),
+            "the cells are too narrow for titles or covers"
+        );
+    }
+
+    #[gpui::test]
+    fn the_format_filter_asks_again_for_that_format(cx: &mut TestAppContext) {
+        let mut listings = busy_week();
+        listings[0].format = Some(MediaFormat::Movie);
+        let mut r = rig(cx, Ok(listings));
+        r.click("schedule-scope-all");
+        assert!(r.drawn("schedule-entry-0-2"));
+        r.click("schedule-format");
+        let movie = 1 + FORMATS
+            .iter()
+            .position(|f| *f == MediaFormat::Movie)
+            .unwrap();
+        let option: &'static str =
+            Box::leak(format!("schedule-format-option-{movie}").into_boxed_str());
+        r.click(option);
+        assert_eq!(
+            r.view.read_with(r.cx, |v, _| v.format()),
+            Some(MediaFormat::Movie)
+        );
+        assert!(r.drawn("schedule-entry-0-0"));
+        assert!(!r.drawn("schedule-entry-0-1"), "only the film is left");
+    }
+
+    #[gpui::test]
+    fn the_week_counts_down_on_the_minute(cx: &mut TestAppContext) {
+        let soon = vec![listing(1, 5, noon() + Duration::from_secs(150), None)];
+        let r = rig(cx, Ok(soon));
+        r.cx.run_until_parked();
+        let text = |r: &Rig<'_>| {
+            r.view.read_with(r.cx, |v, cx| {
+                until(noon() + Duration::from_secs(150), v.now(cx), cx).map(|s| s.to_string())
+            })
+        };
+        assert_eq!(text(&r).as_deref(), Some("in 3 min"));
+        let drawn = |r: &Rig<'_>| {
+            r.view
+                .read_with(r.cx, |v, _| v.drawn_countdowns.borrow().clone())
+        };
+        assert_eq!(drawn(&r), ["in 3 min"]);
+        let armed = r.view.read_with(r.cx, |v, _| v.clock_armed());
+        assert!(armed, "a countdown keeps the minute timer set");
+        r.cx.executor().advance_clock(Duration::from_secs(60));
+        r.cx.run_until_parked();
+        assert_eq!(text(&r).as_deref(), Some("in 2 min"));
+        assert_eq!(drawn(&r), ["in 2 min"], "the screen was drawn again");
+        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+        assert!(
+            !r.view.read_with(r.cx, |v, _| v.clock_armed()),
+            "no minute timer while hidden"
+        );
+        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+        r.cx.run_until_parked();
+        r.cx.executor().advance_clock(Duration::from_secs(120));
+        r.cx.run_until_parked();
+        assert_eq!(text(&r), None);
+        let armed = r.view.read_with(r.cx, |v, _| v.clock_armed());
+        assert!(!armed, "nothing left to count down to");
+    }
+
+    #[gpui::test]
+    fn a_premiere_past_the_drawn_cards_keeps_the_clock_going(cx: &mut TestAppContext) {
+        // Sixty aired episodes fill today's column; the premiere after
+        // them is listed under the week only.
+        let mut day: Vec<Listing> = (1..=60_u32)
+            .map(|n| {
+                listing(
+                    1,
+                    n + 1,
+                    noon() - Duration::from_secs(u64::from(n) * 60),
+                    None,
+                )
+            })
+            .collect();
+        day.push(listing(
+            7,
+            1,
+            noon() + Duration::from_secs(150),
+            Some("Paper Moon"),
+        ));
+        let mut r = rig(cx, Ok(day));
+        r.click("schedule-scope-all");
+        assert!(!r.drawn("schedule-entry-0-60"), "not among the cards");
+        assert!(r.drawn("schedule-premiere-0"));
+        assert!(r.view.read_with(r.cx, |v, _| v.clock_armed()));
+    }
+
+    #[gpui::test]
+    fn a_premiere_under_more_still_marks_its_day(cx: &mut TestAppContext) {
+        let mut busy: Vec<Listing> = (1..=3)
+            .map(|n| {
+                listing(
+                    n,
+                    5,
+                    noon() + HOUR * u32::try_from(n).unwrap(),
+                    Some("Show"),
+                )
+            })
+            .collect();
+        busy.push(listing(9, 1, noon() + HOUR * 6, Some("New show")));
+        let mut r = rig(cx, Ok(busy));
+        r.click("schedule-scope-all");
+        r.click("schedule-view-month");
+        assert!(r.drawn("schedule-more-17"));
+        assert!(r.drawn("schedule-premiere-mark-17"));
+        assert!(!r.drawn("schedule-premiere-mark-18"));
+    }
+
+    #[gpui::test]
+    fn narrow_month_cells_show_a_tally_and_wide_ones_covers(cx: &mut TestAppContext) {
+        // Today, the 17th, has four: one more than a cell lists. The
+        // fourth is a premiere, hidden under +1 more.
+        let mut week = busy_week();
+        week.retain(|l| l.airing.episode != 1);
+        week.push(listing(90, 5, noon() + HOUR * 5, Some("Fourth")));
+        week.push(listing(91, 5, noon() + HOUR * 6, Some("Fifth")));
+        week.push(listing(92, 1, noon() + HOUR * 7, Some("Premiere")));
+        let mut r = rig_beside(cx, Ok(week), Some(px(232.0)));
+        r.click("schedule-scope-all");
+        r.click("schedule-view-month");
+        r.cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+        assert!(!r.drawn("schedule-mini-17-0"), "no covers in a narrow cell");
+        assert!(r.drawn("schedule-count-17"));
+        assert!(!r.drawn("schedule-more-17"), "the count says it all");
+        assert!(
+            r.drawn("schedule-count-premiere-17"),
+            "the premiere under the count still shows"
+        );
+        assert!(r.drawn("schedule-count-18") && !r.drawn("schedule-count-premiere-18"));
+        let labels = r.view.read_with(r.cx, |v, cx| {
+            let Some(Ok(t)) = v.answer.as_ref() else {
+                panic!("an answer");
+            };
+            let Layout::Month(cells) = &t.layout else {
+                panic!("a month");
+            };
+            (tally_label(&cells[17], cx), tally_label(&cells[18], cx))
+        });
+        assert_eq!(labels.0, "5 episodes · Premiere");
+        assert_eq!(labels.1, "2 episodes");
+        r.cx.simulate_resize(gpui::size(px(1920.0), px(1080.0)));
+        assert!(r.drawn("schedule-mini-17-0"));
+        assert!(r.drawn("schedule-more-17"), "wide, the rest is +N more");
+        assert!(r.drawn("schedule-premiere-mark-17"));
+        assert!(!r.drawn("schedule-count-17"));
+    }
+
+    #[gpui::test]
+    fn the_format_filter_follows_the_language(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        let first = |r: &mut Rig<'_>| {
+            r.view
+                .read_with(r.cx, |v, cx| v.formats.read(cx).options()[0].to_string())
+        };
+        assert_eq!(first(&mut r), "All formats");
+        r.cx.update(|_, cx| Prefs::update(cx, |s| s.language = Some("es".into())));
+        r.cx.run_until_parked();
+        assert_eq!(first(&mut r), "Todos los formatos");
     }
 
     #[gpui::test]

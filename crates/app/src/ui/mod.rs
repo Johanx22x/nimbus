@@ -105,6 +105,12 @@ pub fn hold_focus<V: 'static>(trap: &FocusHandle, cx: &mut gpui::Context<V>) {
     .detach();
 }
 
+/// How many modals hold focus now, for tests.
+#[cfg(test)]
+pub(crate) fn open_modals(cx: &App) -> usize {
+    cx.try_global::<Modals>().map_or(0, |m| m.0.len())
+}
+
 /// The container of a modal: it tracks `trap` (see [`hold_focus`]), and a
 /// press on its background does not take focus from its controls.
 #[must_use]
@@ -309,6 +315,68 @@ pub fn muted(text: SharedString, cx: &App) -> impl IntoElement {
         .line_height(relative(theme.line.base))
         .text_color(theme.colors.text_muted)
         .child(text)
+}
+
+/// Body text that explains: 13 px muted on 1.5 lines, as the
+/// prototype's notes and setting hints. [`muted`] is the 12 px caption.
+pub fn hint(text: SharedString, cx: &App) -> Div {
+    let theme = Theme::get(cx);
+    div()
+        .text_size(theme.text.caption)
+        .line_height(relative(theme.line.base))
+        .text_color(theme.colors.text_muted)
+        .child(text)
+}
+
+/// The panel an empty, failed or not-yet state shows in, as the
+/// prototype's: a surface with 40 px of padding, an optional icon, a
+/// 17 px bold title and a muted line, all centred. Add actions as
+/// children; `selector` names it for tests.
+pub fn state_panel(
+    selector: &'static str,
+    icon: Option<icons::Icon>,
+    title: SharedString,
+    detail: Option<SharedString>,
+    cx: &App,
+) -> Div {
+    let theme = Theme::get(cx);
+    let c = theme.colors;
+    div()
+        .debug_selector(move || selector.to_owned())
+        .w_full()
+        .p(gpui::px(40.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(theme.spacing.sm)
+        .rounded(theme.radii.xl)
+        .bg(c.surface)
+        .text_center()
+        .when_some(icon, |d, i| {
+            d.child(
+                div()
+                    .pb(theme.spacing.xs)
+                    .child(icons::icon(i, 28.0, c.text_muted)),
+            )
+        })
+        .child(
+            div()
+                .text_size(theme.text.title)
+                .font_weight(theme.weights.bold)
+                .line_height(relative(theme.line.card))
+                .text_color(c.text)
+                .child(title),
+        )
+        .when_some(detail, |d, detail| {
+            d.child(
+                div()
+                    .max_w(gpui::px(460.0))
+                    .text_size(theme.text.body)
+                    .line_height(relative(theme.line.base))
+                    .text_color(c.text_muted)
+                    .child(detail),
+            )
+        })
 }
 
 /// The main action of a screen or dialog.

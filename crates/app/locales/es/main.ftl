@@ -281,7 +281,6 @@ settings-player = Reproductor
 settings-feeds = Fuentes
 settings-appearance = Apariencia
 settings-about = Acerca de y licencias
-settings-later = Más adelante
 settings-sync = Sincronización
 settings-pending = { $count ->
     [0] Ningún cambio pendiente
@@ -294,6 +293,10 @@ settings-refused = { $count ->
 }
 settings-last-error = Último error de sincronización: { $detail }
 settings-sync-now = Sincronizar ahora
+settings-pending-hint = Los cambios esperan sin conexión y se envían cuando se puede llegar al tracker.
+settings-refused-hint = Se guardan aquí y no se vuelven a enviar.
+settings-language-hint = «Predeterminado del sistema» sigue el idioma de tu ordenador.
+settings-later-title = Llega en una versión posterior
 settings-player-note = Aún no hay nada que ajustar. La reproducción llega en una versión posterior.
 settings-feeds-note = Las fuentes que añadas tú llegan en una versión posterior.
 reader-settings-note = Lo predeterminado para los libros que abras. Cada libro puede cambiarlo.
@@ -340,6 +343,7 @@ folders-skipped = { $count ->
 
 ## First run
 
+app-name = { -app-name }
 first-run-welcome = Te damos la bienvenida a { -app-name }
 first-run-welcome-body = Lee manga y mira anime desde tus propios archivos, con tu tracker de listas al día. Se configura en un minuto.
 first-run-start = Empezar
@@ -374,6 +378,10 @@ login-signed-in = Sesión iniciada como { $name }
 login-memory-only = No hay un llavero del sistema disponible, así que esta sesión dura hasta que cierres la aplicación.
 login-not-saved = No se guardó; puede que al volver a abrir se cargue una sesión anterior.
 login-sign-out = Cerrar sesión
+login-pitch = Conecta tu tracker de listas para mantener sincronizados tu progreso, tus notas y tus listas. Los cambios esperan sin conexión y se envían cuando se puede llegar a él.
+login-not-connected = Sin conectar
+login-waiting-title = Esperando a tu tracker
+login-unverified-title = Sesión iniciada, sin comprobar
 login-error-unavailable = No se puede iniciar sesión: no se pudo abrir la base de datos de la biblioteca o el tracker.
 login-error-no-client = Esta versión no puede iniciar sesión de esta forma.
 login-error-random = No se pudo empezar a iniciar sesión. Inténtalo de nuevo.
@@ -465,9 +473,9 @@ schedule-week-range = { $from } – { $until }
 schedule-day-month = { $day } { $month }
 schedule-day-month-year = { $day } { $month } { $year }
 schedule-month-title = { $month } de { $year }
-schedule-time-zone = Las horas están en tu zona horaria.
-schedule-episode = Ep. { $episode }
-schedule-aired = Ep. { $episode } · emitido
+schedule-time-zone = Horas en tu zona horaria · { $now }
+schedule-episode = Episodio { $episode }
+schedule-aired = Emitido
 schedule-nothing = No se emite nada
 schedule-more = +{ $count } más
 schedule-loading = Cargando el calendario…
@@ -479,6 +487,25 @@ schedule-truncated = No se muestran todos los episodios de este periodo: son dem
 schedule-needs-account = Mis listas necesita una cuenta del tracker. Inicia sesión o mira todo lo que se emite.
 schedule-show-everything = Ver todo
 schedule-sign-in = Iniciar sesión
+schedule-this-week = Esta semana
+schedule-episode-of = Episodio { $episode } de { $total }
+schedule-in-minutes = en { $minutes } min
+schedule-in-hours = en { $hours } h { $minutes } min
+schedule-in-days = en { $days } d { $hours } h
+schedule-premiere = Estreno
+schedule-finale = Final
+schedule-legend-mine = En tus listas
+schedule-premieres = Estrenos
+schedule-premieres-all = Series nuevas que empiezan esta semana
+schedule-premieres-mine = Estrenos de tus listas
+schedule-premiere-at = Estreno · { $day } { $time }
+schedule-episodes = { $count ->
+    [one] 1 episodio
+   *[other] { $count } episodios
+}
+schedule-format-all = Todos los formatos
+schedule-needs-account-title = Tus listas necesitan una cuenta
+schedule-error-title = Algo ha fallado
 month-1 = enero
 month-2 = febrero
 month-3 = marzo
@@ -513,7 +540,9 @@ palette-goto = Ir a
 palette-nothing = No hay coincidencias.
 palette-searching = Buscando en el tracker…
 palette-not-in-lists = Aún no está en tus listas
-palette-keys = ↑ ↓ mover · Intro abre · Esc cierra
+palette-key-move = moverse
+palette-key-open = abre
+palette-key-close = cierra
 
 ## Discover
 

@@ -51,6 +51,9 @@ pub struct TextField {
     placeholder: SharedString,
     max_chars: usize,
     masked: bool,
+    /// Drawn without its box, at this height and text size: for a field
+    /// whose container draws the box, as the palette's.
+    bare: Option<(Pixels, Pixels)>,
     focus: FocusHandle,
     /// The selection in bytes of the text; empty is the caret.
     selected: Range<usize>,
@@ -92,6 +95,7 @@ impl TextField {
             placeholder,
             max_chars,
             masked: false,
+            bare: None,
             focus: cx.focus_handle().tab_stop(true),
             selected: 0..0,
             reversed: false,
@@ -113,6 +117,14 @@ impl TextField {
     pub fn masked(mut self) -> Self {
         self.masked = true;
         self.text.reserve(self.max_chars.saturating_mul(4));
+        self
+    }
+
+    /// Draws the field without its border and fill, `height` tall with
+    /// text of `size`: its container draws the box.
+    #[must_use]
+    pub fn bare(mut self, height: Pixels, size: Pixels) -> Self {
+        self.bare = Some((height, size));
         self
     }
 
@@ -409,7 +421,7 @@ impl TextField {
             return;
         }
         if event.click_count == 2 {
-            let at = self.index_at(event.position);
+            let at = self.glyph_at(event.position);
             self.selected = self.word_at(at);
             self.reversed = false;
             cx.notify();
@@ -437,6 +449,19 @@ impl TextField {
         }
         let x = p.x - bounds.left() + self.scroll_x;
         self.text_index(line.closest_index_for_x(x))
+    }
+
+    /// The text index of the character under the window point `p`: the
+    /// glyph the pointer is on, not the caret boundary nearest to it, so a
+    /// double click on the right half of a word's last letter still picks
+    /// that word.
+    fn glyph_at(&self, p: Point<Pixels>) -> usize {
+        let (Some(bounds), Some(line)) = (self.last_bounds, self.last_line.as_ref()) else {
+            return self.text.len();
+        };
+        let x = p.x - bounds.left() + self.scroll_x;
+        line.index_for_x(x)
+            .map_or(self.text.len(), |at| self.text_index(at))
     }
 
     /// The index in [`shown`](Self::shown) of text index `at`.
@@ -809,19 +834,23 @@ impl Render for TextField {
                 cx.listener(|this, _, _, _| this.selecting = false),
             )
             .on_mouse_move(cx.listener(|this, e, _, cx| this.mouse_move(e, cx)))
-            .h(theme.layout.control)
-            .px(theme.spacing.md)
             .flex()
             .items_center()
             .overflow_hidden()
-            .rounded(theme.radii.lg)
-            .border_1()
-            .border_color(if focused { c.accent } else { c.border_strong })
-            .bg(c.background)
-            .text_size(theme.text.body)
             .line_height(relative(theme.line.base))
             .cursor(CursorStyle::IBeam)
-            .when(!focused, |d| d.hover(move |s| s.border_color(c.text_muted)))
+            .map(|d| match self.bare {
+                Some((height, size)) => d.h(height).w_full().text_size(size),
+                None => d
+                    .h(theme.layout.control)
+                    .px(theme.spacing.md)
+                    .rounded(theme.radii.lg)
+                    .border_1()
+                    .border_color(if focused { c.accent } else { c.border_strong })
+                    .bg(c.background)
+                    .text_size(theme.text.body)
+                    .when(!focused, |d| d.hover(move |s| s.border_color(c.text_muted))),
+            })
             .child(TextLine { field: cx.entity() })
     }
 }
@@ -1159,5 +1188,36 @@ mod tests {
         field.read_with(cx, |f, _| assert_eq!(f.selection(), 5..11));
         click(3, cx);
         field.read_with(cx, |f, _| assert_eq!(f.selection(), 0..11));
+    }
+
+    #[gpui::test]
+    fn a_double_click_on_a_words_last_letter_picks_that_word(cx: &mut TestAppContext) {
+        let (field, cx) = field(64, false, cx);
+        cx.simulate_input("kite season");
+        cx.run_until_parked();
+        // Three quarters into the "e" of "kite": the nearest caret boundary
+        // is after it, on the space, but the glyph under the pointer is "e".
+        let at = field.read_with(cx, |f, _| {
+            let bounds = f.last_bounds.expect("drawn");
+            let line = f.last_line.as_ref().expect("shaped");
+            let (from, to) = (line.x_for_index(3), line.x_for_index(4));
+            gpui::point(bounds.left() + from + (to - from) * 0.75, bounds.center().y)
+        });
+        for count in [1, 2] {
+            cx.simulate_event(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                click_count: count,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                click_count: count,
+            });
+        }
+        field.read_with(cx, |f, _| assert_eq!(f.selection(), 0..4));
     }
 }

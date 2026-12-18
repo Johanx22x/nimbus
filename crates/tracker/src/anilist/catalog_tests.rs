@@ -657,6 +657,49 @@ fn the_schedule_is_read_and_marks_premieres_and_finales() {
 }
 
 #[test]
+fn the_schedule_reads_each_works_banner_from_allowed_hosts_only() {
+    let with_banner = |id: u64, banner: Value| {
+        let mut c = card_json(id, false, Some(12));
+        c["bannerImage"] = banner;
+        c
+    };
+    let items = [
+        airing_json(
+            1,
+            1_900_000_000,
+            1,
+            Some(&with_banner(1, json!(img("banner.jpg")))),
+        ),
+        airing_json(
+            2,
+            1_900_000_100,
+            2,
+            Some(&with_banner(2, json!("javascript:alert(1)"))),
+        ),
+        airing_json(3, 1_900_000_200, 3, Some(&card_json(3, false, Some(12)))),
+    ];
+    let (c, server) = client(vec![Canned::json(
+        200,
+        &page_json("airingSchedules", &items, false),
+    )]);
+    let p = c
+        .airing(None, &airing(AiringScope::All, AdultContent::Exclude))
+        .unwrap();
+    assert!(
+        sent(&server, 0)["query"]
+            .as_str()
+            .unwrap()
+            .contains(" bannerImage } } } }")
+    );
+    let banners: Vec<Option<&str>> = p
+        .items
+        .iter()
+        .map(|e| e.banner.as_ref().map(crate::ImageUrl::as_str))
+        .collect();
+    assert_eq!(banners, [Some(img("banner.jpg").as_str()), None, None]);
+}
+
+#[test]
 fn adult_works_stay_in_the_schedule_when_included() {
     let items = [airing_json(
         4,

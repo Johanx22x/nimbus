@@ -208,3 +208,97 @@ fn the_wheel_scrolls_settings_smoothly(cx: &mut TestAppContext) {
     let scroll = view.read_with(cx, |v, _| v.scroll.clone());
     crate::scroll::testing::assert_wheel_is_eased(cx, &scroll, gpui::point(px(600.0), px(300.0)));
 }
+
+fn drawn(cx: &mut VisualTestContext, selector: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+}
+
+/// Every section's rows and controls lie within `[from, to]`.
+fn sections_within(
+    view: &Entity<SettingsView>,
+    cx: &mut VisualTestContext,
+    from: gpui::Pixels,
+    to: gpui::Pixels,
+) {
+    let inside =
+        |b: gpui::Bounds<gpui::Pixels>| b.left() >= from - px(0.5) && b.right() <= to + px(0.5);
+    for section in Section::ALL {
+        view.update(cx, |v, cx| v.show(section, cx));
+        for selector in [
+            "settings-section",
+            "settings-nav",
+            "settings-sync-now",
+            "login-sign-out",
+            "login-connect",
+            "settings-mode-webtoon",
+            "settings-fit-height",
+            "language-es",
+            "about-licence-0",
+            "settings-later",
+        ] {
+            if let Some(b) = drawn(cx, selector) {
+                assert!(
+                    inside(b),
+                    "{section:?}: {selector} {b:?} not in {from:?}..{to:?}"
+                );
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn on_a_wide_window_settings_are_centred_and_capped(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    cx.simulate_resize(gpui::size(px(2560.0), px(1440.0)));
+    let content = drawn(cx, "settings-content").expect("drawn");
+    let (left, right) = (content.left(), px(2560.0) - content.right());
+    assert!((left - right).abs() <= px(1.0), "{left:?} {right:?}");
+    assert!(content.size.width <= px(220.0 + 24.0 + 760.0) + px(0.5));
+    let section = drawn(cx, "settings-section").unwrap();
+    assert!(section.size.width <= px(760.5), "{section:?}");
+    let nav = drawn(cx, "settings-nav").unwrap();
+    assert!(
+        nav.right() <= section.left(),
+        "the list is beside the section"
+    );
+    sections_within(&view, cx, content.left(), content.right());
+}
+
+#[gpui::test]
+fn at_the_smallest_window_settings_fit_beside_the_sidebar(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let s = services.clone();
+    let settings = cx.new(|cx| {
+        let inbox = cx.new(|_| LinkInbox::default());
+        let account = cx.new(|cx| Account::new(s.clone(), &inbox, cx));
+        let login = cx.new(|cx| LoginView::new(account, s.clone(), cx));
+        let folders = cx.new(|cx| FoldersView::new(s.clone(), cx));
+        SettingsView::new(s, login, folders, cx)
+    });
+    let screen = settings.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| crate::ui::layout::testing::Beside {
+        left: px(232.0),
+        right: px(0.0),
+        screen: screen.into(),
+    });
+    cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+    let content = drawn(cx, "settings-content").expect("drawn");
+    assert!(
+        content.left() > px(232.0) && content.right() < px(880.0),
+        "{content:?}"
+    );
+    let nav = drawn(cx, "settings-nav").unwrap();
+    let section = drawn(cx, "settings-section").unwrap();
+    assert!(
+        nav.bottom() <= section.top(),
+        "the list goes above the section"
+    );
+    sections_within(&settings, cx, content.left(), content.right());
+}
