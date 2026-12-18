@@ -185,12 +185,16 @@ impl ScheduleView {
             return;
         }
         let today = self.today(cx);
+        let mut moved = false;
         if today != self.laid_out_on {
+            let before = self.cursor;
             self.cursor.roll_over(self.laid_out_on, today);
+            moved = self.cursor != before;
             self.stale = true;
         }
         if self.stale {
-            self.load(self.answer.is_none(), cx);
+            // A window that moved on with the day is a new one: it fades in.
+            self.load(moved || self.answer.is_none(), cx);
         } else {
             self.arm_refresh(cx);
         }
@@ -1458,6 +1462,26 @@ mod tests {
         assert_eq!(drawn(&mut r), Some(first), "a refresh keeps its fade");
         r.click("schedule-view-month");
         assert_eq!(drawn(&mut r), Some(first + 1), "a new window fades in");
+    }
+
+    #[gpui::test]
+    fn shown_again_after_midnight_the_new_week_fades_in(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        // Everything: the next week still has Paper Moon in it.
+        r.click("schedule-scope-all");
+        let before = r.view.read_with(r.cx, |v, _| v.drawn_fade()).unwrap();
+        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+        r.cx.executor().advance_clock(HOUR * 13);
+        r.cx.run_until_parked();
+        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+        r.cx.run_until_parked();
+        r.view.update(r.cx, |_, cx| cx.notify());
+        r.cx.run_until_parked();
+        assert_eq!(r.cursor().anchor, date(2026, 12, 18));
+        assert_eq!(
+            r.view.read_with(r.cx, |v, _| v.drawn_fade()),
+            Some(before + 1)
+        );
     }
 
     #[gpui::test]
