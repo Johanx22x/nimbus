@@ -52,6 +52,10 @@ sync-waiting = { $count ->
     [one] 1 change waiting to sync
    *[other] { $count } changes waiting to sync
 }
+sync-refused = { $count ->
+    [one] 1 change the tracker refused
+   *[other] { $count } changes the tracker refused
+}
 sync-expired = Sign in again to sync
 
 ## Work detail
@@ -112,6 +116,7 @@ list-error-invalid-name = Use 1 to 64 characters, with no spaces at either end.
 list-error-backup = Your lists could not be backed up, so nothing was sent.
 list-error-account = The tracker answered for a different account, so nothing was sent.
 list-error-unexpected = The tracker changed something else too. Check your lists there.
+list-error-changed = Your lists changed on the tracker since this was checked. Review it again.
 list-error-other = It did not work: { $detail }
 dialog-cancel = Cancel
 dialog-back = Back
