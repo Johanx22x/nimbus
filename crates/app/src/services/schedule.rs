@@ -30,7 +30,7 @@
 //! to Sunday, with the days of the neighbouring months that fill its
 //! first and last rows.
 
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::SystemTime};
 
 use jiff::{Span, civil::Date, tz::TimeZone};
 use tracker::{ListStatus, sync::WorkKey as RemoteKey};
@@ -231,19 +231,41 @@ impl Entry {
     }
 }
 
-/// The entries for `scope` from what a source returned, earliest first.
+/// How many entries one window keeps, earliest first. A busy month of
+/// everything that airs is well under a thousand; past this the source is
+/// answering nonsense, and the rest is dropped rather than laid out.
+pub const WINDOW_LIMIT: usize = 5000;
+
+/// The entries for `scope` from what a source returned for
+/// `from..until`, earliest first.
 ///
 /// "My lists" keeps only works on the user's lists whose status
 /// [`counts_as_mine`]. "Everything" keeps every listing, marking the
 /// user's own; a work in neither the library nor the listing's title has
-/// no name to show and is left out.
+/// no name to show and is left out. The source is not trusted: listings
+/// outside the window are dropped, the same episode at the same time
+/// shows once, and at most [`WINDOW_LIMIT`] are kept.
 #[must_use]
-pub fn entries(items: &[Item], scope: Scope, listings: &[Listing]) -> Vec<Entry> {
+pub fn entries(
+    items: &[Item],
+    scope: Scope,
+    listings: &[Listing],
+    from: SystemTime,
+    until: SystemTime,
+) -> Vec<Entry> {
+    let mut by_key: HashMap<RemoteKey, &Item> = HashMap::with_capacity(items.len());
+    for item in items {
+        if let Some(key) = item.remote {
+            // The first item for a key wins, as a search from the front would.
+            by_key.entry(key).or_insert(item);
+        }
+    }
     let mut out: Vec<Entry> = listings
         .iter()
+        .filter(|l| l.airing.at >= from && l.airing.at < until)
         .filter_map(|l| {
             let work = l.airing.work;
-            let item = items.iter().find(|i| i.remote == Some(work));
+            let item = by_key.get(&work).copied();
             let mine = item.is_some_and(|i| counts_as_mine(i.status));
             if scope == Scope::Mine && !mine {
                 return None;
@@ -271,19 +293,27 @@ pub fn entries(items: &[Item], scope: Scope, listings: &[Listing]) -> Vec<Entry>
             })
         })
         .collect();
-    out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.title.cmp(&b.title)));
+    out.sort_by(|a, b| {
+        a.at.cmp(&b.at)
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.work.id.0.cmp(&b.work.id.0))
+            .then_with(|| a.episode.cmp(&b.episode))
+    });
+    out.dedup_by_key(|e| (e.work, e.episode, e.at));
+    out.truncate(WINDOW_LIMIT);
     out
 }
 
-/// Puts each entry on its local day among `days`. Entries outside them
-/// are dropped; each day keeps the entries' order.
+/// Puts each entry on its local day among `days`, which are consecutive.
+/// Entries outside them are dropped; each day keeps the entries' order.
 fn bucket(days: &[Date], entries: &[Entry], tz: &TimeZone) -> Vec<Vec<Entry>> {
+    let index: HashMap<Date, usize> = days.iter().enumerate().map(|(i, d)| (*d, i)).collect();
     let mut out = vec![Vec::new(); days.len()];
     for e in entries {
         let Some(date) = home::local_date(e.at, tz) else {
             continue;
         };
-        if let Some(ix) = days.iter().position(|d| *d == date) {
+        if let Some(&ix) = index.get(&date) {
             out[ix].push(e.clone());
         }
     }
@@ -303,9 +333,15 @@ pub struct DayColumn {
     pub date: Date,
     /// It is today.
     pub today: bool,
-    /// What airs, earliest first.
+    /// The first [`COLUMN_LIMIT`] entries, earliest first.
     pub entries: Vec<Entry>,
+    /// How many more air that day.
+    pub more: usize,
 }
+
+/// How many entries a week column lists before "+N more": more than the
+/// busiest real day, few enough that a column stays cheap to draw.
+pub const COLUMN_LIMIT: usize = 60;
 
 /// The week from `first`: seven days with what airs on each.
 #[must_use]
@@ -314,10 +350,15 @@ pub fn week(first: Date, today: Date, entries: &[Entry], tz: &TimeZone) -> Vec<D
     let buckets = bucket(&days, entries, tz);
     days.into_iter()
         .zip(buckets)
-        .map(|(date, entries)| DayColumn {
-            date,
-            today: date == today,
-            entries,
+        .map(|(date, mut entries)| {
+            let more = entries.len().saturating_sub(COLUMN_LIMIT);
+            entries.truncate(COLUMN_LIMIT);
+            DayColumn {
+                date,
+                today: date == today,
+                entries,
+                more,
+            }
         })
         .collect()
 }
@@ -439,6 +480,24 @@ impl Cursor {
         self.anchor = date;
     }
 
+    /// Whether the week or month on screen is the one with `today`: the
+    /// week starting today, or today's month.
+    #[must_use]
+    pub fn on_today(&self, today: Date) -> bool {
+        match self.view {
+            View::Week => self.anchor == today,
+            View::Month => self.anchor.first_of_month() == today.first_of_month(),
+        }
+    }
+
+    /// The day changed from `was` to `now`: a schedule on the current
+    /// period moves along with it; one the user moved away from stays.
+    pub fn roll_over(&mut self, was: Date, now: Date) {
+        if self.on_today(was) {
+            self.today(now);
+        }
+    }
+
     /// The first day on screen and how many days there are.
     #[must_use]
     pub fn days(&self) -> (Date, i64) {
@@ -453,6 +512,68 @@ impl Cursor {
     pub fn window(&self, tz: &TimeZone) -> Option<(SystemTime, SystemTime)> {
         let (first, days) = self.days();
         home::days_span(first, days, tz)
+    }
+}
+
+/// The schedule for one window, laid out and ready to draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Layout {
+    /// Seven day columns.
+    Week(Vec<DayColumn>),
+    /// The month grid.
+    Month(Vec<MonthCell>),
+}
+
+/// What one answer of the source turns into: the layout, and what it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Timetable {
+    /// The view to draw.
+    pub layout: Layout,
+    /// How many entries the window has, drawn or counted in "+N more".
+    pub count: usize,
+    /// The episodes drawn, for the next redraw as one airs.
+    pub drawn: Vec<Airing>,
+}
+
+/// Lays out what the source answered for `cursor`'s window. All of it, so
+/// it runs off the UI thread with the answer.
+#[must_use]
+pub fn build(
+    items: &[Item],
+    scope: Scope,
+    listings: &[Listing],
+    cursor: Cursor,
+    today: Date,
+    tz: &TimeZone,
+) -> Timetable {
+    let Some((from, until)) = cursor.window(tz) else {
+        return Timetable {
+            layout: Layout::Week(Vec::new()),
+            count: 0,
+            drawn: Vec::new(),
+        };
+    };
+    let all = entries(items, scope, listings, from, until);
+    let layout = match cursor.view {
+        View::Week => Layout::Week(week(cursor.anchor, today, &all, tz)),
+        View::Month => Layout::Month(month(cursor.anchor, today, &all, tz)),
+    };
+    let drawn = match &layout {
+        Layout::Week(days) => days
+            .iter()
+            .flat_map(|d| &d.entries)
+            .map(Entry::airing)
+            .collect(),
+        Layout::Month(cells) => cells
+            .iter()
+            .flat_map(|c| &c.shown)
+            .map(Entry::airing)
+            .collect(),
+    };
+    Timetable {
+        layout,
+        count: all.len(),
+        drawn,
     }
 }
 
@@ -471,13 +592,13 @@ pub enum State {
     Ready,
 }
 
-/// The state for `scope`, given the session and the source's answer for
+/// The state for `scope`, given the session and the laid-out answer for
 /// the window on screen (`None` while it has not come).
 #[must_use]
 pub fn state(
     scope: Scope,
     session: &SessionState,
-    answer: Option<&Result<Vec<Entry>, ScheduleError>>,
+    answer: Option<&Result<Timetable, ScheduleError>>,
 ) -> State {
     if scope == Scope::Mine && *session == SessionState::SignedOut {
         return State::NeedsAccount;
@@ -485,7 +606,7 @@ pub fn state(
     match answer {
         None => State::Loading,
         Some(Err(_)) => State::Failed,
-        Some(Ok(entries)) if entries.is_empty() => State::Empty(scope),
+        Some(Ok(t)) if t.count == 0 => State::Empty(scope),
         Some(Ok(_)) => State::Ready,
     }
 }
@@ -608,8 +729,8 @@ mod tests {
             item(2, "Gave up", ListStatus::Dropped),
         ];
         let listings = vec![listing(1, 13, at(1), None), listing(2, 5, at(2), None)];
-        assert_eq!(entries(&items, Scope::Mine, &listings), []);
-        let all = entries(&items, Scope::Everything, &listings);
+        assert_eq!(entries(&items, Scope::Mine, &listings, at(0), at(48)), []);
+        let all = entries(&items, Scope::Everything, &listings, at(0), at(48));
         assert_eq!(ids(&all), [1, 2]);
         assert!(all.iter().all(|e| !e.mine), "not marked as mine either");
     }
@@ -628,12 +749,12 @@ mod tests {
             listing(3, 9, at(21), None),
             listing(5, 1, at(22), None),
         ];
-        let mine = entries(&items, Scope::Mine, &listings);
+        let mine = entries(&items, Scope::Mine, &listings, at(0), at(48));
         assert_eq!(ids(&mine), [1, 2], "earliest first, only my lists");
         assert_eq!(mine[1].title, "Someday", "the library's title wins");
         assert!(mine.iter().all(|e| e.mine));
 
-        let all = entries(&items, Scope::Everything, &listings);
+        let all = entries(&items, Scope::Everything, &listings, at(0), at(48));
         assert_eq!(ids(&all), [1, 2, 4, 3], "the untitled unknown is dropped");
         let marks: Vec<bool> = all.iter().map(|e| e.mine).collect();
         assert_eq!(marks, [true, true, false, false]);
@@ -650,7 +771,7 @@ mod tests {
             listing(2, 1, at(2), None),
             listing(3, 1, at(3), Some("Paper Moon")),
         ];
-        let routes: Vec<Route> = entries(&items, Scope::Everything, &listings)
+        let routes: Vec<Route> = entries(&items, Scope::Everything, &listings, at(0), at(48))
             .into_iter()
             .map(|e| e.route)
             .collect();
@@ -662,6 +783,123 @@ mod tests {
                 Route::Work(WorkKey::Remote(key(3))),
             ]
         );
+    }
+
+    #[test]
+    fn the_source_is_not_trusted_with_the_window_or_duplicates() {
+        let items = vec![item(1, "Kite Season", ListStatus::Current)];
+        let listings = vec![
+            listing(1, 5, at(18), None),
+            listing(1, 5, at(18), Some("Again")),
+            listing(1, 6, at(18), None),
+            listing(1, 4, at(0) - HOUR, None),
+            listing(1, 7, at(24), None),
+        ];
+        let got = entries(&items, Scope::Mine, &listings, at(0), at(24));
+        let eps: Vec<u32> = got.iter().map(|e| e.episode).collect();
+        assert_eq!(eps, [5, 6], "one episode 5, nothing outside the day");
+
+        // Only out-of-window answers leave the window empty.
+        let cursor = Cursor::new(date(2026, 12, 17));
+        let late = [listing(1, 9, at(24 * 30), None)];
+        let t = build(
+            &items,
+            Scope::Mine,
+            &late,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        assert_eq!(t.count, 0);
+        assert_eq!(
+            state(Scope::Mine, &SessionState::Unknown, Some(&Ok(t))),
+            State::Empty(Scope::Mine)
+        );
+    }
+
+    #[test]
+    fn a_huge_answer_is_capped_per_window_and_per_column() {
+        let items: Vec<Item> = (0..2000)
+            .map(|n| item(n, &format!("Show {n}"), ListStatus::Current))
+            .collect();
+        // Fifty thousand listings, all on one day.
+        let listings: Vec<Listing> = (0..50_000u32)
+            .map(|n| {
+                listing(
+                    u64::from(n % 2000),
+                    n,
+                    at(1) + Duration::from_secs(u64::from(n)),
+                    Some("x"),
+                )
+            })
+            .collect();
+        let all = entries(&items, Scope::Everything, &listings, at(0), at(24));
+        assert_eq!(all.len(), WINDOW_LIMIT);
+        assert!(
+            all.windows(2).all(|w| w[0].at <= w[1].at),
+            "the earliest kept"
+        );
+        let cursor = Cursor::new(date(2026, 12, 17));
+        let t = build(
+            &items,
+            Scope::Everything,
+            &listings,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        let Layout::Week(days) = &t.layout else {
+            panic!("a week");
+        };
+        assert_eq!(days[0].entries.len(), COLUMN_LIMIT);
+        assert_eq!(days[0].more, WINDOW_LIMIT - COLUMN_LIMIT);
+        assert_eq!(t.count, WINDOW_LIMIT);
+        assert_eq!(t.drawn.len(), COLUMN_LIMIT, "only what is drawn");
+    }
+
+    #[test]
+    fn the_layout_follows_the_view() {
+        let items = vec![item(1, "Kite Season", ListStatus::Current)];
+        let listings = [listing(1, 5, at(18), None)];
+        let mut cursor = Cursor::new(date(2026, 12, 17));
+        let t = build(
+            &items,
+            Scope::Mine,
+            &listings,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        assert!(matches!(&t.layout, Layout::Week(days) if days.len() == 7 && days[0].today));
+        cursor.set_view(View::Month, cursor.anchor);
+        let t = build(
+            &items,
+            Scope::Mine,
+            &listings,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        assert!(matches!(&t.layout, Layout::Month(cells) if cells.len() == 35));
+        assert_eq!(t.drawn.len(), 1);
+    }
+
+    #[test]
+    fn midnight_moves_the_current_period_and_leaves_others() {
+        let (was, now) = (date(2026, 12, 17), date(2026, 12, 18));
+        let mut c = Cursor::new(was);
+        c.roll_over(was, now);
+        assert_eq!(c.anchor, now, "this week follows today");
+        c.step(true);
+        c.roll_over(now, date(2026, 12, 19));
+        assert_eq!(c.anchor, date(2026, 12, 25), "next week stays put");
+        let mut m = Cursor::new(was);
+        m.set_view(View::Month, was);
+        m.roll_over(date(2026, 12, 31), date(2027, 1, 1));
+        assert_eq!(m.anchor.first_of_month(), date(2027, 1, 1), "into January");
+        m.step(true);
+        m.roll_over(date(2027, 1, 1), date(2027, 1, 2));
+        assert_eq!(m.anchor, date(2027, 2, 1));
     }
 
     #[test]
@@ -820,8 +1058,24 @@ mod tests {
             name: "reader".into(),
         };
         let out = SessionState::SignedOut;
-        let some = Ok(vec![entry(1, noon())]);
-        let none = Ok(Vec::new());
+        let table = |entries: Vec<Entry>| {
+            let mut cursor = Cursor::new(date(2026, 12, 17));
+            cursor.view = View::Week;
+            let listings: Vec<Listing> = entries
+                .iter()
+                .map(|e| listing(e.work.id.0, e.episode, e.at, Some("Show")))
+                .collect();
+            build(
+                &[],
+                Scope::Everything,
+                &listings,
+                cursor,
+                cursor.anchor,
+                &TimeZone::UTC,
+            )
+        };
+        let some = Ok(table(vec![entry(1, noon())]));
+        let none = Ok(table(Vec::new()));
         let failed = Err(ScheduleError::Offline);
         assert_eq!(state(Scope::Mine, &signed_in, None), State::Loading);
         assert_eq!(state(Scope::Mine, &signed_in, Some(&some)), State::Ready);

@@ -34,8 +34,8 @@ use crate::{
         home::{self, Airing},
         library::{self, Item},
         schedule::{
-            self, Cursor, Entry, FromAiring, Listing, Query, ScheduleError, ScheduleSource, Scope,
-            State, View,
+            self, Cursor, DayColumn, Entry, FromAiring, Layout, MonthCell, Query, ScheduleError,
+            ScheduleSource, Scope, State, Timetable, View,
         },
         session::SessionState,
         upstream::Upstream,
@@ -76,8 +76,9 @@ pub struct ScheduleView {
     images: Entity<ImageCache>,
     cursor: Cursor,
     scope: Scope,
-    /// The source's answer for the window on screen; `None` while asked.
-    answer: Option<Result<Vec<Entry>, ScheduleError>>,
+    /// The source's answer for the window on screen, laid out; `None`
+    /// while asked.
+    answer: Option<Result<Timetable, ScheduleError>>,
     /// Counts requests, so only the last one's answer is taken.
     generation: u64,
     fetch: Option<Task<()>>,
@@ -170,15 +171,27 @@ impl ScheduleView {
         }
         cx.notify();
         let Some((from, until)) = self.cursor.window(&self.tz) else {
-            self.answer = Some(Ok(Vec::new()));
+            self.answer = Some(Ok(Timetable {
+                layout: Layout::Week(Vec::new()),
+                count: 0,
+                drawn: Vec::new(),
+            }));
             return;
         };
-        let query = Query::for_scope(self.scope, &self.items(cx));
+        let items = self.items(cx);
+        let query = Query::for_scope(self.scope, &items);
         let source = Schedules::get(cx);
-        // Replacing the task drops the request before it.
+        let (scope, cursor, today, tz) = (self.scope, self.cursor, self.today(), self.tz.clone());
+        // Replacing the task drops the request before it. The answer is
+        // laid out off the UI thread too: a source may return a lot.
         self.fetch = Some(cx.spawn(async move |this, cx| {
             let answer = cx
-                .background_spawn(async move { source.airing(&query, from, until) })
+                .background_spawn(async move {
+                    let listings = source.airing(&query, from, until)?;
+                    Ok(schedule::build(
+                        &items, scope, &listings, cursor, today, &tz,
+                    ))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| this.apply(generation, answer, cx));
         }));
@@ -187,20 +200,18 @@ impl ScheduleView {
     fn apply(
         &mut self,
         generation: u64,
-        answer: Result<Vec<Listing>, ScheduleError>,
+        answer: Result<Timetable, ScheduleError>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.generation {
             return;
         }
-        let items = self.items(cx);
-        let answer = answer.map(|listings| schedule::entries(&items, self.scope, &listings));
         if let Err(err) = &answer {
             tracing::warn!(?err, "the schedule could not be read");
         }
         let airings: Vec<Airing> = answer
             .as_ref()
-            .map_or_else(|_| Vec::new(), |es| es.iter().map(Entry::airing).collect());
+            .map_or_else(|_| Vec::new(), |t| t.drawn.clone());
         self.answer = Some(answer);
         // "Aired" and "today" change as episodes air and at midnight.
         self.refresh = home::next_refresh(&airings, self.now(), &self.tz).map(|wait| {
@@ -474,7 +485,7 @@ impl ScheduleView {
         };
         let art = cover::cover(&e.title, e.cover.as_deref(), &self.images, false, cx);
         div()
-            .id(("schedule-entry", d * 1000 + n))
+            .id((SharedString::from(format!("schedule-entry-{d}")), n))
             .debug_selector(move || format!("schedule-entry-{d}-{n}"))
             .flex()
             .gap(theme.spacing.sm)
@@ -527,10 +538,9 @@ impl ScheduleView {
             .into_any_element()
     }
 
-    fn week_view(&self, entries: &[Entry], cx: &mut Context<Self>) -> AnyElement {
+    fn week_view(&self, days: &[DayColumn], cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let days = schedule::week(self.cursor.anchor, self.today(), entries, &self.tz);
         let columns: Vec<AnyElement> = days
             .iter()
             .enumerate()
@@ -548,6 +558,9 @@ impl ScheduleView {
                     .collect();
                 let empty = cards.is_empty();
                 let today = day.today;
+                let more = day.more;
+                let mut more_args = FluentArgs::new();
+                more_args.set("count", more);
                 div()
                     .flex_1()
                     .min_w_0()
@@ -581,6 +594,16 @@ impl ScheduleView {
                             ),
                     )
                     .children(cards)
+                    .when(more > 0, |el| {
+                        el.child(
+                            div()
+                                .debug_selector(move || format!("schedule-column-more-{d}"))
+                                .px(theme.spacing.xs)
+                                .text_size(theme.text.small)
+                                .text_color(c.text_muted)
+                                .child(cx.t_args("schedule-more", &more_args)),
+                        )
+                    })
                     .when(empty, |d| d.child(muted(cx.t("schedule-nothing"), cx)))
                     .into_any_element()
             })
@@ -599,7 +622,7 @@ impl ScheduleView {
         let route = e.route;
         let art = cover::cover(&e.title, e.cover.as_deref(), &self.images, false, cx);
         div()
-            .id(("schedule-mini", i * 100 + n))
+            .id((SharedString::from(format!("schedule-mini-{i}")), n))
             .debug_selector(move || format!("schedule-mini-{i}-{n}"))
             .flex()
             .items_center()
@@ -631,10 +654,9 @@ impl ScheduleView {
             .into_any_element()
     }
 
-    fn month_view(&self, entries: &[Entry], cx: &mut Context<Self>) -> AnyElement {
+    fn month_view(&self, cells: &[MonthCell], cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let cells = schedule::month(self.cursor.anchor, self.today(), entries, &self.tz);
         let heads: Vec<AnyElement> = cells
             .iter()
             .take(7)
@@ -778,13 +800,16 @@ impl ScheduleView {
                 message("schedule-empty-all", "schedule-empty-all", cx).into_any_element()
             }
             State::Ready => {
-                let entries = match &self.answer {
-                    Some(Ok(entries)) => entries.clone(),
-                    _ => Vec::new(),
-                };
-                let grid = match self.cursor.view {
-                    View::Week => self.week_view(&entries, cx),
-                    View::Month => self.month_view(&entries, cx),
+                let grid = match &self.answer {
+                    Some(Ok(Timetable {
+                        layout: Layout::Week(days),
+                        ..
+                    })) => self.week_view(days, cx),
+                    Some(Ok(Timetable {
+                        layout: Layout::Month(cells),
+                        ..
+                    })) => self.month_view(cells, cx),
+                    _ => div().into_any_element(),
                 };
                 match fade(cx) {
                     Some(animation) => div()
@@ -837,7 +862,10 @@ mod tests {
         nav::WorkKey,
         prefs::Prefs,
         services::{
-            model::RemoteSnapshot, schedule::FixedSchedule, sync::SyncStatus, worker::Event,
+            model::RemoteSnapshot,
+            schedule::{FixedSchedule, Listing},
+            sync::SyncStatus,
+            worker::Event,
         },
         ui::library::tests::init,
     };
@@ -1091,6 +1119,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_crowded_day_lists_its_first_episodes_and_counts_the_rest(cx: &mut TestAppContext) {
+        use crate::services::schedule::COLUMN_LIMIT;
+        let crowd: Vec<Listing> = (0..1500u32)
+            .map(|n| {
+                let at = noon() + Duration::from_secs(u64::from(n));
+                listing(u64::from(n) + 100, 1, at, Some("Show"))
+            })
+            .collect();
+        let mut r = rig(cx, Ok(crowd));
+        r.click("schedule-scope-all");
+        assert_eq!(COLUMN_LIMIT, 60, "the selectors below");
+        assert!(r.drawn("schedule-entry-0-59"));
+        assert!(!r.drawn("schedule-entry-0-60"));
+        assert!(r.drawn("schedule-column-more-0"));
+    }
+
+    #[gpui::test]
     fn a_failure_is_quiet_and_retry_asks_again(cx: &mut TestAppContext) {
         let mut r = rig(cx, Err(ScheduleError::Offline));
         r.cx.run_until_parked();
@@ -1147,7 +1192,15 @@ mod tests {
         r.view.update(r.cx, |v, cx| {
             v.step(true, cx);
             let stale = v.generation - 1;
-            v.apply(stale, Ok(timetable()), cx);
+            let late = schedule::build(
+                &[],
+                Scope::Everything,
+                &timetable(),
+                Cursor::new(date(2026, 12, 17)),
+                date(2026, 12, 17),
+                &TimeZone::UTC,
+            );
+            v.apply(stale, Ok(late), cx);
         });
         assert_eq!(r.state(), State::Loading, "the old answer is not taken");
         r.cx.run_until_parked();
