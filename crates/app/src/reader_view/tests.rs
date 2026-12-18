@@ -4,9 +4,6 @@
 //! The reader through a real GPUI test window: keys, wheel, modes, events,
 //! the dock, the mini card and failing pages.
 
-#[path = "../../tests/fixtures/cbz.rs"]
-mod cbz;
-
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use domain::ids::ChapterId;
@@ -18,6 +15,7 @@ use reader::{Direction, Page, PageSource, ReaderError};
 
 use super::*;
 use crate::{
+    cbz,
     i18n::I18n,
     images::{DEFAULT_BUDGET, ImageCache, ImageInput, ImageState},
     scroll::ScrollMotion,

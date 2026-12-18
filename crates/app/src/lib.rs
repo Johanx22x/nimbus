@@ -29,3 +29,8 @@ pub mod settings;
 pub mod shell;
 pub mod theme;
 pub mod ui;
+
+/// The generated, fictional test book, shared by the tests.
+#[cfg(test)]
+#[path = "../tests/fixtures/cbz.rs"]
+pub(crate) mod cbz;
