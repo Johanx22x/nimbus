@@ -467,13 +467,19 @@ impl DiscoverView {
         }));
         let task_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
-            let Ok(answer) = rx.recv().await else {
-                return;
-            };
+            // No answer: the runner dropped the job, or the read panicked.
+            let answer = rx.recv().await.ok();
             let _ = this.update(cx, |this, cx| {
                 if this.read.as_ref().is_some_and(|(k, _)| *k == key) {
                     this.read = None;
                 }
+                let Some(answer) = answer else {
+                    tracing::warn!("a Discover read ended without an answer");
+                    if this.lists.lost(&key, generation) {
+                        cx.notify();
+                    }
+                    return;
+                };
                 if this.lists.finish(&key, generation, answer) {
                     // A page that kept nothing reads the next one.
                     this.ensure(cx);
@@ -495,8 +501,10 @@ impl DiscoverView {
             let _ = tx.send_blocking(reader.genres());
         }));
         self.genre_read = Some(cx.spawn(async move |this, cx| {
-            let Ok(answer) = rx.recv().await else {
-                return;
+            // No answer: the runner dropped the job, or the read panicked.
+            let answer = match rx.recv().await {
+                Ok(answer) => answer.map_err(|e| e.to_string()),
+                Err(_) => Err("the read ended without an answer".to_owned()),
             };
             let wait = this
                 .update(cx, |this, cx| {
@@ -1029,6 +1037,14 @@ mod tests {
     }
 
     fn fixture(session: Option<Session>, cx: &mut TestAppContext) -> Fixture {
+        fixture_on(session, inline_runner(), cx)
+    }
+
+    fn fixture_on(
+        session: Option<Session>,
+        runner: crate::services::catalog::Runner,
+        cx: &mut TestAppContext,
+    ) -> Fixture {
         crate::ui::library::tests::init(cx);
         let fake = fake_catalog::shared();
         let shared = SharedSession::default();
@@ -1036,7 +1052,7 @@ mod tests {
         let catalog = Arc::new(Catalog::new(
             fake.clone(),
             shared.clone(),
-            inline_runner(),
+            runner,
             Arc::new(|_| {}),
         ));
         let services = cx.new(|_| Services::detached());
@@ -1258,6 +1274,35 @@ mod tests {
             kinds,
             [RemoteKind::Anime, RemoteKind::Manga, RemoteKind::Anime]
         );
+    }
+
+    #[gpui::test]
+    fn a_read_whose_job_never_runs_fails_and_can_be_retried(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dropping = Arc::new(AtomicBool::new(true));
+        let gate = dropping.clone();
+        let runner: crate::services::catalog::Runner = Arc::new(move |job| {
+            if !gate.load(Ordering::SeqCst) {
+                job();
+            }
+        });
+        let f = fixture_on(None, runner, cx);
+        anime(&f, 1..=2);
+        f.fake.set_genres(&[("Drama", false)]);
+        let view = headless(&f, cx);
+        show(&view, cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.feed().unwrap().state(), FeedState::Failed(Failure::Other));
+            assert!(!v.reading());
+            assert_eq!(v.genres, Genres::Failed);
+        });
+        dropping.store(false, Ordering::SeqCst);
+        view.update(cx, DiscoverView::retry);
+        cx.run_until_parked();
+        assert_eq!(ids(&view, cx), [1, 2]);
+        cx.executor().advance_clock(GENRE_RETRY);
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| assert_eq!(v.genre_chips(cx), ["Drama"]));
     }
 
     #[gpui::test]

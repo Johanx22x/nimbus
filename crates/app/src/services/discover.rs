@@ -496,6 +496,21 @@ impl Discover {
         }
     }
 
+    /// The read `generation` of `key` will never answer (its job was
+    /// dropped, or it panicked): the list fails, and can be retried.
+    /// Returns false for a read its list no longer waits for.
+    pub fn lost(&mut self, key: &FeedKey, generation: u64) -> bool {
+        let Some(feed) = self.feeds.get_mut(key) else {
+            return false;
+        };
+        if feed.pending != Some(generation) {
+            return false;
+        }
+        feed.pending = None;
+        feed.failure = Some(Failure::Other);
+        true
+    }
+
     /// Reads the next page of `key`, if it has one and nothing is being
     /// read or has failed.
     pub fn more(&mut self, key: &FeedKey) -> Option<Request> {
@@ -985,6 +1000,21 @@ mod tests {
         assert_eq!(new.page.page, 1);
         assert!(d.finish(&k, new.generation, ok(page(0..3, 1, false))));
         assert_eq!(d.feed(&k).unwrap().items().len(), 3);
+    }
+
+    #[test]
+    fn a_read_that_never_answers_fails_and_can_be_retried() {
+        let mut d = discover();
+        let k = key(MediaKind::Anime, Mode::Trending);
+        let r = d.open(&k).unwrap();
+        assert!(!d.lost(&k, r.generation + 1), "not the read it waits for");
+        assert!(d.lost(&k, r.generation));
+        let feed = d.feed(&k).unwrap();
+        assert_eq!(feed.state(), FeedState::Failed(Failure::Other));
+        assert!(!feed.loading());
+        let again = d.retry(&k).expect("retried");
+        assert!(d.finish(&k, again.generation, ok(page(0..2, 1, false))));
+        assert_eq!(d.feed(&k).unwrap().items().len(), 2);
     }
 
     #[test]
