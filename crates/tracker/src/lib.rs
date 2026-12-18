@@ -20,6 +20,8 @@ pub mod anilist;
 pub mod backup;
 pub mod editor;
 mod error;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
 mod http;
 pub mod limiter;
 pub mod login;
