@@ -175,6 +175,20 @@ pub fn list_label_in(names: &[String], name: &str, cx: &gpui::App) -> SharedStri
     }
 }
 
+/// The positions in `available` of the lists a work is not in yet. The
+/// position, not the place among the free ones, picks the swatch, so a
+/// list keeps the colour the library and the work page give it.
+fn free_lists<'a>(
+    available: &'a [String],
+    current: &'a [String],
+) -> impl Iterator<Item = usize> + 'a {
+    available
+        .iter()
+        .enumerate()
+        .filter(move |(_, n)| !current.contains(n))
+        .map(|(ix, _)| ix)
+}
+
 impl ListDialog {
     /// A dialog for `request`.
     pub fn new(
@@ -367,11 +381,8 @@ impl ListDialog {
                     return div().into_any_element();
                 };
                 let labels = list_labels(available, cx);
-                let free: Vec<_> = available
-                    .iter()
-                    .zip(labels)
-                    .filter(|(n, _)| !current.contains(n))
-                    .map(|(n, l)| (n.clone(), l))
+                let free: Vec<_> = free_lists(available, current)
+                    .map(|ix| (ix, available[ix].clone(), labels[ix].clone()))
                     .collect();
                 if free.is_empty() {
                     return note(cx.t("list-pick-none")).into_any_element();
@@ -381,7 +392,7 @@ impl ListDialog {
                     .flex_col()
                     .gap(px(2.0))
                     .child(note(cx.t("list-pick-note")))
-                    .children(free.into_iter().enumerate().map(|(i, (name, label))| {
+                    .children(free.into_iter().map(|(i, name, label)| {
                         div()
                             .id(("pick", i))
                             .min_h(px(40.0))
@@ -549,7 +560,20 @@ mod tests {
     use tracker::fake::FakeWrite;
 
     use super::*;
+
     use crate::services::{Config, session::Fixed, sync::tests as fixtures};
+
+    #[test]
+    fn a_free_list_keeps_its_position_for_its_colour() {
+        let available: Vec<String> = ["Weekend", "Comfort", "Classics"]
+            .map(String::from)
+            .to_vec();
+        let current = vec!["Weekend".to_owned()];
+        // Comfort is second in the library, so it keeps the second swatch
+        // even though it is the first list left to pick.
+        assert_eq!(free_lists(&available, &current).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(free_lists(&available, &[]).count(), 3);
+    }
 
     #[gpui::test]
     fn adding_to_a_list_shows_the_new_set_and_sends_it_only_on_confirm(cx: &mut TestAppContext) {
