@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{Context, Entity, EventEmitter, FocusHandle, Pixels, Task, Window};
+use gpui::{Context, Entity, EventEmitter, FocusHandle, Pixels, ScrollHandle, Task, Window};
 use tracker::{Error, MediaDetails, MediaKind as RemoteKind, sync::WorkKey as RemoteKey};
 
 use super::{
@@ -76,10 +76,13 @@ pub struct Tracked {
     earlier: usize,
     /// Whether to bring the next episode into view on the next frame.
     reveal: Rc<Cell<bool>>,
-    /// The first episode row drawn and where the last frame painted the
-    /// rows; and those, kept when rows are added above.
-    rows_painted: Rc<Cell<Option<(usize, f32)>>>,
-    rows_held: Rc<Cell<Option<(usize, f32)>>>,
+    /// Where the last frame painted the episode rows; and where they
+    /// should be once rows are added above.
+    rows_painted: Rc<Cell<Option<RowsAt>>>,
+    rows_held: Rc<Cell<Option<RowsAt>>>,
+    /// How far frames had to move the rows after rows were added above,
+    /// for tests: the click should already have put them in place.
+    rows_corrected: Rc<Cell<f32>>,
     /// The first row, for focus when nothing above it is left to show.
     first_row: FocusHandle,
     /// Whether the page is on screen: sections are read only then.
@@ -98,6 +101,17 @@ pub struct Tracked {
     reads: Vec<Task<()>>,
     /// Now, for tests; the clock otherwise.
     now: Option<u64>,
+}
+
+/// Where a frame painted the episode rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowsAt {
+    /// The first row drawn.
+    pub from: usize,
+    /// The top of the rows, on screen.
+    pub top: f32,
+    /// The scroll offset then.
+    pub offset: f32,
 }
 
 /// What a synopsis was measured at: a change to any of them may wrap it
@@ -130,6 +144,7 @@ impl Tracked {
             reveal: Rc::default(),
             rows_painted: Rc::default(),
             rows_held: Rc::default(),
+            rows_corrected: Rc::default(),
             first_row: cx.focus_handle(),
             visible: true,
             episodes_wanted: true,
@@ -189,15 +204,21 @@ impl Tracked {
 
     /// Where the last frame painted the episode rows, and from which.
     #[must_use]
-    pub fn rows_painted(&self) -> Rc<Cell<Option<(usize, f32)>>> {
+    pub fn rows_painted(&self) -> Rc<Cell<Option<RowsAt>>> {
         Rc::clone(&self.rows_painted)
     }
 
-    /// The rows' place before rows were added above, until the next
-    /// frame keeps them there.
+    /// Where the rows should be after rows were added above, until the
+    /// next frame checks them there.
     #[must_use]
-    pub fn rows_held(&self) -> Rc<Cell<Option<(usize, f32)>>> {
+    pub fn rows_held(&self) -> Rc<Cell<Option<RowsAt>>> {
         Rc::clone(&self.rows_held)
+    }
+
+    /// How far frames had to move the rows after rows were added above.
+    #[must_use]
+    pub fn rows_corrected(&self) -> Rc<Cell<f32>> {
+        Rc::clone(&self.rows_corrected)
     }
 
     /// The first episode row's focus.
@@ -415,9 +436,22 @@ impl Tracked {
     }
 
     /// Draws more episode or chapter rows above those drawn.
-    pub fn earlier_rows<V: TrackedHost>(&mut self, cx: &mut Context<V>) {
-        // The rows on screen stay where they are.
-        self.rows_held.set(self.rows_painted.get());
+    pub fn earlier_rows<V: TrackedHost>(&mut self, scroll: &ScrollHandle, cx: &mut Context<V>) {
+        // The rows on screen stay where they are: the rows added are all
+        // one height, so the scroll moves by theirs now, before the next
+        // frame places anything.
+        if let Some(at) = self.rows_painted.get() {
+            let added = at.from - at.from.saturating_sub(details::ROWS_STEP);
+            #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+            let dy = added as f32 * details::ROW_PITCH;
+            let offset = scroll.offset();
+            scroll.set_offset(gpui::point(offset.x, offset.y - gpui::px(dy)));
+            self.rows_held.set(Some(RowsAt {
+                from: at.from - added,
+                top: at.top - dy,
+                offset: at.offset - dy,
+            }));
+        }
         self.earlier = self.earlier.saturating_add(details::ROWS_STEP);
         cx.notify();
     }

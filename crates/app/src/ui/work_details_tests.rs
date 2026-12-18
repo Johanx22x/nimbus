@@ -1012,6 +1012,40 @@ fn showing_earlier_rows_keeps_the_row_on_screen_where_it_was(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn the_first_frame_after_showing_earlier_rows_is_already_in_place(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 1080);
+    scroll_to_earlier(&mut rig);
+    let before = top_row(&mut rig, 1071..=1100);
+    let button = rig.bounds("work-earlier-rows").expect("Show earlier");
+    rig.cx
+        .simulate_click(button.center(), gpui::Modifiers::none());
+    rig.draw();
+    // No frame had to move the rows back: the first one drawn after the
+    // click already had them in place.
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.rows_corrected()), 0.0);
+    let id: &'static str = Box::leak(format!("work-row-{}", before.0).into_boxed_str());
+    assert_eq!(rig.bounds(id).map(|b| b.top()), Some(before.1));
+}
+
+#[gpui::test]
+fn a_wheel_scroll_right_after_showing_earlier_rows_is_kept(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 1080);
+    scroll_to_earlier(&mut rig);
+    let before = top_row(&mut rig, 1071..=1100);
+    rig.view.update(rig.cx, RemoteWorkView::show_earlier);
+    // Scrolled 200 px down before the next frame.
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll_handle());
+    let o = scroll.offset();
+    scroll.set_offset(gpui::point(o.x, o.y - px(200.0)));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert!(rig.has("work-row-971"), "the rows above were added");
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.rows_corrected()), 0.0);
+    let id: &'static str = Box::leak(format!("work-row-{}", before.0).into_boxed_str());
+    assert_eq!(rig.bounds(id).map(|b| b.top()), Some(before.1 - px(200.0)));
+}
+
+#[gpui::test]
 fn the_last_earlier_rows_hand_focus_to_the_first_row(cx: &mut TestAppContext) {
     // From 141: one click shows 41.., the next reaches episode 1.
     let mut rig = runner_at(cx, 150);

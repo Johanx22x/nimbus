@@ -183,6 +183,18 @@ impl RemoteWorkView {
         self.tracked.first_row()
     }
 
+    /// What "Show earlier" does, without the frame a click draws.
+    #[cfg(test)]
+    pub(crate) fn show_earlier(&mut self, cx: &mut Context<Self>) {
+        let scroll = self.scroll.handle().clone();
+        self.tracked.earlier_rows(&scroll, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rows_corrected(&self) -> f32 {
+        self.tracked.rows_corrected().get()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_now(&mut self, now: u64) {
         self.tracked.set_now(now);

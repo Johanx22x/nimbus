@@ -33,7 +33,7 @@ use super::{
     icons::{Icon, icon},
     muted,
     remote_work::{self, Failure},
-    tracked::{Tracked, TrackedHost},
+    tracked::{self, Tracked, TrackedHost},
     work_header,
 };
 use crate::{
@@ -1919,23 +1919,10 @@ pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyEle
         .enumerate()
         .map(|(i, r)| episode_row(r, kind, (i == 0 && from == 0).then_some(&first_row), cx))
         .collect();
-    let show_earlier = (from > 0).then(|| {
-        // The last batch above: the button goes, and focus goes to the
-        // first row rather than nowhere.
-        let last = from <= ROWS_STEP;
-        rows_button(
-            "work-earlier-rows",
-            "remote-work-show-earlier",
-            last.then(|| first_row.clone()),
-            cx,
-            |t, cx| {
-                t.earlier_rows(cx);
-            },
-        )
-    });
+    let show_earlier = (from > 0).then(|| earlier_button(m, from, &first_row, cx));
     // The next episode, brought into view when the tab opens.
     #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
-    let row_y = (anchor - from) as f32 * (ROW_H + ROW_GAP);
+    let row_y = (anchor - from) as f32 * ROW_PITCH;
     let measure = rows_measure(m, from, row_y, cx.entity_id());
     let show_more = (to < all.len()).then(|| {
         rows_button(
@@ -1983,21 +1970,26 @@ fn rows_measure(m: &Main<'_>, from: usize, row_y: f32, view: gpui::EntityId) -> 
     let handle = m.scroll.clone();
     let reveal = Rc::clone(&m.reveal);
     let (painted, held) = (m.tracked.rows_painted(), m.tracked.rows_held());
+    let corrected = m.tracked.rows_corrected();
     gpui::canvas(
         move |bounds, _, cx| {
-            painted.set(Some((from, bounds.top().as_f32())));
-            // Rows were added above: the row that was first stays where
-            // it was on screen.
-            if let Some((old_from, old_top)) = held.take()
-                && old_from > from
+            let (top, offset) = (bounds.top().as_f32(), handle.offset().y.as_f32());
+            // Rows were added above, and the click moved the scroll by
+            // their height. What is left is a change in the layout above
+            // them, such as the button going: a wheel scroll since moved
+            // the offset and the rows alike, so it stays.
+            if let Some(want) = held.take()
+                && want.from == from
             {
-                #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
-                let added = (old_from - from) as f32 * (ROW_H + ROW_GAP);
-                let moved = bounds.top().as_f32() + added - old_top;
-                let offset = handle.offset();
-                handle.set_offset(gpui::point(offset.x, offset.y - px(moved)));
-                cx.notify(view);
+                let moved = (top - offset) - (want.top - want.offset);
+                if moved != 0.0 {
+                    corrected.set(corrected.get() + moved.abs());
+                    let o = handle.offset();
+                    handle.set_offset(gpui::point(o.x, o.y - px(moved)));
+                    cx.notify(view);
+                }
             }
+            painted.set(Some(tracked::RowsAt { from, top, offset }));
             reveal_row(&handle, &reveal, (bounds.top(), row_y), view, cx);
         },
         |_, (), _, _| {},
@@ -2007,6 +1999,26 @@ fn rows_measure(m: &Main<'_>, from: usize, row_y: f32, view: gpui::EntityId) -> 
     .left_0()
     .size_0()
     .into_any_element()
+}
+
+/// "Show earlier", above rows drawn from `from`.
+fn earlier_button<V: TrackedHost>(
+    m: &Main<'_>,
+    from: usize,
+    first_row: &FocusHandle,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    // The last batch above: the button goes, and focus goes to the first
+    // row rather than nowhere.
+    let last = from <= ROWS_STEP;
+    let scroll = m.scroll.clone();
+    rows_button(
+        "work-earlier-rows",
+        "remote-work-show-earlier",
+        last.then(|| first_row.clone()),
+        cx,
+        move |t, cx| t.earlier_rows(&scroll, cx),
+    )
 }
 
 /// "Show earlier" or "Show more" around the rows.
@@ -2033,6 +2045,9 @@ fn rows_button<V: TrackedHost>(
 
 /// Space between episode rows.
 const ROW_GAP: f32 = 10.0;
+
+/// From the top of one episode row to the next.
+pub const ROW_PITCH: f32 = ROW_H + ROW_GAP;
 
 /// Rows shown before the next one when the tab opens.
 pub const ROWS_BEFORE: usize = 10;
