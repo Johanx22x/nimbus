@@ -16,6 +16,7 @@ use crate::{
     i18n::Translate,
     licences,
     prefs::Prefs,
+    scroll::{SmoothScrollHandle, smooth_scroll},
     services::Services,
     settings::{PageFit, ReadMode},
     theme::Theme,
@@ -72,6 +73,7 @@ pub struct SettingsView {
     services: Entity<Services>,
     login: Entity<LoginView>,
     folders: Entity<FoldersView>,
+    scroll: SmoothScrollHandle,
 }
 
 impl SettingsView {
@@ -88,6 +90,7 @@ impl SettingsView {
             services,
             login,
             folders,
+            scroll: SmoothScrollHandle::new(),
         }
     }
 
@@ -415,10 +418,11 @@ impl Render for SettingsView {
             Section::Appearance => Self::appearance(cx),
             Section::About => Self::about(cx),
         };
-        div()
+        let content = div()
             .id("settings")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(self.scroll.handle())
             .p(theme.spacing.xl)
             .flex()
             .flex_col()
@@ -430,7 +434,10 @@ impl Render for SettingsView {
                     .gap(theme.spacing.xl)
                     .child(self.nav(cx))
                     .child(div().flex_1().min_w_0().max_w(px(720.0)).child(body)),
-            )
+            );
+        div()
+            .size_full()
+            .child(smooth_scroll(&self.scroll, content))
     }
 }
 
