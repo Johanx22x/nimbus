@@ -104,6 +104,12 @@ pub fn hold_focus<V: 'static>(trap: &FocusHandle, cx: &mut gpui::Context<V>) {
     .detach();
 }
 
+/// How many modals hold focus now, for tests.
+#[cfg(test)]
+pub(crate) fn open_modals(cx: &App) -> usize {
+    cx.try_global::<Modals>().map_or(0, |m| m.0.len())
+}
+
 /// The container of a modal: it tracks `trap` (see [`hold_focus`]), and a
 /// press on its background does not take focus from its controls.
 #[must_use]

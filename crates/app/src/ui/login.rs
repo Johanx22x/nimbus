@@ -375,7 +375,7 @@ fn badge(which: Icon, cx: &gpui::App) -> gpui::AnyElement {
 
 /// A turning ring in the avatar's place while the tracker is asked; still
 /// under reduced motion.
-fn spinner(cx: &gpui::App) -> gpui::AnyElement {
+pub(super) fn spinner(cx: &gpui::App) -> gpui::AnyElement {
     let theme = Theme::get(cx);
     let ring = icon(Icon::Refresh, 22.0, theme.colors.accent);
     let ring = if cx.reduce_motion() {
