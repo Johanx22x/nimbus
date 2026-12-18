@@ -239,14 +239,55 @@ pub fn item_banner_art<V: 'static>(
     )
 }
 
+/// [`item_banner`] without the sharp cover tile: see [`banner_wash`].
+pub fn item_banner_wash<V: 'static>(
+    item: &Item,
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    banner_with(
+        &item.title,
+        item.list_banner(),
+        &cover_sources(item),
+        false,
+        images,
+        cx,
+    )
+    .art
+}
+
 /// A banner slot: the wide image at `wide` at banner size
 /// ([`Kind::Banner`]); when there is none or it does not load, the first
-/// of `covers` that loads as a blurred backdrop ([`Kind::Backdrop`]);
-/// else generated art without its title.
+/// of `covers` that loads as a blurred backdrop ([`Kind::Backdrop`]) with
+/// the sharp cover as a tile on it; else generated art without its title.
 pub fn banner<V: 'static>(
     title: &str,
     wide: Option<&ImageUrl>,
     covers: &[Art<'_>],
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> Banner {
+    banner_with(title, wide, covers, true, images, cx)
+}
+
+/// [`banner`] whose backdrop is the darkened wash alone, without the
+/// sharp cover tile: for pages that draw the cover themselves next to
+/// the banner, such as a work's page.
+pub fn banner_wash<V: 'static>(
+    title: &str,
+    wide: Option<&ImageUrl>,
+    covers: &[Art<'_>],
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> Banner {
+    banner_with(title, wide, covers, false, images, cx)
+}
+
+fn banner_with<V: 'static>(
+    title: &str,
+    wide: Option<&ImageUrl>,
+    covers: &[Art<'_>],
+    with_tile: bool,
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
 ) -> Banner {
@@ -256,7 +297,7 @@ pub fn banner<V: 'static>(
     let (art, shown) = pick(title, &sources, images, false, cx);
     match shown.map(|i| sources[i]) {
         Some((source, Kind::Backdrop)) => Banner {
-            art: backdrop(art, source, images, cx),
+            art: backdrop(art, with_tile.then_some(source), images, cx),
             from_cover: true,
         },
         _ => Banner {
@@ -272,15 +313,15 @@ const BACKDROP_SHADE: f32 = 0.6;
 
 /// A cover standing in for a banner: `wash`, the cover decoded tiny and
 /// so blurred when stretched over the band, darkened with the window
-/// background, and the sharp cover from `source` as a rounded tile in
-/// the middle once it has loaded.
+/// background, and, given a `tile` source, the sharp cover from it as a
+/// rounded tile in the middle once it has loaded.
 fn backdrop<V: 'static>(
     wash: AnyElement,
-    source: Art<'_>,
+    tile: Option<Art<'_>>,
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    let tile = match state_of(source, Kind::Cover, images, cx) {
+    let tile = match tile.and_then(|source| state_of(source, Kind::Cover, images, cx)) {
         Some(ImageState::Ready(image)) => Some(image),
         _ => None,
     };
@@ -629,6 +670,22 @@ mod tests {
             .from_cover
         });
         assert!(!real);
+
+        // The wash alone, for pages that draw the cover themselves: the
+        // sharp cover is not even loaded.
+        let washed = cx.new(|_| ImageCache::new(64 * 1024 * 1024));
+        for _ in 0..2 {
+            let from_cover = probe.update(cx, |_, cx| {
+                banner_wash("Kite Season", None, &[Art::Remote(&url)], &washed, cx).from_cover
+            });
+            assert!(from_cover);
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            washed.read_with(cx, |c, _| c.used_bytes()),
+            40 * 60 * 4,
+            "only the wash"
+        );
     }
 
     #[gpui::test]
