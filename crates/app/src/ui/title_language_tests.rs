@@ -116,3 +116,63 @@ fn every_screen_with_titles_redraws_when_the_language_changes(cx: &mut TestAppCo
     );
     assert_eq!(palette_title(cx).as_deref(), Some("ランタン"));
 }
+
+/// The account panel says where the order comes from, read-only, and
+/// only when the account named a language.
+#[gpui::test]
+fn the_account_panel_names_the_accounts_title_language(cx: &mut TestAppContext) {
+    use crate::{
+        account::Account,
+        links::LinkInbox,
+        prefs::Prefs,
+        services::{session::SessionState, sync::SyncStatus},
+        ui::login::LoginView,
+    };
+    crate::ui::library::tests::init(cx);
+    let services = cx.new(|_| Services::detached());
+    services.update(cx, |s, cx| {
+        s.apply(
+            Event::Status(SyncStatus {
+                session: SessionState::SignedIn {
+                    name: "example-reader".into(),
+                },
+                ..SyncStatus::default()
+            }),
+            cx,
+        );
+        s.apply(lists(TitleLanguage::Native), cx);
+    });
+    let s = services.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| {
+        let inbox = cx.new(|_| LinkInbox::default());
+        let account = cx.new(|cx| Account::new(s.clone(), &inbox, cx));
+        LoginView::new(account, s, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("login-title-language").is_some());
+
+    // Not on the first-run step.
+    cx.update(|_, cx| {
+        Prefs::update(cx, |s| {
+            s.first_run = Some(crate::settings::FirstRunStep::Tracker);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("login-title-language").is_none());
+    cx.update(|_, cx| Prefs::update(cx, |s| s.first_run = None));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("login-title-language").is_some());
+
+    // An account that does not say: nothing to name.
+    services.update(cx, |s, cx| {
+        s.apply(
+            Event::Remote(Arc::new(RemoteSnapshot {
+                entries: vec![entry()],
+                ..RemoteSnapshot::default()
+            })),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("login-title-language").is_none());
+}

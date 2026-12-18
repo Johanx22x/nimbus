@@ -352,6 +352,11 @@ login-confirm-question = Sign in as { $name }?
 login-saving = Saving your sign-in…
 login-signing-out = Signing out…
 login-signed-in = Signed in as { $name }
+# Read-only: the order titles are shown in comes from the account's own settings.
+login-title-language = Titles: { $language } (from your account)
+title-language-english = English
+title-language-romaji = Romaji
+title-language-native = Native
 login-memory-only = No system keyring is available, so this sign-in lasts until you close the app.
 login-not-saved = Not saved; an earlier sign-in may load at the next start.
 login-sign-out = Sign out

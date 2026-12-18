@@ -12,7 +12,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _,
 };
 use tracker::{
-    LoginFlow,
+    LoginFlow, TitleLanguage,
     login::MAX_URI_LEN,
     secret::{StoreStatus, Unavailable},
 };
@@ -25,6 +25,7 @@ use super::{
 use crate::{
     account::{Account, Phase, problem_text},
     i18n::Translate,
+    prefs::Prefs,
     services::{Services, session::SessionState},
     theme::Theme,
 };
@@ -55,6 +56,8 @@ impl LoginView {
         })
         .detach();
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
+        // The first run ending changes what the panel shows.
+        cx.observe_global::<Prefs>(|_, cx| cx.notify()).detach();
         let field =
             cx.new(|cx| TextField::new(cx.t("login-paste-placeholder"), MAX_URI_LEN, cx).masked());
         cx.subscribe(&field, |this, _, event, cx| match event {
@@ -179,6 +182,18 @@ impl LoginView {
         let account = self.account.clone();
         let mut args = FluentArgs::new();
         args.set("name", name.to_owned());
+        // Read-only: the app follows the account's own setting. Not on
+        // the first-run step, where the panel only connects.
+        let titles = self
+            .services
+            .read(cx)
+            .account_title_language()
+            .filter(|_| Prefs::settings(cx).first_run.is_none())
+            .map(|language| {
+                let mut args = FluentArgs::new();
+                args.set("language", cx.t(title_language_label(language)).to_string());
+                cx.t_args("login-title-language", &args)
+            });
         div()
             .flex()
             .flex_col()
@@ -188,6 +203,13 @@ impl LoginView {
                     .text_color(theme.colors.text)
                     .child(cx.t_args("login-signed-in", &args)),
             )
+            .when_some(titles, |d, titles| {
+                d.child(
+                    div()
+                        .debug_selector(|| "login-title-language".into())
+                        .child(muted(titles, cx)),
+                )
+            })
             .when_some(note, |d, note| {
                 d.child(
                     div()
@@ -297,6 +319,15 @@ impl LoginView {
 
 /// What to say about where a new token went: nothing when it is in the
 /// secret store.
+/// The message id naming `language`.
+fn title_language_label(language: TitleLanguage) -> &'static str {
+    match language {
+        TitleLanguage::English => "title-language-english",
+        TitleLanguage::Romaji => "title-language-romaji",
+        TitleLanguage::Native => "title-language-native",
+    }
+}
+
 fn store_note(stored: &StoreStatus) -> Option<&'static str> {
     match stored {
         StoreStatus::Persistent => None,
