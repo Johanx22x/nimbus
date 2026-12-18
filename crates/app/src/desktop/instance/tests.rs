@@ -6,6 +6,7 @@
 
 use std::{
     io::{BufRead, BufReader},
+    os::unix::fs::DirBuilderExt,
     process::{Child, Command, Stdio},
     sync::{Mutex, mpsc},
     time::Duration,
@@ -272,4 +273,34 @@ fn the_interface_matches_the_freedesktop_signatures() {
 #[test]
 fn object_paths_follow_the_specification() {
     assert_eq!(object_path("org.example.My-App"), "/org/example/My_App");
+}
+
+#[test]
+fn a_launch_that_finds_the_last_instance_quitting_runs_itself() {
+    let bus = PrivateBus::start();
+    let runtime = tempfile::tempdir().unwrap();
+    // An instance in the middle of quitting: its bus name is gone, its
+    // socket too, but it still holds the lock for a moment.
+    let dir = runtime.path().join(product::BINARY);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let lock = std::fs::File::create(dir.join("instance.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let quitting = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        drop(lock);
+    });
+
+    let (sink, events) = channel_sink();
+    let started = start(
+        &bus.config(Some(runtime.path().to_owned())),
+        Request::default(),
+        &sink,
+    );
+    quitting.join().unwrap();
+    let Ok(Startup::Primary(primary)) = started else {
+        panic!("the launch must become the running instance");
+    };
+    assert!(primary.owns_bus_name());
+    assert!(primary.serves_socket());
+    assert!(matches!(next(&events), InstanceEvent::Activate { .. }));
 }

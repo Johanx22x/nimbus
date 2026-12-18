@@ -128,8 +128,10 @@ pub enum Startup {
 
 /// Holds the bus name and the socket. Dropping it releases both.
 pub struct PrimaryInstance {
-    bus: Option<Connection>,
+    // Fields drop in order: the socket lock goes before the bus name, so a
+    // launch that wins the name finds the lock free.
     socket: Option<SocketServer>,
+    bus: Option<Connection>,
 }
 
 impl PrimaryInstance {
@@ -178,6 +180,30 @@ pub fn object_path(app_id: &str) -> String {
 /// Fails only when another instance exists and cannot be reached. A missing
 /// bus or runtime directory is not an error: the app then runs alone.
 pub fn start(
+    config: &InstanceConfig,
+    request: Request,
+    sink: &EventSink,
+) -> Result<Startup, InstanceError> {
+    // A hand-off fails when the running instance quits between our check
+    // and our call. Trying again then makes this one the running instance.
+    for _ in 1..HANDOFF_ATTEMPTS {
+        match start_once(config, request.clone(), sink) {
+            Err(err) => {
+                tracing::info!("{err}; trying again");
+                std::thread::sleep(HANDOFF_RETRY_DELAY);
+            }
+            outcome => return outcome,
+        }
+    }
+    start_once(config, request, sink)
+}
+
+/// How many times [`start`] tries before giving up on a hand-off.
+const HANDOFF_ATTEMPTS: u32 = 3;
+/// The pause between those tries.
+const HANDOFF_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+fn start_once(
     config: &InstanceConfig,
     request: Request,
     sink: &EventSink,
