@@ -228,6 +228,7 @@ login-saving = Saving your sign-in…
 login-signing-out = Signing out…
 login-signed-in = Signed in as { $name }
 login-memory-only = No system keyring is available, so this sign-in lasts until you close the app.
+login-not-saved = Not saved; an earlier sign-in may load at the next start.
 login-sign-out = Sign out
 login-error-unavailable = Sign-in is not available: the library database or the tracker could not be opened.
 login-error-no-client = This build cannot sign in this way.

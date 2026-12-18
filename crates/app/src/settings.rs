@@ -33,9 +33,22 @@ pub struct Settings {
     pub library: LibrarySettings,
     /// Reader defaults.
     pub reader: ReaderSettings,
+    /// The tracker session, without the token: that is only ever in the
+    /// secret store.
+    pub tracker: TrackerSettings,
     /// The first-run step to show, while the first run is not finished.
     /// `None` once it is, and for files from before it existed.
     pub first_run: Option<FirstRunStep>,
+}
+
+/// What the app remembers about the tracker session. Never a secret.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackerSettings {
+    /// The user signed out but the secret store could not remove the
+    /// token. While set, no token is loaded at start, and the removal is
+    /// retried; a new sign-in clears it.
+    pub signed_out: bool,
 }
 
 /// The steps of the first run, in order.
@@ -302,6 +315,7 @@ mod tests {
         store.update(|s| {
             s.language = Some("es".into());
             s.library.folders = vec![PathBuf::from("/srv/books")];
+            s.tracker.signed_out = true;
             s.reader = ReaderSettings {
                 mode: ReadMode::Webtoon,
                 rtl: true,

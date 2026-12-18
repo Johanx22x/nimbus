@@ -206,6 +206,7 @@ fn services_config(settings: &Settings) -> services::Config {
         folders: settings.library.folders.clone(),
         backup_dir: backup_dir.unwrap_or_default(),
         debounce: services::worker::DEBOUNCE,
+        signed_out: settings.tracker.signed_out,
     }
 }
 

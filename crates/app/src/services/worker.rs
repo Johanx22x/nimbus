@@ -11,8 +11,8 @@
 //! as the engine says.
 
 use std::{
-    path::PathBuf,
-    sync::{Arc, mpsc},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -195,7 +195,11 @@ fn handle(
             let _ = reply.send_blocking(result);
         }
         Command::SignIn(token, reply) => {
-            let _ = reply.send_blocking(engine.sign_in(&token));
+            let stored = engine.sign_in(&token);
+            // The old session's state goes first, so nothing reads it as
+            // the new one's.
+            let _ = events.send_blocking(Event::Status(engine.current_status()));
+            let _ = reply.send_blocking(stored);
         }
         Command::SignOut(reply) => {
             let removed = engine.sign_out();
@@ -256,22 +260,139 @@ fn known_files(store: &Store, root: &std::path::Path) -> scan::KnownFiles {
     known
 }
 
-/// Scans `folders` on a thread of its own, merges each into `store`,
-/// sends the new local snapshot, then tells the sync worker.
-///
-/// # Errors
-///
-/// The thread could not be started.
-pub fn spawn_scan(
-    store: Store,
-    tracker: Option<TrackerKey>,
-    scan: Scan,
-    events: Sender<Event>,
-    sync: Option<mpsc::Sender<Command>>,
-) -> std::io::Result<thread::JoinHandle<()>> {
-    thread::Builder::new()
-        .name("library-scan".into())
-        .spawn(move || run_scan(&store, tracker.as_ref(), &scan, &events, sync.as_ref()))
+/// The scan queue: what the one scan thread does next. A newer request
+/// replaces a queued one, so a burst of folder edits scans once, with
+/// the last list. Removals carry over, unless the folder was listed
+/// again since.
+#[derive(Debug, Default)]
+pub(crate) struct ScanQueue {
+    queued: Option<Scan>,
+    /// The folder list of the newest request: a running scan stores a
+    /// folder only while it is still on it.
+    listed: Vec<PathBuf>,
+    running: bool,
+    closed: bool,
+}
+
+impl ScanQueue {
+    /// Queues `scan`, replacing whatever was waiting.
+    pub(crate) fn push(&mut self, scan: Scan) {
+        let mut retire = self.queued.take().map_or_default(|q| q.retire);
+        for path in scan.retire {
+            if !retire.contains(&path) {
+                retire.push(path);
+            }
+        }
+        retire.retain(|p| !scan.folders.contains(p));
+        self.listed.clone_from(&scan.folders);
+        self.queued = Some(Scan {
+            retire,
+            folders: scan.folders,
+        });
+    }
+
+    /// Whether `folder` is on the newest list.
+    pub(crate) fn listed(&self, folder: &Path) -> bool {
+        self.listed.iter().any(|p| p == folder)
+    }
+
+    /// Whether nothing runs or waits.
+    pub(crate) fn idle(&self) -> bool {
+        !self.running && self.queued.is_none()
+    }
+}
+
+type Shared = Arc<(Mutex<ScanQueue>, Condvar)>;
+
+fn lock(shared: &Shared) -> MutexGuard<'_, ScanQueue> {
+    shared.0.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The scan thread: one for the app's life, so scans never overlap and a
+/// removal always runs after the scan that was running when it came.
+pub struct Scanner {
+    shared: Shared,
+}
+
+impl Scanner {
+    /// Starts the thread.
+    ///
+    /// # Errors
+    ///
+    /// The thread could not be started.
+    pub fn spawn(
+        store: Store,
+        tracker: Option<TrackerKey>,
+        events: Sender<Event>,
+        sync: Option<mpsc::Sender<Command>>,
+    ) -> std::io::Result<Self> {
+        let shared: Shared = Arc::default();
+        let worker = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("library-scan".into())
+            .spawn(move || {
+                loop {
+                    let scan = {
+                        let mut q = lock(&worker);
+                        while q.queued.is_none() && !q.closed {
+                            q = worker.1.wait(q).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if q.closed {
+                            return;
+                        }
+                        q.running = true;
+                        q.queued.take().unwrap_or_default()
+                    };
+                    let hooks = ScanHooks {
+                        listed: &|p| lock(&worker).listed(p),
+                        last: &|| lock(&worker).queued.is_none(),
+                    };
+                    // A scan that panics must not stop the ones after it.
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_scan_with(
+                            &store,
+                            tracker.as_ref(),
+                            &scan,
+                            &events,
+                            sync.as_ref(),
+                            &hooks,
+                        );
+                    }));
+                    if ran.is_err() {
+                        tracing::error!("a library scan failed");
+                    }
+                    lock(&worker).running = false;
+                }
+            })?;
+        Ok(Self { shared })
+    }
+
+    /// Queues `scan` behind the one running, replacing any waiting one.
+    pub fn push(&self, scan: Scan) {
+        lock(&self.shared).push(scan);
+        self.shared.1.notify_one();
+    }
+
+    /// Whether nothing runs or waits, for tests.
+    #[must_use]
+    pub fn idle(&self) -> bool {
+        lock(&self.shared).idle()
+    }
+}
+
+impl Drop for Scanner {
+    fn drop(&mut self) {
+        lock(&self.shared).closed = true;
+        self.shared.1.notify_one();
+    }
+}
+
+/// What a running scan asks the queue.
+pub(crate) struct ScanHooks<'a> {
+    /// Whether a folder is still on the newest list.
+    pub listed: &'a dyn Fn(&Path) -> bool,
+    /// Whether this is the last scan for now, so the scanning state ends.
+    pub last: &'a dyn Fn() -> bool,
 }
 
 /// What a scan does.
@@ -304,7 +425,7 @@ fn retire_folder(store: &Store, path: &std::path::Path) {
     }
 }
 
-/// One library scan, on the calling thread: what [`spawn_scan`] runs.
+/// One library scan on the calling thread, with nothing else queued.
 pub(crate) fn run_scan(
     store: &Store,
     tracker: Option<&TrackerKey>,
@@ -312,15 +433,32 @@ pub(crate) fn run_scan(
     events: &Sender<Event>,
     sync: Option<&mpsc::Sender<Command>>,
 ) {
+    let hooks = ScanHooks {
+        listed: &|p| scan.folders.iter().any(|f| f == p),
+        last: &|| true,
+    };
+    run_scan_with(store, tracker, scan, events, sync, &hooks);
+}
+
+/// One library scan on the calling thread: what the scan thread runs.
+pub(crate) fn run_scan_with(
+    store: &Store,
+    tracker: Option<&TrackerKey>,
+    scan: &Scan,
+    events: &Sender<Event>,
+    sync: Option<&mpsc::Sender<Command>>,
+    hooks: &ScanHooks<'_>,
+) {
     let _ = events.send_blocking(Event::Scanning(true));
-    // Sends `Scanning(false)` however the scan ends, a panic included.
-    let _done = ScanEnd(events);
+    // Sends `Scanning(false)` when the last queued scan ends, and however
+    // a scan ends in a panic.
+    let _done = ScanEnd(events, hooks.last);
     #[cfg(test)]
     assert!(
         !tests::PANIC_IN_SCAN.with(std::cell::Cell::get),
         "a scan that breaks"
     );
-    for path in &scan.retire {
+    for path in scan.retire.iter().filter(|p| !(hooks.listed)(p)) {
         retire_folder(store, path);
     }
     let folders = &scan.folders;
@@ -331,7 +469,13 @@ pub(crate) fn run_scan(
     let mut skipped = 0;
     for root in folders.iter().filter(|p| p.is_absolute()) {
         let known = known_files(store, root);
-        let merged = scan::scan_counted(root, &known).map(|(lib, n)| {
+        let scanned = scan::scan_counted(root, &known);
+        // Removed while it was being read: storing it would bring it back.
+        if !(hooks.listed)(root) {
+            tracing::info!("{} was removed during its scan", root.display());
+            continue;
+        }
+        let merged = scanned.map(|(lib, n)| {
             skipped += n;
             store.upsert_library(lib, Timestamp::from_system_time(SystemTime::now()))
         });
@@ -350,12 +494,15 @@ pub(crate) fn run_scan(
     }
 }
 
-/// Ends the "scanning" state when dropped.
-struct ScanEnd<'a>(&'a Sender<Event>);
+/// Ends the "scanning" state when dropped, unless another scan is
+/// queued; a panic always ends it.
+struct ScanEnd<'a>(&'a Sender<Event>, &'a dyn Fn() -> bool);
 
 impl Drop for ScanEnd<'_> {
     fn drop(&mut self) {
-        let _ = self.0.send_blocking(Event::Scanning(false));
+        if thread::panicking() || (self.1)() {
+            let _ = self.0.send_blocking(Event::Scanning(false));
+        }
     }
 }
 
@@ -507,6 +654,125 @@ mod tests {
         assert!(
             matches!(events.last(), Some(Event::Scanning(false))),
             "{events:?}"
+        );
+    }
+
+    fn library() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("Paper Kite");
+        std::fs::create_dir(&series).unwrap();
+        std::fs::write(series.join("Paper Kite c01.cbz"), b"x").unwrap();
+        let path = dir.path().to_owned();
+        (dir, path)
+    }
+
+    fn titles(store: &Store) -> Vec<String> {
+        model::load_local(store, None)
+            .unwrap()
+            .works
+            .into_iter()
+            .map(|w| w.work.title)
+            .collect()
+    }
+
+    #[test]
+    fn a_newer_scan_request_replaces_a_queued_one_and_keeps_its_removals() {
+        let (a, b, x) = (
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/x"),
+        );
+        let mut q = ScanQueue::default();
+        q.push(Scan {
+            retire: vec![x.clone()],
+            folders: vec![a.clone()],
+        });
+        q.push(Scan {
+            retire: Vec::new(),
+            folders: vec![a.clone(), b.clone()],
+        });
+        let queued = q.queued.clone().unwrap();
+        assert_eq!(
+            queued.retire,
+            std::slice::from_ref(&x),
+            "the removal carried over"
+        );
+        assert_eq!(queued.folders, [a.clone(), b.clone()]);
+        assert!(q.listed(&b) && !q.listed(&x));
+        // Listed again before the removal ran: it is not removed.
+        q.push(Scan {
+            retire: Vec::new(),
+            folders: vec![x.clone()],
+        });
+        assert_eq!(q.queued.as_ref().unwrap().retire, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_folder_removed_during_its_scan_is_not_stored() {
+        let f = crate::services::sync::tests::fixture();
+        let (_dir, shelf) = library();
+        let (tx, _rx) = async_channel::unbounded();
+        let hooks = ScanHooks {
+            listed: &|p| p != shelf.as_path(),
+            last: &|| true,
+        };
+        let scan = Scan {
+            retire: Vec::new(),
+            folders: vec![shelf.clone()],
+        };
+        run_scan_with(&f.store, None, &scan, &tx, None, &hooks);
+        assert!(!titles(&f.store).contains(&"Paper Kite".to_owned()));
+    }
+
+    #[test]
+    fn the_scanning_state_lasts_until_the_last_queued_scan() {
+        let f = crate::services::sync::tests::fixture();
+        let (tx, rx) = async_channel::unbounded();
+        let more = ScanHooks {
+            listed: &|_| true,
+            last: &|| false,
+        };
+        run_scan_with(&f.store, None, &Scan::default(), &tx, None, &more);
+        let mut events = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
+        }
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Scanning(false))),
+            "another scan is queued: {events:?}"
+        );
+        run_scan(&f.store, None, &Scan::default(), &tx, None);
+        let mut last = None;
+        while let Ok(e) = rx.try_recv() {
+            last = Some(e);
+        }
+        assert!(matches!(last, Some(Event::Scanning(false))));
+    }
+
+    #[test]
+    fn a_removal_runs_after_the_scan_it_follows_on_one_thread() {
+        let f = crate::services::sync::tests::fixture();
+        let (_dir, shelf) = library();
+        let (tx, _rx) = async_channel::unbounded();
+        let scanner = Scanner::spawn(f.store.clone(), None, tx, None).unwrap();
+        for _ in 0..5 {
+            scanner.push(Scan {
+                retire: Vec::new(),
+                folders: vec![shelf.clone()],
+            });
+            scanner.push(Scan {
+                retire: vec![shelf.clone()],
+                folders: Vec::new(),
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !scanner.idle() {
+            assert!(Instant::now() < deadline, "the scans never finished");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !titles(&f.store).contains(&"Paper Kite".to_owned()),
+            "the removed folder stayed out"
         );
     }
 }

@@ -48,6 +48,9 @@ pub struct Config {
     pub backup_dir: PathBuf,
     /// Quiet time after a progress change before a sync pass.
     pub debounce: Duration,
+    /// An earlier run's sign-out could not remove the token: do not load
+    /// it, and retry the removal.
+    pub signed_out: bool,
 }
 
 /// Something changed that screens may want to redraw for.
@@ -74,6 +77,8 @@ pub struct Services {
     events: Option<async_channel::Sender<Event>>,
     /// Whether scans run on their own thread; screen tests run them inline.
     threaded: bool,
+    /// The one scan thread, in the running app.
+    scanner: Option<worker::Scanner>,
     listener: Option<Task<()>>,
 }
 
@@ -96,6 +101,7 @@ impl Services {
             sync: None,
             events: None,
             threaded: true,
+            scanner: None,
             listener: None,
         }
     }
@@ -110,6 +116,17 @@ impl Services {
         {
             tracing::error!("cannot start the sync worker: {e}");
             this.sync = None;
+        }
+        if let (Some(store), Some(events)) = (&this.store, &this.events) {
+            match worker::Scanner::spawn(
+                store.clone(),
+                this.tracker_key.clone(),
+                events.clone(),
+                this.sync.clone(),
+            ) {
+                Ok(scanner) => this.scanner = Some(scanner),
+                Err(e) => tracing::error!("cannot start the library scan: {e}"),
+            }
         }
         this.rescan(folders);
         this
@@ -162,7 +179,10 @@ impl Services {
         };
         this.tracker_key = Some(sync::tracker_key(tracker.as_ref()));
         this.tracker = Some(tracker.clone());
-        let engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
+        let mut engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
+        if config.signed_out {
+            engine = engine.after_failed_sign_out();
+        }
         let (tx, commands) = mpsc::channel();
         this.sync = Some(tx);
         (this, Some((engine, commands, events)))
@@ -307,14 +327,10 @@ impl Services {
             );
             return;
         }
-        if let Err(e) = worker::spawn_scan(
-            store.clone(),
-            self.tracker_key.clone(),
-            scan,
-            events.clone(),
-            self.sync.clone(),
-        ) {
-            tracing::error!("cannot start the library scan: {e}");
+        if let Some(scanner) = &self.scanner {
+            scanner.push(scan);
+        } else {
+            tracing::error!("there is no scan thread");
         }
     }
 
@@ -372,6 +388,7 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: Duration::ZERO,
+            signed_out: false,
         };
         let services = cx.new(|cx| Services::start_inline(config, cx).0);
         cx.run_until_parked();
@@ -437,9 +454,63 @@ mod tests {
         );
 
         // A later scan of the other folders leaves it out for good.
-        services.update(cx, |s, _| s.rescan(vec![shelf_path]));
+        services.update(cx, |s, _| s.rescan(vec![shelf_path.clone()]));
         cx.run_until_parked();
         assert_eq!(services.read_with(cx, |s, _| s.local().works.len()), 1);
+    }
+
+    #[gpui::test]
+    fn a_folder_added_back_returns_with_its_progress(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: None,
+            tokens: Box::new(Fixed(None)),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+            signed_out: false,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let shelf_path = f.store.folders().unwrap()[0].path.clone();
+        let read = ChapterProgress {
+            page: 7,
+            completed: true,
+            updated_at: Timestamp::from_millis(9),
+        };
+        // A folder removed and then added back, with the same files on
+        // disk, returns with its works' ids and progress.
+        let extra = tempfile::tempdir().unwrap();
+        std::fs::create_dir(extra.path().join("Moon Gate")).unwrap();
+        std::fs::write(extra.path().join("Moon Gate/Moon Gate c01.cbz"), b"moon").unwrap();
+        let extra_path = extra.path().to_owned();
+        let both = vec![shelf_path.clone(), extra_path.clone()];
+        services.update(cx, |s, _| s.rescan(both.clone()));
+        cx.run_until_parked();
+        let moon = |f: &fixtures::Fixture| {
+            f.store
+                .works(None)
+                .unwrap()
+                .into_iter()
+                .find(|w| w.title == "Moon Gate")
+                .map(|w| w.id)
+        };
+        let moon_work = moon(&f).expect("scanned");
+        let moon_chapter = f.store.chapters(moon_work).unwrap()[0].id;
+        f.store.set_progress(moon_chapter, read).unwrap();
+        services.update(cx, |s, _| {
+            s.remove_folder(extra_path.clone(), vec![shelf_path.clone()]);
+        });
+        cx.run_until_parked();
+        assert_eq!(moon(&f), None, "removed");
+        services.update(cx, |s, _| s.rescan(both));
+        cx.run_until_parked();
+        assert_eq!(moon(&f), Some(moon_work), "the same work, not a new one");
+        assert_eq!(f.store.progress(moon_chapter).unwrap(), Some(read));
+        assert!(services.read_with(cx, |s, _| {
+            s.local().works.iter().any(|w| w.work.title == "Moon Gate")
+        }));
     }
 
     #[gpui::test]
@@ -453,6 +524,7 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: Duration::ZERO,
+            signed_out: false,
         };
         let mut worker = None;
         let services = cx.new(|cx| {

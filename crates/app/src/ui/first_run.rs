@@ -12,6 +12,7 @@ use gpui::{
 
 use super::{folders::FoldersView, ghost_button, login::LoginView, muted, primary_button};
 use crate::{
+    account::Account,
     i18n::Translate,
     prefs::Prefs,
     services::{Services, session::SessionState},
@@ -26,6 +27,7 @@ pub struct Finished;
 /// The first-run screen.
 pub struct FirstRunView {
     services: Entity<Services>,
+    account: Entity<Account>,
     folders: Entity<FoldersView>,
     login: Entity<LoginView>,
 }
@@ -36,6 +38,7 @@ impl FirstRunView {
     /// The screen, with the shared folder editor and account panel.
     pub fn new(
         services: Entity<Services>,
+        account: Entity<Account>,
         folders: Entity<FoldersView>,
         login: Entity<LoginView>,
         cx: &mut Context<Self>,
@@ -43,6 +46,7 @@ impl FirstRunView {
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         Self {
             services,
+            account,
             folders,
             login,
         }
@@ -56,6 +60,14 @@ impl FirstRunView {
 
     /// Saves `step` as the one to show.
     pub fn go(&mut self, step: FirstRunStep, cx: &mut Context<Self>) {
+        let from = Self::step(cx);
+        if from == Some(FirstRunStep::Tracker) && step != FirstRunStep::Tracker {
+            // Back or Skip: a sign-in left half-done must not finish later.
+            self.account.update(cx, Account::abandon);
+        }
+        if step == FirstRunStep::Tracker && from != Some(step) {
+            self.account.update(cx, Account::dismiss);
+        }
         Prefs::update(cx, |s| s.first_run = Some(step));
         cx.notify();
     }

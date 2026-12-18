@@ -133,6 +133,7 @@ fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
         folders: Vec::new(),
         backup_dir: f.backups.clone(),
         debounce: Duration::ZERO,
+        signed_out: false,
     };
     let mut worker: Option<Inline> = None;
     let services = cx.new(|cx| {
@@ -152,6 +153,7 @@ fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
                 pending: 2,
                 refused: 0,
                 last_error: Some("the tracker is busy".into()),
+                sign_out_pending: false,
             }),
             cx,
         );

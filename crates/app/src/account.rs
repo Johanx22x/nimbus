@@ -32,7 +32,8 @@ use tracker::{
 use crate::{
     desktop::uri::UriTarget,
     links::{LinkEvent, LinkInbox},
-    services::Services,
+    prefs::Prefs,
+    services::{Services, session::SessionState},
 };
 
 /// Where the sign-in stands.
@@ -51,13 +52,14 @@ pub enum Phase {
     },
     /// The token is being stored.
     Saving,
-    /// Signed in.
+    /// Signed in, until the session says otherwise: the account panel
+    /// follows the session state, and this phase only adds where the
+    /// token went. It ends when the session expires or signs out.
     Done {
         /// The account name.
         name: String,
-        /// Whether the token is in the secret store; else in memory only,
-        /// and the user signs in again at the next start.
-        persistent: bool,
+        /// Where the token went.
+        stored: StoreStatus,
     },
     /// The token is being removed.
     SigningOut,
@@ -109,6 +111,20 @@ impl Account {
         inbox: &Entity<LinkInbox>,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe(&services, |this, services, cx| {
+            let status = services.read(cx).status();
+            let session = status.session.clone();
+            // The sign-out was finished by a later pass, or a restart.
+            if session != SessionState::Unknown && !status.sign_out_pending {
+                remember_sign_out(false, cx);
+            }
+            if matches!(this.phase, Phase::Done { .. })
+                && matches!(session, SessionState::Expired | SessionState::SignedOut)
+            {
+                this.set(Phase::Idle, this.problem.clone(), cx);
+            }
+        })
+        .detach();
         cx.subscribe(inbox, |this, inbox, event: &LinkEvent, cx| {
             if *event == LinkEvent::Arrived(UriTarget::Auth)
                 && let Some(link) = inbox.update(cx, |inbox, cx| inbox.take(UriTarget::Auth, cx))
@@ -169,11 +185,28 @@ impl Account {
         };
         cx.open_url(&url);
         self.pending = Some(pending);
+        self.arm_timeout(cx);
+        self.set(Phase::Waiting(flow), None, cx);
+    }
+
+    /// Ends the login after [`LOGIN_TTL`]: a pending login, or a pasted
+    /// code waiting for confirmation, never waits for ever.
+    fn arm_timeout(&mut self, cx: &mut Context<Self>) {
         self.timeout = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(LOGIN_TTL).await;
             let _ = this.update(cx, Account::time_out);
         }));
-        self.set(Phase::Waiting(flow), None, cx);
+    }
+
+    /// Cancels a sign-in that is in progress, and leaves a finished one
+    /// alone: for leaving the first run's tracker step.
+    pub fn abandon(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.phase,
+            Phase::Waiting(_) | Phase::Checking | Phase::Confirm { .. }
+        ) {
+            self.cancel(cx);
+        }
     }
 
     /// Stops the sign-in in progress. A link arriving later is refused.
@@ -183,7 +216,7 @@ impl Account {
     }
 
     fn time_out(&mut self, cx: &mut Context<Self>) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.held.is_some() {
             self.reset();
             self.set(Phase::Idle, Some(Problem::TimedOut), cx);
         }
@@ -260,6 +293,7 @@ impl Account {
             let _ = this.update(cx, |this, cx| match answer {
                 Ok((name, token)) if confirm => {
                     this.held = Some(token);
+                    this.arm_timeout(cx);
                     this.set(Phase::Confirm { name }, None, cx);
                 }
                 Ok((name, token)) => this.save(token, name, cx),
@@ -284,6 +318,7 @@ impl Account {
             return;
         };
         let name = name.clone();
+        self.timeout = None;
         self.save(token, name, cx);
     }
 
@@ -295,10 +330,10 @@ impl Account {
         self.task = Some(cx.spawn(async move |this, cx| {
             let stored = reply.recv().await;
             let _ = this.update(cx, |this, cx| match stored {
-                Ok(status) => {
+                Ok(stored) => {
+                    remember_sign_out(false, cx);
                     services.read(cx).sync_now();
-                    let persistent = status == StoreStatus::Persistent;
-                    this.set(Phase::Done { name, persistent }, None, cx);
+                    this.set(Phase::Done { name, stored }, None, cx);
                 }
                 Err(_) => this.set(Phase::Idle, Some(Problem::Unavailable), cx),
             });
@@ -309,6 +344,9 @@ impl Account {
     /// Removes the token from the secret store and ends the session.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.reset();
+        // Noted before the attempt: if the store cannot remove the token,
+        // the next start must not load it.
+        remember_sign_out(true, cx);
         let Some(reply) = self.services.read(cx).sign_out() else {
             return self.set(Phase::Idle, Some(Problem::Unavailable), cx);
         };
@@ -316,7 +354,10 @@ impl Account {
             let removed = reply.recv().await;
             let _ = this.update(cx, |this, cx| {
                 let problem = match removed {
-                    Ok(Ok(())) => None,
+                    Ok(Ok(())) => {
+                        remember_sign_out(false, cx);
+                        None
+                    }
                     Ok(Err(_)) => Some(Problem::SignOutIncomplete),
                     Err(_) => Some(Problem::Unavailable),
                 };
@@ -330,6 +371,14 @@ impl Account {
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.problem = None;
         cx.notify();
+    }
+}
+
+/// Notes in the settings, which never hold the token, that a sign-out is
+/// not finished. Does nothing without the settings global (some tests).
+fn remember_sign_out(pending: bool, cx: &mut App) {
+    if cx.try_global::<Prefs>().is_some() && Prefs::settings(cx).tracker.signed_out != pending {
+        Prefs::record(cx, |s| s.tracker.signed_out = pending);
     }
 }
 

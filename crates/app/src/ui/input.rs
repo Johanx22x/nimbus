@@ -12,6 +12,8 @@ use gpui::{
     KeyDownEvent, ParentElement, Render, SharedString, Styled, Window, div,
 };
 
+use zeroize::{Zeroize as _, Zeroizing};
+
 use crate::theme::Theme;
 
 /// What the field reports.
@@ -27,7 +29,7 @@ pub enum FieldEvent {
 
 /// The field.
 pub struct TextField {
-    text: String,
+    text: Zeroizing<String>,
     placeholder: SharedString,
     max_chars: usize,
     masked: bool,
@@ -46,7 +48,7 @@ impl TextField {
     /// An empty field that takes up to `max_chars` characters.
     pub fn new(placeholder: SharedString, max_chars: usize, cx: &mut Context<Self>) -> Self {
         Self {
-            text: String::new(),
+            text: Zeroizing::new(String::new()),
             placeholder,
             max_chars,
             masked: false,
@@ -54,11 +56,20 @@ impl TextField {
         }
     }
 
-    /// Shows dots instead of the text, for secrets.
+    /// Shows dots instead of the text, for secrets. The room for the
+    /// longest text is reserved up front, so typing never moves it and
+    /// leaves no copy behind; every copy it makes is wiped.
     #[must_use]
     pub fn masked(mut self) -> Self {
         self.masked = true;
+        self.text.reserve(self.max_chars.saturating_mul(4));
         self
+    }
+
+    /// Bytes reserved for the text, for tests.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.text.capacity()
     }
 
     /// What the field draws: the placeholder, the text, or dots.
@@ -69,14 +80,16 @@ impl TextField {
         } else if self.masked {
             SharedString::from("•".repeat(self.text.chars().count().min(32)))
         } else {
-            SharedString::from(self.text.clone())
+            SharedString::from(self.text.as_str().to_owned())
         }
     }
 
     /// Empties the field, wiping the old text from memory.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if !self.text.is_empty() {
-            zeroize::Zeroize::zeroize(&mut self.text);
+            // Wipes the whole buffer and keeps it, so the next text
+            // lands in the same, wiped place.
+            self.text.zeroize();
             cx.emit(FieldEvent::Changed);
             cx.notify();
         }
@@ -92,7 +105,8 @@ impl TextField {
     /// up to the limit.
     pub fn insert(&mut self, s: &str, cx: &mut Context<Self>) {
         let room = self.max_chars.saturating_sub(self.text.chars().count());
-        let clean: String = s.chars().filter(|c| !c.is_control()).take(room).collect();
+        let clean: Zeroizing<String> =
+            Zeroizing::new(s.chars().filter(|c| !c.is_control()).take(room).collect());
         if !clean.is_empty() {
             self.text.push_str(&clean);
             cx.emit(FieldEvent::Changed);
@@ -117,12 +131,13 @@ impl TextField {
                     .read_from_clipboard()
                     .as_ref()
                     .and_then(ClipboardItem::text)
+                    .map(Zeroizing::new)
                 {
                     self.insert(&text, cx);
                 }
             }
             _ if !m.control && !m.alt && !m.platform => {
-                if let Some(ch) = k.key_char.clone() {
+                if let Some(ch) = k.key_char.clone().map(Zeroizing::new) {
                     self.insert(&ch, cx);
                 }
             }
@@ -198,5 +213,23 @@ mod tests {
         });
         field.update(cx, super::TextField::clear);
         field.read_with(cx, |f, _| assert_eq!(f.text(), ""));
+    }
+
+    #[gpui::test]
+    fn a_masked_field_never_moves_its_text(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::shelf_dark("sans-serif".into())));
+        let (field, cx) =
+            cx.add_window_view(|_, cx| TextField::new("Code".into(), 64, cx).masked());
+        cx.update(|window, cx| window.focus(&field.read(cx).focus_handle(cx), cx));
+        let reserved = field.read_with(cx, |f, _| f.capacity());
+        assert!(reserved >= 64 * 4, "room for the longest text: {reserved}");
+        // Multi-byte characters, past the limit.
+        cx.simulate_input(&"é".repeat(100));
+        field.read_with(cx, |f, _| {
+            assert_eq!(f.text().chars().count(), 64);
+            assert_eq!(f.capacity(), reserved, "no reallocation, so no stray copy");
+        });
+        field.update(cx, super::TextField::clear);
+        field.read_with(cx, |f, _| assert_eq!(f.capacity(), reserved));
     }
 }

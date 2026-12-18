@@ -228,6 +228,7 @@ login-saving = Guardando tu sesión…
 login-signing-out = Cerrando sesión…
 login-signed-in = Sesión iniciada como { $name }
 login-memory-only = No hay un llavero del sistema disponible, así que esta sesión dura hasta que cierres la aplicación.
+login-not-saved = No se guardó; puede que al volver a abrir se cargue una sesión anterior.
 login-sign-out = Cerrar sesión
 login-error-unavailable = No se puede iniciar sesión: no se pudo abrir la base de datos de la biblioteca o el tracker.
 login-error-no-client = Esta versión no puede iniciar sesión de esta forma.

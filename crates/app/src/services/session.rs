@@ -214,6 +214,8 @@ pub(crate) struct FakeSecretsState {
     pub memory_only: bool,
     /// Deletes fail, as with a locked keyring.
     pub fail_delete: bool,
+    /// Saves land in memory only because the keyring stayed locked.
+    pub locked: bool,
 }
 
 #[cfg(test)]
@@ -235,7 +237,9 @@ impl TokenSource for FakeSecrets {
         let mut s = self.state();
         s.token = Some(token.clone());
         s.saves += 1;
-        if s.memory_only {
+        if s.locked {
+            StoreStatus::MemoryOnly(Unavailable::Locked)
+        } else if s.memory_only {
             StoreStatus::MemoryOnly(Unavailable::NoService)
         } else {
             StoreStatus::Persistent

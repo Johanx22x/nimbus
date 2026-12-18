@@ -48,6 +48,7 @@ pub struct AppRoot {
     work: Entity<WorkView>,
     reader: Entity<ReaderView>,
     login: Entity<LoginView>,
+    account: Entity<Account>,
     settings: Entity<SettingsView>,
     first_run: Entity<FirstRunView>,
     inbox: Entity<LinkInbox>,
@@ -68,12 +69,19 @@ impl AppRoot {
         let work = cx.new(|cx| WorkView::new(services.clone(), images, cx));
         let reader = cx.new(|_| ReaderView::new());
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
-        let login = cx.new(|cx| LoginView::new(account, services.clone(), cx));
+        let login = cx.new(|cx| LoginView::new(account.clone(), services.clone(), cx));
         let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
         let settings =
             cx.new(|cx| SettingsView::new(services.clone(), login.clone(), folders.clone(), cx));
-        let first_run =
-            cx.new(|cx| FirstRunView::new(services.clone(), folders, login.clone(), cx));
+        let first_run = cx.new(|cx| {
+            FirstRunView::new(
+                services.clone(),
+                account.clone(),
+                folders,
+                login.clone(),
+                cx,
+            )
+        });
         cx.subscribe_in(&first_run, window, |this, _, _: &Finished, window, cx| {
             this.history = History::default();
             window.focus(&this.focus, cx);
@@ -129,6 +137,7 @@ impl AppRoot {
             work,
             reader,
             login,
+            account,
             settings,
             first_run,
             inbox,
@@ -141,6 +150,12 @@ impl AppRoot {
     #[must_use]
     pub fn history(&self) -> &History {
         &self.history
+    }
+
+    /// The sign-in flow, for tests.
+    #[must_use]
+    pub fn account(&self) -> &Entity<Account> {
+        &self.account
     }
 
     /// The open dialog, for tests.
@@ -617,6 +632,7 @@ mod tests {
             pending,
             refused: 0,
             last_error: None,
+            sign_out_pending: false,
         })
     }
 
@@ -653,6 +669,7 @@ mod tests {
                 pending: 0,
                 refused: 2,
                 last_error: None,
+                sign_out_pending: false,
             };
             s.apply(Event::Status(refused), cx);
         });
@@ -796,6 +813,7 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: std::time::Duration::from_millis(50),
+            signed_out: false,
         };
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
         let mut worker = None;
@@ -869,6 +887,7 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: std::time::Duration::ZERO,
+            signed_out: false,
         };
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
         let mut worker = None;
@@ -892,5 +911,154 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(fake.writes(), Vec::<FakeWrite>::new());
         assert!(!f.backups.exists());
+    }
+
+    /// Services over the fixture, with a fake secret store, run inline.
+    fn signed_out_services(
+        cx: &mut TestAppContext,
+    ) -> (
+        crate::services::sync::tests::Fixture,
+        crate::services::session::FakeSecrets,
+        Entity<Services>,
+        crate::services::worker::Inline,
+    ) {
+        let f = crate::services::sync::tests::fixture();
+        let secrets = crate::services::session::FakeSecrets::default();
+        let config = crate::services::Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(secrets.clone()),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: std::time::Duration::ZERO,
+            signed_out: false,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        (f, secrets, services, worker)
+    }
+
+    fn open_link(root: &Entity<AppRoot>, uri: &str, cx: &mut gpui::VisualTestContext) {
+        let uri = AppUri::parse(uri).unwrap();
+        cx.update(|window, cx| {
+            root.update(cx, |root, cx| {
+                root.handle_instance_event(
+                    InstanceEvent::Open {
+                        uris: vec![uri],
+                        rejected: Vec::new(),
+                        activation_token: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    fn redirect(state: &str) -> String {
+        format!(
+            "{}://auth#access_token=fictional-session-token-0042&state={state}",
+            product::URI_SCHEME
+        )
+    }
+
+    #[gpui::test]
+    fn a_replayed_link_signs_nothing_in_and_an_expired_session_offers_connect(
+        cx: &mut TestAppContext,
+    ) {
+        init(cx);
+        let (f, secrets, services, mut worker) = signed_out_services(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        root.update(cx, |root, cx| root.navigate(Route::Login, cx));
+        cx.run_until_parked();
+        let connect = cx.debug_bounds("login-connect").expect("connect is drawn");
+        cx.simulate_click(connect.center(), gpui::Modifiers::none());
+        let url = cx.opened_url().unwrap();
+        let state = url.rsplit_once("state=").unwrap().1.to_owned();
+
+        open_link(&root, &redirect(&state), cx);
+        worker.pump();
+        cx.run_until_parked();
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("login-sign-out").is_some(), "signed in");
+        assert_eq!(secrets.state().saves, 1);
+
+        // The same link again, as a browser might replay it.
+        open_link(&root, &redirect(&state), cx);
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(secrets.state().saves, 1, "nothing was kept again");
+        assert_eq!(
+            root.read_with(cx, |r, cx| r.account().read(cx).problem().cloned()),
+            Some(crate::account::Problem::NotPending)
+        );
+        assert!(
+            cx.debug_bounds("login-sign-out").is_some(),
+            "still signed in"
+        );
+
+        // The tracker stops taking the token: the panel follows.
+        f.fake.fail_next(tracker::Error::Unauthorized);
+        services.read_with(cx, |s, _| s.sync_now());
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("login-sign-out").is_none());
+        assert!(cx.debug_bounds("login-connect").is_some());
+    }
+
+    #[gpui::test]
+    fn the_first_runs_tracker_step_starts_clean_and_back_cancels_the_sign_in(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{account::Phase, settings::FirstRunStep};
+        init(cx);
+        cx.update(|cx| Prefs::update(cx, |s| s.first_run = Some(FirstRunStep::Folders)));
+        let (_f, secrets, services, mut worker) = signed_out_services(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        cx.run_until_parked();
+        let account = root.read_with(cx, |r, _| r.account().clone());
+        // A stray link on the folders step leaves a problem behind.
+        open_link(&root, &redirect("stray"), cx);
+        assert!(account.read_with(cx, |a, _| a.problem().is_some()));
+
+        let next = cx.debug_bounds("first-run-next").unwrap();
+        cx.simulate_click(next.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(account.read_with(cx, |a, _| a.problem().cloned()), None);
+
+        let connect = cx.debug_bounds("login-connect").unwrap();
+        cx.simulate_click(connect.center(), gpui::Modifiers::none());
+        let url = cx.opened_url().unwrap();
+        let state = url.rsplit_once("state=").unwrap().1.to_owned();
+        let back = cx.debug_bounds("first-run-back").unwrap();
+        cx.simulate_click(back.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(account.read_with(cx, |a, _| a.phase().clone()), Phase::Idle);
+        open_link(&root, &redirect(&state), cx);
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(
+            secrets.state().saves,
+            0,
+            "the abandoned sign-in cannot finish"
+        );
     }
 }

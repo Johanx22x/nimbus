@@ -11,7 +11,11 @@ use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
     Window, div, prelude::FluentBuilder as _,
 };
-use tracker::{LoginFlow, login::MAX_URI_LEN};
+use tracker::{
+    LoginFlow,
+    login::MAX_URI_LEN,
+    secret::{StoreStatus, Unavailable},
+};
 
 use super::{
     ghost_button,
@@ -30,6 +34,7 @@ pub struct LoginView {
     account: Entity<Account>,
     services: Entity<Services>,
     field: Entity<TextField>,
+    last_phase: Phase,
 }
 
 impl LoginView {
@@ -39,13 +44,25 @@ impl LoginView {
         services: Entity<Services>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&account, |_, _, cx| cx.notify()).detach();
+        cx.observe(&account, |this: &mut Self, account, cx| {
+            // Whatever the sign-in did, a pasted code is not kept around.
+            let phase = account.read(cx).phase().clone();
+            if phase != this.last_phase {
+                this.field.update(cx, TextField::clear);
+                this.last_phase = phase;
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         let field =
             cx.new(|cx| TextField::new(cx.t("login-paste-placeholder"), MAX_URI_LEN, cx).masked());
         cx.subscribe(&field, |this, _, event, cx| match event {
             FieldEvent::Submit => this.submit(cx),
-            FieldEvent::Cancel => this.account.update(cx, Account::cancel),
+            FieldEvent::Cancel => {
+                this.field.update(cx, TextField::clear);
+                this.account.update(cx, Account::cancel);
+            }
             FieldEvent::Changed => {}
         })
         .detach();
@@ -53,6 +70,7 @@ impl LoginView {
             account,
             services,
             field,
+            last_phase: Phase::Idle,
         }
     }
 
@@ -151,7 +169,12 @@ impl LoginView {
             )
     }
 
-    fn signed_in(&self, name: &str, persistent: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn signed_in(
+        &self,
+        name: &str,
+        note: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = Theme::get(cx);
         let account = self.account.clone();
         let mut args = FluentArgs::new();
@@ -165,8 +188,12 @@ impl LoginView {
                     .text_color(theme.colors.text)
                     .child(cx.t_args("login-signed-in", &args)),
             )
-            .when(!persistent, |d| {
-                d.child(muted(cx.t("login-memory-only"), cx))
+            .when_some(note, |d, note| {
+                d.child(
+                    div()
+                        .debug_selector(|| "login-store-note".into())
+                        .child(muted(cx.t(note), cx)),
+                )
             })
             .child(div().flex().child(ghost_button(
                 "login-sign-out",
@@ -218,16 +245,16 @@ impl LoginView {
                     .into_any_element()
             }
             Phase::Idle | Phase::Done { .. } => {
-                let persistent = !matches!(
-                    phase,
-                    Phase::Done {
-                        persistent: false,
-                        ..
-                    }
-                );
+                let note = match &phase {
+                    Phase::Done { stored, .. } => store_note(stored),
+                    _ => None,
+                };
+                // The session decides; a finished sign-in only fills in
+                // the name until its first pass has run.
                 match (session, phase) {
-                    (SessionState::SignedIn { name }, _) | (_, Phase::Done { name, .. }) => {
-                        self.signed_in(&name, persistent, cx).into_any_element()
+                    (SessionState::SignedIn { name }, _)
+                    | (SessionState::Unknown, Phase::Done { name, .. }) => {
+                        self.signed_in(&name, note, cx).into_any_element()
                     }
                     (SessionState::Unverified, _) => {
                         let theme = Theme::get(cx);
@@ -264,6 +291,20 @@ impl LoginView {
                     }
                 }
             }
+        }
+    }
+}
+
+/// What to say about where a new token went: nothing when it is in the
+/// secret store.
+fn store_note(stored: &StoreStatus) -> Option<&'static str> {
+    match stored {
+        StoreStatus::Persistent => None,
+        StoreStatus::MemoryOnly(Unavailable::NoService) => Some("login-memory-only"),
+        // The store is there but refused: an older token may still be in
+        // it, and would load at the next start.
+        StoreStatus::MemoryOnly(Unavailable::Locked | Unavailable::Failed(_)) => {
+            Some("login-not-saved")
         }
     }
 }
@@ -306,3 +347,27 @@ impl Render for LoginView {
 }
 
 use gpui::InteractiveElement as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_save_is_told_apart_from_no_store() {
+        assert_eq!(store_note(&StoreStatus::Persistent), None);
+        assert_eq!(
+            store_note(&StoreStatus::MemoryOnly(Unavailable::NoService)),
+            Some("login-memory-only")
+        );
+        assert_eq!(
+            store_note(&StoreStatus::MemoryOnly(Unavailable::Locked)),
+            Some("login-not-saved")
+        );
+        assert_eq!(
+            store_note(&StoreStatus::MemoryOnly(Unavailable::Failed(
+                "broken".into()
+            ))),
+            Some("login-not-saved")
+        );
+    }
+}

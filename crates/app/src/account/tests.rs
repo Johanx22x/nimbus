@@ -34,8 +34,18 @@ struct Harness {
 }
 
 fn harness(cx: &mut TestAppContext) -> Harness {
-    let f = fixture();
-    let secrets = FakeSecrets::default();
+    cx.update(|cx| {
+        if cx.try_global::<Prefs>().is_none() {
+            cx.set_global(Prefs::new(crate::settings::SettingsStore::memory()));
+        }
+    });
+    restart(fixture(), FakeSecrets::default(), cx)
+}
+
+/// Starts the services over `f` and `secrets`, as an app start does: the
+/// sign-out note comes from the settings.
+fn restart(f: Fixture, secrets: FakeSecrets, cx: &mut TestAppContext) -> Harness {
+    let signed_out = cx.update(|cx| Prefs::settings(cx).tracker.signed_out);
     let config = Config {
         store: Some(f.store.clone()),
         tracker: Some(f.fake.clone()),
@@ -43,6 +53,7 @@ fn harness(cx: &mut TestAppContext) -> Harness {
         folders: Vec::new(),
         backup_dir: f.backups.clone(),
         debounce: Duration::ZERO,
+        signed_out,
     };
     let mut worker = None;
     let services = cx.new(|cx| {
@@ -131,7 +142,7 @@ fn the_link_with_the_login_state_signs_in_and_syncs(cx: &mut TestAppContext) {
         phase(&h, cx),
         Phase::Done {
             name: "example-reader".into(),
-            persistent: true
+            stored: StoreStatus::Persistent,
         }
     );
     assert_eq!(
@@ -311,7 +322,7 @@ fn without_a_secret_service_the_user_is_told(cx: &mut TestAppContext) {
     assert!(matches!(
         phase(&h, cx),
         Phase::Done {
-            persistent: false,
+            stored: StoreStatus::MemoryOnly(_),
             ..
         }
     ));
@@ -366,4 +377,182 @@ fn without_a_tracker_sign_in_is_unavailable(cx: &mut TestAppContext) {
         assert_eq!(a.phase(), &Phase::Idle);
         assert_eq!(a.problem(), Some(&Problem::Unavailable));
     });
+}
+
+fn signed_out_noted(cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| Prefs::settings(cx).tracker.signed_out)
+}
+
+fn signed_in(h: &mut Harness, cx: &mut TestAppContext) {
+    let state = connect(h, LoginFlow::Redirect, cx);
+    deliver(h, &link(&state), cx);
+    settle(h, cx);
+    assert!(matches!(
+        h.services.read_with(cx, |s, _| s.status().session.clone()),
+        SessionState::SignedIn { .. }
+    ));
+}
+
+#[gpui::test]
+fn a_restart_after_a_failed_sign_out_stays_signed_out_until_the_token_is_gone(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx);
+    signed_in(&mut h, cx);
+    h.secrets.state().fail_delete = true;
+    h.account.update(cx, Account::sign_out);
+    settle(&mut h, cx);
+    assert!(h.secrets.state().token.is_some(), "the store kept it");
+    assert!(signed_out_noted(cx), "the settings note it");
+
+    // The next start: the token is still stored, and must not load.
+    let Harness { f, secrets, .. } = h;
+    let deletes = secrets.state().deletes;
+    let mut h = restart(f, secrets, cx);
+    assert_eq!(
+        h.services.read_with(cx, |s, _| s.status().session.clone()),
+        SessionState::SignedOut
+    );
+    assert!(
+        h.secrets.state().deletes > deletes,
+        "the removal was retried"
+    );
+    assert!(signed_out_noted(cx), "still not removed: still noted");
+
+    // The keyring works again: the next pass removes it and the note goes.
+    h.secrets.state().fail_delete = false;
+    h.worker.pass();
+    cx.run_until_parked();
+    assert!(h.secrets.state().token.is_none());
+    assert!(!signed_out_noted(cx));
+    assert_eq!(
+        h.services.read_with(cx, |s, _| s.status().session.clone()),
+        SessionState::SignedOut
+    );
+}
+
+#[gpui::test]
+fn a_new_sign_in_clears_the_sign_out_note(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    signed_in(&mut h, cx);
+    h.secrets.state().fail_delete = true;
+    h.account.update(cx, Account::sign_out);
+    settle(&mut h, cx);
+    assert!(signed_out_noted(cx));
+    signed_in(&mut h, cx);
+    assert!(!signed_out_noted(cx));
+}
+
+#[gpui::test]
+fn cancel_or_sign_out_while_checking_keeps_nothing(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    connect(&h, LoginFlow::Pin, cx);
+    h.account.update(cx, |a, cx| a.paste(TOKEN, cx));
+    assert_eq!(phase(&h, cx), Phase::Checking);
+    h.account.update(cx, Account::cancel);
+    settle(&mut h, cx);
+    assert_eq!(phase(&h, cx), Phase::Idle, "the answer was dropped");
+
+    let state = connect(&h, LoginFlow::Redirect, cx);
+    h.account
+        .update(cx, |a, cx| a.receive_link(&link(&state), cx));
+    assert_eq!(phase(&h, cx), Phase::Checking);
+    h.account.update(cx, Account::sign_out);
+    settle(&mut h, cx);
+    assert_eq!(phase(&h, cx), Phase::Idle);
+    assert_eq!(h.secrets.state().saves, 0, "the checked token was not kept");
+    assert_eq!(
+        h.services.read_with(cx, |s, _| s.status().session.clone()),
+        SessionState::SignedOut
+    );
+}
+
+#[gpui::test]
+fn a_finished_sign_in_gives_way_when_the_session_expires(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    signed_in(&mut h, cx);
+    assert!(matches!(phase(&h, cx), Phase::Done { .. }));
+    // The tracker stops taking the token.
+    h.f.fake.fail_next(Error::Unauthorized);
+    h.services.read_with(cx, |s, _| s.sync_now());
+    settle(&mut h, cx);
+    assert_eq!(
+        h.services.read_with(cx, |s, _| s.status().session.clone()),
+        SessionState::Expired
+    );
+    assert_eq!(phase(&h, cx), Phase::Idle);
+}
+
+#[gpui::test]
+fn a_locked_keyring_is_reported_as_not_saved(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.secrets.state().locked = true;
+    let state = connect(&h, LoginFlow::Redirect, cx);
+    deliver(&h, &link(&state), cx);
+    settle(&mut h, cx);
+    assert!(matches!(
+        phase(&h, cx),
+        Phase::Done {
+            stored: StoreStatus::MemoryOnly(tracker::secret::Unavailable::Locked),
+            ..
+        }
+    ));
+}
+
+#[gpui::test]
+fn a_code_waiting_for_confirmation_times_out(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    connect(&h, LoginFlow::Pin, cx);
+    h.account.update(cx, |a, cx| a.paste(TOKEN, cx));
+    settle(&mut h, cx);
+    assert!(matches!(phase(&h, cx), Phase::Confirm { .. }));
+    cx.executor()
+        .advance_clock(LOGIN_TTL + Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(phase(&h, cx), Phase::Idle);
+    assert_eq!(problem(&h, cx), Some(Problem::TimedOut));
+    assert!(
+        h.account.read_with(cx, |a, _| a.held.is_none()),
+        "the code is gone"
+    );
+    h.account.update(cx, Account::confirm);
+    settle(&mut h, cx);
+    assert_eq!(h.secrets.state().saves, 0);
+}
+
+#[gpui::test]
+fn abandon_cancels_only_a_sign_in_in_progress(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    connect(&h, LoginFlow::Redirect, cx);
+    h.account.update(cx, Account::abandon);
+    assert_eq!(phase(&h, cx), Phase::Idle);
+    signed_in(&mut h, cx);
+    h.account.update(cx, Account::abandon);
+    assert!(matches!(phase(&h, cx), Phase::Done { .. }));
+}
+
+#[gpui::test]
+fn the_paste_field_is_wiped_when_the_sign_in_moves_on(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    cx.update(|cx| {
+        cx.set_global(crate::i18n::I18n::new("en"));
+        cx.set_global(crate::theme::Theme::shelf_dark("sans-serif".into()));
+    });
+    let (account, services) = (h.account.clone(), h.services.clone());
+    let view = cx.new(|cx| crate::ui::login::LoginView::new(account, services, cx));
+    let field = view.read_with(cx, |v, _| v.field().clone());
+    let typed = |cx: &mut TestAppContext| field.read_with(cx, |f, _| f.text().to_owned());
+
+    connect(&h, LoginFlow::Pin, cx);
+    field.update(cx, |f, cx| f.insert("half-typed-code", cx));
+    h.account.update(cx, Account::cancel);
+    cx.run_until_parked();
+    assert_eq!(typed(cx), "", "cancelled");
+
+    connect(&h, LoginFlow::Pin, cx);
+    field.update(cx, |f, cx| f.insert("half-typed-code", cx));
+    cx.executor()
+        .advance_clock(LOGIN_TTL + Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(typed(cx), "", "timed out");
 }

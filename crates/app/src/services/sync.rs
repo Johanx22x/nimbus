@@ -83,6 +83,10 @@ pub struct SyncStatus {
     pub refused: usize,
     /// The last pass's error, for logs and the settings screen.
     pub last_error: Option<String>,
+    /// The user signed out, but the secret store could not remove the
+    /// token yet. Until it can, no token is loaded, and the app keeps a
+    /// note of it in its settings so a restart does not sign back in.
+    pub sign_out_pending: bool,
 }
 
 impl SyncStatus {
@@ -178,6 +182,9 @@ pub struct Engine {
     /// The user signed out: no token is loaded until the next sign-in,
     /// even if the store could not remove the old one.
     signed_out: bool,
+    /// A sign-out whose token the store has not removed yet: retried at
+    /// every pass until it works.
+    delete_pending: bool,
     /// The last token the tracker refused: not sent again until another
     /// is stored or the user asks for a sync.
     refused: Option<TokenDigest>,
@@ -294,6 +301,7 @@ impl Engine {
             session: None,
             state: SessionState::Unknown,
             signed_out: false,
+            delete_pending: false,
             refused: None,
             backup_dir,
             remote: RemoteSnapshot::default(),
@@ -329,6 +337,7 @@ impl Engine {
     pub fn sign_in(&mut self, token: &AccessToken) -> StoreStatus {
         let status = self.tokens.save(token);
         self.signed_out = false;
+        self.delete_pending = false;
         self.reset_session();
         status
     }
@@ -342,9 +351,20 @@ impl Engine {
     pub fn sign_out(&mut self) -> Result<(), StoreError> {
         let removed = self.tokens.delete();
         self.signed_out = true;
+        self.delete_pending = removed.is_err();
         self.session = None;
         self.state = SessionState::SignedOut;
         removed
+    }
+
+    /// Starts signed out, from a sign-out in an earlier run whose token
+    /// the store may still hold: nothing is loaded, and the removal is
+    /// retried at the first pass.
+    #[must_use]
+    pub fn after_failed_sign_out(mut self) -> Self {
+        self.signed_out = true;
+        self.delete_pending = true;
+        self
     }
 
     /// The sync state as it stands, without a pass.
@@ -370,6 +390,7 @@ impl Engine {
             pending,
             refused,
             last_error,
+            sign_out_pending: self.delete_pending,
         }
     }
 
@@ -403,6 +424,9 @@ impl Engine {
             return Err(Box::new(self.signed_out_report(None, None)));
         }
         if self.signed_out {
+            if self.delete_pending && self.tokens.delete().is_ok() {
+                self.delete_pending = false;
+            }
             self.state = SessionState::SignedOut;
             return Err(Box::new(self.signed_out_report(None, None)));
         }

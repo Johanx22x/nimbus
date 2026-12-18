@@ -498,6 +498,7 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: std::time::Duration::ZERO,
+            signed_out: false,
         };
         let mut worker = None;
         let services = cx.new(|cx| {
