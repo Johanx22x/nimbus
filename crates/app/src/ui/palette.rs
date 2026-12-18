@@ -144,8 +144,11 @@ impl Palette {
         });
         let library = cx.subscribe(services, |this, services, changed, cx| {
             if *changed == Changed::Library {
+                // What is highlighted, read before the new index makes the
+                // old row indices point at other works.
+                let keep = this.selected_id();
                 this.index = index_of(services.read(cx));
-                this.refresh_local(cx);
+                this.rank_local(keep, cx);
             }
         });
         // The focus trap: whatever takes focus while the palette is open,
@@ -599,10 +602,23 @@ mod tests {
 
     /// A palette over eight works: with nothing typed, six recent works
     /// and six screens, more than its results area holds.
-    fn open(cx: &mut TestAppContext) -> (Entity<Palette>, &mut VisualTestContext) {
+    fn open(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Palette>, Entity<Services>, &mut VisualTestContext) {
         crate::ui::library::tests::init(cx);
         let services = cx.new(|_| Services::detached());
-        let entries = (1..=8)
+        services.update(cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(works(1..=8))), cx);
+        });
+        let s = services.clone();
+        let (palette, cx) = cx.add_window_view(|window, cx| Palette::new(&s, window, cx));
+        cx.run_until_parked();
+        (palette, services, cx)
+    }
+
+    /// A snapshot with works numbered `ids`.
+    fn works(ids: std::ops::RangeInclusive<u64>) -> RemoteSnapshot {
+        let entries = ids
             .map(|n| {
                 fake::entry(
                     RKind::Anime,
@@ -613,14 +629,10 @@ mod tests {
                 )
             })
             .collect();
-        let snapshot = RemoteSnapshot {
+        RemoteSnapshot {
             entries,
             ..RemoteSnapshot::default()
-        };
-        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snapshot)), cx));
-        let (palette, cx) = cx.add_window_view(|window, cx| Palette::new(&services, window, cx));
-        cx.run_until_parked();
-        (palette, cx)
+        }
     }
 
     fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
@@ -640,7 +652,7 @@ mod tests {
 
     #[gpui::test]
     fn arrow_keys_scroll_the_highlighted_row_into_view(cx: &mut TestAppContext) {
-        let (palette, cx) = open(cx);
+        let (palette, _, cx) = open(cx);
         let last = palette.read_with(cx, |p, _| p.rows().len() - 1);
         assert_eq!(last, 11);
         assert!(!shows(cx, "palette-row-11"), "the last row starts hidden");
@@ -665,7 +677,7 @@ mod tests {
 
     #[gpui::test]
     fn a_refresh_keeps_the_results_where_the_wheel_left_them(cx: &mut TestAppContext) {
-        let (palette, cx) = open(cx);
+        let (palette, _, cx) = open(cx);
         let scroll = palette.read_with(cx, |p, _| p.scroll.clone());
         let at = bounds(cx, "palette-results").center();
         crate::scroll::testing::assert_wheel_is_eased(cx, &scroll, at);
@@ -693,8 +705,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_refresh_that_drops_the_highlight_shows_the_new_one(cx: &mut TestAppContext) {
+        let (palette, services, cx) = open(cx);
+        let at = bounds(cx, "palette-results").center();
+        for _ in 0..12 {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -1.0)),
+                ..Default::default()
+            });
+        }
+        let later = std::time::Instant::now() + Duration::from_secs(5);
+        cx.update(|_, cx| cx.set_global(crate::scroll::ScrollClock::new(move || later)));
+        assert_eq!(palette.read_with(cx, |p, _| p.selected()), 0);
+        assert!(!shows(cx, "palette-row-0"), "the highlight is scrolled off");
+        // The highlighted work leaves the library: the highlight moves to
+        // the next one, and the results scroll to it.
+        let gone = palette.read_with(cx, |p, _| match p.rows()[0] {
+            Row::Library(ix) => p.item(ix).map(|i| i.title.clone()),
+            _ => None,
+        });
+        assert_eq!(gone.as_deref(), Some("Work 1"));
+        services.update(cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(works(2..=8))), cx);
+        });
+        assert_eq!(palette.read_with(cx, |p, _| p.selected()), 0);
+        bounds(cx, "palette-results");
+        assert!(shows(cx, "palette-row-0"), "the new highlight is shown");
+    }
+
+    #[gpui::test]
     fn the_wheel_scrolls_the_results_smoothly(cx: &mut TestAppContext) {
-        let (palette, cx) = open(cx);
+        let (palette, _, cx) = open(cx);
         let scroll = palette.read_with(cx, |p, _| p.scroll.clone());
         let at = bounds(cx, "palette-results").center();
         crate::scroll::testing::assert_wheel_is_eased(cx, &scroll, at);
