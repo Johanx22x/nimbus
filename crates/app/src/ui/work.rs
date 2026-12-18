@@ -108,12 +108,17 @@ pub fn rows_in_view(
             };
             out.push(range);
         }
-        let tallest = line.iter().copied().max().unwrap_or(0);
-        #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
-        let height = ROW_H * (tallest as f32 + 1.0);
-        top += height + gap;
+        top += line_height(line.iter().copied().max().unwrap_or(0)) + gap;
     }
     out
+}
+
+/// The height of a line of groups whose longest has `tallest` rows: its
+/// heading and its rows.
+fn line_height(tallest: usize) -> f32 {
+    #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+    let rows = tallest as f32;
+    ROW_H * (rows + 1.0)
 }
 
 /// Where a chapter or episode stands.
@@ -368,10 +373,7 @@ pub fn next_row_y(groups: &[Group], cols: usize, gap: f32) -> Option<f32> {
     let cols = cols.max(1);
     let mut top = 0.0;
     for line in groups.chunks(cols).take(g / cols) {
-        let tallest = line.iter().map(|g| g.rows.len()).max().unwrap_or(0);
-        #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
-        let height = ROW_H * (tallest as f32 + 1.0);
-        top += height + gap;
+        top += line_height(line.iter().map(|g| g.rows.len()).max().unwrap_or(0)) + gap;
     }
     #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
     let row = ROW_H * (j as f32 + 1.0);
