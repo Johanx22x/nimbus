@@ -52,11 +52,21 @@ pub enum Icon {
     ChevronDown,
     /// Sign in.
     SignIn,
+    /// Back, turn towards the left.
+    ChevronLeft,
+    /// Turn towards the right.
+    ChevronRight,
+    /// Dock beside the app.
+    Dock,
+    /// Shrink to a corner.
+    Mini,
+    /// Back to the full view.
+    Maximize,
 }
 
 impl Icon {
     /// Every icon, for the asset table and its tests.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 23] = [
         Self::Home,
         Self::Library,
         Self::Discover,
@@ -75,6 +85,11 @@ impl Icon {
         Self::ChevronUp,
         Self::ChevronDown,
         Self::SignIn,
+        Self::ChevronLeft,
+        Self::ChevronRight,
+        Self::Dock,
+        Self::Mini,
+        Self::Maximize,
     ];
 
     /// The asset path GPUI loads it from.
@@ -99,6 +114,11 @@ impl Icon {
             Self::ChevronUp => "icons/chevron-up.svg",
             Self::ChevronDown => "icons/chevron-down.svg",
             Self::SignIn => "icons/log-in.svg",
+            Self::ChevronLeft => "icons/chevron-left.svg",
+            Self::ChevronRight => "icons/chevron-right.svg",
+            Self::Dock => "icons/panel-right.svg",
+            Self::Mini => "icons/picture-in-picture-2.svg",
+            Self::Maximize => "icons/maximize.svg",
         }
     }
 
@@ -129,6 +149,11 @@ impl Icon {
             Self::ChevronUp => file!("chevron-up"),
             Self::ChevronDown => file!("chevron-down"),
             Self::SignIn => file!("log-in"),
+            Self::ChevronLeft => file!("chevron-left"),
+            Self::ChevronRight => file!("chevron-right"),
+            Self::Dock => file!("panel-right"),
+            Self::Mini => file!("picture-in-picture-2"),
+            Self::Maximize => file!("maximize"),
         }
     }
 }
@@ -143,6 +168,33 @@ pub fn icon(icon: Icon, size: f32, color: impl Into<gpui::Hsla>) -> Svg {
         .size(px(size))
         .flex_none()
         .text_color(color)
+}
+
+/// A square icon button, `size` pixels a side, with `label` as its
+/// tooltip: the prototype's `.ib`, no fill until hovered. Add `on_click`.
+pub fn icon_button(
+    id: impl Into<gpui::ElementId>,
+    glyph: Icon,
+    label: SharedString,
+    size: f32,
+    cx: &gpui::App,
+) -> gpui::Stateful<gpui::Div> {
+    use gpui::{InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _};
+    let theme = crate::theme::Theme::get(cx);
+    let c = theme.colors;
+    let el = gpui::div()
+        .id(id.into())
+        .size(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme.radii.lg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(c.surface_raised))
+        .active(move |s| s.bg(c.border_strong))
+        .tooltip(super::activity::tooltip(label));
+    super::focusable(el, theme).child(icon(glyph, (size * 0.45).round().max(15.0), c.text))
 }
 
 /// The app's built-in assets: the icons. Hand it to
