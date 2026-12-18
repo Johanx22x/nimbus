@@ -121,7 +121,8 @@ CREATE TABLE tracker_state (
 ///
 /// - `tracker_state.owner` is the account the links and queued changes
 ///   belong to; `owner_since` is when it took over from another account,
-///   `NULL` for the first account on the device.
+///   `NULL` for the first account on the device; `adopted_by` is that
+///   first account, which reading done before any account belongs to.
 /// - `outbox.owner` is the account a change was queued for: a change is
 ///   only ever sent to that account. Rows from before this version have
 ///   no owner, and the first account to open a session adopts them, as
@@ -132,6 +133,7 @@ CREATE TABLE tracker_state (
 const V3: &str = r"
 ALTER TABLE tracker_state ADD COLUMN owner TEXT CHECK (length(owner) BETWEEN 1 AND 128);
 ALTER TABLE tracker_state ADD COLUMN owner_since INTEGER;
+ALTER TABLE tracker_state ADD COLUMN adopted_by TEXT CHECK (length(adopted_by) BETWEEN 1 AND 128);
 ALTER TABLE outbox ADD COLUMN owner TEXT CHECK (length(owner) BETWEEN 1 AND 128);
 CREATE INDEX outbox_owner ON outbox (tracker, owner);
 ALTER TABLE chapter_progress ADD COLUMN completed_at INTEGER;

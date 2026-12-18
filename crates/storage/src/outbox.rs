@@ -23,7 +23,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::codec::to_u32;
 use crate::error::{Error, Result};
 use crate::store::Store;
-use crate::tracker::{owner_in, require_work};
+use crate::tracker::{adopter_in, owner_in, require_work};
 
 /// Entries of the account that owns the tracker's state now; `?1` is the
 /// tracker. Before any account, the entries nobody owns.
@@ -106,8 +106,8 @@ impl Store {
     /// [`Store::outbox_enqueue`] for an update worked out while `owner`
     /// owned the tracker's state. If another account took over meanwhile,
     /// the entry is held for `owner`, never handed to the new one. An
-    /// update worked out before any account signed in (`None`) goes to the
-    /// first account, as everything queued before it does.
+    /// update worked out before any account signed in (`None`) belongs to
+    /// the first account, as everything queued before it does.
     ///
     /// # Errors
     ///
@@ -252,11 +252,12 @@ pub(crate) fn tag_for(
     tracker: &TrackerKey,
     owner: Option<AccountId>,
 ) -> Result<Option<AccountId>> {
-    Ok(match (owner, owner_in(tx, tracker)?) {
+    Ok(match owner {
         // Worked out before any account: the first one adopts it, as it
-        // adopted everything else queued before it.
-        (None, Some(now)) if now.since.is_none() => Some(now.account),
-        (owner, _) => owner,
+        // adopted everything else queued before it, even when another
+        // account owns the state by the time it is written.
+        None => adopter_in(tx, tracker)?,
+        owner => owner,
     })
 }
 

@@ -547,12 +547,67 @@ fn an_update_worked_out_for_one_account_is_held_after_a_switch() {
         .unwrap();
     assert_eq!(pending(&f, &tracker), Vec::<u32>::new());
     assert_eq!(f.store.outbox_held(&tracker).unwrap(), 1);
-    // Worked out before any account signed in, after a switch: nobody's.
+    // Worked out before any account signed in, written after a switch:
+    // the first account's, as all reading before it is.
     f.store
         .outbox_enqueue_for(a, &tracker, None, update(8), at(8))
         .unwrap();
     assert_eq!(pending(&f, &tracker), Vec::<u32>::new());
-    assert_eq!(f.store.outbox_held(&tracker).unwrap(), 2);
+    assert_eq!(f.store.outbox_held(&tracker).unwrap(), 1, "merged with 9");
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(9))
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), [9], "sendable once it is back");
+}
+
+#[test]
+fn an_update_from_before_any_account_waits_for_the_first_one() {
+    let (f, a, _, tracker) = setup();
+    f.store
+        .outbox_enqueue_for(a, &tracker, None, update(4), at(7))
+        .unwrap();
+    f.store
+        .claim_tracker(&tracker, &account("2"), at(8))
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), [4], "adopted with the rest");
+}
+
+#[test]
+fn a_switch_comes_after_every_completion_stored_even_from_the_future() {
+    let (f, a, _, tracker) = setup();
+    let chapter = f.store.chapters(a).unwrap()[0].id;
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(5))
+        .unwrap();
+    // Read while the clock ran ahead.
+    f.store
+        .set_progress(
+            chapter,
+            domain::progress::ChapterProgress {
+                page: 1,
+                completed: true,
+                updated_at: at(1_000),
+            },
+        )
+        .unwrap();
+    f.store
+        .claim_tracker(&tracker, &account("2"), at(10))
+        .unwrap();
+    let since = f.store.tracker_owner(&tracker).unwrap().unwrap().since;
+    assert_eq!(since, Some(at(1_001)));
+    assert_eq!(
+        f.store.highest_completed_since(a, since.unwrap()).unwrap(),
+        None,
+        "the first account's reading is not the second's"
+    );
+    // Without a completion ahead of it, the switch is now.
+    f.store
+        .claim_tracker(&tracker, &account("3"), at(5_000))
+        .unwrap();
+    assert_eq!(
+        f.store.tracker_owner(&tracker).unwrap().unwrap().since,
+        Some(at(5_000))
+    );
 }
 
 #[test]
