@@ -3,4 +3,282 @@
 
 //! Tracker trait and its adapters: login, lists, metadata and progress sync.
 //!
-//! Empty until its milestone; see the roadmap in docs/process.md.
+//! - [`Tracker`] is what the app talks to; every adapter maps its API to
+//!   the types in [`model`]. Calls block: run them off the UI thread.
+//! - [`login`] holds the login flow pieces of ADR 0006, as functions; the
+//!   app owns the window, the URI scheme and the handoff.
+//! - [`secret`] keeps the token in the Secret Service, or in memory only
+//!   when there is none, and says which.
+//! - [`sync`] decides, without I/O, what to push and what to pull.
+//! - [`limiter`] paces requests by the server's rate-limit headers.
+//!
+//! Security baseline (docs/process.md): tokens live only in
+//! [`AccessToken`]; HTTP is HTTPS-only, never follows redirects, and has
+//! bounded bodies and timeouts.
+
+pub mod anilist;
+pub mod backup;
+pub mod editor;
+mod error;
+mod http;
+pub mod limiter;
+pub mod login;
+pub mod model;
+pub mod secret;
+pub mod sync;
+#[cfg(test)]
+mod test_server;
+pub mod token;
+
+pub use editor::{ListOp, PlannedMutation};
+pub use error::{Error, UnexpectedChange};
+pub use model::{
+    Capabilities, EntryDetails, EntryId, EntryUpdate, ListEntry, ListStatus, MAX_LIST_NAME, Media,
+    MediaKind, PartialDate, Progress, RemoteId, Score, Title, UserId, Viewer, same_list_name,
+    valid_list_name,
+};
+pub use token::AccessToken;
+
+/// Which registered client a login goes through (ADR 0006, fallback).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginFlow {
+    /// The client whose redirect is the app's URI scheme.
+    Redirect,
+    /// The client whose redirect is the tracker's PIN page, for the
+    /// copy-and-paste fallback.
+    Pin,
+}
+
+/// A list tracker. Each adapter implements this; the rest of the app never
+/// names a tracker.
+///
+/// Every call blocks until the response arrives, waiting for the rate
+/// limiter first. Run them on a background thread.
+pub trait Tracker: Send + Sync {
+    /// Stable machine id of the adapter, e.g. for the secret store entry.
+    fn id(&self) -> &'static str;
+
+    /// The tracker's name, for the UI.
+    fn display_name(&self) -> &'static str;
+
+    /// The URL to open in the browser to log in, carrying `state` from
+    /// [`login::PendingLogin::state`]. `None` when no client is configured
+    /// for `flow`.
+    fn authorize_url(&self, flow: LoginFlow, state: &str) -> Option<String>;
+
+    /// Who the token belongs to. Also the check a new token passes before
+    /// it is saved.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] when the token is not (or no longer) valid.
+    fn viewer(&self, token: &AccessToken) -> Result<Viewer, Error>;
+
+    /// The user's whole list of one kind.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn list(
+        &self,
+        token: &AccessToken,
+        user: UserId,
+        kind: MediaKind,
+    ) -> Result<Vec<ListEntry>, Error>;
+
+    /// One work's details.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] when there is no such work.
+    fn media(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+    ) -> Result<Media, Error>;
+
+    /// Works whose title matches `title`, best match first, for linking a
+    /// local work to a remote id.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an empty or overlong title; see [`Error`].
+    fn search(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        title: &str,
+    ) -> Result<Vec<Media>, Error>;
+
+    /// Changes progress and status of one entry, creating it if needed.
+    /// Returns the entry as the tracker now has it.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn update_entry(&self, token: &AccessToken, update: &EntryUpdate) -> Result<ListEntry, Error>;
+
+    /// What this adapter supports beyond the calls above. The calls below
+    /// return [`Error::Unsupported`] when their capability is off.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    /// One entry of the user's list, read fresh; `None` if the work is not
+    /// in the list.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn entry(
+        &self,
+        token: &AccessToken,
+        user: UserId,
+        kind: MediaKind,
+        media: RemoteId,
+    ) -> Result<Option<ListEntry>, Error>;
+
+    /// Removes a work from the user's list. `Ok(false)` if it was not
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without [`Capabilities::remove_entries`],
+    /// or when the entry holds something a backup cannot restore (the
+    /// adapter says what).
+    fn remove_entry(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        _kind: MediaKind,
+        _media: RemoteId,
+    ) -> Result<bool, Error> {
+        Err(Error::Unsupported("removing entries"))
+    }
+
+    /// The names of the user's own lists of one kind, read fresh.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without [`Capabilities::custom_lists`].
+    fn custom_lists(&self, _token: &AccessToken, _kind: MediaKind) -> Result<Vec<String>, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Creates a custom list. Returns the names as the tracker now has
+    /// them. Use [`editor::ListEditor`], which backs up first.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] for a name [`valid_list_name`] refuses.
+    /// - [`Error::Conflict`] when a list of that name exists, in any case.
+    /// - [`Error::NameAltered`] when the tracker stored another name.
+    /// - [`Error::UnexpectedChange`] when the write changed anything else.
+    fn create_custom_list(
+        &self,
+        _token: &AccessToken,
+        _kind: MediaKind,
+        _name: &str,
+    ) -> Result<Vec<String>, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Renames a custom list, keeping its entries. May take one request
+    /// per entry. Returns the names as the tracker now has them.
+    ///
+    /// Names are compared without regard to case, because the tracker's
+    /// case rules are not known: `to` may not match any other list in any
+    /// case, and a rename that changes only the case is refused.
+    ///
+    /// A rename that stopped on an error leaves both lists; call again
+    /// with `resume` set to finish it. Without `resume`, an existing `to`
+    /// is a collision, never a merge.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Conflict`] when a list named `to` (in any case) already
+    ///   exists and `resume` is not set, or when resuming finds only a
+    ///   list whose name differs from `to` in case.
+    /// - [`Error::Invalid`] when `to` is not a valid name, or the rename
+    ///   only changes case.
+    /// - [`Error::NotFound`] when neither name exists.
+    fn rename_custom_list(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        _kind: MediaKind,
+        _from: &str,
+        _to: &str,
+        _resume: bool,
+    ) -> Result<Vec<String>, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Deletes a custom list; its entries stay in the user's list.
+    /// `Ok(false)` if there was no such list.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Conflict`] when another list has the same name in
+    ///   another case.
+    /// - [`Error::UnexpectedChange`] when the delete changed anything but
+    ///   that list and the entries' membership of it.
+    fn delete_custom_list(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        _kind: MediaKind,
+        _name: &str,
+    ) -> Result<bool, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Sets the custom lists a work is in, replacing its earlier set. A
+    /// work not yet in the user's list is added as planned.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] for a name [`valid_list_name`] refuses, or two
+    ///   names that differ only in case.
+    /// - [`Error::NotFound`] for a name that is not one of the user's
+    ///   lists.
+    /// - [`Error::UnexpectedChange`] when the save changed anything else.
+    fn set_entry_lists(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        _kind: MediaKind,
+        _media: RemoteId,
+        _lists: &[String],
+    ) -> Result<ListEntry, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// The user's list settings as the tracker holds them, in the
+    /// adapter's own shape, for backups and for showing the user.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without [`Capabilities::custom_lists`].
+    fn list_settings(&self, _token: &AccessToken) -> Result<serde_json::Value, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Runs the reads and the planning of `op` and returns the exact
+    /// mutations it would send, with their variables, sending nothing.
+    /// The token is never part of the result.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `op` that are found before writing, e.g.
+    /// [`Error::Conflict`] or [`Error::Invalid`].
+    fn dry_run(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        _op: &ListOp,
+    ) -> Result<Vec<PlannedMutation>, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+}

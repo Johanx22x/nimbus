@@ -6,6 +6,13 @@
 
 [graph]
 all-features = true
+# Only the targets we ship (ADR 0006). rustls-platform-verifier pulls
+# webpki-root-certs (CDLA-Permissive-2.0) on other platforms only. Revisit
+# when another OS is added.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
 
 [advisories]
 # RustSec advisories: any unmaintained, unsound or vulnerable crate fails CI.

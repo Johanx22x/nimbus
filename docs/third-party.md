@@ -23,7 +23,6 @@ spike has proposed a change that the maintainer has not decided yet.
 | anitomy-ng | MPL-2.0 | Release-name parsing | planned (M2) |
 | rusqlite, libsqlite3-sys (bundled SQLite) | MIT; SQLite is public domain | Storage (`storage` crate) | in use (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
-| cynic | MPL-2.0 | GraphQL client | planned; under review: S4 proposes hand-written queries instead (docs/spikes/s4.md, decision G) |
 | image | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) | in use (`reader`, app) |
 | fast_image_resize | MIT OR Apache-2.0 | Downscaling pages | in use (`reader`) |
 | zip | MIT | CBZ and EPUB archives | in use (`reader`) |
@@ -31,16 +30,25 @@ spike has proposed a change that the maintainer has not decided yet.
 | quick-xml | MIT | Scanning EPUB page markup for images | in use (`reader`) |
 | thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`) |
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
-| keyring-core | MIT OR Apache-2.0 | Token storage | planned; under review: S4 proposes oo7 (decision D) |
-| oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak) | under review (S4, decision D) |
+| oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006 | in use (`tracker`) |
+| futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`) |
+| ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API | in use (`tracker`) |
+| rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`) |
+| aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`) |
+| rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`) |
+| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies | in use (`tracker`) |
+| form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
+| base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
+| getrandom | MIT OR Apache-2.0 | Login state from the OS random source | in use (`tracker`) |
+| zeroize | Apache-2.0 OR MIT | Wipes tokens and received login links from memory | in use (`tracker`, app) |
 | directories | MIT OR Apache-2.0 | XDG paths: the database (`storage` crate) and app settings | in use (M1) |
-| toml, serde | MIT OR Apache-2.0 | Config | in use (app settings) |
+| toml | MIT OR Apache-2.0 | Config | in use (app settings) |
+| serde | MIT OR Apache-2.0 | Serialisation | in use (`tracker`, app) |
 | tracing, tracing-subscriber | MIT | Logs | in use (app) |
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus and socket events to the UI thread | in use (app) |
 | rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`) | in use (app) |
-| zeroize | Apache-2.0 OR MIT | Wipes received login links from memory | in use (app) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
 Considered and left out: AVIF page decoding. The image crate decodes
@@ -63,6 +71,6 @@ The licences above were read from each project's published metadata on
 
 | Service | Terms | Use | Status |
 |---|---|---|---|
-| AniList | AniList API terms of use: free for non-commercial use; no hoarding or mass collection; no use within competing list or tracker services; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | planned (S4) |
+| AniList | AniList API terms of use: free for non-commercial use; no hoarding or mass collection; no use within competing list or tracker services; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | in use (`tracker`, M1) |
 
 Teno is not affiliated with or endorsed by any service listed here.
