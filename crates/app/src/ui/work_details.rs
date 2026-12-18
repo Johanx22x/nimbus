@@ -816,9 +816,9 @@ pub fn side_panel(
             px(180.0),
             cx,
         )),
-        // A failure is told in the sections, with the way to try again,
-        // once.
-        Load::Ready(_) | Load::Failed(_) => None,
+        // Told here, on every tab, with the way to try again.
+        Load::Failed(why) => Some(failed(Part::Facts, *why, cx)),
+        Load::Ready(_) => None,
     };
     div()
         .debug_selector(|| "work-side".into())
@@ -968,7 +968,8 @@ pub fn overview(m: &Main<'_>, cx: &mut Context<RemoteWorkView>) -> Vec<AnyElemen
                 ));
             }
         }
-        Load::Failed(why) => out.push(failed(Part::Facts, *why, cx)),
+        // The side panel says so, on every tab.
+        Load::Failed(_) => {}
         Load::Idle | Load::Loading => {
             let n = cover_cols(m.width);
             let w = card_w(m.width, n, px(COVER_GAP));

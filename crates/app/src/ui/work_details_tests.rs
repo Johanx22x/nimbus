@@ -538,9 +538,17 @@ fn a_section_that_fails_says_so_and_the_rest_stays(cx: &mut TestAppContext) {
     assert!(rig.has("work-failed-facts"));
     assert!(rig.has("work-character-0") && rig.has("work-staff-0"));
     assert!(rig.has("work-facts"), "the page's own facts still show");
+    let side = rig.bounds("work-side").expect("the side panel");
+    let failed = rig.bounds("work-failed-facts").expect("the failure");
+    assert!(side.contains(&failed.center()), "told in the side panel");
+    // On every tab.
+    rig.click("work-tab-staff");
+    assert!(rig.has("work-failed-facts") && rig.has("work-retry-facts"));
     rig.click("work-retry-facts");
     run(&mut rig);
-    assert!(!rig.has("work-failed-facts") && rig.has("work-related"));
+    assert!(!rig.has("work-failed-facts") && rig.has("work-tags"));
+    rig.click("work-tab-overview");
+    assert!(rig.has("work-related"));
 }
 
 #[gpui::test]
