@@ -68,7 +68,9 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
 - **Fuzzing**: release-name parser, feed parser, archive readers.
 - **Licences**: `cargo deny` clean; notices regenerated; register complete.
 - **Performance**: the budgets set in spike S1 hold (startup, idle memory,
-  scroll and page-turn frame times).
+  scroll and page-turn frame times). For M1 they are still to be measured
+  by hand by the maintainer, and the presentation-timing tooling is
+  deferred (docs/spikes/s1.md).
 - **Player contract**: every row passes, in milestones that ship the player.
 - **Designs**: built screens match the approved mock-ups.
 - **Findings**: each is fixed, or accepted in writing with a reason.
