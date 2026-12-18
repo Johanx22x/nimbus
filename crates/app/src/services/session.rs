@@ -225,6 +225,44 @@ impl SharedSession {
     }
 }
 
+/// Who is signed in, for the reading recorded now: the account the
+/// update it queues belongs to (ADR 0007). Set by the sync worker at
+/// sign-in, before the reply and before any pass, at sign-out, and when a
+/// session opens; read by the progress writes.
+#[derive(Clone, Default)]
+pub struct SignedInAccount(Arc<RwLock<Signed>>);
+
+/// What [`SignedInAccount`] knows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Signed {
+    /// This run has not opened a session or seen a sign-in yet, and no
+    /// sign-out is noted: the token kept is the one of the account on
+    /// record, which a sign-in claims at once.
+    #[default]
+    OnRecord,
+    /// Nobody is signed in: reading belongs to the first account on the
+    /// device (the adopter rule).
+    Nobody,
+    /// This account is signed in.
+    Account(domain::tracker::AccountId),
+}
+
+impl SignedInAccount {
+    /// Records who is signed in.
+    pub fn set(&self, signed: Signed) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = signed;
+    }
+
+    /// Who is signed in.
+    #[must_use]
+    pub fn get(&self) -> Signed {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// A secret store for tests: it keeps the token in memory, records what
 /// was saved and removed, and can be told to fail.
 #[cfg(test)]

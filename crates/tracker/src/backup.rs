@@ -874,6 +874,23 @@ mod tests {
     }
 
     #[test]
+    fn restoring_fewer_volumes_alone_is_lowering_too() {
+        let mut saved = record(1, ListStatus::Current, 5, &[], None);
+        saved.volumes = 1;
+        let mut now = saved.clone();
+        now.volumes = 3;
+        let steps = plan_restore(&snapshot(&[], vec![saved]), &snapshot(&[], vec![now]));
+        assert!(
+            steps.iter().any(|s| matches!(
+                s,
+                RestoreStep::LowerProgress { current, .. } if current.volumes == 3
+            )),
+            "{steps:?}"
+        );
+        assert!(!steps.iter().any(|s| matches!(s, RestoreStep::Entry(_))));
+    }
+
+    #[test]
     fn restore_keeps_entries_in_lists_made_after_the_backup() {
         let saved = snapshot(
             &["Shelf A"],

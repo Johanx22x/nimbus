@@ -206,41 +206,73 @@ pub fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// How long a launch waits for the writer lock: a copy that is quitting
+/// gives up its bus name before its lock, so a launch right then finds
+/// the lock still held for a moment.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The pause between tries for the writer lock.
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Takes the library's writer lock: one writer at a time. The instance
 /// check normally hands a second launch over; when it could not (no bus
 /// and no runtime directory, or a broken socket), the lock still keeps a
 /// second copy from writing the database. That copy stops and says why:
-/// the check found no instance to hand the request to. `Ok(None)` when
-/// the lock cannot be taken for another reason; the app then runs
-/// without the library database rather than write it unlocked.
+/// the check found no instance to hand the request to.
 fn writer_lock() -> Result<Option<storage::WriterLock>, ()> {
-    match storage::WriterLock::acquire_default() {
-        Ok(lock) => Ok(Some(lock)),
-        Err(err @ storage::Error::InUse { .. }) => {
-            tracing::error!("{err}");
-            eprintln!("{}: {err}", product::BINARY);
-            Err(())
-        }
-        Err(err) => {
-            tracing::error!("cannot take the library lock, the library is unavailable: {err}");
-            Ok(None)
+    lock_or_refuse(storage::WriterLock::acquire_default, LOCK_WAIT, LOCK_RETRY).map_err(|err| {
+        tracing::error!("{err}");
+        eprintln!("{}: {err}", product::BINARY);
+    })
+}
+
+/// Tries `acquire` while another copy holds the lock, for up to `wait`.
+/// `Err` with the last [`storage::Error::InUse`] when it is still held:
+/// this copy must not start. `Ok(None)` when the lock cannot be taken for
+/// another reason: the app then runs without the library database rather
+/// than write it unlocked.
+fn lock_or_refuse(
+    mut acquire: impl FnMut() -> storage::Result<storage::WriterLock>,
+    wait: std::time::Duration,
+    retry: std::time::Duration,
+) -> Result<Option<storage::WriterLock>, storage::Error> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match acquire() {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(err @ storage::Error::InUse { .. }) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(retry);
+            }
+            Err(err) => {
+                tracing::error!("cannot take the library lock, the library is unavailable: {err}");
+                return Ok(None);
+            }
         }
     }
+}
+
+/// Opens the library database with `open`, only for the holder of the
+/// writer lock.
+fn library_store(
+    locked: bool,
+    open: impl FnOnce() -> storage::Result<storage::Store>,
+) -> Option<storage::Store> {
+    if !locked {
+        return None;
+    }
+    open()
+        .inspect_err(|err| tracing::error!("the library database cannot be opened: {err}"))
+        .ok()
 }
 
 /// The real store, tracker adapter and keyring. The tracker is the one
 /// place the app picks an adapter; without a data directory for list
 /// backups there is no tracker, so no list edit can skip its backup.
 fn services_config(settings: &Settings, locked: bool) -> services::Config {
-    // Only the holder of the writer lock opens the database.
-    let store = match locked.then(storage::Store::open_default) {
-        Some(Ok(store)) => Some(store),
-        Some(Err(err)) => {
-            tracing::error!("the library database cannot be opened: {err}");
-            None
-        }
-        None => None,
-    };
+    let store = library_store(locked, storage::Store::open_default);
     let backup_dir = tracker::backup::default_dir();
     let tracker = backup_dir.as_ref().map(|_| tracker::default_client());
     services::Config {
@@ -370,6 +402,61 @@ fn geometry(bounds: WindowBounds) -> WindowGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_writer_lock_refuses_the_launch_after_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.sqlite3");
+        let held = storage::WriterLock::acquire(&db).unwrap();
+        let wait = std::time::Duration::from_millis(60);
+        let started = std::time::Instant::now();
+        let got = lock_or_refuse(
+            || storage::WriterLock::acquire(&db),
+            wait,
+            std::time::Duration::from_millis(5),
+        );
+        assert!(matches!(got, Err(storage::Error::InUse { .. })), "{got:?}");
+        assert!(started.elapsed() >= wait, "it waited first");
+        drop(held);
+    }
+
+    #[test]
+    fn a_writer_lock_let_go_while_waiting_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.sqlite3");
+        let held = storage::WriterLock::acquire(&db).unwrap();
+        let quitting = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(held);
+        });
+        let got = lock_or_refuse(
+            || storage::WriterLock::acquire(&db),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(5),
+        );
+        quitting.join().unwrap();
+        assert!(matches!(got, Ok(Some(_))), "{got:?}");
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_made_runs_without_the_library() {
+        let got = lock_or_refuse(
+            || Err(storage::Error::NoDataDir),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(5),
+        );
+        assert!(matches!(got, Ok(None)), "{got:?}");
+        let opened = std::cell::Cell::new(false);
+        let store = library_store(false, || {
+            opened.set(true);
+            Err(storage::Error::NoDataDir)
+        });
+        assert!(store.is_none());
+        assert!(!opened.get(), "never opened without the lock");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite3");
+        assert!(library_store(true, || storage::Store::open(&path)).is_some());
+    }
 
     /// The app picks its adapter through the tracker crate's neutral
     /// constructor; no source file names an adapter module.

@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 use storage::{Queue, Store};
 use tracker::{
     AccessToken, Error, ListEntry, ListOp, MediaKind, PlannedMutation, Progress, RemoteId, Tracker,
-    UserId,
+    UserId, Viewer,
     editor::{Applied, ListEditor},
     secret::{StoreError, StoreStatus, Unavailable},
     sync::{self as plan_sync, Input, Limits, LocalEntry, OutboxChange, WorkKey},
@@ -56,7 +56,9 @@ use tracker::{
 use super::{
     convert,
     model::RemoteSnapshot,
-    session::{self, Opened, Session, SessionState, SharedSession, TokenSource},
+    session::{
+        self, Opened, Session, SessionState, SharedSession, Signed, SignedInAccount, TokenSource,
+    },
 };
 
 /// Outbox rows read per pass.
@@ -270,6 +272,8 @@ pub struct Engine {
     adult: Option<bool>,
     /// A session that ended since the worker last asked.
     ended: Option<Ended>,
+    /// Who is signed in, for the progress writes off this thread.
+    signed: SignedInAccount,
 }
 
 /// How a sign-in was kept.
@@ -426,16 +430,41 @@ impl Engine {
             shared: SharedSession::default(),
             adult: None,
             ended: None,
+            signed: {
+                let signed = SignedInAccount::default();
+                if noted || unread {
+                    signed.set(Signed::Nobody);
+                }
+                signed
+            },
         }
+    }
+
+    /// Who is signed in, as the progress writes read it.
+    #[must_use]
+    pub fn signed_in_account(&self) -> SignedInAccount {
+        self.signed.clone()
     }
 
     /// The session ended: the lists read under it are dropped here, and
     /// the worker tells the screens ([`Engine::take_ended`]).
     fn end(&mut self, account_gone: bool) {
+        // Adult works may have been shown if the account's setting allowed
+        // them, if this run never learned it, or if its own lists hold one:
+        // the list read has no adult filter.
+        let adult = self.adult != Some(false)
+            || self
+                .remote
+                .entries
+                .iter()
+                .any(|e| e.media.is_adult != Some(false));
+        // The worker sends the screens empty lists itself; this copy goes
+        // too, in defence, so nothing built from it later (a list edit's
+        // answer) can bring the old account's lists back.
         self.remote = RemoteSnapshot::default();
         let ended = Ended {
             account_gone,
-            adult: self.adult != Some(false),
+            adult,
         };
         self.ended = Some(self.ended.map_or(ended, |e| e.and(ended)));
     }
@@ -489,9 +518,16 @@ impl Engine {
         }
     }
 
-    /// Keeps a new, already checked token in the secret store and drops
-    /// the old session, so the next pass uses it.
-    pub fn sign_in(&mut self, token: &AccessToken) -> SignedIn {
+    /// Keeps a new token, already checked to be `viewer`'s, in the secret
+    /// store and drops the old session, so the next pass uses it.
+    ///
+    /// The sync state is claimed for `viewer` here, before the reply and
+    /// before any pass, so reading done from now on is queued for it and
+    /// never for the account that owned the state before. If the claim
+    /// cannot be written, nothing read is queued until a pass claims it
+    /// (see [`record_progress`]), and the sign-in reports that it was not
+    /// kept.
+    pub fn sign_in(&mut self, token: &AccessToken, viewer: &Viewer, now: SystemTime) -> SignedIn {
         let stored = self.tokens.save(token);
         let kept = self.note_sign_out(false);
         self.clear_pending = !kept;
@@ -499,7 +535,16 @@ impl Engine {
         self.delete_pending = false;
         self.note_unread = false;
         self.reset_session();
-        SignedIn { stored, kept }
+        let claimed = self.claim(viewer, now);
+        if let Err(e) = &claimed {
+            tracing::error!("cannot record whose sync state this is: {e}");
+        }
+        self.adult = Some(viewer.display_adult == Some(true));
+        self.signed.set(Signed::Account(account_id(viewer.id)));
+        SignedIn {
+            stored,
+            kept: kept && claimed.is_ok(),
+        }
     }
 
     /// Reads the sign-out note again before a token is loaded: another
@@ -546,6 +591,7 @@ impl Engine {
         self.delete_pending = removed.is_err();
         self.set_session(None);
         self.state = SessionState::SignedOut;
+        self.signed.set(Signed::Nobody);
         self.end(true);
         // What the links mirror is the account's list: it goes with the
         // account. The links themselves stay, so signing in again finds
@@ -667,7 +713,7 @@ impl Engine {
         }
         match session::check(token, self.tracker.as_ref(), now) {
             Opened::Ready(s) => {
-                if let Err(e) = self.claim(&s, now) {
+                if let Err(e) = self.claim(&s.viewer, now) {
                     tracing::error!("cannot tell whose sync state this is: {e}");
                     self.state = SessionState::Unverified;
                     return Err(Box::new(self.signed_out_report(
@@ -676,6 +722,7 @@ impl Engine {
                     )));
                 }
                 self.adult = Some(s.viewer.display_adult == Some(true));
+                self.signed.set(Signed::Account(account_id(s.viewer.id)));
                 self.state = SessionState::SignedIn {
                     name: s.viewer.name.clone(),
                 };
@@ -702,8 +749,8 @@ impl Engine {
     /// it; the lists shown for it go too. Fails closed: without an answer
     /// no session opens, so nothing is sent to an account the state may
     /// not belong to.
-    fn claim(&mut self, s: &Session, now: SystemTime) -> storage::Result<()> {
-        let account = account_id(s.viewer.id);
+    fn claim(&mut self, viewer: &Viewer, now: SystemTime) -> storage::Result<()> {
+        let account = account_id(viewer.id);
         let claim =
             self.store
                 .claim_tracker(&self.key, &account, Timestamp::from_system_time(now))?;
@@ -999,7 +1046,7 @@ impl Engine {
         chapter: ChapterId,
         progress: ChapterProgress,
     ) -> storage::Result<bool> {
-        record_progress(&self.store, &self.key, chapter, progress)
+        record_progress(&self.store, &self.key, &self.signed, chapter, progress)
     }
 
     /// The session for a list edit built from lists read for `owner`:
@@ -1116,15 +1163,16 @@ impl Engine {
 pub fn record_progress(
     store: &Store,
     key: &TrackerKey,
+    signed: &SignedInAccount,
     chapter: ChapterId,
     progress: ChapterProgress,
 ) -> storage::Result<bool> {
     // The progress is recorded even if the update cannot be worked out;
     // the work's next link catch-up or reading queues it then. The update
-    // is worked out for the account that owns the state now, and stays
-    // that account's if another signs in before it is written.
+    // is worked out for the account signed in now, and stays that
+    // account's if another signs in before it is written.
     let queue = if progress.completed {
-        update_for(store, key, chapter).unwrap_or_else(|e| {
+        update_for(store, key, &signed.get(), chapter).unwrap_or_else(|e| {
             tracing::warn!("cannot work out the tracker update for a chapter: {e}");
             None
         })
@@ -1139,11 +1187,25 @@ pub fn record_progress(
 
 /// The update finishing `chapter` would queue: the work's highest read
 /// chapter with this one, as [`counted_read`] counts it for the account
-/// that owns the state, if the work is linked and that is above the
+/// the reading belongs to, if the work is linked and that is above the
 /// tracker's progress. Never lower than what the tracker has.
+///
+/// Whose reading it is (ADR 0007) follows who is signed in, never only
+/// the owner on record, which may still be the account before:
+///
+/// - An account signed in: its own, if the state is claimed for it.
+///   Otherwise the claim failed, and nothing is queued: its first pass
+///   claims the state and catches up on what it read since.
+/// - Nobody signed in: the first account's on the device (the adopter
+///   rule). Only this chapter counts then, unless the owner on record is
+///   that first account, so another account's earlier chapters never ride
+///   along to it.
+/// - Not known yet in this run: the owner on record's, whose token is
+///   the one kept, since a sign-in claims the state at once.
 fn update_for(
     store: &Store,
     key: &TrackerKey,
+    signed: &Signed,
     chapter: ChapterId,
 ) -> storage::Result<Option<Queue>> {
     let Some(ch) = store.chapter(chapter)? else {
@@ -1153,13 +1215,35 @@ fn update_for(
         return Ok(None);
     };
     let owner = store.tracker_owner(key)?;
-    let read = counted_read(store, ch.work, owner.as_ref(), ch.number)?;
+    let (tag, read) = match signed {
+        Signed::Account(a) => {
+            if owner.as_ref().map(|o| &o.account) != Some(a) {
+                return Ok(None);
+            }
+            (
+                Some(a.clone()),
+                counted_read(store, ch.work, owner.as_ref(), ch.number)?,
+            )
+        }
+        Signed::OnRecord => (
+            owner.as_ref().map(|o| o.account.clone()),
+            counted_read(store, ch.work, owner.as_ref(), ch.number)?,
+        ),
+        Signed::Nobody => {
+            let first = owner.as_ref().filter(|o| o.since.is_none());
+            let read = match first {
+                Some(_) => counted_read(store, ch.work, first, ch.number)?,
+                None => ch.number.map_or(0, library::Number::floor),
+            };
+            (None, read)
+        }
+    };
     if link.remote_progress.is_some_and(|r| r >= read) {
         return Ok(None);
     }
     Ok(Some(Queue {
         tracker: key.clone(),
-        owner: owner.map(|o| o.account),
+        owner: tag,
         update: ProgressUpdate {
             chapters: read,
             volumes: None,

@@ -36,30 +36,40 @@ pub enum Art<'a> {
     Generated,
 }
 
-/// A cover source: the first page of `file` if there is one, else the
-/// tracker's image at `url`, else generated art.
+/// Cover sources in the order they are tried: the first page of `file`,
+/// then the tracker's image at `url`. Each one that is missing or does
+/// not load gives way to the next; after the last comes generated art.
 #[must_use]
-pub fn source<'a>(file: Option<&'a Path>, url: Option<&'a ImageUrl>) -> Art<'a> {
-    match (file, url) {
-        (Some(file), _) => Art::File(file),
-        (None, Some(url)) => Art::Remote(url),
-        (None, None) => Art::Generated,
-    }
+pub fn sources<'a>(file: Option<&'a Path>, url: Option<&'a ImageUrl>) -> Vec<Art<'a>> {
+    file.map(Art::File)
+        .into_iter()
+        .chain(url.map(Art::Remote))
+        .collect()
 }
 
-/// The cover source of `item`: its first page on disk, else the cover
-/// the tracker sent with its list entry, else generated art.
+/// The cover sources of `item`: its first page on disk, then the cover
+/// the tracker sent with its list entry, then generated art.
+///
+/// The list entry is the only tracker source: a work linked to the
+/// tracker whose entry is not in the lists the app holds (they have not
+/// loaded yet, or the work was taken off them) shows its file or
+/// generated art. No other cover address is kept for it.
 #[must_use]
-pub fn art_of(item: &Item) -> Art<'_> {
-    source(item.cover.as_deref(), item.list_cover())
+pub fn cover_sources(item: &Item) -> Vec<Art<'_>> {
+    sources(item.cover.as_deref(), item.list_cover())
 }
 
-/// The banner source of `item`: the wide banner the tracker sent with its
-/// list entry, else its cover ([`art_of`]). A page of the work on disk is
-/// a portrait image, so the tracker's banner fits the wide slot better.
+/// The banner sources of `item`: the wide banner the tracker sent with
+/// its list entry, then its cover sources ([`cover_sources`]). A page of
+/// the work on disk is a portrait image, so the tracker's banner fits the
+/// wide slot better, but a banner that does not load falls back to it.
 #[must_use]
-pub fn banner_of(item: &Item) -> Art<'_> {
-    item.list_banner().map_or_else(|| art_of(item), Art::Remote)
+pub fn banner_sources(item: &Item) -> Vec<Art<'_>> {
+    item.list_banner()
+        .map(Art::Remote)
+        .into_iter()
+        .chain(cover_sources(item))
+        .collect()
 }
 
 /// The image cache's state for the tracker cover at `url`: downloaded
@@ -183,24 +193,24 @@ pub fn cover<V: 'static>(
     )
 }
 
-/// The cover of `item`, filling its parent; see [`art_of`].
+/// The cover of `item`, filling its parent; see [`cover_sources`].
 pub fn item_cover<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
     with_title: bool,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    art(&item.title, art_of(item), images, with_title, cx)
+    first_of(&item.title, &cover_sources(item), images, with_title, cx)
 }
 
 /// The banner of `item`, filling its parent, without its title; see
-/// [`banner_of`].
+/// [`banner_sources`].
 pub fn item_banner<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    art(&item.title, banner_of(item), images, false, cx)
+    first_of(&item.title, &banner_sources(item), images, false, cx)
 }
 
 /// A cover from `source`, filling its parent; generated art when it has
@@ -212,7 +222,49 @@ pub fn art<V: 'static>(
     with_title: bool,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    let state = match source {
+    first_of(title, &[source], images, with_title, cx)
+}
+
+/// The first of `sources` that loads, filling its parent. One still
+/// loading shows a placeholder, and the later ones are not asked for yet;
+/// one that is missing or fails gives way to the next. Generated art when
+/// none loads.
+pub fn first_of<V: 'static>(
+    title: &str,
+    sources: &[Art<'_>],
+    images: &Entity<ImageCache>,
+    with_title: bool,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    for source in sources {
+        match state_of(*source, images, cx) {
+            Some(ImageState::Ready(image)) => {
+                return img(ImageSource::Render(image))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element();
+            }
+            Some(ImageState::Loading) => {
+                let theme = Theme::get(cx);
+                return div()
+                    .size_full()
+                    .bg(theme.colors.placeholder)
+                    .into_any_element();
+            }
+            Some(ImageState::Failed(_)) | None => {}
+        }
+    }
+    generated(title, with_title, cx)
+}
+
+/// The image cache's state for `source`; `None` for generated art, or a
+/// tracker image this instance does not download.
+fn state_of<V: 'static>(
+    source: Art<'_>,
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> Option<ImageState> {
+    match source {
         Art::Generated => None,
         Art::Remote(url) => remote_state(url, images, cx),
         Art::File(file) => {
@@ -229,23 +281,6 @@ pub fn art<V: 'static>(
                 )
             }))
         }
-    };
-    let Some(state) = state else {
-        return generated(title, with_title, cx);
-    };
-    match state {
-        ImageState::Ready(image) => img(ImageSource::Render(image))
-            .size_full()
-            .object_fit(ObjectFit::Cover)
-            .into_any_element(),
-        ImageState::Loading => {
-            let theme = Theme::get(cx);
-            div()
-                .size_full()
-                .bg(theme.colors.placeholder)
-                .into_any_element()
-        }
-        ImageState::Failed(_) => generated(title, with_title, cx),
     }
 }
 
@@ -429,25 +464,77 @@ mod tests {
         use tracker::{ListStatus, MediaKind as RKind, fake};
         let bare = fake::entry(RKind::Anime, 5, "Kite Season", ListStatus::Current, 1);
         let plain = anime_item(bare.clone());
-        assert_eq!(art_of(&plain), Art::Generated);
-        assert_eq!(banner_of(&plain), Art::Generated);
+        assert_eq!(cover_sources(&plain), []);
+        assert_eq!(banner_sources(&plain), []);
 
         let mut listed = anime_item(testing::with_art(bare));
         let cover = testing::url("list-cover/5.png");
         let banner = testing::url("list-banner/5.png");
-        assert_eq!(art_of(&listed), Art::Remote(&cover));
-        assert_eq!(banner_of(&listed), Art::Remote(&banner));
+        assert_eq!(cover_sources(&listed), [Art::Remote(&cover)]);
+        assert_eq!(
+            banner_sources(&listed),
+            [Art::Remote(&banner), Art::Remote(&cover)]
+        );
 
         let file = std::path::PathBuf::from("/library/Kite Season/01.cbz");
         listed.cover = Some(file.clone());
-        assert_eq!(art_of(&listed), Art::File(&file), "a file on disk wins");
         assert_eq!(
-            banner_of(&listed),
-            Art::Remote(&banner),
-            "the wide banner fits the wide slot better than a page"
+            cover_sources(&listed),
+            [Art::File(&file), Art::Remote(&cover)],
+            "a file on disk first"
+        );
+        assert_eq!(
+            banner_sources(&listed),
+            [Art::Remote(&banner), Art::File(&file), Art::Remote(&cover)],
+            "the wide banner first, then the cover"
         );
 
-        listed.entry.as_mut().unwrap().banner = None;
-        assert_eq!(banner_of(&listed), Art::File(&file), "else the cover");
+        // A linked work whose entry is not held has only its file.
+        listed.entry = None;
+        assert_eq!(cover_sources(&listed), [Art::File(&file)]);
+        assert_eq!(banner_sources(&listed), [Art::File(&file)]);
+    }
+
+    #[gpui::test]
+    fn a_banner_that_fails_to_download_gives_way_to_the_file(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use tracker::{ListStatus, MediaKind as RKind, fake};
+        crate::ui::library::tests::init(cx);
+        let recorder = testing::Recorder::install(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("Kite Season 01");
+        std::fs::create_dir(&book).unwrap();
+        image::RgbaImage::from_pixel(60, 90, image::Rgba([200, 10, 10, 255]))
+            .save(book.join("001.png"))
+            .unwrap();
+        let mut item = anime_item(testing::with_art(fake::entry(
+            RKind::Anime,
+            5,
+            "Kite Season",
+            ListStatus::Current,
+            1,
+        )));
+        item.cover = Some(book);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let probe = cx.new(|_| Probe);
+        let draw = |cx: &mut gpui::TestAppContext| {
+            probe.update(cx, |_, cx| {
+                item_banner(&item, &images, cx);
+            });
+            cx.run_until_parked();
+        };
+        // The banner is asked for and fails; then the file is read.
+        draw(cx);
+        draw(cx);
+        draw(cx);
+        assert!(recorder.asked(&testing::url("list-banner/5.png")));
+        assert!(
+            !recorder.asked(&testing::url("list-cover/5.png")),
+            "the file comes before the list cover"
+        );
+        assert!(
+            images.read_with(cx, |c, _| c.used_bytes()) > 0,
+            "the file on disk is drawn"
+        );
     }
 }

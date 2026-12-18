@@ -98,6 +98,21 @@ pub(crate) fn owner_in(tx: &Transaction<'_>, tracker: &TrackerKey) -> Result<Opt
     }))
 }
 
+/// The first account that owned `tracker`'s sync state, inside a
+/// transaction: reading done before any account signed in is its own.
+pub(crate) fn adopter_in(tx: &Transaction<'_>, tracker: &TrackerKey) -> Result<Option<AccountId>> {
+    let raw: Option<Option<String>> = tx
+        .query_row(
+            "SELECT adopted_by FROM tracker_state WHERE tracker = ?1",
+            [tracker.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.flatten()
+        .map(|a| AccountId::new(&a).map_err(|e| invalid(&e)))
+        .transpose()
+}
+
 impl Store {
     /// The account `tracker`'s links and queued changes belong to, if any
     /// account has opened a session yet.
@@ -118,8 +133,10 @@ impl Store {
     ///   to `tracker` is removed, with the remote status, score and
     ///   progress it mirrored, and the old account's queued changes stay
     ///   tagged with it, held until it signs in again. Reading progress on
-    ///   this device stays, but from `now` on only chapters completed
-    ///   after `now` count as the new account's reading.
+    ///   this device stays, but only chapters completed after the switch
+    ///   count as the new account's reading. The switch is put after
+    ///   `now` and after every completion already stored, so a clock that
+    ///   ran ahead cannot make the old account's reading look newer.
     ///
     /// # Errors
     ///
@@ -140,18 +157,28 @@ impl Store {
                         "DELETE FROM tracker_links WHERE tracker = ?1",
                         [tracker.as_str()],
                     )?;
+                    let latest: Option<i64> = tx.query_row(
+                        "SELECT max(completed_at) FROM chapter_progress",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    let since = latest.map_or(now.as_millis(), |l| {
+                        now.as_millis().max(l.saturating_add(1))
+                    });
                     tx.execute(
                         "UPDATE tracker_state SET owner = ?2, owner_since = ?3 WHERE tracker = ?1",
-                        params![tracker.as_str(), account.as_str(), now.as_millis()],
+                        params![tracker.as_str(), account.as_str(), since],
                     )?;
                     Claim::Switched { from: o.account }
                 }
                 None => {
                     tx.execute(
-                        "INSERT INTO tracker_state (tracker, signed_out, owner, owner_since)
-                         VALUES (?1, 0, ?2, NULL)
+                        "INSERT INTO tracker_state
+                             (tracker, signed_out, owner, owner_since, adopted_by)
+                         VALUES (?1, 0, ?2, NULL, ?2)
                          ON CONFLICT (tracker) DO UPDATE SET
-                             owner = excluded.owner, owner_since = NULL",
+                             owner = excluded.owner, owner_since = NULL,
+                             adopted_by = excluded.adopted_by",
                         params![tracker.as_str(), account.as_str()],
                     )?;
                     tx.execute(

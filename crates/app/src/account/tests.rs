@@ -733,7 +733,7 @@ fn an_unreadable_note_loads_nothing_and_removes_nothing(cx: &mut TestAppContext)
     break_db(
         &h.f,
         "CREATE TABLE tracker_state (tracker TEXT PRIMARY KEY, signed_out INTEGER NOT NULL,
-             owner TEXT, owner_since INTEGER) STRICT",
+             owner TEXT, owner_since INTEGER, adopted_by TEXT) STRICT",
     );
     h.worker.pass();
     cx.run_until_parked();

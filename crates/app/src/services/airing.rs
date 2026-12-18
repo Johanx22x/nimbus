@@ -33,6 +33,7 @@ use tracker::{AiringEpisode, AiringScope, Error, MediaCard, MediaKind, RemoteId,
 
 use super::{
     catalog::{AiringFetch, Catalog, ReadTag, lock},
+    covers,
     home::{Airing, AiringSource},
     schedule::{Listing, Query, Schedule, ScheduleError, ScheduleSource},
 };
@@ -530,6 +531,7 @@ impl ScheduleSource for CatalogSchedule {
                     .as_ref()
                     .and_then(|c| c.media.title.preferred())
                     .map(str::to_owned),
+                cover: e.card.as_ref().and_then(|c| covers::best(&c.cover)),
                 airing: e.airing,
             })
             .collect();
@@ -944,6 +946,18 @@ mod tests {
         assert!(!got.pending && !got.truncated);
         let titles: Vec<_> = got.listings.iter().map(|l| l.title.as_deref()).collect();
         assert_eq!(titles, [Some("Kite Season"), Some("Quiet Station")]);
+        // With each work's cover, as the catalogue checked it.
+        for l in &got.listings {
+            let want = format!(
+                "https://{}/cover/{}.png",
+                fake_catalog::IMAGE_HOST,
+                l.airing.work.id.0
+            );
+            assert_eq!(
+                l.cover.as_ref().map(tracker::ImageUrl::as_str),
+                Some(want.as_str())
+            );
+        }
         // My lists asks for the user's works only.
         let mine = schedule_of(&c, &Query::Works(vec![mine])).unwrap();
         assert!(mine.listings.iter().all(|l| l.airing.work.id.0 == 1));

@@ -206,10 +206,11 @@ struct Session {
     rows: Vec<ChapterRow>,
     /// The chapter open, in `rows`.
     index: usize,
-    /// The open chapter was read to the end, here or before: progress
-    /// saved for it stays completed, so reading it again never lowers it.
-    completed: bool,
-    /// The chapter was finished in this view: the next one is offered.
+    /// The chapter was finished in this view: the next one is offered,
+    /// and its progress is saved as completed. A chapter finished before
+    /// stays completed through the store's sticky write, but is not
+    /// finished again by opening it: that would count it as read now,
+    /// for whichever account is signed in (ADR 0007).
     finished: bool,
     /// The mode last remembered for the work.
     mode: Mode,
@@ -452,7 +453,6 @@ impl Reading {
             title: open.title.clone(),
             chapter_label: chapter_label(row, cx),
         };
-        let completed = row.progress.is_some_and(|p| p.completed);
         let images = self.images.clone();
         let view = cx.new(|cx| {
             let mut view = ReaderView::new(book, open.start, mode, images, cx);
@@ -484,7 +484,6 @@ impl Reading {
             folder: open.folder,
             rows: open.rows,
             index: open.index,
-            completed,
             finished: false,
             mode,
             _subscriptions: [events, changes],
@@ -509,7 +508,6 @@ impl Reading {
                 let Some(s) = self.session.as_mut().filter(|s| s.chapter() == chapter) else {
                     return;
                 };
-                s.completed = true;
                 s.finished = true;
                 let last = s.view.read(cx).count().saturating_sub(1);
                 let page = u32::try_from(last).unwrap_or(u32::MAX);
@@ -535,7 +533,7 @@ impl Reading {
     fn progress_of(&self, page: u32) -> ChapterProgress {
         ChapterProgress {
             page,
-            completed: self.session.as_ref().is_some_and(|s| s.completed),
+            completed: self.session.as_ref().is_some_and(|s| s.finished),
             updated_at: Timestamp::from_system_time(SystemTime::now()),
         }
     }
