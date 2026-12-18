@@ -24,6 +24,7 @@ use tracker::{Error, MediaDetails, MediaKind as RemoteKind, sync::WorkKey as Rem
 
 use super::{
     Navigate,
+    cover_row::CoverRow,
     discover::OpenDiscover,
     remote_work::{Failure, PageState},
     work_details::{self as details, Load, Part, Sections, Tab},
@@ -107,6 +108,9 @@ pub struct Tracked {
     reads: Vec<Task<()>>,
     /// Now, for tests; the clock otherwise.
     now: Option<u64>,
+    /// The rows of related works and of recommendations.
+    related_row: CoverRow,
+    recommended_row: CoverRow,
 }
 
 /// Where a frame painted the episode rows.
@@ -161,7 +165,21 @@ impl Tracked {
             sections_tag: None,
             reads: Vec::new(),
             now: None,
+            related_row: CoverRow::new(),
+            recommended_row: CoverRow::new(),
         }
+    }
+
+    /// The row of related works.
+    #[must_use]
+    pub fn related_row(&self) -> &CoverRow {
+        &self.related_row
+    }
+
+    /// The row of recommendations.
+    #[must_use]
+    pub fn recommended_row(&self) -> &CoverRow {
+        &self.recommended_row
     }
 
     /// The work open.
@@ -285,6 +303,8 @@ impl Tracked {
             self.rows = details::ROWS_STEP;
             self.earlier = 0;
             self.focus_at = None;
+            self.related_row.reset();
+            self.recommended_row.reset();
             self.reveal.set(self.tab == Tab::Episodes);
         }
         if other || self.stale(cx) || self.state == PageState::Idle || self.may_retry() {
