@@ -28,6 +28,11 @@ use super::{
     uri::{AppUri, UriError},
 };
 
+/// The most links one `Open` call may carry. A launch passes the few the
+/// desktop gives it; more is a caller flooding the running instance. The
+/// socket has the same bound through its line limit.
+pub const MAX_LINKS: usize = 64;
+
 /// D-Bus calls give up after this, so a hung instance cannot hang a launch.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -367,7 +372,17 @@ impl Application {
     }
 
     #[allow(clippy::needless_pass_by_value)]
-    fn open(&self, uris: Vec<String>, platform_data: HashMap<String, OwnedValue>) {
+    fn open(
+        &self,
+        uris: Vec<String>,
+        platform_data: HashMap<String, OwnedValue>,
+    ) -> zbus::fdo::Result<()> {
+        if uris.len() > MAX_LINKS {
+            tracing::warn!("refused an Open call with {} links", uris.len());
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "at most {MAX_LINKS} links per call"
+            )));
+        }
         deliver(
             Request {
                 uris,
@@ -375,6 +390,7 @@ impl Application {
             },
             &self.sink,
         );
+        Ok(())
     }
 
     fn activate_action(

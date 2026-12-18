@@ -99,10 +99,7 @@ pub fn run() -> ExitCode {
     // token out of the environment (`remove_var`, sound only while this is
     // the sole thread). The zbus and socket threads come after it.
     let application = gpui_platform::application();
-    let (events_tx, events_rx) = async_channel::unbounded::<InstanceEvent>();
-    let sink: instance::EventSink = Arc::new(move |event| {
-        let _ = events_tx.try_send(event);
-    });
+    let (sink, events_rx) = event_channel();
     let config = InstanceConfig {
         app_id: product::APP_ID.to_owned(),
         bus: Bus::Session,
@@ -207,6 +204,22 @@ fn quit(cx: &mut App) {
     });
 }
 
+/// How many instance events may wait for the UI. Each launch sends one,
+/// so a full queue means something floods the instance; the rest are
+/// dropped rather than held in memory.
+const EVENT_QUEUE: usize = 32;
+
+/// The sink the bus and socket threads call, and the UI's end of it.
+fn event_channel() -> (instance::EventSink, async_channel::Receiver<InstanceEvent>) {
+    let (events_tx, events_rx) = async_channel::bounded::<InstanceEvent>(EVENT_QUEUE);
+    let sink: instance::EventSink = Arc::new(move |event| {
+        if events_tx.try_send(event).is_err() {
+            tracing::warn!("too many launches waiting: one was dropped");
+        }
+    });
+    (sink, events_rx)
+}
+
 /// Keeps the running instance's bus name and socket for the app's lifetime.
 struct InstanceGuard(#[allow(dead_code)] instance::PrimaryInstance);
 
@@ -297,6 +310,17 @@ mod tests {
         cx.run_until_parked();
         let saved = cx.update(|_, cx| Prefs::settings(cx).window);
         assert!(saved.is_some(), "the geometry was not saved");
+    }
+
+    #[test]
+    fn instance_events_wait_in_a_bounded_queue() {
+        let (sink, events) = event_channel();
+        for _ in 0..EVENT_QUEUE * 4 {
+            sink(InstanceEvent::Activate {
+                activation_token: None,
+            });
+        }
+        assert_eq!(events.len(), EVENT_QUEUE);
     }
 
     #[test]

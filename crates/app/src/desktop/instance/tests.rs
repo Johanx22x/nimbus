@@ -304,3 +304,36 @@ fn a_launch_that_finds_the_last_instance_quitting_runs_itself() {
     assert!(primary.serves_socket());
     assert!(matches!(next(&events), InstanceEvent::Activate { .. }));
 }
+
+#[test]
+fn an_open_call_with_too_many_links_is_refused() {
+    let bus = PrivateBus::start();
+    let config = bus.config(None);
+    let (sink, events) = channel_sink();
+    let _primary = start(&config, Request::default(), &sink).unwrap();
+    assert!(matches!(next(&events), InstanceEvent::Activate { .. }));
+
+    let client = connect(&config.bus).unwrap().unwrap();
+    let open = |count: usize| {
+        let uris = vec![login_link(); count];
+        let platform_data: HashMap<&str, Value<'_>> = HashMap::new();
+        client.call_method(
+            Some(product::APP_ID),
+            object_path(product::APP_ID).as_str(),
+            Some(INTERFACE),
+            "Open",
+            &(uris, platform_data),
+        )
+    };
+    let refused = open(MAX_LINKS + 1).expect_err("the call must be refused");
+    assert!(refused.to_string().contains("InvalidArgs"), "{refused}");
+    open(MAX_LINKS).expect("the limit itself is allowed");
+    match next(&events) {
+        InstanceEvent::Open { uris, .. } => assert_eq!(uris.len(), MAX_LINKS),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(
+        events.try_recv().is_err(),
+        "the refused call reached the app"
+    );
+}
