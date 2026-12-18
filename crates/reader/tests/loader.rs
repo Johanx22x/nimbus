@@ -56,6 +56,69 @@ fn prefetch_decodes_the_neighbours() {
     assert_eq!(loader.cache_bytes(), 5 * 8 * 8 * 4);
 }
 
+/// Waits until the prefetch thread has been quiet for half a second.
+fn settle(rx: &mpsc::Receiver<usize>) -> usize {
+    let mut count = 0;
+    while rx.recv_timeout(Duration::from_millis(500)).is_ok() {
+        count += 1;
+    }
+    count
+}
+
+#[test]
+fn prefetch_never_evicts_the_focused_page() {
+    // Room for two pages, five wanted: the neighbours must not push out
+    // the page on screen.
+    let page_bytes = 8 * 8 * 4;
+    let (tx, rx) = mpsc::channel();
+    let config = LoaderConfig {
+        prefetch: 2,
+        cache_bytes: 2 * page_bytes,
+        ..LoaderConfig::default()
+    };
+    let loader = PageLoader::with_callback(
+        book(10, 8),
+        config,
+        Some(Box::new(move |i| {
+            let _ = tx.send(i);
+        })),
+    )
+    .unwrap();
+    loader.focus(5);
+    settle(&rx);
+    assert!(loader.cached(5).is_some(), "the focused page was evicted");
+    assert!(loader.cache_bytes() <= 2 * page_bytes);
+}
+
+#[test]
+fn drop_does_not_wait_for_queued_prefetch() {
+    let page = jpeg(1000, 1000);
+    let names: Vec<String> = (1..=31).map(|i| format!("p{i}.jpg")).collect();
+    let items: Vec<_> = names.iter().map(|n| stored(n, page.clone())).collect();
+    let source: Arc<dyn PageSource> = Arc::new(
+        ArchiveSource::from_reader(Box::new(Cursor::new(zip(&items))), BookLimits::default())
+            .unwrap(),
+    );
+    let (tx, rx) = mpsc::channel();
+    let config = LoaderConfig {
+        prefetch: 15,
+        ..LoaderConfig::default()
+    };
+    let loader = PageLoader::with_callback(
+        source,
+        config,
+        Some(Box::new(move |i| {
+            let _ = tx.send(i);
+        })),
+    )
+    .unwrap();
+    loader.focus(15);
+    drop(loader);
+    // Only the page being decoded when the loader went away may finish.
+    let decoded = rx.try_iter().count();
+    assert!(decoded <= 2, "{decoded} pages decoded after drop");
+}
+
 #[test]
 fn the_cache_stays_within_its_budget() {
     let page_bytes = 16 * 16 * 4;

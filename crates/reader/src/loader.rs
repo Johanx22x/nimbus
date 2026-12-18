@@ -142,10 +142,13 @@ impl PageLoader {
 
     /// Marks `index` as the page on screen: queues it, then the next and
     /// previous [`LoaderConfig::prefetch`] pages, nearest first. Work still
-    /// queued for an earlier focus is dropped.
+    /// queued for an earlier focus is dropped. The focused page is pinned in
+    /// the cache: a neighbour that would evict it is not kept.
     pub fn focus(&self, index: usize) {
         let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let count = self.shared.source.len();
+        // Prefetch must never evict the page on screen.
+        self.shared.cache().pin((index < count).then_some(index));
         let Some(jobs) = &self.jobs else { return };
         for index in focus_order(index, self.shared.config.prefetch, count) {
             // A send fails only if the thread is gone; then there is
@@ -171,7 +174,9 @@ impl PageLoader {
 
 impl Drop for PageLoader {
     fn drop(&mut self) {
-        // Closing the channel ends the loop; joining waits for one page.
+        // Invalidate queued work first, so the thread skips it; closing the
+        // channel then ends the loop, and joining waits for one page at most.
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
         drop(self.jobs.take());
         if let Some(worker) = self.worker.take() {
             // A panic in the thread was a decoder bug; nothing to do here.

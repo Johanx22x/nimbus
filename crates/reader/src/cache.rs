@@ -18,6 +18,7 @@ pub struct PageCache {
     budget: usize,
     used: usize,
     clock: u64,
+    pinned: Option<usize>,
     entries: HashMap<usize, (Arc<DecodedPage>, u64)>,
 }
 
@@ -29,6 +30,7 @@ impl PageCache {
             budget,
             used: 0,
             clock: 0,
+            pinned: None,
             entries: HashMap::new(),
         }
     }
@@ -49,18 +51,32 @@ impl PageCache {
         self.entries.contains_key(&index)
     }
 
+    /// Never evicts page `index` while it is pinned, for example because
+    /// it is on screen. `None` unpins.
+    pub fn pin(&mut self, index: Option<usize>) {
+        self.pinned = index;
+    }
+
     /// Stores page `index`, evicting older pages to stay in budget. A page
-    /// larger than the whole budget is not stored.
+    /// larger than the whole budget is not stored, nor one that would need
+    /// the pinned page evicted.
     pub fn insert(&mut self, index: usize, page: Arc<DecodedPage>) {
         let size = page.byte_size();
-        if size > self.budget {
+        let pinned_size = self
+            .pinned
+            .filter(|&p| p != index)
+            .and_then(|p| self.entries.get(&p))
+            .map_or(0, |(p, _)| p.byte_size());
+        if size + pinned_size > self.budget {
             return;
         }
         self.remove(index);
         while self.used + size > self.budget {
+            let pinned = self.pinned;
             let Some(oldest) = self
                 .entries
                 .iter()
+                .filter(|(i, _)| Some(**i) != pinned)
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(&i, _)| i)
             else {
@@ -140,6 +156,22 @@ mod tests {
     }
 
     #[test]
+    fn the_pinned_page_is_never_evicted() {
+        let mut cache = PageCache::new(200);
+        cache.insert(0, page(100));
+        cache.pin(Some(0));
+        cache.insert(1, page(100));
+        cache.insert(2, page(100));
+        assert!(cache.contains(0) && cache.contains(2) && !cache.contains(1));
+        // Only room next to the pinned page for 100 bytes.
+        cache.insert(3, page(150));
+        assert!(cache.contains(0) && !cache.contains(3));
+        cache.pin(None);
+        cache.insert(3, page(150));
+        assert!(cache.contains(3) && !cache.contains(0));
+    }
+
+    #[test]
     fn oversized_pages_are_not_stored() {
         let mut cache = PageCache::new(10);
         cache.insert(0, page(11));
@@ -157,6 +189,20 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_pinned_page_stays(
+            ops in prop::collection::vec((0usize..10, 1usize..400), 1..100)
+        ) {
+            let mut cache = PageCache::new(1000);
+            cache.insert(0, page(300));
+            cache.pin(Some(0));
+            for (index, size) in ops {
+                cache.insert(index + 1, page(size));
+                prop_assert!(cache.contains(0));
+                prop_assert!(cache.used_bytes() <= cache.budget());
+            }
+        }
+
         #[test]
         fn never_exceeds_the_budget(
             ops in prop::collection::vec((0usize..20, 0usize..400, any::<bool>()), 1..200)
