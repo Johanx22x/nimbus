@@ -131,6 +131,30 @@ activity-sign-in = Sign in
 activity-sign-in-again = Sign in again
 activity-open-settings = Open settings
 activity-see-changes = See changes
+activity-needs-you = { $count ->
+    [one] 1 change needs you
+   *[other] { $count } changes need you
+}
+activity-review = Review
+conflict-title = Changed in both places
+conflict-intro = This device and your tracker changed these in different ways since the last sync. Nothing for them is sent until you choose; everything else keeps syncing.
+conflict-this-device = This device
+conflict-the-tracker = Your tracker
+conflict-progress-anime = { $count ->
+    [0] No episodes watched
+    [one] 1 episode watched
+   *[other] { $count } episodes watched
+}
+conflict-progress-manga = { $count ->
+    [0] No chapters read
+    [one] 1 chapter read
+   *[other] { $count } chapters read
+}
+conflict-changed = Changed { $when }
+conflict-changed-unknown = Changed at an unknown time
+conflict-keep-device = Keep this device
+conflict-keep-tracker = Keep the tracker
+conflict-later = Later
 activity-download-left = { $rate } · { $minutes } min left
 activity-downloads = Downloads
 activity-nothing-downloading = Nothing downloading.

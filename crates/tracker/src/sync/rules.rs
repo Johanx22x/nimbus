@@ -43,6 +43,7 @@ impl<T> Outcome<T> {
 
 /// Any field: the side that changed wins; both changed to different
 /// values asks.
+#[must_use]
 pub fn field<T: Copy + Eq>(base: T, local: T, remote: T) -> Outcome<T> {
     match (local != base, remote != base) {
         (false, _) => Outcome::Settled(remote),
@@ -55,6 +56,7 @@ pub fn field<T: Copy + Eq>(base: T, local: T, remote: T) -> Outcome<T> {
 /// Progress: as [`field`], except that two increases take the higher.
 /// An increase against a decrease, or two different decreases, asks: a
 /// decrease is someone starting over, and the other side may not know.
+#[must_use]
 pub fn progress(base: u32, local: u32, remote: u32) -> Outcome<u32> {
     if local > base && remote > base {
         return Outcome::Settled(local.max(remote));
@@ -63,6 +65,7 @@ pub fn progress(base: u32, local: u32, remote: u32) -> Outcome<u32> {
 }
 
 /// The score: as [`field`].
+#[must_use]
 pub fn score(
     base: Option<Score>,
     local: Option<Score>,
@@ -116,6 +119,7 @@ fn natural(status: ListStatus, base: ListStatus, progress: u32, around: Around) 
 /// finished work is Completed whatever the other side chose; "started"
 /// is only the default for a first episode, so it gives way to a status
 /// the other side chose.
+#[must_use]
 pub fn status(
     base: ListStatus,
     local: ListStatus,
@@ -129,10 +133,8 @@ pub fn status(
     let l = natural(local, base, around.local, around);
     let r = natural(remote, base, around.remote, around);
     match (l, r) {
-        (Some(Natural::Finished), _) => Outcome::Settled(local),
-        (_, Some(Natural::Finished)) => Outcome::Settled(remote),
-        (Some(Natural::Started), None) => Outcome::Settled(remote),
-        (None, Some(Natural::Started)) => Outcome::Settled(local),
+        (Some(Natural::Finished), _) | (None, Some(Natural::Started)) => Outcome::Settled(local),
+        (_, Some(Natural::Finished)) | (Some(Natural::Started), None) => Outcome::Settled(remote),
         _ => Outcome::Ask,
     }
 }

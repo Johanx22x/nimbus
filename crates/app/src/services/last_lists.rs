@@ -36,7 +36,7 @@ struct Stored {
     custom_lists: Vec<(Option<MediaKind>, Vec<String>)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct StoredEntry {
     entry_id: Option<u64>,
@@ -61,35 +61,6 @@ struct StoredEntry {
     details: Option<EntryDetails>,
     cover: Option<String>,
     banner: Option<String>,
-}
-
-impl Default for StoredEntry {
-    fn default() -> Self {
-        Self {
-            entry_id: None,
-            id: 0,
-            kind: None,
-            romaji: None,
-            english: None,
-            native: None,
-            synonyms: Vec::new(),
-            episodes: None,
-            chapters: None,
-            volumes: None,
-            start_year: None,
-            is_adult: None,
-            status: None,
-            count: 0,
-            volumes_read: 0,
-            score: None,
-            updated_at: None,
-            custom_lists: Vec::new(),
-            hidden: false,
-            details: None,
-            cover: None,
-            banner: None,
-        }
-    }
 }
 
 fn millis(at: SystemTime) -> Option<u64> {

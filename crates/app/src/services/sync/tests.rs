@@ -1551,7 +1551,7 @@ fn a_sign_out_whose_note_cannot_be_written_still_closes_the_session() {
 
 /// "Lantern Atlas" linked at 1, read to 3 here, and reset to 0 on the
 /// tracker meanwhile (ADR 0016): both changed the progress, one down.
-fn reset_while_reading(f: &Fixture, e: &mut Engine) {
+pub(crate) fn reset_while_reading(f: &Fixture, e: &mut Engine) {
     e.cycle(now());
     let chapters = chapters_of(&f.store, "Lantern Atlas");
     for (at, c) in (10..).zip(chapters.iter().take(3)) {
@@ -1566,7 +1566,7 @@ fn reset_while_reading(f: &Fixture, e: &mut Engine) {
     ));
 }
 
-fn atlas(f: &Fixture) -> WorkId {
+pub(crate) fn atlas(f: &Fixture) -> WorkId {
     f.store
         .works(None)
         .unwrap()

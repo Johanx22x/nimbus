@@ -131,6 +131,30 @@ activity-sign-in = Iniciar sesión
 activity-sign-in-again = Volver a iniciar sesión
 activity-open-settings = Abrir ajustes
 activity-see-changes = Ver cambios
+activity-needs-you = { $count ->
+    [one] 1 cambio te necesita
+   *[other] { $count } cambios te necesitan
+}
+activity-review = Revisar
+conflict-title = Cambios en los dos lados
+conflict-intro = Este dispositivo y tu tracker cambiaron esto de forma distinta desde la última sincronización. No se envía nada de ello hasta que elijas; todo lo demás se sigue sincronizando.
+conflict-this-device = Este dispositivo
+conflict-the-tracker = Tu tracker
+conflict-progress-anime = { $count ->
+    [0] Ningún episodio visto
+    [one] 1 episodio visto
+   *[other] { $count } episodios vistos
+}
+conflict-progress-manga = { $count ->
+    [0] Ningún capítulo leído
+    [one] 1 capítulo leído
+   *[other] { $count } capítulos leídos
+}
+conflict-changed = Cambiado { $when }
+conflict-changed-unknown = Cambiado en un momento desconocido
+conflict-keep-device = Quedarme con este dispositivo
+conflict-keep-tracker = Quedarme con el tracker
+conflict-later = Más tarde
 activity-download-left = { $rate } · quedan { $minutes } min
 activity-downloads = Descargas
 activity-nothing-downloading = No se está descargando nada.

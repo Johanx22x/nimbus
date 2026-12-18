@@ -292,40 +292,37 @@ fn decide(key: WorkKey, local: &LocalSide, r: Option<&ListEntry>) -> Decision {
             progress: Some(local.progress),
         });
     };
-    let (progress, status) = match local.base {
-        Some(base) => {
-            let count = rules::progress(base.count, local.progress.count, r.progress.count);
-            let around = rules::Around {
-                base: base.count,
-                local: local.progress.count,
-                remote: r.progress.count,
-                merged: count.settled(),
-                total: total(r),
+    let (progress, status) = if let Some(base) = local.base {
+        let count = rules::progress(base.count, local.progress.count, r.progress.count);
+        let around = rules::Around {
+            base: base.count,
+            local: local.progress.count,
+            remote: r.progress.count,
+            merged: count.settled(),
+            total: total(r),
+        };
+        let mine = local.pending_status.unwrap_or(base.status);
+        let status = rules::status(base.status, mine, r.status, around);
+        let (Some(count), Some(status)) = (count.settled(), status.settled()) else {
+            return Decision::Ask {
+                progress: count.settled().is_none(),
+                status: status.settled().is_none(),
             };
-            let mine = local.pending_status.unwrap_or(base.status);
-            let status = rules::status(base.status, mine, r.status, around);
-            let (Some(count), Some(status)) = (count.settled(), status.settled()) else {
-                return Decision::Ask {
-                    progress: count.settled().is_none(),
-                    status: status.settled().is_none(),
-                };
-            };
-            // Volumes have no base: the larger, unless the tracker's
-            // lower count won.
-            let volumes = if count < local.progress.count {
-                r.progress.volumes
-            } else {
-                local.progress.volumes.max(r.progress.volumes)
-            };
-            (Progress { count, volumes }, status)
-        }
-        None => {
-            let status = match local.status {
-                Some((s, at)) if r.updated_at.is_none_or(|ru| at > ru) => s,
-                _ => r.status,
-            };
-            (local.progress.max(r.progress), status)
-        }
+        };
+        // Volumes have no base: the larger, unless the tracker's
+        // lower count won.
+        let volumes = if count < local.progress.count {
+            r.progress.volumes
+        } else {
+            local.progress.volumes.max(r.progress.volumes)
+        };
+        (Progress { count, volumes }, status)
+    } else {
+        let status = match local.status {
+            Some((s, at)) if r.updated_at.is_none_or(|ru| at > ru) => s,
+            _ => r.status,
+        };
+        (local.progress.max(r.progress), status)
     };
     if progress == r.progress && status == r.status {
         return Decision::Nothing;
