@@ -300,18 +300,21 @@ fn on_a_wide_window_everything_is_centred_in_the_content_box(cx: &mut TestAppCon
     let (mut rig, _) = rig(cx, 2560.0, 1440.0, key(MediaKind::Anime, 1));
     let banner = rig.bounds("work-banner").expect("the banner");
     assert!(
-        (banner.size.width - px(1500.0)).abs() < px(1.0),
+        (banner.left() - rig.left).abs() <= px(1.0)
+            && (banner.right() - rig.right).abs() <= px(1.0),
         "{banner:?}"
     );
-    let margins = (banner.left() - rig.left, rig.right - banner.right());
+    let page = rig.bounds("work-top").expect("the header");
+    assert!((page.size.width - px(1500.0)).abs() < px(1.0), "{page:?}");
+    let margins = (page.left() - rig.left, rig.right - page.right());
     assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
     for selector in PARTS.iter().chain(&["work-recommendations"]) {
         let b = rig
             .bounds(selector)
             .unwrap_or_else(|| panic!("{selector} drawn"));
         assert!(
-            b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
-            "{selector}: {b:?} outside {banner:?}"
+            b.left() >= page.left() - px(0.5) && b.right() <= page.right() + px(0.5),
+            "{selector}: {b:?} outside {page:?}"
         );
     }
     // The side panel is 260 px, left of the sections, level with them.

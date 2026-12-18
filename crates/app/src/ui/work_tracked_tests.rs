@@ -166,17 +166,20 @@ fn a_listed_work_gets_the_trackers_tabs_centred_on_a_wide_window(cx: &mut TestAp
     assert_eq!(fake.count("details"), 1);
     let banner = rig.bounds("work-banner").expect("the banner");
     assert!(
-        (banner.size.width - px(1500.0)).abs() < px(1.0),
+        (banner.left() - rig.left).abs() <= px(1.0)
+            && (banner.right() - rig.right).abs() <= px(1.0),
         "{banner:?}"
     );
-    let margins = (banner.left() - rig.left, rig.right - banner.right());
+    let page = rig.bounds("work-top").expect("the header");
+    assert!((page.size.width - px(1500.0)).abs() < px(1.0), "{page:?}");
+    let margins = (page.left() - rig.left, rig.right - page.right());
     assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
     for part in PARTS {
         let b = rig
             .bounds(part)
             .unwrap_or_else(|| panic!("{part} is drawn"));
         assert!(
-            b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
+            b.left() >= page.left() - px(0.5) && b.right() <= page.right() + px(0.5),
             "{part}: {b:?}"
         );
     }

@@ -297,9 +297,9 @@ impl RemoteWorkView {
             .track_scroll(self.scroll.handle())
             .flex()
             .flex_col()
-            .pt(theme.layout.page_top)
+            // No top padding: the banner starts at the top of the screen.
             .pb(theme.layout.page_bottom)
-            .child(page_row(cb, work_header::banner_band(banner, back, cx)))
+            .child(work_header::banner_band(banner, back, cb, cx))
             .child(page_row(cb, work_header::top(header, cover, info, cx)))
             .children(tabs.map(|tabs| page_row(cb, tabs)))
             .child(page_row(cb, body));
@@ -468,8 +468,7 @@ impl RemoteWorkView {
             .unwrap_or("?")
             .to_owned();
         let cover_url = covers::best(&d.card.cover);
-        let corners = work_header::banner_radius(&theme).into();
-        let banner = banner_art(&title, d, &self.images, corners, cx);
+        let banner = banner_art(&title, d, &self.images, work_header::banner_corners(), cx);
         let cover_art = cover::art(
             &title,
             source(cover_url.as_ref()),
@@ -1030,22 +1029,25 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
+        // The banner runs edge to edge of the screen, from its top.
         let banner = cx.debug_bounds("work-banner").expect("the banner");
         assert!(
-            (banner.size.width - px(1500.0)).abs() < px(1.0),
-            "{banner:?}"
+            (banner.left() - left).abs() <= px(1.0) && (banner.right() - right).abs() <= px(1.0),
+            "{banner:?} {left:?}..{right:?}"
         );
-        let margins = (banner.left() - left, right - banner.right());
+        let screen = cx.debug_bounds("remote-work").expect("the page");
+        assert_eq!(banner.top(), screen.top());
+        // The box: 1500 wide, the same margin each side of it.
+        let page = cx.debug_bounds("work-top").expect("the header");
+        assert!((page.size.width - px(1500.0)).abs() < px(1.0), "{page:?}");
+        let margins = (page.left() - left, right - page.right());
         assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
+        let back = cx.debug_bounds("work-back").expect("the way back");
+        assert!((back.left() - page.left()).abs() <= px(0.5), "{back:?}");
         inside(
             cx,
-            banner,
-            &[
-                "work-top",
-                "work-info",
-                "remote-work-body",
-                "remote-work-synopsis",
-            ],
+            page,
+            &["work-info", "remote-work-body", "remote-work-synopsis"],
         );
         let text = cx.debug_bounds("remote-work-synopsis-text").expect("drawn");
         assert!(
@@ -1142,14 +1144,15 @@ mod tests {
         let (_, left, right, cx) = framed(cx, 880.0, 600.0, true);
         let banner = cx.debug_bounds("work-banner").expect("the banner");
         assert!(
-            banner.left() >= left && banner.right() <= right,
+            (banner.left() - left).abs() <= px(1.0) && (banner.right() - right).abs() <= px(1.0),
             "{banner:?}"
         );
+        let page = cx.debug_bounds("work-top").expect("the header");
+        assert!(page.left() >= left && page.right() <= right, "{page:?}");
         inside(
             cx,
-            banner,
+            page,
             &[
-                "work-top",
                 "work-cover",
                 "work-info",
                 "remote-work-title",
