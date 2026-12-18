@@ -131,12 +131,21 @@ pub fn short_label(full: &SharedString) -> SharedString {
     }
 }
 
+/// The corner radius of the banner band. The art in it must be drawn
+/// with it too: GPUI clips children to rectangles, so only the image's
+/// own radius rounds its corners.
+#[must_use]
+pub fn banner_radius(theme: &Theme) -> Pixels {
+    theme.radii.xl
+}
+
 /// The banner band: `art` filling a rounded box as wide as the page box,
 /// shaded to the background at its foot, with `back` at its top left.
+/// Draw `art` with [`banner_radius`].
 pub fn banner_band(art: AnyElement, back: impl IntoElement, cx: &App) -> Div {
     let theme = Theme::get(cx);
     let c = theme.colors;
-    let radius = theme.radii.xl;
+    let radius = banner_radius(theme);
     div()
         .debug_selector(|| "work-banner".into())
         .relative()
