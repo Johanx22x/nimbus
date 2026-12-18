@@ -1058,5 +1058,11 @@ fn the_last_earlier_rows_hand_focus_to_the_first_row(cx: &mut TestAppContext) {
     rig.click("work-earlier-rows");
     rig.draw();
     assert!(!rig.has("work-earlier-rows"), "nothing is left above");
-    assert!(rig.cx.update(|window, _| first.is_focused(window)));
+    // Focused, and held by an element of the frame drawn: the first row
+    // tracks it, and only it does.
+    let (focused, drawn) = rig
+        .cx
+        .update(|window, _| (first.is_focused(window), first.is_rendered(window)));
+    assert!(focused && drawn, "focused {focused}, drawn {drawn}");
+    assert!(rig.has("work-row-1"), "the first row is drawn");
 }
