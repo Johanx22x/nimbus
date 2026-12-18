@@ -21,6 +21,7 @@ pub mod backup;
 pub mod editor;
 mod error;
 mod http;
+pub mod image;
 pub mod limiter;
 pub mod login;
 pub mod model;
@@ -28,10 +29,12 @@ pub mod secret;
 pub mod sync;
 #[cfg(test)]
 mod test_server;
+pub mod text;
 pub mod token;
 
 pub use editor::{ListOp, PlannedMutation};
 pub use error::{Error, UnexpectedChange};
+pub use image::{CoverImages, ImageUrl, Rgb};
 pub use model::{
     Capabilities, EntryDetails, EntryId, EntryUpdate, ListEntry, ListStatus, MAX_LIST_NAME, Media,
     MediaKind, PartialDate, Progress, RemoteId, Score, Title, UserId, Viewer, same_list_name,
