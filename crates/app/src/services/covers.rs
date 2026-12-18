@@ -12,7 +12,14 @@
 //! instance handoff makes a second window rare, and a cache of its own
 //! would leave files behind that nothing cleans up.
 
-use std::{io::Read as _, path::Path, sync::Arc};
+use std::{
+    io::Read as _,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use gpui::{App, Global};
 use tracker::{CoverImages, ImageUrl};
@@ -39,7 +46,12 @@ pub trait CoverFetch: Send + Sync {
 }
 
 /// The real downloads: through the fetcher's disk cache.
-pub struct DiskCovers(fetch::Fetcher);
+pub struct DiskCovers {
+    fetcher: fetch::Fetcher,
+    /// Counts the times the cache was emptied, so a download that was
+    /// under way during one is not kept.
+    generation: AtomicU64,
+}
 
 /// Why reading a cover failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +65,7 @@ enum ReadError {
 impl DiskCovers {
     fn read(&self, url: &ImageUrl) -> Result<Vec<u8>, ReadError> {
         let other = |e: &dyn std::fmt::Display| ReadError::Other(e.to_string());
-        let image = self.0.fetch(url.as_str()).map_err(|e| other(&e))?;
+        let image = self.fetcher.fetch(url.as_str()).map_err(|e| other(&e))?;
         let file = std::fs::File::open(&image.path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ReadError::Missing
@@ -69,6 +81,24 @@ impl DiskCovers {
             return Err(ReadError::Other("the cached cover is too large".into()));
         }
         Ok(bytes)
+    }
+}
+
+/// Runs `fetch`, and drops what it got if the cache was emptied while it
+/// ran: the download landed in the cache after the clear, so `remove`
+/// takes it out again, and the caller gets nothing it could show.
+fn unless_cleared(
+    generation: &AtomicU64,
+    fetch: impl FnOnce() -> Result<Vec<u8>, String>,
+    remove: impl FnOnce(),
+) -> Result<Vec<u8>, String> {
+    let started = generation.load(Ordering::SeqCst);
+    let got = fetch();
+    if generation.load(Ordering::SeqCst) == started {
+        got
+    } else {
+        remove();
+        Err("the cover cache was emptied during the download".into())
     }
 }
 
@@ -89,17 +119,28 @@ fn retry_missing(mut read: impl FnMut() -> Result<Vec<u8>, ReadError>) -> Result
 
 impl CoverFetch for DiskCovers {
     fn fetch(&self, url: &ImageUrl) -> Result<Vec<u8>, String> {
-        retry_missing(|| self.read(url))
+        unless_cleared(
+            &self.generation,
+            || retry_missing(|| self.read(url)),
+            || {
+                if let Err(e) = self.fetcher.remove(url.as_str()) {
+                    tracing::warn!("cannot remove a cover kept after the cache was emptied: {e}");
+                }
+            },
+        )
     }
 
+    /// Counts the clear first, so a download finishing at any point after
+    /// it starts is removed, by the prune or by [`unless_cleared`].
     fn clear(&self) -> Result<(), String> {
-        self.0.prune(0).map(drop).map_err(|e| e.to_string())
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.fetcher.prune(0).map(drop).map_err(|e| e.to_string())
     }
 }
 
 impl Drop for DiskCovers {
     fn drop(&mut self) {
-        if let Err(e) = self.0.flush() {
+        if let Err(e) = self.fetcher.flush() {
             tracing::warn!("cannot save the cover cache index: {e}");
         }
     }
@@ -132,7 +173,10 @@ impl Covers {
     pub fn open(dir: &Path, hosts: &[&str]) -> Self {
         match fetch::Fetcher::new(dir, fetch::Limits::new(hosts.iter().copied())) {
             Ok(f) => Self {
-                fetch: Some(Arc::new(DiskCovers(f))),
+                fetch: Some(Arc::new(DiskCovers {
+                    fetcher: f,
+                    generation: AtomicU64::new(0),
+                })),
                 mode: CoverMode::Disk,
             },
             Err(fetch::Error::CacheInUse) => {
@@ -242,6 +286,42 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         assert_eq!(third.mode(), CoverMode::Disk, "the lock goes with it");
+    }
+
+    #[test]
+    fn a_download_under_way_while_the_cache_is_emptied_is_not_kept() {
+        let generation = AtomicU64::new(0);
+        let removed = std::cell::Cell::new(false);
+        let got = unless_cleared(
+            &generation,
+            || {
+                // The cache is emptied while the image downloads.
+                generation.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![1])
+            },
+            || removed.set(true),
+        );
+        assert!(got.is_err(), "{got:?}");
+        assert!(removed.get(), "taken out of the cache again");
+
+        removed.set(false);
+        let got = unless_cleared(&generation, || Ok(vec![2]), || removed.set(true));
+        assert_eq!(got, Ok(vec![2]));
+        assert!(!removed.get());
+    }
+
+    #[test]
+    fn emptying_the_disk_cache_counts_and_empties_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher =
+            fetch::Fetcher::new(dir.path(), fetch::Limits::new(["img.example.test"])).unwrap();
+        let covers = DiskCovers {
+            fetcher,
+            generation: AtomicU64::new(0),
+        };
+        covers.clear().unwrap();
+        assert_eq!(covers.generation.load(Ordering::SeqCst), 1);
+        assert_eq!(covers.fetcher.cached_bytes(), 0);
     }
 
     #[test]
