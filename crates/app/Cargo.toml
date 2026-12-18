@@ -19,6 +19,26 @@ path = "src/main.rs"
 
 [dependencies]
 domain = { path = "../domain" }
+async-channel = "2.5"
+directories = "6"
+fluent-bundle = "0.16"
+# Pinned exactly: GPUI upgrades are deliberate (ADR 0002). Features as in spike S1.
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rustix = { version = "1", features = ["net", "process"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unic-langid = "0.9"
+zbus = "5.19"
+zeroize = "1"
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+tempfile = "3"
+fluent-syntax = "0.12"
 
 [lints]
 workspace = true

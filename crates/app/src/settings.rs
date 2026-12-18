@@ -1,0 +1,271 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The small settings store: a TOML file in the XDG config directory
+//! (`~/.config/<binary>/settings.toml`). It holds UI preferences and the
+//! window geometry only; the library lives in the storage crate's database.
+//!
+//! Unknown keys are ignored and missing ones take their defaults, so older
+//! and newer versions can share the file. A file that does not parse is
+//! left alone: the app runs with defaults and does not overwrite it.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use domain::product;
+use serde::{Deserialize, Serialize};
+
+/// Everything the store keeps.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// UI language as a language tag (`en`, `es`), or `None` for the
+    /// system's.
+    pub language: Option<String>,
+    /// Frame pacing.
+    pub performance: Performance,
+    /// The main window's last geometry.
+    pub window: Option<WindowGeometry>,
+}
+
+/// Frame pacing. The embedded player will lift the unfocused-window cap
+/// while video plays (spike S1, finding 1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Performance {
+    /// Minimum frame interval of an unfocused window, in milliseconds.
+    /// Absent means GPUI's default (about 30 fps); 0 means no cap.
+    pub inactive_frame_interval_ms: Option<u32>,
+}
+
+/// A window's size and position in logical pixels. Wayland does not let
+/// clients place windows, so the position only applies on X11.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    /// Left edge.
+    pub x: f32,
+    /// Top edge.
+    pub y: f32,
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
+    /// Whether the window was maximized; the size is then the restore size.
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+/// Sizes outside this range are ignored, so a broken file cannot open an
+/// invisible or huge window.
+const MIN_SIDE: f32 = 320.0;
+const MAX_SIDE: f32 = 16_384.0;
+
+impl WindowGeometry {
+    /// Whether the geometry is plausible enough to restore.
+    #[must_use]
+    pub fn is_sane(&self) -> bool {
+        let side = |v: f32| v.is_finite() && (MIN_SIDE..=MAX_SIDE).contains(&v);
+        let coordinate = |v: f32| v.is_finite() && v.abs() <= MAX_SIDE * 4.0;
+        side(self.width) && side(self.height) && coordinate(self.x) && coordinate(self.y)
+    }
+}
+
+impl Settings {
+    /// The unfocused-window frame cap to open windows with.
+    #[must_use]
+    pub fn inactive_frame_interval(&self, gpui_default: Option<Duration>) -> Option<Duration> {
+        match self.performance.inactive_frame_interval_ms {
+            None => gpui_default,
+            Some(0) => None,
+            Some(ms) => Some(Duration::from_millis(u64::from(ms))),
+        }
+    }
+
+    /// The saved window geometry, if it is worth restoring.
+    #[must_use]
+    pub fn window(&self) -> Option<WindowGeometry> {
+        self.window.filter(WindowGeometry::is_sane)
+    }
+}
+
+/// The settings and the file they came from.
+#[derive(Debug)]
+pub struct SettingsStore {
+    path: PathBuf,
+    settings: Settings,
+    /// False when the file exists but did not parse: never overwrite it.
+    writable: bool,
+}
+
+impl SettingsStore {
+    /// `~/.config/<binary>/settings.toml`, or `None` without a home.
+    #[must_use]
+    pub fn default_path() -> Option<PathBuf> {
+        directories::ProjectDirs::from_path(PathBuf::from(product::BINARY))
+            .map(|dirs| dirs.config_dir().join("settings.toml"))
+    }
+
+    /// Defaults that are never saved, for a session without a home
+    /// directory.
+    #[must_use]
+    pub fn memory() -> Self {
+        Self {
+            path: PathBuf::new(),
+            settings: Settings::default(),
+            writable: false,
+        }
+    }
+
+    /// Reads the file at `path`. A missing file gives the defaults.
+    #[must_use]
+    pub fn load(path: PathBuf) -> Self {
+        let (settings, writable) = match fs::read_to_string(&path) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(settings) => (settings, true),
+                Err(err) => {
+                    tracing::warn!(
+                        "{} does not parse, using defaults and leaving it untouched: {err}",
+                        path.display()
+                    );
+                    (Settings::default(), false)
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (Settings::default(), true),
+            Err(err) => {
+                tracing::warn!("cannot read {}: {err}", path.display());
+                (Settings::default(), false)
+            }
+        };
+        Self {
+            path,
+            settings,
+            writable,
+        }
+    }
+
+    /// The current settings.
+    #[must_use]
+    pub fn get(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Changes the settings in memory; call [`SettingsStore::save`] after.
+    pub fn update(&mut self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.settings);
+    }
+
+    /// The file's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Writes the file atomically: a temporary file in the same directory,
+    /// then a rename. Does nothing if the file on disk did not parse.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the directory or the file cannot be written.
+    pub fn save(&self) -> io::Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
+        let text = toml::to_string_pretty(&self.settings).map_err(io::Error::other)?;
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        let tmp = self.path.with_extension("toml.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &self.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_through_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("settings.toml");
+        let mut store = SettingsStore::load(path.clone());
+        assert_eq!(store.get(), &Settings::default());
+        store.update(|s| {
+            s.language = Some("es".into());
+            s.window = Some(WindowGeometry {
+                x: 10.0,
+                y: 20.0,
+                width: 1200.0,
+                height: 800.0,
+                maximized: true,
+            });
+        });
+        store.save().unwrap();
+        assert_eq!(SettingsStore::load(path).get(), store.get());
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored_and_missing_ones_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(
+            &path,
+            "future_key = 1\n[scrolling]\nold = true\n[performance]\ninactive_frame_interval_ms = 5\n",
+        )
+        .unwrap();
+        let store = SettingsStore::load(path);
+        assert_eq!(store.get().performance.inactive_frame_interval_ms, Some(5));
+        assert_eq!(store.get().language, None);
+    }
+
+    #[test]
+    fn a_broken_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "this is = = not toml").unwrap();
+        let mut store = SettingsStore::load(path.clone());
+        store.update(|s| s.language = Some("en".into()));
+        store.save().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "this is = = not toml");
+    }
+
+    #[test]
+    fn the_inactive_frame_cap_defaults_to_gpui() {
+        let gpui = Some(Duration::from_micros(33_333));
+        let mut settings = Settings::default();
+        assert_eq!(settings.inactive_frame_interval(gpui), gpui);
+        settings.performance.inactive_frame_interval_ms = Some(0);
+        assert_eq!(settings.inactive_frame_interval(gpui), None);
+        settings.performance.inactive_frame_interval_ms = Some(8);
+        assert_eq!(
+            settings.inactive_frame_interval(gpui),
+            Some(Duration::from_millis(8))
+        );
+    }
+
+    #[test]
+    fn implausible_window_geometry_is_not_restored() {
+        let mut settings = Settings {
+            window: Some(WindowGeometry {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 800.0,
+                maximized: false,
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(settings.window(), None);
+        settings.window = settings.window.map(|w| WindowGeometry {
+            width: f32::NAN,
+            ..w
+        });
+        assert_eq!(settings.window(), None);
+        settings.window = settings
+            .window
+            .map(|w| WindowGeometry { width: 1000.0, ..w });
+        assert!(settings.window().is_some());
+    }
+}

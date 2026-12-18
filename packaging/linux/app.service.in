@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Template for the D-Bus session service file, named after the app id and
+# installed in $datadir/dbus-1/services/. Rendered by the desktop-files
+# example.
+[D-BUS Service]
+Name=@APP_ID@
+Exec=@BINDIR@/@BINARY@ --gapplication-service
