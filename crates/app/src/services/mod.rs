@@ -156,6 +156,8 @@ pub struct Services {
     downloads: Vec<Download>,
     /// Set while a connection check runs, so only one runs at a time.
     probing: Arc<AtomicBool>,
+    /// Set while kept work pages are checked, so only one check runs.
+    revalidating: Arc<AtomicBool>,
     /// The session the sync worker opened, shared with the catalogue: the
     /// one source of the account's title language.
     session: SharedSession,
@@ -200,6 +202,7 @@ impl Services {
             connectivity: Arc::default(),
             downloads: Vec::new(),
             probing: Arc::default(),
+            revalidating: Arc::default(),
             session: SharedSession::default(),
         }
     }
@@ -208,7 +211,8 @@ impl Services {
     pub fn start(config: Config, cx: &mut Context<Self>) -> Self {
         let folders = config.folders.clone();
         let debounce = config.debounce;
-        let (mut this, worker) = Self::prepare(config, catalog::thread_runner(), cx);
+        let disk = catalog_cache::DiskCache::open_default();
+        let (mut this, worker) = Self::prepare(config, catalog::thread_runner(), disk, cx);
         if let Some(catalog) = &this.catalog {
             set_sources(catalog, cx);
         }
@@ -241,7 +245,12 @@ impl Services {
         cx: &mut Context<Self>,
     ) -> (Self, Option<worker::Inline>) {
         let folders = config.folders.clone();
-        let (mut this, worker) = Self::prepare(config, catalog::inline_runner(), cx);
+        let (mut this, worker) = Self::prepare(
+            config,
+            catalog::inline_runner(),
+            catalog_cache::DiskCache::default(),
+            cx,
+        );
         this.threaded = false;
         this.rescan(folders);
         let inline =
@@ -253,6 +262,7 @@ impl Services {
     fn prepare(
         config: Config,
         runner: Runner,
+        disk: catalog_cache::DiskCache,
         cx: &mut Context<Self>,
     ) -> (
         Self,
@@ -284,7 +294,8 @@ impl Services {
             });
             this.catalog = Some(Arc::new(
                 Catalog::new(Arc::clone(tracker), shared.clone(), runner, notify)
-                    .reporting_to(Arc::clone(&this.connectivity)),
+                    .reporting_to(Arc::clone(&this.connectivity))
+                    .keeping_in(disk),
             ));
         }
         let Some(store) = config.store else {
@@ -317,6 +328,7 @@ impl Services {
                 // Stamped with the session's title language below,
                 // before any screen reads it.
                 self.remote = remote;
+                self.revalidate_list_pages();
                 Changed::Library
             }
             Event::Status(status) => {
@@ -494,6 +506,73 @@ impl Services {
             let _done = done;
             reader.probe();
         }));
+    }
+
+    /// Checks, in the background, the kept pages of the works in the
+    /// lists that are no longer fresh, fifty to a request
+    /// ([`Catalog::revalidate_details`]): opening one later then needs
+    /// no read. One check at a time.
+    fn revalidate_list_pages(&self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        // Nothing kept, nothing to check.
+        if !catalog.keeps_on_disk()
+            || self.remote.entries.is_empty()
+            || self.revalidating.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let done = ProbeDone(Arc::clone(&self.revalidating));
+        let keys: Vec<tracker::sync::WorkKey> = self
+            .remote
+            .entries
+            .iter()
+            .map(|e| tracker::sync::WorkKey {
+                kind: e.media.kind,
+                id: e.media.id,
+            })
+            .collect();
+        let reader = Arc::clone(catalog);
+        catalog.run(Box::new(move || {
+            let _done = done;
+            let r = reader.revalidate_details(&keys);
+            if r.checked > 0 {
+                tracing::debug!(
+                    checked = r.checked,
+                    unchanged = r.unchanged,
+                    refetched = r.refetched,
+                    "kept work pages checked"
+                );
+            }
+        }));
+    }
+
+    /// The bytes the catalogue's disk cache takes; 0 without one.
+    #[must_use]
+    pub fn catalog_cache_size(&self) -> u64 {
+        self.catalog.as_ref().map_or(0, |c| c.cache_size())
+    }
+
+    /// Empties the catalogue's disk cache, in the background, and tells
+    /// the screens when it is done ([`Changed::Status`]).
+    pub fn clear_catalog_cache(&self, cx: &mut Context<Self>) {
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            if let Err(e) = catalog.clear_cache() {
+                tracing::warn!("cannot empty the catalogue cache: {e}");
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |_, cx| {
+                cx.emit(Changed::Status);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The downloads, empty until the download engine exists.

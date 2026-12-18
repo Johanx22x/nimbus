@@ -20,7 +20,9 @@
 //! - **Versioned.** A file of another schema version is emptied and
 //!   rebuilt, never migrated.
 //! - **Safe on damage.** A file that is not a database, or one that
-//!   SQLite finds damaged at any point, is deleted and started again;
+//!   SQLite finds damaged at any point, is deleted and started again
+//!   (found as it is used: opening does not scan the file, so a start
+//!   stays quick);
 //!   [`CatalogCache::resets`] counts how often, for the app to log.
 //!
 //! Calls block on disk, briefly: a read is one indexed row.
@@ -186,13 +188,6 @@ impl CatalogCache {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
-        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if check != "ok" {
-            return Err(Error::Corrupt {
-                path: self.path.clone(),
-                detail: check,
-            });
-        }
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version != SCHEMA_VERSION {
             conn.execute_batch("DROP TABLE IF EXISTS entries;")?;

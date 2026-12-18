@@ -177,6 +177,17 @@ impl Default for Sections {
 }
 
 impl Sections {
+    /// Whether `part` has something drawn.
+    #[must_use]
+    pub fn ready(&self, part: Part) -> bool {
+        match part {
+            Part::Facts => matches!(self.facts, Load::Ready(_)),
+            Part::Episodes => matches!(self.episodes, Load::Ready(_)),
+            Part::Characters => !self.characters.items.is_empty(),
+            Part::Staff => !self.staff.items.is_empty(),
+        }
+    }
+
     /// Reads cut short (the page was left, or another work opened) are
     /// asked for again next time.
     pub fn forget_pending(&mut self) {

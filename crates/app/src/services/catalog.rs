@@ -297,6 +297,12 @@ impl Catalog {
         &self.requests
     }
 
+    /// Whether answers are kept on disk.
+    #[must_use]
+    pub fn keeps_on_disk(&self) -> bool {
+        self.disk.is_on()
+    }
+
     /// The bytes the disk cache takes.
     #[must_use]
     pub fn cache_size(&self) -> u64 {
