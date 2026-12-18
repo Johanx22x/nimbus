@@ -1,0 +1,411 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The library as the screens show it: local works and tracker entries
+//! joined into [`Item`]s, and the lists, filters and order on top. Pure:
+//! no I/O, no GPUI.
+//!
+//! A local work linked to an entry is one item. A local work with no
+//! entry shows in the status its own progress implies ([`local_status`]),
+//! so nothing on disk is ever hidden; an entry with no local work is
+//! "tracker only".
+
+use std::{path::PathBuf, time::SystemTime};
+
+use tracker::{ListEntry, ListStatus, sync::WorkKey as RemoteKey};
+
+use super::{
+    convert,
+    model::{LocalSnapshot, LocalWork, RemoteSnapshot},
+};
+use crate::nav::{MediaKind, WorkKey};
+
+/// One work in the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    /// How to open it.
+    pub key: WorkKey,
+    /// Anime or manga.
+    pub tab: MediaKind,
+    /// Display title.
+    pub title: String,
+    /// Its status list.
+    pub status: ListStatus,
+    /// The user's own lists it is in.
+    pub custom_lists: Vec<String>,
+    /// Episodes watched or chapters read.
+    pub progress: u32,
+    /// Episodes or chapters in all, if known.
+    pub total: Option<u32>,
+    /// Some of it is on disk.
+    pub on_disk: bool,
+    /// Its entry on the tracker, if it has one.
+    pub remote: Option<RemoteKey>,
+    /// The tracker's entry, if any.
+    pub entry: Option<ListEntry>,
+    /// The local work, if any.
+    pub local: Option<LocalWork>,
+    /// The file whose first page is the cover.
+    pub cover: Option<PathBuf>,
+    /// The last change, for "last read" order.
+    pub activity: Option<SystemTime>,
+}
+
+/// Which list is selected.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ListSel {
+    /// A status list.
+    Status(ListStatus),
+    /// One of the user's own lists, by name.
+    Custom(String),
+}
+
+impl Default for ListSel {
+    fn default() -> Self {
+        Self::Status(ListStatus::Current)
+    }
+}
+
+/// The filter chips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Filter {
+    /// Everything in the list.
+    #[default]
+    All,
+    /// Works with files on disk.
+    OnDisk,
+    /// Works only on the tracker.
+    TrackerOnly,
+}
+
+impl Filter {
+    /// The chips, in display order.
+    pub const ALL: [Self; 3] = [Self::All, Self::OnDisk, Self::TrackerOnly];
+
+    fn keeps(self, item: &Item) -> bool {
+        match self {
+            Self::All => true,
+            Self::OnDisk => item.on_disk,
+            Self::TrackerOnly => !item.on_disk,
+        }
+    }
+}
+
+/// The status lists, in display order.
+pub const STATUS_LISTS: [ListStatus; 6] = [
+    ListStatus::Current,
+    ListStatus::Planning,
+    ListStatus::Paused,
+    ListStatus::Completed,
+    ListStatus::Dropped,
+    ListStatus::Repeating,
+];
+
+/// The status of a local work no entry describes: completed when every
+/// chapter on disk is read, current once one is, planned before that.
+#[must_use]
+pub fn local_status(w: &LocalWork) -> ListStatus {
+    let p = &w.progress;
+    if p.chapters_total > 0 && p.chapters_completed == p.chapters_total {
+        ListStatus::Completed
+    } else if p.chapters_completed > 0 || p.last_read.is_some() {
+        ListStatus::Current
+    } else {
+        ListStatus::Planning
+    }
+}
+
+fn entry_title(e: &ListEntry) -> String {
+    e.media.title.preferred().unwrap_or("?").to_owned()
+}
+
+fn remote_key(e: &ListEntry) -> RemoteKey {
+    RemoteKey {
+        kind: e.media.kind,
+        id: e.media.id,
+    }
+}
+
+fn entry_total(e: &ListEntry) -> Option<u32> {
+    match e.media.kind {
+        tracker::MediaKind::Anime => e.media.episodes,
+        tracker::MediaKind::Manga => e.media.chapters,
+    }
+}
+
+/// Joins both snapshots into items of one tab.
+#[must_use]
+pub fn items(local: &LocalSnapshot, remote: &RemoteSnapshot, tab: MediaKind) -> Vec<Item> {
+    let kind = convert::tab_kind(tab);
+    let mut out = Vec::new();
+    let mut linked = Vec::new();
+    for w in local
+        .works
+        .iter()
+        .filter(|w| convert::local_tab(w.work.kind) == tab)
+    {
+        let remote_id = w
+            .link
+            .as_ref()
+            .and_then(|l| convert::to_remote_id(&l.remote_id));
+        let entry = remote_id.and_then(|id| {
+            remote
+                .entries
+                .iter()
+                .find(|e| e.media.kind == kind && e.media.id == id)
+        });
+        let read = w
+            .progress
+            .highest_completed
+            .map_or(0, domain::library::Number::floor);
+        let link_status = w
+            .link
+            .as_ref()
+            .and_then(|l| l.status)
+            .map(convert::to_remote_status);
+        let local_activity = w.progress.updated_at.map(convert::to_system_time);
+        if let Some(id) = remote_id {
+            linked.push(id);
+        }
+        out.push(Item {
+            key: WorkKey::Local(w.work.id),
+            tab,
+            title: w.work.title.clone(),
+            status: entry
+                .map(|e| e.status)
+                .or(link_status)
+                .unwrap_or_else(|| local_status(w)),
+            custom_lists: entry.map_or_default(|e| e.custom_lists.clone()),
+            progress: read
+                .max(entry.map_or(0, |e| e.progress.count))
+                .max(w.link.as_ref().and_then(|l| l.remote_progress).unwrap_or(0)),
+            total: entry
+                .and_then(entry_total)
+                .or((w.progress.chapters_total > 0).then_some(w.progress.chapters_total)),
+            on_disk: true,
+            remote: remote_id.map(|id| RemoteKey { kind, id }),
+            entry: entry.cloned(),
+            local: Some(w.clone()),
+            cover: w.cover.clone(),
+            activity: local_activity.max(entry.and_then(|e| e.updated_at)),
+        });
+    }
+    for e in remote
+        .entries
+        .iter()
+        .filter(|e| e.media.kind == kind && !linked.contains(&e.media.id))
+    {
+        out.push(Item {
+            key: WorkKey::Remote(remote_key(e)),
+            tab,
+            title: entry_title(e),
+            status: e.status,
+            custom_lists: e.custom_lists.clone(),
+            progress: e.progress.count,
+            total: entry_total(e),
+            on_disk: false,
+            remote: Some(remote_key(e)),
+            entry: Some(e.clone()),
+            local: None,
+            cover: None,
+            activity: e.updated_at,
+        });
+    }
+    out
+}
+
+/// Whether `item` is in `list`. An entry hidden from the status lists
+/// shows only in its own lists.
+#[must_use]
+pub fn in_list(item: &Item, list: &ListSel) -> bool {
+    match list {
+        ListSel::Status(s) => {
+            item.status == *s
+                && !item
+                    .entry
+                    .as_ref()
+                    .is_some_and(|e| e.hidden_from_status_lists)
+        }
+        ListSel::Custom(name) => item.custom_lists.iter().any(|l| l == name),
+    }
+}
+
+/// The items of `list` that pass `filter`, most recent activity first,
+/// then by title.
+#[must_use]
+pub fn select<'a>(items: &'a [Item], list: &ListSel, filter: Filter) -> Vec<&'a Item> {
+    let mut out: Vec<&Item> = items
+        .iter()
+        .filter(|i| in_list(i, list) && filter.keeps(i))
+        .collect();
+    out.sort_by(|a, b| {
+        b.activity
+            .cmp(&a.activity)
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+    out
+}
+
+/// How many items `list` holds, before filtering.
+#[must_use]
+pub fn count(items: &[Item], list: &ListSel) -> usize {
+    items.iter().filter(|i| in_list(i, list)).count()
+}
+
+/// The item behind `key`, from both snapshots.
+#[must_use]
+pub fn find(local: &LocalSnapshot, remote: &RemoteSnapshot, key: WorkKey) -> Option<Item> {
+    MediaKind::ALL
+        .into_iter()
+        .flat_map(|tab| items(local, remote, tab))
+        .find(|i| i.key == key || matches!(key, WorkKey::Remote(r) if i.remote == Some(r)))
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::{
+        ids::{FolderId, WorkId},
+        library::{MediaKind as Kind, Work},
+        progress::WorkProgress,
+        tracker::{RemoteId, TrackerKey, TrackerLink},
+    };
+    use tracker::{MediaKind as RKind, fake};
+
+    use super::*;
+
+    fn work(id: i64, title: &str, total: u32, done: u32, link: Option<u64>) -> LocalWork {
+        LocalWork {
+            work: Work {
+                id: WorkId::from_raw(id),
+                folder: FolderId::from_raw(1),
+                kind: Kind::Manga,
+                title: title.into(),
+                path: title.into(),
+                missing_since: None,
+            },
+            progress: WorkProgress {
+                work: WorkId::from_raw(id),
+                chapters_total: total,
+                chapters_completed: done,
+                highest_completed: domain::library::Number::whole(done).filter(|_| done > 0),
+                last_read: None,
+                updated_at: None,
+            },
+            link: link.map(|r| TrackerLink {
+                work: WorkId::from_raw(id),
+                tracker: TrackerKey::new("fake").unwrap(),
+                remote_id: RemoteId::new(&r.to_string()).unwrap(),
+                status: None,
+                score: None,
+                remote_progress: None,
+                synced_at: None,
+            }),
+            cover: None,
+        }
+    }
+
+    fn snapshots() -> (LocalSnapshot, RemoteSnapshot) {
+        let local = LocalSnapshot {
+            works: vec![
+                work(1, "Lantern Atlas", 10, 3, Some(10)),
+                work(2, "Salt Road", 4, 4, None),
+                work(3, "Paper Kite", 2, 0, None),
+            ],
+        };
+        let mut shelf = fake::entry(RKind::Manga, 20, "Glass Orchard", ListStatus::Current, 7);
+        shelf.custom_lists = vec!["Weekend reads".into()];
+        let mut hidden = fake::entry(RKind::Manga, 21, "Ember Library", ListStatus::Current, 2);
+        hidden.hidden_from_status_lists = true;
+        hidden.custom_lists = vec!["Weekend reads".into()];
+        let remote = RemoteSnapshot {
+            entries: vec![
+                fake::entry(RKind::Manga, 10, "Lantern Atlas", ListStatus::Current, 5),
+                shelf,
+                hidden,
+                fake::entry(RKind::Anime, 30, "Kite Season", ListStatus::Current, 3),
+            ],
+            ..RemoteSnapshot::default()
+        };
+        (local, remote)
+    }
+
+    fn titles(v: &[&Item]) -> Vec<String> {
+        let mut t: Vec<_> = v.iter().map(|i| i.title.clone()).collect();
+        t.sort();
+        t
+    }
+
+    #[test]
+    fn a_linked_work_is_one_item_with_the_larger_progress() {
+        let (local, remote) = snapshots();
+        let all = items(&local, &remote, MediaKind::Manga);
+        let atlas: Vec<_> = all.iter().filter(|i| i.title == "Lantern Atlas").collect();
+        assert_eq!(atlas.len(), 1);
+        assert!(atlas[0].on_disk && atlas[0].remote.is_some());
+        assert_eq!(atlas[0].progress, 5);
+        assert_eq!(atlas[0].key, WorkKey::Local(WorkId::from_raw(1)));
+    }
+
+    #[test]
+    fn filters_split_disk_and_tracker_and_tabs_split_kinds() {
+        let (local, remote) = snapshots();
+        let all = items(&local, &remote, MediaKind::Manga);
+        let current = ListSel::Status(ListStatus::Current);
+        assert_eq!(
+            titles(&select(&all, &current, Filter::All)),
+            ["Glass Orchard", "Lantern Atlas"]
+        );
+        assert_eq!(
+            titles(&select(&all, &current, Filter::OnDisk)),
+            ["Lantern Atlas"]
+        );
+        assert_eq!(
+            titles(&select(&all, &current, Filter::TrackerOnly)),
+            ["Glass Orchard"]
+        );
+        let anime = items(&local, &remote, MediaKind::Anime);
+        assert_eq!(
+            titles(&select(&anime, &current, Filter::All)),
+            ["Kite Season"]
+        );
+    }
+
+    #[test]
+    fn unlinked_works_show_in_the_status_their_progress_implies() {
+        let (local, remote) = snapshots();
+        let all = items(&local, &remote, MediaKind::Manga);
+        let completed = ListSel::Status(ListStatus::Completed);
+        let planning = ListSel::Status(ListStatus::Planning);
+        assert_eq!(
+            titles(&select(&all, &completed, Filter::All)),
+            ["Salt Road"]
+        );
+        assert_eq!(
+            titles(&select(&all, &planning, Filter::All)),
+            ["Paper Kite"]
+        );
+    }
+
+    #[test]
+    fn custom_lists_hold_their_entries_even_when_hidden_from_status_lists() {
+        let (local, remote) = snapshots();
+        let all = items(&local, &remote, MediaKind::Manga);
+        let shelf = ListSel::Custom("Weekend reads".into());
+        assert_eq!(
+            titles(&select(&all, &shelf, Filter::All)),
+            ["Ember Library", "Glass Orchard"]
+        );
+        assert_eq!(count(&all, &ListSel::Status(ListStatus::Current)), 2);
+    }
+
+    #[test]
+    fn recent_activity_comes_first() {
+        let (mut local, remote) = snapshots();
+        local.works[2].progress.updated_at =
+            Some(domain::time::Timestamp::from_millis(i64::MAX / 2));
+        local.works[2].progress.chapters_completed = 1;
+        let all = items(&local, &remote, MediaKind::Manga);
+        let current = select(&all, &ListSel::Status(ListStatus::Current), Filter::All);
+        assert_eq!(current[0].title, "Paper Kite");
+    }
+}

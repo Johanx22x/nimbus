@@ -24,8 +24,11 @@ thiserror = "2.0.21"
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # O_NOFOLLOW and O_NONBLOCK for folder pages; already in the tree through zip.
+# rustix opens folder pages relative to the folder's descriptor (openat)
+# without unsafe code; already in the tree through the app and zbus.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 proptest = "1.12.0"
