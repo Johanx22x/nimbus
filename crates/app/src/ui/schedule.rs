@@ -613,9 +613,9 @@ impl ScheduleView {
         } else {
             cx.t_args("schedule-episode", &args)
         };
-        let art = cover::art(
+        let art = cover::first_of(
             &e.title,
-            cover::source(e.cover.as_deref(), e.cover_url.as_ref()),
+            &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
             &self.images,
             false,
             cx,
@@ -756,9 +756,9 @@ impl ScheduleView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let route = e.route;
-        let art = cover::art(
+        let art = cover::first_of(
             &e.title,
-            cover::source(e.cover.as_deref(), e.cover_url.as_ref()),
+            &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
             &self.images,
             false,
             cx,
@@ -1048,6 +1048,7 @@ mod tests {
                 at,
             },
             title: title.map(Into::into),
+            cover: None,
         }
     }
 
