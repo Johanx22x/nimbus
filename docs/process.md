@@ -52,7 +52,8 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
 - The change does one thing, and its description says why.
 - New tests fail without the change.
 - No copied code; a new dependency is listed in docs/third-party.md.
-- No third-party names outside their integration and docs/third-party.md.
+- No third-party names outside the places listed under "Naming third
+  parties" below.
 - Untrusted input is handled per the security baseline.
 - An ADR exists if the change makes a lasting decision.
 - An automated code review ran at high effort. A security review also ran
@@ -67,7 +68,9 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
 - **Fuzzing**: release-name parser, feed parser, archive readers.
 - **Licences**: `cargo deny` clean; notices regenerated; register complete.
 - **Performance**: the budgets set in spike S1 hold (startup, idle memory,
-  scroll and page-turn frame times).
+  scroll and page-turn frame times). For M1 they are still to be measured
+  by hand by the maintainer, and the presentation-timing tooling is
+  deferred (docs/spikes/s1.md).
 - **Player contract**: every row passes, in milestones that ship the player.
 - **Designs**: built screens match the approved mock-ups.
 - **Findings**: each is fixed, or accepted in writing with a reason.
@@ -82,6 +85,11 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
 | Images | Decoder bombs | Dimension and memory caps before decoding |
 | Local stream server | Other programs or web pages reading the stream | Bound to 127.0.0.1, random per-session token, Host header checked |
 | Tracker token | Theft from disk or logs | Secret Service, never logged; in memory only when there is none, never in a file (ADR 0006) |
+| Tracker API responses | Huge bodies, markup or control characters in text, adult works shown by mistake | Bodies capped at 16 MiB (`crates/tracker/src/http.rs`); HTTPS only, redirects never followed. Text fields shown as plain text, never rendered: tags dropped, `script` and `style` dropped with their content, control characters turned into spaces, invisible and bidirectional format characters removed, and input, title, genre and label lengths capped (`crates/tracker/src/text.rs`). Image URLs kept only in a strict `https` form on the adapter's hosts (`crates/tracker/src/image.rs`). Adult works excluded unless the account's own setting says yes; filtered in the query where the tracker supports it (search, Discover), always filtered again in the client, and on Discover again at draw time; adult-only genres hidden (ADR 0009) |
+| `URI_SCHEME` links and the instance socket | Forged login redirects, another user's process, floods | Only the `auth` host is accepted; links capped at 8 KiB, no whitespace or control characters, never printed (`crates/app/src/desktop/uri.rs`); at most 64 links per `Open` call (`MAX_LINKS`, `crates/app/src/desktop/instance.rs`). Socket directory 0700 and socket 0600, peer uid checked with `SO_PEERCRED`, messages capped at 64 KiB and 64 lines, 2 s I/O timeout (`crates/app/src/desktop/socket.rs`). Login `state` is 256 bits from the OS random source, one-shot, 10-minute deadline, compared in constant time (`crates/tracker/src/login.rs`) |
+| Settings file | A broken or hand-edited file | A file that does not parse, or cannot be read, gives the defaults and is never overwritten; writes go to a temporary file and a rename; window sizes outside a sane range are ignored (`crates/app/src/settings.rs`) |
+| Cover and banner images | Requests to other hosts, huge bodies, decoder bombs | HTTPS only, to an exact host allowlist (`crates/fetch/src/url.rs`); at most 3 redirects, all on the starting host; body capped at 8 MiB while streaming; type sniffed from the bytes (`crates/fetch/`). Decoded within the reader's pixel, side and allocation caps and shrunk to the 420×630 cover box before caching (`crates/app/src/ui/cover.rs`) |
+| Remote list state | A stale or wrong remote value undoing the user's reading | Sync never lowers progress on the tracker: a push sends the larger of the local and remote progress, re-read just before it is sent, and a pull only raises local progress (`crates/tracker/src/sync.rs`, `crates/app/src/services/sync.rs`) |
 | Network | Snooping, tampering | HTTPS only for APIs; no telemetry |
 
 ## Public repository rules
@@ -98,6 +106,29 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
   merge would keep it in the history.
 - Local configuration, databases, logs and tokens live in XDG folders
   outside the repository; `.gitignore` and the hooks block them.
+
+### Naming third parties
+
+Other apps and online services (trackers, players, readers, sites) are
+not named in the repository: code, docs and user-facing text say "the
+tracker", "the player" and so on. Our own dependencies and the platform
+we build on (crates, GPUI, mpv, desktop standards) are not covered: they
+are named where they are used, and listed in docs/third-party.md. These
+are the only exceptions:
+
+- **The integration's own module.** A tracker adapter names its service
+  in its own module, a folder under `crates/tracker/src/` named after the
+  service, and at the seam that picks the default adapter
+  (`crates/tracker/src/lib.rs`). Nothing
+  outside them uses the name; other code goes through the `Tracker`
+  trait.
+- **docs/third-party.md**, the register, which must name what it lists.
+- **Spike reports and spike code** (`docs/spikes/`, `spikes/`). They
+  record research, so they name what was tested, read or compared.
+
+Anything else, such as a comment comparing Teno with another app, uses a
+neutral description. Sources of content are never named, not even in
+these places (ADR 0004).
 
 ## Definition of done
 
