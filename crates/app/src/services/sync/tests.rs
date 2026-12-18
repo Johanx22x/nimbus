@@ -363,18 +363,63 @@ fn progress_read_before_the_work_was_linked_reaches_the_tracker() {
 }
 
 #[test]
-fn progress_stored_without_its_update_is_sent_on_the_next_pass() {
+fn progress_lowered_on_the_tracker_is_not_pushed_back() {
     let f = fixture();
     let mut e = engine(&f, true);
     e.cycle(now());
-    // A crash between storing progress and queueing its update.
     let chapters = chapters_of(&f.store, "Lantern Atlas");
-    f.store.set_progress(chapters[1], read(30)).unwrap();
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
     e.cycle(now());
-    assert_eq!(update_counts(&f), [2]);
-    // Once on the tracker, nothing is queued again.
+    assert_eq!(update_counts(&f), [3]);
+    // The user starts over on the tracker.
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Repeating,
+        0,
+    ));
+    let report = e.cycle(now());
     e.cycle(now());
-    assert_eq!(update_counts(&f), [2]);
+    assert_eq!(update_counts(&f), [3], "nothing was pushed back");
+    assert_eq!(report.status.pending, 0);
+}
+
+#[test]
+fn reading_stores_the_progress_and_its_update_together() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(e.record_progress(chapters[1], read(20)).unwrap());
+    assert!(f.store.progress(chapters[1]).unwrap().is_some());
+    let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].update.chapters, 2);
+}
+
+#[test]
+fn a_transport_error_on_a_push_keeps_the_change_untried_and_retries() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    e.record_progress(chapters[1], read(20)).unwrap();
+    f.fake
+        .refuse_updates(RemoteId(10), Error::Transport("connection reset".into()));
+    let report = e.cycle(now());
+    assert!(
+        report.retry_in.is_some(),
+        "a failure that may pass is retried"
+    );
+    assert_eq!(report.status.pending, 1);
+    let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
+    assert_eq!(
+        rows[0].attempts, 0,
+        "a transport error does not count a try"
+    );
 }
 
 /// A token that states it ends at 1 700 000 100 s.
@@ -552,4 +597,49 @@ fn adding_to_a_list_keeps_lists_set_elsewhere() {
             lists: vec!["Gifts".into(), "Weekend reads".into()],
         }]
     );
+}
+
+fn refuse_until_given_up(f: &Fixture, e: &mut Engine) {
+    f.fake.refuse_updates(RemoteId(10), Error::NotFound);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    e.record_progress(chapters[1], read(20)).unwrap();
+    for _ in 0..MAX_ATTEMPTS {
+        e.cycle(now());
+    }
+    assert_eq!(e.cycle(now()).status.refused, 1);
+}
+
+#[test]
+fn a_given_up_change_settles_once_the_tracker_matches_it() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    refuse_until_given_up(&f, &mut e);
+    // The user sets it on the tracker by hand.
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        2,
+    ));
+    let report = e.cycle(now());
+    assert_eq!((report.status.pending, report.status.refused), (0, 0));
+    assert_eq!(f.store.outbox_dequeue(e.key(), 10).unwrap().len(), 0);
+    assert_eq!(update_counts(&f), Vec::<u32>::new());
+}
+
+#[test]
+fn asking_for_a_sync_gives_given_up_changes_another_try() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    refuse_until_given_up(&f, &mut e);
+    f.fake.clear_refusals();
+    e.cycle(now());
+    assert_eq!(update_counts(&f), Vec::<u32>::new(), "not without the user");
+    e.reset_session();
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [2]);
+    assert_eq!((report.status.pending, report.status.refused), (0, 0));
 }
