@@ -13,8 +13,12 @@
 //! images are read through the checked archive.
 //!
 //! Each spine item, in order, gives at most one page: the item itself when
-//! it is an image, or else the first `<img src>` or SVG `<image href>` in
-//! its markup. Items with no image, such as a text title page, are skipped.
+//! it is a raster image, or else the first `<img src>` or SVG
+//! `<image href>` in its markup (XHTML or a standalone SVG page). Items
+//! with no image, such as a text title page, are skipped. Each document is
+//! scanned once and each image is one page, however often the spine
+//! repeats it; the spine may list at most [`BookLimits::max_entries`]
+//! items, and the page markup read at open has a budget of its own.
 //!
 //! # Reflowable text
 //!
@@ -26,6 +30,7 @@
 //! (`pre-paginated`) books are read as images whatever text they carry.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::path::Path;
 
@@ -41,6 +46,11 @@ use crate::{BookLimits, Direction, Page, PageSource, ReaderError};
 /// Visible characters in one reflowable spine document beyond which it is a
 /// text page rather than an image page with a caption or a page number.
 const TEXT_PAGE_CHARS: usize = 200;
+
+/// Page markup read at open may add up to this many times
+/// [`BookLimits::max_document_size`]: 64 MiB by default, where a
+/// 10,000-page fixed-layout book needs about 20 MiB.
+const MARKUP_BUDGET_DOCUMENTS: u64 = 16;
 
 /// An EPUB whose pages are images.
 pub struct EpubSource {
@@ -89,6 +99,23 @@ impl EpubSource {
             _ => None,
         };
 
+        let spine_len = epub.spine().len() as u64;
+        if spine_len > limits.max_entries {
+            return Err(ReaderError::TooManyEntries {
+                count: spine_len,
+                limit: limits.max_entries,
+            });
+        }
+
+        // A spine may list one document many times. Each document is
+        // scanned once and each image becomes one page, so repeats cost
+        // neither memory nor decompression.
+        let markup_budget = limits
+            .max_document_size
+            .saturating_mul(MARKUP_BUDGET_DOCUMENTS);
+        let mut markup_read: u64 = 0;
+        let mut scanned: HashMap<usize, Option<usize>> = HashMap::new();
+        let mut seen: HashSet<usize> = HashSet::new();
         let mut pages = Vec::new();
         let mut entries = Vec::new();
         for item in epub.spine() {
@@ -97,29 +124,42 @@ impl EpubSource {
             };
             let href = manifest.href().decode();
             let doc_name = href.trim_start_matches('/');
-            let image_name = if manifest.media_type().starts_with("image/") {
-                Some(doc_name.to_owned())
+            let Some(doc) = zip.position(doc_name) else {
+                continue;
+            };
+            let media_type = manifest.media_type();
+            // SVG pages are markup that wraps an image, not images.
+            let image = if media_type.starts_with("image/") && media_type != "image/svg+xml" {
+                Some(doc)
+            } else if let Some(&image) = scanned.get(&doc) {
+                image
             } else {
-                let Some(doc) = zip.position(doc_name) else {
-                    continue;
-                };
-                let markup = zip.read(&zip.entries()[doc], limits.max_document_size)?;
+                let entry = &zip.entries()[doc];
+                markup_read = markup_read.saturating_add(entry.size);
+                if markup_read > markup_budget {
+                    return Err(ReaderError::TotalSizeTooLarge {
+                        total: markup_read,
+                        limit: markup_budget,
+                    });
+                }
+                let markup = zip.read(entry, limits.max_document_size)?;
                 let scan = scan_markup(&markup);
                 if !fixed_layout && scan.text_chars > TEXT_PAGE_CHARS {
                     return Err(ReaderError::ReflowableEpub);
                 }
-                scan.image
+                let image = scan
+                    .image
                     .and_then(|reference| resolve(doc_name, &reference))
+                    .and_then(|name| zip.position(&name));
+                scanned.insert(doc, image);
+                image
             };
-            let Some(image_name) = image_name else {
+            let Some(position) = image.filter(|&p| is_image_name(&zip.entries()[p].name)) else {
                 continue;
             };
-            let Some(position) = zip
-                .position(&image_name)
-                .filter(|_| is_image_name(&image_name))
-            else {
+            if !seen.insert(position) {
                 continue;
-            };
+            }
             let entry = &zip.entries()[position];
             pages.push(Page {
                 name: entry.name.clone(),
