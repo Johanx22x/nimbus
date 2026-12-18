@@ -33,6 +33,75 @@ pub struct Settings {
     pub library: LibrarySettings,
     /// Which Home sections show, in which order.
     pub home: HomeSettings,
+    /// What the reader remembers.
+    pub reader: ReaderSettings,
+}
+
+/// How the reader lays a book out. The settings file names modes by
+/// [`ReadingMode::key`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadingMode {
+    /// One page at a time.
+    #[default]
+    Single,
+    /// Two pages side by side.
+    Spread,
+    /// One vertical strip.
+    Webtoon,
+}
+
+impl ReadingMode {
+    /// Every mode.
+    pub const ALL: [Self; 3] = [Self::Single, Self::Spread, Self::Webtoon];
+
+    /// The mode's name in the settings file.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Spread => "spread",
+            Self::Webtoon => "webtoon",
+        }
+    }
+
+    /// The mode a name in the settings file stands for, if this version
+    /// knows it.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.key() == key)
+    }
+}
+
+/// The reader's memory: the layout mode last used for each work, by the
+/// work's library id. Works not listed, or listed with a mode this version
+/// does not know, open in [`ReadingMode::default`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReaderSettings {
+    /// Mode names by work id, both as strings: TOML keys are strings, and
+    /// a name from a newer version must not break the file.
+    pub modes: std::collections::BTreeMap<String, String>,
+}
+
+impl ReaderSettings {
+    /// The mode `work` was last read in.
+    #[must_use]
+    pub fn mode(&self, work: domain::ids::WorkId) -> ReadingMode {
+        self.modes
+            .get(&work.raw().to_string())
+            .and_then(|k| ReadingMode::from_key(k))
+            .unwrap_or_default()
+    }
+
+    /// Remembers `mode` for `work`. The default is not stored.
+    pub fn set_mode(&mut self, work: domain::ids::WorkId, mode: ReadingMode) {
+        let key = work.raw().to_string();
+        if mode == ReadingMode::default() {
+            self.modes.remove(&key);
+        } else {
+            self.modes.insert(key, mode.key().to_owned());
+        }
+    }
 }
 
 /// A section of Home. The settings file names sections by
@@ -438,5 +507,23 @@ mod tests {
             .window
             .map(|w| WindowGeometry { width: 1000.0, ..w });
         assert!(settings.window().is_some());
+    }
+
+    #[test]
+    fn reading_modes_are_remembered_per_work_through_the_file() {
+        use domain::ids::WorkId;
+        let (one, two) = (WorkId::from_raw(1), WorkId::from_raw(2));
+        let mut reader = ReaderSettings::default();
+        reader.set_mode(one, ReadingMode::Webtoon);
+        reader.set_mode(two, ReadingMode::Spread);
+        reader.set_mode(two, ReadingMode::Single);
+        let text = toml::to_string(&reader).unwrap();
+        assert!(text.contains("1 = \"webtoon\""), "{text}");
+        let back: ReaderSettings = toml::from_str(&text).unwrap();
+        assert_eq!(back.mode(one), ReadingMode::Webtoon);
+        assert_eq!(back.mode(two), ReadingMode::Single);
+        assert_eq!(back.modes.len(), 1, "the default is not stored");
+        let unknown: ReaderSettings = toml::from_str("[modes]\n3 = \"sideways\"\n").unwrap();
+        assert_eq!(unknown.mode(WorkId::from_raw(3)), ReadingMode::Single);
     }
 }
