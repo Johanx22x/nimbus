@@ -36,11 +36,19 @@ use super::{
 use crate::services::{
     Services,
     catalog::{Catalog, ReadTag},
-    catalog_cache::{Kept, ttl::AIRED_GRACE},
+    catalog_cache::{
+        Kept,
+        ttl::{AIRED_GRACE, AIRED_RECHECK},
+    },
 };
 
 /// Most works whose sections are kept.
 const KEPT_WORKS: usize = 16;
+
+/// Reads again, a little further apart each time, while the tracker
+/// still names an episode whose time has passed as the next: 5, 10, 20
+/// and 40 minutes after it.
+const MAX_AIRED_RETRIES: u32 = 4;
 
 /// Seconds after a failure that could pass (offline, a read that did not
 /// finish) before showing the page again reads it again.
@@ -110,6 +118,9 @@ pub struct Tracked {
     reads: Vec<Task<()>>,
     /// Reads the page again when its next episode airs.
     airing_timer: Option<Task<()>>,
+    /// Reads again since the next episode's time passed with the tracker
+    /// still naming it, at most [`MAX_AIRED_RETRIES`].
+    aired_retries: u32,
     /// Now, for tests; the clock otherwise.
     now: Option<u64>,
 }
@@ -166,6 +177,7 @@ impl Tracked {
             sections_tag: None,
             reads: Vec::new(),
             airing_timer: None,
+            aired_retries: 0,
             now: None,
         }
     }
@@ -285,6 +297,7 @@ impl Tracked {
         let other = self.key != Some(key);
         if other {
             self.stop_reads();
+            self.aired_retries = 0;
             self.tab = self.first_tab;
             self.spoilers = false;
             self.synopsis_open = false;
@@ -798,6 +811,7 @@ impl Tracked {
                 };
                 // The same page as drawn: nothing to tell.
                 if state == this.state {
+                    this.follow_airing(cx);
                     this.ensure_sections(cx);
                     return;
                 }
@@ -839,7 +853,9 @@ impl Tracked {
     }
 
     /// Reads the page and its episodes again a minute after the next
-    /// episode airs, while the page is open.
+    /// episode airs, while the page is open; and while the tracker still
+    /// names it once its time passed, again after a growing wait, at
+    /// most [`MAX_AIRED_RETRIES`] times.
     fn follow_airing<V: TrackedHost>(&mut self, cx: &mut Context<V>) {
         let (Some(key), Some(d)) = (self.key, self.details()) else {
             self.airing_timer = None;
@@ -849,8 +865,20 @@ impl Tracked {
             self.airing_timer = None;
             return;
         };
+        let now = self.now();
         let due = next.airing_at.saturating_add(AIRED_GRACE.as_secs());
-        let wait = std::time::Duration::from_secs(due.saturating_sub(self.now()));
+        let (wait, retry) = if due > now {
+            self.aired_retries = 0;
+            (due - now, false)
+        } else if self.aired_retries < MAX_AIRED_RETRIES {
+            // A second past the catalogue's own recheck, so the read asks.
+            let step = AIRED_RECHECK.as_secs() << self.aired_retries;
+            (step + 1, true)
+        } else {
+            self.airing_timer = None;
+            return;
+        };
+        let wait = std::time::Duration::from_secs(wait);
         self.airing_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |v: &mut V, cx| {
@@ -859,6 +887,9 @@ impl Tracked {
                     return;
                 }
                 this.airing_timer = None;
+                if retry {
+                    this.aired_retries += 1;
+                }
                 if let Some(s) = this.sections.get_mut(&key)
                     && matches!(s.episodes, Load::Ready(_) | Load::Failed(_))
                 {

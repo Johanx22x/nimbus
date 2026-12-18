@@ -1239,3 +1239,38 @@ fn the_page_is_read_again_when_its_next_episode_airs(cx: &mut TestAppContext) {
     });
     assert_eq!(next, Some(10));
 }
+
+#[gpui::test]
+fn a_page_that_still_names_an_aired_episode_is_read_again_a_few_times(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    let c = kept_catalog(&fake, dir.path(), inline_runner(), &clock);
+    let mut rig = rig_over(cx, c, None, (1600.0, 3200.0), key(MediaKind::Anime, 1));
+    assert_eq!(fake.count("details"), 1);
+    let airs = NOW + 2 * 86_400 + 5 * 3600;
+    let mut now = NOW;
+    let mut step = |rig: &mut Rig<'_>, by: u64| {
+        now += by;
+        *clock.lock().unwrap() = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now);
+        rig.view.update(rig.cx, |v, _| v.set_now(now));
+        rig.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(by));
+        rig.draw();
+    };
+    // The tracker keeps naming episode 9 as next, long after it aired.
+    step(&mut rig, airs + 60 - NOW);
+    assert_eq!(fake.count("details"), 2, "a minute after it airs");
+    // Then 5, 10, 20 and 40 minutes on (and a second, past the
+    // catalogue's own recheck).
+    for (i, wait) in [301, 601, 1201, 2401].into_iter().enumerate() {
+        step(&mut rig, wait - 1);
+        assert_eq!(fake.count("details"), 2 + i, "not yet");
+        step(&mut rig, 1);
+        assert_eq!(fake.count("details"), 3 + i, "retry {i}");
+    }
+    // And no more.
+    step(&mut rig, 6 * 3600);
+    assert_eq!(fake.count("details"), 6);
+}
