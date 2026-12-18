@@ -139,7 +139,7 @@ impl RemoteWorkView {
             images,
             back_label: SharedString::default(),
             scroll: SmoothScrollHandle::new(),
-            tracked: Tracked::new(services),
+            tracked: Tracked::new(services, cx),
         }
     }
 
@@ -178,6 +178,11 @@ impl RemoteWorkView {
     }
 
     /// Sets the clock the page reads, for tests.
+    #[cfg(test)]
+    pub(crate) fn first_row(&self) -> gpui::FocusHandle {
+        self.tracked.first_row()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_now(&mut self, now: u64) {
         self.tracked.set_now(now);
@@ -451,6 +456,7 @@ impl RemoteWorkView {
             earlier: t.earlier(),
             scroll: self.scroll.handle(),
             reveal: t.reveal(),
+            tracked: t,
         };
         let main: Vec<AnyElement> = match t.tab() {
             Tab::Overview => details::overview(&m, cx),

@@ -470,7 +470,7 @@ impl WorkView {
             cx.notify();
         })
         .detach();
-        let tracked = Tracked::new(services.clone());
+        let tracked = Tracked::new(services.clone(), cx);
         Self {
             services,
             images,
@@ -1448,6 +1448,7 @@ impl WorkView {
             earlier: t.earlier(),
             scroll: self.scroll.handle(),
             reveal: t.reveal(),
+            tracked: t,
         };
         let main: Vec<AnyElement> = match tab {
             Tab::Overview => details::overview(&m, cx),

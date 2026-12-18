@@ -899,3 +899,88 @@ fn a_long_runner_opens_around_the_next_episode(cx: &mut TestAppContext) {
     rig.click("work-earlier-rows");
     assert!(rig.has("work-row-971") && !rig.has("work-row-970"));
 }
+
+/// The first row of the window whose top is inside the page, and its y.
+fn top_row(rig: &mut Rig<'_>, rows: std::ops::RangeInclusive<u32>) -> (u32, Pixels) {
+    let page = rig.bounds("remote-work").expect("the page");
+    rows.filter_map(|n| {
+        let id: &'static str = Box::leak(format!("work-row-{n}").into_boxed_str());
+        rig.bounds(id).map(|b| (n, b.top()))
+    })
+    .find(|(_, top)| *top >= page.top())
+    .expect("a row on screen")
+}
+
+/// A runner whose list stands at `progress` of 1200 aired episodes.
+fn runner_at(cx: &mut TestAppContext, progress: u32) -> Rig<'_> {
+    let fake = fake();
+    let mut p = page(MediaKind::Anime);
+    p.episodes = (1..=1200)
+        .map(|n| EpisodeInfo {
+            number: n,
+            title: None,
+            airing_at: Some(NOW - 86_400 * u64::from(1300 - n)),
+        })
+        .collect();
+    fake.put_page(1, p);
+    fake.edit_work(1, |d| {
+        d.card.media.episodes = None;
+        d.card.next_airing = None;
+        if let Some(e) = d.list_entry.as_mut() {
+            e.progress.count = progress;
+        }
+    });
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        1600.0,
+        900.0,
+        key(MediaKind::Anime, 1),
+    );
+    rig.click("work-tab-episodes");
+    rig.draw();
+    rig
+}
+
+/// Scrolls so the "Show earlier" button sits 100 px under the page top.
+fn scroll_to_earlier(rig: &mut Rig<'_>) {
+    let page = rig.bounds("remote-work").expect("the page");
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll_handle());
+    let button = rig.bounds("work-earlier-rows").expect("Show earlier");
+    let y = scroll.offset().y + (page.top() + px(100.0) - button.top());
+    scroll.set_offset(gpui::point(px(0.0), y.min(px(0.0))));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+}
+
+#[gpui::test]
+fn showing_earlier_rows_keeps_the_row_on_screen_where_it_was(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 1080);
+    scroll_to_earlier(&mut rig);
+    let before = top_row(&mut rig, 1071..=1100);
+    rig.click("work-earlier-rows");
+    rig.draw();
+    assert!(rig.has("work-row-971"), "the rows above were added");
+    // The row that was on top is where it was; the added rows fill
+    // the button's place above it.
+    let id: &'static str = Box::leak(format!("work-row-{}", before.0).into_boxed_str());
+    assert_eq!(rig.bounds(id).map(|b| b.top()), Some(before.1));
+    assert!(top_row(&mut rig, 971..=1100).0 < before.0);
+}
+
+#[gpui::test]
+fn the_last_earlier_rows_hand_focus_to_the_first_row(cx: &mut TestAppContext) {
+    // From 141: one click shows 41.., the next reaches episode 1.
+    let mut rig = runner_at(cx, 150);
+    scroll_to_earlier(&mut rig);
+    rig.click("work-earlier-rows");
+    rig.draw();
+    let first = rig.view.read_with(rig.cx, |v, _| v.first_row());
+    assert!(!rig.cx.update(|window, _| first.is_focused(window)));
+    scroll_to_earlier(&mut rig);
+    rig.click("work-earlier-rows");
+    rig.draw();
+    assert!(!rig.has("work-earlier-rows"), "nothing is left above");
+    assert!(rig.cx.update(|window, _| first.is_focused(window)));
+}
