@@ -22,6 +22,18 @@ library-works = { $count ->
 }
 library-empty = Aún no hay nada aquí.
 library-scanning = Buscando archivos nuevos…
+library-empty-scanning = Buscando archivos en tus carpetas…
+library-empty-on-disk = Ninguna obra de esta lista tiene archivos en tus carpetas.
+library-empty-signed-out = Inicia sesión para traer tus listas del tracker.
+card-episodes = { $count ->
+    [one] 1 episodio
+   *[other] { $count } episodios
+}
+card-chapters = { $count ->
+    [one] 1 capítulo
+   *[other] { $count } capítulos
+}
+card-not-started = Sin empezar
 media-anime = Anime
 media-manga = Manga
 kind-anime = ANIME

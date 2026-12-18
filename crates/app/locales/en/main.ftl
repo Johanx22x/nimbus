@@ -22,6 +22,18 @@ library-works = { $count ->
 }
 library-empty = Nothing here yet.
 library-scanning = Looking for new files…
+library-empty-scanning = Looking for files in your folders…
+library-empty-on-disk = No work in this list has files in your folders.
+library-empty-signed-out = Sign in to bring your lists from the tracker.
+card-episodes = { $count ->
+    [one] 1 episode
+   *[other] { $count } episodes
+}
+card-chapters = { $count ->
+    [one] 1 chapter
+   *[other] { $count } chapters
+}
+card-not-started = Not started
 media-anime = Anime
 media-manga = Manga
 kind-anime = ANIME
