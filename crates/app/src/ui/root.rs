@@ -121,7 +121,11 @@ impl AppRoot {
         });
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
         let schedule = cx.new(|cx| ScheduleView::new(services.clone(), images.clone(), cx));
-        let discover = cx.new(|cx| DiscoverView::new(services.clone(), images.clone(), cx));
+        let discover = cx.new(|cx| {
+            let mut d = DiscoverView::new(services.clone(), images.clone(), cx);
+            d.share_trending(trending.clone(), cx);
+            d
+        });
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
@@ -359,8 +363,8 @@ impl AppRoot {
         &self.settings
     }
 
-    /// The shared trending list, for the screens that show it: Home now,
-    /// Discover once it is wired to it.
+    /// The shared trending list, for the screens that show it: Home's
+    /// row, and Discover's trending views start from it.
     #[must_use]
     pub fn trending(&self) -> &Entity<Trending> {
         &self.trending
@@ -1987,10 +1991,15 @@ mod tests {
 
     #[gpui::test]
     fn discover_reads_only_while_it_is_on_top(cx: &mut TestAppContext) {
-        use crate::services::{catalog::tests as catalogs, fake_catalog};
+        use crate::services::{catalog::tests as catalogs, discover::MIN_SHARED, fake_catalog};
         init(cx);
         let fake = fake_catalog::shared();
-        fake.put_work(RKind::Anime, 1, "Kite Season", false);
+        // Enough anime for Discover's anime tab to start from Home's
+        // read, too few manga for its manga tab.
+        for id in 1..=(MIN_SHARED as u64 + 6) {
+            fake.put_work(RKind::Anime, id, &format!("Anime {id}"), false);
+        }
+        fake.put_work(RKind::Manga, 900, "Paper Kites", false);
         let services = cx.new(|_| Services::detached());
         let catalog = catalogs::catalog(&fake, None);
         services.update(cx, |s, _| s.set_catalog(catalog));
@@ -1998,9 +2007,10 @@ mod tests {
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
         cx.run_until_parked();
-        // The reads so far are Home's "Trending now", anime and manga in
-        // one read: Discover, behind Home, read nothing.
+        // Home's "Trending now", anime and manga in one read: Discover,
+        // behind Home, read nothing.
         assert_eq!(fake.count("browse"), 1, "only Home's mixed trending row");
+        assert_eq!(fake.browses()[0].kind, None, "one mixed read");
         let entry = cx
             .debug_bounds("nav-discover")
             .expect("the sidebar links Discover");
@@ -2009,9 +2019,28 @@ mod tests {
         root.read_with(cx, |r, _| {
             assert_eq!(r.history().current(), Route::Discover);
         });
-        // Discover reads its own list until it is wired to the shared one.
-        assert_eq!(fake.count("browse"), 2, "Discover read its list on top");
         assert!(cx.debug_bounds("discover-card-0").is_some());
+        assert_eq!(
+            fake.count("browse"),
+            1,
+            "Discover's anime trending view started from Home's read"
+        );
+        root.update(cx, |r, cx| {
+            r.discover
+                .update(cx, |d, cx| d.set_tab(crate::nav::MediaKind::Manga, cx));
+        });
+        cx.executor().advance_clock(crate::ui::discover::DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(
+            fake.count("browse"),
+            2,
+            "one manga in Home's read is too few: the manga tab reads its own"
+        );
+        assert_eq!(
+            fake.browses()[1].kind,
+            Some(RKind::Manga),
+            "the manga tab's own list"
+        );
         cx.simulate_keystrokes("ctrl-1");
         root.update(cx, |r, cx| {
             r.discover.update(cx, |d, cx| {

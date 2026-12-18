@@ -66,11 +66,13 @@ use crate::{
     services::{
         Changed, Services,
         catalog::ReadTag,
+        convert,
         discover::{
             self, Discover, Failure, Feed, FeedKey, FeedState, Filters, MAX_ITEMS,
             MAX_SEARCH_CHARS, Request, seasons_at,
         },
         library::Item,
+        trending::{Trending, TrendingState},
     },
     theme::Theme,
 };
@@ -249,6 +251,9 @@ pub struct DiscoverView {
     focus: layout::CardFocus,
     smooth: SmoothScrollHandle,
     now: Rc<dyn Fn() -> SystemTime>,
+    /// The trending list Home reads too: each tab's trending view starts
+    /// from it when it can (see [`Discover::seed`]).
+    trending: Option<Entity<Trending>>,
 }
 
 impl EventEmitter<Navigate> for DiscoverView {}
@@ -500,6 +505,7 @@ impl DiscoverView {
             focus: layout::CardFocus::default(),
             smooth,
             now,
+            trending: None,
         };
         this.reindex(cx);
         this.sync_controls(cx);
@@ -754,6 +760,56 @@ impl DiscoverView {
                 .map(|t| t.name)
                 .collect()
         })
+    }
+
+    /// Starts each tab's trending view, nothing narrowing it, from
+    /// `trending`, the list Home shows, instead of reading it again when
+    /// that list holds enough of the tab's works (see [`Discover::seed`]).
+    /// While it is being read the view waits for it.
+    pub fn share_trending(&mut self, trending: Entity<Trending>, cx: &mut Context<Self>) {
+        cx.observe(&trending, |this, _, cx| {
+            let key = this.key();
+            if this.visible
+                && Discover::shares_trending(&key)
+                && this.feed().is_none_or(|f| f.items().is_empty())
+            {
+                this.ensure(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        self.trending = Some(trending);
+        if self.visible {
+            self.ensure(cx);
+        }
+    }
+
+    /// Starts the list `key` from the shared trending list if it can.
+    /// Returns whether the screen took it or waits for it, so it reads
+    /// nothing itself.
+    fn start_from_trending(&mut self, key: &FeedKey, cx: &mut Context<Self>) -> bool {
+        let Some(trending) = self.trending.clone() else {
+            return false;
+        };
+        if !Discover::shares_trending(key)
+            || self.lists.feed(key).is_some_and(|f| !f.items().is_empty())
+        {
+            return false;
+        }
+        trending.update(cx, Trending::want);
+        let shared = trending.read(cx);
+        match shared.state(cx) {
+            TrendingState::Loading => true,
+            TrendingState::Ready => shared.shared().is_some_and(|s| {
+                let hidden = s
+                    .hidden
+                    .get(&convert::tab_kind(key.tab))
+                    .copied()
+                    .unwrap_or(0);
+                self.lists.seed(key, s.cards, hidden, s.tag)
+            }),
+            TrendingState::Unavailable | TrendingState::Empty | TrendingState::Failed => false,
+        }
     }
 
     /// Discover came on top or went behind another screen. It reads only
@@ -1038,8 +1094,10 @@ impl DiscoverView {
         if !self.visible || self.services.read(cx).catalog().is_none() {
             return;
         }
+        let key = self.key();
         if self.read.is_none()
-            && let Some(r) = self.lists.open(&self.key())
+            && !self.start_from_trending(&key, cx)
+            && let Some(r) = self.lists.open(&key)
         {
             self.run(r, cx);
         }
@@ -2035,6 +2093,91 @@ mod tests {
             f.fake
                 .put_work(RemoteKind::Anime, id, &format!("Show {id}"), false);
         }
+    }
+
+    /// A view that starts its trending views from `trending`.
+    fn sharing(
+        f: &Fixture,
+        trending: &Entity<Trending>,
+        cx: &mut TestAppContext,
+    ) -> Entity<DiscoverView> {
+        cx.new(|cx| {
+            let mut v = build(f, cx);
+            v.share_trending(trending.clone(), cx);
+            v
+        })
+    }
+
+    #[gpui::test]
+    fn the_trending_view_waits_for_the_shared_list_and_starts_from_it(cx: &mut TestAppContext) {
+        use crate::services::{catalog::Job, discover::MIN_SHARED};
+        let jobs: Arc<std::sync::Mutex<Vec<Job>>> = Arc::default();
+        let queue = jobs.clone();
+        let f = fixture_on(
+            None,
+            Arc::new(move |job| queue.lock().unwrap().push(job)),
+            cx,
+        );
+        let last = MIN_SHARED as u64 + 4;
+        anime(&f, 1..=last);
+        f.fake
+            .put_work(RemoteKind::Manga, 900, "Paper Kites", false);
+        let trending = cx.new(|cx| Trending::new(f.services.clone(), cx));
+        let view = sharing(&f, &trending, cx);
+        let run_all = |cx: &mut TestAppContext| loop {
+            let ready: Vec<Job> = std::mem::take(&mut *jobs.lock().unwrap());
+            if ready.is_empty() {
+                break;
+            }
+            for job in ready {
+                job();
+            }
+            cx.run_until_parked();
+        };
+        show(&view, cx);
+        view.read_with(cx, |v, _| {
+            assert!(!v.reading(), "no read of its own while the shared one runs");
+        });
+        run_all(cx);
+        let kinds: Vec<_> = f.fake.browses().iter().map(|q| q.kind).collect();
+        assert_eq!(kinds, [None], "the shared read alone");
+        assert_eq!(ids(&view, cx), (1..=last).collect::<Vec<u64>>());
+        // The manga tab: one manga is too few, so it reads its own list.
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
+        settle(cx);
+        run_all(cx);
+        let kinds: Vec<_> = f.fake.browses().iter().map(|q| q.kind).collect();
+        assert_eq!(kinds, [None, Some(RemoteKind::Manga)]);
+        assert_eq!(ids(&view, cx), [900]);
+        // Another order on the anime tab is Discover's own list.
+        view.update(cx, |v, cx| {
+            v.set_tab(MediaKind::Anime, cx);
+            v.set_sort(DiscoverSort::Score, cx);
+        });
+        settle(cx);
+        run_all(cx);
+        assert_eq!(f.fake.browses().len(), 3);
+        assert_eq!(f.fake.browses()[2].kind, Some(RemoteKind::Anime));
+    }
+
+    #[gpui::test]
+    fn a_failed_shared_list_leaves_the_view_to_read_its_own(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=3);
+        f.fake
+            .fail_next(tracker::Error::Transport("offline".into()));
+        let trending = cx.new(|cx| Trending::new(f.services.clone(), cx));
+        let view = sharing(&f, &trending, cx);
+        show(&view, cx);
+        // The failed shared read, then its own.
+        assert_eq!(f.fake.count("browse"), 2);
+        let kinds: Vec<_> = f.fake.browses().iter().map(|q| q.kind).collect();
+        assert_eq!(
+            kinds,
+            [Some(RemoteKind::Anime)],
+            "its own after the failure"
+        );
+        assert_eq!(ids(&view, cx), [1, 2, 3]);
     }
 
     #[gpui::test]

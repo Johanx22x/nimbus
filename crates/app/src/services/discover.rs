@@ -60,6 +60,14 @@ pub const MAX_ITEMS: usize = 500;
 /// Most pages read for one list, even if pages come back short.
 pub const MAX_PAGES: u32 = 20;
 
+/// Fewest works of a tab's medium the shared trending list must hold
+/// for the tab's trending view to start from it ([`Discover::seed`]):
+/// about a screenful of cards in a common window. With fewer, the last
+/// row shows at once and the tab's first page is read anyway, so the
+/// view reads it itself from the start rather than show a few cards and
+/// then reshuffle.
+pub const MIN_SHARED: usize = 24;
+
 /// Most lists kept in memory; the least recently shown goes first.
 pub const MAX_FEEDS: usize = 24;
 
@@ -735,6 +743,65 @@ impl Discover {
         self.evict();
         self.feeds.insert(key.clone(), Feed::new(clock));
         self.request(key)
+    }
+
+    /// Whether `key` is the list [`Discover::seed`] may start from the
+    /// shared trending list: a tab's trending order, nothing narrowing
+    /// it.
+    #[must_use]
+    pub fn shares_trending(key: &FeedKey) -> bool {
+        key.filters == Filters::default()
+    }
+
+    /// Starts `key`, a tab's trending list (see
+    /// [`Discover::shares_trending`]), from `cards`: a mixed trending list
+    /// read under `read_with`, in the tracker's order, from its first
+    /// page on. Its works of the tab's medium, in order, are the top of
+    /// the tab's own list, so they are kept, filtered as an answer is,
+    /// and the next read is the tab's first page: what it repeats is
+    /// dropped, and the list goes on from there. `hidden` is how many
+    /// works of the medium the policy left out.
+    ///
+    /// Does nothing, returning false, for another list, under another
+    /// account or policy, for a list already kept or being read, or
+    /// when fewer than [`MIN_SHARED`] works are left: a screenful of
+    /// cards would read the first page at once anyway.
+    pub fn seed(
+        &mut self,
+        key: &FeedKey,
+        cards: &[MediaCard],
+        hidden: usize,
+        read_with: ReadTag,
+    ) -> bool {
+        if !Self::shares_trending(key)
+            || read_with != self.tag
+            || self.feeds.get(key).is_some_and(|f| !f.wants_page())
+        {
+            return false;
+        }
+        let kind = convert::tab_kind(key.tab);
+        let adult = stricter(self.tag.adult, read_with.adult);
+        let mut ids = HashSet::new();
+        let items: Vec<MediaCard> = cards
+            .iter()
+            .filter(|c| c.media.kind == kind && allowed(c, adult))
+            .filter(|c| ids.insert(c.media.id))
+            .take(MAX_ITEMS)
+            .cloned()
+            .collect();
+        if items.len() < MIN_SHARED {
+            return false;
+        }
+        self.clock += 1;
+        if !self.feeds.contains_key(key) {
+            self.evict();
+        }
+        let mut feed = Feed::new(self.clock);
+        feed.items = Arc::new(items);
+        feed.ids = ids;
+        feed.hidden = hidden;
+        self.feeds.insert(key.clone(), feed);
+        true
     }
 
     /// Forgets the read under way for `key`: its answer will be dropped,
@@ -1493,5 +1560,111 @@ mod tests {
                 .1
                 .is_none()
         );
+    }
+
+    /// A mixed trending page: anime 1.., with a manga every fourth.
+    fn mixed(anime: u64) -> Vec<MediaCard> {
+        let mut out = Vec::new();
+        for id in 1..=anime {
+            out.push(card(id, RKind::Anime, Some(false)));
+            if id % 4 == 0 {
+                out.push(card(1000 + id, RKind::Manga, Some(false)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_tabs_trending_list_starts_from_the_mixed_one_and_goes_on() {
+        let mut d = discover();
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
+        assert!(Discover::shares_trending(&k));
+        let shared = mixed(MIN_SHARED as u64 + 2);
+        assert!(d.seed(&k, &shared, 3, ReadTag::anonymous()));
+        let feed = d.feed(&k).unwrap();
+        let ids: Vec<u64> = feed.items().iter().map(|c| c.media.id.0).collect();
+        let want: Vec<u64> = (1..=MIN_SHARED as u64 + 2).collect();
+        assert_eq!(ids, want, "the anime alone, in order");
+        assert_eq!(feed.hidden(), 3);
+        assert_eq!(feed.state(), FeedState::Ready);
+        assert!(d.open(&k).is_none(), "nothing to read on showing it");
+        // The next read is the tab's own first page: what it repeats is
+        // dropped, the rest follows.
+        let r = d.more(&k).expect("the list goes on");
+        assert_eq!(r.page, PageRequest::first(PER_PAGE));
+        assert_eq!(r.kind, RKind::Anime);
+        assert!(d.finish(&k, r.generation, ok(page(1..51, 1, true))));
+        let ids: Vec<u64> = d
+            .feed(&k)
+            .unwrap()
+            .items()
+            .iter()
+            .map(|c| c.media.id.0)
+            .collect();
+        assert_eq!(ids, (1..51).collect::<Vec<u64>>(), "no repeats, no gaps");
+        assert_eq!(d.more(&k).unwrap().page.page, 2);
+    }
+
+    #[test]
+    fn only_an_unnarrowed_trending_list_under_the_same_tag_is_seeded() {
+        let shared = mixed(MIN_SHARED as u64 * 2);
+        let mut d = discover();
+        let other_sort = key(MediaKind::Anime, DiscoverSort::Score);
+        assert!(!Discover::shares_trending(&other_sort));
+        assert!(!d.seed(&other_sort, &shared, 0, ReadTag::anonymous()));
+        let mut narrowed = key(MediaKind::Anime, DiscoverSort::Trending);
+        narrowed.filters.year = Some(2026);
+        assert!(!d.seed(&narrowed, &shared, 0, ReadTag::anonymous()));
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
+        assert!(
+            !d.seed(&k, &shared, 0, open_tag()),
+            "another account's read"
+        );
+        // A list being read is left to its read.
+        let r = d.open(&k).unwrap();
+        assert!(!d.seed(&k, &shared, 0, ReadTag::anonymous()));
+        assert!(d.finish(&k, r.generation, ok(page(1..3, 1, false))));
+        assert!(
+            !d.seed(&k, &shared, 0, ReadTag::anonymous()),
+            "already kept"
+        );
+        assert_eq!(d.feed(&k).unwrap().items().len(), 2);
+    }
+
+    #[test]
+    fn too_few_works_of_the_medium_are_not_seeded() {
+        let mut d = discover();
+        let manga = key(MediaKind::Manga, DiscoverSort::Trending);
+        // 4 * MIN_SHARED anime bring MIN_SHARED manga; one less is short.
+        let shared = mixed(MIN_SHARED as u64 * 4 - 4);
+        assert!(!d.seed(&manga, &shared, 0, ReadTag::anonymous()));
+        assert!(d.feed(&manga).is_none(), "nothing kept");
+        let shared = mixed(MIN_SHARED as u64 * 4);
+        assert!(d.seed(&manga, &shared, 0, ReadTag::anonymous()));
+        assert!(
+            d.feed(&manga)
+                .unwrap()
+                .items()
+                .iter()
+                .all(|c| c.media.kind == RKind::Manga)
+        );
+    }
+
+    #[test]
+    fn a_seed_holds_to_the_stricter_policy() {
+        let mut d = Discover::new(open_tag(), Some(now()));
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
+        let mut shared = mixed(MIN_SHARED as u64 + 1);
+        shared[0].media.is_adult = Some(true);
+        shared[1].media.is_adult = None;
+        assert!(d.seed(&k, &shared, 0, open_tag()));
+        assert_eq!(d.feed(&k).unwrap().items().len(), MIN_SHARED + 1, "allowed");
+        let mut d = discover();
+        let tag = ReadTag::anonymous();
+        assert!(!d.seed(&k, &shared, 0, tag), "two left out: too few");
+        shared.extend((5000..5002).map(|id| card(id, RKind::Anime, Some(false))));
+        assert!(d.seed(&k, &shared, 0, tag));
+        let items = d.feed(&k).unwrap().items();
+        assert!(items.iter().all(|c| c.media.is_adult == Some(false)));
     }
 }
