@@ -66,6 +66,10 @@ impl Drop for InFlight {
 }
 
 impl SearchSource for TrackerSearch {
+    fn run(&self, job: super::catalog::Job) {
+        self.catalog.run(job);
+    }
+
     fn search(&self, query: &str) -> Vec<RemoteHit> {
         let text = query.trim();
         if text.is_empty() {
@@ -167,6 +171,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(700));
         let again: Vec<_> = s.search("quick").into_iter().map(|h| h.title).collect();
         assert_eq!(again, ["Quick Fox"]);
+    }
+
+    #[test]
+    fn searches_run_on_the_catalogue_runner() {
+        let fake = fake_catalog::shared();
+        let jobs: Arc<std::sync::Mutex<Vec<crate::services::catalog::Job>>> = Arc::default();
+        let q = jobs.clone();
+        let c = Arc::new(Catalog::new(
+            fake,
+            crate::services::session::SharedSession::default(),
+            Arc::new(move |job| q.lock().unwrap().push(job)),
+            Arc::new(|_| {}),
+        ));
+        let s = TrackerSearch::new(c);
+        s.run(Box::new(|| {}));
+        assert_eq!(jobs.lock().unwrap().len(), 1);
     }
 
     #[test]

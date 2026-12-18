@@ -13,7 +13,7 @@
 //! root view puts it back where it was when it closes, or on the new
 //! screen when a result opened one.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -296,9 +296,16 @@ impl Palette {
         // keystroke's search runs.
         self.search = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
-            let hits = cx
-                .background_spawn(async move { source.search(&query) })
-                .await;
+            // On the source's own runner: a tracker search may wait for
+            // seconds, and must not hold one of GPUI's shared threads.
+            let (tx, rx) = async_channel::bounded(1);
+            let searcher = Arc::clone(&source);
+            source.run(Box::new(move || {
+                let _ = tx.send_blocking(searcher.search(&query));
+            }));
+            let Ok(hits) = rx.recv().await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| this.apply_hits(generation, hits, cx));
         }));
     }
