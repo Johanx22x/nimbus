@@ -22,9 +22,18 @@ use tracker::{
 
 use super::*;
 use crate::services::{
-    activity::Reach,
+    activity::{self, Activity, Network, Problem, Reach, SyncActivity},
     session::{FakeSecrets, Fixed, Signed},
 };
+
+/// What the activity indicator makes of `status` while online and idle.
+fn shown(status: &SyncStatus) -> Activity {
+    activity::summarize(status, &SyncActivity::default(), Network::Online, &[])
+}
+
+fn quiet(status: &SyncStatus) -> bool {
+    matches!(shown(status), Activity::Idle { .. })
+}
 
 pub(crate) struct Fixture {
     pub dir: tempfile::TempDir,
@@ -179,7 +188,7 @@ fn a_pass_links_by_title_within_the_kind_and_mirrors_the_entry() {
     let mut e = engine(&f, true);
     let report = e.cycle(now());
     assert!(report.links_changed);
-    assert_eq!(report.status.notice(), None);
+    assert!(quiet(&report.status));
     assert_eq!(
         report.status.session,
         SessionState::SignedIn {
@@ -249,14 +258,20 @@ fn offline_changes_wait_and_go_out_once_the_tracker_answers() {
 
     f.fake.set_offline(true);
     let report = e.cycle(now());
-    assert_eq!(report.status.notice(), Some(Notice::Waiting(1)));
+    assert_eq!(
+        shown(&report.status),
+        Activity::Syncing {
+            pending: 1,
+            running: false
+        }
+    );
     assert!(report.retry_in.is_some(), "a transport error is retried");
     assert_eq!(report.reach, Reach::Unreachable, "offline is told apart");
     assert_eq!(f.fake.writes(), Vec::<FakeWrite>::new());
 
     f.fake.set_offline(false);
     let report = e.cycle(now());
-    assert_eq!(report.status.notice(), None);
+    assert!(quiet(&report.status));
     assert_eq!(report.reach, Reach::Answered);
     assert_eq!(f.fake.writes().len(), 1);
 }
@@ -289,7 +304,10 @@ fn a_refused_token_shows_expired_sign_in_and_keeps_changes() {
     f.fake.fail_next(Error::Unauthorized);
     let report = e.cycle(now());
     assert_eq!(report.status.session, SessionState::Expired);
-    assert_eq!(report.status.notice(), Some(Notice::SignInExpired));
+    assert_eq!(
+        shown(&report.status),
+        Activity::Error(Problem::SignInExpired)
+    );
     assert_eq!(report.retry_in, None, "a refused token is not retried");
     assert_eq!(report.status.pending, 1);
 }
@@ -300,7 +318,7 @@ fn without_a_token_nothing_is_sent_and_the_sidebar_stays_quiet() {
     let mut e = engine(&f, false);
     let report = e.cycle(now());
     assert_eq!(report.status.session, SessionState::SignedOut);
-    assert_eq!(report.status.notice(), None);
+    assert!(quiet(&report.status));
     assert_eq!(f.fake.calls(), 0);
     assert_eq!(report.reach, Reach::NotTried);
 }
@@ -611,7 +629,10 @@ fn a_kept_session_whose_token_ran_out_is_not_used() {
     let calls = f.fake.calls();
     let report = e.cycle(at(1_700_000_100 + 1));
     assert_eq!(report.status.session, SessionState::Expired);
-    assert_eq!(report.status.notice(), Some(Notice::SignInExpired));
+    assert_eq!(
+        shown(&report.status),
+        Activity::Error(Problem::SignInExpired)
+    );
     assert_eq!(f.fake.calls(), calls, "the expired token was not sent");
 }
 
@@ -636,7 +657,13 @@ fn a_change_refused_for_good_fails_alone_and_stops_after_max_attempts() {
     let report = e.cycle(now());
     assert_eq!(update_counts(&f), [1], "the other change still went");
     assert_eq!(report.retry_in, None, "a refusal is not retried on a timer");
-    assert_eq!(report.status.notice(), Some(Notice::Waiting(1)));
+    assert_eq!(
+        shown(&report.status),
+        Activity::Syncing {
+            pending: 1,
+            running: false
+        }
+    );
 
     for _ in 1..MAX_ATTEMPTS {
         e.cycle(now());
@@ -644,7 +671,7 @@ fn a_change_refused_for_good_fails_alone_and_stops_after_max_attempts() {
     let report = e.cycle(now());
     assert_eq!(report.status.pending, 0);
     assert_eq!(report.status.refused, 1);
-    assert_eq!(report.status.notice(), Some(Notice::Refused(1)));
+    assert_eq!(shown(&report.status), Activity::Error(Problem::Refused(1)));
     let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
     assert_eq!(rows.len(), 1, "a refused change is kept");
     assert_eq!(rows[0].attempts, MAX_ATTEMPTS, "and no longer sent");

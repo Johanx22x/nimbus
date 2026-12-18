@@ -46,17 +46,90 @@ progress-episodes = Ep. { $done }
 progress-episodes-of = Ep. { $done } de { $total }
 back-to-library-list = Biblioteca · { $list }
 
-## Sync
+## Activity indicator
 
-sync-waiting = { $count ->
-    [one] 1 cambio pendiente de sincronizar
-   *[other] { $count } cambios pendientes de sincronizar
+activity-title = Actividad
+activity-online = En línea
+activity-no-connection = Sin conexión
+activity-synced = Sincronizado
+activity-tracker = Sincronización con el tracker
+activity-not-synced-yet = Aún sin sincronizar
+activity-not-syncing = Sin sincronizar
+activity-signed-out = Sin sesión iniciada
+activity-no-tracker = Ningún tracker configurado
+activity-syncing = Sincronizando
+activity-reading-lists = Leyendo tus listas
+activity-to-tracker = { $count ->
+    [one] 1 cambio hacia tu tracker
+   *[other] { $count } cambios hacia tu tracker
 }
-sync-refused = { $count ->
-    [one] 1 cambio rechazado por el tracker
-   *[other] { $count } cambios rechazados por el tracker
+activity-offline = Sin conexión
+activity-later = { $count ->
+    [one] 1 cambio se sincronizará después
+   *[other] { $count } cambios se sincronizarán después
 }
-sync-expired = Vuelve a iniciar sesión para sincronizar
+activity-nothing-waiting = Nada pendiente
+activity-failed = Falló la sincronización
+activity-see-why = Haz clic para ver por qué
+activity-downloading = Descargando { $count }
+activity-ago-now = ahora mismo
+activity-ago-minutes = hace { $count } min
+activity-ago-hours = hace { $count } h
+activity-ago-days = { $count ->
+    [one] ayer
+   *[other] hace { $count } días
+}
+activity-retry-soon = Se volverá a intentar en un momento.
+activity-retry-in = { $count ->
+    [one] Se volverá a intentar en 1 minuto.
+   *[other] Se volverá a intentar en { $count } minutos.
+}
+activity-tag-up-to-date = Al día
+activity-tag-sending = Enviando { $count }
+activity-tag-waiting = { $count } pendientes
+activity-tag-failed = Falló
+activity-tag-signed-out = Sin sesión
+activity-line-idle = Última sincronización: { $when }. Nada pendiente.
+activity-line-not-yet = Ninguna sincronización ha terminado desde que se abrió la app.
+activity-line-sending = { $count ->
+    [one] 1 cambio va de camino a tu tracker.
+   *[other] { $count } cambios van de camino a tu tracker.
+}
+activity-line-reading = Leyendo tus listas del tracker.
+activity-line-waiting = { $count ->
+    [one] 1 cambio espera a ser enviado.
+   *[other] { $count } cambios esperan a ser enviados.
+}
+activity-line-stopped = La última sincronización se detuvo: { $detail }.
+activity-line-offline = Tu lectura se guarda en este dispositivo y llega a tu tracker cuando vuelvas a tener conexión.
+activity-line-expired = { $count ->
+    [0] Tu sesión del tracker ha caducado. Vuelve a iniciar sesión para seguir sincronizando.
+    [one] Tu sesión del tracker ha caducado. Vuelve a iniciar sesión para enviar 1 cambio pendiente.
+   *[other] Tu sesión del tracker ha caducado. Vuelve a iniciar sesión para enviar { $count } cambios pendientes.
+}
+activity-line-refused = { $count ->
+    [one] Tu tracker rechazó 1 cambio. Se guarda en este dispositivo y ya no se envía.
+   *[other] Tu tracker rechazó { $count } cambios. Se guardan en este dispositivo y ya no se envían.
+}
+activity-line-signed-out = Inicia sesión en tu tracker para sincronizar tu progreso.
+activity-line-no-tracker = No hay ningún tracker configurado. Tu biblioteca se queda en este dispositivo.
+activity-sync-now = Sincronizar ahora
+activity-try-again = Reintentar
+activity-sign-in = Iniciar sesión
+activity-sign-in-again = Volver a iniciar sesión
+activity-open-settings = Abrir ajustes
+activity-downloads = Descargas
+activity-nothing-downloading = No se está descargando nada.
+activity-download-meta = { $rate } · { $peers ->
+    [one] 1 par
+   *[other] { $peers } pares
+}
+activity-pause = Pausar
+activity-resume = Reanudar
+activity-covers-loading = Cargando { $count } portadas
+activity-covers-loaded = Todas las portadas cargadas
+activity-covers-cached = Portadas desde la caché
+activity-library-local = Biblioteca en este dispositivo
 
 ## Work detail
 

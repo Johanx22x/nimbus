@@ -46,17 +46,90 @@ progress-episodes = Ep. { $done }
 progress-episodes-of = Ep. { $done } of { $total }
 back-to-library-list = Library · { $list }
 
-## Sync
+## Activity indicator
 
-sync-waiting = { $count ->
-    [one] 1 change waiting to sync
-   *[other] { $count } changes waiting to sync
+activity-title = Activity
+activity-online = Online
+activity-no-connection = No connection
+activity-synced = Synced
+activity-tracker = Tracker sync
+activity-not-synced-yet = Not synced yet
+activity-not-syncing = Not syncing
+activity-signed-out = Not signed in
+activity-no-tracker = No tracker set up
+activity-syncing = Syncing
+activity-reading-lists = Reading your lists
+activity-to-tracker = { $count ->
+    [one] 1 change to your tracker
+   *[other] { $count } changes to your tracker
 }
-sync-refused = { $count ->
-    [one] 1 change the tracker refused
-   *[other] { $count } changes the tracker refused
+activity-offline = Offline
+activity-later = { $count ->
+    [one] 1 change will sync later
+   *[other] { $count } changes will sync later
 }
-sync-expired = Sign in again to sync
+activity-nothing-waiting = Nothing waiting
+activity-failed = Sync failed
+activity-see-why = Click to see why
+activity-downloading = Downloading { $count }
+activity-ago-now = just now
+activity-ago-minutes = { $count } min ago
+activity-ago-hours = { $count } h ago
+activity-ago-days = { $count ->
+    [one] yesterday
+   *[other] { $count } days ago
+}
+activity-retry-soon = Trying again in a moment.
+activity-retry-in = { $count ->
+    [one] Trying again in 1 minute.
+   *[other] Trying again in { $count } minutes.
+}
+activity-tag-up-to-date = Up to date
+activity-tag-sending = Sending { $count }
+activity-tag-waiting = { $count } waiting
+activity-tag-failed = Failed
+activity-tag-signed-out = Signed out
+activity-line-idle = Last synced { $when }. Nothing waiting.
+activity-line-not-yet = No sync has finished since the app started.
+activity-line-sending = { $count ->
+    [one] 1 change is on its way to your tracker.
+   *[other] { $count } changes are on their way to your tracker.
+}
+activity-line-reading = Reading your lists from your tracker.
+activity-line-waiting = { $count ->
+    [one] 1 change is waiting to be sent.
+   *[other] { $count } changes are waiting to be sent.
+}
+activity-line-stopped = The last sync stopped: { $detail }.
+activity-line-offline = Your reading is saved on this device and goes to your tracker when you are back online.
+activity-line-expired = { $count ->
+    [0] Your tracker session has expired. Sign in again to keep syncing.
+    [one] Your tracker session has expired. Sign in again to send 1 waiting change.
+   *[other] Your tracker session has expired. Sign in again to send { $count } waiting changes.
+}
+activity-line-refused = { $count ->
+    [one] Your tracker refused 1 change. It is kept on this device and no longer sent.
+   *[other] Your tracker refused { $count } changes. They are kept on this device and no longer sent.
+}
+activity-line-signed-out = Sign in to your tracker to sync your progress.
+activity-line-no-tracker = No tracker is set up. Your library stays on this device.
+activity-sync-now = Sync now
+activity-try-again = Try again
+activity-sign-in = Sign in
+activity-sign-in-again = Sign in again
+activity-open-settings = Open settings
+activity-downloads = Downloads
+activity-nothing-downloading = Nothing downloading.
+activity-download-meta = { $rate } · { $peers ->
+    [one] 1 peer
+   *[other] { $peers } peers
+}
+activity-pause = Pause
+activity-resume = Resume
+activity-covers-loading = Covers loading { $count }
+activity-covers-loaded = Covers all loaded
+activity-covers-cached = Covers from cache
+activity-library-local = Library on this device
 
 ## Work detail
 

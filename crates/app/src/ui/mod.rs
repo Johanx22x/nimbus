@@ -5,6 +5,7 @@
 //! the approved design; the reader is a placeholder. Shared controls live here, drawn
 //! from the theme tokens only.
 
+pub mod activity;
 pub mod cover;
 pub mod discover;
 pub mod first_run;

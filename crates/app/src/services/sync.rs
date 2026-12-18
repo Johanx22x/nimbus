@@ -69,17 +69,6 @@ const OUTBOX_BATCH: usize = 200;
 /// no longer sent. It stays in the outbox, counted as refused.
 pub const MAX_ATTEMPTS: u32 = 5;
 
-/// The quiet sidebar line, when there is one to show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Notice {
-    /// Changes wait in the outbox.
-    Waiting(usize),
-    /// The tracker refused changes for good; they are no longer sent.
-    Refused(usize),
-    /// The tracker refused the token: sign in again.
-    SignInExpired,
-}
-
 /// The sync state for the UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncStatus {
@@ -99,24 +88,6 @@ pub struct SyncStatus {
     /// sync state now: kept, and sent only once that account signs in
     /// again (ADR 0007).
     pub held: usize,
-}
-
-impl SyncStatus {
-    /// What the sidebar says: nothing while healthy. An expired sign-in
-    /// wins over the rest, because signing in is what sends changes;
-    /// refused changes win over waiting ones, because they need a look.
-    #[must_use]
-    pub fn notice(&self) -> Option<Notice> {
-        if self.session == SessionState::Expired {
-            Some(Notice::SignInExpired)
-        } else if self.refused > 0 {
-            Some(Notice::Refused(self.refused))
-        } else if self.pending > 0 {
-            Some(Notice::Waiting(self.pending))
-        } else {
-            None
-        }
-    }
 }
 
 /// What one pass did.
