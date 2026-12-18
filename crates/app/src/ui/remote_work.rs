@@ -11,6 +11,8 @@
 //! lists of works that already have an entry, and adding one is a write
 //! this page should not make without its own review step.
 
+use std::sync::Arc;
+
 use fluent_bundle::FluentArgs;
 use gpui::{
     App, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -25,7 +27,7 @@ use super::{Back, cover, kind_badge, muted, primary_button};
 use crate::{
     i18n::Translate,
     images::ImageCache,
-    services::{Services, convert, covers},
+    services::{Changed, Services, catalog::ReadTag, convert, covers},
     theme::Theme,
 };
 
@@ -86,6 +88,9 @@ pub struct RemoteWorkView {
     key: Option<RemoteKey>,
     back_label: SharedString,
     state: PageState,
+    /// The session's tag when the page was read: a page read under one
+    /// policy or account is not shown under another.
+    loaded: Option<ReadTag>,
     load: Option<Task<()>>,
 }
 
@@ -99,14 +104,30 @@ impl RemoteWorkView {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        // A sign-in, sign-out or another account may change what the page
+        // may show: read it again under the new session.
+        cx.subscribe(&services, |this, _, changed, cx| {
+            if *changed == Changed::Status && this.key.is_some() && this.stale(cx) {
+                this.load(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             services,
             images,
             key: None,
             back_label: SharedString::default(),
             state: PageState::Idle,
+            loaded: None,
             load: None,
         }
+    }
+
+    /// Whether the page was read under another session than the one now.
+    fn stale(&self, cx: &gpui::App) -> bool {
+        let now = self.services.read(cx).catalog().map(|c| c.tag());
+        now != self.loaded
     }
 
     /// Opens `key`, reading it from the tracker unless it is already
@@ -114,7 +135,7 @@ impl RemoteWorkView {
     pub fn open(&mut self, key: RemoteKey, back_label: SharedString, cx: &mut Context<Self>) {
         self.back_label = back_label;
         let loaded = matches!(self.state, PageState::Ready(_) | PageState::Loading);
-        if self.key != Some(key) || !loaded {
+        if self.key != Some(key) || !loaded || self.stale(cx) {
             self.key = Some(key);
             self.load(cx);
         }
@@ -134,15 +155,23 @@ impl RemoteWorkView {
             return;
         };
         self.state = PageState::Loading;
-        let read = cx
-            .background_executor()
-            .spawn(async move { catalog.details(key) });
+        // What it is read under now; the read says what it used.
+        self.loaded = Some(catalog.tag());
+        // A blocking read: on the catalogue's own runner, not GPUI's pool.
+        let (tx, rx) = async_channel::bounded(1);
+        let reader = Arc::clone(&catalog);
+        catalog.run(Box::new(move || {
+            let _ = tx.send_blocking(reader.details_tagged(key));
+        }));
         self.load = Some(cx.spawn(async move |this, cx| {
-            let result = read.await;
+            let Ok((result, tag)) = rx.recv().await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.key != Some(key) {
                     return;
                 }
+                this.loaded = Some(tag);
                 this.state = match result {
                     Ok(details) => PageState::Ready(Box::new(details)),
                     Err(e) => {
@@ -405,8 +434,14 @@ mod tests {
 
     use super::*;
     use crate::services::{
-        catalog::tests::{catalog, session},
+        catalog::{
+            Catalog, Job, Runner, inline_runner,
+            tests::{catalog, session},
+        },
         fake_catalog::{self, CatalogFake},
+        session::SharedSession,
+        sync::SyncStatus,
+        worker::Event,
     };
 
     fn page(fake: &Arc<CatalogFake>, cx: &mut TestAppContext) -> Entity<RemoteWorkView> {
@@ -416,6 +451,83 @@ mod tests {
         services.update(cx, |s, _| s.set_catalog(c));
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
         cx.new(|cx| RemoteWorkView::new(services, images, cx))
+    }
+
+    /// A page over a catalogue whose session the test changes, running
+    /// reads on `runner`.
+    fn page_in(
+        fake: &Arc<CatalogFake>,
+        shared: &SharedSession,
+        runner: Runner,
+        cx: &mut TestAppContext,
+    ) -> (Entity<RemoteWorkView>, Entity<Services>) {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let c = Arc::new(Catalog::new(
+            fake.clone(),
+            shared.clone(),
+            runner,
+            Arc::new(|_| {}),
+        ));
+        services.update(cx, |s, _| s.set_catalog(c));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let s = services.clone();
+        (cx.new(|cx| RemoteWorkView::new(s, images, cx)), services)
+    }
+
+    #[gpui::test]
+    fn a_page_read_under_one_session_is_read_again_under_another(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(MediaKind::Anime, 9, "Night Garden", true);
+        let shared = SharedSession::default();
+        shared.set(Some(session(Some(true))));
+        let (view, services) = page_in(&fake, &shared, inline_runner(), cx);
+        assert!(matches!(open(&view, key, cx), PageState::Ready(_)));
+        // Signed out: the status change makes the page read again.
+        shared.set(None);
+        services.update(cx, |s, cx| {
+            s.apply(Event::Status(SyncStatus::default()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.state().clone()),
+            PageState::Failed(Failure::Hidden)
+        );
+        assert_eq!(fake.count("details"), 2);
+        // Signed in again: opening it reads it again.
+        shared.set(Some(session(Some(true))));
+        assert!(matches!(open(&view, key, cx), PageState::Ready(_)));
+        assert_eq!(fake.count("details"), 3);
+        // Opening it again under the same session does not ask again...
+        view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+        assert_eq!(fake.count("details"), 3);
+        // ...but under another one it does, even before a status change.
+        shared.set(None);
+        assert_eq!(open(&view, key, cx), PageState::Failed(Failure::Hidden));
+        assert_eq!(fake.count("details"), 4);
+    }
+
+    #[gpui::test]
+    fn the_page_reads_on_the_catalogue_runner(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
+        let jobs: Arc<std::sync::Mutex<Vec<Job>>> = Arc::default();
+        let q = jobs.clone();
+        let runner: Runner = Arc::new(move |job| q.lock().unwrap().push(job));
+        let (view, _) = page_in(&fake, &SharedSession::default(), runner, cx);
+        view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(fake.count("details"), 0, "not on GPUI's pool");
+        let queued = std::mem::take(&mut *jobs.lock().unwrap());
+        assert_eq!(queued.len(), 1);
+        for job in queued {
+            job();
+        }
+        cx.run_until_parked();
+        assert!(matches!(
+            view.read_with(cx, |v, _| v.state().clone()),
+            PageState::Ready(_)
+        ));
     }
 
     fn open(view: &Entity<RemoteWorkView>, key: RemoteKey, cx: &mut TestAppContext) -> PageState {

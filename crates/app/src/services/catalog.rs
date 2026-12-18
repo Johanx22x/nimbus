@@ -174,6 +174,12 @@ impl Catalog {
         }
     }
 
+    /// Runs `job` on the catalogue's runner, for a blocking read a
+    /// screen makes: never on the UI thread, nor on GPUI's shared pool.
+    pub fn run(&self, job: Job) {
+        (self.runner)(job);
+    }
+
     /// The adult content policy for the session as it is now.
     #[must_use]
     pub fn adult(&self) -> AdultContent {

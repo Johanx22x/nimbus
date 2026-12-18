@@ -588,7 +588,10 @@ mod tests {
         for job in old {
             job();
         }
-        assert!(lock(&c.airing).slots.is_empty(), "the old answer was dropped");
+        assert!(
+            lock(&c.airing).slots.is_empty(),
+            "the old answer was dropped"
+        );
         let v = c.airing_view(&all, window(T0, T0 + 86_400));
         assert_eq!(v.state, AiringState::Loading);
         assert_eq!(v.episodes, []);
