@@ -26,6 +26,7 @@ use super::{input::FieldEvent, input::TextField, kind_badge, library::progress_l
 use crate::{
     i18n::Translate,
     nav::{MediaKind, Route, WorkKey},
+    scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Changed, Services, convert,
         library::{self, Item},
@@ -108,6 +109,8 @@ pub struct Palette {
     /// Counts queries, so an answer for an older one is dropped.
     generation: u64,
     closed: bool,
+    /// The results list.
+    scroll: SmoothScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -164,6 +167,7 @@ impl Palette {
             search: None,
             generation: 0,
             closed: false,
+            scroll: SmoothScrollHandle::new(),
             _subscriptions: vec![changes, library, trap],
         };
         this.refresh_local(cx);
@@ -275,7 +279,38 @@ impl Palette {
             .filter(|ix| self.route(rows[*ix]).is_some())
             .or_else(|| rows.iter().position(|r| self.route(*r).is_some()))
             .unwrap_or(0);
+        self.reveal(false);
         cx.notify();
+    }
+
+    /// The groups in display order: heading, first row, number of rows.
+    fn groups(&self) -> [(&'static str, usize, usize); 3] {
+        [
+            ("palette-library", 0, self.library.len()),
+            ("palette-tracker", self.library.len(), self.tracker.len()),
+            (
+                "palette-goto",
+                self.library.len() + self.tracker.len(),
+                self.commands.len(),
+            ),
+        ]
+    }
+
+    /// Scrolls the results so the highlighted row shows; with `heading`,
+    /// the heading of its group too when it is the group's first row.
+    fn reveal(&self, heading: bool) {
+        let ix = self.selected;
+        // Each group shown puts its heading before its rows.
+        let mut child = ix;
+        let mut first = false;
+        for (_, start, len) in self.groups() {
+            if len > 0 && start <= ix {
+                child += 1;
+                first = start == ix;
+            }
+        }
+        let child = if heading && first { child - 1 } else { child };
+        self.scroll.handle().scroll_to_item(child);
     }
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
@@ -355,6 +390,8 @@ impl Palette {
             .saturating_add_signed(by)
             .min(openable.len().saturating_sub(1));
         self.selected = openable[to];
+        // Going up onto a group's first row shows its heading as well.
+        self.reveal(by < 0);
         cx.notify();
     }
 
@@ -463,15 +500,7 @@ impl Render for Palette {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let rows = self.rows();
-        let groups = [
-            ("palette-library", 0, self.library.len()),
-            ("palette-tracker", self.library.len(), self.tracker.len()),
-            (
-                "palette-goto",
-                self.library.len() + self.tracker.len(),
-                self.commands.len(),
-            ),
-        ];
+        let groups = self.groups();
         let mut list: Vec<gpui::AnyElement> = Vec::new();
         for (heading, start, len) in groups {
             if len == 0 {
@@ -519,16 +548,19 @@ impl Render for Palette {
             .shadow_lg()
             .overflow_hidden()
             .child(div().p(theme.spacing.md).child(self.field.clone()))
-            .child(
+            .child(smooth_scroll(
+                &self.scroll,
                 div()
                     .id("palette-results")
+                    .debug_selector(|| "palette-results".into())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(self.scroll.handle())
                     .px(theme.spacing.sm)
                     .pb(theme.spacing.sm)
                     .children(list),
-            )
+            ))
             .child(
                 div()
                     .px(theme.spacing.lg)
@@ -539,5 +571,90 @@ impl Render for Palette {
                     .text_color(c.text_muted)
                     .child(cx.t("palette-keys")),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
+    use tracker::{ListStatus, MediaKind as RKind, fake};
+
+    use super::*;
+    use crate::services::{model::RemoteSnapshot, worker::Event};
+
+    /// A palette over eight works: with nothing typed, six recent works
+    /// and six screens, more than its results area holds.
+    fn open(cx: &mut TestAppContext) -> (Entity<Palette>, &mut VisualTestContext) {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let entries = (1..=8)
+            .map(|n| {
+                fake::entry(
+                    RKind::Anime,
+                    n,
+                    &format!("Work {n}"),
+                    ListStatus::Current,
+                    1,
+                )
+            })
+            .collect();
+        let snapshot = RemoteSnapshot {
+            entries,
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snapshot)), cx));
+        let (palette, cx) = cx.add_window_view(|window, cx| Palette::new(&services, window, cx));
+        cx.run_until_parked();
+        (palette, cx)
+    }
+
+    fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+    }
+
+    fn shows(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+        let area = bounds(cx, "palette-results");
+        let row = bounds(cx, selector);
+        row.top() >= area.top() && row.bottom() <= area.bottom()
+    }
+
+    #[gpui::test]
+    fn arrow_keys_scroll_the_highlighted_row_into_view(cx: &mut TestAppContext) {
+        let (palette, cx) = open(cx);
+        let last = palette.read_with(cx, |p, _| p.rows().len() - 1);
+        assert_eq!(last, 11);
+        assert!(!shows(cx, "palette-row-11"), "the last row starts hidden");
+        for _ in 0..last {
+            cx.simulate_keystrokes("down");
+        }
+        assert_eq!(palette.read_with(cx, |p, _| p.selected()), last);
+        assert!(shows(cx, "palette-row-11"), "down reaches the last row");
+        assert!(!shows(cx, "palette-row-0"));
+        for _ in 0..last {
+            cx.simulate_keystrokes("up");
+        }
+        assert_eq!(palette.read_with(cx, |p, _| p.selected()), 0);
+        assert!(shows(cx, "palette-row-0"), "up comes back to the first row");
+        let area = bounds(cx, "palette-results");
+        let first = bounds(cx, "palette-row-0");
+        assert!(
+            first.top() - area.top() > px(20.0),
+            "and its heading shows above it"
+        );
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_the_results_smoothly(cx: &mut TestAppContext) {
+        let (palette, cx) = open(cx);
+        let scroll = palette.read_with(cx, |p, _| p.scroll.clone());
+        let at = bounds(cx, "palette-results").center();
+        crate::scroll::testing::assert_wheel_is_eased(cx, &scroll, at);
     }
 }
