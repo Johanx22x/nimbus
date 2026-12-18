@@ -32,7 +32,7 @@ use std::{
 use tracker::{AiringEpisode, AiringScope, Error, MediaCard, MediaKind, RemoteId, TimeRange};
 
 use super::{
-    catalog::{Catalog, Update, lock},
+    catalog::{AiringFetch, Catalog, ReadTag, Update, lock},
     home::{Airing, AiringSource},
 };
 use tracker::sync::WorkKey as RemoteKey;
@@ -77,6 +77,10 @@ pub enum AiringState {
     Loading,
     /// Older data, while a new fetch runs.
     Refreshing,
+    /// Fresh, but cut short: more episodes air in the window than one
+    /// fetch reads ([`super::catalog::MAX_AIRING_PAGES`]). Show what there
+    /// is and say the list is incomplete.
+    Truncated,
     /// The last fetch failed, with why, in words for the log. The
     /// episodes are what an earlier fetch found, if any. Tried again
     /// after [`CacheTimes::retry_after`].
@@ -172,13 +176,18 @@ fn covers(have: TimeRange, want: TimeRange) -> bool {
 
 /// What one fetch found.
 enum Found {
-    Episodes(Arc<Vec<AiringEpisode>>),
+    Episodes {
+        episodes: Arc<Vec<AiringEpisode>>,
+        /// False when the read was cut at the page limit.
+        complete: bool,
+    },
     Failed(String),
     /// The adapter has no airing schedule: never asked again.
     Unsupported,
 }
 
 struct Slot {
+    tag: ReadTag,
     key: Key,
     range: TimeRange,
     at: Instant,
@@ -186,8 +195,17 @@ struct Slot {
 }
 
 /// The cache. Lives in the [`Catalog`].
+///
+/// Everything in it was read under one [`ReadTag`]: when the session's
+/// tag changes (sign-in, sign-out, another account, another policy), it
+/// is emptied, and a fetch that started under the old tag is dropped
+/// when it ends.
 pub struct AiringCache {
     times: CacheTimes,
+    /// The tag of everything held.
+    tag: Option<ReadTag>,
+    /// Counts tag changes, so a fetch knows whether its answer still fits.
+    generation: u64,
     slots: Vec<Slot>,
     pending: Vec<(Key, TimeRange)>,
 }
@@ -196,20 +214,33 @@ impl AiringCache {
     pub(super) fn new(times: CacheTimes) -> Self {
         Self {
             times,
+            tag: None,
+            generation: 0,
             slots: Vec::new(),
             pending: Vec::new(),
         }
     }
 
-    fn store(&mut self, key: Key, range: TimeRange, found: Found) {
+    /// Empties the cache when `tag` is not what it holds.
+    fn follow(&mut self, tag: ReadTag) {
+        if self.tag != Some(tag) {
+            self.slots.clear();
+            self.pending.clear();
+            self.tag = Some(tag);
+            self.generation += 1;
+        }
+    }
+
+    fn store(&mut self, tag: ReadTag, key: Key, range: TimeRange, found: Found) {
         self.pending.retain(|(k, r)| !(*k == key && *r == range));
         // New data for the same request replaces what it had; a failure
         // replaces only an older failure, so the data stays on show.
-        let data = matches!(found, Found::Episodes(_));
+        let data = matches!(found, Found::Episodes { .. });
         self.slots.retain(|s| {
             !(s.key == key && s.range == range && (data || matches!(s.found, Found::Failed(_))))
         });
         self.slots.push(Slot {
+            tag,
             key,
             range,
             at: Instant::now(),
@@ -295,17 +326,22 @@ impl Catalog {
                 state: AiringState::Ready,
             };
         }
+        let tag = self.tag();
         let mut cache = lock(&self.airing);
+        cache.follow(tag);
+        let generation = cache.generation;
         let times = cache.times;
         let now = Instant::now();
-        let covering = |s: &&Slot| s.key.covers(&key) && covers(s.range, want);
+        let covering = |s: &&Slot| s.tag == tag && s.key.covers(&key) && covers(s.range, want);
         // The newest data that covers the request, and the newest failure.
         let data = cache
             .slots
             .iter()
             .filter(covering)
             .filter_map(|s| match &s.found {
-                Found::Episodes(e) => Some((s.at, e.clone())),
+                Found::Episodes { episodes, complete } => {
+                    Some((s.at, (episodes.clone(), *complete)))
+                }
                 _ => None,
             })
             .max_by_key(|(at, _)| *at);
@@ -332,10 +368,12 @@ impl Catalog {
         let waiting = failure
             .as_ref()
             .is_some_and(|(at, _)| now.duration_since(*at) < times.retry_after);
+        // A fetch under way covers the request, or is for the same works:
+        // one fetch per scope at a time.
         let pending = cache
             .pending
             .iter()
-            .any(|(k, r)| k.covers(&key) && covers(*r, want));
+            .any(|(k, r)| *k == key || (k.covers(&key) && covers(*r, want)));
         let mut fetching = pending;
         if !fresh && !waiting && !pending {
             let range = padded(want);
@@ -344,15 +382,18 @@ impl Catalog {
             drop(cache);
             let this = Arc::clone(self);
             let fetch_key = key.clone();
-            (self.runner)(Box::new(move || this.fetch_airing(fetch_key, range)));
+            (self.runner)(Box::new(move || {
+                this.fetch_airing(fetch_key, range, tag, generation);
+            }));
         } else {
             drop(cache);
         }
         let episodes = data
             .as_ref()
-            .map_or_else(Vec::new, |(_, e)| pick(e, &key, want));
+            .map_or_else(Vec::new, |(_, (e, _))| pick(e, &key, want));
         let state = match (&data, fresh, &failure, fetching) {
-            (Some(_), true, _, _) => AiringState::Ready,
+            (Some((_, (_, true))), true, _, _) => AiringState::Ready,
+            (Some((_, (_, false))), true, _, _) => AiringState::Truncated,
             (_, _, Some((_, why)), false) => AiringState::Failed(why.clone()),
             // Stale, refreshing now or as soon as it may: still the best
             // there is.
@@ -362,10 +403,18 @@ impl Catalog {
         AiringView { episodes, state }
     }
 
-    /// One fetch, run on the runner.
-    fn fetch_airing(&self, key: Key, range: TimeRange) {
-        let found = match self.airing_episodes(&key.scope(), range) {
-            Ok(episodes) => Found::Episodes(Arc::new(episodes)),
+    /// One fetch, run on the runner, for the session that gave `tag`
+    /// when the cache was at `generation`.
+    fn fetch_airing(&self, key: Key, range: TimeRange, tag: ReadTag, generation: u64) {
+        let (result, used) = self.airing_fetch(&key.scope(), range);
+        let found = match result {
+            // The token was refused and the read went out anonymously:
+            // not what this tag may show. Wait as after a failure.
+            Ok(_) if used != tag => Found::Failed("the session changed during the read".into()),
+            Ok(AiringFetch { episodes, complete }) => Found::Episodes {
+                episodes: Arc::new(episodes),
+                complete,
+            },
             Err(Error::Unsupported(_)) => Found::Unsupported,
             Err(e) => {
                 tracing::info!("cannot read the airing schedule: {e}");
@@ -373,10 +422,18 @@ impl Catalog {
             }
         };
         let covers = match &found {
-            Found::Episodes(e) => Self::covers_of(e),
+            Found::Episodes { episodes, .. } => Self::covers_of(episodes),
             _ => Vec::new(),
         };
-        lock(&self.airing).store(key, range, found);
+        {
+            let mut cache = lock(&self.airing);
+            // The session changed while this ran: its answer is not for
+            // the session there is now.
+            if cache.generation != generation {
+                return;
+            }
+            cache.store(tag, key, range, found);
+        }
         (self.notify)(Update { covers });
     }
 }
@@ -404,7 +461,10 @@ mod tests {
 
     use super::*;
     use crate::services::{
-        catalog::{Job, Runner, inline_runner},
+        catalog::{
+            Job, Runner, inline_runner,
+            tests::{session, session_of},
+        },
         fake_catalog::{self, CatalogFake},
         session::SharedSession,
     };
@@ -423,13 +483,164 @@ mod tests {
     }
 
     fn catalog(fake: &Arc<CatalogFake>, runner: Runner, times: CacheTimes) -> Arc<Catalog> {
+        catalog_in(fake, runner, times, SharedSession::default())
+    }
+
+    fn catalog_in(
+        fake: &Arc<CatalogFake>,
+        runner: Runner,
+        times: CacheTimes,
+        shared: SharedSession,
+    ) -> Arc<Catalog> {
         Arc::new(Catalog::with_times(
             fake.clone(),
-            SharedSession::default(),
+            shared,
             runner,
             Arc::new(|_| {}),
             times,
         ))
+    }
+
+    fn queue() -> (Runner, Arc<Mutex<Vec<Job>>>) {
+        let queue: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let q = queue.clone();
+        (Arc::new(move |job| lock(&q).push(job)), queue)
+    }
+
+    fn adult_ids(v: &AiringView) -> Vec<u64> {
+        v.episodes.iter().map(|e| e.airing.work.id.0).collect()
+    }
+
+    #[test]
+    fn a_sign_out_drops_what_the_account_could_see() {
+        let (fake, _, _) = fixture();
+        let shared = SharedSession::default();
+        shared.set(Some(session(Some(true))));
+        let c = catalog_in(
+            &fake,
+            inline_runner(),
+            CacheTimes::default(),
+            shared.clone(),
+        );
+        let all = ScheduleScope::Everything;
+        c.airing_view(&all, window(T0, T0 + 86_400));
+        let shown = c.airing_view(&all, window(T0, T0 + 86_400));
+        assert_eq!(
+            adult_ids(&shown),
+            [1, 2, 3],
+            "the account shows adult works"
+        );
+        shared.set(None);
+        let after = c.airing_view(&all, window(T0, T0 + 86_400));
+        assert_eq!(after.state, AiringState::Loading, "nothing kept");
+        assert_eq!(after.episodes, []);
+        let again = c.airing_view(&all, window(T0, T0 + 86_400));
+        assert_eq!(adult_ids(&again), [1, 2]);
+        assert_eq!(
+            fake.calls().last().unwrap().adult,
+            tracker::AdultContent::Exclude
+        );
+    }
+
+    #[test]
+    fn another_account_never_sees_the_first_ones_schedule() {
+        let (fake, mine, _) = fixture();
+        let shared = SharedSession::default();
+        shared.set(Some(session_of(7, Some(false))));
+        let c = catalog_in(
+            &fake,
+            inline_runner(),
+            CacheTimes::default(),
+            shared.clone(),
+        );
+        let scope = ScheduleScope::Works(vec![mine]);
+        c.airing_view(&scope, window(T0, T0 + 86_400));
+        assert_eq!(
+            c.airing_view(&scope, window(T0, T0 + 86_400))
+                .episodes
+                .len(),
+            1
+        );
+        shared.set(Some(session_of(8, Some(false))));
+        let other = c.airing_view(&scope, window(T0, T0 + 86_400));
+        assert_eq!(other.episodes, [], "account 7's answer is gone");
+        assert_eq!(fake.count("airing"), 2, "account 8 asks for its own");
+    }
+
+    #[test]
+    fn a_fetch_from_before_a_sign_out_is_not_kept() {
+        let (fake, _, _) = fixture();
+        let shared = SharedSession::default();
+        shared.set(Some(session(Some(true))));
+        let (runner, jobs) = queue();
+        let c = catalog_in(&fake, runner, CacheTimes::default(), shared.clone());
+        let all = ScheduleScope::Everything;
+        // A read starts under the signed-in session.
+        c.airing_view(&all, window(T0, T0 + 86_400));
+        let old = std::mem::take(&mut *lock(&jobs));
+        assert_eq!(old.len(), 1);
+        shared.set(None);
+        c.airing_view(&all, window(T0, T0 + 86_400));
+        let new = std::mem::take(&mut *lock(&jobs));
+        assert_eq!(new.len(), 1, "the new session asks again");
+        // The old job runs now. It reads with the session as it is now,
+        // but its generation is gone either way: nothing is stored.
+        for job in old {
+            job();
+        }
+        assert!(lock(&c.airing).slots.is_empty(), "the old answer was dropped");
+        let v = c.airing_view(&all, window(T0, T0 + 86_400));
+        assert_eq!(v.state, AiringState::Loading);
+        assert_eq!(v.episodes, []);
+        for job in new {
+            job();
+        }
+        let v = c.airing_view(&all, window(T0, T0 + 86_400));
+        assert_eq!(adult_ids(&v), [1, 2]);
+    }
+
+    #[test]
+    fn one_fetch_per_scope_runs_at_a_time() {
+        let (fake, mine, _) = fixture();
+        let (runner, jobs) = queue();
+        let c = catalog(&fake, runner, CacheTimes::default());
+        let scope = ScheduleScope::Works(vec![mine]);
+        c.airing_view(&scope, window(T0, T0 + 86_400));
+        // Another window of the same works, not covered by the first.
+        c.airing_view(&scope, window(T0 + 30 * 86_400, T0 + 31 * 86_400));
+        assert_eq!(lock(&jobs).len(), 1);
+        c.airing_view(&ScheduleScope::Everything, window(T0, T0 + 86_400));
+        assert_eq!(lock(&jobs).len(), 2, "another scope has its own");
+    }
+
+    #[test]
+    fn a_schedule_cut_at_the_page_limit_says_so() {
+        let fake = fake_catalog::shared();
+        fake.put_work(MediaKind::Anime, 1, "Endless", false);
+        let pages = u64::from(crate::services::catalog::MAX_AIRING_PAGES);
+        let per = u64::from(crate::services::catalog::AIRING_PER_PAGE);
+        for ep in 0..=(pages * per) {
+            fake.put_airing(1, u32::try_from(ep).unwrap() + 1, T0 + ep);
+        }
+        let c = catalog(&fake, inline_runner(), CacheTimes::default());
+        c.airing_view(&ScheduleScope::Everything, window(T0, T0 + 86_400));
+        let v = c.airing_view(&ScheduleScope::Everything, window(T0, T0 + 86_400));
+        assert_eq!(v.state, AiringState::Truncated);
+        assert_eq!(v.episodes.len(), usize::try_from(pages * per).unwrap());
+    }
+
+    #[test]
+    fn an_anonymous_retry_is_not_kept_for_the_signed_in_view() {
+        let (fake, _, _) = fixture();
+        let shared = SharedSession::default();
+        shared.set(Some(session(Some(true))));
+        let c = catalog_in(&fake, inline_runner(), CacheTimes::default(), shared);
+        fake.fail_next(tracker::Error::Unauthorized);
+        let all = ScheduleScope::Everything;
+        c.airing_view(&all, window(T0, T0 + 86_400));
+        let v = c.airing_view(&all, window(T0, T0 + 86_400));
+        assert!(matches!(v.state, AiringState::Failed(_)), "{:?}", v.state);
+        assert_eq!(v.episodes, []);
     }
 
     fn fixture() -> (Arc<CatalogFake>, RemoteKey, RemoteKey) {
@@ -460,10 +671,24 @@ mod tests {
             assert_eq!(v.episodes.len(), 1);
             assert_eq!(v.episodes[0].airing.episode, 4);
         }
-        // Fewer works than were fetched: covered too.
-        let none = c.airing_view(&ScheduleScope::Works(vec![]), window(T0, T0 + 10));
-        assert_eq!(none.state, AiringState::Ready);
         assert_eq!(fake.count("airing"), 1, "one fetch for all of them");
+    }
+
+    #[test]
+    fn a_fetch_for_more_works_covers_a_request_for_fewer() {
+        let (fake, mine, other) = fixture();
+        let c = catalog(&fake, inline_runner(), CacheTimes::default());
+        let both = ScheduleScope::Works(vec![mine, other]);
+        c.airing_view(&both, window(T0, T0 + 86_400));
+        assert_eq!(
+            c.airing_view(&both, window(T0, T0 + 86_400)).episodes.len(),
+            2
+        );
+        let one = c.airing_view(&ScheduleScope::Works(vec![mine]), window(T0, T0 + 86_400));
+        assert_eq!(one.state, AiringState::Ready);
+        assert_eq!(one.episodes.len(), 1);
+        assert_eq!(one.episodes[0].airing.work, mine);
+        assert_eq!(fake.count("airing"), 1, "no second fetch");
     }
 
     #[test]
