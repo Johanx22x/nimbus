@@ -1048,6 +1048,7 @@ mod tests {
                 at,
             },
             title: title.map(Into::into),
+            cover: None,
         }
     }
 
