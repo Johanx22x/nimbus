@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tracker::{Media, sync::WorkKey as RemoteKey};
 
-use super::{library::Item, sync::normalise};
+use super::{catalog::ReadTag, library::Item, sync::normalise};
 
 /// One work the tracker found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +57,20 @@ pub trait SearchSource: Send + Sync {
     /// from memory.
     fn run(&self, job: super::catalog::Job) {
         job();
+    }
+
+    /// [`SearchSource::search`], with the [`ReadTag`] the hits were read
+    /// under; `None` for a source whose answers do not depend on the
+    /// session. The default is untagged.
+    fn search_tagged(&self, query: &str) -> (Vec<RemoteHit>, Option<ReadTag>) {
+        (self.search(query), None)
+    }
+
+    /// The tag a search made now would carry. Hits whose tag differs when
+    /// they arrive were read for another session (a sign-out, or another
+    /// account, came in between) and are dropped.
+    fn tag(&self) -> Option<ReadTag> {
+        None
     }
 }
 

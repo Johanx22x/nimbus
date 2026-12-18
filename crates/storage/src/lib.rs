@@ -52,6 +52,7 @@
 mod codec;
 mod error;
 mod library;
+mod lock;
 mod outbox;
 mod progress;
 mod schema;
@@ -61,5 +62,7 @@ mod tracker;
 
 pub use error::{Error, Result};
 pub use library::ScanReport;
+pub use lock::WriterLock;
 pub use outbox::Enqueued;
+pub use progress::Queue;
 pub use store::{Options, Store};

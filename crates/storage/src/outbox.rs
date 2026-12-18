@@ -8,17 +8,26 @@
 //! tracker accepted it. An entry that was sent but not acknowledged, for
 //! example because the app quit, is sent again; updates are absolute, so
 //! sending one twice is harmless.
+//!
+//! Every entry belongs to the account it was queued for (ADR 0007): the
+//! queue hands out only the entries of the account that owns the
+//! tracker's state now. Entries of another account are held, untouched,
+//! until that account signs in again.
 
 use domain::ids::{OutboxId, WorkId};
 use domain::outbox::{OutboxEntry, ProgressUpdate};
 use domain::time::Timestamp;
-use domain::tracker::{ListStatus, TrackerKey};
+use domain::tracker::{AccountId, ListStatus, TrackerKey};
 use rusqlite::{OptionalExtension, params};
 
 use crate::codec::to_u32;
 use crate::error::{Error, Result};
 use crate::store::Store;
-use crate::tracker::require_work;
+use crate::tracker::{owner_in, require_work};
+
+/// Entries of the account that owns the tracker's state now; `?1` is the
+/// tracker. Before any account, the entries nobody owns.
+const OWNED: &str = "owner IS (SELECT owner FROM tracker_state WHERE tracker = ?1)";
 
 /// A pending row: id, chapters, volumes, status and when it was queued.
 type PendingRow = (i64, i64, Option<i64>, Option<String>, i64);
@@ -74,6 +83,9 @@ impl Store {
     /// If it changes nothing, the update is skipped and
     /// [`Enqueued::applied`] is `false`.
     ///
+    /// The entry is queued for the account that owns the tracker's state
+    /// now, and merges only with that account's pending entry.
+    ///
     /// # Errors
     ///
     /// [`Error::NotFound`] if the work does not exist.
@@ -85,7 +97,54 @@ impl Store {
         at: Timestamp,
     ) -> Result<Enqueued> {
         let tracker = tracker.clone();
-        self.write(move |tx| enqueue_in(tx, work, &tracker, update, at))
+        self.write(move |tx| {
+            let owner = owner_in(tx, &tracker)?.map(|o| o.account);
+            enqueue_in(tx, work, &tracker, owner.as_ref(), update, at)
+        })
+    }
+
+    /// [`Store::outbox_enqueue`] for an update worked out while `owner`
+    /// owned the tracker's state. If another account took over meanwhile,
+    /// the entry is held for `owner`, never handed to the new one. An
+    /// update worked out before any account signed in (`None`) goes to the
+    /// first account, as everything queued before it does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the work does not exist.
+    pub fn outbox_enqueue_for(
+        &self,
+        work: WorkId,
+        tracker: &TrackerKey,
+        owner: Option<&AccountId>,
+        update: ProgressUpdate,
+        at: Timestamp,
+    ) -> Result<Enqueued> {
+        let tracker = tracker.clone();
+        let owner = owner.cloned();
+        self.write(move |tx| {
+            let owner = tag_for(tx, &tracker, owner)?;
+            enqueue_in(tx, work, &tracker, owner.as_ref(), update, at)
+        })
+    }
+
+    /// How many entries for `tracker` belong to another account than the
+    /// one that owns its state now: held, not sent, until it signs in
+    /// again. They are kept with no time limit; nothing but that account's
+    /// session sends them.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn outbox_held(&self, tracker: &TrackerKey) -> Result<usize> {
+        self.read(|tx| {
+            let n: i64 = tx.query_row(
+                &format!("SELECT count(*) FROM outbox WHERE tracker = ?1 AND NOT ({OWNED})"),
+                [tracker.as_str()],
+                |r| r.get(0),
+            )?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        })
     }
 
     /// Sets the failed attempts of every pending entry for `tracker`
@@ -105,18 +164,19 @@ impl Store {
         })
     }
 
-    /// Up to `limit` pending entries for `tracker`, oldest first. They stay
-    /// queued until acknowledged.
+    /// Up to `limit` pending entries for `tracker`, oldest first, of the
+    /// account that owns its state now; never another account's. They
+    /// stay queued until acknowledged.
     ///
     /// # Errors
     ///
     /// Database errors only.
     pub fn outbox_dequeue(&self, tracker: &TrackerKey, limit: usize) -> Result<Vec<OutboxEntry>> {
         self.read(|tx| {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT id, work_id, chapters, volumes, status, enqueued_at, attempts, last_error
-                 FROM outbox WHERE tracker = ?1 ORDER BY id LIMIT ?2",
-            )?;
+                 FROM outbox WHERE tracker = ?1 AND {OWNED} ORDER BY id LIMIT ?2",
+            ))?;
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             let raws = stmt
                 .query_map(params![tracker.as_str(), limit], |row| {
@@ -185,20 +245,37 @@ impl Store {
     }
 }
 
-/// [`Store::outbox_enqueue`] inside a write transaction.
+/// The account an update worked out under `owner` is queued for: see
+/// [`Store::outbox_enqueue_for`].
+pub(crate) fn tag_for(
+    tx: &rusqlite::Transaction<'_>,
+    tracker: &TrackerKey,
+    owner: Option<AccountId>,
+) -> Result<Option<AccountId>> {
+    Ok(match (owner, owner_in(tx, tracker)?) {
+        // Worked out before any account: the first one adopts it, as it
+        // adopted everything else queued before it.
+        (None, Some(now)) if now.since.is_none() => Some(now.account),
+        (owner, _) => owner,
+    })
+}
+
+/// [`Store::outbox_enqueue`] inside a write transaction, for `owner`.
 pub(crate) fn enqueue_in(
     tx: &rusqlite::Transaction<'_>,
     work: WorkId,
     tracker: &TrackerKey,
+    owner: Option<&AccountId>,
     update: ProgressUpdate,
     at: Timestamp,
 ) -> Result<Enqueued> {
     require_work(tx, work)?;
+    let owner = owner.map(AccountId::as_str);
     let pending: Option<PendingRow> = tx
         .query_row(
             "SELECT id, chapters, volumes, status, enqueued_at FROM outbox
-                 WHERE work_id = ?1 AND tracker = ?2",
-            params![work.raw(), tracker.as_str()],
+                 WHERE work_id = ?1 AND tracker = ?2 AND owner IS ?3",
+            params![work.raw(), tracker.as_str(), owner],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -234,15 +311,16 @@ pub(crate) fn enqueue_in(
         }
     };
     let id: i64 = tx.query_row(
-        "INSERT INTO outbox (work_id, tracker, chapters, volumes, status, enqueued_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+        "INSERT INTO outbox (work_id, tracker, chapters, volumes, status, enqueued_at, owner)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id",
         params![
             work.raw(),
             tracker.as_str(),
             merged.chapters,
             merged.volumes,
             merged.status.map(ListStatus::as_str),
-            at.as_millis()
+            at.as_millis(),
+            owner,
         ],
         |row| row.get(0),
     )?;

@@ -163,3 +163,53 @@ fn work_progress_sums_present_chapters() {
     assert_eq!((p.chapters_total, p.chapters_completed), (0, 0));
     assert_eq!(p.highest_completed, Some("2.5".parse().unwrap()));
 }
+
+#[test]
+fn only_chapters_finished_since_a_moment_count_as_read_since_then() {
+    let f = Fixture::new();
+    f.store
+        .upsert_library(sample(Path::new("/lib")), at(1))
+        .unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let chapters = f.store.chapters(series).unwrap();
+    let (ch1, ch2) = (chapters[0].id, chapters[1].id);
+    let number = |c: usize| chapters[c].number;
+
+    f.store.set_progress(ch2, read(9, true, 100)).unwrap();
+    assert_eq!(
+        f.store.highest_completed_since(series, at(50)).unwrap(),
+        number(1)
+    );
+    assert_eq!(
+        f.store.highest_completed_since(series, at(150)).unwrap(),
+        None
+    );
+    // Opening a finished chapter again keeps it finished, not finished now.
+    f.store
+        .record_reading_progress(ch2, read(2, false, 200), None)
+        .unwrap();
+    assert_eq!(
+        f.store.highest_completed_since(series, at(150)).unwrap(),
+        None
+    );
+    // Finishing one now counts.
+    f.store.set_progress(ch1, read(9, true, 300)).unwrap();
+    assert_eq!(
+        f.store.highest_completed_since(series, at(150)).unwrap(),
+        number(0)
+    );
+    // Finishing the second again counts too.
+    f.store
+        .record_reading_progress(ch2, read(9, true, 400), None)
+        .unwrap();
+    assert_eq!(
+        f.store.highest_completed_since(series, at(150)).unwrap(),
+        number(1)
+    );
+    // Marked unread on purpose: no longer finished at all.
+    f.store.set_progress(ch2, read(0, false, 500)).unwrap();
+    assert_eq!(
+        f.store.highest_completed_since(series, at(0)).unwrap(),
+        number(0)
+    );
+}

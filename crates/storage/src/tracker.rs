@@ -5,7 +5,9 @@
 
 use domain::ids::WorkId;
 use domain::time::Timestamp;
-use domain::tracker::{ListStatus, RemoteId, Score, TrackerKey, TrackerLink};
+use domain::tracker::{
+    AccountId, Claim, ListStatus, RemoteId, Score, TrackerKey, TrackerLink, TrackerOwner,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::error::{Error, Result};
@@ -78,7 +80,91 @@ pub(crate) fn require_work(tx: &Transaction<'_>, work: WorkId) -> Result<()> {
     })
 }
 
+/// The owner of `tracker`'s sync state, inside a transaction.
+pub(crate) fn owner_in(tx: &Transaction<'_>, tracker: &TrackerKey) -> Result<Option<TrackerOwner>> {
+    let raw: Option<(Option<String>, Option<i64>)> = tx
+        .query_row(
+            "SELECT owner, owner_since FROM tracker_state WHERE tracker = ?1",
+            [tracker.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(account), since)) = raw else {
+        return Ok(None);
+    };
+    Ok(Some(TrackerOwner {
+        account: AccountId::new(&account).map_err(|e| invalid(&e))?,
+        since: since.map(Timestamp::from_millis),
+    }))
+}
+
 impl Store {
+    /// The account `tracker`'s links and queued changes belong to, if any
+    /// account has opened a session yet.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn tracker_owner(&self, tracker: &TrackerKey) -> Result<Option<TrackerOwner>> {
+        self.read(|tx| owner_in(tx, tracker))
+    }
+
+    /// Makes `account` the owner of `tracker`'s sync state, at `now`, in
+    /// one transaction (ADR 0007):
+    ///
+    /// - The first account adopts what is there: the links, and the
+    ///   changes queued before any account signed in.
+    /// - Another account's state is never used for this one: every link
+    ///   to `tracker` is removed, with the remote status, score and
+    ///   progress it mirrored, and the old account's queued changes stay
+    ///   tagged with it, held until it signs in again. Reading progress on
+    ///   this device stays, but from `now` on only chapters completed
+    ///   after `now` count as the new account's reading.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only. Nothing changes then.
+    pub fn claim_tracker(
+        &self,
+        tracker: &TrackerKey,
+        account: &AccountId,
+        now: Timestamp,
+    ) -> Result<Claim> {
+        let tracker = tracker.clone();
+        let account = account.clone();
+        self.write(move |tx| {
+            let claim = match owner_in(tx, &tracker)? {
+                Some(o) if o.account == account => return Ok(Claim::Same),
+                Some(o) => {
+                    tx.execute(
+                        "DELETE FROM tracker_links WHERE tracker = ?1",
+                        [tracker.as_str()],
+                    )?;
+                    tx.execute(
+                        "UPDATE tracker_state SET owner = ?2, owner_since = ?3 WHERE tracker = ?1",
+                        params![tracker.as_str(), account.as_str(), now.as_millis()],
+                    )?;
+                    Claim::Switched { from: o.account }
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO tracker_state (tracker, signed_out, owner, owner_since)
+                         VALUES (?1, 0, ?2, NULL)
+                         ON CONFLICT (tracker) DO UPDATE SET
+                             owner = excluded.owner, owner_since = NULL",
+                        params![tracker.as_str(), account.as_str()],
+                    )?;
+                    tx.execute(
+                        "UPDATE outbox SET owner = ?2 WHERE tracker = ?1 AND owner IS NULL",
+                        params![tracker.as_str(), account.as_str()],
+                    )?;
+                    Claim::Adopted
+                }
+            };
+            Ok(claim)
+        })
+    }
+
     /// Whether `tracker` has a sign-out whose token the secret store may
     /// still hold. No record means no.
     ///
@@ -163,6 +249,26 @@ impl Store {
                 params![work.raw(), tracker.as_str()],
             )?;
             Ok(removed > 0)
+        })
+    }
+
+    /// Forgets the remote state every link to `tracker` mirrors (status,
+    /// score, progress, sync time), as when its account signs out. The
+    /// links stay, so the works stay matched to their entries. Returns
+    /// how many links there were.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn clear_link_state(&self, tracker: &TrackerKey) -> Result<usize> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            Ok(tx.execute(
+                "UPDATE tracker_links
+                 SET status = NULL, score = NULL, remote_progress = NULL, synced_at = NULL
+                 WHERE tracker = ?1",
+                [tracker.as_str()],
+            )?)
         })
     }
 

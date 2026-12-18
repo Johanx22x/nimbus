@@ -337,14 +337,22 @@ impl Palette {
             let (tx, rx) = async_channel::bounded(1);
             let searcher = Arc::clone(&source);
             source.run(Box::new(move || {
-                let _ = tx.send_blocking(searcher.search(&query));
+                let _ = tx.send_blocking(searcher.search_tagged(&query));
             }));
-            let Ok(hits) = rx.recv().await else {
+            let Ok((hits, tag)) = rx.recv().await else {
                 // The search never ran or never answered: no tracker
                 // hits, and no longer searching.
                 tracing::warn!("a tracker search did not finish");
                 let _ = this.update(cx, |this, cx| this.apply_hits(generation, Vec::new(), cx));
                 return;
+            };
+            // Read for another session than the one now: a sign-out or
+            // another account came in between. Not shown.
+            let hits = if tag == source.tag() {
+                hits
+            } else {
+                tracing::info!("dropped tracker hits read for another session");
+                Vec::new()
             };
             let _ = this.update(cx, |this, cx| this.apply_hits(generation, hits, cx));
         }));

@@ -271,8 +271,17 @@ pub enum RestoreStep {
         /// The entry as saved, with its score, notes and dates.
         record: EntryRecord,
     },
-    /// An entry's status or progress differs.
+    /// An entry's status or progress differs; progress stays or rises.
     Entry(EntryUpdate),
+    /// An entry whose saved progress is below what it has now: restoring
+    /// it would lower progress, which sync never does on its own. Only
+    /// send it after the user confirmed this step explicitly.
+    LowerProgress {
+        /// The write, as for [`RestoreStep::Entry`].
+        update: EntryUpdate,
+        /// The progress the entry has now, to show what would be lost.
+        current: Progress,
+    },
     /// An entry's custom lists differ.
     SetEntryLists {
         /// Anime or manga.
@@ -391,7 +400,7 @@ fn plan_entry(
         return;
     };
     if c.status != se.status || c.progress != se.progress || c.volumes != se.volumes {
-        entries.push(RestoreStep::Entry(EntryUpdate {
+        let update = EntryUpdate {
             entry: c.entry_id.map(crate::EntryId),
             kind,
             media: RemoteId(se.media_id),
@@ -400,7 +409,19 @@ fn plan_entry(
                 count: se.progress,
                 volumes: se.volumes,
             }),
-        }));
+        };
+        // Lowering either count needs the user's word for it.
+        if se.progress < c.progress || se.volumes < c.volumes {
+            entries.push(RestoreStep::LowerProgress {
+                update,
+                current: Progress {
+                    count: c.progress,
+                    volumes: c.volumes,
+                },
+            });
+        } else {
+            entries.push(RestoreStep::Entry(update));
+        }
     }
     // Lists made after the backup keep their entries.
     let mut want = se.custom_lists.clone();
@@ -803,6 +824,53 @@ mod tests {
         );
         // Same state: nothing to do.
         assert_eq!(plan_restore(&saved, &saved), Vec::<RestoreStep>::new());
+    }
+
+    #[test]
+    fn restoring_lower_progress_is_a_step_of_its_own() {
+        let saved = snapshot(
+            &[],
+            vec![
+                record(1, ListStatus::Current, 5, &[], None),
+                record(2, ListStatus::Current, 9, &[], None),
+            ],
+        );
+        let current = snapshot(
+            &[],
+            vec![
+                record(1, ListStatus::Current, 40, &[], None),
+                record(2, ListStatus::Current, 3, &[], None),
+            ],
+        );
+        let steps = plan_restore(&saved, &current);
+        let lower: Vec<_> = steps
+            .iter()
+            .filter_map(|s| match s {
+                RestoreStep::LowerProgress { update, current } => Some((
+                    update.media,
+                    update.progress.map(|p| p.count),
+                    current.count,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lower,
+            [(RemoteId(1), Some(5), 40)],
+            "only the one going down"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, RestoreStep::Entry(u) if u.media == RemoteId(1))),
+            "never as a plain entry step"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|s| matches!(s, RestoreStep::Entry(u) if u.media == RemoteId(2))),
+            "raising progress is a plain step"
+        );
     }
 
     #[test]

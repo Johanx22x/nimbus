@@ -26,6 +26,16 @@ pub trait CoverFetch: Send + Sync {
     ///
     /// Why the download or the cache failed.
     fn fetch(&self, url: &ImageUrl) -> Result<Vec<u8>, String>;
+
+    /// Deletes every cover kept on disk. Blocking. The default keeps
+    /// nothing, so it has nothing to delete.
+    ///
+    /// # Errors
+    ///
+    /// Why the cache could not be emptied.
+    fn clear(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The real downloads: through the fetcher's disk cache.
@@ -80,6 +90,10 @@ fn retry_missing(mut read: impl FnMut() -> Result<Vec<u8>, ReadError>) -> Result
 impl CoverFetch for DiskCovers {
     fn fetch(&self, url: &ImageUrl) -> Result<Vec<u8>, String> {
         retry_missing(|| self.read(url))
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        self.0.prune(0).map(drop).map_err(|e| e.to_string())
     }
 }
 

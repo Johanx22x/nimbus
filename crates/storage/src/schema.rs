@@ -117,7 +117,28 @@ CREATE TABLE tracker_state (
 ) STRICT;
 ";
 
-const LIST: &[M<'static>] = &[M::up(V1).foreign_key_check(), M::up(V2)];
+/// Version 3: sync state belongs to one account (ADR 0007).
+///
+/// - `tracker_state.owner` is the account the links and queued changes
+///   belong to; `owner_since` is when it took over from another account,
+///   `NULL` for the first account on the device.
+/// - `outbox.owner` is the account a change was queued for: a change is
+///   only ever sent to that account. Rows from before this version have
+///   no owner, and the first account to open a session adopts them, as
+///   it adopts the links.
+/// - `chapter_progress.completed_at` is when a chapter was last finished,
+///   so an account that took over sends only what was read after it did.
+///   Chapters already finished take the time of their last progress.
+const V3: &str = r"
+ALTER TABLE tracker_state ADD COLUMN owner TEXT CHECK (length(owner) BETWEEN 1 AND 128);
+ALTER TABLE tracker_state ADD COLUMN owner_since INTEGER;
+ALTER TABLE outbox ADD COLUMN owner TEXT CHECK (length(owner) BETWEEN 1 AND 128);
+CREATE INDEX outbox_owner ON outbox (tracker, owner);
+ALTER TABLE chapter_progress ADD COLUMN completed_at INTEGER;
+UPDATE chapter_progress SET completed_at = updated_at WHERE completed = 1;
+";
+
+const LIST: &[M<'static>] = &[M::up(V1).foreign_key_check(), M::up(V2), M::up(V3)];
 
 /// Every migration, oldest first.
 pub const MIGRATIONS: Migrations<'static> = Migrations::from_slice(LIST);
@@ -162,6 +183,49 @@ mod tests {
             )
             .is_err(),
             "the flag is a boolean"
+        );
+    }
+
+    #[test]
+    fn a_version_2_database_gains_owners_and_completion_times() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        Migrations::from_slice(&LIST[..2])
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (id, path) VALUES (1, x'2f6c6962');
+             INSERT INTO works (id, folder_id, kind, title, path)
+                 VALUES (1, 1, 'manga', 'W', x'57');
+             INSERT INTO chapters (id, work_id, number, path, size, modified, hash)
+                 VALUES (1, 1, 1, x'31', 1, 1, zeroblob(32)),
+                        (2, 1, 2, x'32', 1, 1, zeroblob(32));
+             INSERT INTO chapter_progress VALUES (1, 3, 1, 40), (2, 3, 0, 50);
+             INSERT INTO outbox (work_id, tracker, chapters, enqueued_at)
+                 VALUES (1, 't', 1, 40);
+             INSERT INTO tracker_state VALUES ('t', 0);",
+        )
+        .unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let done: Vec<Option<i64>> = conn
+            .prepare("SELECT completed_at FROM chapter_progress ORDER BY chapter_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(done, [Some(40), None], "a read chapter keeps its time");
+        let owners: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT (SELECT owner FROM outbox), (SELECT owner FROM tracker_state)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(owners, (None, None), "nobody owns them yet");
+        assert!(
+            conn.execute("UPDATE tracker_state SET owner = ''", [])
+                .is_err(),
+            "an owner is never empty"
         );
     }
 }

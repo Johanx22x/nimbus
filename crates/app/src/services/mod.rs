@@ -290,9 +290,33 @@ impl Services {
                 self.skipped = n;
                 Changed::Status
             }
+            Event::Ended(ended) => {
+                Self::session_ended(ended, cx);
+                Changed::Upstream
+            }
         };
         cx.emit(changed);
         cx.notify();
+    }
+
+    /// A session ended; its lists, and the covers they pointed to, are
+    /// already gone ([`Event::Remote`]). Covers are public images, so the
+    /// disk cache keeps them when the account goes, unless adult works
+    /// may have been shown: then it is emptied, so no trace of them
+    /// outlives the session.
+    fn session_ended(ended: sync::Ended, cx: &mut Context<Self>) {
+        if ended.account_gone
+            && ended.adult
+            && let Some(fetch) = covers::Covers::get(cx)
+        {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = fetch.clear() {
+                        tracing::warn!("cannot empty the cover cache: {e}");
+                    }
+                })
+                .detach();
+        }
     }
 
     /// The local library.
@@ -733,6 +757,154 @@ mod tests {
             ),
             "{writes:?}"
         );
+    }
+
+    /// What any screen could show of the tracker's lists: entries, list
+    /// names, and the status and progress links mirror.
+    fn shown_of_the_lists(s: &Services) -> (usize, usize, Vec<String>) {
+        let items: Vec<_> = crate::nav::MediaKind::ALL
+            .into_iter()
+            .flat_map(|tab| library::items(s.local(), s.remote(), tab))
+            .collect();
+        let entries = items.iter().filter(|i| i.entry.is_some()).count();
+        let mirrored: Vec<_> = s
+            .local()
+            .works
+            .iter()
+            .filter_map(|w| w.link.as_ref())
+            .filter(|l| l.status.is_some() || l.remote_progress.is_some())
+            .map(|l| l.remote_id.to_string())
+            .collect();
+        (entries, s.remote().custom_lists.len(), mirrored)
+    }
+
+    #[gpui::test]
+    fn after_a_sign_out_no_screen_shows_the_lists(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(
+            services.read_with(cx, |s, _| shown_of_the_lists(s)),
+            (3, 2, vec!["10".to_owned()]),
+            "signed in, the lists show"
+        );
+
+        let reply = services.read_with(cx, |s, _| s.sign_out()).unwrap();
+        worker.pump();
+        cx.run_until_parked();
+        assert!(reply.try_recv().is_ok());
+        assert_eq!(
+            services.read_with(cx, |s, _| shown_of_the_lists(s)),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(services.read_with(cx, |s, _| s.remote().owner), None);
+    }
+
+    /// Counts how often the cover cache was emptied.
+    #[derive(Default)]
+    struct Clears(std::sync::atomic::AtomicUsize);
+
+    impl covers::CoverFetch for Clears {
+        fn fetch(&self, _: &tracker::ImageUrl) -> Result<Vec<u8>, String> {
+            Err("no downloads in tests".into())
+        }
+
+        fn clear(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Signs in an account with `adult` set as its setting, signs it
+    /// out, and says how often the cover cache was emptied.
+    fn clears_after_sign_out(adult: Option<bool>, cx: &mut TestAppContext) -> usize {
+        let f = fixtures::fixture();
+        let fake = Arc::new(tracker::fake::FakeTracker::new(tracker::Viewer {
+            id: fixtures::OWNER,
+            name: "example-reader".into(),
+            display_adult: adult,
+        }));
+        let clears = Arc::new(Clears::default());
+        let fetch: Arc<dyn covers::CoverFetch> = clears.clone();
+        cx.update(|cx| cx.set_global(covers::Covers::with(fetch)));
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(fake),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(clears.0.load(Ordering::Relaxed), 0, "kept while signed in");
+        let _reply = services.read_with(cx, |s, _| s.sign_out());
+        worker.pump();
+        cx.run_until_parked();
+        clears.0.load(Ordering::Relaxed)
+    }
+
+    #[gpui::test]
+    fn a_sign_out_after_adult_works_empties_the_cover_cache(cx: &mut TestAppContext) {
+        assert_eq!(clears_after_sign_out(Some(true), cx), 1);
+    }
+
+    #[gpui::test]
+    fn a_sign_out_without_adult_works_keeps_the_cover_cache(cx: &mut TestAppContext) {
+        assert_eq!(clears_after_sign_out(Some(false), cx), 0);
+        assert_eq!(clears_after_sign_out(None, cx), 0, "not shown: excluded");
+    }
+
+    #[gpui::test]
+    fn a_refused_token_takes_the_lists_off_the_screens(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(services.read_with(cx, |s, _| s.remote().entries.len()), 3);
+        f.fake.fail_next(tracker::Error::Unauthorized);
+        worker.pass();
+        cx.run_until_parked();
+        services.read_with(cx, |s, _| {
+            assert_eq!(s.status().session, SessionState::Expired);
+            assert_eq!(s.remote(), &RemoteSnapshot::default());
+        });
     }
 
     #[gpui::test]

@@ -225,7 +225,17 @@ impl Catalog {
     ///
     /// The tracker's.
     pub fn search(&self, kind: MediaKind, text: &str) -> Result<ResultPage<MediaCard>, Error> {
-        let (result, _) = self.read(|token, adult| {
+        self.search_tagged(kind, text).0
+    }
+
+    /// [`Catalog::search`], with the tag the read was made under, so the
+    /// answer can be dropped if the session changed before it arrives.
+    pub fn search_tagged(
+        &self,
+        kind: MediaKind,
+        text: &str,
+    ) -> (Result<ResultPage<MediaCard>, Error>, ReadTag) {
+        self.read(|token, adult| {
             self.tracker.search_page(
                 token,
                 &SearchQuery {
@@ -235,8 +245,7 @@ impl Catalog {
                     page: PageRequest::first(SEARCH_PER_PAGE),
                 },
             )
-        });
-        result
+        })
     }
 
     /// One page of a Discover list, with the tag it was read under, so

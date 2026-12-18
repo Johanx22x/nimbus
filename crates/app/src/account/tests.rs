@@ -732,7 +732,8 @@ fn an_unreadable_note_loads_nothing_and_removes_nothing(cx: &mut TestAppContext)
     // The note can be read again, and says nothing: the token loads.
     break_db(
         &h.f,
-        "CREATE TABLE tracker_state (tracker TEXT PRIMARY KEY, signed_out INTEGER NOT NULL) STRICT",
+        "CREATE TABLE tracker_state (tracker TEXT PRIMARY KEY, signed_out INTEGER NOT NULL,
+             owner TEXT, owner_since INTEGER) STRICT",
     );
     h.worker.pass();
     cx.run_until_parked();
@@ -747,7 +748,7 @@ fn a_sign_in_the_database_cannot_record_says_so_and_holds_for_this_run(cx: &mut 
     h.f.store.set_signed_out(&key, true).unwrap();
     break_db(
         &h.f,
-        "CREATE TRIGGER keep_notes BEFORE UPDATE ON tracker_state
+        "CREATE TRIGGER keep_notes BEFORE UPDATE OF signed_out ON tracker_state
          BEGIN SELECT RAISE(ABORT, 'refused'); END;",
     );
     signed_in(&mut h, cx);

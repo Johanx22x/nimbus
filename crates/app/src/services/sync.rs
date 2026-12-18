@@ -21,6 +21,11 @@
 //!
 //! Errors never lose a change: an outbox row is only removed once the
 //! tracker has it.
+//!
+//! The links and the outbox belong to one account (ADR 0007). A session
+//! for another account than the one that owns them resets the links and
+//! holds the old account's changes for it, and an account that took
+//! over counts as read only what it finished after it did.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -35,10 +40,10 @@ use domain::{
     outbox::ProgressUpdate,
     progress::ChapterProgress,
     time::Timestamp,
-    tracker::{TrackerKey, TrackerLink},
+    tracker::{AccountId, Claim, TrackerKey, TrackerLink, TrackerOwner},
 };
 use sha2::{Digest, Sha256};
-use storage::Store;
+use storage::{Queue, Store};
 use tracker::{
     AccessToken, Error, ListEntry, ListOp, MediaKind, PlannedMutation, Progress, RemoteId, Tracker,
     UserId,
@@ -87,6 +92,10 @@ pub struct SyncStatus {
     /// token yet. Until it can, no token is loaded, and the app keeps a
     /// note of it in its settings so a restart does not sign back in.
     pub sign_out_pending: bool,
+    /// Changes queued for another account than the one that owns the
+    /// sync state now: kept, and sent only once that account signs in
+    /// again (ADR 0007).
+    pub held: usize,
 }
 
 impl SyncStatus {
@@ -164,6 +173,60 @@ pub enum ListEdit {
     },
 }
 
+/// A session that ended, for the worker to tell the screens: whatever
+/// they show of the account's lists must go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ended {
+    /// The account is gone: it signed out, or another one signed in. Not
+    /// set when only its token was refused or ran out.
+    pub account_gone: bool,
+    /// Whether adult works may have been shown under it. When this run
+    /// never learned the account's setting, they may have been.
+    pub adult: bool,
+}
+
+impl Ended {
+    fn and(self, other: Self) -> Self {
+        Self {
+            account_gone: self.account_gone || other.account_gone,
+            adult: self.adult || other.adult,
+        }
+    }
+}
+
+/// The account id storage keeps for a tracker account.
+///
+/// # Panics
+///
+/// Never: a number always makes a valid id.
+#[must_use]
+pub fn account_id(user: UserId) -> AccountId {
+    AccountId::new(&user.0.to_string()).expect("a number is a valid account id")
+}
+
+/// The reading of `work` that counts as `owner`'s, as a chapter count:
+/// what the tracker may be told, never more.
+///
+/// The rule (ADR 0007): reading progress is this device's, but it is
+/// only sent to an account when that account read it. The first account
+/// on the device reads everything read before it, since nobody else was
+/// signed in. An account that took over from another (`since` is set)
+/// reads only the chapters finished from that moment on, so the last
+/// account's reading never reaches it by itself. `extra` is a chapter
+/// being finished now.
+fn counted_read(
+    store: &Store,
+    work: WorkId,
+    owner: Option<&TrackerOwner>,
+    extra: Option<library::Number>,
+) -> storage::Result<u32> {
+    let highest = match owner.and_then(|o| o.since) {
+        None => store.work_progress(work)?.highest_completed,
+        Some(since) => store.highest_completed_since(work, since)?,
+    };
+    Ok(highest.max(extra).map_or(0, library::Number::floor))
+}
+
 /// A token's digest, to remember a refused token without keeping it.
 type TokenDigest = [u8; 32];
 
@@ -202,6 +265,11 @@ pub struct Engine {
     remote: RemoteSnapshot,
     /// Where the session is published for the catalogue reads.
     shared: SharedSession,
+    /// Whether the account of the last session opened in this run shows
+    /// adult works; `None` before one opens.
+    adult: Option<bool>,
+    /// A session that ended since the worker last asked.
+    ended: Option<Ended>,
 }
 
 /// How a sign-in was kept.
@@ -356,7 +424,25 @@ impl Engine {
             backup_dir,
             remote: RemoteSnapshot::default(),
             shared: SharedSession::default(),
+            adult: None,
+            ended: None,
         }
+    }
+
+    /// The session ended: the lists read under it are dropped here, and
+    /// the worker tells the screens ([`Engine::take_ended`]).
+    fn end(&mut self, account_gone: bool) {
+        self.remote = RemoteSnapshot::default();
+        let ended = Ended {
+            account_gone,
+            adult: self.adult != Some(false),
+        };
+        self.ended = Some(self.ended.map_or(ended, |e| e.and(ended)));
+    }
+
+    /// The session end not yet told to the screens, if any.
+    pub fn take_ended(&mut self) -> Option<Ended> {
+        self.ended.take()
     }
 
     /// Publishes the session to `shared` from now on; see
@@ -460,6 +546,13 @@ impl Engine {
         self.delete_pending = removed.is_err();
         self.set_session(None);
         self.state = SessionState::SignedOut;
+        self.end(true);
+        // What the links mirror is the account's list: it goes with the
+        // account. The links themselves stay, so signing in again finds
+        // its works matched; the next pass mirrors the list again.
+        if let Err(e) = self.store.clear_link_state(&self.key) {
+            tracing::warn!("cannot forget the signed-out account's list state: {e}");
+        }
         match removed {
             Ok(()) => {
                 self.note_sign_out(false);
@@ -519,6 +612,7 @@ impl Engine {
             refused,
             last_error,
             sign_out_pending: self.delete_pending,
+            held: self.store.outbox_held(&self.key).unwrap_or_default(),
         }
     }
 
@@ -530,6 +624,7 @@ impl Engine {
         }
         self.set_session(None);
         self.state = SessionState::Expired;
+        self.end(false);
     }
 
     fn signed_out_report(&self, retry_in: Option<Duration>, error: Option<String>) -> Report {
@@ -550,6 +645,7 @@ impl Engine {
             }
             self.set_session(None);
             self.state = SessionState::Expired;
+            self.end(false);
             return Err(Box::new(self.signed_out_report(None, None)));
         }
         self.reread_note();
@@ -571,6 +667,15 @@ impl Engine {
         }
         match session::check(token, self.tracker.as_ref(), now) {
             Opened::Ready(s) => {
+                if let Err(e) = self.claim(&s, now) {
+                    tracing::error!("cannot tell whose sync state this is: {e}");
+                    self.state = SessionState::Unverified;
+                    return Err(Box::new(self.signed_out_report(
+                        Some(Duration::from_mins(1)),
+                        Some(e.to_string()),
+                    )));
+                }
+                self.adult = Some(s.viewer.display_adult == Some(true));
                 self.state = SessionState::SignedIn {
                     name: s.viewer.name.clone(),
                 };
@@ -589,6 +694,27 @@ impl Engine {
                 ))
             }
         }
+    }
+
+    /// Makes the session's account the owner of the sync state before
+    /// anything is read or sent for it. If another account owned it, its
+    /// links are gone (storage removed them) and its changes are held for
+    /// it; the lists shown for it go too. Fails closed: without an answer
+    /// no session opens, so nothing is sent to an account the state may
+    /// not belong to.
+    fn claim(&mut self, s: &Session, now: SystemTime) -> storage::Result<()> {
+        let account = account_id(s.viewer.id);
+        let claim =
+            self.store
+                .claim_tracker(&self.key, &account, Timestamp::from_system_time(now))?;
+        if let Claim::Switched { .. } = claim {
+            tracing::info!(
+                "another account signed in: the links were reset and the last account's \
+                 changes are held for it"
+            );
+            self.end(true);
+        }
+        Ok(())
     }
 
     /// A failed call: the session is dropped if the token was refused.
@@ -654,6 +780,14 @@ impl Engine {
         let store = &self.store;
         let key = &self.key;
         let mut links_changed = false;
+        // Claimed for this account when the session opened.
+        let owner = store.tracker_owner(key)?;
+        let account = account_id(s.viewer.id);
+        if owner.as_ref().map(|o| &o.account) != Some(&account) {
+            return Err(storage::Error::Invalid(
+                "the sync state belongs to another account".into(),
+            ));
+        }
 
         // Links of every local work, after linking new ones.
         let mut links: BTreeMap<WorkId, TrackerLink> = BTreeMap::new();
@@ -681,17 +815,20 @@ impl Engine {
         // without its catch-up. Later only reading queues updates, so a
         // progress the user lowered on the tracker stays lowered.
         for (work, entry) in auto_link(&unlinked, &remote.entries, &taken) {
-            let read = store
-                .work_progress(work)?
-                .highest_completed
-                .map_or(0, domain::library::Number::floor);
+            let read = counted_read(store, work, owner.as_ref(), None)?;
             if read > entry.progress.count {
                 let update = ProgressUpdate {
                     chapters: read,
                     volumes: None,
                     status: None,
                 };
-                store.outbox_enqueue(work, key, update, Timestamp::from_system_time(now))?;
+                store.outbox_enqueue_for(
+                    work,
+                    key,
+                    Some(&account),
+                    update,
+                    Timestamp::from_system_time(now),
+                )?;
             }
             let link = link_from(work, key, entry, now);
             store.set_link(link.clone())?;
@@ -705,10 +842,7 @@ impl Engine {
         let mut local = Vec::new();
         for (work, wk) in &by_work {
             let link = &links[work];
-            let read = store
-                .work_progress(*work)?
-                .highest_completed
-                .map_or(0, domain::library::Number::floor);
+            let read = counted_read(store, *work, owner.as_ref(), None)?;
             local.push(LocalEntry {
                 key: *wk,
                 progress: Progress {
@@ -986,7 +1120,9 @@ pub fn record_progress(
     progress: ChapterProgress,
 ) -> storage::Result<bool> {
     // The progress is recorded even if the update cannot be worked out;
-    // the work's next link catch-up or reading queues it then.
+    // the work's next link catch-up or reading queues it then. The update
+    // is worked out for the account that owns the state now, and stays
+    // that account's if another signs in before it is written.
     let queue = if progress.completed {
         update_for(store, key, chapter).unwrap_or_else(|e| {
             tracing::warn!("cannot work out the tracker update for a chapter: {e}");
@@ -997,37 +1133,38 @@ pub fn record_progress(
     };
     // Progress and its update are written in one transaction, so a crash
     // never keeps one without the other.
-    let (_, queued) =
-        store.record_reading_progress(chapter, progress, queue.map(|u| (key.clone(), u)))?;
+    let (_, queued) = store.record_reading_progress(chapter, progress, queue)?;
     Ok(queued.is_some_and(|q| q.applied))
 }
 
 /// The update finishing `chapter` would queue: the work's highest read
-/// chapter with this one, if the work is linked and that is above the
+/// chapter with this one, as [`counted_read`] counts it for the account
+/// that owns the state, if the work is linked and that is above the
 /// tracker's progress. Never lower than what the tracker has.
 fn update_for(
     store: &Store,
     key: &TrackerKey,
     chapter: ChapterId,
-) -> storage::Result<Option<ProgressUpdate>> {
+) -> storage::Result<Option<Queue>> {
     let Some(ch) = store.chapter(chapter)? else {
         return Ok(None);
     };
     let Some(link) = store.link(ch.work, key)? else {
         return Ok(None);
     };
-    let read = store
-        .work_progress(ch.work)?
-        .highest_completed
-        .max(ch.number)
-        .map_or(0, domain::library::Number::floor);
+    let owner = store.tracker_owner(key)?;
+    let read = counted_read(store, ch.work, owner.as_ref(), ch.number)?;
     if link.remote_progress.is_some_and(|r| r >= read) {
         return Ok(None);
     }
-    Ok(Some(ProgressUpdate {
-        chapters: read,
-        volumes: None,
-        status: None,
+    Ok(Some(Queue {
+        tracker: key.clone(),
+        owner: owner.map(|o| o.account),
+        update: ProgressUpdate {
+            chapters: read,
+            volumes: None,
+            status: None,
+        },
     }))
 }
 
