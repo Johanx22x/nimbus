@@ -685,13 +685,15 @@ impl WorkView {
                     .child(kind_badge(item.tab, cx))
                     .child(super::muted(Self::meta(item, cx), cx)),
             )
-            .child(
+            .child({
+                let title = item.title.clone();
                 div()
+                    .debug_selector(move || format!("work-title:{title}"))
                     .text_size(theme.text.display)
                     .font_weight(FontWeight::EXTRA_BOLD)
                     .line_height(gpui::relative(1.1))
-                    .child(item.title.clone()),
-            )
+                    .child(item.title.clone())
+            })
             .child(
                 div()
                     .flex()

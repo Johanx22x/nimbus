@@ -300,7 +300,12 @@ impl RemoteWorkView {
                     .text_size(theme.text.display)
                     .font_weight(FontWeight::EXTRA_BOLD)
                     .line_height(gpui::relative(1.1))
-                    .child(title),
+                    .child({
+                        let shown = title.clone();
+                        div()
+                            .debug_selector(move || format!("remote-work-title:{shown}"))
+                            .child(title)
+                    }),
             )
             .child(muted(cx.t("remote-work-not-in-lists"), cx))
             .when(!genres.is_empty(), |el| {
