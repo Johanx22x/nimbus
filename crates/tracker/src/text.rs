@@ -1,0 +1,475 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Turns the small HTML a tracker puts in its text fields into plain text.
+//!
+//! The output is shown as text, never rendered, so the goal is readable
+//! text with no markup left: line and paragraph breaks are kept, every
+//! other tag is dropped with its attributes, `script` and `style` are
+//! dropped with their content, and character references are decoded.
+
+/// Longest name of a named character reference that is decoded.
+const MAX_ENTITY: usize = 10;
+
+/// Longest input converted, in bytes; the rest is cut at a character
+/// boundary. Synopses are a few KiB; this bounds the work on hostile input.
+pub const MAX_INPUT: usize = 64 * 1024;
+
+/// `html` as plain text.
+///
+/// - `<br>` is a line break; `<p>`, `</p>`, `<div>` and `</div>` start a
+///   paragraph. Line breaks in the source are spaces, as in HTML.
+/// - Other tags are removed. A `<` that does not start a tag is text.
+/// - `&amp;`, `&#38;` and `&#x26;` style references are decoded; unknown
+///   ones are kept as written.
+/// - Control characters become spaces; invisible and bidirectional
+///   format characters are removed ([`is_invisible`]); runs of spaces
+///   become one; each line is trimmed, and there are at most two line
+///   breaks in a row.
+/// - Only the first [`MAX_INPUT`] bytes are read.
+///
+/// The work is linear in the input: every search for the end of a tag,
+/// comment or reference either succeeds and consumes what it scanned, or
+/// is skipped because the end is known not to exist.
+#[must_use]
+pub fn plain_text(html: &str) -> String {
+    let mut cut = html.len().min(MAX_INPUT);
+    while !html.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    convert(&html[..cut])
+}
+
+/// [`plain_text`] without the input cap.
+fn convert(html: &str) -> String {
+    scanned(2 * html.len());
+    let ends = Ends {
+        tag: html.rfind('>'),
+        comment: html.rfind("-->"),
+    };
+    let mut raw = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(c) = rest.chars().next() {
+        let at = html.len() - rest.len();
+        if c == '<'
+            && let Some(tag) = Tag::read(rest, at, ends)
+        {
+            rest = &rest[tag.len..];
+            match tag.name.as_str() {
+                "br" => raw.push('\n'),
+                "p" | "div" => raw.push_str("\n\n"),
+                "script" | "style" if !tag.closing => {
+                    let at = html.len() - rest.len();
+                    rest = skip_to_close(rest, at, ends, &tag.name);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '&'
+            && let Some((decoded, len)) = entity(rest)
+        {
+            raw.push(decoded);
+            rest = &rest[len..];
+            continue;
+        }
+        // A line break in the source is only whitespace, as in HTML.
+        raw.push(if c == '\n' { ' ' } else { c });
+        rest = &rest[c.len_utf8()..];
+    }
+    tidy(&raw)
+}
+
+/// Where the last `>` and the last `-->` of the whole input start: no tag
+/// or comment can end after them, so a search past them is never made.
+#[derive(Clone, Copy)]
+struct Ends {
+    tag: Option<usize>,
+    comment: Option<usize>,
+}
+
+struct Tag {
+    /// Lower case; empty for comments and declarations.
+    name: String,
+    closing: bool,
+    /// Bytes from `<` to `>` inclusive.
+    len: usize,
+}
+
+impl Tag {
+    /// The tag at the start of `s`, which begins at byte `at` of the
+    /// input, or `None` when the `<` is text.
+    fn read(s: &str, at: usize, ends: Ends) -> Option<Self> {
+        let after = &s[1..];
+        if let Some(comment) = after.strip_prefix("!--") {
+            // The comment's text starts at `at + 4`.
+            if ends.comment.is_none_or(|e| e < at + 4) {
+                return None;
+            }
+            let end = find_str(comment, "-->")?;
+            return Some(Self {
+                name: String::new(),
+                closing: false,
+                len: 4 + end + 3,
+            });
+        }
+        let (closing, body) = match after.strip_prefix('/') {
+            Some(b) => (true, b),
+            None => (false, after),
+        };
+        let first = body.chars().next()?;
+        if !(first.is_ascii_alphabetic() || (first == '!' && !closing)) {
+            return None;
+        }
+        if ends.tag.is_none_or(|e| e <= at) {
+            return None;
+        }
+        let end = find_str(after, ">")?;
+        let name = body
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        Some(Self {
+            name,
+            closing,
+            len: 1 + end + 1,
+        })
+    }
+}
+
+/// `s`, which begins at byte `offset` of the input, after the closing tag
+/// of `name`; empty when there is none.
+///
+/// Only a `</name` followed by a character that ends a name is read as a
+/// tag, so the search for its `>` runs only for the real closing tag.
+fn skip_to_close<'a>(s: &'a str, offset: usize, ends: Ends, name: &str) -> &'a str {
+    let mut at = 0;
+    while let Some(i) = find_str(&s[at..], "</") {
+        let start = at + i;
+        let after = &s[start + 2..];
+        let named = after
+            .get(..name.len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            && !after[name.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if named {
+            return match Tag::read(&s[start..], offset + start, ends) {
+                Some(tag) => &s[start + tag.len..],
+                None => "",
+            };
+        }
+        at = start + 2;
+    }
+    ""
+}
+
+/// `hay.find(pat)`, with the bytes it looked at counted in tests.
+fn find_str(hay: &str, pat: &str) -> Option<usize> {
+    let found = hay.find(pat);
+    scanned(found.map_or(hay.len(), |i| i + pat.len()));
+    found
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes looked at by every search on this thread, for the test that
+    /// the work stays linear.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn scanned(n: usize) {
+    SCANNED.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(not(test))]
+fn scanned(_: usize) {}
+
+/// The character reference at the start of `s` and its length in bytes.
+fn entity(s: &str) -> Option<(char, usize)> {
+    // Looked for only as far as the longest reference reaches.
+    let window = &s.as_bytes()[1..s.len().min(MAX_ENTITY + 3)];
+    scanned(window.len());
+    let semi = window.iter().position(|b| *b == b';')? + 1;
+    let body = &s[1..semi];
+    let c = if let Some(num) = body.strip_prefix('#') {
+        // Digits only: the integer parsers would also take a sign.
+        let n = match num.strip_prefix(['x', 'X']) {
+            Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                u32::from_str_radix(hex, 16).ok()?
+            }
+            None if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) => {
+                num.parse().ok()?
+            }
+            _ => return None,
+        };
+        char::from_u32(n)?
+    } else {
+        named(body)?
+    };
+    Some((c, semi + 1))
+}
+
+fn named(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201c}',
+        "rdquo" => '\u{201d}',
+        "ndash" => '\u{2013}',
+        "mdash" => '\u{2014}',
+        "hellip" => '\u{2026}',
+        "middot" => '\u{b7}',
+        "times" => '\u{d7}',
+        "deg" => '\u{b0}',
+        "copy" => '\u{a9}',
+        "reg" => '\u{ae}',
+        "trade" => '\u{2122}',
+        _ => return None,
+    })
+}
+
+/// Invisible format characters that could hide or reorder text: the
+/// bidirectional marks, embeddings, overrides and isolates, zero-width
+/// spaces and joiners other than U+200D (which joins emoji sequences),
+/// word joiners and invisible operators, the byte order mark, and tag
+/// characters.
+#[must_use]
+pub fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200b}'
+            | '\u{200c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// A short label from the tracker (a title or a genre) made safe to show
+/// on one line: invisible characters removed, control characters and
+/// whitespace runs turned into one space, and the ends trimmed.
+#[must_use]
+pub fn single_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if is_invisible(c) {
+            continue;
+        }
+        if c.is_whitespace() || c.is_control() {
+            space = true;
+        } else {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Whitespace and control characters made tidy, as [`plain_text`] says.
+fn tidy(raw: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in raw.split('\n') {
+        let mut out = String::with_capacity(line.len());
+        let mut space = false;
+        for c in line.chars() {
+            if is_invisible(c) {
+                continue;
+            }
+            if c.is_whitespace() || c.is_control() {
+                space = true;
+            } else {
+                if space && !out.is_empty() {
+                    out.push(' ');
+                }
+                space = false;
+                out.push(c);
+            }
+        }
+        lines.push(out);
+    }
+    let mut text = String::with_capacity(raw.len());
+    let mut blanks = 0;
+    for line in lines {
+        if line.is_empty() {
+            blanks += 1;
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(if blanks > 0 { "\n\n" } else { "\n" });
+        }
+        blanks = 0;
+        text.push_str(&line);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_INPUT, is_invisible, plain_text, single_line};
+
+    #[test]
+    fn breaks_are_kept_and_tags_dropped() {
+        assert_eq!(
+            plain_text("A <i>fictional</i> tale.<br>\n<br>\n(Source: <b>nobody</b>)"),
+            "A fictional tale.\n\n(Source: nobody)"
+        );
+        assert_eq!(plain_text("one<br/>two<BR >three"), "one\ntwo\nthree");
+        assert_eq!(plain_text("<p>first</p><p>second</p>"), "first\n\nsecond");
+        assert_eq!(
+            plain_text("see <a href=\"https://example.test/x\" onclick=\"x()\">here</a>."),
+            "see here."
+        );
+    }
+
+    #[test]
+    fn source_newlines_and_spaces_collapse() {
+        assert_eq!(plain_text("  a\n b \t c  "), "a b c");
+        assert_eq!(plain_text("a<br><br><br><br>b"), "a\n\nb");
+        assert_eq!(plain_text("<br>a<br>"), "a");
+    }
+
+    #[test]
+    fn scripts_styles_and_comments_go_with_their_content() {
+        assert_eq!(
+            plain_text("a<script>alert('<b>x</b>')</script>b<style>p{}</style>c<!-- note -->d"),
+            "abcd"
+        );
+        assert_eq!(plain_text("a<script>never closed"), "a");
+    }
+
+    #[test]
+    fn references_are_decoded() {
+        assert_eq!(
+            plain_text("&ldquo;Tom &amp; Jerry&rdquo; &lt;b&gt; &#38; &#x26; &#X41;&nbsp;z"),
+            "\u{201c}Tom & Jerry\u{201d} <b> & & A z"
+        );
+        // Decoded markup stays text and is not parsed again.
+        assert_eq!(plain_text("&lt;br&gt;x"), "<br>x");
+        // Unknown, malformed or unterminated references are kept.
+        assert_eq!(
+            plain_text("&bogus; &#xzz; &#12a; & alone &amp"),
+            "&bogus; &#xzz; &#12a; & alone &amp"
+        );
+        assert_eq!(plain_text("&#+38; &#x+26; &#;"), "&#+38; &#x+26; &#;");
+        assert_eq!(plain_text("&#1114112;"), "&#1114112;");
+    }
+
+    #[test]
+    fn a_lone_angle_bracket_is_text() {
+        assert_eq!(plain_text("1 < 2 and 3 > 2"), "1 < 2 and 3 > 2");
+        assert_eq!(plain_text("x <3 y"), "x <3 y");
+        assert_eq!(plain_text("unclosed <b tag"), "unclosed <b tag");
+    }
+
+    #[test]
+    fn invisible_and_bidi_characters_are_removed() {
+        assert_eq!(
+            plain_text("a\u{202e}b\u{2066}c\u{2069}\u{200b}d\u{feff}e\u{e0041}f\u{061c}g"),
+            "abcdefg"
+        );
+        assert_eq!(plain_text("a&#x202E;b&#8207;c&#xFEFF;d"), "abcd");
+        // The emoji joiner stays.
+        assert_eq!(plain_text("x\u{200d}y"), "x\u{200d}y");
+        assert_eq!(
+            single_line(" \u{202e}Fic\u{200f}tion\n 2\u{0}\t"),
+            "Fiction 2"
+        );
+        assert_eq!(single_line("x\u{200d}y"), "x\u{200d}y");
+        for c in ['\u{200c}', '\u{2060}', '\u{2064}', '\u{e007f}', '\u{202a}'] {
+            assert!(is_invisible(c), "{c:?}");
+        }
+        for c in ['\u{200d}', 'a', '\u{2065}', '\u{2070}'] {
+            assert!(!is_invisible(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn input_is_cut_at_the_cap_on_a_character_boundary() {
+        let mut s = "a".repeat(MAX_INPUT - 1);
+        s.push('é');
+        s.push_str("tail");
+        // 'é' straddles the cap, so it is dropped with everything after.
+        assert_eq!(plain_text(&s), "a".repeat(MAX_INPUT - 1));
+    }
+
+    /// Each hostile shape must convert with linear work. The bytes every
+    /// search looks at are counted, so a quadratic regression fails at
+    /// once, whatever the build, instead of running for minutes.
+    #[test]
+    fn hostile_input_takes_linear_work() {
+        let n = 64 * 1024;
+        let shapes = [
+            "<!--".repeat(n / 4),
+            "&".repeat(n),
+            "&a".repeat(n / 2),
+            "&#".repeat(n / 2),
+            "<a".repeat(n / 2),
+            "<!x".repeat(n / 3),
+            format!("<script>{}", "</a".repeat(n / 3)),
+            format!("<script>{}>", "</scriptx".repeat(n / 9)),
+            format!("{}>", "<a".repeat(n / 2)),
+            format!("{}-->", "<!--".repeat(n / 4)),
+            "a".repeat(n),
+        ];
+        for s in shapes {
+            super::SCANNED.with(|c| c.set(0));
+            let _ = super::convert(&s);
+            let work = super::SCANNED.with(std::cell::Cell::get);
+            // Two reverse searches, each byte in at most one forward
+            // search, and a reference window per byte.
+            let bound = s.len() * (4 + super::MAX_ENTITY + 2);
+            assert!(work <= bound, "{:?}…: {work} > {bound}", &s[..12]);
+        }
+    }
+
+    /// The same shapes at 1 MB, timed, as a check of the real cost.
+    #[test]
+    fn hostile_input_takes_linear_time() {
+        let mb = 1 << 20;
+        for s in [
+            "<!--".repeat(mb / 4),
+            "<a".repeat(mb / 2),
+            format!("<script>{}", "</a".repeat(mb / 3)),
+        ] {
+            let t = std::time::Instant::now();
+            let _ = super::convert(&s);
+            let took = t.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(3),
+                "{:?}…: {took:?}",
+                &s[..12]
+            );
+        }
+    }
+
+    #[test]
+    fn a_closing_tag_must_match_the_whole_name() {
+        assert_eq!(plain_text("<script>a</scripts>b</SCRIPT >c"), "c");
+        assert_eq!(plain_text("<style>a</style"), "");
+    }
+
+    #[test]
+    fn control_characters_become_spaces() {
+        assert_eq!(plain_text("a\u{1b}[31mb\r\nc\u{0}d"), "a [31mb c d");
+        assert_eq!(plain_text("&#27;x"), "x");
+    }
+}

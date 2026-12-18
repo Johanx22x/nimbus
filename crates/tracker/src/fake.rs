@@ -168,7 +168,7 @@ pub fn entry(kind: MediaKind, id: u64, title: &str, status: ListStatus, count: u
             chapters: None,
             volumes: None,
             start_year: Some(2020),
-            is_adult: false,
+            is_adult: Some(false),
         },
         status,
         progress: Progress { count, volumes: 0 },
