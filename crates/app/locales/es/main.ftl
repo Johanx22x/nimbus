@@ -123,8 +123,8 @@ dialog-back = Atrás
 
 ## Reader
 
-reader-title = Lector
-reader-page = Página { $number }
+reader-next-chapter = Siguiente capítulo ›
+reader-open-failed = No se puede abrir este capítulo. Puede que el archivo se haya movido o esté dañado.
 
 ## Reader view
 

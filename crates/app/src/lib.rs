@@ -8,9 +8,9 @@
 //! - **storage**: the library screen ([`ui::library`]) lists placeholder
 //!   entries until it reads works from the database; [`nav::WorkKey`]
 //!   stands in for its identifier.
-//! - **reader**: hands page bytes to [`images::ImageCache`] with
-//!   [`images::ImageInput::Bytes`]; the reader screen ([`ui::reader`])
-//!   then draws them.
+//! - **reader**: opens chapter files; the reader ([`reader_view`]) hands
+//!   their page bytes to [`images::ImageCache`] and draws them, and a
+//!   reading session ([`ui::reading`]) saves the progress.
 //! - **tracker**: takes login redirects from [`links::LinkInbox`] and
 //!   parses them with [`desktop::uri::AppUri::expose`].
 //! - **design**: the approved tokens replace the placeholders in

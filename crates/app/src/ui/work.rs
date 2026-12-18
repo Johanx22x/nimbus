@@ -9,16 +9,17 @@
 
 use std::collections::BTreeMap;
 
+use domain::ids::WorkId;
 use fluent_bundle::FluentArgs;
 use gpui::{
     Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, linear_color_stop,
-    linear_gradient, prelude::FluentBuilder as _, px,
+    Render, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
 };
 use tracker::MediaKind as RemoteKind;
 
 use super::{
-    Back, Navigate, cover, kind_badge,
+    Back, Navigate, ReadChapter, cover, kind_badge,
     library::{progress_line, status_label, swatch},
     lists::OpenListDialog,
     primary_button,
@@ -60,6 +61,32 @@ pub struct Row {
     pub state: RowState,
     /// The page reached, for the current chapter.
     pub page: Option<u32>,
+    /// The chapter on disk the row opens, if it is one.
+    pub chapter: Option<domain::ids::ChapterId>,
+}
+
+/// "Chapter 12", "Volume 3", or the file's name: how a chapter on disk is
+/// named on the work page and in the reader.
+pub fn chapter_label(r: &ChapterRow, cx: &gpui::App) -> SharedString {
+    let mut args = FluentArgs::new();
+    match (r.chapter.number, r.volume) {
+        (Some(n), _) => {
+            args.set("number", n.to_string());
+            cx.t_args("work-chapter", &args)
+        }
+        (None, Some(v)) => {
+            args.set("number", v.to_string());
+            cx.t_args("work-volume", &args)
+        }
+        (None, None) => r
+            .chapter
+            .file
+            .path
+            .file_name()
+            .map_or_else(SharedString::default, |n| {
+                n.to_string_lossy().into_owned().into()
+            }),
+    }
 }
 
 /// Rows grouped under a heading: a volume, or one group for everything.
@@ -91,31 +118,14 @@ pub fn chapter_groups(rows: &[ChapterRow], tracker_progress: u32, cx: &gpui::App
         } else {
             RowState::Unread
         };
-        let mut args = FluentArgs::new();
-        let label = match (number, r.volume) {
-            (Some(n), _) => {
-                args.set("number", n.to_string());
-                cx.t_args("work-chapter", &args)
-            }
-            (None, Some(v)) => {
-                args.set("number", v.to_string());
-                cx.t_args("work-volume", &args)
-            }
-            (None, None) => r
-                .chapter
-                .file
-                .path
-                .file_name()
-                .map_or_else(SharedString::default, |n| {
-                    n.to_string_lossy().into_owned().into()
-                }),
-        };
+        let label = chapter_label(r, cx);
         groups
             .entry(r.volume.map(domain::library::Number::thousandths))
             .or_default()
             .push(Row {
                 label,
                 state,
+                chapter: Some(r.chapter.id),
                 page: (state == RowState::Current).then(|| r.progress.map_or(0, |p| p.page) + 1),
             });
     }
@@ -157,6 +167,7 @@ pub fn episode_groups(total: u32, watched: u32, cx: &gpui::App) -> Vec<Group> {
             Row {
                 label: cx.t_args("work-episode", &args),
                 state,
+                chapter: None,
                 page: None,
             }
         })
@@ -181,6 +192,7 @@ pub struct WorkView {
 impl EventEmitter<Navigate> for WorkView {}
 impl EventEmitter<OpenListDialog> for WorkView {}
 impl EventEmitter<Back> for WorkView {}
+impl EventEmitter<ReadChapter> for WorkView {}
 
 impl WorkView {
     /// A page with nothing open.
@@ -367,7 +379,13 @@ impl WorkView {
             })
     }
 
-    fn group_box(group: &Group, ix: usize, cx: &gpui::App) -> impl IntoElement {
+    /// One volume's rows. With `opener`, chapter rows open the reader.
+    fn group_box(
+        group: &Group,
+        ix: usize,
+        opener: Option<&(WeakEntity<Self>, WorkId)>,
+        cx: &gpui::App,
+    ) -> impl IntoElement {
         let theme = Theme::get(cx);
         let c = theme.colors;
         let done = group
@@ -404,7 +422,7 @@ impl WorkView {
                             .child(cx.t_args("work-read-of", &args)),
                     ),
             )
-            .children(group.rows.iter().map(|row| {
+            .children(group.rows.iter().enumerate().map(|(j, row)| {
                 let (ring, fill, text) = match row.state {
                     RowState::Done => (c.success, Some(c.success), c.text_muted),
                     RowState::Current => (c.accent, None, c.text),
@@ -418,7 +436,9 @@ impl WorkView {
                     }),
                     _ => None,
                 };
+                let open = opener.cloned().zip(row.chapter);
                 div()
+                    .id(("work-row", ix * 100_000 + j))
                     .min_h(px(44.0))
                     .px(theme.spacing.lg)
                     .flex()
@@ -428,6 +448,18 @@ impl WorkView {
                     .border_color(c.border)
                     .text_size(theme.text.body)
                     .text_color(text)
+                    .when_some(open, |d, ((view, work), chapter)| {
+                        let hover = c.surface_raised;
+                        let id = format!("work-chapter-{}", chapter.raw());
+                        d.debug_selector(move || id.clone())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |_, cx| {
+                                    cx.emit(ReadChapter { work, chapter });
+                                });
+                            })
+                    })
                     .child(
                         div()
                             .size(px(18.0))
@@ -546,7 +578,12 @@ impl WorkView {
             )
     }
 
-    fn chapters_section(item: &Item, groups: &[Group], cx: &gpui::App) -> impl IntoElement {
+    fn chapters_section(
+        item: &Item,
+        groups: &[Group],
+        opener: Option<&(WeakEntity<Self>, WorkId)>,
+        cx: &gpui::App,
+    ) -> impl IntoElement {
         let theme = Theme::get(cx);
         let side = theme.spacing.xl + px(16.0);
         div()
@@ -588,7 +625,7 @@ impl WorkView {
                         groups
                             .iter()
                             .enumerate()
-                            .map(|(i, g)| Self::group_box(g, i, cx)),
+                            .map(|(i, g)| Self::group_box(g, i, opener, cx)),
                     )
                     .into_any_element()
             })
@@ -638,6 +675,11 @@ impl Render for WorkView {
         let cover_art = cover::cover(&item.title, item.cover.as_deref(), &self.images, true, cx);
         let side = theme.spacing.xl + px(16.0);
 
+        // A manga's chapters on disk open in the reader.
+        let opener = match item.key {
+            WorkKey::Local(work) if item.tab == MediaKind::Manga => Some((cx.weak_entity(), work)),
+            _ => None,
+        };
         let groups = if item.local.is_some() {
             chapter_groups(&self.chapters, item.progress, cx)
         } else if item.tab == MediaKind::Anime {
@@ -692,7 +734,7 @@ impl Render for WorkView {
                     )
                     .child(self.info(&item, cx)),
             )
-            .child(Self::chapters_section(&item, &groups, cx));
+            .child(Self::chapters_section(&item, &groups, opener.as_ref(), cx));
         div()
             .size_full()
             .child(smooth_scroll(&self.scroll, content))

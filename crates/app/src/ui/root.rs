@@ -13,13 +13,13 @@ use gpui::{
 };
 
 use super::{
-    Back, Navigate, button,
+    Back, Navigate, ReadChapter, button,
     home::HomeView,
     library::LibraryView,
     lists::{DialogEvent, ListDialog, OpenListDialog},
     login::LoginView,
     palette::{Palette, PaletteEvent, TogglePalette},
-    reader::ReaderView,
+    reading::{CloseReading, Reading, ReadingEvent},
     work::WorkView,
 };
 use crate::{
@@ -30,7 +30,8 @@ use crate::{
     i18n::Translate,
     images::ImageCache,
     links::{LinkEvent, LinkInbox},
-    nav::{History, Route},
+    nav::{History, Route, WorkKey},
+    reader_view::Presentation,
     services::{Services, convert, library::ListSel, sync::Notice},
     shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
     theme::Theme,
@@ -44,7 +45,7 @@ pub struct AppRoot {
     home: Entity<HomeView>,
     library: Entity<LibraryView>,
     work: Entity<WorkView>,
-    reader: Entity<ReaderView>,
+    reading: Entity<Reading>,
     login: Entity<LoginView>,
     inbox: Entity<LinkInbox>,
     dialog: Option<Entity<ListDialog>>,
@@ -53,6 +54,8 @@ pub struct AppRoot {
     palette_return: Option<FocusHandle>,
     /// Focus the root at the next frame.
     focus_root: bool,
+    /// Focus the reader at the next frame, after `focus_root`.
+    focus_reader: bool,
     notice: Option<UriError>,
 }
 
@@ -67,8 +70,8 @@ impl AppRoot {
         let inbox = cx.new(|_| LinkInbox::default());
         let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
-        let work = cx.new(|cx| WorkView::new(services.clone(), images, cx));
-        let reader = cx.new(|_| ReaderView::new());
+        let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
+        let reading = cx.new(|cx| Reading::new(services.clone(), images, cx));
         let login = cx.new(|cx| LoginView::new(inbox.clone(), cx));
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&home, |this, _, Navigate(route), cx| {
@@ -93,6 +96,22 @@ impl AppRoot {
         .detach();
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
+        cx.subscribe(&work, |this, _, read: &ReadChapter, cx| {
+            this.dismiss_palette(cx);
+            let key = WorkKey::Local(read.work);
+            this.reading
+                .update(cx, |r, cx| r.open(key, Some(read.chapter), cx));
+        })
+        .detach();
+        cx.observe(&reading, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&reading, |this, _, event: &ReadingEvent, cx| {
+            match event {
+                ReadingEvent::Focus => this.focus_reader = true,
+                ReadingEvent::Release => this.focus_root = true,
+            }
+            cx.notify();
+        })
+        .detach();
         cx.subscribe_in(
             &work,
             window,
@@ -118,13 +137,14 @@ impl AppRoot {
             home,
             library,
             work,
-            reader,
+            reading,
             login,
             inbox,
             dialog: None,
             palette: None,
             palette_return: None,
             focus_root: false,
+            focus_reader: false,
             notice: None,
         }
     }
@@ -145,6 +165,12 @@ impl AppRoot {
     #[must_use]
     pub fn palette(&self) -> Option<&Entity<Palette>> {
         self.palette.as_ref()
+    }
+
+    /// The reading session, for tests.
+    #[must_use]
+    pub fn reading(&self) -> &Entity<Reading> {
+        &self.reading
     }
 
     /// The work page, for tests.
@@ -249,29 +275,63 @@ impl AppRoot {
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
         let home = self.history.current() == Route::Home;
         self.home.update(cx, |h, cx| h.set_visible(home, cx));
-        match self.history.current() {
-            Route::Reader(work) => self.reader.update(cx, |reader, cx| reader.open(work, cx)),
-            Route::Work(work) => {
-                let label = self.back_label(cx);
-                self.work.update(cx, |w, cx| w.open(work, label, cx));
-            }
-            _ => {}
+        if let Route::Work(work) = self.history.current() {
+            let label = self.back_label(cx);
+            self.work.update(cx, |w, cx| w.open(work, label, cx));
         }
     }
 
-    /// Shows `route`.
+    /// Shows `route`. The reader is not a screen of the history: it opens
+    /// over the screen, and a full one ends when another screen is asked
+    /// for. Docked or mini, it stays while the user browses.
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
+        if let Route::Reader(work) = route {
+            self.reading.update(cx, |r, cx| r.open(work, None, cx));
+            return;
+        }
+        self.leave_full_reader(cx);
         if self.history.navigate(route) {
             self.sync_screen(cx);
             cx.notify();
-        } else if let Route::Reader(_) = route {
-            self.sync_screen(cx);
+        }
+    }
+
+    /// Whether the reader covers the window.
+    fn reader_full(&self, cx: &gpui::App) -> bool {
+        self.reading.read(cx).presentation(cx) == Some(Presentation::Full)
+    }
+
+    /// Ends a full reader, saving its progress: the user asked for a screen
+    /// it would cover.
+    fn leave_full_reader(&mut self, cx: &mut Context<Self>) {
+        if self.reader_full(cx) {
+            self.reading.update(cx, Reading::end);
+        }
+    }
+
+    /// Esc: closes the full reader, or the docked one while the app itself
+    /// has focus. The palette, a dialog and fields keep the key.
+    fn close_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let docked = self.reading.read(cx).presentation(cx) == Some(Presentation::Docked);
+        let app_focused = window.focused(cx).is_none_or(|f| f == self.focus);
+        if self.palette.is_none()
+            && self.dialog.is_none()
+            && (self.reader_full(cx) || (docked && app_focused))
+        {
+            self.reading.update(cx, Reading::end);
+        } else {
+            cx.propagate();
         }
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
+        if self.reader_full(cx) {
+            // Back from the full reader is the screen under it.
+            self.reading.update(cx, Reading::end);
+            return;
+        }
         if self.history.back() {
             self.sync_screen(cx);
             cx.notify();
@@ -280,6 +340,7 @@ impl AppRoot {
 
     fn forward(&mut self, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
+        self.leave_full_reader(cx);
         if self.history.forward() {
             self.sync_screen(cx);
             cx.notify();
@@ -509,6 +570,35 @@ impl AppRoot {
                 }),
             ))
     }
+
+    /// The palette over a backdrop that closes it.
+    fn palette_layer(palette: Entity<Palette>, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        div()
+            .id("palette-backdrop")
+            .debug_selector(|| "palette-backdrop".into())
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .pt(px(110.0))
+            .bg(theme.colors.backdrop)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+            )
+            // The backdrop hides the root's own listeners.
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| this.back(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| this.forward(cx)),
+            )
+            .child(palette)
+    }
 }
 
 impl Render for AppRoot {
@@ -516,13 +606,24 @@ impl Render for AppRoot {
         if std::mem::take(&mut self.focus_root) {
             window.focus(&self.focus, cx);
         }
+        if std::mem::take(&mut self.focus_reader)
+            && let Some(reader) = self.reading.read(cx).view()
+        {
+            let handle = gpui::Focusable::focus_handle(reader.read(cx), cx);
+            window.focus(&handle, cx);
+        }
         let theme = Theme::get(cx).clone();
+        let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
+        // Docked, a column after the screen; full or mini, over everything
+        // but dialogs and the palette.
+        let reader = self.reading.update(cx, Reading::layer);
         let screen = match self.history.current() {
             Route::Home => self.home.clone().into_any_element(),
             Route::Schedule => super::schedule::render(cx).into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
             Route::Work(_) => self.work.clone().into_any_element(),
-            Route::Reader(_) => self.reader.clone().into_any_element(),
+            // Never in the history: the reader opens over the screen.
+            Route::Reader(_) => gpui::Empty.into_any_element(),
             Route::Settings => super::settings::render(cx).into_any_element(),
             Route::Login => self.login.clone().into_any_element(),
         };
@@ -541,6 +642,9 @@ impl Render for AppRoot {
             .on_action(cx.listener(|this, _: &ShowAccount, _, cx| this.navigate(Route::Login, cx)))
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.toggle_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseReading, window, cx| {
+                this.close_reading(window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -567,8 +671,10 @@ impl Render for AppRoot {
                     .when_some(self.notice, |this, err| {
                         this.child(Self::notice_bar(err, cx))
                     })
+                    .children(reading_notice)
                     .child(div().flex_1().min_h_0().child(screen)),
             )
+            .when_some(reader, |d, (_, reader)| d.child(reader))
             .when_some(self.dialog.clone(), |d, dialog| {
                 d.child(
                     div()
@@ -584,32 +690,7 @@ impl Render for AppRoot {
                 )
             })
             .when_some(self.palette.clone(), |d, palette| {
-                d.child(
-                    div()
-                        .id("palette-backdrop")
-                        .debug_selector(|| "palette-backdrop".into())
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .justify_center()
-                        .pt(px(110.0))
-                        .bg(theme.colors.backdrop)
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
-                        )
-                        // The backdrop hides the root's own listeners.
-                        .on_mouse_down(
-                            MouseButton::Navigate(NavigationDirection::Back),
-                            cx.listener(|this, _, _, cx| this.back(cx)),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Navigate(NavigationDirection::Forward),
-                            cx.listener(|this, _, _, cx| this.forward(cx)),
-                        )
-                        .child(palette),
-                )
+                d.child(Self::palette_layer(palette, cx))
             })
     }
 }
