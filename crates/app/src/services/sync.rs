@@ -39,8 +39,9 @@ use domain::{
 };
 use storage::Store;
 use tracker::{
-    Error, ListEntry, ListOp, MediaKind, PlannedMutation, Progress, Tracker,
+    AccessToken, Error, ListEntry, ListOp, MediaKind, PlannedMutation, Progress, Tracker,
     editor::{Applied, ListEditor},
+    secret::{StoreError, StoreStatus},
     sync::{self as plan_sync, Input, Limits, LocalEntry, OutboxChange, WorkKey},
 };
 
@@ -118,6 +119,9 @@ pub struct Engine {
     tokens: Box<dyn TokenSource>,
     session: Option<Session>,
     state: SessionState,
+    /// The user signed out: no token is loaded until the next sign-in,
+    /// even if the store could not remove the old one.
+    signed_out: bool,
     backup_dir: PathBuf,
     remote: RemoteSnapshot,
 }
@@ -211,6 +215,7 @@ impl Engine {
             tokens,
             session: None,
             state: SessionState::Unknown,
+            signed_out: false,
             backup_dir,
             remote: RemoteSnapshot::default(),
         }
@@ -235,6 +240,35 @@ impl Engine {
         self.state = SessionState::Unknown;
     }
 
+    /// Keeps a new, already checked token in the secret store and drops
+    /// the old session, so the next pass uses it.
+    pub fn sign_in(&mut self, token: &AccessToken) -> StoreStatus {
+        let status = self.tokens.save(token);
+        self.signed_out = false;
+        self.reset_session();
+        status
+    }
+
+    /// Removes the token from the secret store and ends the session. The
+    /// session ends even when the store cannot be reached.
+    ///
+    /// # Errors
+    ///
+    /// When a stored token may remain; see [`TokenSource::delete`].
+    pub fn sign_out(&mut self) -> Result<(), StoreError> {
+        let removed = self.tokens.delete();
+        self.signed_out = true;
+        self.session = None;
+        self.state = SessionState::SignedOut;
+        removed
+    }
+
+    /// The sync state as it stands, without a pass.
+    #[must_use]
+    pub fn current_status(&self) -> SyncStatus {
+        self.status(None)
+    }
+
     fn pending(&self) -> usize {
         self.store
             .outbox_dequeue(&self.key, usize::MAX >> 1)
@@ -254,6 +288,13 @@ impl Engine {
     fn ensure_session(&mut self, now: SystemTime) -> Result<Session, Box<Report>> {
         if let Some(s) = &self.session {
             return Ok(s.clone());
+        }
+        if self.signed_out {
+            self.state = SessionState::SignedOut;
+            return Err(Box::new(Report {
+                status: self.status(None),
+                ..Report::default()
+            }));
         }
         match session::open(self.tokens.as_mut(), self.tracker.as_ref(), now) {
             Opened::Ready(s) => {

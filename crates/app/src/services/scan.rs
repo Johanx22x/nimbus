@@ -172,7 +172,13 @@ fn numbers(name: &MangaName) -> (Option<Number>, Option<Number>) {
 }
 
 /// Scans the items of one series into chapters, in the order found.
-fn chapters(root: &Path, series: &str, items: &[Item], known: &KnownFiles) -> Vec<ScannedChapter> {
+fn chapters(
+    root: &Path,
+    series: &str,
+    items: &[Item],
+    known: &KnownFiles,
+    skipped: &mut usize,
+) -> Vec<ScannedChapter> {
     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
     let parsed = manga::parse_group(series, &names);
     items
@@ -184,6 +190,7 @@ fn chapters(root: &Path, series: &str, items: &[Item], known: &KnownFiles) -> Ve
                 Ok(file) => file,
                 Err(err) => {
                     tracing::warn!("cannot read {}: {err}", item.path.display());
+                    *skipped += 1;
                     return None;
                 }
             };
@@ -222,21 +229,27 @@ fn chapter_file(item: &Item, rel: &Path, known: &KnownFiles) -> io::Result<Chapt
     })
 }
 
-/// Readable items directly in `dir`.
-fn items(dir: &Path, budget: &mut usize) -> io::Result<Vec<Item>> {
+/// Readable items directly in `dir`. Everything else that is not
+/// hidden, and every item past the budget, counts as skipped.
+fn items(dir: &Path, budget: &mut usize, skipped: &mut usize) -> io::Result<Vec<Item>> {
     let mut out = Vec::new();
-    for (name, path, meta) in entries(dir)? {
+    let list = entries(dir)?;
+    let total = list.len();
+    for (at, (name, path, meta)) in list.into_iter().enumerate() {
         if *budget == 0 {
             tracing::warn!(
                 "{} holds too many items; the rest are left out",
                 dir.display()
             );
+            *skipped += total - at;
             break;
         }
         let folder = meta.is_dir();
         if (folder && holds_images(&path)) || (meta.is_file() && is_archive(&path)) {
             *budget -= 1;
             out.push(Item { path, name, folder });
+        } else {
+            *skipped += 1;
         }
     }
     Ok(out)
@@ -259,19 +272,33 @@ fn series_title(name: &str) -> String {
 /// The folder itself cannot be read. Unreadable entries inside it are
 /// skipped and logged.
 pub fn scan(root: &Path, known: &KnownFiles) -> io::Result<ScannedLibrary> {
+    scan_counted(root, known).map(|(library, _)| library)
+}
+
+/// [`scan`], and how many entries were skipped: files that are not
+/// chapters, folders that hold nothing readable, unreadable items and
+/// items past [`MAX_ITEMS`]. Hidden entries and links are not counted:
+/// they are left out on purpose.
+///
+/// # Errors
+///
+/// As [`scan`].
+pub fn scan_counted(root: &Path, known: &KnownFiles) -> io::Result<(ScannedLibrary, usize)> {
+    let mut skipped = 0;
     let mut budget = MAX_ITEMS;
     let mut works = Vec::new();
     let mut loose: BTreeMap<String, (String, Vec<Item>)> = BTreeMap::new();
     for (name, path, meta) in entries(root)? {
         if meta.is_dir() && !holds_images(&path) {
-            let found = match items(&path, &mut budget) {
+            let found = match items(&path, &mut budget, &mut skipped) {
                 Ok(found) => found,
                 Err(err) => {
                     tracing::warn!("cannot read {}: {err}", path.display());
+                    skipped += 1;
                     continue;
                 }
             };
-            let chapters = chapters(root, &name, &found, known);
+            let chapters = chapters(root, &name, &found, known, &mut skipped);
             if !chapters.is_empty() {
                 works.push(ScannedWork {
                     path: PathBuf::from(&name),
@@ -282,6 +309,7 @@ pub fn scan(root: &Path, known: &KnownFiles) -> io::Result<ScannedLibrary> {
             }
         } else if (meta.is_file() && is_archive(&path)) || meta.is_dir() {
             if budget == 0 {
+                skipped += 1;
                 continue;
             }
             budget -= 1;
@@ -295,10 +323,12 @@ pub fn scan(root: &Path, known: &KnownFiles) -> io::Result<ScannedLibrary> {
                     path,
                     name,
                 });
+        } else {
+            skipped += 1;
         }
     }
     for (title, found) in loose.into_values() {
-        let chapters = chapters(root, &title, &found, known);
+        let chapters = chapters(root, &title, &found, known, &mut skipped);
         if !chapters.is_empty() {
             works.push(ScannedWork {
                 path: PathBuf::from(&title),
@@ -308,10 +338,13 @@ pub fn scan(root: &Path, known: &KnownFiles) -> io::Result<ScannedLibrary> {
             });
         }
     }
-    Ok(ScannedLibrary {
-        folder: root.to_owned(),
-        works,
-    })
+    Ok((
+        ScannedLibrary {
+            folder: root.to_owned(),
+            works,
+        },
+        skipped,
+    ))
 }
 
 #[cfg(test)]
@@ -362,6 +395,21 @@ mod tests {
             Path::new("Lantern Atlas/Lantern Atlas v01.cbz")
         );
         assert_ne!(work.chapters[1].file.hash, work.chapters[2].file.hash);
+    }
+
+    #[test]
+    fn files_that_are_not_chapters_are_counted_as_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("Lantern Atlas/Lantern Atlas v01.cbz"), b"one");
+        write(&root.join("Lantern Atlas/notes.txt"), b"not a chapter");
+        write(&root.join("Lantern Atlas/extras/readme.txt"), b"no images");
+        write(&root.join("cover.pdf"), b"loose, not an archive");
+        write(&root.join(".hidden/Secret v01.cbz"), b"hidden on purpose");
+        write(&root.join("Lantern Atlas/.cache"), b"hidden on purpose");
+        let (library, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        assert_eq!(library.works.len(), 1);
+        assert_eq!(skipped, 3, "notes.txt, extras/ and cover.pdf");
     }
 
     #[test]

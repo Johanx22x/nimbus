@@ -20,7 +20,10 @@ use std::{
 use async_channel::Sender;
 use domain::{ids::ChapterId, progress::ChapterProgress, time::Timestamp, tracker::TrackerKey};
 use storage::Store;
-use tracker::{ListOp, PlannedMutation};
+use tracker::{
+    AccessToken, ListOp, PlannedMutation,
+    secret::{StoreError, StoreStatus},
+};
 
 use super::{
     model::{self, LocalSnapshot, RemoteSnapshot},
@@ -43,6 +46,10 @@ pub enum Command {
     PlanList(ListOp, Sender<Result<Vec<PlannedMutation>, ListError>>),
     /// Make a list edit.
     ApplyList(ListOp, Sender<Result<(), ListError>>),
+    /// Keep a new, already checked token; replies with where it went.
+    SignIn(AccessToken, Sender<StoreStatus>),
+    /// Remove the token and end the session.
+    SignOut(Sender<Result<(), StoreError>>),
 }
 
 /// What the workers tell the UI.
@@ -56,6 +63,8 @@ pub enum Event {
     Status(SyncStatus),
     /// A scan started (`true`) or ended.
     Scanning(bool),
+    /// A scan finished; this many entries in the folders were skipped.
+    Skipped(usize),
 }
 
 /// When the next pass is due, if one is.
@@ -170,6 +179,14 @@ fn handle(
             });
             let _ = reply.send_blocking(result);
         }
+        Command::SignIn(token, reply) => {
+            let _ = reply.send_blocking(engine.sign_in(&token));
+        }
+        Command::SignOut(reply) => {
+            let removed = engine.sign_out();
+            let _ = events.send_blocking(Event::Status(engine.current_status()));
+            let _ = reply.send_blocking(removed);
+        }
     }
 }
 
@@ -233,32 +250,62 @@ fn known_files(store: &Store, root: &std::path::Path) -> scan::KnownFiles {
 pub fn spawn_scan(
     store: Store,
     tracker: Option<TrackerKey>,
-    folders: Vec<PathBuf>,
+    scan: Scan,
     events: Sender<Event>,
     sync: Option<mpsc::Sender<Command>>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("library-scan".into())
-        .spawn(move || run_scan(&store, tracker.as_ref(), &folders, &events, sync.as_ref()))
+        .spawn(move || run_scan(&store, tracker.as_ref(), &scan, &events, sync.as_ref()))
+}
+
+/// What a scan does.
+#[derive(Debug, Clone, Default)]
+pub struct Scan {
+    /// Folders to remove from the library first, with everything stored
+    /// for them.
+    pub forget: Vec<PathBuf>,
+    /// Folders to scan.
+    pub folders: Vec<PathBuf>,
+}
+
+/// Removes the stored folder at `path`, if there is one.
+fn forget_folder(store: &Store, path: &std::path::Path) {
+    let Ok(folders) = store.folders() else {
+        return;
+    };
+    for folder in folders.iter().filter(|f| f.path == path) {
+        match store.remove_folder(folder.id) {
+            Ok(_) => tracing::info!("removed {} from the library", path.display()),
+            Err(e) => tracing::warn!("cannot remove {} from the library: {e}", path.display()),
+        }
+    }
 }
 
 /// One library scan, on the calling thread: what [`spawn_scan`] runs.
 pub(crate) fn run_scan(
     store: &Store,
     tracker: Option<&TrackerKey>,
-    folders: &[PathBuf],
+    scan: &Scan,
     events: &Sender<Event>,
     sync: Option<&mpsc::Sender<Command>>,
 ) {
     let _ = events.send_blocking(Event::Scanning(true));
+    for path in &scan.forget {
+        forget_folder(store, path);
+    }
+    let folders = &scan.folders;
     // What is stored already shows while the scan runs.
     if let Ok(local) = model::load_local(store, tracker) {
         let _ = events.send_blocking(Event::Local(Arc::new(local)));
     }
+    let mut skipped = 0;
     for root in folders.iter().filter(|p| p.is_absolute()) {
         let known = known_files(store, root);
-        let merged = scan::scan(root, &known)
-            .map(|lib| store.upsert_library(lib, Timestamp::from_system_time(SystemTime::now())));
+        let merged = scan::scan_counted(root, &known).map(|(lib, n)| {
+            skipped += n;
+            store.upsert_library(lib, Timestamp::from_system_time(SystemTime::now()))
+        });
         match merged {
             Ok(Ok(report)) => tracing::info!(?report, "scanned {}", root.display()),
             Ok(Err(e)) => tracing::warn!("cannot store the scan of {}: {e}", root.display()),
@@ -268,6 +315,7 @@ pub(crate) fn run_scan(
     if let Ok(local) = model::load_local(store, tracker) {
         let _ = events.send_blocking(Event::Local(Arc::new(local)));
     }
+    let _ = events.send_blocking(Event::Skipped(skipped));
     let _ = events.send_blocking(Event::Scanning(false));
     if let Some(sync) = sync {
         let _ = sync.send(Command::ScanFinished);

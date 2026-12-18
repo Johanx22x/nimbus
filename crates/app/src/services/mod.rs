@@ -23,7 +23,10 @@ use async_channel::Receiver;
 use domain::{ids::ChapterId, progress::ChapterProgress, tracker::TrackerKey};
 use gpui::{Context, EventEmitter, Task};
 use storage::Store;
-use tracker::{ListOp, PlannedMutation, Tracker};
+use tracker::{
+    AccessToken, ListOp, PlannedMutation, Tracker,
+    secret::{StoreError, StoreStatus},
+};
 
 use model::{LocalSnapshot, RemoteSnapshot};
 use session::TokenSource;
@@ -63,7 +66,9 @@ pub struct Services {
     remote: Arc<RemoteSnapshot>,
     status: SyncStatus,
     scanning: bool,
+    skipped: usize,
     store: Option<Store>,
+    tracker: Option<Arc<dyn Tracker>>,
     tracker_key: Option<TrackerKey>,
     sync: Option<mpsc::Sender<Command>>,
     events: Option<async_channel::Sender<Event>>,
@@ -84,7 +89,9 @@ impl Services {
             remote: Arc::default(),
             status: SyncStatus::default(),
             scanning: false,
+            skipped: 0,
             store: None,
+            tracker: None,
             tracker_key: None,
             sync: None,
             events: None,
@@ -154,6 +161,7 @@ impl Services {
             return (this, None);
         };
         this.tracker_key = Some(sync::tracker_key(tracker.as_ref()));
+        this.tracker = Some(tracker.clone());
         let engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
         let (tx, commands) = mpsc::channel();
         this.sync = Some(tx);
@@ -178,6 +186,10 @@ impl Services {
             }
             Event::Scanning(on) => {
                 self.scanning = on;
+                Changed::Status
+            }
+            Event::Skipped(n) => {
+                self.skipped = n;
                 Changed::Status
             }
         };
@@ -209,6 +221,20 @@ impl Services {
         self.scanning
     }
 
+    /// How many entries the last scan skipped: files that are not
+    /// chapters, and unreadable ones.
+    #[must_use]
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+
+    /// The tracker adapter, for the login screen's account check. Its
+    /// calls block: run them off the UI thread.
+    #[must_use]
+    pub fn tracker(&self) -> Option<&Arc<dyn Tracker>> {
+        self.tracker.as_ref()
+    }
+
     /// The store, for reads off the UI thread.
     #[must_use]
     pub fn store(&self) -> Option<&Store> {
@@ -230,9 +256,42 @@ impl Services {
         self.send(Command::Progress(chapter, progress));
     }
 
-    /// Scans `folders` again in the background. For the settings screen
-    /// (phase 2), which edits the folder list.
+    /// Keeps a new, already checked token in the secret store. The reply
+    /// says where it went. `None` without a tracker or a library database.
+    /// Call [`Services::sync_now`] after it.
+    #[must_use]
+    pub fn sign_in(&self, token: AccessToken) -> Option<Receiver<StoreStatus>> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.send(Command::SignIn(token, tx)).then_some(rx)
+    }
+
+    /// Removes the token from the secret store and ends the session.
+    /// `None` without a tracker or a library database.
+    #[must_use]
+    pub fn sign_out(&self) -> Option<Receiver<Result<(), StoreError>>> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.send(Command::SignOut(tx)).then_some(rx)
+    }
+
+    /// Scans `folders` again in the background. The settings screen calls
+    /// it after the folder list changes, and for "Rescan".
     pub fn rescan(&self, folders: Vec<PathBuf>) {
+        self.scan(worker::Scan {
+            forget: Vec::new(),
+            folders,
+        });
+    }
+
+    /// Removes the folder `removed` from the library, with the reading
+    /// progress and unsent changes stored for it, then scans `folders`.
+    pub fn remove_folder(&self, removed: PathBuf, folders: Vec<PathBuf>) {
+        self.scan(worker::Scan {
+            forget: vec![removed],
+            folders,
+        });
+    }
+
+    fn scan(&self, scan: worker::Scan) {
         let (Some(store), Some(events)) = (&self.store, &self.events) else {
             return;
         };
@@ -240,7 +299,7 @@ impl Services {
             worker::run_scan(
                 store,
                 self.tracker_key.as_ref(),
-                &folders,
+                &scan,
                 events,
                 self.sync.as_ref(),
             );
@@ -249,7 +308,7 @@ impl Services {
         if let Err(e) = worker::spawn_scan(
             store.clone(),
             self.tracker_key.clone(),
-            folders,
+            scan,
             events.clone(),
             self.sync.clone(),
         ) {
@@ -289,6 +348,54 @@ mod tests {
         session::{Fixed, SessionState},
         sync::tests as fixtures,
     };
+
+    #[gpui::test]
+    fn a_scan_counts_skipped_files_and_a_removed_folder_leaves_the_library(
+        cx: &mut TestAppContext,
+    ) {
+        let f = fixtures::fixture();
+        let stored = f.store.folders().unwrap()[0].path.clone();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: None,
+            tokens: Box::new(Fixed(None)),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        assert_eq!(services.read_with(cx, |s, _| s.local().works.len()), 2);
+
+        let shelf = tempfile::tempdir().unwrap();
+        let series = shelf.path().join("Paper Kite");
+        std::fs::create_dir(&series).unwrap();
+        std::fs::write(series.join("Paper Kite c01.cbz"), b"x").unwrap();
+        std::fs::write(series.join("notes.txt"), b"not a chapter").unwrap();
+        let shelf_path = shelf.path().to_owned();
+        services.update(cx, |s, _| s.rescan(vec![shelf_path.clone()]));
+        cx.run_until_parked();
+        services.read_with(cx, |s, _| {
+            assert_eq!(s.skipped(), 1);
+            assert_eq!(s.local().works.len(), 3);
+        });
+
+        services.update(cx, |s, _| s.remove_folder(stored.clone(), vec![shelf_path]));
+        cx.run_until_parked();
+        let left: Vec<_> = f
+            .store
+            .folders()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert!(!left.contains(&stored), "{left:?}");
+        assert_eq!(
+            services.read_with(cx, |s, _| s.local().works.len()),
+            1,
+            "only the remaining folder's work is left"
+        );
+    }
 
     #[gpui::test]
     fn the_entity_shows_what_the_worker_finds_and_forwards_progress(cx: &mut TestAppContext) {
