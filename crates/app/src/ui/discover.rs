@@ -1,0 +1,1282 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The Discover screen, as the approved prototype draws it: the media
+//! switch (anime first), the tracker's ready-made lists, genre chips, and
+//! a cover grid that loads more as it scrolls. A work in the user's
+//! library carries an "In your list" marker and opens where Home opens
+//! it; any other opens its read-only tracker page.
+//!
+//! The lists and their pages live in [`Discover`]
+//! (`crate::services::discover`): reads run on the background executor
+//! through the [`Catalog`](crate::services::catalog::Catalog), late
+//! answers are dropped, and nothing is read while the screen is hidden.
+//! The grid is virtualised by rows.
+//!
+//! The tracker narrows a list by one genre at a time, so the genre chips
+//! pick one genre, or all.
+
+use std::{collections::HashMap, rc::Rc, time::SystemTime};
+
+use fluent_bundle::FluentArgs;
+use gpui::{
+    AnyElement, App, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
+};
+use tracker::{
+    AdultContent, MediaCard, MediaFormat, MediaKind as RemoteKind, Season, SeasonYear,
+    sync::WorkKey as RemoteKey,
+};
+
+use super::{Navigate, chip, cover, ghost_button, headline, media_switch, muted};
+use crate::{
+    i18n::Translate,
+    images::ImageCache,
+    nav::MediaKind,
+    scroll::{SmoothScrollHandle, smooth_scroll},
+    services::{
+        Changed, Services, covers,
+        discover::{
+            self, Discover, Failure, Feed, FeedKey, FeedState, MAX_ITEMS, Mode, Request, seasons_at,
+        },
+        library::Item,
+    },
+    theme::Theme,
+};
+
+/// Skeleton cards shown while the first page loads.
+const SKELETONS: usize = 12;
+
+/// The genre list, read once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Genres {
+    Unread,
+    Loading,
+    Ready(Vec<String>),
+    /// Read again the next time the screen shows.
+    Failed,
+}
+
+/// The Discover screen.
+pub struct DiscoverView {
+    services: Entity<Services>,
+    images: Entity<ImageCache>,
+    lists: Discover,
+    tab: MediaKind,
+    /// The list each tab shows.
+    modes: HashMap<MediaKind, Mode>,
+    genre: Option<String>,
+    genres: Genres,
+    /// The screen is on top.
+    visible: bool,
+    /// The library's works by tracker key.
+    index: HashMap<RemoteKey, Item>,
+    /// The reads under way, one per list.
+    reads: HashMap<FeedKey, Task<()>>,
+    genre_read: Option<Task<()>>,
+    grid: UniformListScrollHandle,
+    smooth: SmoothScrollHandle,
+    now: Rc<dyn Fn() -> SystemTime>,
+}
+
+impl EventEmitter<Navigate> for DiscoverView {}
+
+/// The label of a season: "Winter 2027".
+pub fn season_label(s: SeasonYear, cx: &App) -> SharedString {
+    let mut args = FluentArgs::new();
+    args.set("year", s.year.to_string());
+    cx.t_args(
+        match s.season {
+            Season::Winter => "season-winter",
+            Season::Spring => "season-spring",
+            Season::Summer => "season-summer",
+            Season::Fall => "season-fall",
+        },
+        &args,
+    )
+}
+
+fn format_label(f: MediaFormat) -> &'static str {
+    match f {
+        MediaFormat::Tv => "format-tv",
+        MediaFormat::TvShort => "format-tv-short",
+        MediaFormat::Movie => "format-movie",
+        MediaFormat::Special => "format-special",
+        MediaFormat::Ova => "format-ova",
+        MediaFormat::Ona => "format-ona",
+        MediaFormat::Music => "format-music",
+        MediaFormat::Manga => "format-manga",
+        MediaFormat::Novel => "format-novel",
+        MediaFormat::OneShot => "format-one-shot",
+    }
+}
+
+/// The line under a card's title: "TV · Winter 2027", "Manga · 2031".
+pub fn card_meta(card: &MediaCard, cx: &App) -> SharedString {
+    let mut parts: Vec<SharedString> = Vec::new();
+    parts.extend(card.format.map(|f| cx.t(format_label(f))));
+    let season = match (card.media.kind, card.season, card.season_year) {
+        (RemoteKind::Anime, Some(season), Some(year)) => {
+            Some(season_label(SeasonYear { season, year }, cx))
+        }
+        _ => None,
+    };
+    parts.extend(season.or_else(|| card.media.start_year.map(|y| y.to_string().into())));
+    parts.join(" · ").into()
+}
+
+fn title_of(card: &MediaCard) -> String {
+    card.media.title.preferred().unwrap_or("?").to_owned()
+}
+
+impl DiscoverView {
+    /// The screen over `services`, drawing covers through `images`. It
+    /// reads nothing until [`DiscoverView::set_visible`] shows it.
+    pub fn new(
+        services: Entity<Services>,
+        images: Entity<ImageCache>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&services, |this, _, changed, cx| {
+            if *changed == Changed::Library {
+                this.reindex(cx);
+            }
+            // A session that opened or closed may change the policy.
+            this.sync_policy(cx);
+            cx.notify();
+        })
+        .detach();
+        let grid = UniformListScrollHandle::new();
+        let smooth = SmoothScrollHandle::from_handle(grid.0.borrow().base_handle.clone());
+        let now: Rc<dyn Fn() -> SystemTime> = Rc::new(SystemTime::now);
+        let adult = Self::policy_of(&services, cx);
+        let mut this = Self {
+            lists: Discover::new(adult, seasons_at(now())),
+            services,
+            images,
+            tab: MediaKind::default(),
+            modes: HashMap::new(),
+            genre: None,
+            genres: Genres::Unread,
+            visible: false,
+            index: HashMap::new(),
+            reads: HashMap::new(),
+            genre_read: None,
+            grid,
+            smooth,
+            now,
+        };
+        this.reindex(cx);
+        this
+    }
+
+    /// Uses `now` as the clock, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_clock(
+        &mut self,
+        now: impl Fn() -> SystemTime + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.now = Rc::new(now);
+        self.sync_policy(cx);
+    }
+
+    fn policy_of(services: &Entity<Services>, cx: &App) -> AdultContent {
+        services
+            .read(cx)
+            .catalog()
+            .map_or(AdultContent::Exclude, |c| c.adult())
+    }
+
+    fn reindex(&mut self, cx: &mut Context<Self>) {
+        let s = self.services.read(cx);
+        self.index = discover::library_index(s.local(), s.remote());
+    }
+
+    /// Drops every list if the policy or the season changed, and reads
+    /// the current one again if the screen shows.
+    fn sync_policy(&mut self, cx: &mut Context<Self>) {
+        let adult = Self::policy_of(&self.services, cx);
+        if self.lists.reset_if_changed(adult, seasons_at((self.now)())) {
+            self.reads.clear();
+            self.ensure(cx);
+        }
+    }
+
+    /// The tab shown.
+    #[must_use]
+    pub fn tab(&self) -> MediaKind {
+        self.tab
+    }
+
+    /// The list the tab shows.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.modes.get(&self.tab).copied().unwrap_or_default()
+    }
+
+    /// The genre picked, if any.
+    #[must_use]
+    pub fn genre(&self) -> Option<&str> {
+        self.genre.as_deref()
+    }
+
+    /// Which list is shown.
+    #[must_use]
+    pub fn key(&self) -> FeedKey {
+        FeedKey {
+            tab: self.tab,
+            mode: self.mode(),
+            genre: self.genre.clone(),
+        }
+    }
+
+    /// The list shown, once it was opened.
+    #[must_use]
+    pub fn feed(&self) -> Option<&Feed> {
+        self.lists.feed(&self.key())
+    }
+
+    /// The works the grid shows: the list's, held once more to the
+    /// policy as it is now.
+    #[must_use]
+    pub fn cards(&self, cx: &App) -> Vec<MediaCard> {
+        let adult = Self::policy_of(&self.services, cx);
+        self.feed().map_or_else(Vec::new, |f| {
+            f.items()
+                .iter()
+                .filter(|c| discover::allowed(c, adult))
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// The genre chips offered, under the current policy.
+    #[must_use]
+    pub fn genre_chips(&self, cx: &App) -> Vec<String> {
+        match &self.genres {
+            Genres::Ready(all) => discover::shown_genres(all, Self::policy_of(&self.services, cx)),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Discover came on top or went behind another screen. It reads only
+    /// while it shows.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            self.sync_policy(cx);
+            self.ensure(cx);
+        }
+        cx.notify();
+    }
+
+    /// Shows the `tab` tab, on the list it showed last.
+    pub fn set_tab(&mut self, tab: MediaKind, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.shown_changed(cx);
+        }
+    }
+
+    /// Shows the `mode` list of the current tab.
+    pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if Mode::for_tab(self.tab).contains(&mode) && self.mode() != mode {
+            self.modes.insert(self.tab, mode);
+            self.shown_changed(cx);
+        }
+    }
+
+    /// Narrows the lists to `genre`, or to none.
+    pub fn set_genre(&mut self, genre: Option<String>, cx: &mut Context<Self>) {
+        if self.genre != genre {
+            self.genre = genre;
+            self.shown_changed(cx);
+        }
+    }
+
+    fn shown_changed(&mut self, cx: &mut Context<Self>) {
+        self.grid.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.ensure(cx);
+        cx.notify();
+    }
+
+    /// Reads what the screen needs and does not have yet.
+    fn ensure(&mut self, cx: &mut Context<Self>) {
+        if !self.visible || self.services.read(cx).catalog().is_none() {
+            return;
+        }
+        if let Some(r) = self.lists.open(&self.key()) {
+            self.run(r, cx);
+        }
+        if matches!(self.genres, Genres::Unread | Genres::Failed) {
+            self.read_genres(cx);
+        }
+    }
+
+    /// Reads the next page of the list shown, if it has one.
+    pub fn load_more(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        if let Some(r) = self.lists.more(&self.key()) {
+            self.run(r, cx);
+            cx.notify();
+        }
+    }
+
+    /// Reads again what failed in the list shown.
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        if let Some(r) = self.lists.retry(&self.key()) {
+            self.run(r, cx);
+            cx.notify();
+        }
+    }
+
+    fn run(&mut self, r: Request, cx: &mut Context<Self>) {
+        let Some(catalog) = self.services.read(cx).catalog().cloned() else {
+            return;
+        };
+        let Request {
+            key,
+            generation,
+            kind,
+            list,
+            filters,
+            page,
+        } = r;
+        let read = cx
+            .background_executor()
+            .spawn(async move { catalog.browse(kind, list, &filters, page) });
+        let task_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let answer = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.lists.finish(&key, generation, answer) {
+                    cx.notify();
+                }
+            });
+        });
+        self.reads.insert(task_key, task);
+    }
+
+    fn read_genres(&mut self, cx: &mut Context<Self>) {
+        let Some(catalog) = self.services.read(cx).catalog().cloned() else {
+            return;
+        };
+        self.genres = Genres::Loading;
+        let read = cx
+            .background_executor()
+            .spawn(async move { catalog.genres() });
+        self.genre_read = Some(cx.spawn(async move |this, cx| {
+            let answer = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.genres = match answer {
+                    Ok(all) => Genres::Ready(all),
+                    Err(e) => {
+                        tracing::info!("cannot read the genres: {e}");
+                        Genres::Failed
+                    }
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The line under the lists: what the list is, with its season.
+    fn subtitle(&self, cx: &App) -> SharedString {
+        let seasons = self.lists.seasons();
+        let with_season = |id: &str, s: Option<SeasonYear>| match s {
+            Some(s) => {
+                let mut args = FluentArgs::new();
+                args.set("season", season_label(s, cx).to_string());
+                cx.t_args(id, &args)
+            }
+            None => SharedString::default(),
+        };
+        match self.mode() {
+            Mode::Trending => cx.t("discover-sub-trending"),
+            Mode::Popular => with_season("discover-sub-popular", seasons.map(|s| s.current)),
+            Mode::Upcoming if self.tab == MediaKind::Anime => {
+                with_season("discover-sub-upcoming-season", seasons.map(|s| s.next))
+            }
+            Mode::Upcoming => cx.t("discover-sub-upcoming"),
+            Mode::Top => cx.t("discover-sub-top"),
+        }
+    }
+
+    /// Grid geometry for a window this wide: columns and card width.
+    fn grid_geometry(window: &Window, theme: &Theme) -> (usize, Pixels) {
+        let l = theme.layout;
+        let side = theme.spacing.xl * 2.0 + px(16.0) * 2.0;
+        let avail = (window.viewport_size().width - l.sidebar - side - px(24.0)).max(l.card_min);
+        let cols = ((avail + l.grid_gap_x) / (l.card_min + l.grid_gap_x))
+            .floor()
+            .max(1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = cols as usize;
+        let card = (avail - l.grid_gap_x * (cols - 1.0)) / cols;
+        (n, card)
+    }
+
+    fn mode_chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        Mode::for_tab(self.tab)
+            .iter()
+            .map(|&mode| {
+                let (id, label) = match mode {
+                    Mode::Trending => ("discover-mode-trending", "discover-mode-trending"),
+                    Mode::Popular => ("discover-mode-popular", "discover-mode-popular"),
+                    Mode::Upcoming if self.tab == MediaKind::Anime => {
+                        ("discover-mode-upcoming", "discover-mode-upcoming-season")
+                    }
+                    Mode::Upcoming => ("discover-mode-upcoming", "discover-mode-upcoming"),
+                    Mode::Top => ("discover-mode-top", "discover-mode-top"),
+                };
+                chip(
+                    id,
+                    cx.t(label),
+                    self.mode() == mode,
+                    cx,
+                    cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)),
+                )
+                .into_any_element()
+            })
+            .collect()
+    }
+
+    fn genre_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let genres = self.genre_chips(cx);
+        if genres.is_empty() {
+            return None;
+        }
+        let mut chips =
+            vec![self.genre_chip("genre-all".into(), cx.t("discover-genre-all"), None, cx)];
+        chips.extend(
+            genres.into_iter().enumerate().map(|(ix, g)| {
+                self.genre_chip(format!("genre-{ix}"), g.clone().into(), Some(g), cx)
+            }),
+        );
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(Theme::get(cx).spacing.sm)
+                .children(chips)
+                .into_any_element(),
+        )
+    }
+
+    /// A chip that picks `genre`, styled as [`chip`].
+    fn genre_chip(
+        &self,
+        id: String,
+        label: SharedString,
+        genre: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let on = self.genre == genre;
+        let selector = id.clone();
+        div()
+            .id(ElementId::Name(id.into()))
+            .debug_selector(move || selector.clone())
+            .h(px(30.0))
+            .px(theme.spacing.md)
+            .flex()
+            .items_center()
+            .rounded(theme.radii.pill)
+            .border_1()
+            .border_color(c.border_strong)
+            .text_size(theme.text.small)
+            .when(on, |d| d.bg(c.border_strong).text_color(c.text))
+            .when(!on, move |d| {
+                d.text_color(c.text_sub)
+                    .hover(move |s| s.bg(c.surface_raised))
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_genre(genre.clone(), cx)))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn card(
+        &self,
+        ix: usize,
+        card: &MediaCard,
+        width: Pixels,
+        cover_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let (route, mine) = discover::target(&self.index, card);
+        let title = title_of(card);
+        let url = covers::best(&card.cover);
+        let source = url
+            .as_ref()
+            .map_or(cover::Art::Generated, cover::Art::Remote);
+        let art = cover::art(&title, source, &self.images, true, cx);
+        let meta = card_meta(card, cx);
+        div()
+            .id(("discover-card", ix))
+            .debug_selector(move || format!("discover-card-{ix}"))
+            .w(width)
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.sm)
+            .cursor_pointer()
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
+            .child(
+                div()
+                    .relative()
+                    .w(width)
+                    .h(cover_h)
+                    .rounded(theme.radii.md)
+                    .overflow_hidden()
+                    .bg(c.placeholder)
+                    .child(art)
+                    .when(mine, |d| {
+                        d.child(
+                            div()
+                                .debug_selector(move || format!("discover-in-list-{ix}"))
+                                .absolute()
+                                .top(theme.spacing.sm)
+                                .left(theme.spacing.sm)
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .rounded(theme.radii.pill)
+                                .bg(c.overlay)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(div().size(px(6.0)).rounded_full().bg(c.accent))
+                                .child(cx.t("discover-in-list")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(theme.text.body)
+                    .font_weight(FontWeight::MEDIUM)
+                    .line_clamp(2)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(theme.text.small)
+                    .text_color(c.text_muted)
+                    .child(meta),
+            )
+            .into_any_element()
+    }
+
+    fn skeleton(ix: usize, width: Pixels, cover_h: Pixels, cx: &App) -> AnyElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let bar = |w: f32| {
+            div()
+                .h(px(12.0))
+                .w(gpui::relative(w))
+                .rounded(theme.radii.sm)
+                .bg(c.surface)
+        };
+        div()
+            .debug_selector(move || format!("discover-skeleton-{ix}"))
+            .w(width)
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.sm)
+            .child(
+                div()
+                    .w(width)
+                    .h(cover_h)
+                    .rounded(theme.radii.md)
+                    .bg(c.surface),
+            )
+            .child(bar(0.8))
+            .child(bar(0.5))
+            .into_any_element()
+    }
+
+    /// A message in place of the grid, with a retry when it may help.
+    fn message(
+        id: &'static str,
+        text: SharedString,
+        hint: Option<SharedString>,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        div()
+            .debug_selector(move || id.to_owned())
+            .pt(theme.spacing.lg)
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(theme.spacing.md)
+            .child(muted(text, cx))
+            .when_some(hint, |d, h| d.child(muted(h, cx)))
+            .when(retry, |d| {
+                d.child(ghost_button(
+                    "discover-retry",
+                    cx.t("discover-retry"),
+                    cx,
+                    cx.listener(|this, _, _, cx| this.retry(cx)),
+                ))
+            })
+            .into_any_element()
+    }
+
+    /// The row after the last cards: loading, retry, load more, or the cap.
+    fn footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let feed = self.feed()?;
+        let theme = Theme::get(cx).clone();
+        let row = div()
+            .debug_selector(|| "discover-footer".into())
+            .h(px(64.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(theme.spacing.md);
+        if feed.loading() {
+            return Some(
+                row.child(muted(cx.t("discover-loading-more"), cx))
+                    .into_any_element(),
+            );
+        }
+        if let Some(f) = feed.failure() {
+            let text = cx.t(failure_text(f));
+            return Some(
+                row.child(muted(text, cx))
+                    .when(f.retryable(), |d| {
+                        d.child(ghost_button(
+                            "discover-retry",
+                            cx.t("discover-retry"),
+                            cx,
+                            cx.listener(|this, _, _, cx| this.retry(cx)),
+                        ))
+                    })
+                    .into_any_element(),
+            );
+        }
+        if feed.has_more() {
+            return Some(
+                row.child(ghost_button(
+                    "discover-load-more",
+                    cx.t("discover-load-more"),
+                    cx,
+                    cx.listener(|this, _, _, cx| this.load_more(cx)),
+                ))
+                .into_any_element(),
+            );
+        }
+        if feed.items().len() >= MAX_ITEMS {
+            let mut args = FluentArgs::new();
+            args.set("count", MAX_ITEMS);
+            return Some(
+                row.child(muted(cx.t_args("discover-cap", &args), cx))
+                    .into_any_element(),
+            );
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_lines)] // The grid and its states, top to bottom.
+    fn body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let (cols, card_w) = Self::grid_geometry(window, &theme);
+        let cover_h = card_w * 1.5;
+        let row_h = cover_h + px(84.0);
+        if self.services.read(cx).catalog().is_none() {
+            return Self::message(
+                "discover-unavailable",
+                cx.t("discover-unavailable"),
+                None,
+                false,
+                cx,
+            );
+        }
+        let state = self.feed().map_or(FeedState::Loading, Feed::state);
+        let excluded = Self::policy_of(&self.services, cx) == AdultContent::Exclude;
+        let hint = || excluded.then(|| cx.t("discover-hidden"));
+        match state {
+            FeedState::Loading => {
+                let cards: Vec<_> = (0..SKELETONS)
+                    .map(|ix| Self::skeleton(ix, card_w, cover_h, cx))
+                    .collect();
+                return div()
+                    .debug_selector(|| "discover-loading".into())
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(theme.layout.grid_gap_x)
+                    .gap_y(theme.layout.grid_gap_y)
+                    .children(cards)
+                    .into_any_element();
+            }
+            FeedState::Empty => {
+                let hint = hint();
+                return Self::message("discover-empty", cx.t("discover-empty"), hint, false, cx);
+            }
+            FeedState::Failed(f) => {
+                return Self::message(
+                    failure_text(f),
+                    cx.t(failure_text(f)),
+                    None,
+                    f.retryable(),
+                    cx,
+                );
+            }
+            FeedState::Ready => {}
+        }
+        let cards = self.cards(cx);
+        if cards.is_empty() {
+            // Everything read was held back by the policy as it is now.
+            let hint = hint();
+            return Self::message("discover-empty", cx.t("discover-empty"), hint, false, cx);
+        }
+        let card_rows = cards.len().div_ceil(cols);
+        let rows = card_rows + 1;
+        let grid = uniform_list(
+            "discover-grid",
+            rows,
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                let theme = Theme::get(cx).clone();
+                // The last row coming into view reads the next page, once
+                // this frame is drawn.
+                let wants_more = this
+                    .feed()
+                    .is_some_and(|f| f.has_more() && !f.loading() && f.failure().is_none());
+                if range.end > card_rows && wants_more {
+                    cx.defer_in(window, |this, _, cx| this.load_more(cx));
+                }
+                range
+                    .map(|row| {
+                        if row >= card_rows {
+                            return div().h(row_h).children(this.footer(cx)).into_any_element();
+                        }
+                        let items: Vec<_> = cards
+                            .iter()
+                            .enumerate()
+                            .skip(row * cols)
+                            .take(cols)
+                            .map(|(ix, card)| this.card(ix, card, card_w, cover_h, cx))
+                            .collect();
+                        div()
+                            .h(row_h)
+                            .flex()
+                            .gap(theme.layout.grid_gap_x)
+                            .children(items)
+                            .into_any_element()
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.grid)
+        .size_full();
+        div()
+            .flex_1()
+            .min_h_0()
+            .child(smooth_scroll(&self.smooth, grid))
+            .into_any_element()
+    }
+}
+
+/// The text of a failure; also the id of its message.
+fn failure_text(f: Failure) -> &'static str {
+    match f {
+        Failure::Offline => "discover-offline",
+        Failure::Unavailable => "discover-unavailable",
+        Failure::Other => "discover-failed",
+    }
+}
+
+impl Render for DiscoverView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let tab_pick = cx.entity().downgrade();
+        let modes = self.mode_chips(cx);
+        let genres = self.genre_row(cx);
+        let subtitle = self.subtitle(cx);
+        let body = self.body(window, cx);
+        div()
+            .id("discover")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.lg)
+            .px(theme.spacing.xl + px(16.0))
+            .pt(px(26.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.md)
+                    .child(headline(cx.t("discover-title"), cx))
+                    .child(media_switch(self.tab, cx, move |tab, cx| {
+                        let _ = tab_pick.update(cx, |this, cx| this.set_tab(tab, cx));
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(theme.spacing.sm)
+                    .children(modes),
+            )
+            .children(genres)
+            .child(muted(subtitle, cx))
+            .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::RefCell,
+        sync::Arc,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use tracker::{DiscoverList, Error, ListStatus, RemoteId, fake};
+
+    use super::*;
+    use crate::{
+        nav::{Route, WorkKey},
+        services::{
+            catalog::{Catalog, inline_runner, tests::session},
+            fake_catalog::{self, CatalogFake},
+            home,
+            model::RemoteSnapshot,
+            session::{Session, SharedSession},
+            sync::SyncStatus,
+            worker::Event,
+        },
+    };
+
+    // 2026-12-18T12:00:00Z: Winter 2027 by the tracker's calendar.
+    const DEC_2026: u64 = 1_797_595_200;
+
+    struct Fixture {
+        fake: Arc<CatalogFake>,
+        shared: SharedSession,
+        services: Entity<Services>,
+        images: Entity<ImageCache>,
+    }
+
+    fn fixture(session: Option<Session>, cx: &mut TestAppContext) -> Fixture {
+        crate::ui::library::tests::init(cx);
+        let fake = fake_catalog::shared();
+        let shared = SharedSession::default();
+        shared.set(session);
+        let catalog = Arc::new(Catalog::new(
+            fake.clone(),
+            shared.clone(),
+            inline_runner(),
+            Arc::new(|_| {}),
+        ));
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(catalog));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        Fixture {
+            fake,
+            shared,
+            services,
+            images,
+        }
+    }
+
+    fn build(f: &Fixture, cx: &mut Context<DiscoverView>) -> DiscoverView {
+        let mut v = DiscoverView::new(f.services.clone(), f.images.clone(), cx);
+        v.set_clock(|| UNIX_EPOCH + Duration::from_secs(DEC_2026), cx);
+        v
+    }
+
+    /// The view without a window: nothing draws, so only the calls made
+    /// here read.
+    fn headless(f: &Fixture, cx: &mut TestAppContext) -> Entity<DiscoverView> {
+        cx.new(|cx| build(f, cx))
+    }
+
+    fn windowed<'a>(
+        f: &Fixture,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<DiscoverView>, &'a mut VisualTestContext) {
+        cx.add_window_view(|_, cx| build(f, cx))
+    }
+
+    fn show(view: &Entity<DiscoverView>, cx: &mut TestAppContext) {
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+    }
+
+    fn ids(view: &Entity<DiscoverView>, cx: &mut TestAppContext) -> Vec<u64> {
+        view.read_with(cx, |v, cx| {
+            v.cards(cx).iter().map(|c| c.media.id.0).collect()
+        })
+    }
+
+    fn status_changed(f: &Fixture, cx: &mut TestAppContext) {
+        f.services.update(cx, |s, cx| {
+            s.apply(Event::Status(SyncStatus::default()), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn anime(f: &Fixture, ids: std::ops::RangeInclusive<u64>) {
+        for id in ids {
+            f.fake
+                .put_work(RemoteKind::Anime, id, &format!("Show {id}"), false);
+        }
+    }
+
+    #[gpui::test]
+    fn nothing_is_read_while_the_screen_is_hidden(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=3);
+        let view = headless(&f, cx);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!((v.tab(), v.mode()), (MediaKind::Anime, Mode::Trending));
+        });
+        assert_eq!(f.fake.count("browse"), 0, "built hidden");
+        status_changed(&f, cx);
+        assert_eq!(f.fake.count("browse") + f.fake.count("genres"), 0);
+
+        show(&view, cx);
+        assert_eq!(f.fake.count("browse"), 1);
+        assert_eq!(f.fake.count("genres"), 1);
+        assert_eq!(ids(&view, cx), [1, 2, 3]);
+
+        view.update(cx, |v, cx| {
+            v.set_visible(false, cx);
+            v.set_mode(Mode::Top, cx);
+            v.set_tab(MediaKind::Manga, cx);
+            v.load_more(cx);
+            v.retry(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(f.fake.count("browse"), 1, "hidden: no reads");
+        show(&view, cx);
+        assert_eq!(f.fake.count("browse"), 2, "the list shown is read");
+    }
+
+    #[gpui::test]
+    fn tabs_and_lists_switch_and_come_back_from_memory(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        f.fake
+            .put_work(RemoteKind::Manga, 10, "Ember Library", false);
+        let view = headless(&f, cx);
+        show(&view, cx);
+        assert_eq!(ids(&view, cx), [1, 2]);
+
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
+        cx.run_until_parked();
+        assert_eq!(ids(&view, cx), [10]);
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(
+            (last.kind, last.list),
+            (RemoteKind::Manga, DiscoverList::Trending)
+        );
+
+        // Back on anime: shown at once, from memory.
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Anime, cx));
+        assert_eq!(ids(&view, cx), [1, 2]);
+        assert_eq!(f.fake.count("browse"), 2);
+
+        view.update(cx, |v, cx| v.set_mode(Mode::Popular, cx));
+        cx.run_until_parked();
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(
+            last.list,
+            DiscoverList::PopularInSeason(SeasonYear {
+                season: Season::Winter,
+                year: 2027
+            })
+        );
+        view.update(cx, |v, cx| v.set_mode(Mode::Upcoming, cx));
+        cx.run_until_parked();
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(last.list, DiscoverList::Upcoming);
+        assert_eq!(
+            (last.filters.season, last.filters.year),
+            (Some(Season::Spring), Some(2027))
+        );
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.subtitle(cx), "Coming in Spring 2027, most awaited first");
+        });
+        view.update(cx, |v, cx| v.set_mode(Mode::Popular, cx));
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.subtitle(cx), "Most popular in Winter 2027");
+        });
+
+        // Each tab keeps its own list; manga has no seasonal one.
+        view.update(cx, |v, cx| {
+            v.set_tab(MediaKind::Manga, cx);
+            v.set_mode(Mode::Popular, cx);
+        });
+        view.read_with(cx, |v, _| assert_eq!(v.mode(), Mode::Trending));
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Anime, cx));
+        view.read_with(cx, |v, _| assert_eq!(v.mode(), Mode::Popular));
+        assert_eq!(f.fake.count("browse"), 4, "nothing read twice");
+    }
+
+    #[gpui::test]
+    fn pages_load_until_the_tracker_has_no_more(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=120);
+        let view = headless(&f, cx);
+        show(&view, cx);
+        assert_eq!(ids(&view, cx).len(), 50);
+        view.read_with(cx, |v, _| assert!(v.feed().unwrap().has_more()));
+        view.update(cx, DiscoverView::load_more);
+        cx.run_until_parked();
+        assert_eq!(ids(&view, cx).len(), 100);
+        view.update(cx, DiscoverView::load_more);
+        cx.run_until_parked();
+        assert_eq!(ids(&view, cx), (1..=120).collect::<Vec<_>>());
+        view.read_with(cx, |v, _| assert!(!v.feed().unwrap().has_more()));
+        view.update(cx, DiscoverView::load_more);
+        cx.run_until_parked();
+        let pages: Vec<u32> = f.fake.browses().iter().map(|q| q.page.page).collect();
+        assert_eq!(pages, [1, 2, 3]);
+    }
+
+    #[gpui::test]
+    fn scrolling_to_the_end_of_the_grid_reads_the_next_page(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=60);
+        let (view, cx) = windowed(&f, cx);
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert_eq!(f.fake.count("browse"), 1);
+        view.update(cx, |v, _| {
+            v.grid
+                .scroll_to_item(usize::MAX / 2, gpui::ScrollStrategy::Top);
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(f.fake.count("browse"), 2);
+        assert_eq!(ids(&view, cx).len(), 60);
+    }
+
+    #[gpui::test]
+    fn library_works_are_marked_and_every_card_opens_its_page(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        let remote = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RemoteKind::Anime,
+                1,
+                "Show 1",
+                ListStatus::Current,
+                1,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        f.services
+            .update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let (view, cx) = windowed(&f, cx);
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, Navigate(route): &Navigate, _| {
+                sink.borrow_mut().push(*route);
+            })
+            .detach();
+        });
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("discover-in-list-0").is_some());
+        assert!(cx.debug_bounds("discover-in-list-1").is_none());
+
+        for selector in ["discover-card-0", "discover-card-1"] {
+            let card = cx.debug_bounds(selector).expect("the card is drawn");
+            cx.simulate_click(card.center(), gpui::Modifiers::none());
+        }
+        let item = view.read_with(cx, |v, _| {
+            v.index[&RemoteKey {
+                kind: RemoteKind::Anime,
+                id: RemoteId(1),
+            }]
+                .clone()
+        });
+        let other = RemoteKey {
+            kind: RemoteKind::Anime,
+            id: RemoteId(2),
+        };
+        assert_eq!(
+            *opened.borrow(),
+            [
+                home::open_target(&item),
+                Route::Work(WorkKey::Remote(other))
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn loading_shows_skeletons_and_empty_says_so(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        let (view, cx) = windowed(&f, cx);
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        // Drawn before the read answers.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("discover-skeleton-0").is_some());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("discover-skeleton-0").is_none());
+        assert!(cx.debug_bounds("discover-empty").is_some());
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.feed().unwrap().state(), FeedState::Empty);
+        });
+    }
+
+    #[gpui::test]
+    fn offline_and_errors_offer_a_retry(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=1);
+        f.fake.fail_next(Error::Transport("offline".into()));
+        let (view, cx) = windowed(&f, cx);
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("discover-offline").is_some());
+        let retry = cx
+            .debug_bounds("discover-retry")
+            .expect("the retry button is drawn");
+        cx.simulate_click(retry.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(ids(&view, cx), [1]);
+
+        f.fake.fail_next(Error::Decode("bad".into()));
+        view.update(cx, |v, cx| v.set_mode(Mode::Top, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("discover-failed").is_some());
+        assert!(cx.debug_bounds("discover-retry").is_some());
+    }
+
+    #[gpui::test]
+    fn without_a_tracker_discover_says_so(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) = cx.add_window_view(|_, cx| DiscoverView::new(services, images, cx));
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("discover-unavailable").is_some());
+        assert!(cx.debug_bounds("discover-retry").is_none());
+    }
+
+    #[gpui::test]
+    fn adult_works_stay_out_by_default(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=1);
+        f.fake.put_work(RemoteKind::Anime, 2, "Night Garden", true);
+        // Even from an adapter that ignores the policy.
+        f.fake.leak_adult();
+        f.fake.set_genres(&["Drama", "Hentai"]);
+        let view = headless(&f, cx);
+        show(&view, cx);
+        assert_eq!(ids(&view, cx), [1]);
+        assert!(
+            f.fake
+                .browses()
+                .iter()
+                .all(|q| q.adult == AdultContent::Exclude)
+        );
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.genre_chips(cx), ["Drama"]);
+            assert_eq!(v.feed().unwrap().hidden(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_policy_change_drops_what_was_read_and_drops_late_answers(cx: &mut TestAppContext) {
+        let f = fixture(Some(session(Some(true))), cx);
+        anime(&f, 1..=1);
+        f.fake.put_work(RemoteKind::Anime, 2, "Night Garden", true);
+        let view = headless(&f, cx);
+        show(&view, cx);
+        assert_eq!(ids(&view, cx), [1, 2], "the account allows them");
+
+        // Signed out: they go at once, before anything is read again.
+        f.shared.set(None);
+        assert_eq!(ids(&view, cx), [1]);
+        status_changed(&f, cx);
+        assert_eq!(ids(&view, cx), [1]);
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(last.adult, AdultContent::Exclude, "read again");
+
+        // A read under way when the policy changes is not taken.
+        view.update(cx, |v, cx| v.set_mode(Mode::Top, cx));
+        f.shared.set(Some(session(Some(true))));
+        f.services.update(cx, |s, cx| {
+            s.apply(Event::Status(SyncStatus::default()), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.lists.adult(), AdultContent::Include);
+        });
+        assert_eq!(ids(&view, cx), [1, 2]);
+    }
+
+    #[gpui::test]
+    fn a_genre_narrows_the_list(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        f.fake.edit_card(2, |c| c.genres = vec!["Mystery".into()]);
+        f.fake.set_genres(&["Drama", "Mystery"]);
+        let (view, cx) = windowed(&f, cx);
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        let chip = cx
+            .debug_bounds("genre-1")
+            .expect("the genre chips are drawn");
+        cx.simulate_click(chip.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(v.genre(), Some("Mystery")));
+        assert_eq!(ids(&view, cx), [2]);
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(last.filters.genre.as_deref(), Some("Mystery"));
+        let all = cx.debug_bounds("genre-all").unwrap();
+        cx.simulate_click(all.center(), gpui::Modifiers::none());
+        assert_eq!(ids(&view, cx), [1, 2], "from memory");
+    }
+
+    #[gpui::test]
+    fn cards_say_their_format_and_season(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let f = fixture(None, cx);
+        f.fake.put_work(RemoteKind::Anime, 1, "Kite Season", false);
+        f.fake
+            .put_work(RemoteKind::Manga, 2, "Ember Library", false);
+        f.fake.edit_card(1, |c| {
+            c.format = Some(MediaFormat::Tv);
+            c.season = Some(Season::Winter);
+            c.season_year = Some(2027);
+        });
+        f.fake.edit_card(2, |c| c.format = Some(MediaFormat::Manga));
+        let view = headless(&f, cx);
+        show(&view, cx);
+        let anime = view.read_with(cx, |v, cx| v.cards(cx).remove(0));
+        cx.update(|cx| {
+            assert_eq!(card_meta(&anime, cx), "TV · Winter 2027");
+        });
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
+        cx.run_until_parked();
+        let manga = view.read_with(cx, |v, cx| v.cards(cx).remove(0));
+        cx.update(|cx| assert_eq!(card_meta(&manga, cx), "Manga · 2031"));
+    }
+}

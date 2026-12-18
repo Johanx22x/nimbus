@@ -47,6 +47,8 @@ struct State {
     browses: Vec<BrowseQuery>,
     /// What `genres` answers.
     genres: Vec<String>,
+    /// Discover lists ignore the adult policy, as a broken adapter would.
+    leaky: bool,
 }
 
 /// The fake. Share it behind an [`Arc`].
@@ -134,9 +136,22 @@ impl CatalogFake {
         });
     }
 
+    /// Changes the card of the work `id`.
+    pub(crate) fn edit_card(&self, id: u64, edit: impl FnOnce(&mut MediaCard)) {
+        let mut s = lock(&self.state);
+        if let Some(w) = s.works.iter_mut().find(|w| w.card.media.id == RemoteId(id)) {
+            edit(&mut w.card);
+        }
+    }
+
     /// The genres `genres` answers with.
     pub(crate) fn set_genres(&self, genres: &[&str]) {
         lock(&self.state).genres = genres.iter().map(|g| (*g).to_owned()).collect();
+    }
+
+    /// Discover lists leave adult works in whatever the policy says.
+    pub(crate) fn leak_adult(&self) {
+        lock(&self.state).leaky = true;
     }
 
     /// Every Discover query so far.
@@ -309,11 +324,12 @@ impl Tracker for CatalogFake {
     ) -> Result<ResultPage<MediaCard>, Error> {
         let mut s = self.call("browse", token, query.adult)?;
         s.browses.push(query.clone());
+        let leaky = s.leaky;
         let all: Vec<&MediaCard> = s
             .works
             .iter()
             .map(|w| &w.card)
-            .filter(|c| c.media.kind == query.kind && allowed(&c.media, query.adult))
+            .filter(|c| c.media.kind == query.kind && (leaky || allowed(&c.media, query.adult)))
             .filter(|c| {
                 query
                     .filters

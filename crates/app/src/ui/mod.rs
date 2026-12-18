@@ -6,6 +6,7 @@
 //! from the theme tokens only.
 
 pub mod cover;
+pub mod discover;
 pub mod home;
 pub mod input;
 pub mod library;
