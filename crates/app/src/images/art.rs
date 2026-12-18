@@ -730,9 +730,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let disk = Arc::new(Disk::new(dir.path(), true));
         let key = key(Kind::Cover, Kind::Cover.target(1.0), "url:c1");
-        // A grey cover, kept in the first format: no colour.
-        let grey = image::RgbaImage::from_pixel(24, 36, image::Rgba([90, 90, 90, 255]));
-        disk.thumbs.put(&key, "v1", &grey).unwrap();
+        // An orange cover, kept in the first format: no colour. Red and
+        // blue differ, so a colour read in the wrong channel order shows.
+        let orange = image::RgbaImage::from_pixel(24, 36, image::Rgba([200, 90, 30, 255]));
+        disk.thumbs.put(&key, "v1", &orange).unwrap();
         let thumb = disk.thumbs.get(&key).unwrap();
         let mut old = crate::images::thumbs::MAGIC_V1.to_vec();
         old.push(2);
@@ -748,7 +749,11 @@ mod tests {
         let (_, size) = load(&disk, &cache, cx);
         assert_eq!(size, Some((24, 36)));
         let tone = disk.thumbs.tone(&key).expect("written once decoded");
-        assert!(tone.iter().all(|c| c.abs_diff(90) <= 2), "{tone:?}");
+        let near = tone
+            .iter()
+            .zip([200u8, 90, 30])
+            .all(|(c, want)| c.abs_diff(want) <= 4);
+        assert!(near, "{tone:?}: red, green, blue");
         assert_eq!(disk.fetches(), 0);
     }
 
