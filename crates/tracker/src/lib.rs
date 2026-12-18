@@ -14,6 +14,8 @@
 //! - [`catalog`] holds the read-only views: a work's page, search,
 //!   Discover and the airing schedule. Their image URLs are checked
 //!   [`image::ImageUrl`]s, and their text is plain ([`text`]).
+//! - [`details`] holds the rest of a work's page: facts, tags, related
+//!   works, cast, staff and episodes.
 //!
 //! Security baseline (docs/process.md): tokens live only in
 //! [`AccessToken`]; HTTP is HTTPS-only, never follows redirects, and has
@@ -22,6 +24,7 @@
 pub mod anilist;
 pub mod backup;
 pub mod catalog;
+pub mod details;
 pub mod editor;
 mod error;
 #[cfg(any(test, feature = "test-support"))]
@@ -43,6 +46,10 @@ pub use catalog::{
     DiscoverList, DiscoverSort, Genre, MediaCard, MediaDetails, MediaFormat, NextAiring,
     PageRequest, ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, Tag, TimeRange,
     TitleOrder,
+};
+pub use details::{
+    CharacterCredit, CharacterRole, Credits, EpisodeInfo, Person, RankKind, RankScope, Ranking,
+    RelatedWork, Relation, SourceMaterial, StaffCredit, Trailer, VoiceCredit, WorkFacts, WorkTag,
 };
 pub use editor::{ListOp, PlannedMutation};
 pub use error::{Error, UnexpectedChange};
@@ -229,6 +236,70 @@ pub trait Tracker: Send + Sync {
         _query: &AiringQuery,
     ) -> Result<ResultPage<AiringEpisode>, Error> {
         Err(Error::Unsupported("the airing schedule"))
+    }
+
+    /// The facts, tags, related works, recommendations and trailer of a
+    /// work's page. Related and recommended works that `adult` excludes
+    /// are left out, and so are adult tags.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tracker::media_details`].
+    fn media_facts(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        _id: RemoteId,
+        _adult: AdultContent,
+    ) -> Result<WorkFacts, Error> {
+        Err(Error::Unsupported("work facts"))
+    }
+
+    /// One page of a work's characters, main ones first, each with the
+    /// first Japanese voice actor listed. Call it for a work whose page
+    /// [`Tracker::media_details`] allowed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a bad page; see [`Error`].
+    fn characters(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        _id: RemoteId,
+        _page: PageRequest,
+    ) -> Result<Credits<CharacterCredit>, Error> {
+        Err(Error::Unsupported("characters"))
+    }
+
+    /// One page of a work's staff, most relevant first. Call it for a
+    /// work whose page [`Tracker::media_details`] allowed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a bad page; see [`Error`].
+    fn staff(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        _id: RemoteId,
+        _page: PageRequest,
+    ) -> Result<Credits<StaffCredit>, Error> {
+        Err(Error::Unsupported("staff"))
+    }
+
+    /// What the tracker knows of an anime's episodes, by number: titles
+    /// and airing times. Episodes it knows nothing of are left out.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn episodes(
+        &self,
+        _token: Option<&AccessToken>,
+        _id: RemoteId,
+    ) -> Result<Vec<EpisodeInfo>, Error> {
+        Err(Error::Unsupported("episodes"))
     }
 
     /// What this adapter supports beyond the calls above. The calls below

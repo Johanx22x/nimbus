@@ -7,6 +7,14 @@
 //! unread, in a grid of cards as wide as the prototype's. The back button
 //! names the screen it returns to; alt+left and the mouse's back button
 //! do the same through the root.
+//!
+//! A work with an entry on the tracker also gets what the tracker's own
+//! work page shows ([`work_details`](super::work_details)), once its page
+//! there arrived: the tabs, the side panel and the Overview, Characters
+//! and Staff tabs. Its Episodes (or Chapters) tab is this page's list,
+//! with the tracker's states: an anime's episodes that are not out yet,
+//! their titles and dates; the chapters on disk stay as they are. A work
+//! only on disk keeps the page as it was.
 
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -26,7 +34,9 @@ use super::{
     layout::{self, ContentBox, Grid, page_row},
     library::{progress_line, swatch},
     lists::OpenListDialog,
-    status_badge,
+    remote_work, status_badge,
+    tracked::{Tracked, TrackedHost},
+    work_details::{self as details, Load, Main, Part, Sections, Tab},
     work_header::{self, Header},
 };
 use crate::{
@@ -115,6 +125,8 @@ pub enum RowState {
     Current,
     /// Not started.
     Unread,
+    /// Not out yet.
+    NotAired,
 }
 
 /// One row of the chapter list.
@@ -130,6 +142,9 @@ pub struct Row {
     pub chapter: Option<domain::ids::ChapterId>,
     /// Its number, for the title of a card of numbered rows.
     pub number: Option<String>,
+    /// What the row says on its right, when its state does not say it:
+    /// when an episode airs.
+    pub note: Option<SharedString>,
 }
 
 /// "Chapter 12", "Volume 3", or the file's name: how a chapter on disk is
@@ -231,6 +246,7 @@ pub fn chapter_groups(
             chapter: Some(r.chapter.id),
             page: (state == RowState::Current).then(|| r.progress.map_or(0, |p| p.page) + 1),
             number: number.map(|n| n.to_string()),
+            note: None,
         }
     };
     if !by_volume || rows.iter().all(|r| r.volume.is_none()) {
@@ -292,10 +308,74 @@ pub fn episode_groups(total: u32, watched: u32, cx: &gpui::App) -> Vec<Group> {
                 chapter: None,
                 page: None,
                 number: Some(n.to_string()),
+                note: None,
             }
         })
         .collect();
     chunked(rows, "work-episode-range", cx)
+}
+
+/// The tracker's rows for a work with nothing on disk, in cards of
+/// [`CHUNK`]: each episode's title when it has one, and the date of
+/// those not out yet.
+pub fn tracker_groups(rows: &[details::Row], kind: MediaKind, cx: &gpui::App) -> Vec<Group> {
+    let (one, range) = match kind {
+        MediaKind::Anime => ("work-episode", "work-episode-range"),
+        MediaKind::Manga => ("work-chapter", "work-chapter-range"),
+    };
+    let rows = rows
+        .iter()
+        .map(|r| {
+            let label = r.title.clone().map_or_else(
+                || {
+                    let mut args = FluentArgs::new();
+                    args.set("number", r.number);
+                    cx.t_args(one, &args)
+                },
+                SharedString::from,
+            );
+            Row {
+                label,
+                state: match r.state {
+                    details::RowState::Done => RowState::Done,
+                    details::RowState::Next => RowState::Current,
+                    details::RowState::NotAired => RowState::NotAired,
+                    details::RowState::Open => RowState::Unread,
+                },
+                chapter: None,
+                page: None,
+                number: Some(r.number.to_string()),
+                note: details::airs_note(r, cx),
+            }
+        })
+        .collect();
+    chunked(rows, range, cx)
+}
+
+/// How far down the grid of `groups`, `cols` to a line with `gap` between
+/// lines, the next row to watch or read starts: the current one, else the
+/// first not done. `None` when there is none.
+#[must_use]
+pub fn next_row_y(groups: &[Group], cols: usize, gap: f32) -> Option<f32> {
+    let at = |want: &dyn Fn(&Row) -> bool| {
+        groups
+            .iter()
+            .enumerate()
+            .find_map(|(g, group)| group.rows.iter().position(want).map(|j| (g, j)))
+    };
+    let (g, j) =
+        at(&|r| r.state == RowState::Current).or_else(|| at(&|r| r.state != RowState::Done))?;
+    let cols = cols.max(1);
+    let mut top = 0.0;
+    for line in groups.chunks(cols).take(g / cols) {
+        let tallest = line.iter().map(|g| g.rows.len()).max().unwrap_or(0);
+        #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+        let height = ROW_H * (tallest as f32 + 1.0);
+        top += height + gap;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+    let row = ROW_H * (j as f32 + 1.0);
+    Some(top + row)
 }
 
 /// The space `rows` rows take, drawn as nothing.
@@ -332,8 +412,28 @@ pub struct WorkView {
     /// A new work was opened: the layout the scroll handle recorded is
     /// the last work's, so the next frame must not trust it.
     layout_stale: bool,
+    /// Where the last frame painted the cards' top, and the scroll offset
+    /// it was painted at: under the tracker's tabs the cards are not a
+    /// child of the page of their own, so their place is measured.
+    list_top: Rc<std::cell::Cell<Option<(f32, f32)>>>,
     scroll: SmoothScrollHandle,
     load: Option<Task<()>>,
+    /// The tracker's page of the work and its sections, when it has an
+    /// entry there.
+    tracked: Tracked,
+}
+
+impl TrackedHost for WorkView {
+    fn tracked(&mut self) -> &mut Tracked {
+        &mut self.tracked
+    }
+
+    fn tracked_changed(&mut self, part: Option<Part>, _: &mut Context<Self>) {
+        // The page or its schedule: the list's rows may change.
+        if matches!(part, None | Some(Part::Episodes)) {
+            self.groups = None;
+        }
+    }
 }
 
 impl EventEmitter<Navigate> for WorkView {}
@@ -348,15 +448,29 @@ impl WorkView {
         images: Entity<ImageCache>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        // An image arrived: redrawn only while on screen; shown again, the
+        // page redraws anyway.
+        cx.observe(&images, |this, _, cx| {
+            if this.tracked.visible() {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&services, |this, _, changed, cx| {
             if *changed == Changed::Library {
                 this.refresh_item(cx);
                 this.reload(cx);
+                this.sync_tracked(false, cx);
+            }
+            // A sign-in, sign-out or another account may change what the
+            // tracker's part may show: read it again under the new session.
+            if *changed == Changed::Status {
+                this.tracked.reload_if_stale(cx);
             }
             cx.notify();
         })
         .detach();
+        let tracked = Tracked::new(services.clone());
         Self {
             services,
             images,
@@ -371,8 +485,10 @@ impl WorkView {
             drawn_spans: Vec::new(),
             drawn_cols: 1,
             layout_stale: false,
+            list_top: Rc::default(),
             scroll: SmoothScrollHandle::new(),
             load: None,
+            tracked,
         }
     }
 
@@ -384,11 +500,65 @@ impl WorkView {
             self.by_volume = true;
             self.scroll.handle().set_offset(gpui::Point::default());
             self.layout_stale = true;
+            self.list_top.set(None);
         }
         self.back_label = back_label;
         self.refresh_item(cx);
         self.reload(cx);
+        self.sync_tracked(true, cx);
         cx.notify();
+    }
+
+    /// Opens the tracker's page of the work, when it has an entry there:
+    /// as the user does when `navigated`, else as the lists or the library
+    /// changed, which never asks again for a page that failed.
+    fn sync_tracked(&mut self, navigated: bool, cx: &mut Context<Self>) {
+        // On disk, the Episodes tab is the files: no schedule to read.
+        let on_disk = self.item.as_ref().is_some_and(|i| i.local.is_some());
+        self.tracked.want_episodes(!on_disk);
+        // A work on disk opens on its own chapters.
+        self.tracked.set_first_tab(if on_disk {
+            Tab::Episodes
+        } else {
+            Tab::Overview
+        });
+        match self.item.as_ref().and_then(|i| i.remote) {
+            Some(remote) if navigated => {
+                self.tracked.open(remote, cx);
+            }
+            Some(remote) => self.tracked.follow(remote, cx),
+            None => self.tracked.close(),
+        }
+    }
+
+    /// Tells the page whether it is on screen: the tracker's sections are
+    /// read only then.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.tracked.set_visible(visible, cx);
+    }
+
+    /// The tracker's part, for tests.
+    #[cfg(test)]
+    pub(crate) fn tracked_part(&mut self) -> &mut Tracked {
+        &mut self.tracked
+    }
+
+    /// Whether the page counts itself on screen, for tests.
+    #[cfg(test)]
+    pub(crate) fn tracked_visible(&self) -> bool {
+        self.tracked.visible()
+    }
+
+    /// Whether the tracker's tabs show: the work has an entry there and
+    /// a tracker to read it from. They show while its page loads, with
+    /// grey blocks, so nothing jumps when it arrives or is read again.
+    fn tabbed(&self) -> bool {
+        self.item.as_ref().is_some_and(|i| i.remote.is_some())
+            && !matches!(
+                self.tracked.state(),
+                remote_work::PageState::Idle
+                    | remote_work::PageState::Failed(remote_work::Failure::Unavailable)
+            )
     }
 
     /// What the back button says.
@@ -466,8 +636,30 @@ impl WorkView {
         {
             return Rc::clone(groups);
         }
+        let tracker_rows = self
+            .tracked
+            .details()
+            .filter(|_| item.local.is_none() && item.remote.is_some())
+            .and_then(|d| {
+                let episodes = self.tracked.sections().map(|s| &s.episodes);
+                match (item.tab, episodes) {
+                    (MediaKind::Anime, Some(Load::Ready(e))) => Some(details::rows_at(
+                        d,
+                        Some(e),
+                        item.progress,
+                        self.tracked.now(),
+                    )),
+                    (MediaKind::Manga, _) => {
+                        Some(details::rows_at(d, None, item.progress, self.tracked.now()))
+                    }
+                    _ => None,
+                }
+            })
+            .filter(|rows| !rows.is_empty());
         let groups = Rc::new(if item.local.is_some() {
             chapter_groups(&self.chapters, item.progress, self.by_volume, cx)
+        } else if let Some(rows) = tracker_rows {
+            tracker_groups(&rows, item.tab, cx)
         } else if item.tab == MediaKind::Anime {
             item.total
                 .map_or_default(|t| episode_groups(t, item.progress, cx))
@@ -496,9 +688,15 @@ impl WorkView {
             window.viewport_size().height
         }
         .as_f32();
-        let top = handle
-            .bounds_for_item(GROUPS_CHILD)
-            .map_or(0.0, |b| (b.top() - view.top()).as_f32());
+        // Where the cards start below the page's top, unscrolled.
+        let top = self.list_top.get().map_or_else(
+            || {
+                handle
+                    .bounds_for_item(GROUPS_CHILD)
+                    .map_or(0.0, |b| (b.top() - view.top()).as_f32())
+            },
+            |(painted, offset)| painted - offset - view.top().as_f32(),
+        );
         let scrolled = -handle.offset().y.as_f32();
         let from = scrolled - top;
         (from - height, from + 2.0 * height)
@@ -693,13 +891,15 @@ impl WorkView {
     }
 
     /// The state ring of a row: full green when done, half the accent
-    /// when current, an empty ring when unread.
+    /// when current, an empty ring when unread, a faint one when not out
+    /// yet.
     fn ring(state: RowState, cx: &gpui::App) -> impl IntoElement {
         let c = Theme::get(cx).colors;
         let (border, fill) = match state {
             RowState::Done => (c.success, Some(c.success)),
             RowState::Current => (c.accent, None),
             RowState::Unread => (c.unread_ring, None),
+            RowState::NotAired => (c.border, None),
         };
         div()
             .size(px(18.0))
@@ -734,12 +934,13 @@ impl WorkView {
     ) -> impl IntoElement {
         let theme = Theme::get(cx);
         let c = theme.colors;
-        let text = if row.state == RowState::Done {
+        let text = if matches!(row.state, RowState::Done | RowState::NotAired) {
             c.text_muted
         } else {
             c.text
         };
-        let right: Option<(SharedString, gpui::Rgba)> = match row.state {
+        let note = row.note.clone().map(|n| (n, c.text_muted));
+        let right: Option<(SharedString, gpui::Rgba)> = note.or_else(|| match row.state {
             RowState::Current => row.page.map(|p| {
                 let mut a = FluentArgs::new();
                 a.set("page", p);
@@ -749,7 +950,7 @@ impl WorkView {
                 Some((cx.t("work-row-on-disk"), c.text_muted))
             }
             _ => None,
-        };
+        });
         let open = opener.cloned().zip(row.chapter);
         div()
             .id(("work-row", id))
@@ -860,7 +1061,14 @@ impl WorkView {
             })
     }
 
-    fn info(&self, item: &Item, header: Header, cx: &mut Context<Self>) -> AnyElement {
+    /// The header's details; `synopsis` goes under the title.
+    fn info(
+        &self,
+        item: &Item,
+        header: Header,
+        synopsis: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let key = item.key;
         let can_continue = item.local.is_some() && item.tab == MediaKind::Manga;
@@ -911,6 +1119,7 @@ impl WorkView {
                             .debug_selector(|| "work-title".into()),
                     )
             })
+            .children(synopsis)
             .child(
                 div()
                     .flex()
@@ -929,7 +1138,8 @@ impl WorkView {
 
     /// The section's heading row, then its cards: two children of the
     /// page, so the scroll handle records where the groups start
-    /// ([`GROUPS_CHILD`]).
+    /// ([`GROUPS_CHILD`]); under the tracker's tabs, the first two of the
+    /// Episodes tab, whose body is that child.
     fn chapters_section(
         &self,
         item: &Item,
@@ -943,7 +1153,6 @@ impl WorkView {
         let switch = item.local.is_some() && has_volumes(&self.chapters);
         let by_volume = self.by_volume;
         let heading = div()
-            .mt(theme.layout.section_gap)
             .flex()
             .flex_wrap()
             .items_center()
@@ -977,12 +1186,34 @@ impl WorkView {
             })
             .into_any_element();
         let grid = Grid::fit(width, px(GROUP_MIN), px(GROUP_GAP));
+        let measured = Rc::clone(&self.list_top);
+        let handle = self.scroll.handle().clone();
+        let reveal = self.tracked.reveal();
+        let next = next_row_y(groups, grid.cols, GROUP_GAP);
+        let view = cx.entity_id();
         let body = div()
             .debug_selector(|| "work-groups".into())
+            .relative()
             .flex()
             .flex_col()
-            .gap(px(GROUP_GAP));
-        let body = if groups.is_empty() && self.loading {
+            .gap(px(GROUP_GAP))
+            .child(
+                gpui::canvas(
+                    move |bounds, _, cx| {
+                        let offset = handle.offset().y.as_f32();
+                        measured.set(Some((bounds.top().as_f32(), offset)));
+                        if let Some(y) = next {
+                            details::reveal_row(&handle, &reveal, (bounds.top(), y), view, cx);
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_0(),
+            );
+        let body = if groups.is_empty() && (self.loading || self.tracker_rows_pending(item)) {
             body.child(Self::skeleton(grid.card, cx))
         } else if groups.is_empty() {
             body.child(super::muted(
@@ -1107,15 +1338,28 @@ impl WorkView {
             cover::item_banner_wash(&item, &self.images, work_header::banner_radius(&theme), cx);
         let cover_art = cover::item_cover(&item, &self.images, true, theme.radii.md, cx);
 
+        let tabbed = self.tabbed();
+        let tab = self.tracked.tab();
+        // The list is the Episodes tab, or the whole page without tabs.
+        let list_shown = !tabbed || tab == Tab::Episodes;
+        let list_width = if tabbed {
+            details::main_width(cb.width, &theme)
+        } else {
+            cb.width
+        };
         // A manga's chapters on disk open in the reader.
         let opener = match item.key {
             WorkKey::Local(work) if item.tab == MediaKind::Manga => Some((cx.weak_entity(), work)),
             _ => None,
         };
-        let groups = self.groups(&item, cx);
+        let groups = if list_shown {
+            self.groups(&item, cx)
+        } else {
+            Rc::new(Vec::new())
+        };
         let (from, to) = self.groups_in_view(window);
         let lens: Vec<usize> = groups.iter().map(|g| g.rows.len()).collect();
-        let cols = Grid::fit(cb.width, px(GROUP_MIN), px(GROUP_GAP)).cols;
+        let cols = Grid::fit(list_width, px(GROUP_MIN), px(GROUP_GAP)).cols;
         let shown = rows_in_view(&lens, cols, GROUP_GAP, from, to);
         self.drawn.clone_from(&shown);
         self.drawn_cols = cols;
@@ -1128,19 +1372,121 @@ impl WorkView {
             window.request_animation_frame();
         }
         let back = self.back_button(cx);
-        let info = self.info(&item, header, cx);
-        let [heading, body] =
-            self.chapters_section(&item, cb.width, &groups, &shown, opener.as_ref(), cx);
+        // The tracker's synopsis, for a work with an entry there.
+        let synopsis = self
+            .tracked
+            .details()
+            .filter(|_| item.remote.is_some())
+            .and_then(|d| d.synopsis.as_deref())
+            .map(|text| {
+                let width = details::synopsis_width(cb.width, header);
+                details::synopsis(text, width, &self.tracked, window, cx)
+            });
+        let info = self.info(&item, header, synopsis, cx);
         let page = page
             .child(page_row(cb, work_header::banner_band(banner_art, back, cx)))
-            .child(page_row(cb, work_header::top(header, cover_art, info, cx)))
-            .child(page_row(cb, heading))
-            // The gap goes on the row, so the row starts where the groups do.
-            .child(page_row(cb, body).mt(px(14.0)));
+            .child(page_row(cb, work_header::top(header, cover_art, info, cx)));
+        let [heading, list] =
+            self.chapters_section(&item, list_width, &groups, &shown, opener.as_ref(), cx);
+        let page = match item.remote.filter(|_| tabbed) {
+            Some(remote) => {
+                let [tabs, body] = self.tracker_rows(remote.kind, &item, cb, [heading, list], cx);
+                page.child(tabs).child(body)
+            }
+            None => page
+                .child(page_row(cb, heading).mt(theme.layout.section_gap))
+                // The gap goes on the row, so the row starts where the
+                // groups do.
+                .child(page_row(cb, list).mt(px(14.0))),
+        };
         div()
             .size_full()
             .child(smooth_scroll(&self.scroll, page))
             .into_any_element()
+    }
+
+    /// The tracker's tabs and, under them, the side panel beside the open
+    /// tab's sections, two rows of the page in `cb`; the Episodes tab is
+    /// `list`, this page's heading and cards.
+    fn tracker_rows(
+        &self,
+        kind: RemoteKind,
+        item: &Item,
+        cb: ContentBox,
+        list: [AnyElement; 2],
+        cx: &mut Context<Self>,
+    ) -> [gpui::Div; 2] {
+        let theme = Theme::get(cx).clone();
+        let t = &self.tracked;
+        let tab = t.tab();
+        let tabs = details::tabs(tab, kind, cx);
+        let width = details::main_width(cb.width, &theme);
+        let Some(d) = t.details() else {
+            // Loading, or failed: the list stays; the rest waits, or says
+            // why it cannot come.
+            let failed = match t.state() {
+                remote_work::PageState::Failed(why) => Some(*why),
+                _ => None,
+            };
+            let main = match (tab, failed) {
+                (Tab::Episodes, _) => list.into_iter().collect(),
+                (_, Some(_)) => Vec::new(),
+                (_, None) => vec![details::main_skeleton(width, cx)],
+            };
+            let side = match failed {
+                Some(why) => details::page_failed(why, cx),
+                None => details::side_skeleton(cx),
+            };
+            return [
+                page_row(cb, tabs),
+                page_row(cb, remote_work::body(cb.width, main, Some(side), cx)),
+            ];
+        };
+        let none = Sections::default();
+        let sections = t.sections().unwrap_or(&none);
+        let m = Main {
+            details: d,
+            sections,
+            width,
+            now: t.now(),
+            rows: t.rows(),
+            images: &self.images,
+            earlier: t.earlier(),
+            scroll: self.scroll.handle(),
+            reveal: t.reveal(),
+            language: self.services.read(cx).title_language(),
+        };
+        let main: Vec<AnyElement> = match tab {
+            Tab::Overview => details::overview(&m, cx),
+            Tab::Episodes => {
+                let failed = if let Load::Failed(why) = &sections.episodes
+                    && item.tab == MediaKind::Anime
+                    && item.local.is_none()
+                {
+                    Some(details::failed(Part::Episodes, *why, cx))
+                } else {
+                    None
+                };
+                failed.into_iter().chain(list).collect()
+            }
+            Tab::Characters | Tab::Staff => vec![details::credits_tab(&m, tab, cx)],
+        };
+        let side = details::side_panel(d, sections, t.spoilers(), cx);
+        [
+            page_row(cb, tabs),
+            page_row(cb, remote_work::body(cb.width, main, Some(side), cx)),
+        ]
+    }
+
+    /// Whether the tracker's rows for the list are still on their way.
+    fn tracker_rows_pending(&self, item: &Item) -> bool {
+        item.local.is_none()
+            && item.tab == MediaKind::Anime
+            && self.tabbed()
+            && self
+                .tracked
+                .sections()
+                .is_none_or(|s| matches!(s.episodes, Load::Idle | Load::Loading))
     }
 }
 
@@ -1154,6 +1500,10 @@ impl Render for WorkView {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "work_tracked_tests.rs"]
+mod tracked_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1170,7 +1520,12 @@ mod tests {
 
     use super::*;
 
-    fn row(id: i64, volume: Option<u32>, number: u32, progress: Option<(bool, i64)>) -> ChapterRow {
+    pub(super) fn row(
+        id: i64,
+        volume: Option<u32>,
+        number: u32,
+        progress: Option<(bool, i64)>,
+    ) -> ChapterRow {
         ChapterRow {
             chapter: Chapter {
                 id: ChapterId::from_raw(id),
@@ -1405,7 +1760,7 @@ mod tests {
     /// The span down the groups that the frame just drawn should cover:
     /// what the page shows of them, and a viewport more each way, from
     /// where the frame put the page and the groups.
-    fn expected_span(cx: &mut gpui::VisualTestContext) -> (f32, f32) {
+    pub(super) fn expected_span(cx: &mut gpui::VisualTestContext) -> (f32, f32) {
         let page = cx.debug_bounds("work-page").expect("the page is drawn");
         let groups = cx
             .debug_bounds("work-groups")
@@ -1415,7 +1770,7 @@ mod tests {
         (from - h, from + 2.0 * h)
     }
 
-    fn assert_span(view: &Entity<WorkView>, cx: &mut gpui::VisualTestContext) {
+    pub(super) fn assert_span(view: &Entity<WorkView>, cx: &mut gpui::VisualTestContext) {
         let span = view.read_with(cx, |v, _| *v.drawn_spans.last().expect("drawn"));
         let want = expected_span(cx);
         assert!(

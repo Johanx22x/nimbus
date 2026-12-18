@@ -1,9 +1,15 @@
 version = 1
 
-# Files that cannot carry a licence header. Every other file carries its own
+# Files that cannot carry a licence header, such as the hand-written JSON
+# responses the tracker tests decode. Every other file carries its own
 # SPDX header, and `reuse lint` checks all of them in CI.
 [[annotations]]
-path = ["REUSE.toml", "**/Cargo.lock", ".github/**"]
+path = [
+    "REUSE.toml",
+    "**/Cargo.lock",
+    ".github/**",
+    "crates/tracker/src/anilist/fixtures/*.json",
+]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 The Teno contributors"
 SPDX-License-Identifier = "GPL-3.0-or-later"
@@ -25,6 +31,7 @@ path = [
     "crates/app/assets/icons/picture-in-picture-2.svg",
     "crates/app/assets/icons/panel-left-close.svg",
     "crates/app/assets/icons/panel-left-open.svg",
+    "crates/app/assets/icons/star.svg",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Lucide Icons and Contributors"
@@ -46,6 +53,7 @@ path = [
     "crates/app/assets/icons/chevron-left.svg",
     "crates/app/assets/icons/chevron-right.svg",
     "crates/app/assets/icons/maximize.svg",
+    "crates/app/assets/icons/clock.svg",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = [

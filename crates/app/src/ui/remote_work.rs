@@ -3,38 +3,45 @@
 
 //! The page of a work that is not in the user's lists, such as a search
 //! hit: read-only, from the tracker's catalogue. Banner, cover, title,
-//! format, year, counts, release status, genres and the synopsis (plain
-//! text, as the tracker crate leaves it), with the same back button as
-//! the work page. The header is the work page's ([`work_header`]); under
-//! it, the sections go in a main column, with room for a side panel.
+//! format, season, counts, release status, the other titles and the
+//! synopsis (plain text, as the tracker crate leaves it, cut short until
+//! "Read more"), with the same back button as the work page. The header
+//! is the work page's ([`work_header`]); under it come the tabs, the
+//! side panel and each tab's sections ([`work_details`](super::work_details)).
+//!
+//! The sections are read only after the work's page arrived and only
+//! while the page is shown; each is kept per work in memory, under the
+//! session it was read with, so coming back to a work or a tab draws at
+//! once.
 //!
 //! There is no "Add to list" here yet: the list editor only changes the
 //! lists of works that already have an entry, and adding one is a write
 //! this page should not make without its own review step.
 
-use std::sync::Arc;
-
 use fluent_bundle::FluentArgs;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
+    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use tracker::{
-    Error, MediaDetails, MediaKind as RemoteKind, ReleaseStatus, sync::WorkKey as RemoteKey,
+    Error, MediaDetails, MediaKind as RemoteKind, ReleaseStatus, TitleLanguage,
+    sync::WorkKey as RemoteKey,
 };
 
 use super::{
-    Back, cover, kind_badge,
+    Back, BadgeOn, Navigate, cover, kind_badge,
     layout::{self, ContentBox, page_row},
-    muted, primary_button,
+    muted, primary_button, status_badge,
+    tracked::{Tracked, TrackedHost},
+    work_details::{self as details, Main, Part, Sections, Tab},
     work_header::{self, Header},
 };
 use crate::{
     i18n::Translate,
     images::ImageCache,
     scroll::{SmoothScrollHandle, smooth_scroll},
-    services::{Changed, Services, catalog::ReadTag, convert, covers},
+    services::{Changed, Services, convert, covers},
     theme::Theme,
 };
 
@@ -54,7 +61,7 @@ pub enum Failure {
 }
 
 impl Failure {
-    fn of(e: &Error) -> Self {
+    pub(super) fn of(e: &Error) -> Self {
         match e {
             Error::AdultHidden => Self::Hidden,
             Error::NotFound => Self::NotFound,
@@ -64,7 +71,7 @@ impl Failure {
         }
     }
 
-    fn message(self) -> &'static str {
+    pub(super) fn message(self) -> &'static str {
         match self {
             Self::Hidden => "remote-work-hidden",
             Self::NotFound => "remote-work-not-found",
@@ -90,19 +97,23 @@ pub enum PageState {
 
 /// The page.
 pub struct RemoteWorkView {
+    /// The app's services, for the account's title language.
     services: Entity<Services>,
     images: Entity<ImageCache>,
-    key: Option<RemoteKey>,
     back_label: SharedString,
-    state: PageState,
-    /// The session's tag when the page was read: a page read under one
-    /// policy or account is not shown under another.
-    loaded: Option<ReadTag>,
-    load: Option<Task<()>>,
     scroll: SmoothScrollHandle,
+    /// The work's page and its sections.
+    tracked: Tracked,
 }
 
 impl EventEmitter<Back> for RemoteWorkView {}
+impl EventEmitter<Navigate> for RemoteWorkView {}
+
+impl TrackedHost for RemoteWorkView {
+    fn tracked(&mut self) -> &mut Tracked {
+        &mut self.tracked
+    }
+}
 
 impl RemoteWorkView {
     /// A page with nothing open.
@@ -111,12 +122,18 @@ impl RemoteWorkView {
         images: Entity<ImageCache>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        // An image arrived: redrawn only while on screen; shown again, the
+        // page redraws anyway.
+        cx.observe(&images, |this, _, cx| {
+            if this.tracked.visible() {
+                cx.notify();
+            }
+        })
+        .detach();
         // A sign-in, sign-out or another account may change what the page
         // may show: read it again under the new session.
         cx.subscribe(&services, |this, _, changed, cx| {
-            if *changed == Changed::Status && this.key.is_some() && this.stale(cx) {
-                this.load(cx);
+            if *changed == Changed::Status && this.tracked.reload_if_stale(cx) {
                 cx.notify();
             }
             // New lists may come with another title language.
@@ -126,85 +143,66 @@ impl RemoteWorkView {
         })
         .detach();
         Self {
-            services,
             images,
-            key: None,
             back_label: SharedString::default(),
-            state: PageState::Idle,
-            loaded: None,
-            load: None,
             scroll: SmoothScrollHandle::new(),
+            tracked: Tracked::new(services.clone()),
+            services,
         }
     }
 
-    /// Whether the page was read under another session than the one now.
-    fn stale(&self, cx: &gpui::App) -> bool {
-        let now = self.services.read(cx).catalog().map(|c| c.tag());
-        now != self.loaded
+    /// Tells the page whether it is on screen. Hidden, it stops its
+    /// section reads; shown again, it reads what it still lacks.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.tracked.set_visible(visible, cx);
+    }
+
+    /// The tab shown.
+    #[must_use]
+    pub fn tab(&self) -> Tab {
+        self.tracked.tab()
+    }
+
+    /// The sections of the open work, as read so far.
+    #[must_use]
+    pub fn sections(&self) -> Option<&Sections> {
+        self.tracked.sections()
+    }
+
+    /// Shows `tab`, reading what it needs.
+    pub fn pick_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tracked.pick_tab(tab, cx);
+    }
+
+    /// Reads the next page of the characters or the staff.
+    pub fn more(&mut self, part: Part, cx: &mut Context<Self>) {
+        self.tracked.more(part, cx);
+    }
+
+    /// The page's scroll, for tests.
+    #[cfg(test)]
+    pub(crate) fn scroll_handle(&self) -> gpui::ScrollHandle {
+        self.scroll.handle().clone()
+    }
+
+    /// Sets the clock the page reads, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_now(&mut self, now: u64) {
+        self.tracked.set_now(now);
     }
 
     /// Opens `key`, reading it from the tracker unless it is already
     /// shown. `back_label` names where the back button returns.
     pub fn open(&mut self, key: RemoteKey, back_label: SharedString, cx: &mut Context<Self>) {
         self.back_label = back_label;
-        let loaded = matches!(self.state, PageState::Ready(_) | PageState::Loading);
-        if self.key != Some(key) || !loaded || self.stale(cx) {
-            self.key = Some(key);
-            self.load(cx);
-        }
+        self.tracked.open(key, cx);
         cx.notify();
     }
 
     /// What the page shows, for tests.
     #[must_use]
     pub fn state(&self) -> &PageState {
-        &self.state
-    }
-
-    fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.key else { return };
-        let Some(catalog) = self.services.read(cx).catalog().cloned() else {
-            self.state = PageState::Failed(Failure::Unavailable);
-            return;
-        };
-        self.state = PageState::Loading;
-        // What it is read under now; the read says what it used.
-        self.loaded = Some(catalog.tag());
-        // A blocking read: on the catalogue's own runner, not GPUI's pool.
-        let (tx, rx) = async_channel::bounded(1);
-        let reader = Arc::clone(&catalog);
-        catalog.run(Box::new(move || {
-            let _ = tx.send_blocking(reader.details_tagged(key));
-        }));
-        self.load = Some(cx.spawn(async move |this, cx| {
-            let Ok((result, tag)) = rx.recv().await else {
-                // The read never ran or never answered (a thread that
-                // could not start, a panic): a failure, read again on the
-                // next open, not a page loading for good.
-                let _ = this.update(cx, |this, cx| {
-                    if this.key == Some(key) {
-                        tracing::warn!("a work page read did not finish");
-                        this.state = PageState::Failed(Failure::Other);
-                        cx.notify();
-                    }
-                });
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.key != Some(key) {
-                    return;
-                }
-                this.loaded = Some(tag);
-                this.state = match result {
-                    Ok(details) => PageState::Ready(Box::new(details)),
-                    Err(e) => {
-                        tracing::info!("cannot read the work's page: {e}");
-                        PageState::Failed(Failure::of(&e))
-                    }
-                };
-                cx.notify();
-            });
-        }));
+        self.tracked.state()
     }
 
     fn back_button(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -219,10 +217,14 @@ impl RemoteWorkView {
         .into_any_element()
     }
 
-    /// The line under the title: format-free counts, year and status.
+    /// The line under the title: format, counts, season (or year) and
+    /// status.
     fn meta(d: &MediaDetails, cx: &gpui::App) -> SharedString {
         let m = &d.card.media;
         let mut parts: Vec<String> = Vec::new();
+        if let Some(f) = d.card.format {
+            parts.push(cx.t(details::format_label(f)).to_string());
+        }
         let count = |id: &str, n: u32| {
             let mut args = FluentArgs::new();
             args.set("count", n);
@@ -235,7 +237,12 @@ impl RemoteWorkView {
                 parts.extend(m.chapters.map(|n| count("meta-chapters", n)));
             }
         }
-        parts.extend(m.start_year.map(|y| y.to_string()));
+        match (d.card.season, d.card.season_year) {
+            (Some(season), Some(year)) => parts.push(
+                super::discover::season_label(tracker::SeasonYear { season, year }, cx).to_string(),
+            ),
+            _ => parts.extend(m.start_year.map(|y| y.to_string())),
+        }
         if let Some(status) = d.card.status {
             parts.push(cx.t(release_label(status)).to_string());
         }
@@ -259,6 +266,7 @@ impl RemoteWorkView {
             banner,
             cover,
             info,
+            tabs,
         } = top;
         let theme = Theme::get(cx).clone();
         let header = Header::at(cb.width, &theme);
@@ -276,6 +284,7 @@ impl RemoteWorkView {
             .pb(theme.layout.page_bottom)
             .child(page_row(cb, work_header::banner_band(banner, back, cx)))
             .child(page_row(cb, work_header::top(header, cover, info, cx)))
+            .children(tabs.map(|tabs| page_row(cb, tabs)))
             .child(page_row(cb, body));
         div()
             .size_full()
@@ -316,7 +325,7 @@ impl RemoteWorkView {
                 cx.t("remote-work-retry"),
                 cx,
                 cx.listener(|this, _, _, cx| {
-                    this.load(cx);
+                    this.tracked.load(cx);
                     cx.notify();
                 }),
             )
@@ -335,13 +344,61 @@ impl RemoteWorkView {
             .into_any_element()
     }
 
-    /// The header's details: kind and counts, the title, whether it is in
-    /// the lists, and the genres.
-    fn info(d: &MediaDetails, title: String, header: Header, cx: &App) -> AnyElement {
-        let theme = Theme::get(cx);
+    /// The header's details: kind, format, counts and season; the title
+    /// and the other titles; the list status; and the synopsis.
+    fn info(
+        d: &MediaDetails,
+        title: String,
+        language: TitleLanguage,
+        header: Header,
+        synopsis: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let tab = convert::remote_tab(d.card.media.kind);
-        let genres = d.card.genres.clone();
+        let others = d
+            .card
+            .media
+            .title
+            .others_in(language)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let status = match &d.list_entry {
+            Some(e) => {
+                let total = match d.card.media.kind {
+                    RemoteKind::Anime => d.card.media.episodes,
+                    RemoteKind::Manga => d.card.media.chapters,
+                };
+                let mut args = FluentArgs::new();
+                args.set("count", e.progress.count);
+                let progress = match total {
+                    Some(total) => {
+                        args.set("total", total);
+                        cx.t_args("remote-work-progress-of", &args)
+                    }
+                    None => cx.t_args("remote-work-progress", &args),
+                };
+                status_badge(e.status, tab, BadgeOn::Surface, cx)
+                    .debug_selector(|| "remote-work-status".into())
+                    .child(format!("· {progress}"))
+                    .into_any_element()
+            }
+            None => div()
+                .debug_selector(|| "remote-work-not-listed".into())
+                .h(px(24.0))
+                .px(theme.spacing.sm)
+                .flex()
+                .items_center()
+                .rounded(theme.radii.pill)
+                .border_1()
+                .border_color(c.border_strong)
+                .text_size(theme.text.small)
+                .font_weight(theme.weights.bold)
+                .text_color(c.text_sub)
+                .child(cx.t("remote-work-not-in-lists"))
+                .into_any_element(),
+        };
         div()
             .flex()
             .flex_col()
@@ -361,70 +418,28 @@ impl RemoteWorkView {
                             .debug_selector(|| "remote-work-title".into()),
                     )
             })
-            .child(
-                div().flex().child(
+            .when(!others.is_empty(), |el| {
+                el.child(
                     div()
-                        .debug_selector(|| "remote-work-not-listed".into())
-                        .h(px(24.0))
-                        .px(theme.spacing.sm)
-                        .flex()
-                        .items_center()
-                        .rounded(theme.radii.pill)
-                        .border_1()
-                        .border_color(c.border_strong)
-                        .text_size(theme.text.small)
-                        .font_weight(theme.weights.bold)
-                        .text_color(c.text_sub)
-                        .child(cx.t("remote-work-not-in-lists")),
-                ),
-            )
-            .when(!genres.is_empty(), |el| {
-                el.child(div().flex().flex_wrap().gap(theme.spacing.sm).children(
-                    genres.into_iter().map(|g| {
-                        div()
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
-                            .rounded(theme.radii.chip)
-                            .bg(c.surface_raised)
-                            .text_size(theme.text.small)
-                            .child(g)
-                    }),
-                ))
+                        .debug_selector(|| "remote-work-other-titles".into())
+                        .text_size(theme.text.caption)
+                        .text_color(c.text_muted)
+                        .child(others),
+                )
             })
+            .child(div().flex().child(status))
+            .children(synopsis)
             .into_any_element()
     }
 
-    /// The synopsis section, when the tracker has one.
-    fn synopsis(d: &MediaDetails, cx: &App) -> Option<AnyElement> {
-        let theme = Theme::get(cx);
-        let text = d.synopsis.clone()?;
-        Some(
-            div()
-                .debug_selector(|| "remote-work-synopsis".into())
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(work_header::section_heading(
-                    cx.t("remote-work-synopsis"),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .debug_selector(|| "remote-work-synopsis-text".into())
-                        .max_w(px(SYNOPSIS_MAX))
-                        .text_size(theme.text.body)
-                        .line_height(gpui::relative(theme.line.base))
-                        .text_color(theme.colors.text_sub)
-                        .child(text),
-                )
-                .into_any_element(),
-        )
-    }
-
     /// The page for `d` in `cb`.
-    fn ready(&self, cb: ContentBox, d: &MediaDetails, cx: &mut Context<Self>) -> AnyElement {
+    fn ready(
+        &self,
+        cb: ContentBox,
+        d: &MediaDetails,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let header = Header::at(cb.width, &theme);
         let language = self.services.read(cx).title_language();
@@ -445,31 +460,52 @@ impl RemoteWorkView {
             theme.radii.md,
             cx,
         );
-        let info = Self::info(d, title, header, cx);
-        // Each section is its own function; more join them here.
-        let main: Vec<AnyElement> = [Self::synopsis(d, cx)].into_iter().flatten().collect();
+        let synopsis = d.synopsis.as_deref().map(|text| {
+            let width = details::synopsis_width(cb.width, header);
+            details::synopsis(text, width, &self.tracked, window, cx)
+        });
+        let info = Self::info(d, title, language, header, synopsis, cx);
+        let t = &self.tracked;
+        let tabs = details::tabs(t.tab(), d.card.media.kind, cx);
+        let none = Sections::default();
+        let sections = t.sections().unwrap_or(&none);
+        let m = Main {
+            details: d,
+            sections,
+            width: details::main_width(cb.width, &theme),
+            now: t.now(),
+            rows: t.rows(),
+            images: &self.images,
+            earlier: t.earlier(),
+            scroll: self.scroll.handle(),
+            reveal: t.reveal(),
+            language: self.services.read(cx).title_language(),
+        };
+        let main: Vec<AnyElement> = match t.tab() {
+            Tab::Overview => details::overview(&m, cx),
+            Tab::Episodes => vec![details::episodes_tab(&m, cx)],
+            tab @ (Tab::Characters | Tab::Staff) => vec![details::credits_tab(&m, tab, cx)],
+        };
+        let side = details::side_panel(d, sections, t.spoilers(), cx);
         self.frame(
             cb,
             Top {
                 banner,
                 cover: cover_art,
                 info,
+                tabs: Some(tabs),
             },
             main,
-            None,
+            Some(side),
             cx,
         )
     }
-
     /// The page laid out in `area`, the width the screen really has.
-    fn page(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn page(&self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let cb = ContentBox::in_window(area, window, &theme);
-        match &self.state {
-            PageState::Ready(d) => {
-                let d = d.clone();
-                self.ready(cb, &d, cx)
-            }
+        match self.tracked.state() {
+            PageState::Ready(d) => self.ready(cb, d, window, cx),
             PageState::Failed(f) => {
                 let message = Self::message(*f, cx);
                 let info = Self::placeholder_info(Some(message), cx);
@@ -480,6 +516,7 @@ impl RemoteWorkView {
                         banner: div().into_any_element(),
                         cover,
                         info,
+                        tabs: None,
                     },
                     Vec::new(),
                     None,
@@ -499,6 +536,7 @@ impl RemoteWorkView {
                         banner: div().into_any_element(),
                         cover,
                         info,
+                        tabs: None,
                     },
                     Vec::new(),
                     None,
@@ -514,22 +552,26 @@ struct Top {
     banner: AnyElement,
     cover: AnyElement,
     info: AnyElement,
+    /// The tabs row, once the work is shown.
+    tabs: Option<AnyElement>,
 }
 
 /// The side panel's width, when the page has one beside its sections.
-const SIDE_PANEL: f32 = 260.0;
+pub(super) const SIDE_PANEL: f32 = 260.0;
 
 /// The narrowest page box that keeps the side panel beside the sections.
-const SIDE_BESIDE_FROM: f32 = 900.0;
-
-/// Widest a synopsis runs (`max-width: 680px`).
-const SYNOPSIS_MAX: f32 = 680.0;
+pub(super) const SIDE_BESIDE_FROM: f32 = 900.0;
 
 /// The page's body in a page box `width` wide: `main`'s sections in a
 /// column, and `side`, when there is one, as a panel on their left, as
 /// the prototype's facts panel; below [`SIDE_BESIDE_FROM`] it goes under
 /// them, so the sections come first.
-fn body(width: Pixels, main: Vec<AnyElement>, side: Option<AnyElement>, cx: &App) -> gpui::Div {
+pub(super) fn body(
+    width: Pixels,
+    main: Vec<AnyElement>,
+    side: Option<AnyElement>,
+    cx: &App,
+) -> gpui::Div {
     let theme = Theme::get(cx);
     let beside = width >= px(SIDE_BESIDE_FROM);
     let gap = theme.layout.section_gap;
@@ -563,7 +605,7 @@ fn body(width: Pixels, main: Vec<AnyElement>, side: Option<AnyElement>, cx: &App
 /// The banner of a work's page, filling its parent: the tracker's banner,
 /// else its cover as a blurred backdrop when there is no banner or it
 /// does not load, else generated art. See [`cover::banner_wash`].
-fn banner_art<V: 'static>(
+pub(super) fn banner_art<V: 'static>(
     title: &str,
     d: &MediaDetails,
     images: &Entity<ImageCache>,
@@ -582,7 +624,7 @@ fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {
 }
 
 /// The label of a release status.
-fn release_label(status: ReleaseStatus) -> &'static str {
+pub(super) fn release_label(status: ReleaseStatus) -> &'static str {
     match status {
         ReleaseStatus::Finished => "release-finished",
         ReleaseStatus::Releasing => "release-releasing",
@@ -767,9 +809,21 @@ mod tests {
             open(&view, missing, cx),
             PageState::Failed(Failure::NotFound)
         );
+        // Opened again without asking again: the tracker has no such work.
+        let reopen = |key, cx: &mut TestAppContext| {
+            view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.state().clone())
+        };
+        assert_eq!(reopen(missing, cx), PageState::Failed(Failure::NotFound));
+        assert_eq!(fake.count("details"), 1);
+        view.update(cx, |v, _| v.set_now(1_000));
         fake.fail_next(Error::Transport("offline".into()));
         assert_eq!(open(&view, key, cx), PageState::Failed(Failure::Offline));
-        // Opening the same work again tries again.
+        // Opening the same work again tries again, once a while passed.
+        assert_eq!(reopen(key, cx), PageState::Failed(Failure::Offline));
+        assert_eq!(fake.count("details"), 2);
+        view.update(cx, |v, _| v.set_now(1_031));
         assert!(matches!(open(&view, key, cx), PageState::Ready(_)));
     }
 
@@ -804,10 +858,11 @@ mod tests {
         cx.run_until_parked();
         // A synopsis longer than the window.
         view.update(cx, |v, cx| {
-            let PageState::Ready(d) = &mut v.state else {
+            let PageState::Ready(d) = v.tracked.state_mut() else {
                 panic!("not shown");
             };
             d.synopsis = Some("A long synopsis. ".repeat(600));
+            v.tracked.open_synopsis();
             cx.notify();
         });
         let scroll = view.read_with(cx, |v, _| v.scroll.clone());
@@ -947,7 +1002,7 @@ mod tests {
         let (view, left, right, cx) = framed(cx, 2560.0, 1440.0, true);
         // A synopsis long enough to run past its cap.
         view.update(cx, |v, cx| {
-            if let PageState::Ready(d) = &mut v.state {
+            if let PageState::Ready(d) = v.tracked.state_mut() {
                 d.synopsis = Some("A long synopsis. ".repeat(80));
             }
             cx.notify();
@@ -975,9 +1030,71 @@ mod tests {
         );
         let text = cx.debug_bounds("remote-work-synopsis-text").expect("drawn");
         assert!(
-            (text.size.width - px(SYNOPSIS_MAX)).abs() <= px(0.5),
+            (text.size.width - px(details::SYNOPSIS_MAX)).abs() <= px(0.5),
             "{text:?}"
         );
+    }
+
+    /// Sets the shown work's synopsis and draws the page again.
+    fn set_synopsis(view: &Entity<RemoteWorkView>, text: &str, cx: &mut gpui::VisualTestContext) {
+        view.update(cx, |v, cx| {
+            if let PageState::Ready(d) = v.tracked.state_mut() {
+                d.synopsis = Some(text.to_owned());
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    /// The longest run of words that wraps to `lines` lines at `width`.
+    fn words_for(lines: usize, width: Pixels, cx: &mut gpui::VisualTestContext) -> String {
+        cx.update(|window, cx| {
+            let theme = Theme::get(cx).clone();
+            let mut n = 1;
+            while details::synopsis_lines(&"kite ".repeat(n + 1), width, window, &theme) <= lines {
+                n += 1;
+            }
+            "kite ".repeat(n)
+        })
+    }
+
+    #[gpui::test]
+    fn read_more_shows_only_when_the_synopsis_runs_past_three_lines(cx: &mut TestAppContext) {
+        let (view, _, _, cx) = framed(cx, 2560.0, 1440.0, true);
+        assert!(
+            cx.debug_bounds("remote-work-read-more").is_none(),
+            "one line"
+        );
+        // Three full lines at 760 px: no more to read, however many
+        // characters that is.
+        let three = words_for(3, px(details::SYNOPSIS_MAX), cx);
+        assert!(three.chars().count() > 240, "longer than a fixed count");
+        set_synopsis(&view, &three, cx);
+        assert!(cx.debug_bounds("remote-work-read-more").is_none());
+        let text = cx.debug_bounds("remote-work-synopsis-text").expect("drawn");
+        assert!((text.size.width - px(details::SYNOPSIS_MAX)).abs() <= px(0.5));
+        // A word more runs to a fourth line.
+        set_synopsis(&view, &format!("{three}kite"), cx);
+        assert!(cx.debug_bounds("remote-work-read-more").is_some());
+    }
+
+    #[gpui::test]
+    fn a_narrow_page_cuts_short_what_fits_a_wide_one(cx: &mut TestAppContext) {
+        let (view, _, _, cx) = framed(cx, 880.0, 600.0, true);
+        let three = words_for(3, px(details::SYNOPSIS_MAX), cx);
+        set_synopsis(&view, &three, cx);
+        let text = cx.debug_bounds("remote-work-synopsis-text").expect("drawn");
+        assert!(text.size.width < px(details::SYNOPSIS_MAX), "{text:?}");
+        assert!(cx.debug_bounds("remote-work-read-more").is_some());
+        // Measured at the width it is really drawn.
+        let fits = words_for(3, text.size.width, cx);
+        set_synopsis(&view, &fits, cx);
+        assert!(cx.debug_bounds("remote-work-read-more").is_none());
+        set_synopsis(&view, &format!("{fits}kite"), cx);
+        assert!(cx.debug_bounds("remote-work-read-more").is_some());
     }
 
     #[gpui::test]

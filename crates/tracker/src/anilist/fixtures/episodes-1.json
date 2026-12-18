@@ -1,0 +1,11 @@
+{
+  "data": {
+    "Page": {
+      "pageInfo": { "hasNextPage": true },
+      "airingSchedules": [
+        { "episode": 3, "airingAt": 1950209600 },
+        { "episode": 2, "airingAt": 1949604800 }
+      ]
+    }
+  }
+}

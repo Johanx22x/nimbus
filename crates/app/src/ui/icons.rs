@@ -66,11 +66,15 @@ pub enum Icon {
     SidebarCollapse,
     /// Expand the sidebar from its rail.
     SidebarExpand,
+    /// A place in a ranking.
+    Star,
+    /// A countdown.
+    Clock,
 }
 
 impl Icon {
     /// Every icon, for the asset table and its tests.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 27] = [
         Self::Home,
         Self::Library,
         Self::Discover,
@@ -96,6 +100,8 @@ impl Icon {
         Self::Maximize,
         Self::SidebarCollapse,
         Self::SidebarExpand,
+        Self::Star,
+        Self::Clock,
     ];
 
     /// The asset path GPUI loads it from.
@@ -127,6 +133,8 @@ impl Icon {
             Self::Maximize => "icons/maximize.svg",
             Self::SidebarCollapse => "icons/panel-left-close.svg",
             Self::SidebarExpand => "icons/panel-left-open.svg",
+            Self::Star => "icons/star.svg",
+            Self::Clock => "icons/clock.svg",
         }
     }
 
@@ -164,6 +172,8 @@ impl Icon {
             Self::Maximize => file!("maximize"),
             Self::SidebarCollapse => file!("panel-left-close"),
             Self::SidebarExpand => file!("panel-left-open"),
+            Self::Star => file!("star"),
+            Self::Clock => file!("clock"),
         }
     }
 }

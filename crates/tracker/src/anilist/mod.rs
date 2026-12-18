@@ -17,6 +17,7 @@
 //!   <https://docs.anilist.co/guide/rate-limiting>
 
 pub mod catalog;
+pub mod details;
 mod lists;
 pub mod queries;
 #[cfg(test)]
@@ -758,6 +759,44 @@ impl Tracker for Client {
         self.read_airing(token, query)
     }
 
+    fn media_facts(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        adult: crate::AdultContent,
+    ) -> Result<crate::WorkFacts, Error> {
+        self.read_facts(token, kind, id, adult)
+    }
+
+    fn characters(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        page: crate::PageRequest,
+    ) -> Result<crate::Credits<crate::CharacterCredit>, Error> {
+        self.read_characters(token, kind, id, page)
+    }
+
+    fn staff(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        page: crate::PageRequest,
+    ) -> Result<crate::Credits<crate::StaffCredit>, Error> {
+        self.read_staff(token, kind, id, page)
+    }
+
+    fn episodes(
+        &self,
+        token: Option<&AccessToken>,
+        id: RemoteId,
+    ) -> Result<Vec<crate::EpisodeInfo>, Error> {
+        self.read_episodes(token, id)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             custom_lists: true,
@@ -922,6 +961,8 @@ fn saved_entry(kind: MediaKind, data: Value) -> Result<ListEntry, Error> {
 
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod details_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]

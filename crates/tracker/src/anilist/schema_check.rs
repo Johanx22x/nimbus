@@ -1000,7 +1000,10 @@ mod tests {
 
     #[test]
     fn our_operations_parse() {
-        for (name, src) in super::super::queries::ALL {
+        let ours = super::super::queries::ALL
+            .iter()
+            .chain(super::super::details::QUERIES.iter());
+        for (name, src) in ours {
             parse(src).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
@@ -1017,7 +1020,9 @@ mod live {
     use super::*;
     use crate::{
         AccessToken, Error, MediaKind, Tracker,
-        anilist::{Client, ClientIds, GRAPHQL_URL, INITIAL_LIMIT_PER_MIN, STATUS_NAMES, queries},
+        anilist::{
+            Client, ClientIds, GRAPHQL_URL, INITIAL_LIMIT_PER_MIN, STATUS_NAMES, details, queries,
+        },
         http::{Http, Settings},
     };
 
@@ -1044,7 +1049,9 @@ mod live {
         let schema = Schema::from_introspection(&body["data"]).expect("introspection result");
 
         let mut failures = Vec::new();
-        for (name, src) in queries::ALL {
+        // The work page's reads live in their own file, checked the same.
+        let ours = queries::ALL.iter().chain(details::QUERIES.iter());
+        for (name, src) in ours {
             for e in validate(&schema, src) {
                 failures.push(format!("{name}: {e}"));
             }
@@ -1058,6 +1065,7 @@ mod live {
         // the operation check cannot see.
         failures.extend(round_trip_drift(&schema));
         failures.extend(catalogue_enum_drift(&schema));
+        failures.extend(details::enum_drift(&schema));
         let kinds = schema.enum_values("MediaType");
         if !(kinds.contains("ANIME") && kinds.contains("MANGA")) {
             failures.push(format!("MediaType is now {kinds:?}"));

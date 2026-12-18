@@ -145,7 +145,7 @@ fn name_of<T: PartialEq + Copy>(table: &[(&'static str, T)], v: T) -> &'static s
 
 /// `None` for a value this adapter does not know yet (the schema check
 /// reports new ones), so a new value never breaks a whole response.
-fn parse_in<T: Copy>(table: &[(&str, T)], s: Option<&str>) -> Option<T> {
+pub(super) fn parse_in<T: Copy>(table: &[(&str, T)], s: Option<&str>) -> Option<T> {
     let s = s?;
     table.iter().find(|(n, _)| *n == s).map(|(_, t)| *t)
 }
@@ -170,7 +170,7 @@ struct WireNextAiring {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WireCard {
+pub(super) struct WireCard {
     #[serde(flatten)]
     media: WireMedia,
     format: Option<String>,
@@ -196,8 +196,8 @@ struct WireDetails {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WirePageInfo {
-    has_next_page: Option<bool>,
+pub(super) struct WirePageInfo {
+    pub(super) has_next_page: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -235,12 +235,12 @@ fn u32_field(v: i64, what: &str) -> Result<u32, Error> {
 
 /// Whether a work may be shown under `adult`: when adult works are left
 /// out, only a work the tracker marks as not adult is kept.
-fn allowed(media: &Media, adult: AdultContent) -> bool {
+pub(super) fn allowed(media: &Media, adult: AdultContent) -> bool {
     adult == AdultContent::Include || media.is_adult == Some(false)
 }
 
 impl WireCard {
-    fn into_card(self, expected: MediaKind) -> Result<MediaCard, Error> {
+    pub(super) fn into_card(self, expected: MediaKind) -> Result<MediaCard, Error> {
         let cover = self
             .cover_image
             .map_or_else(CoverImages::default, |c| CoverImages {
@@ -314,7 +314,7 @@ impl WirePage {
 /// Decodes each item with `f`, which returns `Ok(None)` for an item to
 /// leave out. Nulls are left out; items that fail are left out and
 /// counted.
-fn decode_items<T>(
+pub(super) fn decode_items<T>(
     items: Option<Vec<Value>>,
     mut f: impl FnMut(Value) -> Result<Option<T>, Error>,
 ) -> (Vec<T>, usize) {
@@ -333,11 +333,11 @@ fn decode_items<T>(
     (out, skipped)
 }
 
-fn from_value<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, Error> {
+pub(super) fn from_value<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, Error> {
     serde_json::from_value(v).map_err(|e| Error::Decode(clean(&e.to_string())))
 }
 
-fn check_page(p: PageRequest) -> Result<(), Error> {
+pub(super) fn check_page(p: PageRequest) -> Result<(), Error> {
     if p.page == 0 || i32::try_from(p.page).is_err() {
         return Err(Error::Invalid("page numbers start at 1"));
     }

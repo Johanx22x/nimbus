@@ -129,6 +129,7 @@ impl AppRoot {
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
+        Self::follow_navigation(&remote_work, cx);
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
         let activity = cx.new(|cx| ActivityIndicator::new(services.clone(), images.clone(), cx));
         Self::follow_navigation(&activity, cx);
@@ -478,8 +479,9 @@ impl AppRoot {
         }
     }
 
-    /// Tells Home, the Schedule and Discover whether they are seen: on
-    /// top, with neither the first run nor the full reader over them.
+    /// Tells Home, the Schedule, Discover and the tracker's work page
+    /// whether they are seen: on top, with neither the first run nor the
+    /// full reader over them.
     fn sync_seen(&mut self, cx: &mut Context<Self>) {
         let uncovered = Prefs::settings(cx).first_run.is_none() && !self.reader_full(cx);
         let home = self.history.current() == Route::Home && uncovered;
@@ -490,11 +492,22 @@ impl AppRoot {
         let discover = self.history.current() == Route::Discover && uncovered;
         self.discover
             .update(cx, |d, cx| d.set_visible(discover, cx));
+        let (remote, work) = match self.history.current() {
+            Route::Work(key) => {
+                let remote = self.remote_only(key, cx).is_some();
+                (remote && uncovered, !remote && uncovered)
+            }
+            _ => (false, false),
+        };
+        self.remote_work
+            .update(cx, |w, cx| w.set_visible(remote, cx));
+        self.work.update(cx, |w, cx| w.set_visible(work, cx));
     }
 
     /// Tells the screen now on top what it shows.
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
-        self.sync_seen(cx);
+        // Opened first, then told it is shown: shown first, a page would
+        // start again the reads of the work it had open before.
         if let Route::Work(work) = self.history.current() {
             let label = self.back_label(cx);
             if let Some(remote) = self.remote_only(work, cx) {
@@ -504,6 +517,7 @@ impl AppRoot {
             }
             self.work.update(cx, |w, cx| w.open(work, label, cx));
         }
+        self.sync_seen(cx);
     }
 
     /// The tracker work behind `key` when it is not in the library or the
@@ -1009,6 +1023,103 @@ mod tests {
             owner: None,
             title_language: None,
         }
+    }
+
+    #[gpui::test]
+    fn opening_another_work_reads_only_that_work(cx: &mut TestAppContext) {
+        use crate::{
+            services::{
+                catalog::{Catalog, tests::session},
+                session::SharedSession,
+            },
+            ui::work_details::tests as fixtures,
+        };
+        init(cx);
+        let fake = fixtures::fake();
+        let (jobs, runner) = fixtures::held();
+        let shared = SharedSession::default();
+        shared.set(Some(session(None)));
+        let catalog = Arc::new(Catalog::new(fake.clone(), shared, runner, Arc::new(|| {})));
+        let services = cx.new(|_| Services::detached());
+        let lists = RemoteSnapshot {
+            entries: vec![
+                fake::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 7),
+                fake::entry(RKind::Manga, 2, "Ember Library", ListStatus::Current, 10),
+            ],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| {
+            s.set_catalog(catalog);
+            s.apply(Event::Remote(Arc::new(lists)), cx);
+        });
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        let work = |kind, id| {
+            Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+                kind,
+                id: tracker::RemoteId(id),
+            }))
+        };
+        let take = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            std::mem::take(&mut *jobs.lock().unwrap())
+        };
+        drop(take(cx));
+        root.update(cx, |r, cx| r.navigate(work(RKind::Anime, 1), cx));
+        // The first work's page arrives; its sections are asked for, and
+        // left unread when the page is hidden.
+        for job in take(cx) {
+            job();
+        }
+        assert_eq!(take(cx).len(), 3);
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        drop(take(cx));
+        root.update(cx, |r, cx| r.navigate(work(RKind::Manga, 2), cx));
+        assert_eq!(
+            take(cx).len(),
+            1,
+            "the second work's page, nothing of the first"
+        );
+    }
+
+    #[gpui::test]
+    fn the_work_page_reads_the_trackers_sections_only_while_shown(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |root, cx| root.work_view().read(cx).tracked_visible())
+        };
+        cx.simulate_keystrokes("ctrl-1");
+        let card = cx.debug_bounds("card-0").expect("the card is drawn");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        assert!(shown(cx));
+        cx.simulate_keystrokes("ctrl-1");
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.history().current(), Route::Library);
+        });
+        assert!(!shown(cx), "hidden behind another screen");
+        // A work not in the lists: the tracker's page covers this one.
+        cx.simulate_keystrokes("ctrl-1");
+        let card = cx.debug_bounds("card-0").expect("the card is drawn");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        assert!(shown(cx));
+        root.update(cx, |r, cx| {
+            r.navigate(
+                Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+                    kind: RKind::Anime,
+                    id: tracker::RemoteId(99),
+                })),
+                cx,
+            );
+        });
+        assert!(!shown(cx), "under the tracker's page");
     }
 
     #[gpui::test]

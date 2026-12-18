@@ -1,0 +1,628 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The work page of a work in the lists, with the tracker's tabs, drawn
+//! as the root draws it: a cached view beside the sidebar. Every title,
+//! name and id is fictional.
+
+use std::sync::{Arc, Mutex};
+
+use gpui::{AnyView, AppContext as _, Bounds, TestAppContext, VisualTestContext};
+use tracker::{ListStatus, MediaKind as RKind, fake as entries, sync::WorkKey as RemoteKey};
+
+use super::*;
+use crate::services::{
+    catalog::{Catalog, Job, Runner, inline_runner, tests::session},
+    fake_catalog::CatalogFake,
+    model::{LocalSnapshot, RemoteSnapshot},
+    session::SharedSession,
+    worker::Event,
+};
+use crate::ui::work_details::tests::{self as fixtures, Host, NOW};
+
+/// The lists: the airing anime (7 watched), the manga (10 read) and
+/// an anime the tracker may mark adult.
+fn lists() -> RemoteSnapshot {
+    let mut anime = entries::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 7);
+    anime.media.episodes = Some(12);
+    RemoteSnapshot {
+        entries: vec![
+            anime,
+            entries::entry(RKind::Manga, 2, "Ember Library", ListStatus::Current, 10),
+            entries::entry(RKind::Anime, 3, "Velvet Hour", ListStatus::Paused, 2),
+        ],
+        ..RemoteSnapshot::default()
+    }
+}
+
+fn listed(kind: RKind, id: u64) -> WorkKey {
+    WorkKey::Remote(RemoteKey {
+        kind,
+        id: tracker::RemoteId(id),
+    })
+}
+
+struct Rig<'a> {
+    view: Entity<WorkView>,
+    left: Pixels,
+    right: Pixels,
+    cx: &'a mut VisualTestContext,
+}
+
+impl Rig<'_> {
+    fn draw(&mut self) {
+        self.cx.run_until_parked();
+        self.cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
+        self.cx.debug_bounds(selector)
+    }
+
+    fn has(&mut self, selector: &'static str) -> bool {
+        self.bounds(selector).is_some()
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let b = self
+            .bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"));
+        self.cx.simulate_click(b.center(), gpui::Modifiers::none());
+        self.draw();
+    }
+
+    fn groups(&mut self) -> Rc<Vec<Group>> {
+        self.view.read_with(self.cx, |v, _| {
+            Rc::clone(&v.groups.as_ref().expect("grouped").1)
+        })
+    }
+}
+
+/// The page over `fake` and `local` in a window `w` × `h`, with `open`
+/// open, its tracker reads run on `runner`.
+fn rig_with<'a>(
+    cx: &'a mut TestAppContext,
+    fake: &Arc<CatalogFake>,
+    runner: Runner,
+    local: LocalSnapshot,
+    size: (f32, f32),
+    open: WorkKey,
+) -> Rig<'a> {
+    let shared = SharedSession::default();
+    shared.set(Some(session(None)));
+    rig_in(cx, fake, shared, runner, local, size, open)
+}
+
+/// [`rig_with`] under a session the test changes.
+fn rig_in<'a>(
+    cx: &'a mut TestAppContext,
+    fake: &Arc<CatalogFake>,
+    shared: SharedSession,
+    runner: Runner,
+    local: LocalSnapshot,
+    (w, h): (f32, f32),
+    open: WorkKey,
+) -> Rig<'a> {
+    crate::ui::library::tests::init(cx);
+    let services = cx.new(|_| Services::detached());
+    let c = Arc::new(Catalog::new(fake.clone(), shared, runner, Arc::new(|| {})));
+    services.update(cx, |s, cx| {
+        s.set_catalog(c);
+        s.apply(Event::Remote(Arc::new(lists())), cx);
+        s.apply(Event::Local(Arc::new(local)), cx);
+    });
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let view = cx.new(|cx| {
+        let mut v = WorkView::new(services, images, cx);
+        v.tracked_part().set_now(NOW);
+        v
+    });
+    let theme = Theme::shelf_dark("sans-serif".into());
+    let left = crate::ui::sidebar::width_at(px(w), &theme);
+    let screen: AnyView = view.clone().into();
+    let (_, cx) = cx.add_window_view(move |_, _| Host { left, screen });
+    cx.simulate_resize(gpui::size(px(w), px(h)));
+    view.update(cx, |v, cx| v.open(open, "Library · Watching".into(), cx));
+    let mut rig = Rig {
+        view,
+        left,
+        right: px(w),
+        cx,
+    };
+    rig.draw();
+    rig.draw();
+    rig
+}
+
+fn rig(cx: &mut TestAppContext, w: f32, h: f32, open: WorkKey) -> (Rig<'_>, Arc<CatalogFake>) {
+    let fake = fixtures::fake();
+    let rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (w, h),
+        open,
+    );
+    (rig, fake)
+}
+
+const PARTS: [&str; 8] = [
+    "work-tabs",
+    "work-side",
+    "work-facts",
+    "work-tags",
+    "work-related",
+    "work-characters",
+    "work-staff",
+    "work-status",
+];
+
+#[gpui::test]
+fn a_listed_work_gets_the_trackers_tabs_centred_on_a_wide_window(cx: &mut TestAppContext) {
+    let (mut rig, fake) = rig(cx, 2560.0, 1440.0, listed(RKind::Anime, 1));
+    assert_eq!(fake.count("details"), 1);
+    let banner = rig.bounds("work-banner").expect("the banner");
+    assert!(
+        (banner.size.width - px(1500.0)).abs() < px(1.0),
+        "{banner:?}"
+    );
+    let margins = (banner.left() - rig.left, rig.right - banner.right());
+    assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
+    for part in PARTS {
+        let b = rig
+            .bounds(part)
+            .unwrap_or_else(|| panic!("{part} is drawn"));
+        assert!(
+            b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
+            "{part}: {b:?}"
+        );
+    }
+    // The side panel on the left of the sections.
+    let side = rig.bounds("work-side").unwrap();
+    let related = rig.bounds("work-related").unwrap();
+    assert!(side.right() <= related.left());
+}
+
+#[gpui::test]
+fn at_the_minimum_window_nothing_runs_past_the_screen(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig(cx, 880.0, 600.0, listed(RKind::Anime, 1));
+    let (left, right) = (rig.left, rig.right);
+    for part in PARTS.iter().copied().chain(["work-banner", "work-top"]) {
+        let b = rig
+            .bounds(part)
+            .unwrap_or_else(|| panic!("{part} is drawn"));
+        assert!(
+            b.left() >= left - px(0.5) && b.right() <= right + px(0.5),
+            "{part}: {b:?}"
+        );
+    }
+    rig.click("work-tab-episodes");
+    let groups = rig.bounds("work-groups").expect("the list");
+    assert!(groups.left() >= left - px(0.5) && groups.right() <= right + px(0.5));
+}
+
+#[gpui::test]
+fn the_tabs_switch_what_the_cached_view_draws(cx: &mut TestAppContext) {
+    let (mut rig, fake) = rig(cx, 1600.0, 3200.0, listed(RKind::Anime, 1));
+    assert!(rig.has("work-related") && !rig.has("work-groups"));
+    rig.click("work-tab-characters");
+    assert!(rig.has("work-all-characters") && !rig.has("work-related"));
+    rig.click("work-tab-staff");
+    assert!(rig.has("work-all-staff"));
+    rig.click("work-tab-overview");
+    assert!(rig.has("work-related"));
+    assert_eq!(fake.count("facts"), 1, "read once");
+    rig.click("work-spoilers");
+    assert!(rig.has("work-tag-spoiler-2"));
+}
+
+#[gpui::test]
+fn the_episodes_tab_is_the_list_with_the_trackers_states(cx: &mut TestAppContext) {
+    let (mut rig, fake) = rig(cx, 1600.0, 3200.0, listed(RKind::Anime, 1));
+    assert_eq!(fake.count("episodes"), 0, "not before the tab is open");
+    rig.click("work-tab-episodes");
+    assert_eq!(fake.count("episodes"), 1);
+    assert!(rig.has("work-groups") && rig.has("work-group-0"));
+    let groups = rig.groups();
+    let rows = &groups[0].rows;
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0].label, "Title 1", "the tracker's title");
+    assert_eq!(rows[2].label, "Episode 3");
+    assert_eq!(rows[6].state, RowState::Done);
+    assert_eq!(rows[7].state, RowState::Current);
+    assert_eq!(rows[8].state, RowState::NotAired);
+    assert!(
+        rows[8]
+            .note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Airs"))
+    );
+    assert_eq!(rows[7].note, None);
+}
+
+#[gpui::test]
+fn the_trackers_sections_are_read_only_while_the_page_is_shown(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let (jobs, runner) = fixtures::held();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        runner,
+        LocalSnapshot::default(),
+        (1600.0, 3200.0),
+        listed(RKind::Anime, 1),
+    );
+    rig.view.update(rig.cx, |v, cx| v.set_visible(false, cx));
+    let run = |jobs: &Mutex<Vec<Job>>| {
+        let queued = std::mem::take(&mut *jobs.lock().unwrap());
+        let n = queued.len();
+        for job in queued {
+            job();
+        }
+        n
+    };
+    assert_eq!(run(&jobs), 1, "the page");
+    rig.draw();
+    assert!(rig.has("work-tabs"));
+    assert_eq!(run(&jobs), 0, "nothing read while hidden");
+    rig.view.update(rig.cx, |v, cx| v.set_visible(true, cx));
+    assert_eq!(run(&jobs), 3, "facts, characters and staff");
+    rig.draw();
+    assert!(rig.has("work-related") && rig.has("work-character-0"));
+}
+
+#[gpui::test]
+fn a_work_only_on_disk_keeps_its_page(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let local = LocalSnapshot {
+        works: vec![crate::services::library::tests::work(
+            5,
+            "Paper Kite",
+            3,
+            1,
+            None,
+        )],
+    };
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        local,
+        (1600.0, 1200.0),
+        WorkKey::Local(WorkId::from_raw(5)),
+    );
+    assert!(rig.has("work-title") && rig.has("work-stats"));
+    assert!(!rig.has("work-tabs") && !rig.has("work-side"));
+    assert_eq!(fake.count("details"), 0, "nothing asked of the tracker");
+}
+
+#[gpui::test]
+fn a_linked_manga_on_disk_keeps_its_chapters_under_the_tabs(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let local = LocalSnapshot {
+        works: vec![crate::services::library::tests::work(
+            6,
+            "Ember Library",
+            3,
+            0,
+            Some(2),
+        )],
+    };
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        local,
+        (1600.0, 3200.0),
+        WorkKey::Local(WorkId::from_raw(6)),
+    );
+    assert!(rig.has("work-tabs") && rig.has("work-side"));
+    assert!(rig.has("work-continue"), "the local header stays");
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.tracked.tab()),
+        Tab::Episodes,
+        "a work on disk opens on its chapters"
+    );
+    rig.view.update(rig.cx, |v, cx| {
+        v.chapters = (1..=3)
+            .map(|n| super::tests::row(i64::from(n), None, n, None))
+            .collect();
+        v.groups = None;
+        cx.notify();
+    });
+    rig.click("work-tab-episodes");
+    assert_eq!(fake.count("episodes"), 0, "a manga has no airing schedule");
+    // The chapters on disk, read on the tracker up to 10, open the reader.
+    assert!(rig.has("work-chapter-1"));
+    let groups = rig.groups();
+    assert_eq!(groups[0].rows.len(), 3);
+    assert!(groups[0].rows.iter().all(|r| r.state == RowState::Done));
+    let label = rig
+        .cx
+        .update(|_, cx| cx.t("remote-work-tab-chapters").to_string());
+    assert_eq!(label, "Chapters");
+}
+
+#[gpui::test]
+fn a_hidden_page_is_not_asked_for_again_when_the_lists_change(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    // The work is adult, and the session leaves adult works out.
+    fake.put_work(RKind::Anime, 3, "Velvet Hour", true);
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 1200.0),
+        listed(RKind::Anime, 3),
+    );
+    assert_eq!(fake.count("details"), 1);
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.tracked.state().clone()),
+        remote_work::PageState::Failed(remote_work::Failure::Hidden)
+    );
+    // A sync pull, a progress write: the lists change, again and again.
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    for _ in 0..3 {
+        services.update(rig.cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(lists())), cx);
+        });
+        rig.draw();
+    }
+    // Opened again, shown again: nothing a new read would change.
+    rig.view.update(rig.cx, |v, cx| {
+        v.open(listed(RKind::Anime, 3), "Library".into(), cx);
+        v.set_visible(false, cx);
+        v.set_visible(true, cx);
+    });
+    rig.draw();
+    assert_eq!(fake.count("details"), 1);
+}
+
+fn frames(rig: &mut Rig<'_>) -> usize {
+    rig.view.read_with(rig.cx, |v, _| v.drawn_spans.len())
+}
+
+#[gpui::test]
+fn a_hidden_page_skips_image_redraws_and_redraws_when_shown(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig(cx, 1600.0, 1200.0, listed(RKind::Anime, 1));
+    let images = rig.view.read_with(rig.cx, |v, _| v.images.clone());
+    let shown = frames(&mut rig);
+    images.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert!(
+        frames(&mut rig) > shown,
+        "an image redraws a page on screen"
+    );
+    rig.view.update(rig.cx, |v, cx| v.set_visible(false, cx));
+    rig.draw();
+    let hidden = frames(&mut rig);
+    images.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert_eq!(frames(&mut rig), hidden, "not behind another screen");
+    let hidden = frames(&mut rig);
+    rig.view.update(rig.cx, |v, cx| v.set_visible(true, cx));
+    rig.draw();
+    assert!(frames(&mut rig) > hidden, "shown again, it redraws");
+}
+
+#[gpui::test]
+fn the_header_has_the_trackers_synopsis_with_read_more_when_long(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    fake.edit_work(1, |d| d.synopsis = Some("A kite festival. ".repeat(60)));
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 1200.0),
+        listed(RKind::Anime, 1),
+    );
+    let text = rig
+        .bounds("remote-work-synopsis-text")
+        .expect("the synopsis");
+    let info = rig.bounds("work-info").expect("the details");
+    assert!(text.left() >= info.left() && text.right() <= info.right());
+    rig.click("remote-work-read-more");
+    assert!(rig.view.read_with(rig.cx, |v, _| v.tracked.synopsis_open()));
+    // A short one has nothing more to read.
+    fake.edit_work(2, |d| d.synopsis = Some("Short.".into()));
+    rig.view.update(rig.cx, |v, cx| {
+        v.open(listed(RKind::Manga, 2), "Library".into(), cx);
+    });
+    rig.draw();
+    assert!(rig.has("remote-work-synopsis-text"));
+    assert!(!rig.has("remote-work-read-more"));
+}
+
+#[gpui::test]
+fn the_tabs_show_at_once_and_stay_while_the_page_is_read_again(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let (jobs, runner) = fixtures::held();
+    let shared = SharedSession::default();
+    shared.set(Some(session(None)));
+    let mut rig = rig_in(
+        cx,
+        &fake,
+        shared.clone(),
+        runner,
+        LocalSnapshot::default(),
+        (1600.0, 3200.0),
+        listed(RKind::Anime, 1),
+    );
+    let run = |rig: &mut Rig<'_>| {
+        loop {
+            let queued = std::mem::take(&mut *jobs.lock().unwrap());
+            if queued.is_empty() {
+                break;
+            }
+            for job in queued {
+                job();
+            }
+            rig.draw();
+        }
+    };
+    // Before the tracker answers: the tabs, and grey blocks.
+    assert!(rig.has("work-tabs") && rig.has("work-side"));
+    assert!(rig.has("work-loading-facts") && !rig.has("work-facts"));
+    run(&mut rig);
+    assert!(rig.has("work-facts") && rig.has("work-related"));
+    // Another account: read again, the tabs stay.
+    shared.set(Some(crate::services::catalog::tests::session_of(8, None)));
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    services.update(rig.cx, |s, cx| {
+        s.apply(
+            Event::Status(crate::services::sync::SyncStatus::default()),
+            cx,
+        );
+    });
+    rig.draw();
+    assert_eq!(fake.count("details"), 1, "asked, not yet answered");
+    assert!(rig.has("work-tabs") && rig.has("work-loading-facts"));
+    run(&mut rig);
+    assert_eq!(fake.count("details"), 2);
+    assert!(rig.has("work-facts"));
+}
+
+#[gpui::test]
+fn a_page_the_tracker_hides_says_so_beside_the_list(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    fake.put_work(RKind::Anime, 3, "Velvet Hour", true);
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 1200.0),
+        listed(RKind::Anime, 3),
+    );
+    assert!(rig.has("work-tabs") && rig.has("work-page-failed"));
+    assert!(!rig.has("work-page-retry"), "nothing to try again");
+    rig.click("work-tab-episodes");
+    assert!(rig.has("work-groups"), "the list stays");
+}
+
+#[gpui::test]
+fn under_the_tabs_the_rows_drawn_follow_the_list_itself(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let mut p = fixtures::page(RKind::Anime);
+    p.episodes = (1..=400)
+        .map(|n| tracker::EpisodeInfo {
+            number: n,
+            title: None,
+            airing_at: Some(NOW - 86_400 * u64::from(500 - n)),
+        })
+        .collect();
+    fake.put_page(1, p);
+    fake.edit_work(1, |d| d.card.next_airing = None);
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 900.0),
+        listed(RKind::Anime, 1),
+    );
+    rig.click("work-tab-episodes");
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll.clone());
+    for y in [-2000.0, -6000.0] {
+        scroll.handle().set_offset(gpui::point(px(0.0), px(y)));
+        rig.view.update(rig.cx, |_, cx| cx.notify());
+        rig.draw();
+        rig.view.update(rig.cx, |_, cx| cx.notify());
+        rig.draw();
+        super::tests::assert_span(&rig.view, rig.cx);
+    }
+}
+
+#[gpui::test]
+fn a_long_list_opens_around_the_next_episode_from_the_lists(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let mut p = fixtures::page(RKind::Anime);
+    p.episodes = (1..=400)
+        .map(|n| tracker::EpisodeInfo {
+            number: n,
+            title: None,
+            airing_at: Some(NOW - 86_400 * u64::from(500 - n)),
+        })
+        .collect();
+    fake.put_page(1, p);
+    fake.edit_work(1, |d| {
+        d.card.media.episodes = None;
+        d.card.next_airing = None;
+    });
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 900.0),
+        listed(RKind::Anime, 1),
+    );
+    // The lists say 300 watched; the tracker's page, read before, said 7.
+    let mut snapshot = lists();
+    snapshot.entries[0].progress.count = 300;
+    snapshot.entries[0].media.episodes = None;
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    services.update(rig.cx, |s, cx| {
+        s.apply(Event::Remote(Arc::new(snapshot)), cx);
+    });
+    rig.click("work-tab-episodes");
+    rig.draw();
+    rig.draw();
+    let groups = rig.groups();
+    assert_eq!(groups[24].rows[11].state, RowState::Done, "episode 300");
+    assert_eq!(groups[25].rows[0].state, RowState::Current, "episode 301");
+    let drawn = rig.view.read_with(rig.cx, |v, _| v.drawn.clone());
+    assert!(drawn[0].is_empty(), "the first episodes are far above");
+    assert!(!drawn[25].is_empty(), "the next one is in view");
+}
+
+#[gpui::test]
+fn an_unknown_count_waits_for_the_schedule_with_a_skeleton(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    fake.edit_work(1, |d| d.card.media.episodes = None);
+    let (jobs, runner) = fixtures::held();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        runner,
+        LocalSnapshot::default(),
+        (1600.0, 3200.0),
+        listed(RKind::Anime, 1),
+    );
+    let run = |rig: &mut Rig<'_>| {
+        for job in std::mem::take(&mut *jobs.lock().unwrap()) {
+            job();
+        }
+        rig.draw();
+    };
+    run(&mut rig);
+    run(&mut rig);
+    // The lists do not count the episodes either.
+    let mut snapshot = lists();
+    snapshot.entries[0].media.episodes = None;
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    services.update(rig.cx, |s, cx| {
+        s.apply(Event::Remote(Arc::new(snapshot)), cx);
+    });
+    rig.click("work-tab-episodes");
+    assert!(rig.has("work-skeleton"), "the schedule is on its way");
+    run(&mut rig);
+    assert!(!rig.has("work-skeleton") && rig.has("work-group-0"));
+}
+
+#[gpui::test]
+fn a_schedule_that_fails_says_so_above_the_list(cx: &mut TestAppContext) {
+    let (mut rig, fake) = rig(cx, 1600.0, 3200.0, listed(RKind::Anime, 1));
+    fake.fail_next(tracker::Error::Transport("offline".into()));
+    rig.click("work-tab-episodes");
+    assert!(rig.has("work-failed-episodes") && rig.has("work-groups"));
+    rig.click("work-retry-episodes");
+    assert!(!rig.has("work-failed-episodes"));
+    assert_eq!(fake.count("episodes"), 2);
+    assert_eq!(rig.groups()[0].rows[8].state, RowState::NotAired);
+}

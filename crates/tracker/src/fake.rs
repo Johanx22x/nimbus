@@ -10,6 +10,9 @@
 //! records every write in [`FakeTracker::writes`]. Failures are scripted:
 //! [`FakeTracker::fail_next`] fails the next call, and
 //! [`FakeTracker::set_offline`] fails every call with a transport error.
+//!
+//! The work page's reads answer from what [`FakeTracker::put_work_page`]
+//! put in, paginated as a tracker would.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -20,9 +23,10 @@ use std::{
 use serde_json::json;
 
 use crate::{
-    AccessToken, Capabilities, EntryDetails, EntryId, EntryUpdate, Error, ListEntry, ListOp,
-    ListStatus, LoginFlow, Media, MediaKind, PlannedMutation, Progress, RemoteId, Title, Tracker,
-    UserId, Viewer, same_list_name, valid_list_name,
+    AccessToken, AdultContent, Capabilities, CharacterCredit, Credits, EntryDetails, EntryId,
+    EntryUpdate, EpisodeInfo, Error, ListEntry, ListOp, ListStatus, LoginFlow, Media, MediaKind,
+    PageRequest, PlannedMutation, Progress, RemoteId, ResultPage, StaffCredit, Title, Tracker,
+    UserId, Viewer, WorkFacts, same_list_name, valid_list_name,
 };
 
 /// A write the fake accepted, in order.
@@ -67,6 +71,46 @@ struct State {
     writes: Vec<FakeWrite>,
     calls: usize,
     next_entry: u64,
+    pages: BTreeMap<RemoteId, WorkPage>,
+}
+
+/// What the work page's reads answer for one work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkPage {
+    /// What [`Tracker::media_facts`] answers; while adult works are
+    /// excluded, it leaves out the related and recommended works not
+    /// marked as safe, as the real tracker does.
+    pub facts: WorkFacts,
+    /// Every character, in order; [`Tracker::characters`] pages them.
+    pub characters: Vec<CharacterCredit>,
+    /// Every member of the staff, in order.
+    pub staff: Vec<StaffCredit>,
+    /// What [`Tracker::episodes`] answers.
+    pub episodes: Vec<EpisodeInfo>,
+    /// The facts of an adult work are refused while adult works are
+    /// excluded.
+    pub adult: bool,
+}
+
+/// The page `at` of `all`.
+fn page_of<T: Clone>(all: &[T], at: PageRequest) -> Result<Credits<T>, Error> {
+    if at.page == 0 || at.per_page == 0 {
+        return Err(Error::Invalid("bad page"));
+    }
+    let per = usize::from(at.per_page);
+    let start = usize::try_from(at.page - 1)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(per);
+    let items: Vec<T> = all.iter().skip(start).take(per).cloned().collect();
+    Ok(Credits {
+        page: ResultPage {
+            has_next: start.saturating_add(per) < all.len(),
+            items,
+            page: at.page,
+            skipped: 0,
+        },
+        total: u32::try_from(all.len()).ok(),
+    })
 }
 
 /// The fake. Cheap to share behind an `Arc`.
@@ -163,6 +207,11 @@ impl FakeTracker {
     /// through, as when a session opens but its lists cannot be read.
     pub fn fail_lists(&self, error: Option<Error>) {
         self.lock().list_failure = error;
+    }
+
+    /// Sets what the work page's reads answer for `media`.
+    pub fn put_work_page(&self, media: RemoteId, page: WorkPage) {
+        self.lock().pages.insert(media, page);
     }
 
     /// While on, every call fails with [`Error::Transport`].
@@ -355,6 +404,61 @@ impl Tracker for FakeTracker {
         Ok(e.clone())
     }
 
+    fn media_facts(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        id: RemoteId,
+        adult: AdultContent,
+    ) -> Result<WorkFacts, Error> {
+        let s = self.call()?;
+        let page = s.pages.get(&id).ok_or(Error::NotFound)?;
+        if page.adult && adult == AdultContent::Exclude {
+            return Err(Error::AdultHidden);
+        }
+        let mut facts = page.facts.clone();
+        if adult == AdultContent::Exclude {
+            facts
+                .related
+                .retain(|r| r.card.media.is_adult == Some(false));
+            facts
+                .recommendations
+                .retain(|c| c.media.is_adult == Some(false));
+        }
+        Ok(facts)
+    }
+
+    fn characters(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        id: RemoteId,
+        page: PageRequest,
+    ) -> Result<Credits<CharacterCredit>, Error> {
+        let s = self.call()?;
+        page_of(&s.pages.get(&id).ok_or(Error::NotFound)?.characters, page)
+    }
+
+    fn staff(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        id: RemoteId,
+        page: PageRequest,
+    ) -> Result<Credits<StaffCredit>, Error> {
+        let s = self.call()?;
+        page_of(&s.pages.get(&id).ok_or(Error::NotFound)?.staff, page)
+    }
+
+    fn episodes(
+        &self,
+        _token: Option<&AccessToken>,
+        id: RemoteId,
+    ) -> Result<Vec<EpisodeInfo>, Error> {
+        let s = self.call()?;
+        Ok(s.pages.get(&id).ok_or(Error::NotFound)?.episodes.clone())
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             custom_lists: true,
@@ -460,6 +564,55 @@ mod tests {
 
     fn token() -> AccessToken {
         AccessToken::parse("fake-token-0123456789").unwrap()
+    }
+
+    #[test]
+    fn work_pages_are_paged_and_follow_the_adult_policy() {
+        use crate::{Person, StaffCredit};
+        let fake = FakeTracker::new(Viewer {
+            id: UserId(7),
+            name: "example-reader".into(),
+            display_adult: None,
+            title_language: None,
+        });
+        let person = |i: u64| StaffCredit {
+            person: Person {
+                id: i,
+                name: format!("Person {i}"),
+                native: None,
+                image: None,
+            },
+            role: None,
+        };
+        fake.put_work_page(
+            RemoteId(3),
+            WorkPage {
+                staff: (1..=5).map(person).collect(),
+                adult: true,
+                ..WorkPage::default()
+            },
+        );
+        let p = |page, per_page| PageRequest { page, per_page };
+        let first = fake
+            .staff(None, MediaKind::Anime, RemoteId(3), p(1, 2))
+            .unwrap();
+        assert_eq!(first.total, Some(5));
+        assert!(first.page.has_next);
+        assert_eq!(first.page.items[0].person.id, 1);
+        let last = fake
+            .staff(None, MediaKind::Anime, RemoteId(3), p(3, 2))
+            .unwrap();
+        assert_eq!(last.page.items.len(), 1);
+        assert!(!last.page.has_next);
+        assert_eq!(
+            fake.media_facts(None, MediaKind::Anime, RemoteId(3), AdultContent::Exclude),
+            Err(Error::AdultHidden)
+        );
+        assert!(
+            fake.media_facts(None, MediaKind::Anime, RemoteId(3), AdultContent::Include)
+                .is_ok()
+        );
+        assert_eq!(fake.episodes(None, RemoteId(4)), Err(Error::NotFound));
     }
 
     #[test]
