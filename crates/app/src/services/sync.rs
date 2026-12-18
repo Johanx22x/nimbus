@@ -301,6 +301,9 @@ impl ListAdd {
             hidden_from_status_lists: false,
             details: tracker::EntryDetails::default(),
             cover: self.cover.clone(),
+            // Cards and work pages carry no cover colour: the tracker's
+            // own entry brings it with the next pass.
+            cover_color: None,
             banner: self.banner.clone(),
         }
     }

@@ -77,16 +77,34 @@ from the package's `icons/` folder into `crates/app/assets/icons/`:
 
 - ISC (`2026 Lucide Icons and Contributors`): `house`, `library-big`,
   `settings`, `refresh-cw`, `pause`, `play`, `wifi-off`, `panel-right`,
-  `picture-in-picture-2`, `panel-left-close`, `panel-left-open`, `star`.
+  `picture-in-picture-2`, `panel-left-close`, `panel-left-open`, `star`,
+  `sliders-horizontal`.
 - ISC and MIT (also `2013-present Cole Bemis`, listed in the package's
   licence as derived from Feather): `compass`, `search`, `calendar`, `rss`,
   `download`, `check`, `x`, `chevron-up`, `chevron-down`, `circle-alert`
   (listed there as `alert-circle`), `log-in`, `chevron-left`,
-  `chevron-right`, `maximize`, `clock`.
+  `chevron-right`, `maximize`, `clock`, `minus`, `info`.
 
 `REUSE.toml` records each file's licence; the texts are in
 `LICENSES/ISC.txt` and `LICENSES/MIT.txt`. To add an icon, copy it from the
 same package version and add it to both lists.
+
+## Test-only libraries
+
+Dev-dependencies: built only for the test suite, never into the app, so
+the About section's licence list leaves them out
+(`crates/app/src/licences.rs` reads only the "Libraries" table).
+
+| Component | Licence | Use | Status |
+|---|---|---|---|
+| proptest | MIT OR Apache-2.0 | Property tests | in use (`parser`, `reader` tests) |
+| tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `reader`, `storage` tests) |
+| fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
+
+Some libraries in the "Libraries" table are also dev-dependencies of
+other crates: zip and rusqlite in the app's tests. The licences above
+were read from the `Cargo.toml` of proptest 1.12.0, tempfile 3.27.0 and
+fluent-syntax 0.12.0 on 2026-12-18.
 
 ## External programs
 

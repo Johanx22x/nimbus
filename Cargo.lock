@@ -208,6 +208,7 @@ dependencies = [
  "image",
  "jiff",
  "parser",
+ "pixels",
  "reader",
  "rusqlite",
  "rustix",
@@ -4290,6 +4291,10 @@ dependencies = [
  "fastrand",
  "futures-io",
 ]
+
+[[package]]
+name = "pixels"
+version = "0.0.0"
 
 [[package]]
 name = "pkg-config"

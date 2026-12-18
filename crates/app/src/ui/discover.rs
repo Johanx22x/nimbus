@@ -69,7 +69,8 @@ use crate::{
         convert, covers,
         discover::{
             self, Discover, Failure, Feed, FeedKey, FeedState, Filters, MAX_ITEMS,
-            MAX_SEARCH_CHARS, Request, seasons_at,
+            MAX_SEARCH_CHARS, Request, STATUSES, StudioPick, StudioRequest, StudioWorks,
+            seasons_at,
         },
         library::Item,
         sync::ListAdd,
@@ -77,6 +78,9 @@ use crate::{
     },
     theme::Theme,
 };
+
+#[path = "discover_filters.rs"]
+pub mod filters;
 
 /// Rows of skeleton cards shown while the first page loads.
 const SKELETON_ROWS: usize = 3;
@@ -86,9 +90,6 @@ const CARD_MIN: Pixels = px(160.0);
 
 /// Room above a row of cards for a card lifted under the pointer.
 const LIFT_ROOM: Pixels = px(6.0);
-
-/// The narrowest a filter gets, as the prototype's filter grid.
-const FILTER_MIN: Pixels = px(150.0);
 
 /// The space between filters, both ways.
 const FILTER_GAP: Pixels = px(12.0);
@@ -148,7 +149,13 @@ pub enum DiscoverLink {
     Genre(String),
     /// A tag, by the name the tracker sends.
     Tag(String),
+    /// A studio or another company behind the work: its works.
+    Studio(StudioPick),
 }
+
+/// The order a studio's works open in: the newest first, as a studio's
+/// page lists them.
+pub const STUDIO_SORT: DiscoverSort = DiscoverSort::Newest;
 
 /// Asks the root to show Discover on the `tab` tab narrowed by `link`
 /// alone: what a season, genre or tag of a work page opens.
@@ -202,15 +209,6 @@ const SORTS: [DiscoverSort; 5] = [
     DiscoverSort::Title(TitleOrder::Romaji),
 ];
 
-/// The release statuses offered, in the Status control's order.
-const STATUSES: [ReleaseStatus; 5] = [
-    ReleaseStatus::Releasing,
-    ReleaseStatus::Finished,
-    ReleaseStatus::NotYetReleased,
-    ReleaseStatus::Hiatus,
-    ReleaseStatus::Cancelled,
-];
-
 /// The seasons, in the Season control's order.
 const SEASON_NAMES: [Season; 4] = [Season::Winter, Season::Spring, Season::Summer, Season::Fall];
 
@@ -236,12 +234,13 @@ struct Controls {
     names: Entity<MultiSelect>,
     year: Entity<Select>,
     season: Entity<Select>,
-    format: Entity<Select>,
-    status: Entity<Select>,
+    format: Entity<MultiSelect>,
+    status: Entity<MultiSelect>,
     sort: Entity<Select>,
 }
 
 /// The Discover screen.
+#[allow(clippy::struct_excessive_bools)] // Separate states of the screen.
 pub struct DiscoverView {
     services: Entity<Services>,
     images: Entity<ImageCache>,
@@ -281,6 +280,19 @@ pub struct DiscoverView {
     /// The trending list Home reads too: each tab's trending view starts
     /// from it when it can (see [`Discover::seed`]).
     trending: Option<Entity<Trending>>,
+    /// The advanced panel is open; kept for the app session.
+    panel_open: bool,
+    /// The chips collapsed into one are shown, until a filter changes.
+    chips_open: bool,
+    /// The read of a studio's works under way.
+    studio_read: Option<(StudioRequest, Task<()>)>,
+    /// Collects a studio's works again once the tracker's wait is over.
+    studio_resume: Option<Task<()>>,
+    /// The focus of the controls that show their tooltip under them
+    /// while focused from the keyboard, by name.
+    hint_focus: HashMap<SharedString, gpui::FocusHandle>,
+    /// Where each slider's track was drawn, for a press on it.
+    tracks: Rc<std::cell::RefCell<HashMap<filters::Slider, Bounds<Pixels>>>>,
 }
 
 impl EventEmitter<Navigate> for DiscoverView {}
@@ -418,32 +430,20 @@ fn title_of(card: &MediaCard, language: tracker::TitleLanguage) -> String {
         .to_owned()
 }
 
-/// The filter bar's geometry across `width`: filters per row and rows.
-fn filter_grid(width: Pixels, controls: usize) -> (usize, usize) {
-    let fit = ((width + FILTER_GAP) / (FILTER_MIN + FILTER_GAP))
-        .floor()
-        .max(1.0);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let cols = (fit as usize).clamp(1, controls.max(1));
-    (cols, controls.div_ceil(cols))
-}
-
-/// The height of the header across a content box `width` wide, with
-/// `controls` filters: every part of it has a fixed height, so the grid
-/// below can be laid out without measuring it.
-fn header_height(width: Pixels, controls: usize, theme: &Theme) -> Pixels {
-    let (_, rows) = filter_grid(width, controls);
-    #[allow(clippy::cast_precision_loss)] // Two or three rows.
-    let rows = rows as f32;
-    let filters = (LABEL_H + LABEL_GAP + theme.layout.control) * rows + FILTER_GAP * (rows - 1.0);
-    theme.layout.page_top
-        + TITLE_H
-        + TITLE_GAP
-        + filters
-        + CAPTION_TOP
-        + theme.layout.chip
-        + CAPTION_BOTTOM
-        - LIFT_ROOM
+impl DiscoverView {
+    /// The height of the header laid out as `plan`: every part of it has
+    /// a fixed height, so the grid below can be laid out without
+    /// measuring it.
+    fn header_height(plan: &filters::HeaderPlan, theme: &Theme) -> Pixels {
+        theme.layout.page_top
+            + TITLE_H
+            + TITLE_GAP
+            + Self::filters_height(plan, theme)
+            + CAPTION_TOP
+            + theme.layout.chip
+            + CAPTION_BOTTOM
+            - LIFT_ROOM
+    }
 }
 
 /// What the row after the last cards says.
@@ -473,13 +473,13 @@ impl UniformListDecoration for Overlay {
         _scroll: Point<Pixels>,
         _item_height: Pixels,
         _count: usize,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         let (cb, header) = (self.cb, self.header);
         self.view
             .update(cx, |this, cx| {
-                let head = this.header(cb, cx);
+                let head = this.header(cb, window, cx);
                 div()
                     .size_full()
                     .relative()
@@ -551,6 +551,12 @@ impl DiscoverView {
             smooth,
             now,
             trending: None,
+            panel_open: false,
+            chips_open: false,
+            studio_read: None,
+            studio_resume: None,
+            hint_focus: HashMap::new(),
+            tracks: Rc::default(),
         };
         this.reindex(cx);
         this.follow_title_language(cx);
@@ -559,6 +565,7 @@ impl DiscoverView {
     }
 
     /// The filter bar's controls, each reporting to the screen.
+    #[allow(clippy::too_many_lines)] // One control after the other, and their events.
     fn controls(cx: &mut Context<Self>) -> Controls {
         let any = cx.t("discover-any");
         let select = |id: &'static str, cx: &mut Context<Self>| {
@@ -567,8 +574,6 @@ impl DiscoverView {
         };
         let year = select("discover-year", cx);
         let season = select("discover-season", cx);
-        let format = select("discover-format", cx);
-        let status = select("discover-status", cx);
         let sort = cx.new(|cx| {
             Select::new(
                 "discover-sort",
@@ -584,8 +589,27 @@ impl DiscoverView {
             filter: cx.t("discover-names-filter"),
             clear: cx.t("discover-names-clear"),
             no_match: cx.t("discover-names-none"),
+            excluded: cx.t("discover-names-not"),
+            legend: Some([
+                cx.t("discover-names-legend-in"),
+                cx.t("discover-names-legend-out"),
+                cx.t("discover-names-legend-clear"),
+            ]),
+            note: Some(cx.t("discover-names-tag-note")),
         };
-        let names = cx.new(|cx| MultiSelect::new("discover-names", Vec::new(), labels, cx));
+        let names =
+            cx.new(|cx| MultiSelect::new("discover-names", Vec::new(), labels, cx).cycling());
+        let list_labels = multi_select::Labels {
+            placeholder: any.clone(),
+            clear: cx.t("discover-names-clear"),
+            ..multi_select::Labels::default()
+        };
+        let checklist = |id: &'static str, cx: &mut Context<Self>| {
+            let labels = list_labels.clone();
+            cx.new(|cx| MultiSelect::new(id, Vec::new(), labels, cx).without_filter())
+        };
+        let format = checklist("discover-format", cx);
+        let status = checklist("discover-status", cx);
         let hint = cx.t("discover-search-hint");
         let search = cx.new(|cx| TextField::new(hint, MAX_SEARCH_CHARS, cx).search());
         for (select, pick) in [
@@ -594,8 +618,6 @@ impl DiscoverView {
                 Self::pick_year as fn(&mut Self, usize, &mut Context<Self>),
             ),
             (&season, Self::pick_season),
-            (&format, Self::pick_format),
-            (&status, Self::pick_status),
             (&sort, Self::pick_sort),
         ] {
             cx.subscribe(select, move |this, _, SelectEvent::Picked(ix), cx| {
@@ -606,12 +628,45 @@ impl DiscoverView {
         cx.subscribe(&names, |this, _, e: &MultiSelectEvent, cx| {
             this.update_filters(
                 |f| match e {
-                    MultiSelectEvent::Toggled { group: 0, name } => f.toggle_genre(name),
-                    MultiSelectEvent::Toggled { name, .. } => f.toggle_tag(name),
-                    MultiSelectEvent::Cleared => {
-                        f.genres.clear();
-                        f.tags.clear();
+                    MultiSelectEvent::Toggled { group: 0, name } => f.cycle_genre(name),
+                    MultiSelectEvent::Toggled { name, .. } => f.cycle_tag(name),
+                    MultiSelectEvent::Cleared => f.clear_names(),
+                },
+                cx,
+            );
+        })
+        .detach();
+        cx.subscribe(&format, |this, _, e: &MultiSelectEvent, cx| {
+            let tab = this.tab;
+            this.update_filters(
+                |f| match e {
+                    MultiSelectEvent::Toggled { name, .. } => {
+                        if let Some(x) = formats(tab)
+                            .iter()
+                            .find(|x| format_label(**x) == name.as_ref())
+                        {
+                            f.toggle_format(*x);
+                        }
                     }
+                    MultiSelectEvent::Cleared => f.formats.clear(),
+                },
+                cx,
+            );
+        })
+        .detach();
+        cx.subscribe(&status, |this, _, e: &MultiSelectEvent, cx| {
+            let tab = this.tab;
+            this.update_filters(
+                |f| match e {
+                    MultiSelectEvent::Toggled { name, .. } => {
+                        if let Some(x) = STATUSES
+                            .iter()
+                            .find(|x| status_label(**x, tab) == name.as_ref())
+                        {
+                            f.toggle_status(*x);
+                        }
+                    }
+                    MultiSelectEvent::Cleared => f.statuses.clear(),
                 },
                 cx,
             );
@@ -686,44 +741,19 @@ impl DiscoverView {
     }
 
     /// Drops every list, and the read under way, if the read tag or the
-    /// season changed; genres and tags no longer offered are unpicked.
-    /// Returns whether anything was dropped: the caller reads again.
+    /// season changed. Genres and tags no longer offered stay picked, as
+    /// chips not applied. Returns whether anything was dropped: the
+    /// caller reads again.
     fn sync_policy(&mut self, cx: &mut Context<Self>) -> bool {
         let tag = Self::tag_of(&self.services, cx);
         if !self.lists.reset_if_changed(tag, seasons_at((self.now)())) {
             return false;
         }
         self.read = None;
-        self.keep_names(cx);
         self.arm_season_timer(cx);
         self.sync_controls(cx);
         cx.notify();
         true
-    }
-
-    /// Unpicks the genres and tags not offered any more; returns whether
-    /// any was. A list of names not read yet checks nothing: the request
-    /// leaves out what it cannot vouch for.
-    fn keep_names(&mut self, cx: &App) -> bool {
-        let adult = Self::tag_of(&self.services, cx).adult;
-        let genres: Option<HashSet<String>> = self
-            .genres
-            .ready()
-            .map(|all| discover::shown_genres(all, adult).into_iter().collect());
-        let tags: Option<HashSet<String>> = self.tags.ready().map(|all| {
-            discover::shown_tags(all, adult)
-                .into_iter()
-                .map(|t| t.name)
-                .collect()
-        });
-        let mut dropped = false;
-        for f in self.filters.values_mut() {
-            dropped |= f.retain_names(
-                |g| genres.as_ref().is_none_or(|ok| ok.contains(g)),
-                |t| tags.as_ref().is_none_or(|ok| ok.contains(t)),
-            );
-        }
-        dropped
     }
 
     /// While the screen shows, wakes it when the season ends, so a season
@@ -906,6 +936,7 @@ impl DiscoverView {
         if self.filters() == *picked {
             return;
         }
+        self.chips_open = false;
         self.sync_controls(cx);
         if self.key() == *key {
             cx.notify();
@@ -963,6 +994,10 @@ impl DiscoverView {
             }
             DiscoverLink::Genre(name) => f.toggle_genre(name),
             DiscoverLink::Tag(name) => f.toggle_tag(name),
+            DiscoverLink::Studio(studio) => {
+                f.sort = STUDIO_SORT;
+                f.studio = Some(studio.clone());
+            }
         }
         self.filters.insert(tab, f);
         if self.tab == tab {
@@ -989,8 +1024,9 @@ impl DiscoverView {
         }
     }
 
-    /// Drops every filter of the tab shown, the order and the search
-    /// included.
+    /// Drops every filter of the tab shown, the search and the studio
+    /// included: what Clear all does. The order stays, unless it was the
+    /// best match of the search.
     pub fn clear_filters(&mut self, cx: &mut Context<Self>) {
         let (picked, key) = (self.filters(), self.key());
         self.controls.search.update(cx, TextField::clear);
@@ -998,7 +1034,17 @@ impl DiscoverView {
         for tab in MediaKind::ALL {
             self.filters.entry(tab).or_default().set_search("");
         }
-        self.filters.insert(self.tab, Filters::default());
+        let sort = match self.filters().sort {
+            DiscoverSort::Relevance => Filters::default().sort,
+            sort => sort,
+        };
+        self.filters.insert(
+            self.tab,
+            Filters {
+                sort,
+                ..Filters::default()
+            },
+        );
         self.changed(&picked, &key, cx);
     }
 
@@ -1035,18 +1081,6 @@ impl DiscoverView {
             },
             cx,
         );
-    }
-
-    fn pick_format(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let format = ix
-            .checked_sub(1)
-            .and_then(|i| formats(self.tab).get(i).copied());
-        self.update_filters(|f| f.format = format, cx);
-    }
-
-    fn pick_status(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let status = ix.checked_sub(1).and_then(|i| STATUSES.get(i).copied());
-        self.update_filters(|f| f.status = status, cx);
     }
 
     fn pick_sort(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1094,26 +1128,6 @@ impl DiscoverView {
             .season
             .and_then(|s| SEASON_NAMES.iter().position(|o| *o == s))
             .map_or(0, |i| i + 1);
-        let format_labels = with_any(
-            formats(tab)
-                .iter()
-                .map(|x| cx.t(format_label(*x)))
-                .collect(),
-        );
-        let format_ix = f
-            .format
-            .and_then(|x| formats(tab).iter().position(|o| *o == x))
-            .map_or(0, |i| i + 1);
-        let status_labels = with_any(
-            STATUSES
-                .iter()
-                .map(|s| cx.t(status_label(*s, tab)))
-                .collect(),
-        );
-        let status_ix = f
-            .status
-            .and_then(|s| STATUSES.iter().position(|o| *o == s))
-            .map_or(0, |i| i + 1);
         let sorts = self.sorts();
         let sort_labels = sorts.iter().map(|s| cx.t(sort_label(*s))).collect();
         let sort_ix = sorts
@@ -1123,8 +1137,6 @@ impl DiscoverView {
         for (select, labels, ix) in [
             (&c.year, year_labels, year_ix),
             (&c.season, season_labels, season_ix),
-            (&c.format, format_labels, format_ix),
-            (&c.status, status_labels, status_ix),
         ] {
             select.update(cx, |s, cx| {
                 s.set_options(labels, cx);
@@ -1137,6 +1149,28 @@ impl DiscoverView {
         });
         let groups = self.name_groups(&f, cx);
         c.names.update(cx, |s, cx| s.set_groups(groups, cx));
+        // The checklists hand back the label key of the option pressed.
+        let check = |keys: Vec<&'static str>, chosen: Vec<&'static str>, cx: &App| {
+            vec![multi_select::Group {
+                title: SharedString::default(),
+                labels: keys.iter().map(|k| cx.t(k)).collect(),
+                options: keys.into_iter().map(SharedString::from).collect(),
+                chosen: chosen.into_iter().map(SharedString::from).collect(),
+                excluded: HashSet::new(),
+            }]
+        };
+        let format = check(
+            formats(tab).iter().map(|x| format_label(*x)).collect(),
+            f.formats.iter().map(|x| format_label(*x)).collect(),
+            cx,
+        );
+        let status = check(
+            STATUSES.iter().map(|x| status_label(*x, tab)).collect(),
+            f.statuses.iter().map(|x| status_label(*x, tab)).collect(),
+            cx,
+        );
+        c.format.update(cx, |s, cx| s.set_groups(format, cx));
+        c.status.update(cx, |s, cx| s.set_groups(status, cx));
     }
 
     /// The groups of the Genres and tags control.
@@ -1160,18 +1194,21 @@ impl DiscoverView {
                 labels: genres.iter().map(|g| g.label.clone().into()).collect(),
                 options: genres.iter().map(|g| g.name.clone().into()).collect(),
                 chosen: chosen(&f.genres),
+                excluded: chosen(&f.genres_out),
             },
             multi_select::Group {
                 title: cx.t("discover-names-tags"),
                 labels: tags.iter().map(|t| t.label.clone().into()).collect(),
                 options: tags.into_iter().map(|t| t.name.into()).collect(),
                 chosen: chosen(&f.tags),
+                excluded: chosen(&f.tags_out),
             },
         ]
     }
 
     /// Drops the read under way, if any: its list reads afresh when it
-    /// shows again.
+    /// shows again. A studio's works go on being collected: they depend
+    /// on the studio alone, not on the list shown.
     fn drop_read(&mut self) {
         if let Some((key, _task)) = self.read.take() {
             self.lists.abandon(&key);
@@ -1183,7 +1220,13 @@ impl DiscoverView {
     fn shown_changed(&mut self, cx: &mut Context<Self>) {
         // The header goes back to the top with the grid: a Genres and tags
         // menu left open moves with it.
-        self.controls.names.update(cx, |m, _| m.follow_moves());
+        for menu in [
+            &self.controls.names,
+            &self.controls.format,
+            &self.controls.status,
+        ] {
+            menu.update(cx, |m, _| m.follow_moves());
+        }
         self.grid.scroll_to_item(0, gpui::ScrollStrategy::Top);
         if self.read.as_ref().is_some_and(|(k, _)| *k != self.key()) {
             self.drop_read();
@@ -1204,11 +1247,26 @@ impl DiscoverView {
             return;
         }
         let key = self.key();
-        if self.read.is_none()
+        // A genre or tag picked before its list came is not vouched for:
+        // sent, it could be one the account does not allow; left out, the
+        // list would look narrowed and not be. The list waits for it.
+        if !self.waits_for_names()
+            && self.read.is_none()
             && !self.start_from_trending(&key, cx)
             && let Some(r) = self.lists.open(&key)
         {
             self.run(r, cx);
+        }
+        if let Some(studio) = &key.filters.studio
+            && self.studio_read.is_none()
+            && let Some(r) = self.lists.studio_request(studio.id)
+        {
+            self.run_studio(r, cx);
+        }
+        // A studio's list read to the end of its works goes on with the
+        // ones that came since.
+        if self.read.is_none() && self.feed().is_some_and(Feed::goes_on) {
+            self.load_more(cx);
         }
         if self.genres == Vocab::Unread {
             self.read_vocab(Which::Genres, cx);
@@ -1216,6 +1274,20 @@ impl DiscoverView {
         if self.tags == Vocab::Unread {
             self.read_vocab(Which::Tags, cx);
         }
+    }
+
+    /// Whether the list shown waits for the genres or tags to vouch for
+    /// a name picked: not once they failed to come, when the name shows
+    /// as not applied.
+    pub(crate) fn waits_for_names(&self) -> bool {
+        self.genres != Vocab::Failed
+            && self.tags != Vocab::Failed
+            && self.lists.waits_for_names(&self.filters())
+    }
+
+    /// Whether the genres or the tags could not be read.
+    pub(crate) fn names_failed(&self) -> bool {
+        self.genres == Vocab::Failed || self.tags == Vocab::Failed
     }
 
     /// Reads the next page of the list shown, if it has one.
@@ -1287,6 +1359,78 @@ impl DiscoverView {
             });
         });
         self.read = Some((task_key, task));
+    }
+
+    /// Reads a page of a studio's works; the answer reads the next, and
+    /// the list once enough are in.
+    fn run_studio(&mut self, r: StudioRequest, cx: &mut Context<Self>) {
+        let Some(catalog) = self.services.read(cx).catalog().cloned() else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        let reader = Arc::clone(&catalog);
+        catalog.run(Box::new(move || {
+            let _ = tx.send_blocking(reader.studio_media(r.studio, r.page).0);
+        }));
+        let task = cx.spawn(async move |this, cx| {
+            let answer = rx.recv().await.unwrap_or_else(|_| {
+                Err(tracker::Error::Transport(
+                    "the read ended without an answer".into(),
+                ))
+            });
+            let _ = this.update(cx, |this, cx| {
+                if this.studio_read.as_ref().is_some_and(|(q, _)| *q == r) {
+                    this.studio_read = None;
+                }
+                if this.lists.finish_studio(r.studio, r.generation, answer) {
+                    this.arm_studio_resume(r.studio, cx);
+                    this.ensure(cx);
+                    cx.notify();
+                }
+            });
+        });
+        self.studio_read = Some((r, task));
+    }
+
+    /// After the tracker asked to wait, collects `studio`'s works again
+    /// once the wait is over.
+    fn arm_studio_resume(&mut self, studio: tracker::StudioId, cx: &mut Context<Self>) {
+        let Some(wait) = self.lists.studio(studio).and_then(StudioWorks::resume_in) else {
+            return;
+        };
+        self.studio_resume = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.studio_resume = None;
+                if this.lists.resume_studio(studio) {
+                    this.ensure(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Collects the shown studio's works again after a failure, from the
+    /// page that failed: the caption's Retry.
+    pub fn retry_studio(&mut self, cx: &mut Context<Self>) {
+        let Some(studio) = self.filters().studio.map(|s| s.id) else {
+            return;
+        };
+        self.studio_resume = None;
+        if self.lists.resume_studio(studio) {
+            self.ensure(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the shown studio's works stopped coming on a failure that
+    /// waits for a retry.
+    pub(crate) fn studio_failed(&self) -> bool {
+        self.filters().studio.is_some_and(|s| {
+            self.lists
+                .studio(s.id)
+                .is_some_and(|w| w.failure().is_some() && w.resume_in().is_none())
+        })
     }
 
     /// Reads the genres or the tags, once; a failure reads again after a
@@ -1366,7 +1510,6 @@ impl DiscoverView {
                     }
                 }
                 // A name not sent until now makes the list shown another.
-                self.keep_names(cx);
                 self.sync_controls(cx);
                 if self.key() != before {
                     self.shown_changed(cx);
@@ -1379,6 +1522,8 @@ impl DiscoverView {
                     Which::Genres => self.genres = Vocab::Failed,
                     Which::Tags => self.tags = Vocab::Failed,
                 }
+                // A list that waited for the names is read without them.
+                self.ensure(cx);
                 let failures = self.vocab_failures.entry(name).or_default();
                 let wait = VOCABULARY_RETRY
                     .saturating_mul(1 << (*failures).min(6))
@@ -1410,11 +1555,22 @@ impl DiscoverView {
     }
 
     /// The caption: what the list is, by its order and its filters.
+    #[allow(clippy::too_many_lines)] // One part per filter, in the bar's order.
     fn caption(&self, cx: &App) -> SharedString {
         // What is sent, not what was picked: a name not vouched for yet
         // narrows nothing, so it is not said either.
         let f = self.key().filters;
         let mut parts: Vec<SharedString> = Vec::new();
+        let arg = |id: &str, value: String| {
+            let mut args = FluentArgs::new();
+            args.set("value", value);
+            cx.t_args(id, &args)
+        };
+        if let Some(studio) = &f.studio {
+            let mut args = FluentArgs::new();
+            args.set("name", studio.name.clone());
+            parts.push(cx.t_args("discover-caption-studio", &args));
+        }
         parts.push(match (&f.search, f.sort) {
             (Some(text), DiscoverSort::Relevance) => {
                 let mut args = FluentArgs::new();
@@ -1456,6 +1612,28 @@ impl DiscoverView {
                     .map_or(n.as_str(), |t| &t.label)
             }))
             .collect();
+        let out: Vec<String> = f
+            .genres_out
+            .iter()
+            .map(|n| {
+                genres
+                    .iter()
+                    .find(|g| g.name == *n)
+                    .map_or(n.as_str(), |g| &g.label)
+            })
+            .chain(f.tags_out.iter().map(|n| {
+                tags.iter()
+                    .find(|t| t.name == *n)
+                    .map_or(n.as_str(), |t| &t.label)
+            }))
+            .map(|n| {
+                let mut args = FluentArgs::new();
+                args.set("name", n.to_owned());
+                cx.t_args("discover-caption-not", &args).to_string()
+            })
+            .collect();
+        let mut names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+        names.extend(out);
         if !names.is_empty() {
             parts.push(names.join(", ").into());
         }
@@ -1466,8 +1644,57 @@ impl DiscoverView {
             (None, Some(year)) => parts.push(year.to_string().into()),
             (_, None) => {}
         }
-        parts.extend(f.format.map(|x| cx.t(format_label(x))));
-        parts.extend(f.status.map(|s| cx.t(status_label(s, self.tab))));
+        let join = |v: Vec<SharedString>| -> Option<SharedString> {
+            (!v.is_empty()).then(|| {
+                v.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    .into()
+            })
+        };
+        parts.extend(join(
+            f.formats.iter().map(|x| cx.t(format_label(*x))).collect(),
+        ));
+        parts.extend(join(
+            f.statuses
+                .iter()
+                .map(|s| cx.t(status_label(*s, self.tab)))
+                .collect(),
+        ));
+        let a = &f.advanced;
+        if let Some(c) = a.country {
+            parts.push(arg(
+                "discover-caption-country",
+                cx.t(filters::country_label(c)).to_string(),
+            ));
+        }
+        if let Some(sources) = join(
+            a.sources
+                .iter()
+                .map(|s| cx.t(super::work_details::source_label(*s)))
+                .collect(),
+        ) {
+            parts.push(arg("discover-caption-adapted", sources.to_string()));
+        }
+        parts.extend(self.range_parts(&f, cx));
+        let presence = if self.lists.tag().viewer.is_some() {
+            a.presence
+        } else {
+            discover::Presence::Any
+        };
+        match presence {
+            discover::Presence::Any => {}
+            discover::Presence::Hide => parts.push(cx.t("discover-caption-hide-listed")),
+            discover::Presence::Only => parts.push(cx.t("discover-caption-only-listed")),
+        }
+        if self.studio_failed() {
+            parts.push(cx.t("discover-caption-studio-failed"));
+        } else if let Some(studio) = &f.studio
+            && self.lists.studio(studio.id).is_none_or(|w| !w.complete())
+        {
+            parts.push(cx.t("discover-caption-studio-loading"));
+        }
         if parts.len() == 1 {
             parts.push(cx.t("discover-caption-source"));
         }
@@ -1495,82 +1722,15 @@ impl DiscoverView {
             .into_any_element()
     }
 
-    /// The filters, as many to a row as fit, every row as wide as the box.
-    fn filter_bar(&self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::get(cx).clone();
-        let c = &self.controls;
-        let mut cells = vec![
-            Self::labelled(
-                cx.t("discover-search"),
-                div()
-                    .debug_selector(|| "discover-search".into())
-                    .child(c.search.clone())
-                    .into_any_element(),
-                &theme,
-            ),
-            Self::labelled(
-                cx.t("discover-names"),
-                c.names.clone().into_any_element(),
-                &theme,
-            ),
-            Self::labelled(
-                cx.t("discover-year"),
-                c.year.clone().into_any_element(),
-                &theme,
-            ),
-        ];
-        if self.tab == MediaKind::Anime {
-            cells.push(Self::labelled(
-                cx.t("discover-season"),
-                c.season.clone().into_any_element(),
-                &theme,
-            ));
-        }
-        cells.push(Self::labelled(
-            cx.t("discover-format"),
-            c.format.clone().into_any_element(),
-            &theme,
-        ));
-        cells.push(Self::labelled(
-            cx.t("discover-status"),
-            c.status.clone().into_any_element(),
-            &theme,
-        ));
-        let (cols, _) = filter_grid(width, cells.len());
-        #[allow(clippy::cast_precision_loss)] // At most six.
-        let cell = ((width - FILTER_GAP * (cols as f32 - 1.0)) / cols as f32).max(px(0.0));
-        let mut rows = Vec::new();
-        let mut cells = cells.into_iter().peekable();
-        while cells.peek().is_some() {
-            let row: Vec<_> = cells
-                .by_ref()
-                .take(cols)
-                .map(|el| div().w(cell).flex_none().child(el))
-                .collect();
-            rows.push(div().flex().gap(FILTER_GAP).children(row));
-        }
-        div()
-            .debug_selector(|| "discover-filters".into())
-            .flex()
-            .flex_col()
-            .gap(FILTER_GAP)
-            .children(rows)
-            .into_any_element()
-    }
-
-    /// The control count of the tab shown.
-    fn control_count(&self) -> usize {
-        if self.tab == MediaKind::Anime { 6 } else { 5 }
-    }
-
     /// The header: title and media switch, the filters, and the caption
     /// with the sort, inside the content box.
-    fn header(&mut self, cb: ContentBox, cx: &mut Context<Self>) -> AnyElement {
+    fn header(&mut self, cb: ContentBox, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let tab_pick = cx.entity().downgrade();
-        let filters = self.filter_bar(cb.width, cx);
+        let plan = self.header_plan(cb.width, window, cx);
+        let height = Self::header_height(&plan, &theme);
+        let filters = self.filter_area(&plan, cb.width, window, cx);
         let caption = self.caption(cx);
-        let height = header_height(cb.width, self.control_count(), &theme);
         let head = div()
             .debug_selector(|| "discover-header".into())
             .h(height)
@@ -1608,6 +1768,9 @@ impl DiscoverView {
                             .text_color(theme.colors.text_muted)
                             .child(caption),
                     )
+                    .when(self.studio_failed(), |row| {
+                        row.child(Self::studio_retry(cx))
+                    })
                     .child(
                         div()
                             .flex()
@@ -1924,9 +2087,10 @@ impl DiscoverView {
         &mut self,
         cb: ContentBox,
         state: AnyElement,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let header = self.header(cb, cx);
+        let header = self.header(cb, window, cx);
         div()
             .size_full()
             .overflow_hidden()
@@ -1949,7 +2113,7 @@ impl DiscoverView {
         let row_h = CoverCard::height(card_w, true, &theme) + theme.layout.grid_gap_y;
         if self.services.read(cx).catalog().is_none() {
             let panel = Self::failure_panel(Failure::Unavailable, false, cx);
-            return self.with_state(cb, panel, cx);
+            return self.with_state(cb, panel, window, cx);
         }
         let state = self.feed().map_or(FeedState::Loading, Feed::state);
         let hidden = self.feed().is_some_and(|f| f.hidden() > 0);
@@ -1971,7 +2135,7 @@ impl DiscoverView {
                     .flex_col()
                     .children(rows);
                 let skeletons = pulsing(skeletons, "discover-pulse", cx);
-                return self.with_state(cb, skeletons, cx);
+                return self.with_state(cb, skeletons, window, cx);
             }
             FeedState::Empty => {
                 // Works were read, and all of them were left out, or there
@@ -1988,11 +2152,11 @@ impl DiscoverView {
                     Vec::new()
                 };
                 let panel = Self::panel(id, Icon::Search, title, hint, actions, cx);
-                return self.with_state(cb, panel, cx);
+                return self.with_state(cb, panel, window, cx);
             }
             FeedState::Failed(f) => {
                 let panel = Self::failure_panel(f, narrowed, cx);
-                return self.with_state(cb, panel, cx);
+                return self.with_state(cb, panel, window, cx);
             }
             FeedState::Ready => {}
         }
@@ -2015,11 +2179,11 @@ impl DiscoverView {
                 Vec::new(),
                 cx,
             );
-            return self.with_state(cb, panel, cx);
+            return self.with_state(cb, panel, window, cx);
         }
         let card_rows = grid.rows(shown.len());
         let (cols, len) = (grid.cols, shown.len());
-        let header_h = header_height(cb.width, self.control_count(), &theme);
+        let header_h = Self::header_height(&self.header_plan(cb.width, window, cx), &theme);
         let ranked = ranks(self.key().filters.sort);
         self.focus.follow(cols, &self.grid, window);
         let overlay = Overlay {
@@ -2176,7 +2340,7 @@ mod tests {
         },
     };
 
-    // 2026-12-18T12:00:00Z: Winter 2027 by the tracker's calendar.
+    // 2026-12-18T12:00:00Z: Fall 2026, by calendar quarter.
     const DEC_2026: u64 = 1_797_595_200;
 
     struct Fixture {
@@ -2465,7 +2629,7 @@ mod tests {
                 |f| {
                     f.sort = DiscoverSort::Popularity;
                     f.season = Some(Season::Spring);
-                    f.status = Some(tracker::ReleaseStatus::NotYetReleased);
+                    f.statuses = vec![tracker::ReleaseStatus::NotYetReleased];
                 },
                 cx,
             );
@@ -2574,28 +2738,40 @@ mod tests {
         click(cx, "discover-year");
         click(cx, "discover-year-option-2");
         click(cx, "discover-format");
-        click(cx, "discover-format-option-3");
+        click(cx, "discover-format-option-0-2");
         click(cx, "discover-status");
-        click(cx, "discover-status-option-1");
+        click(cx, "discover-status-option-0-0");
+        // A checklist stays open for more picks; its trigger closes it.
+        click(cx, "discover-status");
         click(cx, "discover-sort");
         click(cx, "discover-sort-option-2");
         settle(cx);
         let last = f.fake.browses().pop().unwrap();
-        assert_eq!(last.filters.year, Some(2027));
-        assert_eq!(last.filters.format, Some(MediaFormat::Movie));
-        assert_eq!(last.filters.status, Some(tracker::ReleaseStatus::Releasing));
+        assert_eq!(last.filters.year, Some(2026));
+        assert_eq!(last.filters.formats, [MediaFormat::Movie]);
+        assert_eq!(last.filters.statuses, [tracker::ReleaseStatus::Releasing]);
         assert_eq!(last.filters.sort, Some(DiscoverSort::Score));
         view.read_with(cx, |v, cx| {
-            assert_eq!(v.caption(cx), "Top rated · 2027 · Movie · Airing");
+            assert_eq!(v.caption(cx), "Top rated · 2026 · Movie · Airing");
         });
         assert!(cx.debug_bounds("discover-empty").is_some(), "no movie airs");
         assert!(
             cx.debug_bounds("discover-filters").is_some(),
             "the filters stay"
         );
+        // Clearing takes every filter away but keeps the order picked.
         click(cx, "discover-clear-filters");
-        view.read_with(cx, |v, _| assert_eq!(v.filters(), Filters::default()));
-        assert_eq!(ids(&view, cx), [1, 2], "from memory");
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.filters(),
+                Filters {
+                    sort: DiscoverSort::Score,
+                    ..Filters::default()
+                }
+            );
+        });
+        settle(cx);
+        assert_eq!(ids(&view, cx), [1, 2]);
     }
 
     /// What a select draws: its chosen option, or "Any".
@@ -2644,7 +2820,7 @@ mod tests {
             (4, "2026", "Trending now · Fall 2026"),
             (3, "2026", "Trending now · Summer 2026"),
             (2, "2026", "Trending now · Spring 2026"),
-            (1, "2027", "Trending now · Winter 2027"),
+            (1, "2026", "Trending now · Winter 2026"),
         ] {
             // From no year each time: "Any" also drops the season.
             pick(cx, "discover-year", 0);
@@ -2652,16 +2828,16 @@ mod tests {
             pick(cx, "discover-season", ix);
             check(cx, year, caption);
         }
-        // Changing the year keeps the season: options run 2028, 2027,
-        // 2026...
+        // Changing the year keeps the season: options run 2027, 2026,
+        // 2025...
         pick(cx, "discover-year", 3);
-        check(cx, "2026", "Trending now · Winter 2026");
+        check(cx, "2025", "Trending now · Winter 2025");
         // Another season keeps the year picked.
         pick(cx, "discover-season", 4);
-        check(cx, "2026", "Trending now · Fall 2026");
+        check(cx, "2025", "Trending now · Fall 2025");
         // No season keeps the year alone.
         pick(cx, "discover-season", 0);
-        check(cx, "2026", "Trending now · 2026");
+        check(cx, "2025", "Trending now · 2025");
         // A season, then "Any" year: both go.
         pick(cx, "discover-season", 4);
         pick(cx, "discover-year", 0);
@@ -2681,8 +2857,8 @@ mod tests {
         assert!(cx.debug_bounds("discover-season").is_none());
         pick(cx, "discover-year", 2);
         view.read_with(cx, |v, cx| {
-            assert_eq!(v.filters().year, Some(2027));
-            assert_eq!(v.caption(cx), "Trending now · 2027");
+            assert_eq!(v.filters().year, Some(2026));
+            assert_eq!(v.caption(cx), "Trending now · 2026");
         });
         // Back on anime, from memory: the season and its year as left.
         let reads = f.fake.count("browse");
@@ -3076,9 +3252,7 @@ mod tests {
             );
         }
         // Past the header, which scrolls away, the first card shows.
-        let theme = cx.update(|_, cx| Theme::get(cx).clone());
-        let cb = ContentBox::new(area.1 - area.0, px(880.0), &theme);
-        let header = header_height(cb.width, 6, &theme);
+        let header = cx.debug_bounds("discover-header").unwrap().size.height;
         discover.update(cx, |v, _| {
             v.grid
                 .0
@@ -3283,7 +3457,8 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_genre_no_longer_offered_is_unpicked(cx: &mut TestAppContext) {
+    fn a_genre_no_longer_offered_stays_picked_as_not_applied(cx: &mut TestAppContext) {
+        use filters::ChipLook;
         let f = fixture(Some(session(Some(true))), cx);
         anime(&f, 1..=1);
         f.fake.set_genres(&[("Drama", false), ("Adult only", true)]);
@@ -3307,15 +3482,44 @@ mod tests {
             "the account allows it"
         );
         assert_eq!(last.filters.tags, ["Adult tag"]);
+        let looks = |view: &Entity<DiscoverView>, cx: &mut TestAppContext| {
+            view.read_with(cx, |v, cx| {
+                v.chips(cx)
+                    .into_iter()
+                    .map(|c| (c.label.to_string(), c.look, c.not_applied()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(
+            looks(&view, cx)
+                .iter()
+                .all(|(_, l, why)| *l == ChipLook::In && why.is_none()),
+            "{:?}",
+            looks(&view, cx)
+        );
         f.shared.set(None);
         status_changed(&f, cx);
+        // Still picked, never silently dropped: shown as not applied, with
+        // the reason, while the list leaves them out.
         view.read_with(cx, |v, _| {
-            assert_eq!(v.filters().genres, ["Drama"]);
-            assert_eq!(v.filters().tags, Vec::<String>::new());
+            assert_eq!(v.filters().genres, ["Adult only", "Drama"]);
+            assert_eq!(v.filters().tags, ["Adult tag"]);
         });
+        let refused = Some("discover-chip-not-applied");
+        assert_eq!(
+            looks(&view, cx),
+            [
+                ("Adult only".to_owned(), ChipLook::NotApplied, refused),
+                ("Drama".to_owned(), ChipLook::In, None),
+                ("Adult tag".to_owned(), ChipLook::NotApplied, refused),
+            ]
+        );
         let last = f.fake.browses().pop().unwrap();
         assert_eq!(last.filters.genres, ["Drama"]);
         assert_eq!(last.filters.tags, Vec::<String>::new());
+        // The tooltip says why, in every language.
+        let why = cx.update(|cx| cx.t("discover-chip-not-applied").to_string());
+        assert!(why.contains("content settings"), "{why}");
     }
 
     #[gpui::test]
@@ -3346,8 +3550,8 @@ mod tests {
     fn the_seasonal_list_moves_on_when_the_season_ends(cx: &mut TestAppContext) {
         let f = fixture(None, cx);
         anime(&f, 1..=1);
-        // 2027-02-28T23:59:00Z, a minute before Spring 2027.
-        let now = Rc::new(Cell::new(1_803_859_140));
+        // 2027-03-31T23:59:00Z, a minute before Spring 2027.
+        let now = Rc::new(Cell::new(1_806_537_540));
         let clock = now.clone();
         let view = cx.new(|cx| build_at(&f, clock, cx));
         view.update(cx, |v, cx| {
@@ -3356,7 +3560,7 @@ mod tests {
         show(&view, cx);
         let year = |f: &Fixture| f.fake.browses().pop().unwrap().filters.year;
         assert_eq!(year(&f), Some(2026));
-        now.set(1_803_859_200);
+        now.set(1_806_537_600);
         cx.executor().advance_clock(Duration::from_secs(60));
         cx.run_until_parked();
         assert_eq!(year(&f), Some(2027), "this spring, once it began");
@@ -3400,7 +3604,7 @@ mod tests {
         click(cx, "discover-names");
         assert!(cx.debug_bounds("discover-names-option-0-0").is_some());
         click(cx, "discover-format");
-        click(cx, "discover-format-option-3");
+        click(cx, "discover-format-option-0-2");
         cx.executor().advance_clock(DEBOUNCE);
         cx.run_until_parked();
         assert!(cx.debug_bounds("discover-card-1").is_none(), "redrawn");
@@ -3601,7 +3805,7 @@ mod tests {
         let year = cx.debug_bounds("discover-year").unwrap();
         let status = cx.debug_bounds("discover-status").unwrap();
         assert!(status.top() > year.top(), "wrapped");
-        assert!(year.size.width >= FILTER_MIN, "{year:?}");
+        assert!(year.size.width >= filters::BAR_UNIT_MIN, "{year:?}");
         // Manga has one control fewer and still fits.
         view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
         settle_in(cx);
@@ -3616,7 +3820,8 @@ mod tests {
         let (view, side, cx) = beside_sidebar(&f, 1280.0, 700.0, cx);
         let theme = cx.update(|_, cx| Theme::get(cx).clone());
         let cb = ContentBox::new(px(1280.0) - side, px(1280.0), &theme);
-        let header = header_height(cb.width, 6, &theme);
+        let plan = cx.update(|window, cx| view.read(cx).header_plan(cb.width, window, cx));
+        let header = DiscoverView::header_height(&plan, &theme);
         let search = cx.debug_bounds("discover-search").unwrap();
         let status = cx.debug_bounds("discover-status").unwrap();
         assert!(
@@ -3746,13 +3951,53 @@ mod tests {
         });
         show(&view, cx);
         settle(cx);
-        // The tags arrived: the list shown is the narrowed one.
-        let last = f.fake.browses().pop().unwrap();
-        assert_eq!(last.filters.tags, ["Time Skip"]);
+        // The list waited for the tags: it was never read without the tag,
+        // looking narrowed when it was not.
+        let sent: Vec<_> = f
+            .fake
+            .browses()
+            .into_iter()
+            .map(|b| b.filters.tags)
+            .collect();
+        assert_eq!(sent, [["Time Skip".to_owned()]]);
         assert_eq!(ids(&view, cx), [2]);
         view.read_with(cx, |v, cx| {
             assert_eq!(v.caption(cx), "Trending now · Time Skip");
         });
+    }
+
+    #[gpui::test]
+    fn a_name_waits_for_its_list_and_shows_not_applied_if_it_fails(cx: &mut TestAppContext) {
+        use filters::ChipLook;
+        let f = fixture(None, cx);
+        anime(&f, 1..=3);
+        f.fake.set_genres(&[("Drama", false)]);
+        f.fake.fail_genres(1);
+        let view = headless(&f, cx);
+        view.update(cx, |v, cx| {
+            v.update_filters(|f| f.toggle_genre("Drama"), cx);
+        });
+        view.read_with(cx, |v, _| assert!(v.waits_for_names()));
+        show(&view, cx);
+        settle(cx);
+        // The genres could not be read: rather than wait for ever, the list
+        // is read without the genre, and its chip says it is not applied.
+        view.read_with(cx, |v, cx| {
+            assert!(!v.waits_for_names());
+            let chips = v.chips(cx);
+            assert_eq!(chips[0].look, ChipLook::NotRead);
+            assert_eq!(chips[0].not_applied(), Some("discover-chip-not-read"));
+            assert_eq!(v.filters().genres, ["Drama"], "still picked");
+        });
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(last.filters.genres, Vec::<String>::new());
+        // Once they come, the list is read with it.
+        cx.executor().advance_clock(VOCABULARY_RETRY);
+        cx.run_until_parked();
+        settle(cx);
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(last.filters.genres, ["Drama"]);
+        view.read_with(cx, |v, cx| assert_eq!(v.chips(cx)[0].look, ChipLook::In));
     }
 
     #[gpui::test]
@@ -3773,7 +4018,7 @@ mod tests {
             v.set_sort(DiscoverSort::Score, cx);
             v.update_filters(|f| f.year = Some(2026), cx);
             v.set_tab(MediaKind::Manga, cx);
-            v.update_filters(|f| f.status = Some(ReleaseStatus::Finished), cx);
+            v.update_filters(|f| f.statuses = vec![ReleaseStatus::Finished], cx);
             v.set_tab(MediaKind::Anime, cx);
         });
         view.read_with(cx, |v, cx| {
@@ -3801,7 +4046,7 @@ mod tests {
         cx.run_until_parked();
         view.update(cx, |v, cx| {
             v.set_search("kite", cx);
-            v.update_filters(|f| f.status = Some(ReleaseStatus::Finished), cx);
+            v.update_filters(|f| f.statuses = vec![ReleaseStatus::Finished], cx);
             v.set_tab(MediaKind::Manga, cx);
             v.update_filters(|f| f.year = Some(2001), cx);
         });
@@ -4028,5 +4273,12 @@ mod tests {
             rows[0].update.status,
             Some(domain::tracker::ListStatus::Planning)
         );
+    }
+
+    /// The filter bar, the advanced panel and the chips.
+    mod filter_tests {
+        use super::*;
+
+        include!("discover_filters_tests.rs");
     }
 }

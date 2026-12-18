@@ -684,20 +684,21 @@ fn list_entries_carry_the_works_art_and_bad_art_is_dropped() {
             // Valid: the largest size wins.
             with_art(
                 1,
-                json!({ "extraLarge": ok, "large": format!("https://{host}/cover/1-small.jpg") }),
+                json!({ "extraLarge": ok, "large": format!("https://{host}/cover/1-small.jpg"),
+                        "color": "#e4a15d" }),
                 json!(format!("https://{host}/banner/1.jpg")),
             ),
             // The largest is off the allowlist: the next size is used.
             with_art(
                 2,
                 json!({ "extraLarge": "https://elsewhere.example.test/2.jpg",
-                        "large": format!("https://{host}/cover/2.jpg") }),
+                        "large": format!("https://{host}/cover/2.jpg"), "color": "e4a15d" }),
                 json!("http://elsewhere.example.test/banner.jpg"),
             ),
             // Invalid in every way, and of the wrong shape.
             with_art(
                 3,
-                json!({ "extraLarge": "javascript:alert(1)", "large": 7 }),
+                json!({ "extraLarge": "javascript:alert(1)", "large": 7, "color": 7 }),
                 json!({ "not": "a string" }),
             ),
             with_art(4, json!("not an object"), json!(null)),
@@ -714,12 +715,15 @@ fn list_entries_carry_the_works_art_and_bad_art_is_dropped() {
     assert_eq!(list[0].banner, url(&format!("https://{host}/banner/1.jpg")));
     assert_eq!(list[1].cover, url(&format!("https://{host}/cover/2.jpg")));
     assert_eq!(list[1].banner, None);
+    assert_eq!(list[0].cover_color, Some(crate::Rgb(0xe4, 0xa1, 0x5d)));
+    assert_eq!(list[1].cover_color, None, "not a #rrggbb colour");
     for e in &list[2..] {
         assert_eq!((&e.cover, &e.banner), (&None, &None), "{:?}", e.media.id);
+        assert_eq!(e.cover_color, None);
     }
     let query = sent(&server, 0)["query"].as_str().unwrap().to_owned();
     assert!(
-        query.contains("coverImage { extraLarge large } bannerImage"),
+        query.contains("coverImage { extraLarge large color } bannerImage"),
         "{query}"
     );
 }
@@ -755,7 +759,7 @@ fn a_saved_entry_keeps_its_art() {
     );
     for q in [queries::ENTRY, queries::SAVE_ENTRY, queries::MEDIA_DETAILS] {
         assert!(
-            q.contains("coverImage { extraLarge large } bannerImage }"),
+            q.contains("coverImage { extraLarge large color } bannerImage }"),
             "{q}"
         );
     }

@@ -21,7 +21,9 @@
 //! once per [`Limits::revalidate_after`], and serves what it has when the
 //! network is down. [`Fetcher::cached`] looks a copy up without any
 //! request, so a caller can show it at once and revalidate it later
-//! (stale-while-revalidate).
+//! (stale-while-revalidate); [`Fetcher::peek`] reads only the index, for
+//! a caller that holds something made from the copy and only needs to
+//! know whether it is still current.
 //!
 //! Decoding is not done here: the bytes are a well-typed but untrusted
 //! image, and the decoder must still cap dimensions and memory.
@@ -53,7 +55,7 @@ mod test_support;
 use std::time::Duration;
 
 pub use error::{Error, Result};
-pub use fetcher::{Cached, CachedImage, Fetcher};
+pub use fetcher::{Cached, CachedImage, Fetcher, Peek};
 pub use sniff::MediaType;
 
 /// Redirects followed in one fetch, at most. Not configurable.

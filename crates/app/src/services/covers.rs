@@ -40,6 +40,16 @@ pub struct Peeked {
     pub stale: bool,
 }
 
+/// What is known of a copy on disk without reading it: enough to tell
+/// whether something made from it is current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    /// As [`Peeked::version`].
+    pub version: String,
+    /// As [`Peeked::stale`].
+    pub stale: bool,
+}
+
 /// Downloaded bytes, and the version they are if it is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
@@ -83,6 +93,25 @@ pub trait CoverFetch: Send + Sync {
     /// disk), but never on the network. The default keeps nothing.
     fn cached(&self, url: &ImageUrl, generation: u64) -> Option<Peeked> {
         let _ = (url, generation);
+        None
+    }
+
+    /// The version of the copy of `url` on disk, as [`CoverFetch::cached`]
+    /// gives it, but without reading the file: only for telling whether a
+    /// resized copy made from it is current. The default looks it up with
+    /// [`CoverFetch::cached`].
+    fn version(&self, url: &ImageUrl, generation: u64) -> Option<Version> {
+        self.cached(url, generation).map(|p| Version {
+            version: p.version,
+            stale: p.stale,
+        })
+    }
+
+    /// The average colour of the resized copy kept under the image cache
+    /// key `key`, if the folder of resized copies is open and holds one.
+    /// No disk access, so the UI thread may ask. The default keeps none.
+    fn tone(&self, key: &str) -> Option<[u8; 3]> {
+        let _ = key;
         None
     }
 
@@ -240,6 +269,27 @@ impl CoverFetch for DiskCovers {
                 None
             }
         }
+    }
+
+    fn version(&self, url: &ImageUrl, generation: u64) -> Option<Version> {
+        if self.generation() != generation {
+            return None;
+        }
+        match self.fetcher.peek(url.as_str()) {
+            Ok(found) => found.map(|p| Version {
+                version: p.sha256,
+                stale: p.stale,
+            }),
+            Err(e) => {
+                tracing::debug!("cannot look up a cached cover: {e}");
+                None
+            }
+        }
+    }
+
+    fn tone(&self, key: &str) -> Option<[u8; 3]> {
+        // Never opens the folder: that is disk work, left to the jobs.
+        self.thumbs.get()?.as_ref()?.tone(key)
     }
 
     fn thumbs(&self) -> Option<&ThumbStore> {

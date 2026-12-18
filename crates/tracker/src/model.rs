@@ -301,6 +301,10 @@ pub struct ListEntry {
     /// `None` when the tracker sent none, or an address that failed
     /// [`ImageUrl::parse`].
     pub cover: Option<ImageUrl>,
+    /// The cover's dominant colour, as the tracker sent it with the entry,
+    /// for a placeholder while the cover loads. `None` when it sent none or
+    /// one that failed [`crate::Rgb::parse_hex`].
+    pub cover_color: Option<crate::Rgb>,
     /// The work's wide banner, like [`ListEntry::cover`].
     pub banner: Option<ImageUrl>,
 }

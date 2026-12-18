@@ -26,8 +26,8 @@ use std::{
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
     CharacterCredit, Credits, DiscoverFilters, DiscoverList, EpisodeInfo, Error, Genre, MediaCard,
-    MediaDetails, MediaKind, PageRequest, ResultPage, SearchQuery, StaffCredit, Tag, TimeRange,
-    TitleLanguage, Tracker, UserId, WorkFacts, sync::WorkKey as RemoteKey,
+    MediaDetails, MediaKind, PageRequest, RemoteId, ResultPage, SearchQuery, StaffCredit, StudioId,
+    Tag, TimeRange, TitleLanguage, Tracker, UserId, WorkFacts, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -350,17 +350,34 @@ impl Catalog {
         page: PageRequest,
     ) -> (Result<ResultPage<MediaCard>, Error>, ReadTag) {
         self.read(|token, adult| {
+            let mut filters = filters.clone();
+            // Read anonymously (a refused token), there are no lists to
+            // look in: the list filter goes, rather than fail the read.
+            if token.is_none() {
+                filters.on_list = None;
+            }
             self.tracker.browse(
                 token,
                 &BrowseQuery {
                     kind,
                     list,
-                    filters: filters.clone(),
+                    filters,
                     adult,
                     page,
                 },
             )
         })
+    }
+
+    /// One page of a studio's works, by id, with the tag it was read
+    /// under: what a Discover list of the studio is narrowed to. A read
+    /// of its own, apart from the lists it narrows.
+    pub fn studio_media(
+        &self,
+        studio: StudioId,
+        page: PageRequest,
+    ) -> (Result<ResultPage<RemoteId>, Error>, ReadTag) {
+        self.read(|token, _| self.tracker.studio_media(token, studio, page))
     }
 
     /// The genres a Discover list can be narrowed by.
@@ -556,6 +573,28 @@ pub(crate) mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].adult, AdultContent::Exclude);
         assert!(!calls[1].token);
+    }
+
+    #[test]
+    fn a_refused_token_reads_again_without_the_list_filter() {
+        let fake = Arc::new(CatalogFake::new());
+        fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
+        fake.fail_next(Error::Unauthorized);
+        let c = catalog(&fake, Some(session(Some(true))));
+        let filters = DiscoverFilters {
+            on_list: Some(false),
+            ..DiscoverFilters::default()
+        };
+        let (got, tag) = c.browse(
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            &filters,
+            PageRequest::first(10),
+        );
+        assert!(got.is_ok());
+        assert_eq!(tag, ReadTag::anonymous());
+        let sent: Vec<_> = fake.browses().iter().map(|q| q.filters.on_list).collect();
+        assert_eq!(sent.last(), Some(&None), "anonymous: no lists to look in");
     }
 
     #[test]
