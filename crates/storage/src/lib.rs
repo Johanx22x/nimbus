@@ -33,6 +33,13 @@
 //!    same path, unless rule 2 gave that work to another scanned work. So
 //!    when a folder is renamed and its old name reused for another series,
 //!    the id follows the content and the newcomer gets a new id.
+//!    - If the old work was present in the previous scan, the path match
+//!      stands even with no shared files, so a series whose files were all
+//!      re-encoded keeps its id.
+//!    - If the old work was already missing, the path match needs at least
+//!      one distinctive file in common. Otherwise the folder now holds
+//!      something else, which gets a new id: a reused folder name must not
+//!      inherit a missing series' links and progress.
 //! 4. **Chapter, by content.** A distinctive file is the record with its
 //!    hash, if that record belongs to the same work. Chapters never change
 //!    work: a file moved into another series becomes a new record there.

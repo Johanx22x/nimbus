@@ -313,7 +313,8 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
         }
     }
     // Rule 3: otherwise the old work at the same path, if no other scanned
-    // work took it by content.
+    // work took it by content, and if it was present before this scan or
+    // shares at least one distinctive file with the scanned work.
     for (wi, work) in scan.works.iter().enumerate() {
         if work_ids[wi].is_some() {
             continue;
@@ -321,6 +322,7 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
         let at_path = known_works
             .iter()
             .filter(|w| w.path == work.path && !works_taken.contains(&w.id))
+            .filter(|w| !w.missing || shares.get(&(wi, w.id)).is_some_and(|&n| n > 0))
             .min_by_key(|w| (w.missing, w.id));
         if let Some(w) = at_path {
             work_ids[wi] = Some(w.id);

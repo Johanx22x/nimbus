@@ -797,3 +797,87 @@ fn a_work_that_was_missing_can_return_under_a_new_name() {
     );
     assert_eq!(f.store.chapters(series).unwrap().len(), 2);
 }
+
+#[test]
+fn a_missing_works_folder_reused_by_other_content_gets_a_new_id() {
+    let f = Fixture::new();
+    let unsorted = |seed: &str| {
+        library(
+            folder(),
+            vec![work(
+                "Unsorted",
+                "Unsorted",
+                (1..=2)
+                    .map(|i| {
+                        chapter(
+                            &format!("Unsorted/ch{i}.cbz"),
+                            Some(&i.to_string()),
+                            &format!("{seed}-{i}"),
+                        )
+                    })
+                    .collect(),
+            )],
+        )
+    };
+    f.store.upsert_library(unsorted("x"), at(10)).unwrap();
+    let x = f.store.works(None).unwrap()[0].id;
+    let x_ch1 = f.store.chapters(x).unwrap()[0].id;
+    f.store.set_progress(x_ch1, read(4, true, 100)).unwrap();
+    link_and_queue(&f, x, "101");
+
+    // Series X goes away, then another series appears at the same path,
+    // with the same file names.
+    f.store
+        .upsert_library(library(folder(), vec![]), at(20))
+        .unwrap();
+    let report = f.store.upsert_library(unsorted("y"), at(30)).unwrap();
+    assert_eq!(report.works_added, 1, "{report:?}");
+    let y = f.store.works(None).unwrap()[0].id;
+    assert_ne!(y, x);
+    assert_eq!(remote_of(&f, y), None);
+    assert_eq!(queued_works(&f), [x]);
+    let y_chapters = f.store.chapters(y).unwrap();
+    assert!(
+        y_chapters
+            .iter()
+            .all(|c| f.store.progress(c.id).unwrap().is_none())
+    );
+    assert!(f.store.work(x).unwrap().unwrap().missing_since.is_some());
+}
+
+#[test]
+fn a_present_work_whose_files_all_changed_keeps_its_id() {
+    let f = Fixture::new();
+    f.store.upsert_library(sample(folder()), at(10)).unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let ids: Vec<_> = f
+        .store
+        .chapters(series)
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    link_and_queue(&f, series, "101");
+
+    // Every file re-encoded: no hash in common, same paths.
+    let mut reencoded = sample(folder());
+    for (i, c) in reencoded.works[0].chapters.iter_mut().enumerate() {
+        c.file.hash = common::hash(&format!("re-{i}"));
+    }
+    let report = f.store.upsert_library(reencoded, at(20)).unwrap();
+    assert_eq!(
+        (report.works_added, report.chapters_changed),
+        (0, 2),
+        "{report:?}"
+    );
+    assert_eq!(f.store.works(None).unwrap()[0].id, series);
+    let now: Vec<_> = f
+        .store
+        .chapters(series)
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(now, ids);
+    assert_eq!(remote_of(&f, series).as_deref(), Some("101"));
+}
