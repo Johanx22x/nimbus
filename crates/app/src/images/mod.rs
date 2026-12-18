@@ -27,9 +27,11 @@
 //!
 //! A screen can ask for images it will likely show soon
 //! ([`ImageCache::prefetch`]), such as the rest of a grid: they load only
-//! when their lane has nothing else to do, never from the network, and
-//! only up to a share of the budget ([`PREFETCH_SHARE`]), and they are the
-//! first to be evicted, so they never push out an image on screen.
+//! when their lane has nothing else to do, in at most half its slots and
+//! never the last free one, never from the network (a copy due a check is
+//! checked once a screen asks for it), and only up to a share of the
+//! budget ([`PREFETCH_SHARE`]), and they are the first to be evicted, so
+//! they never push out an image on screen nor keep one waiting.
 //!
 //! At the debug level it logs how long each image took, from the first
 //! request to the image held, and each job's wait for a slot and run.
@@ -357,9 +359,12 @@ struct Running {
     /// failure keeps what is shown, and never marks the key failed.
     revalidation: bool,
     /// It was prefetched and nothing asked for it since: its result is
-    /// kept only within [`PREFETCH_SHARE`], never leads to a download, and
+    /// kept only within [`PREFETCH_SHARE`], never leads to the network, and
     /// no view is told when it ends.
     prefetch: bool,
+    /// The cache's prefetch epoch when it started: a prefetch cancelled or
+    /// replaced since does not go on to its next step.
+    epoch: u64,
     /// When it started, for the log.
     started: Instant,
     _task: Task<()>,
@@ -394,6 +399,10 @@ pub struct ImageCache {
     /// Counts the calls to [`ImageCache::prefetch`] and
     /// [`ImageCache::cancel_prefetch`].
     prefetch_epoch: u64,
+    /// The revalidations of prefetched copies, waiting until a screen asks
+    /// for their image: a prefetch never reaches the network, and a copy
+    /// asked for is checked then, as one loaded for the screen would be.
+    parked: HashMap<SharedString, Job>,
     /// The colour of a held thumbnail, by key, for its placeholder; see
     /// [`ImageCache::placeholder_color`].
     tones: Option<Tones>,
@@ -441,6 +450,7 @@ impl ImageCache {
             refresh: Default::default(),
             prefetch: Default::default(),
             prefetch_epoch: 0,
+            parked: HashMap::new(),
             tones: None,
             deferred: HashSet::new(),
             failed: HashMap::new(),
@@ -572,8 +582,16 @@ impl ImageCache {
     ) -> ImageState {
         let key = key.into();
         if let Some(image) = self.ready.get(&key) {
-            return ImageState::Ready(Arc::clone(image));
+            let image = Arc::clone(image);
+            // Prefetched from a copy due a check, and on screen now.
+            if let Some(job) = self.parked.remove(&key) {
+                self.enqueue(key, job, true);
+                self.pump(cx);
+            }
+            return ImageState::Ready(image);
         }
+        // Evicted before it was asked for: what loads now checks anew.
+        self.parked.remove(&key);
         if let Some(at) = self.oversized.iter().position(|(k, _)| *k == key)
             && let Some(entry) = self.oversized.remove(at)
         {
@@ -688,18 +706,16 @@ impl ImageCache {
     }
 
     /// Starts prefetches while there is room for them: in a lane with
-    /// nothing else waiting, with at most half the artwork slots, so a
-    /// request coming in always finds one free, and while the images held
-    /// are within [`PREFETCH_SHARE`] of the budget.
+    /// nothing else waiting, while the images held are within
+    /// [`PREFETCH_SHARE`] of the budget, and within
+    /// [`ImageCache::prefetch_room`].
     fn pump_prefetch(&mut self, cx: &mut Context<Self>) {
-        let most = (self.lanes.artwork / 2).max(1);
         for lane in Lane::ALL {
             let at = lane.index();
             while !self.prefetch[at].is_empty()
                 && self.queued[at].is_empty()
                 && self.refresh[at].is_empty()
-                && self.has_slot(lane)
-                && self.prefetching() < most
+                && self.prefetch_room(lane)
                 && self.used_bytes() < self.prefetch_limit()
             {
                 let Some((key, job)) = self.prefetch[at].pop_front() else {
@@ -712,9 +728,33 @@ impl ImageCache {
         }
     }
 
-    /// Prefetches running now.
-    fn prefetching(&self) -> usize {
-        self.running.values().filter(|r| r.prefetch).count()
+    /// Whether one more prefetch may start in `lane`. Prefetches take at
+    /// most half of a lane's slots, decodes half of theirs and thumbnails
+    /// half of the artwork slots decodes do not, and never the last free
+    /// slot of a lane or of the artwork slots, so a request for the
+    /// screen always finds one at once. A lane of one slot prefetches
+    /// nothing, nor does anything reach the network.
+    fn prefetch_room(&self, lane: Lane) -> bool {
+        let running = self
+            .running
+            .values()
+            .filter(|r| r.prefetch && r.lane == lane)
+            .count();
+        let busy = self.busy[lane.index()];
+        let artwork = self.lanes.artwork.max(self.lanes.art);
+        let artwork_busy = self.busy[Lane::Thumb.index()] + self.busy[Lane::Art.index()];
+        match lane {
+            Lane::Fetch => false,
+            Lane::Page => running < self.lanes.pages / 2 && busy + 1 < self.lanes.pages,
+            Lane::Art => {
+                running < self.lanes.art / 2
+                    && busy + 1 < self.lanes.art
+                    && artwork_busy + 1 < artwork
+            }
+            Lane::Thumb => {
+                running < (artwork - self.lanes.art / 2) / 2 && artwork_busy + 1 < artwork
+            }
+        }
     }
 
     /// The bytes held past which nothing more is prefetched.
@@ -746,7 +786,9 @@ impl ImageCache {
     ///
     /// A prefetched image asked for while it loads loads as a request; one
     /// asked for once held is a request like any other, and becomes the
-    /// most recently used.
+    /// most recently used. A copy due a check with the server is held as it
+    /// is, and checked only once a screen asks for it, as a copy loaded for
+    /// the screen would be: nothing prefetched reaches the network.
     pub fn prefetch(
         &mut self,
         items: impl IntoIterator<Item = (SharedString, Job)>,
@@ -819,6 +861,7 @@ impl ImageCache {
     ) {
         let lane = job.lane;
         let run = job.run;
+        let epoch = self.prefetch_epoch;
         tracing::debug!(
             image = %tag(&key),
             ?lane,
@@ -852,6 +895,7 @@ impl ImageCache {
                 lane,
                 revalidation,
                 prefetch,
+                epoch,
                 started: Instant::now(),
                 _task: task,
             },
@@ -880,7 +924,7 @@ impl ImageCache {
         if self.current.get(&job.key) == Some(&id) {
             self.current.remove(&job.key);
             if job.prefetch {
-                self.settle_prefetch(job.key, result, cx);
+                self.settle_prefetch(job.key, result, job.epoch, cx);
             } else {
                 self.settle(job.key, result, job.revalidation, cx);
             }
@@ -892,13 +936,16 @@ impl ImageCache {
         }
     }
 
-    /// What a prefetch ended with: an image to hold if there is room, a
-    /// next step off the network to prefetch next, or nothing. Its failure
-    /// is not remembered: a request finds it out again, or not.
+    /// What a prefetch started at `epoch` ended with: an image to hold if
+    /// there is room, a next step off the network to prefetch next unless
+    /// the prefetch was cancelled or replaced since, or nothing. A copy due
+    /// a check is held and its check parked until a screen asks for it.
+    /// Its failure is not remembered: a request finds it out again, or not.
     fn settle_prefetch(
         &mut self,
         key: SharedString,
         result: Result<Step, DecodeError>,
+        epoch: u64,
         cx: &mut Context<Self>,
     ) {
         match result {
@@ -907,10 +954,14 @@ impl ImageCache {
             }
             Ok(Step::Show(image, next)) => {
                 if self.keep_prefetched(key.clone(), image, cx) {
-                    self.enqueue(key, next, true);
+                    if self.parked.len() >= MAX_FAILED {
+                        self.parked.clear();
+                    }
+                    self.parked.insert(key, next);
                 }
             }
-            Ok(Step::Then(next)) if next.lane != Lane::Fetch => {
+            Ok(Step::Then(next)) if next.lane != Lane::Fetch && epoch == self.prefetch_epoch => {
+                // Begun, so finished first.
                 self.prefetch[next.lane.index()].push_front((key, next));
             }
             Ok(Step::Then(_) | Step::Keep) => {}
@@ -1025,6 +1076,7 @@ impl ImageCache {
         self.deferred.remove(key);
         self.failed.remove(key);
         self.asked.remove(key);
+        self.parked.remove(key);
         if let Some(image) = self.ready.remove(key) {
             cx.drop_image(image, None);
         }
@@ -1840,12 +1892,15 @@ mod tests {
             assert_eq!(cache.prefetch_waiting(), 0, "it stopped once full");
             assert!(cache.ready.contains(&"shown-1".into()));
             assert!(cache.ready.contains(&"shown-2".into()));
-            assert!(
-                cache.ready.contains(&"ahead-0".into()),
-                "in the order given"
-            );
-            assert!(cache.ready.contains(&"ahead-3".into()));
-            assert!(!cache.ready.contains(&"ahead-4".into()));
+            // In the order given, three at a time: the last two started
+            // together, and either may have been the one to fit.
+            for key in ["ahead-0", "ahead-1", "ahead-2"] {
+                assert!(cache.ready.contains(&key.into()), "{key}");
+            }
+            let held = (3..20)
+                .filter(|i| cache.ready.contains(&format!("ahead-{i}").into()))
+                .collect::<Vec<_>>();
+            assert!(held == [3] || held == [4], "{held:?}");
         });
         // A prefetched image is there at once.
         assert!(is_ready(&cache, "ahead-2", cx));
@@ -2028,18 +2083,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_prefetched_copy_is_revalidated_and_swapped_without_a_gap(cx: &mut TestAppContext) {
+    fn a_prefetched_copy_is_checked_only_once_a_screen_asks_for_it(cx: &mut TestAppContext) {
         let cache = threaded(cx, 1);
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        let job = Job::new(Lane::Thumb, move || {
-            let revalidate = Job::new(Lane::Fetch, move || {
-                let _ = wait.recv();
-                Ok(Step::Then(Job::new(Lane::Art, || {
-                    Ok(Step::Done(decoded(20, 30)))
-                })))
-            });
-            Ok(Step::Show(decoded(10, 15), revalidate))
+        let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = {
+            let checked = Arc::clone(&checked);
+            Job::new(Lane::Thumb, move || {
+                let revalidate = Job::new(Lane::Fetch, move || {
+                    checked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = wait.recv();
+                    Ok(Step::Then(Job::new(Lane::Art, || {
+                        Ok(Step::Done(decoded(20, 30)))
+                    })))
+                });
+                Ok(Step::Show(decoded(10, 15), revalidate))
+            })
+        };
+        cache.update(cx, |cache, cx| cache.prefetch([("cover".into(), job)], cx));
+        wait_for(&cache, cx, |c| {
+            c.holds(&"cover".into()) && c.in_flight() == 0
         });
+        assert!(
+            !checked.load(std::sync::atomic::Ordering::SeqCst),
+            "a prefetch never reaches the network"
+        );
         let width = |cx: &mut TestAppContext| {
             cache.update(cx, |cache, cx| {
                 match cache.request("cover", || unreachable!("held"), cx) {
@@ -2048,12 +2116,9 @@ mod tests {
                 }
             })
         };
-        cache.update(cx, |cache, cx| cache.prefetch([("cover".into(), job)], cx));
-        // The copy is held while its revalidation runs: drawn as it is.
-        wait_for(&cache, cx, |c| {
-            c.holds(&"cover".into()) && c.running_in(Lane::Fetch) == 1
-        });
+        // On screen: drawn at once, and checked behind it.
         assert_eq!(width(cx), 10);
+        wait_for(&cache, cx, |c| c.running_in(Lane::Fetch) == 1);
         go.send(()).unwrap();
         // The old image is drawn until the new one is in, then the new.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2068,7 +2133,94 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
             cx.executor().advance_clock(DOWNLOAD_POLL);
         }
-        cache.read_with(cx, |cache, _| assert_eq!(cache.used_bytes(), 20 * 30 * 4));
+        assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+        cache.read_with(cx, |cache, _| {
+            assert_eq!(cache.used_bytes(), 20 * 30 * 4);
+            assert!(cache.parked.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_prefetch_always_leaves_a_slot_for_the_screen(cx: &mut TestAppContext) {
+        // The largest lanes: eight artwork slots, four of them decodes.
+        let cache = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let mut items: Vec<(SharedString, Job)> = (0..10)
+            .map(|i| (format!("decode-{i}").into(), small(Lane::Art)))
+            .collect();
+        items.extend(ahead(10));
+        cache.update(cx, |cache, cx| {
+            cache.prefetch(items, cx);
+            assert_eq!(cache.running_in(Lane::Art), 2, "half the decodes");
+            assert_eq!(cache.running_in(Lane::Thumb), 3, "half of what is left");
+            // A decode and thumbnails for the screen start at once.
+            cache.request("shown-decode", || ImageInput::Job(small(Lane::Art)), cx);
+            assert_eq!(cache.running_in(Lane::Art), 3);
+            for i in 0..3 {
+                cache.request(
+                    format!("shown-{i}"),
+                    || ImageInput::Job(small(Lane::Thumb)),
+                    cx,
+                );
+            }
+            assert_eq!(cache.running_in(Lane::Thumb), 5);
+        });
+        cx.run_until_parked();
+
+        // One artwork slot: nothing is prefetched at all.
+        let lanes = Lanes {
+            art: 1,
+            artwork: 1,
+            ..Lanes::default()
+        };
+        let cache = cx.new(|_| ImageCache::with_lanes(DEFAULT_BUDGET, lanes));
+        cache.update(cx, |cache, cx| {
+            cache.prefetch(ahead(3), cx);
+            assert_eq!(cache.running_in(Lane::Thumb), 0);
+            cache.request("shown", || ImageInput::Job(small(Lane::Thumb)), cx);
+            assert_eq!(cache.running_in(Lane::Thumb), 1, "the slot was free");
+        });
+        cx.run_until_parked();
+        cache.read_with(cx, |cache, _| {
+            assert!(!cache.ready.contains(&"ahead-0".into()));
+        });
+    }
+
+    #[gpui::test]
+    fn nothing_is_prefetched_once_the_share_is_full(cx: &mut TestAppContext) {
+        // Room for eight; six held already reach the share.
+        let cache = cx.new(|_| ImageCache::new(SMALL * 8));
+        for i in 0..6 {
+            is_ready(&cache, &format!("shown-{i}"), cx);
+        }
+        cx.run_until_parked();
+        cache.update(cx, |cache, cx| {
+            cache.prefetch(ahead(4), cx);
+            assert_eq!(cache.decoding(), 0, "no decode starts past the share");
+            assert_eq!(cache.prefetch_waiting(), 4);
+        });
+    }
+
+    #[gpui::test]
+    fn a_cancelled_prefetch_does_not_go_on(cx: &mut TestAppContext) {
+        let cache = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let chained = |key: &str| -> (SharedString, Job) {
+            let job = Job::new(Lane::Thumb, || Ok(Step::Then(small(Lane::Art))));
+            (key.to_owned().into(), job)
+        };
+        cache.update(cx, |cache, cx| {
+            cache.prefetch([chained("old")], cx);
+            assert_eq!(cache.running_in(Lane::Thumb), 1);
+            // Replaced while its first step runs.
+            cache.prefetch([chained("new")], cx);
+        });
+        cx.run_until_parked();
+        cache.read_with(cx, |cache, _| {
+            assert!(
+                !cache.ready.contains(&"old".into()),
+                "its decode was dropped"
+            );
+            assert!(cache.ready.contains(&"new".into()));
+        });
     }
 
     #[gpui::test]
