@@ -572,8 +572,9 @@ impl CoverCard {
             .flex_none()
             .w(self.width)
             .h(self.width * 1.5)
+            // No fill under the art: it always fills the box itself, and a
+            // fill with its corners would fringe them.
             .rounded(r)
-            .bg(c.placeholder)
             .group_hover(group.clone(), move |s| s.top(px(-4.0)).shadow(lift))
             .child(self.art)
             .when_some(self.rank, |d, rank| {

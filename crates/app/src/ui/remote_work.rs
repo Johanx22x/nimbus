@@ -468,7 +468,8 @@ impl RemoteWorkView {
             .unwrap_or("?")
             .to_owned();
         let cover_url = covers::best(&d.card.cover);
-        let banner = banner_art(&title, d, &self.images, cx);
+        let corners = work_header::banner_radius(&theme).into();
+        let banner = banner_art(&title, d, &self.images, corners, cx);
         let cover_art = cover::art(
             &title,
             source(cover_url.as_ref()),
@@ -622,19 +623,19 @@ pub(super) fn body(
 
 /// The banner of a work's page, filling its parent: the tracker's banner,
 /// else its cover as a blurred backdrop when there is no banner or it
-/// does not load, else generated art. See [`cover::banner_wash`].
+/// does not load, else generated art, its corners rounded as `corners`.
+/// See [`cover::banner_wash`].
 pub(super) fn banner_art<V: 'static>(
     title: &str,
     d: &MediaDetails,
     images: &Entity<ImageCache>,
+    corners: gpui::Corners<Pixels>,
     cx: &mut Context<V>,
 ) -> gpui::AnyElement {
     let cover_url = covers::best(&d.card.cover);
     let covers: Vec<cover::Art<'_>> = cover_url.iter().map(cover::Art::Remote).collect();
     // The page draws its own cover beside the banner: the wash alone.
-    // Rounded as the band it fills.
-    let radius = work_header::banner_radius(Theme::get(cx));
-    cover::banner_wash(title, d.banner.as_ref(), &covers, images, radius, cx).art
+    cover::banner_wash(title, d.banner.as_ref(), &covers, images, corners, cx).art
 }
 
 fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {
@@ -929,7 +930,7 @@ mod tests {
         // Only the banner is drawn: the banner fails, then the cover loads.
         for _ in 0..3 {
             probe.update(cx, |_, cx| {
-                banner_art("Kite Season", &d, &images, cx);
+                banner_art("Kite Season", &d, &images, px(0.0).into(), cx);
             });
             cx.run_until_parked();
         }

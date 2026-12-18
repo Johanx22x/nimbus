@@ -28,7 +28,7 @@ use tracker::{
 };
 
 use super::{
-    ButtonKind, Navigate, action_button, cover,
+    ButtonKind, Navigate, action_button, art_frame, cover,
     discover::season_label,
     icons::{Icon, icon},
     muted,
@@ -1345,30 +1345,38 @@ fn cover_section<V: TrackedHost>(
     )
 }
 
-/// A portrait `w` × `h`, generated art without one.
+/// A portrait `w` × `h`, generated art without one, its corners rounded
+/// as `corners`: those it shares with the card it sits in.
 fn portrait<V: TrackedHost>(
     name: &str,
     image: Option<&tracker::ImageUrl>,
     w: Pixels,
     h: Pixels,
+    corners: gpui::Corners<Pixels>,
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
-) -> AnyElement {
+) -> gpui::Div {
     let art = cover::art(
         name,
         image.map_or(cover::Art::Generated, cover::Art::Remote),
         images,
         false,
-        px(0.0),
+        corners,
         cx,
     );
-    div()
-        .w(w)
-        .h(h)
-        .flex_none()
-        .overflow_hidden()
-        .child(art)
-        .into_any_element()
+    div().w(w).h(h).flex_none().child(art)
+}
+
+/// The corner radius of a portrait flush inside a credit card: the
+/// card's inner edge, inside its hairline border.
+fn portrait_radius(theme: &Theme) -> Pixels {
+    art_frame::inner_radius(theme.radii.lg, art_frame::HAIRLINE)
+}
+
+/// The height a portrait gets in a credit card `card_h` tall: what its
+/// border leaves.
+fn portrait_h(card_h: f32) -> Pixels {
+    px(card_h) - art_frame::HAIRLINE * 2.0
 }
 
 fn character_card<V: TrackedHost>(
@@ -1384,20 +1392,24 @@ fn character_card<V: TrackedHost>(
         &ch.character.name,
         ch.character.image.as_ref(),
         px(56.0),
-        px(CHARACTER_H),
+        portrait_h(CHARACTER_H),
+        art_frame::left(portrait_radius(&theme)),
         images,
         cx,
-    );
+    )
+    .debug_selector(move || format!("work-character-{i}-face"));
     let role = ch.role.map(|r| cx.t(role_label(r)));
     let voice = ch.voice.as_ref().map(|v| {
         let face = portrait(
             &v.actor.name,
             v.actor.image.as_ref(),
             px(56.0),
-            px(CHARACTER_H),
+            portrait_h(CHARACTER_H),
+            art_frame::right(portrait_radius(&theme)),
             images,
             cx,
-        );
+        )
+        .debug_selector(move || format!("work-character-{i}-voice"));
         (v.actor.name.clone(), v.language.clone(), face)
     });
     let text = |top: String, bottom: Option<SharedString>, right: bool| {
@@ -1464,11 +1476,13 @@ fn staff_card<V: TrackedHost>(
     let face = portrait(
         &s.person.name,
         s.person.image.as_ref(),
-        px(ROW_H),
-        px(ROW_H),
+        portrait_h(ROW_H),
+        portrait_h(ROW_H),
+        art_frame::left(portrait_radius(&theme)),
         images,
         cx,
-    );
+    )
+    .debug_selector(move || format!("work-staff-{i}-face"));
     div()
         .debug_selector(move || format!("work-staff-{i}"))
         .w(w)
@@ -1672,36 +1686,25 @@ fn trailer<V: TrackedHost>(
         .preferred_in(main.language)
         .unwrap_or("?")
         .to_owned();
+    // The thumbnail, shaded under the play button, rounded as the card:
+    // the shade's corners are the art's, so neither pokes past the other.
+    let frame = art_frame::ArtFrame::new(theme.radii.card).selector("work-trailer");
     let art = match &t.thumbnail {
         Some(url) => cover::art(
             &title,
             cover::Art::Remote(url),
             images,
             false,
-            theme.radii.card,
+            frame.corners(),
             cx,
         ),
-        None => remote_work::banner_art(&title, d, images, cx),
+        None => remote_work::banner_art(&title, d, images, frame.corners(), cx),
     };
-    let url = t.url.clone();
-    let el = div()
-        .id("work-trailer-open")
-        .debug_selector(|| "work-trailer-open".into())
-        .relative()
-        .w(w)
-        .h(w * (9.0 / 16.0))
-        .flex_none()
-        .rounded(theme.radii.card)
-        .overflow_hidden()
-        .bg(c.placeholder)
-        .cursor_pointer()
-        .on_click(move |_, _, cx| cx.open_url(&url))
-        .child(div().absolute().inset_0().child(art))
-        .child(
+    let frame = frame
+        .art(art)
+        .layer(
+            "shade",
             div()
-                .absolute()
-                .inset_0()
-                .rounded(theme.radii.card)
                 .bg(with_alpha(c.background, 0.35))
                 .flex()
                 .items_center()
@@ -1725,7 +1728,20 @@ fn trailer<V: TrackedHost>(
                 .text_size(theme.text.small)
                 .text_color(c.text_sub)
                 .child(cx.t("remote-work-opens-browser")),
-        );
+        )
+        .render()
+        .size_full();
+    let url = t.url.clone();
+    let el = div()
+        .id("work-trailer-open")
+        .debug_selector(|| "work-trailer-open".into())
+        .w(w)
+        .h(w * (9.0 / 16.0))
+        .flex_none()
+        .rounded(theme.radii.card)
+        .cursor_pointer()
+        .on_click(move |_, _, cx| cx.open_url(&url))
+        .child(frame);
     section(
         "work-trailer",
         heading_row(cx.t("remote-work-trailer"), None, cx),

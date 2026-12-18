@@ -30,7 +30,7 @@ use jiff::{
 use tracker::{MediaCard, sync::WorkKey as RemoteKey};
 
 use super::{
-    ButtonKind, Navigate, action_button, cover,
+    ButtonKind, Navigate, action_button, art_frame, cover,
     icons::{Icon, icon},
     kind_badge,
     layout::{self, CardFocus, ContentBox, Grid, page_row},
@@ -741,14 +741,19 @@ impl HomeView {
             .into_any_element()
     }
 
+    /// A slide's banner. It sits a hairline inside the Spotlight's box,
+    /// rounded that much less, so the near-opaque shades over it, which
+    /// fill the whole box, cover its anti-aliased edge: laid over the
+    /// same edge, they would blend with it and let its colour show along
+    /// the rounded corners.
     fn banner(&self, slide: &Slide, cx: &mut Context<Self>) -> AnyElement {
         div()
             .absolute()
-            .inset_0()
+            .inset(art_frame::HAIRLINE)
             .child(cover::item_banner(
                 &slide.item,
                 &self.images,
-                SPOT_RADIUS,
+                art_frame::inner_radius(SPOT_RADIUS, art_frame::HAIRLINE),
                 cx,
             ))
             .into_any_element()
@@ -802,8 +807,9 @@ impl HomeView {
                 .flex_none()
                 .w(px(64.0))
                 .h(px(96.0))
+                // The art fills it, placeholder and all: no fill under it
+                // to fringe its corners.
                 .rounded(r)
-                .bg(c.placeholder)
                 .opacity(if on { 1.0 } else { 0.55 })
                 .hover(|s| s.opacity(1.0))
                 .when(on, |d| d.top(px(-6.0)).shadow(ring))
@@ -1014,8 +1020,9 @@ impl HomeView {
                 .w_full()
                 .h(height)
                 .flex_none()
+                // The banner fills it, its placeholder too, so nothing is
+                // drawn under its rounded corners to fringe them.
                 .rounded(SPOT_RADIUS)
-                .bg(c.surface)
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.set_hovered(*hovered, cx);
                 }))
@@ -1180,7 +1187,6 @@ impl HomeView {
                                 .w(px(30.0))
                                 .h(px(45.0))
                                 .rounded(px(4.0))
-                                .bg(c.placeholder)
                                 .child(art),
                         )
                         .child(

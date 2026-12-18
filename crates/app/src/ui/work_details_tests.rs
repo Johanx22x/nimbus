@@ -351,6 +351,50 @@ fn at_the_minimum_window_nothing_overflows_and_the_panel_goes_under(cx: &mut Tes
     assert!(side.top() >= staff.bottom(), "{side:?} under {staff:?}");
 }
 
+/// Whether `inner` lies inside `outer` less a hairline on every side:
+/// flush with a bordered card's inner edge, not over its border.
+fn inside_the_border(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+    let e = px(0.01);
+    let h = art_frame::HAIRLINE;
+    inner.left() >= outer.left() + h - e
+        && inner.top() >= outer.top() + h - e
+        && inner.right() <= outer.right() - h + e
+        && inner.bottom() <= outer.bottom() - h + e
+}
+
+#[gpui::test]
+fn portraits_sit_inside_their_cards_border(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig(cx, 1600.0, 3200.0, key(MediaKind::Anime, 1));
+    let card = rig.bounds("work-character-0").expect("a character");
+    let face = rig.bounds("work-character-0-face").expect("their face");
+    let voice = rig
+        .bounds("work-character-0-voice")
+        .expect("the voice's face");
+    for b in [face, voice] {
+        assert!(inside_the_border(b, card), "{b:?} in {card:?}");
+        // As tall as the card's inside, so no band of the card shows
+        // above or below it.
+        let inside = card.size.height - art_frame::HAIRLINE * 2.0;
+        assert!((b.size.height - inside).abs() < px(0.01), "{b:?}");
+    }
+    // Flush with the card's sides: the character left, the voice right.
+    assert!((face.left() - card.left() - art_frame::HAIRLINE).abs() < px(0.01));
+    assert!((card.right() - voice.right() - art_frame::HAIRLINE).abs() < px(0.01));
+    let card = rig.bounds("work-staff-0").expect("a credit");
+    let face = rig.bounds("work-staff-0-face").expect("their face");
+    assert!(inside_the_border(face, card), "{face:?} in {card:?}");
+}
+
+#[gpui::test]
+fn the_trailers_shade_covers_exactly_its_thumbnail(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig(cx, 1600.0, 3200.0, key(MediaKind::Anime, 1));
+    let card = rig.bounds("work-trailer-open").expect("the trailer");
+    let art = rig.bounds("work-trailer-art").expect("its thumbnail");
+    let shade = rig.bounds("work-trailer-shade").expect("its shade");
+    assert_eq!(art, card);
+    assert_eq!(shade, art);
+}
+
 #[gpui::test]
 fn the_tabs_switch_what_the_cached_view_draws(cx: &mut TestAppContext) {
     let (mut rig, fake) = rig(cx, 1600.0, 3200.0, key(MediaKind::Anime, 1));

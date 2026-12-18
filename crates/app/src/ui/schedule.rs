@@ -24,7 +24,9 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use tracker::MediaFormat;
 
 use super::{
-    Navigate, cover, focusable, ghost_button, headline, hint,
+    Navigate,
+    art_frame::{self, ArtFrame},
+    cover, focusable, ghost_button, headline, hint,
     home::weekday,
     icons::{Icon, icon},
     layout::{self, ContentBox, Grid, page_row},
@@ -890,15 +892,19 @@ impl ScheduleView {
         let aired = left.is_none();
         let mark = e.mine && self.scope == Scope::Everything;
         let tag = Tag::of(e);
+        // The banner is the card's top: only its top corners are the
+        // card's, and nothing is drawn under it.
+        let frame = ArtFrame::new(art_frame::top(theme.radii.card));
         let art = cover::banner(
             &e.title,
             e.banner.as_ref(),
             &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
             &self.images,
-            theme.radii.card,
+            frame.corners(),
             cx,
         )
         .art;
+        let group = SharedString::from(format!("schedule-entry-{d}-{n}"));
         let chip = |text: SharedString, bg: gpui::Rgba, fg: gpui::Rgba| {
             div()
                 .absolute()
@@ -929,27 +935,31 @@ impl ScheduleView {
             .flex_none()
             .flex()
             .flex_col()
+            .group(group.clone())
             .rounded(theme.radii.card)
-            .bg(c.surface)
-            .hover(move |s| s.bg(c.surface_raised))
             .when(aired, |d| d.opacity(0.55))
             .cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(width * (9.0 / 16.0))
-                    .child(art)
-                    .child(chip(clock(e.at, &self.tz).into(), c.overlay, c.text).left(px(7.0)))
-                    .when_some(tag, |d, tag| {
+            .child({
+                let frame = frame
+                    .art(art)
+                    .child(chip(clock(e.at, &self.tz).into(), c.overlay, c.text).left(px(7.0)));
+                let frame = match tag {
+                    Some(tag) => {
                         let (bg, fg) = tag.colours(&theme);
-                        d.child(chip(cx.t(tag.label()), bg, fg).right(px(7.0)))
-                    }),
-            )
+                        frame.child(chip(cx.t(tag.label()), bg, fg).right(px(7.0)))
+                    }
+                    None => frame,
+                };
+                frame.render().w_full().h(width * (9.0 / 16.0))
+            })
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
+                    .rounded_b(theme.radii.card)
+                    .bg(c.surface)
+                    .group_hover(group, move |s| s.bg(c.surface_raised))
                     .pt(px(9.0))
                     .px(px(10.0))
                     .pb(px(11.0))
@@ -990,12 +1000,15 @@ impl ScheduleView {
             )
             .when(mark, |d| {
                 d.child(
+                    // Clear of the card's rounded corners: a square bar
+                    // flush with them would stand past them.
                     div()
                         .absolute()
                         .left_0()
-                        .top_0()
-                        .bottom_0()
+                        .top(theme.radii.card)
+                        .bottom(theme.radii.card)
                         .w(px(3.0))
+                        .rounded_r(px(1.5))
                         .bg(c.accent),
                 )
             });
