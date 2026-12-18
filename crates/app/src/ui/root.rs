@@ -46,7 +46,7 @@ use crate::{
         Services, convert,
         library::{self as lib, ListSel},
     },
-    shell::{FocusNext, FocusPrev, GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
+    shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
     theme::Theme,
 };
 
@@ -612,24 +612,6 @@ impl AppRoot {
 }
 
 impl AppRoot {
-    /// Tab and Shift+Tab: through the tab stops while focus is on the
-    /// root or on one of them. Fields, the palette and the reader keep
-    /// the key.
-    fn move_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let on_stop = window
-            .focused(cx)
-            .is_none_or(|f| f == self.focus || f == *self.activity.read(cx).focus_handle());
-        if !on_stop || self.palette.is_some() || self.dialog.is_some() {
-            cx.propagate();
-            return;
-        }
-        if forward {
-            window.focus_next(cx);
-        } else {
-            window.focus_prev(cx);
-        }
-    }
-
     /// The screen on top, cached so that the sidebar's hover does not
     /// draw it again.
     fn screen(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -708,12 +690,6 @@ impl Render for AppRoot {
             }))
             .on_action(cx.listener(|this, _: &CloseReading, window, cx| {
                 this.close_reading(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
-                this.move_tab(true, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusPrev, window, cx| {
-                this.move_tab(false, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),

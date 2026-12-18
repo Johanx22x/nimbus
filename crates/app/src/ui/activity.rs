@@ -494,7 +494,10 @@ impl ActivityIndicator {
             .rounded(theme.radii.lg)
             .cursor_pointer()
             .track_focus(&self.focus)
-            .focus_visible(move |s| s.border_color(theme.colors.accent))
+            .focus_visible({
+                let ring = super::focus_ring(&theme);
+                move |s| s.shadow(ring)
+            })
             .on_hover(cx.listener(|this, hovered: &bool, _, _| this.chip_hovered = *hovered))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 match e.keystroke.key.as_str() {
