@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Fictional test data (ADR 0004).
+-->
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title type="text">Example Feed</title>
+  <subtitle>Fictional entries</subtitle>
+  <link rel="self" href="https://feed.example.org/atom"/>
+  <link rel="alternate" href="https://feed.example.org/"/>
+  <id>urn:uuid:00000000-0000-4000-8000-000000000000</id>
+  <updated>2026-03-02T10:00:00Z</updated>
+  <entry>
+    <title type="html">&lt;b&gt;Sample Title&lt;/b&gt; - 01 &amp;amp; extras</title>
+    <id>urn:uuid:00000000-0000-4000-8000-000000000001</id>
+    <updated>2026-03-02T09:00:00+01:00</updated>
+    <published>2026-03-01T12:30:00Z</published>
+    <link rel="alternate" href="https://feed.example.org/entry/1"/>
+    <link rel="enclosure" type="application/x-bittorrent" href="https://files.example.org/a1.torrent" length="1024"/>
+    <link rel="related" href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"/>
+    <category term="Video"/>
+    <category term="Group A"/>
+  </entry>
+  <entry>
+    <title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">Sample <em>Title</em> - 02</div></title>
+    <id>urn:uuid:00000000-0000-4000-8000-000000000002</id>
+    <updated>2026-03-02T10:00:00Z</updated>
+    <link href="https://feed.example.org/entry/2"/>
+  </entry>
+</feed>

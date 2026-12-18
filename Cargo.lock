@@ -5508,6 +5508,14 @@ dependencies = [
 [[package]]
 name = "sources"
 version = "0.0.0"
+dependencies = [
+ "jiff",
+ "proptest",
+ "quick-xml 0.42.0",
+ "thiserror 2.0.21",
+ "url",
+ "zeroize",
+]
 
 [[package]]
 name = "spin"

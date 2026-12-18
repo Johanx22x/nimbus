@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Fictional test data (ADR 0004).
+-->
+<rss version="2.0" xmlns:ext="https://example.org/ns/release">
+  <channel>
+    <title>Example Feed</title>
+    <link>https://feed.example.org/</link>
+    <description>Releases &amp; more</description>
+    <item>
+      <title>[Group A] Sample Title - 01 (1080p)</title>
+      <link>https://feed.example.org/view/1</link>
+      <guid isPermaLink="false">sample-0001</guid>
+      <pubDate>Sun, 01 Mar 2026 12:30:00 +0000</pubDate>
+      <category>Video</category>
+      <enclosure url="https://files.example.org/1.torrent" length="734003200" type="application/x-bittorrent"/>
+      <ext:seeders>12</ext:seeders>
+      <ext:leechers>3</ext:leechers>
+      <ext:infoHash>0123456789ABCDEF0123456789ABCDEF01234567</ext:infoHash>
+      <ext:size>700 MiB</ext:size>
+    </item>
+    <item>
+      <title><![CDATA[Group B &mdash; <Sample> Title & Co]]></title>
+      <link>magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH&amp;dn=Sample%20Title</link>
+      <pubDate>not a date</pubDate>
+    </item>
+    <item>
+      <title>Sample Title &#8211; 03 &unknown; &lt;v2&gt;</title>
+      <link>https://files.example.org/3.torrent</link>
+      <pubDate>Tue, 03 Mar 2026 08:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <description>An item with nothing to download and no title.</description>
+    </item>
+    <item>
+      <title>Sample Title - 05</title>
+      <link>file:///etc/passwd</link>
+      <enclosure url="javascript:alert(1)" length="-5"/>
+      <ext:magnetURI>magnet:?xt=urn:btih:nothex</ext:magnetURI>
+    </item>
+  </channel>
+</rss>
