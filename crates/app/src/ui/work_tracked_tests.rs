@@ -350,7 +350,7 @@ fn a_hidden_page_is_not_asked_for_again_when_the_lists_change(cx: &mut TestAppCo
     let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
     for _ in 0..3 {
         services.update(rig.cx, |s, cx| {
-            s.apply(Event::Remote(Arc::new(lists())), cx)
+            s.apply(Event::Remote(Arc::new(lists())), cx);
         });
         rig.draw();
     }
@@ -362,4 +362,31 @@ fn a_hidden_page_is_not_asked_for_again_when_the_lists_change(cx: &mut TestAppCo
     });
     rig.draw();
     assert_eq!(fake.count("details"), 1);
+}
+
+fn frames(rig: &mut Rig<'_>) -> usize {
+    rig.view.read_with(rig.cx, |v, _| v.drawn_spans.len())
+}
+
+#[gpui::test]
+fn a_hidden_page_skips_image_redraws_and_redraws_when_shown(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig(cx, 1600.0, 1200.0, listed(RKind::Anime, 1));
+    let images = rig.view.read_with(rig.cx, |v, _| v.images.clone());
+    let shown = frames(&mut rig);
+    images.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert!(
+        frames(&mut rig) > shown,
+        "an image redraws a page on screen"
+    );
+    rig.view.update(rig.cx, |v, cx| v.set_visible(false, cx));
+    rig.draw();
+    let hidden = frames(&mut rig);
+    images.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert_eq!(frames(&mut rig), hidden, "not behind another screen");
+    let hidden = frames(&mut rig);
+    rig.view.update(rig.cx, |v, cx| v.set_visible(true, cx));
+    rig.draw();
+    assert!(frames(&mut rig) > hidden, "shown again, it redraws");
 }

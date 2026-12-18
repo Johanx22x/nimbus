@@ -398,9 +398,11 @@ impl TrackedHost for WorkView {
         &mut self.tracked
     }
 
-    fn tracked_changed(&mut self, _: &mut Context<Self>) {
-        // The tracker's rows may have arrived.
-        self.groups = None;
+    fn tracked_changed(&mut self, part: Option<Part>, _: &mut Context<Self>) {
+        // The page or its schedule: the list's rows may change.
+        if matches!(part, None | Some(Part::Episodes)) {
+            self.groups = None;
+        }
     }
 }
 
@@ -416,7 +418,14 @@ impl WorkView {
         images: Entity<ImageCache>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        // An image arrived: redrawn only while on screen; shown again, the
+        // page redraws anyway.
+        cx.observe(&images, |this, _, cx| {
+            if this.tracked.visible() {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&services, |this, _, changed, cx| {
             if *changed == Changed::Library {
                 this.refresh_item(cx);
@@ -472,6 +481,9 @@ impl WorkView {
     /// as the user does when `navigated`, else as the lists or the library
     /// changed, which never asks again for a page that failed.
     fn sync_tracked(&mut self, navigated: bool, cx: &mut Context<Self>) {
+        // On disk, the Episodes tab is the files: no schedule to read.
+        let on_disk = self.item.as_ref().is_some_and(|i| i.local.is_some());
+        self.tracked.want_episodes(!on_disk);
         match self.item.as_ref().and_then(|i| i.remote) {
             Some(remote) if navigated => {
                 self.tracked.open(remote, cx);
@@ -1326,6 +1338,7 @@ impl WorkView {
             Tab::Episodes => {
                 let failed = if let Load::Failed(why) = &sections.episodes
                     && item.tab == MediaKind::Anime
+                    && item.local.is_none()
                 {
                     Some(details::failed(Part::Episodes, *why, cx))
                 } else {

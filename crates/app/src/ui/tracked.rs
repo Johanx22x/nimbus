@@ -42,9 +42,9 @@ pub trait TrackedHost: EventEmitter<Navigate> + Sized + 'static {
     /// Its tracker part.
     fn tracked(&mut self) -> &mut Tracked;
 
-    /// Something the tracker part shows has just changed (the page or a
-    /// section arrived), before the view is notified.
-    fn tracked_changed(&mut self, _cx: &mut Context<Self>) {}
+    /// Something the tracker part shows has just changed, before the view
+    /// is notified: the section `part`, or the page itself (`None`).
+    fn tracked_changed(&mut self, _part: Option<Part>, _cx: &mut Context<Self>) {}
 }
 
 /// The tracker part of a page: the work's page and its sections.
@@ -66,6 +66,8 @@ pub struct Tracked {
     rows: usize,
     /// Whether the page is on screen: sections are read only then.
     visible: bool,
+    /// Whether the page shows an anime's airing schedule.
+    episodes_wanted: bool,
     /// The sections read so far, per work, under [`Self::sections_tag`].
     sections: HashMap<RemoteKey, Sections>,
     /// The works in [`Self::sections`], most recently opened last.
@@ -93,6 +95,7 @@ impl Tracked {
             spoilers: false,
             rows: details::ROWS_STEP,
             visible: true,
+            episodes_wanted: true,
             sections: HashMap::new(),
             recent: VecDeque::new(),
             sections_tag: None,
@@ -250,6 +253,12 @@ impl Tracked {
         }
     }
 
+    /// Says whether the page shows an anime's airing schedule on its
+    /// Episodes tab: not when it lists the episodes on disk.
+    pub fn want_episodes(&mut self, wanted: bool) {
+        self.episodes_wanted = wanted;
+    }
+
     /// Whether its page is on screen.
     #[must_use]
     pub fn visible(&self) -> bool {
@@ -373,10 +382,12 @@ impl Tracked {
         let facts = s.facts == Load::Idle;
         let characters = s.characters.state == Load::Idle && s.characters.items.is_empty();
         let staff = s.staff.state == Load::Idle && s.staff.items.is_empty();
-        let episodes = anime && self.tab == Tab::Episodes && s.episodes == Load::Idle;
+        let episodes =
+            anime && self.episodes_wanted && self.tab == Tab::Episodes && s.episodes == Load::Idle;
         if facts {
             self.read_part(
                 key,
+                Part::Facts,
                 move |c: &Catalog| c.facts_tagged(key),
                 |s| s.facts = Load::Loading,
                 |s, r| s.facts = r.map_or_else(Load::Failed, |f| Load::Ready(Arc::new(f))),
@@ -392,6 +403,7 @@ impl Tracked {
         if episodes {
             self.read_part(
                 key,
+                Part::Episodes,
                 move |c: &Catalog| c.episodes_tagged(key),
                 |s| s.episodes = Load::Loading,
                 |s, r| s.episodes = r.map_or_else(Load::Failed, |e| Load::Ready(Arc::new(e))),
@@ -414,6 +426,7 @@ impl Tracked {
         if part == Part::Staff {
             self.read_part(
                 key,
+                part,
                 move |c: &Catalog| c.staff_tagged(key, at),
                 |s| s.staff.state = Load::Loading,
                 |s, r| fill(&mut s.staff, r),
@@ -422,6 +435,7 @@ impl Tracked {
         } else {
             self.read_part(
                 key,
+                part,
                 move |c: &Catalog| c.characters_tagged(key, at),
                 |s| s.characters.state = Load::Loading,
                 |s, r| fill(&mut s.characters, r),
@@ -435,6 +449,7 @@ impl Tracked {
     fn read_part<V: TrackedHost, T: Send + 'static>(
         &mut self,
         key: RemoteKey,
+        part: Part,
         read: impl FnOnce(&Catalog) -> (Result<T, Error>, ReadTag) + Send + 'static,
         mark: impl FnOnce(&mut Sections),
         apply: impl FnOnce(&mut Sections, Result<T, Failure>) + 'static,
@@ -470,7 +485,7 @@ impl Tracked {
                 };
                 if let Some(s) = this.sections.get_mut(&key) {
                     apply(s, result);
-                    v.tracked_changed(cx);
+                    v.tracked_changed(Some(part), cx);
                     cx.notify();
                 }
             });
@@ -510,7 +525,7 @@ impl Tracked {
                         tracing::warn!("a work page read did not finish");
                         this.state = PageState::Failed(Failure::Other);
                         this.failed_at = Some(this.now());
-                        v.tracked_changed(cx);
+                        v.tracked_changed(None, cx);
                         cx.notify();
                     }
                 });
@@ -533,7 +548,7 @@ impl Tracked {
                 if matches!(this.state, PageState::Ready(_)) {
                     this.details_ready(tag, cx);
                 }
-                v.tracked_changed(cx);
+                v.tracked_changed(None, cx);
                 cx.notify();
             });
         }));
