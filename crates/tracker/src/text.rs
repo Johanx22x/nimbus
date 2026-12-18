@@ -260,6 +260,24 @@ pub fn is_invisible(c: char) -> bool {
     )
 }
 
+/// Longest title or synonym kept, in characters; the rest is cut.
+pub const MAX_TITLE_CHARS: usize = 512;
+/// Longest genre name kept, in characters; the rest is cut.
+pub const MAX_GENRE_CHARS: usize = 64;
+/// Most genres, or synonyms, kept for one work.
+pub const MAX_LABELS: usize = 32;
+
+/// [`single_line`], cut to at most `max` characters.
+#[must_use]
+pub fn label(s: &str, max: usize) -> String {
+    let mut out = single_line(s);
+    if let Some((at, _)) = out.char_indices().nth(max) {
+        out.truncate(at);
+        out.truncate(out.trim_end().len());
+    }
+    out
+}
+
 /// A short label from the tracker (a title or a genre) made safe to show
 /// on one line: invisible characters removed, control characters and
 /// whitespace runs turned into one space, and the ends trimmed.
@@ -324,7 +342,7 @@ fn tidy(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_INPUT, is_invisible, plain_text, single_line};
+    use super::{MAX_INPUT, is_invisible, label, plain_text, single_line};
 
     #[test]
     fn breaks_are_kept_and_tags_dropped() {
@@ -471,5 +489,13 @@ mod tests {
     fn control_characters_become_spaces() {
         assert_eq!(plain_text("a\u{1b}[31mb\r\nc\u{0}d"), "a [31mb c d");
         assert_eq!(plain_text("&#27;x"), "x");
+    }
+
+    #[test]
+    fn labels_are_cut_on_a_character_boundary() {
+        assert_eq!(label("  Kite\u{200b}  Season ", 4), "Kite");
+        assert_eq!(label("Kite Season", 5), "Kite", "no trailing space");
+        assert_eq!(label("äöü", 2), "äö");
+        assert_eq!(label("short", 64), "short");
     }
 }

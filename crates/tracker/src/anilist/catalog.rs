@@ -15,7 +15,7 @@ use crate::{
     NextAiring, PageRequest, ReleaseStatus, RemoteId, ResultPage, Rgb, SearchQuery, Season,
     TimeRange,
     error::clean,
-    text::{plain_text, single_line},
+    text::{MAX_GENRE_CHARS, MAX_LABELS, label, plain_text},
 };
 
 /// The hosts image URLs may point to: the tracker's image host, the only
@@ -202,8 +202,9 @@ impl WireCard {
                 .unwrap_or_default()
                 .into_iter()
                 .flatten()
-                .map(|g| single_line(&g))
+                .map(|g| label(&g, MAX_GENRE_CHARS))
                 .filter(|g| !g.is_empty())
+                .take(MAX_LABELS)
                 .collect(),
             average_score: self
                 .weighted_score
@@ -461,7 +462,7 @@ impl Client {
             .unwrap_or_default()
             .into_iter()
             .flatten()
-            .map(|g| single_line(&g))
+            .map(|g| label(&g, MAX_GENRE_CHARS))
             .filter(|g| !g.is_empty())
             .collect())
     }

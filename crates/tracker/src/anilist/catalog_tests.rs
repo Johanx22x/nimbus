@@ -80,6 +80,32 @@ fn details_json() -> String {
 }
 
 #[test]
+fn long_titles_and_genre_floods_are_cut() {
+    let mut m = card_json(5, false, Some(12));
+    let o = m.as_object_mut().unwrap();
+    o.insert(
+        "title".into(),
+        json!({ "romaji": "ä".repeat(5000), "english": null, "native": null }),
+    );
+    o.insert("synonyms".into(), json!(vec!["x".repeat(900); 100]));
+    let mut genres: Vec<String> = (0..100).map(|i| format!("Genre {i}")).collect();
+    genres[0] = "g".repeat(300);
+    o.insert("genres".into(), json!(genres));
+    let body = json!({ "data": { "Media": m } }).to_string();
+    let (c, _server) = client(vec![Canned::json(200, &body)]);
+    let d = c
+        .media_details(None, MediaKind::Anime, RemoteId(5), AdultContent::Exclude)
+        .unwrap();
+    let media = &d.card.media;
+    assert_eq!(media.title.romaji.as_ref().unwrap().chars().count(), 512);
+    assert_eq!(media.synonyms.len(), 32);
+    assert!(media.synonyms.iter().all(|s| s.chars().count() == 512));
+    assert_eq!(d.card.genres.len(), 32);
+    assert_eq!(d.card.genres[0].chars().count(), 64);
+    assert_eq!(d.card.genres[1], "Genre 1");
+}
+
+#[test]
 fn a_work_page_is_read_whole() {
     let (c, server) = client(vec![Canned::json(200, &details_json())]);
     let d = c
