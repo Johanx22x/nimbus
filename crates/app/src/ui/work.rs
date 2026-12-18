@@ -1183,7 +1183,10 @@ impl WorkView {
         let measured = Rc::clone(&self.list_top);
         let handle = self.scroll.handle().clone();
         let reveal = self.tracked.reveal();
-        let next = next_row_y(groups, grid.cols, GROUP_GAP);
+        // Brought into view once the header is settled: the tracker's
+        // synopsis, still to come, would push the list down after it.
+        let settling = matches!(self.tracked.state(), remote_work::PageState::Loading);
+        let next = next_row_y(groups, grid.cols, GROUP_GAP).filter(|_| !settling);
         let view = cx.entity_id();
         let body = div()
             .debug_selector(|| "work-groups".into())

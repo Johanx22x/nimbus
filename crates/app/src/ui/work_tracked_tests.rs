@@ -626,3 +626,68 @@ fn a_schedule_that_fails_says_so_above_the_list(cx: &mut TestAppContext) {
     assert_eq!(fake.count("episodes"), 2);
     assert_eq!(rig.groups()[0].rows[8].state, RowState::NotAired);
 }
+
+#[gpui::test]
+fn the_next_chapter_stays_put_when_the_synopsis_arrives(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let local = LocalSnapshot {
+        works: vec![crate::services::library::tests::work(
+            6,
+            "Ember Library",
+            300,
+            0,
+            Some(2),
+        )],
+    };
+    let (jobs, runner) = fixtures::held();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        runner,
+        local,
+        (1600.0, 900.0),
+        WorkKey::Local(WorkId::from_raw(6)),
+    );
+    let mut snapshot = lists();
+    snapshot.entries[1].progress.count = 200;
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    services.update(rig.cx, |s, cx| {
+        s.apply(Event::Remote(Arc::new(snapshot)), cx);
+    });
+    rig.view.update(rig.cx, |v, cx| {
+        v.chapters = (1..=300)
+            .map(|n| super::tests::row(i64::from(n), None, n, None))
+            .collect();
+        v.groups = None;
+        cx.notify();
+    });
+    rig.draw();
+    rig.draw();
+    assert!(!rig.has("remote-work-synopsis"), "the tracker is still out");
+    // The tracker's page comes, and with it the synopsis over the list.
+    loop {
+        let queued = std::mem::take(&mut *jobs.lock().unwrap());
+        if queued.is_empty() {
+            break;
+        }
+        for job in queued {
+            job();
+        }
+        rig.draw();
+    }
+    rig.draw();
+    assert!(rig.has("remote-work-synopsis"));
+    let next = rig.bounds("work-chapter-201").expect("the next chapter");
+    // Brought into view again on the page as it now stands, it does not
+    // move: it was brought there with the synopsis in place.
+    rig.view.update(rig.cx, |v, cx| {
+        v.tracked.reveal().set(true);
+        cx.notify();
+    });
+    rig.draw();
+    rig.draw();
+    assert_eq!(
+        rig.bounds("work-chapter-201").map(|b| b.top()),
+        Some(next.top())
+    );
+}

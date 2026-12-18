@@ -2058,8 +2058,8 @@ pub fn reveal_row(
     cx.notify(view_id);
 }
 
-#[allow(clippy::too_many_lines)] // One row, drawn top to bottom.
 /// One row; `focus` makes it the row focus goes to.
+#[allow(clippy::too_many_lines)] // One row, drawn top to bottom.
 fn episode_row(r: &Row, kind: RemoteKind, focus: Option<&FocusHandle>, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let c = theme.colors;
