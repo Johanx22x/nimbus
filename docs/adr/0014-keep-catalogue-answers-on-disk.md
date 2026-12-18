@@ -28,10 +28,12 @@ must stay real time: the search palette, and airing times.
 2. Fresh data sends no request; stale data is replaced only when the
    tracker's answer differs.
 3. Search and "what airs next" are never older than the tracker's own
-   answer: a search always asks; an airing time that passes makes what
-   names it stale.
+   answer: a search always asks, from the palette or from Discover's
+   search box; an airing time that passes makes what names it stale.
 4. Nothing of one account or adult policy is ever shown under another,
    and nothing private (list entries, progress, tokens) is written.
+   What an account read says which works it looked at and follows: it
+   goes when the account does.
 5. Losing or damaging the file costs only time.
 6. New kinds of read and new filters need no change to the cache.
 
@@ -55,11 +57,19 @@ must stay real time: the search palette, and airing times.
 A separate SQLite file, `catalog.sqlite3` in the user's cache folder
 (`$XDG_CACHE_HOME/teno/catalog`, `0700`; file `0600`; WAL), owned by
 `storage::CatalogCache`: opaque values by key, with when each was stored,
-until when it is fresh and the tracker's version. One process holds it,
-as the library's writer lock does; a second instance runs without it.
-It is kept under 64 MiB by dropping the entries used least recently, is
-emptied when its schema version changes, and is deleted and started
-again when SQLite finds it damaged.
+until when it is fresh, the tracker's version, and an owner. One process
+holds it, as the library's writer lock does; a second instance runs
+without it. It is kept to about 64 MiB: the bytes of keys and values are
+counted as they go in and out (summed once when the file opens), and
+past the limit the entries used least recently go, through an index on
+(last use, size), so a write costs the same however full the cache is
+(measured: about 40 µs a write at 20,000 entries, where summing every
+size on each write had cost 8 to 18 ms). SQLite's pages and its log add
+a little on disk; Settings shows the database and its log as they are,
+and a prune of more than a megabyte moves the log into the file. The
+file does not wait for a sync to disk: a crash may lose the last writes
+or damage it, which costs reads. It is emptied when its schema version
+changes, and deleted and started again when SQLite finds it damaged.
 
 `Catalog` decides what goes in. A key is the kind of read, the session
 it was read under (the account or none, and the adult policy) and the
@@ -86,12 +96,29 @@ An airing time ends the freshness of every answer that names it as next
 (a work's page, its episodes, the schedule of the user's own works), a
 minute after it; the screens are woken then. A search is never served
 from the cache; when its results show a work whose kept page has a
-different card, that page is made stale. When the lists arrive, the
+different card, that page is made stale. A text search in Discover is a search too:
+never read from the disk nor written to it. When the lists arrive, the
 kept pages of their works that went stale are checked fifty to a
 request by the tracker's `updatedAt`; unchanged ones are fresh again
-without a read, changed ones are read again. "Clear cache" in Settings
-empties the file; signing out does not, since keys never cross
-accounts.
+without a read, and at most ten changed ones are read again on each
+check, a second apart, so a page the user opens meanwhile is not queued
+behind them; the rest wait for the next check or to be shown. A large
+kept schedule (over 64 KiB) is decoded on a background thread rather
+than for the first frame, and drawn when it is in. A work page that
+still names an episode as next after it aired is read again 5, 10, 20
+and 40 minutes later while it is open.
+
+Keys never cross accounts, but the rows of an account still tell which
+works it opened, and its own schedule which works it follows. So each
+row read under an account names its owner, as a digest of the account
+id (never the id or the name); when the account signs out or another
+signs in, every owned row is deleted, and anonymous rows stay. (Every
+account's, not all but the new one's: at a switch the session in force
+may still be the old one, and the new account loses only some reads.)
+A token refused mid-read sends the read again anonymously, and its
+answer is kept as anonymous. "Clear cache" in Settings deletes the
+files and starts again, on a background thread; a read under way at a
+clear or an account's removal does not write its answer after it.
 
 ## Consequences
 
@@ -110,6 +137,9 @@ accounts.
   episode (one airs every few minutes); it lives out its hour, and
   airing times on it are fixed times the screen compares with the
   clock.
+- A sign-out that the app does not live to finish (killed in the
+  second it takes) leaves the account's rows until the next sign-out,
+  switch or clear.
 - Catalogue types now derive serde. A field added later must be
   serialisable too; a value that no longer decodes is dropped and read
   again, and a change in meaning is a schema version bump.
