@@ -634,8 +634,8 @@ impl Render for WorkView {
                 .child(super::muted(cx.t("work-missing"), cx))
                 .into_any_element();
         };
-        let banner_art = cover::cover(&item.title, item.cover.as_deref(), &self.images, false, cx);
-        let cover_art = cover::cover(&item.title, item.cover.as_deref(), &self.images, true, cx);
+        let banner_art = cover::item_cover(&item, &self.services, &self.images, false, cx);
+        let cover_art = cover::item_cover(&item, &self.services, &self.images, true, cx);
         let side = theme.spacing.xl + px(16.0);
 
         let groups = if item.local.is_some() {

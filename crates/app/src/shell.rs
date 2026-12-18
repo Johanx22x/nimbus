@@ -20,7 +20,11 @@ use crate::{
     i18n::Translate,
     images::{DEFAULT_BUDGET, ImageCache},
     prefs::{self, Prefs},
-    services::{self, Services, session::LazyKeyring},
+    services::{
+        self, Services,
+        covers::{CoverMode, Covers},
+        session::LazyKeyring,
+    },
     settings::{Settings, SettingsStore, WindowGeometry},
     theme::{FONT_PREFERENCE, Theme, pick_font},
     ui::{palette::TogglePalette, root::AppRoot},
@@ -146,6 +150,12 @@ pub fn run() -> ExitCode {
         .detach();
 
         let images = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        // One cover downloader per app; it locks its cache folder.
+        let covers = Covers::default_dir().map_or_else(
+            || Covers::without(CoverMode::GeneratedNoCache),
+            |dir| Covers::open(&dir, tracker::DEFAULT_IMAGE_HOSTS),
+        );
+        cx.set_global(covers);
         let config = services_config(Prefs::settings(cx));
         let services = cx.new(|cx| Services::start(config, cx));
         let options = window_options(Prefs::settings(cx), cx);

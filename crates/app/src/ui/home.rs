@@ -124,7 +124,8 @@ impl HomeView {
     ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&services, |this, _, changed, cx| {
-            if *changed == Changed::Library {
+            // New airing times come in as upstream changes.
+            if matches!(*changed, Changed::Library | Changed::Upstream) {
                 this.rebuild(cx);
             }
             cx.notify();
@@ -458,9 +459,9 @@ impl HomeView {
         div()
             .absolute()
             .inset_0()
-            .child(cover::cover(
-                &item.title,
-                item.cover.as_deref(),
+            .child(cover::item_cover(
+                item,
+                &self.services,
                 &self.images,
                 false,
                 cx,
@@ -472,13 +473,7 @@ impl HomeView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let on = ix == self.carousel.index;
-        let art = cover::cover(
-            &slide.item.title,
-            slide.item.cover.as_deref(),
-            &self.images,
-            false,
-            cx,
-        );
+        let art = cover::item_cover(&slide.item, &self.services, &self.images, false, cx);
         let start = self.carousel.elapsed.as_secs_f32() / INTERVAL.as_secs_f32();
         let left = INTERVAL.saturating_sub(self.carousel.elapsed);
         let bar = on.then(|| {
@@ -801,7 +796,7 @@ impl HomeView {
             .enumerate()
             .map(|(ix, item)| {
                 let route = home::open_target(item);
-                let art = cover::cover(&item.title, item.cover.as_deref(), &self.images, true, cx);
+                let art = cover::item_cover(item, &self.services, &self.images, true, cx);
                 div()
                     .id(("recent", ix))
                     .debug_selector(move || format!("recent-{ix}"))
@@ -1280,5 +1275,46 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         assert_eq!(view.read_with(cx, |v, _| v.rebuilds()), before + 1);
+    }
+
+    #[gpui::test]
+    fn tracker_airing_times_rebuild_home_once_and_come_from_the_cache(cx: &mut TestAppContext) {
+        use crate::services::{
+            airing::CatalogAiring, catalog::tests::catalog, fake_catalog, search::NoSearch,
+        };
+        init(cx);
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Title 1", false);
+        let soon = SystemTime::now() + Duration::from_secs(60);
+        let at = soon
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        fake.put_airing(1, 2, at);
+        cx.update(|cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(CatalogAiring(catalog(&fake, None))),
+                search: Arc::new(NoSearch),
+            });
+        });
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(2))), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| HomeView::new(services.clone(), images, window, cx));
+        cx.run_until_parked();
+        assert_eq!(fake.count("airing"), 1);
+        let before = view.read_with(cx, |v, _| v.rebuilds());
+        // The fetch ended: the services say so, and Home builds again.
+        services.update(cx, |s, cx| s.apply(Event::Upstream(Vec::new()), cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.rebuilds()), before + 1);
+        services.update(cx, |s, cx| s.apply(Event::Upstream(Vec::new()), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            fake.count("airing"),
+            1,
+            "rebuilds read the cache, not the network"
+        );
     }
 }

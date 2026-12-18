@@ -518,7 +518,7 @@ impl LibraryView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let route = Route::Work(item.key);
-        let art = cover::cover(&item.title, item.cover.as_deref(), &self.images, true, cx);
+        let art = cover::item_cover(item, &self.services, &self.images, true, cx);
         #[allow(clippy::cast_precision_loss)]
         let fraction = item
             .total
