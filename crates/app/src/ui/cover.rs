@@ -528,10 +528,12 @@ impl CoverCard {
         self
     }
 
-    /// How far along the work is, 0 to 1, as a bar on the cover.
+    /// How far along the work is, 0 to 1, as a bar on the cover. Nothing
+    /// done yet draws no bar, and neither does a planned work (see
+    /// [`CoverCard::status`]): an empty track reads as broken.
     #[must_use]
     pub fn progress(mut self, fraction: Option<f32>) -> Self {
-        self.progress = fraction.map(|f| f.clamp(0.0, 1.0));
+        self.progress = fraction.map(|f| f.clamp(0.0, 1.0)).filter(|f| *f > 0.0);
         self
     }
 
@@ -549,13 +551,16 @@ impl CoverCard {
     }
 
     /// The card.
-    pub fn render(self, cx: &App) -> Stateful<Div> {
+    pub fn render(mut self, cx: &App) -> Stateful<Div> {
         let theme = Theme::get(cx);
         let c = theme.colors;
         let r = theme.radii.md;
         let group = SharedString::from(format!("cover-card-{}", self.selector));
         let lift = theme.shadows.lift.clone();
         let inset = theme.spacing.sm;
+        if matches!(self.status, Some((ListStatus::Planning, _))) {
+            self.progress = None;
+        }
         let status = self
             .status
             .map(|(s, tab)| super::status_badge(s, tab, super::BadgeOn::Art, cx));
@@ -599,7 +604,10 @@ impl CoverCard {
                         }),
                 )
             })
-            .when_some(self.progress, |d, f| d.child(progress_bar(f, theme)));
+            .when_some(self.progress, |d, f| {
+                let selector = format!("{}-bar", self.selector);
+                d.child(progress_bar(f, theme).debug_selector(move || selector.clone()))
+            });
         let selector = self.selector.clone();
         let card = div()
             .id(self.id)
