@@ -39,6 +39,8 @@ pub enum Route {
     Home,
     /// The user's library.
     Library,
+    /// Discover: the tracker's lists as a cover grid.
+    Discover,
     /// The airing schedule. A placeholder until the tracker's airing
     /// times land.
     Schedule,

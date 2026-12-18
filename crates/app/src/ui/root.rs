@@ -14,6 +14,7 @@ use gpui::{
 
 use super::{
     Back, Navigate, button,
+    discover::DiscoverView,
     home::HomeView,
     library::LibraryView,
     lists::{DialogEvent, ListDialog, OpenListDialog},
@@ -48,6 +49,7 @@ pub struct AppRoot {
     services: Entity<Services>,
     home: Entity<HomeView>,
     library: Entity<LibraryView>,
+    discover: Entity<DiscoverView>,
     work: Entity<WorkView>,
     /// The page of a work outside the user's lists.
     remote_work: Entity<RemoteWorkView>,
@@ -74,6 +76,11 @@ impl AppRoot {
         let inbox = cx.new(|_| LinkInbox::default());
         let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
+        let discover = cx.new(|cx| DiscoverView::new(services.clone(), images.clone(), cx));
+        cx.subscribe(&discover, |this, _, Navigate(route), cx| {
+            this.navigate(*route, cx);
+        })
+        .detach();
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
@@ -127,6 +134,7 @@ impl AppRoot {
             services,
             home,
             library,
+            discover,
             work,
             remote_work,
             reader,
@@ -249,6 +257,7 @@ impl AppRoot {
         match self.history.previous() {
             Some(Route::Library) | None => self.library.read(cx).back_label(cx),
             Some(Route::Home) => cx.t("nav-home"),
+            Some(Route::Discover) => cx.t("nav-discover"),
             Some(Route::Schedule) => cx.t("nav-schedule"),
             Some(Route::Settings) => cx.t("nav-settings"),
             Some(Route::Login) => cx.t("nav-account"),
@@ -260,6 +269,9 @@ impl AppRoot {
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
         let home = self.history.current() == Route::Home;
         self.home.update(cx, |h, cx| h.set_visible(home, cx));
+        let discover = self.history.current() == Route::Discover;
+        self.discover
+            .update(cx, |d, cx| d.set_visible(discover, cx));
         match self.history.current() {
             Route::Reader(work) => self.reader.update(cx, |reader, cx| reader.open(work, cx)),
             Route::Work(work) => {
@@ -379,6 +391,7 @@ impl AppRoot {
             .child(Self::search_button(cx))
             .child(self.nav_entry("nav-home", cx.t("nav-home"), Route::Home, cx))
             .child(self.nav_entry("nav-library", cx.t("nav-library"), Route::Library, cx))
+            .child(self.nav_entry("nav-discover", cx.t("nav-discover"), Route::Discover, cx))
             .child(self.nav_entry("nav-schedule", cx.t("nav-schedule"), Route::Schedule, cx))
             .child(self.nav_entry("nav-settings", cx.t("nav-settings"), Route::Settings, cx))
             .child(self.nav_entry("nav-account", cx.t("nav-account"), Route::Login, cx))
@@ -540,6 +553,7 @@ impl AppRoot {
 }
 
 impl Render for AppRoot {
+    #[allow(clippy::too_many_lines)] // The window's layout tree, top to bottom.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.focus_root) {
             window.focus(&self.focus, cx);
@@ -549,6 +563,7 @@ impl Render for AppRoot {
             Route::Home => self.home.clone().into_any_element(),
             Route::Schedule => super::schedule::render(cx).into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
+            Route::Discover => self.discover.clone().into_any_element(),
             Route::Work(key) if self.remote_only(key, cx).is_some() => {
                 self.remote_work.clone().into_any_element()
             }
@@ -1375,6 +1390,40 @@ mod tests {
             .expect("the back button is drawn");
         cx.simulate_click(back.center(), gpui::Modifiers::none());
         root.read_with(cx, |r, _| assert_eq!(r.history().current(), Route::Home));
+    }
+
+    #[gpui::test]
+    fn discover_reads_only_while_it_is_on_top(cx: &mut TestAppContext) {
+        use crate::services::{catalog::tests as catalogs, fake_catalog};
+        init(cx);
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Kite Season", false);
+        let services = cx.new(|_| Services::detached());
+        let catalog = catalogs::catalog(&fake, None);
+        services.update(cx, |s, _| s.set_catalog(catalog));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        assert_eq!(fake.count("browse"), 0, "not read behind Home");
+        let entry = cx
+            .debug_bounds("nav-discover")
+            .expect("the sidebar links Discover");
+        cx.simulate_click(entry.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.history().current(), Route::Discover);
+        });
+        assert_eq!(fake.count("browse"), 1);
+        assert!(cx.debug_bounds("discover-card-0").is_some());
+        cx.simulate_keystrokes("ctrl-1");
+        root.update(cx, |r, cx| {
+            r.discover.update(cx, |d, cx| {
+                d.set_mode(crate::services::discover::Mode::Top, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(fake.count("browse"), 1, "hidden behind the library");
     }
 
     #[gpui::test]
