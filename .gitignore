@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Build output
+/target/
+
+# Local data must never be committed: databases, logs, user config, tokens.
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.log
+config.toml
+!/.cargo/config.toml
+.env
+*.token
+
+# Media and archives: tests generate their own fixtures at runtime.
+*.mkv
+*.mp4
+*.webm
+*.torrent
+*.cbz
+*.cbr
+*.epub
+*.pdf
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
