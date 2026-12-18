@@ -1187,32 +1187,43 @@ mod tests {
     /// not.
     #[gpui::test]
     fn artwork_loading_counts_covers_only(cx: &mut TestAppContext) {
-        // No download or page slot: what goes there waits.
-        let lanes = Lanes {
-            pages: 0,
-            fetches: 0,
-            art: 1,
-        };
-        let cache = cx.new(|_| ImageCache::with_lanes(DEFAULT_BUDGET, lanes));
+        // One download slot, on a thread of its own.
+        let cache = threaded(cx, 1);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
         cache.update(cx, |cache, cx| {
-            let job = Job::new(Lane::Art, || {
-                let revalidate = Job::new(Lane::Fetch, || Ok(Step::Done(decoded(20, 30))));
+            let job = Job::new(Lane::Art, move || {
+                let revalidate = Job::new(Lane::Fetch, move || {
+                    let _ = wait.recv();
+                    Ok(Step::Done(decoded(20, 30)))
+                });
                 Ok(Step::Show(decoded(10, 15), revalidate))
             });
             cache.request("cover", || ImageInput::Job(job), cx);
-            cache.request("banner", || quick(Lane::Fetch), cx);
-            assert_eq!(cache.artwork_loading(), 2);
+            assert_eq!(cache.artwork_loading(), 1);
         });
-        cx.run_until_parked();
+        // The cover is shown and its revalidation holds the download slot.
+        wait_for(&cache, cx, |c| {
+            c.holds(&"cover".into()) && c.running_in(Lane::Fetch) == 1
+        });
         cache.update(cx, |cache, cx| {
-            assert!(cache.holds(&"cover".into()), "shown");
             assert_eq!(cache.artwork_finished(), 1);
-            assert_eq!(cache.in_flight(), 2, "the banner and the revalidation");
-            assert_eq!(cache.artwork_loading(), 1, "only the banner");
+            assert_eq!(cache.in_flight(), 1, "the revalidation runs");
+            assert_eq!(cache.artwork_loading(), 0, "but it is not a cover loading");
+            cache.request("banner", || quick(Lane::Fetch), cx);
+            assert_eq!(cache.artwork_loading(), 1, "the banner waits");
             let bytes: Arc<[u8]> = png(8, 8).into();
             cache.request("page-1", || ImageInput::Bytes(bytes), cx);
             assert_eq!(cache.in_flight(), 3);
             assert_eq!(cache.artwork_loading(), 1, "a page is not a cover");
+        });
+        go.send(()).unwrap();
+        wait_for(&cache, cx, |c| c.in_flight() == 0);
+        cache.read_with(cx, |cache, _| {
+            assert_eq!(
+                cache.artwork_finished(),
+                2,
+                "the cover and the banner; not the revalidation"
+            );
         });
     }
 

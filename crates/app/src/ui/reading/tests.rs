@@ -887,3 +887,19 @@ fn opening_a_chapter_the_last_account_finished_reads_nothing_for_the_next(cx: &m
         0
     );
 }
+
+#[gpui::test]
+fn ctrl_b_leaves_the_sidebar_under_the_full_reader(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    assert_eq!(app.presentation(), Some(Presentation::Full));
+    let folded = |app: &mut App<'_>| {
+        app.root
+            .read_with(app.cx, |r, cx| r.sidebar().read(cx).is_collapsed())
+    };
+    app.keys("ctrl-b");
+    assert!(!folded(&mut app), "the reader covers the sidebar");
+    app.present(Presentation::Docked);
+    app.keys("ctrl-b");
+    assert!(folded(&mut app), "docked, the sidebar shows and folds");
+}

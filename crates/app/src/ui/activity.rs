@@ -343,6 +343,11 @@ impl ActivityIndicator {
 
     /// Follows the cache's covers: a batch starts once nothing was
     /// loading, and when it ends the row lingers for [`COVERS_GRACE`].
+    /// Called on every notification of the cache: it notifies whenever a
+    /// job ends, the only way the count reaches zero. Requests that start
+    /// nothing do not notify, but [`Self::covers_row`] reads the count
+    /// itself, and their batch is measured from the last idle all the
+    /// same.
     fn follow_covers(&mut self, cx: &mut Context<Self>) {
         let images = self.images.read(cx);
         let (left, finished) = (images.artwork_loading(), images.artwork_finished());
@@ -1125,8 +1130,6 @@ impl ActivityIndicator {
 
 impl Render for ActivityIndicator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Requests that start no job yet do not notify; catch up here.
-        self.follow_covers(cx);
         let activity = self.activity(cx);
         let now = SystemTime::now();
         let has_tracker = self.services.read(cx).tracker().is_some();
