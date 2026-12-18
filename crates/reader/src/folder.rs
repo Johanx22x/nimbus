@@ -6,6 +6,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::natural::natural_cmp;
 use crate::source::{check_index, is_hidden, is_image_name};
@@ -75,7 +76,7 @@ impl FolderSource {
         let pages = found
             .iter()
             .map(|(name, _, size)| Page {
-                name: name.clone(),
+                name: Arc::from(name.as_str()),
                 size: Some(*size),
             })
             .collect();
@@ -114,7 +115,7 @@ impl PageSource for FolderSource {
         let file = open_page(path).map_err(|e| {
             if is_loop(&e) {
                 ReaderError::Symlink {
-                    name: self.pages[index].name.clone(),
+                    name: self.pages[index].name.to_string(),
                 }
             } else {
                 ReaderError::Io(e)
@@ -131,7 +132,7 @@ impl PageSource for FolderSource {
         file.take(limit + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit {
             return Err(ReaderError::EntryTooLarge {
-                name: self.pages[index].name.clone(),
+                name: self.pages[index].name.to_string(),
                 size: bytes.len() as u64,
                 limit,
             });

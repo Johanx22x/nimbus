@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use zip::CompressionMethod;
 use zip::ZipArchive;
@@ -30,7 +30,7 @@ impl<T: Read + Seek + Send> ReadSeek for T {}
 /// One checked file entry of an archive.
 #[derive(Debug, Clone)]
 pub(crate) struct Entry {
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
     index: usize,
     pub(crate) size: u64,
 }
@@ -42,7 +42,7 @@ pub(crate) struct GuardedZip {
     /// are left out: they are never read.
     entries: Vec<Entry>,
     /// Entry position by name; the first entry wins for duplicate names.
-    by_name: HashMap<String, usize>,
+    by_name: HashMap<Arc<str>, usize>,
     limits: BookLimits,
 }
 
@@ -105,12 +105,16 @@ impl GuardedZip {
                     limit: limits.max_entry_size,
                 });
             }
-            entries.push(Entry { name, index, size });
+            entries.push(Entry {
+                name: Arc::from(name),
+                index,
+                size,
+            });
         }
 
         let mut by_name = HashMap::with_capacity(entries.len());
         for (position, entry) in entries.iter().enumerate() {
-            by_name.entry(entry.name.clone()).or_insert(position);
+            by_name.entry(Arc::clone(&entry.name)).or_insert(position);
         }
         Ok(Self {
             archive: Mutex::new(archive),
@@ -134,7 +138,7 @@ impl GuardedZip {
         let cap = cap.min(self.limits.max_entry_size);
         if entry.size > cap {
             return Err(ReaderError::EntryTooLarge {
-                name: entry.name.clone(),
+                name: entry.name.to_string(),
                 size: entry.size,
                 limit: cap,
             });
@@ -147,7 +151,7 @@ impl GuardedZip {
             .map_err(|e| from_zip(e, &entry.name))?;
         if file.encrypted() {
             return Err(ReaderError::Encrypted {
-                name: entry.name.clone(),
+                name: entry.name.to_string(),
             });
         }
         if !matches!(
@@ -155,7 +159,7 @@ impl GuardedZip {
             CompressionMethod::Stored | CompressionMethod::Deflated
         ) {
             return Err(ReaderError::UnsupportedCompression {
-                name: entry.name.clone(),
+                name: entry.name.to_string(),
             });
         }
 
@@ -173,7 +177,7 @@ impl GuardedZip {
             })?;
         if read as u64 != entry.size {
             return Err(ReaderError::SizeMismatch {
-                name: entry.name.clone(),
+                name: entry.name.to_string(),
             });
         }
         Ok(bytes)

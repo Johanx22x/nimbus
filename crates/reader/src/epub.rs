@@ -15,10 +15,11 @@
 //! Each spine item, in order, gives at most one page: the item itself when
 //! it is a raster image, or else the first `<img src>` or SVG
 //! `<image href>` in its markup (XHTML or a standalone SVG page). Items
-//! with no image, such as a text title page, are skipped. Each document is
-//! scanned once and each image is one page, however often the spine
-//! repeats it; the spine may list at most [`BookLimits::max_entries`]
-//! items, and the page markup read at open has a budget of its own.
+//! with no image, such as a text title page, are skipped. A repeated item
+//! is repeated as a page, as fixed-layout books do with blank pages to
+//! pair spreads; each document is still scanned only once. The spine may
+//! list at most [`BookLimits::max_entries`] items, and the page markup read
+//! at open has a budget of its own.
 //!
 //! # Reflowable text
 //!
@@ -30,7 +31,7 @@
 //! (`pre-paginated`) books are read as images whatever text they carry.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::path::Path;
 
@@ -107,59 +108,42 @@ impl EpubSource {
             });
         }
 
-        // A spine may list one document many times. Each document is
-        // scanned once and each image becomes one page, so repeats cost
-        // neither memory nor decompression.
+        // A spine may list one document many times, on purpose: fixed-layout
+        // books repeat a blank page to keep spreads paired. Every item is
+        // a page, but each document is scanned once and pages share the
+        // entry's name, so repeats cost neither decompression nor copies.
         let markup_budget = limits
             .max_document_size
             .saturating_mul(MARKUP_BUDGET_DOCUMENTS);
         let mut markup_read: u64 = 0;
         let mut scanned: HashMap<usize, Option<usize>> = HashMap::new();
-        let mut seen: HashSet<usize> = HashSet::new();
+        // The page each manifest item resolves to, so a repeated itemref
+        // costs a lookup, not a decode and hash of its (maybe long) href.
+        let mut resolved: HashMap<usize, Option<usize>> = HashMap::new();
         let mut pages = Vec::new();
         let mut entries = Vec::new();
         for item in epub.spine() {
             let Some(manifest) = item.manifest_entry() else {
                 continue;
             };
-            let href = manifest.href().decode();
-            let doc_name = href.trim_start_matches('/');
-            let Some(doc) = zip.position(doc_name) else {
-                continue;
-            };
-            let media_type = manifest.media_type();
-            // SVG pages are markup that wraps an image, not images.
-            let image = if media_type.starts_with("image/") && media_type != "image/svg+xml" {
-                Some(doc)
-            } else if let Some(&image) = scanned.get(&doc) {
-                image
+            let page = if let Some(&page) = resolved.get(&manifest.index()) {
+                page
             } else {
-                let entry = &zip.entries()[doc];
-                markup_read = markup_read.saturating_add(entry.size);
-                if markup_read > markup_budget {
-                    return Err(ReaderError::TotalSizeTooLarge {
-                        total: markup_read,
-                        limit: markup_budget,
-                    });
-                }
-                let markup = zip.read(entry, limits.max_document_size)?;
-                let scan = scan_markup(&markup);
-                if !fixed_layout && scan.text_chars > TEXT_PAGE_CHARS {
-                    return Err(ReaderError::ReflowableEpub);
-                }
-                let image = scan
-                    .image
-                    .and_then(|reference| resolve(doc_name, &reference))
-                    .and_then(|name| zip.position(&name));
-                scanned.insert(doc, image);
-                image
+                let page = resolve_item(
+                    &zip,
+                    &manifest,
+                    &mut scanned,
+                    &mut markup_read,
+                    markup_budget,
+                    fixed_layout,
+                    limits,
+                )?;
+                resolved.insert(manifest.index(), page);
+                page
             };
-            let Some(position) = image.filter(|&p| is_image_name(&zip.entries()[p].name)) else {
+            let Some(position) = page else {
                 continue;
             };
-            if !seen.insert(position) {
-                continue;
-            }
             let entry = &zip.entries()[position];
             pages.push(Page {
                 name: entry.name.clone(),
@@ -208,6 +192,52 @@ impl PageSource for EpubSource {
     }
 }
 
+/// The archive position of the page image that one manifest item shows,
+/// scanning its markup once per document.
+fn resolve_item(
+    zip: &GuardedZip,
+    manifest: &rbook::epub::manifest::EpubManifestEntry<'_>,
+    scanned: &mut HashMap<usize, Option<usize>>,
+    markup_read: &mut u64,
+    markup_budget: u64,
+    fixed_layout: bool,
+    limits: BookLimits,
+) -> Result<Option<usize>, ReaderError> {
+    let href = manifest.href().decode();
+    let doc_name = href.trim_start_matches('/');
+    let Some(doc) = zip.position(doc_name) else {
+        return Ok(None);
+    };
+    let media_type = manifest.media_type();
+    // SVG pages are markup that wraps an image, not images.
+    let image = if media_type.starts_with("image/") && media_type != "image/svg+xml" {
+        Some(doc)
+    } else if let Some(&image) = scanned.get(&doc) {
+        image
+    } else {
+        let entry = &zip.entries()[doc];
+        *markup_read = markup_read.saturating_add(entry.size);
+        if *markup_read > markup_budget {
+            return Err(ReaderError::TotalSizeTooLarge {
+                total: *markup_read,
+                limit: markup_budget,
+            });
+        }
+        let markup = zip.read(entry, limits.max_document_size)?;
+        let scan = scan_markup(&markup);
+        if !fixed_layout && scan.text_chars > TEXT_PAGE_CHARS {
+            return Err(ReaderError::ReflowableEpub);
+        }
+        let image = scan
+            .image
+            .and_then(|reference| resolve(doc_name, &reference))
+            .and_then(|name| zip.position(&name));
+        scanned.insert(doc, image);
+        image
+    };
+    Ok(image.filter(|&p| is_image_name(&zip.entries()[p].name)))
+}
+
 /// Copies the package files into a new in-memory archive for the EPUB
 /// parser, each read under the document limit.
 fn package_copy(zip: &GuardedZip, limits: BookLimits) -> Result<Vec<u8>, ReaderError> {
@@ -217,8 +247,8 @@ fn package_copy(zip: &GuardedZip, limits: BookLimits) -> Result<Vec<u8>, ReaderE
     let mut total: u64 = 0;
     let mut copied = false;
     for entry in zip.entries() {
-        let package_file = entry.name == "mimetype"
-            || entry.name == "META-INF/container.xml"
+        let package_file = &*entry.name == "mimetype"
+            || &*entry.name == "META-INF/container.xml"
             || extension(&entry.name).as_deref() == Some("opf");
         if !package_file {
             continue;
@@ -231,7 +261,7 @@ fn package_copy(zip: &GuardedZip, limits: BookLimits) -> Result<Vec<u8>, ReaderE
             });
         }
         let bytes = zip.read(entry, limits.max_document_size)?;
-        out.start_file(entry.name.as_str(), options)
+        out.start_file(&*entry.name, options)
             .and_then(|()| out.write_all(&bytes).map_err(Into::into))
             .map_err(|e| ReaderError::UnsupportedEpub(e.to_string()))?;
         copied = true;

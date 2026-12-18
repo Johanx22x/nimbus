@@ -28,7 +28,7 @@ fn folder_pages_come_in_natural_order() {
     write(&dir.path().join("sub"), "0.png", &png(1, 1));
 
     let source = FolderSource::open(dir.path(), BookLimits::default()).unwrap();
-    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<_> = source.pages().iter().map(|p| &*p.name).collect();
     assert_eq!(names, ["1.webp", "2.png", "10.jpg", "cover.gif"]);
     assert_eq!(source.read_page(0).unwrap(), png(1, 1));
 }
@@ -44,7 +44,7 @@ fn symlinks_in_a_folder_are_skipped_and_counted() {
     // A link that does not look like a page is not counted.
     std::os::unix::fs::symlink(outside.path(), dir.path().join("elsewhere")).unwrap();
     let source = FolderSource::open(dir.path(), BookLimits::default()).unwrap();
-    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<_> = source.pages().iter().map(|p| &*p.name).collect();
     assert_eq!(names, ["1.png"]);
     assert_eq!(source.skipped(), 1);
 }

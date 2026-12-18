@@ -3,14 +3,17 @@
 
 //! The page-source trait shared by every book format.
 
+use std::sync::Arc;
+
 use crate::ReaderError;
 
 /// One page of a book, in reading order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
     /// The page's name inside the book: an entry path in an archive or
-    /// a file name in a folder. For display and debugging only.
-    pub name: String,
+    /// a file name in a folder. For display and debugging only. Shared,
+    /// not copied, between pages that show the same entry.
+    pub name: Arc<str>,
     /// The size the book declares for the page bytes, if known.
     pub size: Option<u64>,
 }

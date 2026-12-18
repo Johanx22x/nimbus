@@ -20,7 +20,7 @@ fn three_pages() -> Vec<Vec<u8>> {
 }
 
 fn check_pages(source: &EpubSource) {
-    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<_> = source.pages().iter().map(|p| &*p.name).collect();
     assert_eq!(
         names,
         [
@@ -131,7 +131,7 @@ fn image_references_outside_the_archive_are_skipped() {
     ]);
     let source = open(bytes).unwrap();
     assert_eq!(source.len(), 1);
-    assert_eq!(source.pages()[0].name, "ok.png");
+    assert_eq!(&*source.pages()[0].name, "ok.png");
 }
 
 /// An EPUB 3 with the given manifest items, spine idrefs and files.
@@ -158,7 +158,7 @@ fn custom_epub(layout: &str, manifest: &str, spine: &str, files: Vec<(&str, Vec<
 const FIXED: &str = r#"<meta property="rendition:layout">pre-paginated</meta>"#;
 
 #[test]
-fn a_repeated_spine_item_is_one_page() {
+fn a_repeated_spine_item_repeats_the_page() {
     let manifest = r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
 <item id="i" href="i.png" media-type="image/png"/>"#;
     let spine = r#"<itemref idref="a"/><itemref idref="i"/>"#.repeat(500);
@@ -175,7 +175,32 @@ fn a_repeated_spine_item_is_one_page() {
         ],
     );
     let source = open(bytes).unwrap();
-    assert_eq!(source.len(), 1);
+    assert_eq!(source.len(), 1000);
+    assert!(source.pages().iter().all(|p| &*p.name == "i.png"));
+}
+
+#[test]
+fn repeated_blank_pages_keep_spreads_aligned() {
+    let manifest = r#"<item id="b" href="blank.png" media-type="image/png"/>
+<item id="p1" href="p1.png" media-type="image/png"/>
+<item id="p2" href="p2.png" media-type="image/png"/>"#;
+    let spine =
+        r#"<itemref idref="b"/><itemref idref="p1"/><itemref idref="b"/><itemref idref="p2"/>"#;
+    let bytes = custom_epub(
+        FIXED,
+        manifest,
+        spine,
+        vec![
+            ("blank.png", png(1, 1)),
+            ("p1.png", png(2, 2)),
+            ("p2.png", png(3, 3)),
+        ],
+    );
+    let source = open(bytes).unwrap();
+    let names: Vec<_> = source.pages().iter().map(|p| &*p.name).collect();
+    assert_eq!(names, ["blank.png", "p1.png", "blank.png", "p2.png"]);
+    assert_eq!(source.read_page(2).unwrap(), png(1, 1));
+    assert_eq!(source.read_page(3).unwrap(), png(3, 3));
 }
 
 #[test]
@@ -216,7 +241,7 @@ fn a_document_repeated_in_the_spine_is_read_once() {
         vec![("a.xhtml", page.into_bytes()), ("i.png", png(1, 1))],
     );
     let source = EpubSource::from_reader(Box::new(Cursor::new(bytes)), limits).unwrap();
-    assert_eq!(source.len(), 1);
+    assert_eq!(source.len(), 40);
 }
 
 #[test]
@@ -274,7 +299,7 @@ fn standalone_svg_pages_are_read_as_markup() {
         ],
     );
     let source = open(bytes).unwrap();
-    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<_> = source.pages().iter().map(|p| &*p.name).collect();
     assert_eq!(names, ["img/1.png", "img/2.png"]);
 }
 

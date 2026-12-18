@@ -28,7 +28,7 @@ fn pages_come_in_natural_order() {
         stored("Page3.PNG", png(4, 4)),
     ]);
     let source = open(archive).unwrap();
-    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<_> = source.pages().iter().map(|p| &*p.name).collect();
     assert_eq!(names, ["page1.png", "page2.png", "Page3.PNG", "page10.png"]);
     assert_eq!(source.read_page(1).unwrap(), png(2, 2));
     assert_eq!(source.read_page(3).unwrap(), png(1, 1));
@@ -47,7 +47,7 @@ fn subfolders_sort_as_paths_and_non_pages_are_ignored() {
         stored("notes.txt", b"fictional notes".to_vec()),
     ]);
     let source = open(archive).unwrap();
-    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<_> = source.pages().iter().map(|p| &*p.name).collect();
     assert_eq!(names, ["ch2/p1.jpg", "ch2/p2.jpg", "ch10/p1.jpg"]);
 }
 
@@ -58,7 +58,7 @@ fn dot_slash_entries_are_pages() {
         stored("./001.jpg", png(1, 1)),
     ]);
     let source = open(archive).unwrap();
-    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    let names: Vec<_> = source.pages().iter().map(|p| &*p.name).collect();
     assert_eq!(names, ["./001.jpg", "./002.jpg"]);
 }
 
@@ -250,7 +250,7 @@ fn legacy_cp437_names_are_read() {
     let mut archive = zip(&[stored("pX.png", png(1, 1))]);
     assert_eq!(patch(&mut archive, b"pX.png", b"p\x81.png"), 2);
     let source = open(archive).unwrap();
-    assert_eq!(source.pages()[0].name, "pü.png");
+    assert_eq!(&*source.pages()[0].name, "pü.png");
 }
 
 #[test]
