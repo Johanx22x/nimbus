@@ -317,8 +317,6 @@ impl LoginView {
     }
 }
 
-/// What to say about where a new token went: nothing when it is in the
-/// secret store.
 /// The message id naming `language`.
 fn title_language_label(language: TitleLanguage) -> &'static str {
     match language {
@@ -328,6 +326,8 @@ fn title_language_label(language: TitleLanguage) -> &'static str {
     }
 }
 
+/// What to say about where a new token went: nothing when it is in the
+/// secret store.
 fn store_note(stored: &StoreStatus) -> Option<&'static str> {
     match stored {
         StoreStatus::Persistent => None,
