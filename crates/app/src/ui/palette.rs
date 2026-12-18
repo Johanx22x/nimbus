@@ -305,6 +305,10 @@ impl Palette {
                 let _ = tx.send_blocking(searcher.search(&query));
             }));
             let Ok(hits) = rx.recv().await else {
+                // The search never ran or never answered: no tracker
+                // hits, and no longer searching.
+                tracing::warn!("a tracker search did not finish");
+                let _ = this.update(cx, |this, cx| this.apply_hits(generation, Vec::new(), cx));
                 return;
             };
             let _ = this.update(cx, |this, cx| this.apply_hits(generation, hits, cx));

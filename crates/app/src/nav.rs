@@ -41,8 +41,7 @@ pub enum Route {
     Library,
     /// Discover: the tracker's lists as a cover grid.
     Discover,
-    /// The airing schedule. A placeholder until the tracker's airing
-    /// times land.
+    /// The airing schedule: a week or a month of episodes.
     Schedule,
     /// One work's detail page.
     Work(WorkKey),

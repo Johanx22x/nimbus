@@ -120,7 +120,8 @@ pub fn play_target(item: &Item) -> Option<Route> {
     (item.tab == MediaKind::Manga && item.on_disk).then_some(Route::Reader(item.key))
 }
 
-fn local_date(at: SystemTime, tz: &TimeZone) -> Option<Date> {
+/// The local date of `at` in `tz`.
+pub(crate) fn local_date(at: SystemTime, tz: &TimeZone) -> Option<Date> {
     Timestamp::try_from(at)
         .ok()
         .map(|t| t.to_zoned(tz.clone()).date())
@@ -252,12 +253,19 @@ fn day_start(date: Date, tz: &TimeZone) -> Option<SystemTime> {
         .map(|z| SystemTime::from(z.timestamp()))
 }
 
+/// The span of `days` local days from the start of `first`. Days are
+/// counted on the calendar, so a span across a daylight saving change is
+/// an hour shorter or longer than `days` times 24 hours.
+#[must_use]
+pub fn days_span(first: Date, days: i64, tz: &TimeZone) -> Option<(SystemTime, SystemTime)> {
+    let end = first.checked_add(jiff::Span::new().days(days)).ok()?;
+    Some((day_start(first, tz)?, day_start(end, tz)?))
+}
+
 /// The span "This week" covers: from the start of today, seven days.
 #[must_use]
 pub fn week_span(now: SystemTime, tz: &TimeZone) -> Option<(SystemTime, SystemTime)> {
-    let today = local_date(now, tz)?;
-    let end = today.checked_add(jiff::Span::new().days(7)).ok()?;
-    Some((day_start(today, tz)?, day_start(end, tz)?))
+    days_span(local_date(now, tz)?, 7, tz)
 }
 
 /// How long until what Home shows goes out of date: the next local

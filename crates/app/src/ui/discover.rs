@@ -285,6 +285,12 @@ impl DiscoverView {
         }));
     }
 
+    /// Whether the screen is seen, so it may read.
+    #[must_use]
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+
     /// The tab shown.
     #[must_use]
     pub fn tab(&self) -> MediaKind {

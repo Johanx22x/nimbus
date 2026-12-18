@@ -23,7 +23,7 @@ impl Store {
     ///
     /// [`Error::NotFound`] if the chapter does not exist.
     pub fn set_progress(&self, chapter: ChapterId, progress: ChapterProgress) -> Result<bool> {
-        self.write(move |tx| set_progress_in(tx, chapter, progress))
+        self.write(move |tx| set_progress_in(tx, chapter, progress, false))
     }
 
     /// Records progress in a chapter and, in the same transaction, queues
@@ -41,8 +41,36 @@ impl Store {
         progress: ChapterProgress,
         queue: Option<(TrackerKey, ProgressUpdate)>,
     ) -> Result<(bool, Option<Enqueued>)> {
+        self.progress_and_enqueue(chapter, progress, queue, false)
+    }
+
+    /// [`Store::set_progress_and_enqueue`] for reading: a chapter stored as
+    /// completed stays completed, whatever `progress.completed` says, so
+    /// turning back a page in a read chapter never makes it unread. The
+    /// check runs inside the write, so no stale read can undo it. Marking
+    /// a chapter unread on purpose goes through the plain variant.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the chapter does not exist.
+    pub fn record_reading_progress(
+        &self,
+        chapter: ChapterId,
+        progress: ChapterProgress,
+        queue: Option<(TrackerKey, ProgressUpdate)>,
+    ) -> Result<(bool, Option<Enqueued>)> {
+        self.progress_and_enqueue(chapter, progress, queue, true)
+    }
+
+    fn progress_and_enqueue(
+        &self,
+        chapter: ChapterId,
+        progress: ChapterProgress,
+        queue: Option<(TrackerKey, ProgressUpdate)>,
+        sticky: bool,
+    ) -> Result<(bool, Option<Enqueued>)> {
         self.write(move |tx| {
-            if !set_progress_in(tx, chapter, progress)? {
+            if !set_progress_in(tx, chapter, progress, sticky)? {
                 return Ok((false, None));
             }
             let Some((tracker, update)) = queue else {
@@ -145,11 +173,13 @@ impl Store {
     }
 }
 
-/// [`Store::set_progress`] inside a write transaction.
+/// [`Store::set_progress`] inside a write transaction. With `sticky`, a
+/// stored completion is kept.
 fn set_progress_in(
     tx: &rusqlite::Transaction<'_>,
     chapter: ChapterId,
     progress: ChapterProgress,
+    sticky: bool,
 ) -> Result<bool> {
     let exists: Option<i64> = tx
         .query_row(
@@ -169,14 +199,15 @@ fn set_progress_in(
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (chapter_id) DO UPDATE SET
              page = excluded.page,
-             completed = excluded.completed,
+             completed = excluded.completed OR (?5 AND chapter_progress.completed),
              updated_at = excluded.updated_at
          WHERE excluded.updated_at >= chapter_progress.updated_at",
         params![
             chapter.raw(),
             progress.page,
             progress.completed,
-            progress.updated_at.as_millis()
+            progress.updated_at.as_millis(),
+            sticky
         ],
     )?;
     Ok(changed > 0)

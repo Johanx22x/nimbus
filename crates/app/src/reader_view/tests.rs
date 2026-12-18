@@ -4,9 +4,6 @@
 //! The reader through a real GPUI test window: keys, wheel, modes, events,
 //! the dock, the mini card and failing pages.
 
-#[path = "../../tests/fixtures/cbz.rs"]
-mod cbz;
-
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use domain::ids::ChapterId;
@@ -18,6 +15,7 @@ use reader::{Direction, Page, PageSource, ReaderError};
 
 use super::*;
 use crate::{
+    cbz,
     i18n::I18n,
     images::{DEFAULT_BUDGET, ImageCache, ImageInput, ImageState},
     scroll::ScrollMotion,
@@ -652,6 +650,30 @@ fn opening_on_or_past_the_last_page_finishes_the_chapter(cx: &mut TestAppContext
     assert_eq!(rig.count(FINISHED), 1);
     let rig = open(cx, FakeBook::new(6), 2, Mode::Single);
     assert_eq!(rig.count(FINISHED), 0, "finished without reaching the end");
+}
+
+#[gpui::test]
+fn a_book_that_names_its_direction_keeps_it_over_the_default(cx: &mut TestAppContext) {
+    let mut rtl = FakeBook::new(3);
+    rtl.direction = Some(Direction::RightToLeft);
+    let rig = open(cx, rtl, 0, Mode::Single);
+    rig.reader.update(rig.cx, |v, cx| {
+        v.set_default_direction(Direction::LeftToRight, cx);
+    });
+    assert_eq!(
+        rig.reader.read_with(rig.cx, |v, _| v.direction()),
+        Direction::RightToLeft
+    );
+
+    let rig = open(cx, FakeBook::new(3), 0, Mode::Single);
+    rig.reader.update(rig.cx, |v, cx| {
+        v.set_default_direction(Direction::LeftToRight, cx);
+    });
+    assert_eq!(
+        rig.reader.read_with(rig.cx, |v, _| v.direction()),
+        Direction::LeftToRight,
+        "a book that names none takes the default"
+    );
 }
 
 #[gpui::test]

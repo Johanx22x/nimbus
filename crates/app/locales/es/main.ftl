@@ -137,8 +137,8 @@ dialog-back = Atrás
 
 ## Reader
 
-reader-title = Lector
-reader-page = Página { $number }
+reader-next-chapter = Siguiente capítulo ›
+reader-open-failed = No se puede abrir este capítulo. Puede que el archivo se haya movido o esté dañado.
 
 ## Reader view
 
@@ -350,7 +350,53 @@ weekday-fri = vie
 weekday-sat = sáb
 weekday-sun = dom
 schedule-title = Calendario
-schedule-placeholder = El calendario llegará con los horarios de emisión de tu tracker.
+schedule-scope-mine = Mis listas
+schedule-scope-all = Todo
+schedule-view-week = Semana
+schedule-view-month = Mes
+schedule-today = Hoy
+schedule-week-range = { $from } – { $until }
+schedule-day-month = { $day } { $month }
+schedule-day-month-year = { $day } { $month } { $year }
+schedule-month-title = { $month } de { $year }
+schedule-time-zone = Las horas están en tu zona horaria.
+schedule-episode = Ep. { $episode }
+schedule-aired = Ep. { $episode } · emitido
+schedule-nothing = No se emite nada
+schedule-more = +{ $count } más
+schedule-loading = Cargando el calendario…
+schedule-error = No se pudo cargar el calendario.
+schedule-retry = Reintentar
+schedule-empty-mine = Nada de tus listas se emite en este periodo.
+schedule-empty-all = No se emite nada en este periodo.
+schedule-truncated = No se muestran todos los episodios de este periodo: son demasiados para cargarlos.
+schedule-needs-account = Mis listas necesita una cuenta del tracker. Inicia sesión o mira todo lo que se emite.
+schedule-show-everything = Ver todo
+schedule-sign-in = Iniciar sesión
+month-1 = enero
+month-2 = febrero
+month-3 = marzo
+month-4 = abril
+month-5 = mayo
+month-6 = junio
+month-7 = julio
+month-8 = agosto
+month-9 = septiembre
+month-10 = octubre
+month-11 = noviembre
+month-12 = diciembre
+month-short-1 = ene
+month-short-2 = feb
+month-short-3 = mar
+month-short-4 = abr
+month-short-5 = may
+month-short-6 = jun
+month-short-7 = jul
+month-short-8 = ago
+month-short-9 = sept
+month-short-10 = oct
+month-short-11 = nov
+month-short-12 = dic
 
 ## Command palette
 

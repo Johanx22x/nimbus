@@ -15,7 +15,7 @@ pub mod library;
 pub mod lists;
 pub mod login;
 pub mod palette;
-pub mod reader;
+pub mod reading;
 pub mod remote_work;
 pub mod root;
 pub mod schedule;
@@ -33,6 +33,16 @@ use crate::{i18n::Translate, nav::MediaKind, nav::Route, theme::Theme};
 /// subscribes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Navigate(pub Route);
+
+/// Asks the root to open one chapter of a local work in the reader, as a
+/// chapter row of the work page does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadChapter {
+    /// The work.
+    pub work: domain::ids::WorkId,
+    /// The chapter.
+    pub chapter: domain::ids::ChapterId,
+}
 
 /// Asks the root to go back one screen, as the back button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
