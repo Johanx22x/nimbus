@@ -19,7 +19,6 @@ gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 env_logger = "0.11"
-log = "0.4"
 
 # Recommended by GPUI's README for Linux. The EGL one turns a driver-specific
 # panic into an error, which matters on NVIDIA. Pinned to exact commits.
