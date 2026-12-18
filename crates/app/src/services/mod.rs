@@ -305,11 +305,36 @@ impl Services {
                 self.skipped = n;
                 Changed::Status
             }
-            // The lists already went with the event before it.
-            Event::Ended(_) => Changed::Library,
+            Event::Ended(ended) => {
+                self.session_ended(ended, cx);
+                Changed::Upstream
+            }
         };
         cx.emit(changed);
         cx.notify();
+    }
+
+    /// A session ended; its lists are already gone ([`Event::Remote`]).
+    /// When the account is gone for good, so are the covers its reads
+    /// found. Covers are public images, so the disk cache keeps them,
+    /// unless adult works may have been shown: then it is emptied, so no
+    /// trace of them outlives the session.
+    fn session_ended(&mut self, ended: sync::Ended, cx: &mut Context<Self>) {
+        if !ended.account_gone {
+            return;
+        }
+        self.cover_urls.clear();
+        if ended.adult
+            && let Some(fetch) = covers::Covers::get(cx)
+        {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = fetch.clear() {
+                        tracing::warn!("cannot empty the cover cache: {e}");
+                    }
+                })
+                .detach();
+        }
     }
 
     /// The local library.
@@ -812,6 +837,68 @@ mod tests {
             (0, 0, Vec::new())
         );
         assert_eq!(services.read_with(cx, |s, _| s.remote().owner), None);
+    }
+
+    /// Counts how often the cover cache was emptied.
+    #[derive(Default)]
+    struct Clears(std::sync::atomic::AtomicUsize);
+
+    impl covers::CoverFetch for Clears {
+        fn fetch(&self, _: &ImageUrl) -> Result<Vec<u8>, String> {
+            Err("no downloads in tests".into())
+        }
+
+        fn clear(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Signs in an account with `adult` set as its setting, signs it
+    /// out, and says how often the cover cache was emptied.
+    fn clears_after_sign_out(adult: Option<bool>, cx: &mut TestAppContext) -> usize {
+        let f = fixtures::fixture();
+        let fake = Arc::new(tracker::fake::FakeTracker::new(tracker::Viewer {
+            id: fixtures::OWNER,
+            name: "example-reader".into(),
+            display_adult: adult,
+        }));
+        let clears = Arc::new(Clears::default());
+        let fetch: Arc<dyn covers::CoverFetch> = clears.clone();
+        cx.update(|cx| cx.set_global(covers::Covers::with(fetch)));
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(fake),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(clears.0.load(Ordering::Relaxed), 0, "kept while signed in");
+        let _reply = services.read_with(cx, |s, _| s.sign_out());
+        worker.pump();
+        cx.run_until_parked();
+        clears.0.load(Ordering::Relaxed)
+    }
+
+    #[gpui::test]
+    fn a_sign_out_after_adult_works_empties_the_cover_cache(cx: &mut TestAppContext) {
+        assert_eq!(clears_after_sign_out(Some(true), cx), 1);
+    }
+
+    #[gpui::test]
+    fn a_sign_out_without_adult_works_keeps_the_cover_cache(cx: &mut TestAppContext) {
+        assert_eq!(clears_after_sign_out(Some(false), cx), 0);
+        assert_eq!(clears_after_sign_out(None, cx), 0, "not shown: excluded");
     }
 
     #[gpui::test]
