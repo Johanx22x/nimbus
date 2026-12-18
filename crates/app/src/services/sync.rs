@@ -775,12 +775,12 @@ impl Engine {
     }
 }
 
-/// How long to wait after a failure that may pass.
 /// Records progress in a chapter of `store` and, when a work linked to
 /// the tracker `key` names rose in progress, queues the update for it.
-/// Returns whether an update was queued. The sync worker calls it through
-/// [`Engine::record_progress`]; the UI calls it directly when the worker
-/// cannot run it in time, as the app quits.
+/// Returns whether an update was queued. A chapter stored as completed
+/// stays completed. The reader's writes run it on a background thread
+/// ([`super::Services::record_progress`]); the sync worker runs it through
+/// [`Engine::record_progress`].
 ///
 /// # Errors
 ///
@@ -804,7 +804,7 @@ pub fn record_progress(
     // Progress and its update are written in one transaction, so a crash
     // never keeps one without the other.
     let (_, queued) =
-        store.set_progress_and_enqueue(chapter, progress, queue.map(|u| (key.clone(), u)))?;
+        store.record_reading_progress(chapter, progress, queue.map(|u| (key.clone(), u)))?;
     Ok(queued.is_some_and(|q| q.applied))
 }
 
@@ -837,6 +837,7 @@ fn update_for(
     }))
 }
 
+/// How long to wait after a failure that may pass.
 fn retry_after(e: &Error) -> Duration {
     match e {
         Error::RateLimited { retry_in: Some(d) } => (*d).min(tracker::limiter::MAX_BACKOFF),

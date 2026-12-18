@@ -17,14 +17,19 @@ pub mod upstream;
 pub mod worker;
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
 use async_channel::Receiver;
 use domain::{ids::ChapterId, progress::ChapterProgress, tracker::TrackerKey};
-use gpui::{Context, EventEmitter, Task};
+use gpui::{App, Context, EventEmitter, Task};
 use storage::Store;
 use tracker::{PlannedMutation, Tracker, UserId};
 
@@ -59,6 +64,35 @@ pub enum Changed {
     Status,
 }
 
+/// Progress handed to background writes and not yet written, by write.
+type InFlight = Arc<Mutex<BTreeMap<u64, (ChapterId, ChapterProgress)>>>;
+
+fn lock(
+    in_flight: &InFlight,
+) -> std::sync::MutexGuard<'_, BTreeMap<u64, (ChapterId, ChapterProgress)>> {
+    in_flight.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes reading progress and, with a tracker, its update. Returns
+/// whether an update was queued. Blocking.
+fn write_progress(
+    store: &Store,
+    key: Option<&TrackerKey>,
+    chapter: ChapterId,
+    progress: ChapterProgress,
+) -> bool {
+    let written = match key {
+        Some(key) => sync::record_progress(store, key, chapter, progress),
+        None => store
+            .record_reading_progress(chapter, progress, None)
+            .map(|_| false),
+    };
+    written.unwrap_or_else(|e| {
+        tracing::warn!("cannot record progress: {e}");
+        false
+    })
+}
+
 /// The services entity: the latest snapshots and the sync state, and the
 /// handles to the workers.
 pub struct Services {
@@ -73,6 +107,8 @@ pub struct Services {
     /// Whether scans run on their own thread; screen tests run them inline.
     threaded: bool,
     listener: Option<Task<()>>,
+    in_flight: InFlight,
+    next_write: AtomicU64,
 }
 
 impl EventEmitter<Changed> for Services {}
@@ -93,6 +129,8 @@ impl Services {
             events: None,
             threaded: true,
             listener: None,
+            in_flight: InFlight::default(),
+            next_write: AtomicU64::new(0),
         }
     }
 
@@ -227,30 +265,58 @@ impl Services {
         self.send(Command::SyncNow);
     }
 
-    /// Records reading progress: the sync worker writes it, with the
-    /// tracker update it calls for, and sends that after a quiet moment.
-    /// Without a sync worker it is written here, so reading is never lost
-    /// for want of a tracker.
-    pub fn record_progress(&self, chapter: ChapterId, progress: ChapterProgress) {
-        if !self.send(Command::Progress(chapter, progress)) {
+    /// Records reading progress at once, on a background thread, with the
+    /// tracker update it calls for: a page read is on disk within moments,
+    /// whatever the sync worker is doing. The worker then refreshes the
+    /// library and, if an update was queued, sends it after a quiet moment.
+    /// Without a worker the library is refreshed from here. A chapter
+    /// stored as completed stays completed.
+    pub fn record_progress(&self, chapter: ChapterId, progress: ChapterProgress, cx: &App) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let id = self.next_write.fetch_add(1, Ordering::Relaxed);
+        lock(&self.in_flight).insert(id, (chapter, progress));
+        let key = self.tracker_key.clone();
+        let in_flight = Arc::clone(&self.in_flight);
+        let sync = self.sync.clone();
+        let events = self.events.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let queued = write_progress(&store, key.as_ref(), chapter, progress);
+                lock(&in_flight).remove(&id);
+                let told = sync
+                    .as_ref()
+                    .is_some_and(|s| s.send(Command::ProgressSaved { queued }).is_ok());
+                if !told && let Some(events) = events {
+                    match model::load_local(&store, key.as_ref()) {
+                        Ok(local) => {
+                            let _ = events.send_blocking(Event::Local(Arc::new(local)));
+                        }
+                        Err(e) => tracing::warn!("cannot read the library: {e}"),
+                    }
+                }
+            })
+            .detach();
+    }
+
+    /// Writes, on this thread, the progress handed to background writes
+    /// that have not finished: the app is quitting, and they may never
+    /// run. One that finishes meanwhile is written twice, to the same
+    /// effect.
+    pub fn finish_writes(&self) {
+        let waiting = std::mem::take(&mut *lock(&self.in_flight));
+        for (chapter, progress) in waiting.into_values() {
             self.save_progress_now(chapter, progress);
         }
     }
 
-    /// Writes reading progress on this thread, with its tracker update,
-    /// instead of handing it to the worker: for the last progress of a
-    /// session as the app quits, when the worker may not get to it. The
-    /// next sync pass sends what was queued.
+    /// Writes reading progress on this thread, with its tracker update:
+    /// for the last progress of a session as the app quits. The next sync
+    /// pass sends what was queued.
     pub fn save_progress_now(&self, chapter: ChapterId, progress: ChapterProgress) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        let written = match &self.tracker_key {
-            Some(key) => sync::record_progress(store, key, chapter, progress).map(|_| ()),
-            None => store.set_progress(chapter, progress).map(|_| ()),
-        };
-        if let Err(e) = written {
-            tracing::warn!("cannot record progress: {e}");
+        if let Some(store) = &self.store {
+            write_progress(store, self.tracker_key.as_ref(), chapter, progress);
         }
     }
 
@@ -368,11 +434,12 @@ mod tests {
             completed: true,
             updated_at: Timestamp::from_millis(5),
         };
-        services.read_with(cx, |s, _| {
-            s.record_progress(chapters[0].id, progress);
-            s.record_progress(chapters[1].id, progress);
+        services.read_with(cx, |s, cx| {
+            s.record_progress(chapters[0].id, progress, cx);
+            s.record_progress(chapters[1].id, progress, cx);
         });
-        assert_eq!(worker.pump(), 2);
+        cx.run_until_parked();
+        assert_eq!(worker.pump(), 2, "each write tells the worker");
         cx.run_until_parked();
         worker.pass();
         cx.run_until_parked();
@@ -408,7 +475,42 @@ mod tests {
             completed: false,
             updated_at: Timestamp::from_millis(5),
         };
-        services.read_with(cx, |s, _| s.record_progress(chapter, progress));
+        services.read_with(cx, |s, cx| s.record_progress(chapter, progress, cx));
+        cx.run_until_parked();
+        assert_eq!(f.store.progress(chapter).unwrap(), Some(progress));
+        let local = services.read_with(cx, |s, _| s.local().works.clone());
+        let read = local.iter().find(|w| w.work.id == work).unwrap();
+        assert!(
+            read.progress.updated_at.is_some(),
+            "the library is refreshed"
+        );
+    }
+
+    #[gpui::test]
+    fn writes_not_run_yet_are_written_as_the_app_quits(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        let work = f.store.works(None).unwrap()[0].id;
+        let chapter = f.store.chapters(work).unwrap()[0].id;
+        let progress = ChapterProgress {
+            page: 3,
+            completed: false,
+            updated_at: Timestamp::from_millis(5),
+        };
+        // Handed off, and the background write has not run.
+        services.read_with(cx, |s, cx| s.record_progress(chapter, progress, cx));
+        assert_eq!(f.store.progress(chapter).unwrap(), None);
+        services.read_with(cx, |s, _| s.finish_writes());
+        assert_eq!(f.store.progress(chapter).unwrap(), Some(progress));
+        cx.run_until_parked();
         assert_eq!(f.store.progress(chapter).unwrap(), Some(progress));
     }
 }

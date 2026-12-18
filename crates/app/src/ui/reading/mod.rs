@@ -183,8 +183,6 @@ struct Session {
     completed: bool,
     /// The chapter was finished in this view: the next one is offered.
     finished: bool,
-    /// The last page saved.
-    saved: Option<u32>,
     /// The mode last remembered for the work.
     mode: Mode,
     _subscriptions: [Subscription; 2],
@@ -434,7 +432,6 @@ impl Reading {
             index: open.index,
             completed,
             finished: false,
-            saved: None,
             mode,
             _subscriptions: [events, changes],
         });
@@ -489,17 +486,16 @@ impl Reading {
         }
     }
 
-    /// Saves `page` of `chapter` through the sync worker, if it is the
+    /// Saves `page` of `chapter` at once, off the UI thread, if it is the
     /// chapter open. A finished chapter stays finished.
     fn save(&mut self, chapter: ChapterId, page: u32, cx: &mut Context<Self>) {
         if self.chapter() != Some(chapter) {
             return;
         }
         let progress = self.progress_of(page);
-        self.services.read(cx).record_progress(chapter, progress);
-        if let Some(s) = self.session.as_mut() {
-            s.saved = Some(page);
-        }
+        self.services
+            .read(cx)
+            .record_progress(chapter, progress, cx);
     }
 
     /// Ends the session, saving what the reader's debounce still held. The
@@ -525,13 +521,15 @@ impl Reading {
         true
     }
 
-    /// Writes the session's last page on this thread: the app is quitting
-    /// and the worker may not run again.
+    /// Writes on this thread what is not on disk yet: the writes handed to
+    /// background threads, then the page the reader's debounce still held.
+    /// The app is quitting, or the window closed, and neither may run again.
     fn save_now(&mut self, cx: &mut App) {
+        self.services.read(cx).finish_writes();
         let Some(s) = &self.session else {
             return;
         };
-        let Some(page) = s.view.read(cx).pending_progress().or(s.saved) else {
+        let Some(page) = s.view.read(cx).pending_progress() else {
             return;
         };
         let chapter = s.chapter();

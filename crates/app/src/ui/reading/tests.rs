@@ -391,6 +391,60 @@ fn back_from_the_full_reader_returns_to_the_screen_under_it(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_page_saved_on_closing_is_on_disk_before_the_worker_runs(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    app.keys("pagedown");
+    app.keys("escape");
+    // Quit with the sync worker's queue never run.
+    TestAppContext::update(app.cx, gpui::App::shutdown);
+    assert_eq!(app.stored(1).map(|p| p.page), Some(1));
+}
+
+#[gpui::test]
+fn the_last_page_is_written_as_the_window_closes(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    app.keys("pagedown pagedown");
+    // Only the window holds the root now, as in the app.
+    let App {
+        cx,
+        root,
+        store,
+        chapters,
+        dir: _dir,
+        ..
+    } = app;
+    drop(root);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(
+        store.progress(chapters[1]).unwrap().map(|p| p.page),
+        Some(2)
+    );
+}
+
+#[gpui::test]
+fn a_read_chapter_stays_read_when_a_page_is_turned_in_it(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    assert_eq!(app.chapter(), Some(app.chapters[1]));
+    // Finished elsewhere after this session read its chapters, as when a
+    // write that finished it lands after the reopen read the rows.
+    let read = ChapterProgress {
+        page: 4,
+        completed: true,
+        updated_at: Timestamp::from_millis(10),
+    };
+    app.store.set_progress(app.chapters[1], read).unwrap();
+    app.keys("pagedown");
+    app.keys("escape");
+    let stored = app.stored(1).unwrap();
+    assert_eq!(stored.page, 1);
+    assert!(stored.completed, "the write kept it read");
+}
+
+#[gpui::test]
 fn the_last_page_is_written_as_the_app_quits(cx: &mut TestAppContext) {
     let mut app = app(cx);
     app.continue_reading();

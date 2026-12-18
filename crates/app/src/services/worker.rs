@@ -39,6 +39,11 @@ pub enum Command {
     ScanFinished,
     /// The reader recorded progress in a chapter.
     Progress(ChapterId, ChapterProgress),
+    /// Progress was written; `queued` if a tracker update was queued.
+    ProgressSaved {
+        /// Whether a tracker update was queued.
+        queued: bool,
+    },
     /// Show what a list edit would send.
     PlanList(
         ListEdit,
@@ -170,6 +175,12 @@ fn handle(
             }
             Err(e) => tracing::warn!("cannot record progress: {e}"),
         },
+        Command::ProgressSaved { queued } => {
+            send_local(engine, events);
+            if queued {
+                schedule.debounce(now, debounce);
+            }
+        }
         Command::PlanList(edit, owner, reply) => {
             let _ = reply.send_blocking(engine.plan_list(&edit, owner, SystemTime::now()));
         }
