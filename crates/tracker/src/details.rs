@@ -151,9 +151,9 @@ pub struct WorkFacts {
     /// How many users marked it as a favourite.
     pub favourites: Option<u32>,
     /// The studios that made it.
-    pub studios: Vec<String>,
+    pub studios: Vec<crate::Studio>,
     /// The other companies behind it.
-    pub producers: Vec<String>,
+    pub producers: Vec<crate::Studio>,
     /// Its places in the tracker's rankings, best first.
     pub rankings: Vec<Ranking>,
     /// Its tags, best fitting first.

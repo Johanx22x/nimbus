@@ -771,6 +771,15 @@ impl Tracker for Client {
         self.read_browse(token, query)
     }
 
+    fn studio_media(
+        &self,
+        token: Option<&AccessToken>,
+        studio: crate::StudioId,
+        page: crate::PageRequest,
+    ) -> Result<crate::ResultPage<crate::RemoteId>, Error> {
+        self.read_studio_media(token, studio, page)
+    }
+
     fn genres(&self) -> Result<Vec<crate::Genre>, Error> {
         self.read_genres()
     }

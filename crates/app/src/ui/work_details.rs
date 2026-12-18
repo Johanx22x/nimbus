@@ -292,7 +292,7 @@ pub fn format_label(f: MediaFormat) -> &'static str {
     }
 }
 
-fn source_label(s: SourceMaterial) -> &'static str {
+pub(crate) fn source_label(s: SourceMaterial) -> &'static str {
     match s {
         SourceMaterial::Original => "source-original",
         SourceMaterial::Manga => "source-manga",
@@ -584,7 +584,9 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
         f.and_then(|f| f.favourites).map(|n| grouped(n, cx)),
     );
     let join = |v: &[String]| (!v.is_empty()).then(|| v.join(", "));
-    let studios = f.map_or(&[][..], |f| f.studios.as_slice());
+    let names =
+        |v: &[tracker::Studio]| -> Vec<String> { v.iter().map(|s| s.name.clone()).collect() };
+    let studios = names(f.map_or(&[][..], |f| f.studios.as_slice()));
     push(
         "studio",
         if studios.len() > 1 {
@@ -592,12 +594,12 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
         } else {
             "remote-work-fact-studio"
         },
-        join(studios),
+        join(&studios),
     );
     push(
         "producers",
         "remote-work-fact-producers",
-        f.and_then(|f| join(&f.producers)),
+        f.and_then(|f| join(&names(&f.producers))),
     );
     push(
         "source",
@@ -626,15 +628,86 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
                 .iter()
                 .map(|g| (g.clone().into(), DiscoverLink::Genre(g.clone())))
                 .collect(),
+            // Each studio opens Discover narrowed to its works.
+            "studio" | "producers" => {
+                let list = f.map_or(&[][..], |f| {
+                    if row.key == "studio" {
+                        f.studios.as_slice()
+                    } else {
+                        f.producers.as_slice()
+                    }
+                });
+                list.iter()
+                    .map(|s| {
+                        (
+                            s.name.clone().into(),
+                            DiscoverLink::Studio(crate::services::discover::StudioPick {
+                                id: s.id,
+                                name: s.name.clone(),
+                            }),
+                        )
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         };
     }
     rows
 }
 
+/// How a link of the side panel is drawn: its text and underline
+/// colours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinkLook {
+    /// The text.
+    pub text: gpui::Rgba,
+    /// The 1 px underline.
+    pub underline: gpui::Rgba,
+}
+
+/// The look of a side panel link, at rest or under the pointer. At rest
+/// it reads as a link without shouting: the body text colour over a
+/// quiet underline in the control outline colour, where the plain facts
+/// around it are muted. Under the pointer, text and underline take the
+/// accent.
+#[must_use]
+pub fn link_look(theme: &Theme, hovered: bool) -> LinkLook {
+    let c = &theme.colors;
+    if hovered {
+        LinkLook {
+            text: c.accent,
+            underline: c.accent,
+        }
+    } else {
+        LinkLook {
+            text: c.text,
+            underline: c.border_strong,
+        }
+    }
+}
+
+/// `el` drawn as a link, with [`link_look`] at rest and under the
+/// pointer: the underline is applied here, where a test can see it.
+pub(crate) fn link_styled(
+    el: gpui::Stateful<gpui::Div>,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let (rest, hover) = (link_look(theme, false), link_look(theme, true));
+    el.cursor_pointer()
+        .rounded(px(3.0))
+        .text_color(rest.text)
+        .underline()
+        .text_decoration_color(rest.underline)
+        .hover(move |s| {
+            s.text_color(hover.text)
+                .underline()
+                .text_decoration_color(hover.underline)
+        })
+}
+
 /// A word of the side panel that opens Discover narrowed by `link`: the
-/// same text, in the accent colour and underlined on hover, reachable
-/// with Tab and pressed with Enter. `selector` names it for tests.
+/// same text, drawn as a link ([`link_look`]), reachable with Tab and
+/// pressed with Enter. `selector` names it for tests.
 fn discover_link<V: TrackedHost>(
     selector: String,
     text: SharedString,
@@ -643,14 +716,9 @@ fn discover_link<V: TrackedHost>(
     cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
-    let accent = theme.colors.accent;
     let id = SharedString::from(selector.clone());
-    let el = div()
-        .id(id)
+    let el = link_styled(div().id(id), &theme)
         .debug_selector(move || selector.clone())
-        .cursor_pointer()
-        .rounded(px(3.0))
-        .hover(move |s| s.text_color(accent).underline())
         .on_click(cx.listener(move |_, _, _, cx| {
             cx.emit(OpenDiscover {
                 tab,

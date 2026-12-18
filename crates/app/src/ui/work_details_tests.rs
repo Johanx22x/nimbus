@@ -64,8 +64,8 @@ pub(crate) fn page(kind: MediaKind) -> WorkPage {
             mean_score: Some(85),
             popularity: Some(124_792),
             favourites: Some(3548),
-            studios: vec!["Hillside Works".into()],
-            producers: vec!["Mizuhara Film".into()],
+            studios: vec![studio(41, "Hillside Works")],
+            producers: vec![studio(42, "Mizuhara Film")],
             rankings: vec![Ranking {
                 rank: 75,
                 kind: RankKind::Rated,
@@ -506,7 +506,7 @@ fn a_manga_has_chapters_volumes_and_publication_dates(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_season_and_each_genre_link_to_discover_and_studios_do_not(cx: &mut TestAppContext) {
+fn the_season_each_genre_and_each_studio_link_to_discover(cx: &mut TestAppContext) {
     use crate::ui::discover::DiscoverLink;
     crate::ui::library::tests::init(cx);
     let fake = fake();
@@ -540,8 +540,18 @@ fn the_season_and_each_genre_link_to_discover_and_studios_do_not(cx: &mut TestAp
             ),
         ]
     );
-    // Studios and producers wait for their own view.
-    assert!(links("studio").is_empty() && links("producers").is_empty());
+    // Each studio and producer opens Discover narrowed to its works.
+    let studio = |id, name: &str| {
+        (
+            name.to_owned().into(),
+            DiscoverLink::Studio(crate::services::discover::StudioPick {
+                id: tracker::StudioId(id),
+                name: name.into(),
+            }),
+        )
+    };
+    assert_eq!(links("studio"), [studio(41, "Hillside Works")]);
+    assert_eq!(links("producers"), [studio(42, "Mizuhara Film")]);
 }
 
 #[gpui::test]
@@ -565,7 +575,7 @@ fn facts_without_a_value_are_left_out(cx: &mut TestAppContext) {
     );
     let some = WorkFacts {
         mean_score: Some(70),
-        studios: vec!["A".into(), "B".into()],
+        studios: vec![studio(1, "A"), studio(2, "B")],
         ..WorkFacts::default()
     };
     let rows = cx.update(|cx| facts(&d, Some(&some), cx));
@@ -1269,6 +1279,48 @@ fn a_click_on_a_card_half_out_of_view_brings_it_in_with_its_ring(cx: &mut TestAp
         card.left() - focus_ring >= strip.left() - px(0.01),
         "{card:?} and its ring in view of {strip:?}"
     );
+}
+
+fn studio(id: u64, name: &str) -> tracker::Studio {
+    tracker::Studio {
+        id: tracker::StudioId(id),
+        name: name.into(),
+    }
+}
+
+#[gpui::test]
+fn discover_links_read_as_links_at_rest_and_take_the_accent_on_hover(cx: &mut TestAppContext) {
+    use super::{LinkLook, link_look};
+    crate::ui::library::tests::init(cx);
+    cx.update(|cx| {
+        let theme = crate::theme::Theme::get(cx).clone();
+        let c = theme.colors;
+        // At rest: the body text over a quiet underline, not the muted
+        // colour of the plain facts around it, and not the accent.
+        assert_eq!(
+            link_look(&theme, false),
+            LinkLook {
+                text: c.text,
+                underline: c.border_strong,
+            }
+        );
+        assert_ne!(link_look(&theme, false).text, c.text_muted);
+        // The element drawn carries them: a 1 px underline in the quiet
+        // colour over the body text.
+        let mut el = super::link_styled(gpui::div().id("link"), &theme);
+        let text = &gpui::Styled::style(&mut el).text;
+        let underline = text.underline.expect("underlined at rest");
+        assert_eq!(underline.thickness, gpui::px(1.0));
+        assert_eq!(underline.color, Some(c.border_strong.into()));
+        assert_eq!(text.color, Some(c.text.into()));
+        assert_eq!(
+            link_look(&theme, true),
+            LinkLook {
+                text: c.accent,
+                underline: c.accent,
+            }
+        );
+    });
 }
 
 #[gpui::test]

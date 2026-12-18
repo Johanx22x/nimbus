@@ -241,6 +241,15 @@ impl Schema {
             .map(|f| f.ty.base())
     }
 
+    /// The argument names of `field` on `ty`; empty when there is no
+    /// such field.
+    pub(super) fn field_args(&self, ty: &str, field: &str) -> BTreeSet<String> {
+        self.types
+            .get(ty)
+            .and_then(|t| t.fields.get(field))
+            .map_or_else(BTreeSet::new, |f| f.args.keys().cloned().collect())
+    }
+
     /// The fields of an input type.
     pub(super) fn input_field_names(&self, ty: &str) -> BTreeSet<String> {
         self.types
@@ -354,6 +363,36 @@ pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
                 out.push(format!("{ty} has no {v}"));
             }
         }
+    }
+    out
+}
+
+/// Where the Discover filters no longer fit the schema: every argument
+/// of `Page.media` the adapter sends must still exist, a studio's works
+/// must still be listed by page, and the country filter must still take
+/// a `CountryCode`. The operation check reports the same for the
+/// arguments in use; this list also catches one dropped from the query
+/// by mistake, and says which filter it was.
+pub(super) fn discover_argument_drift(schema: &Schema) -> Vec<String> {
+    use super::catalog::MEDIA_ARGS_USED;
+    let mut out = Vec::new();
+    let media = schema.field_args("Page", "media");
+    for a in MEDIA_ARGS_USED {
+        if !media.contains(a) {
+            out.push(format!("Page.media has no argument {a}"));
+        }
+    }
+    let studio = schema.field_args("Studio", "media");
+    for a in ["page", "perPage", "sort"] {
+        if !studio.contains(a) {
+            out.push(format!("Studio.media has no argument {a}"));
+        }
+    }
+    if !schema.field_args(&schema.query, "Studio").contains("id") {
+        out.push("Query.Studio has no argument id".into());
+    }
+    if schema.types.get("CountryCode").map(|t| t.kind.as_str()) != Some("SCALAR") {
+        out.push("CountryCode is no longer a scalar".into());
     }
     out
 }
@@ -1034,6 +1073,107 @@ mod tests {
         );
     }
 
+    /// A schema with `Page.media`, `Studio.media` and `Query.Studio`
+    /// taking the arguments sent, less `drop`.
+    fn arguments_schema(drop: &str) -> Schema {
+        use super::super::catalog::MEDIA_ARGS_USED;
+        let args = |names: &[&str]| -> Value {
+            names
+                .iter()
+                .filter(|n| **n != drop)
+                .map(|n| json!({ "name": n, "defaultValue": null, "type": named("SCALAR", "Int") }))
+                .collect()
+        };
+        let data = json!({ "__schema": {
+            "queryType": { "name": "Query" },
+            "mutationType": null,
+            "types": [
+                { "name": "Query", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("Studio", named("OBJECT", "Studio"), args(&["id"]))] },
+                { "name": "Page", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("media", named("OBJECT", "Media"), args(&MEDIA_ARGS_USED))] },
+                { "name": "Studio", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("media", named("OBJECT", "MediaConnection"),
+                                   args(&["page", "perPage", "sort"]))] },
+                { "name": "CountryCode", "kind": if drop == "CountryCode" { "ENUM" } else { "SCALAR" },
+                  "enumValues": null, "fields": null },
+            ]
+        }});
+        Schema::from_introspection(&data).unwrap()
+    }
+
+    #[test]
+    fn the_discover_argument_check_catches_drift() {
+        assert_eq!(
+            discover_argument_drift(&arguments_schema("")),
+            Vec::<String>::new()
+        );
+        for (drop, want) in [
+            ("format_in", "Page.media has no argument format_in"),
+            ("status_in", "Page.media has no argument status_in"),
+            ("genre_not_in", "Page.media has no argument genre_not_in"),
+            ("tag_not_in", "Page.media has no argument tag_not_in"),
+            (
+                "minimumTagRank",
+                "Page.media has no argument minimumTagRank",
+            ),
+            (
+                "countryOfOrigin",
+                "Page.media has no argument countryOfOrigin",
+            ),
+            ("source_in", "Page.media has no argument source_in"),
+            (
+                "episodes_greater",
+                "Page.media has no argument episodes_greater",
+            ),
+            (
+                "duration_lesser",
+                "Page.media has no argument duration_lesser",
+            ),
+            (
+                "chapters_greater",
+                "Page.media has no argument chapters_greater",
+            ),
+            (
+                "volumes_lesser",
+                "Page.media has no argument volumes_lesser",
+            ),
+            ("onList", "Page.media has no argument onList"),
+            ("id_in", "Page.media has no argument id_in"),
+            ("perPage", "Studio.media has no argument perPage"),
+            ("id", "Query.Studio has no argument id"),
+            ("CountryCode", "CountryCode is no longer a scalar"),
+        ] {
+            assert_eq!(
+                discover_argument_drift(&arguments_schema(drop)),
+                vec![want],
+                "{drop}"
+            );
+        }
+    }
+
+    /// Every variable `MEDIA_PAGE` declares feeds one argument the drift
+    /// list knows, and every argument the list knows is in the query.
+    #[test]
+    fn the_media_page_sends_exactly_the_listed_arguments() {
+        use super::super::{catalog::MEDIA_ARGS_USED, queries::MEDIA_PAGE};
+        let op = parse(MEDIA_PAGE).unwrap();
+        let page = op
+            .selections
+            .iter()
+            .find(|s| s.name == "Page")
+            .expect("a Page");
+        let media = page
+            .children
+            .iter()
+            .flatten()
+            .find(|s| s.name == "media")
+            .expect("a media field");
+        let sent: BTreeSet<&str> = media.args.iter().map(|(n, _)| n.as_str()).collect();
+        let listed: BTreeSet<&str> = MEDIA_ARGS_USED.into_iter().collect();
+        assert_eq!(sent, listed);
+    }
+
     #[test]
     fn our_operations_parse() {
         let ours = super::super::queries::ALL
@@ -1101,6 +1241,7 @@ mod live {
         // the operation check cannot see.
         failures.extend(round_trip_drift(&schema));
         failures.extend(catalogue_enum_drift(&schema));
+        failures.extend(discover_argument_drift(&schema));
         failures.extend(details::enum_drift(&schema));
         let kinds = schema.enum_values("MediaType");
         if !(kinds.contains("ANIME") && kinds.contains("MANGA")) {
@@ -1289,6 +1430,40 @@ mod live {
             ..narrowed
         };
         client.browse(None, &mixed).expect("a mixed list");
+        // Every advanced filter at once, narrowed to one studio's works.
+        let ids = client
+            .studio_media(None, crate::StudioId(4), PageRequest::first(25))
+            .expect("a studio's works");
+        assert!(!ids.items.is_empty(), "a studio without works");
+        let range = |min, max| crate::CountRange {
+            min: Some(min),
+            max: Some(max),
+        };
+        let advanced = BrowseQuery {
+            kind: Some(MediaKind::Anime),
+            list: DiscoverList::Browse,
+            filters: DiscoverFilters {
+                formats: vec![crate::MediaFormat::Tv, crate::MediaFormat::Movie],
+                statuses: vec![crate::ReleaseStatus::Finished],
+                genres_excluded: vec!["Comedy".into()],
+                country: Some(crate::Country::Japan),
+                sources: vec![
+                    crate::SourceMaterial::Original,
+                    crate::SourceMaterial::Manga,
+                ],
+                years: range(1990, 2030),
+                episodes: range(1, 200),
+                duration: range(1, 200),
+                min_tag_rank: Some(50),
+                ids: Some(ids.items),
+                ..DiscoverFilters::default()
+            },
+            adult: AdultContent::Exclude,
+            page: PageRequest::first(5),
+        };
+        client
+            .browse(None, &advanced)
+            .expect("every advanced filter");
     }
 
     #[test]
