@@ -32,7 +32,8 @@ impl ImageUrl {
     ///
     /// Refused: other schemes (the scheme must be written in lower case),
     /// user info, ports, IP literals that are not listed, a query or a
-    /// fragment, `.` or `..` path segments, malformed percent escapes,
+    /// fragment, `.` or `..` path segments, malformed percent escapes or
+    /// escapes of `.`, `/`, `\` and control characters,
     /// non-ASCII, whitespace and control characters, and anything longer
     /// than [`MAX_URL_LEN`].
     #[must_use]
@@ -76,7 +77,8 @@ impl ImageUrl {
 }
 
 /// A path of unreserved characters, `/` and well-formed `%XX` escapes,
-/// with no empty-dot segments.
+/// with no dot segments. Escapes of `.`, `/`, `\` and control characters
+/// are refused in any case.
 fn valid_path(path: &str) -> bool {
     let b = path.as_bytes();
     if b.first() != Some(&b'/') {
@@ -90,6 +92,13 @@ fn valid_path(path: &str) -> bool {
                 && b[i + 1].is_ascii_hexdigit()
                 && b[i + 2].is_ascii_hexdigit() =>
             {
+                // An escaped dot, slash, backslash or control character
+                // could turn into a path segment or worse once decoded.
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("00");
+                let byte = u8::from_str_radix(hex, 16).unwrap_or(0);
+                if matches!(byte, b'.' | b'/' | b'\\' | 0x00..=0x1f | 0x7f) {
+                    return false;
+                }
                 i += 3;
             }
             _ => return false,
@@ -186,6 +195,17 @@ mod tests {
             "https://img.example.test/a/./b.jpg",
             "https://img.example.test/a%2.jpg",
             "https://img.example.test/a%zz.jpg",
+            "https://img.example.test/%2e%2e/a.jpg",
+            "https://img.example.test/%2E%2E/a.jpg",
+            "https://img.example.test/a/%2e/b.jpg",
+            "https://img.example.test/a%2fb.jpg",
+            "https://img.example.test/a%2Fb.jpg",
+            "https://img.example.test/a%5cb.jpg",
+            "https://img.example.test/a%5Cb.jpg",
+            "https://img.example.test/a%00b.jpg",
+            "https://img.example.test/a%0Ab.jpg",
+            "https://img.example.test/a%1fb.jpg",
+            "https://img.example.test/a%7Fb.jpg",
             "https://img.example.test/a b.jpg",
             "https://img.example.test/a\nb.jpg",
             "https://img.example.test/a\\b.jpg",
