@@ -130,6 +130,11 @@ impl AiringView {
     }
 }
 
+/// How long after a failed tracker read the same read is tried again:
+/// [`CacheTimes::retry_after`] by default, and the wait Home and the
+/// shared trending list keep too, so every read backs off alike.
+pub const RETRY_AFTER: Duration = Duration::from_mins(2);
+
 /// How long the cache keeps and waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheTimes {
@@ -143,7 +148,7 @@ impl Default for CacheTimes {
     fn default() -> Self {
         Self {
             fresh_for: Duration::from_hours(1),
-            retry_after: Duration::from_mins(2),
+            retry_after: RETRY_AFTER,
         }
     }
 }

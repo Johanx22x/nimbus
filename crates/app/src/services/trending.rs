@@ -38,8 +38,15 @@ use super::{
 use crate::nav::MediaKind;
 
 /// How long after a failed read it may be tried again: the catalogue's
-/// back-off for airing reads, so every tracker read waits alike.
-pub const RETRY: Duration = Duration::from_mins(2);
+/// back-off for airing reads, so every tracker read waits alike. The
+/// list notifies when it is up, so a screen still showing it asks again.
+pub const RETRY: Duration = super::airing::RETRY_AFTER;
+
+/// How long the list waits, once one medium has answered, for the other
+/// before it shows what it has: the cards would reshuffle when the
+/// second lands, so the row stays a skeleton until both answer, but not
+/// for long.
+pub const SETTLE: Duration = Duration::from_secs(3);
 
 /// What [`Trending::cards`] holds, as a screen draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +78,10 @@ pub struct Trending {
     reads: HashMap<MediaKind, Task<()>>,
     /// When a read last failed, for the back-off.
     failed_at: Option<Instant>,
+    /// When the first medium answered with works, for [`SETTLE`].
+    first_ready: Option<Instant>,
+    /// Wakes the screens when the back-off or the settling time is up.
+    timer: Option<Task<()>>,
 }
 
 impl Trending {
@@ -90,6 +101,8 @@ impl Trending {
             lists: Discover::new(tag, seasons_at(SystemTime::now())),
             reads: HashMap::new(),
             failed_at: None,
+            first_ready: None,
+            timer: None,
         }
     }
 
@@ -110,8 +123,12 @@ impl Trending {
         {
             return false;
         }
+        // Reads under the old tag are dropped with their tasks; the
+        // list's state drops their answers too.
         self.reads.clear();
         self.failed_at = None;
+        self.first_ready = None;
+        self.timer = None;
         true
     }
 
@@ -181,23 +198,37 @@ impl Trending {
                 if !done {
                     return;
                 }
+                let now = cx.background_executor().now();
                 if this
                     .lists
                     .feed(&key)
                     .and_then(discover::Feed::failure)
                     .is_some()
                 {
-                    this.failed_at = Some(cx.background_executor().now());
+                    this.failed_at = Some(now);
+                    this.wake_in(RETRY, cx);
                 } else if this.lists.feed(&key).is_some_and(|f| f.items().is_empty()) {
                     // A first page the policy emptied: read the next.
                     if let Some(r) = this.lists.open(&key) {
                         this.run(r, cx);
                     }
+                } else if this.first_ready.is_none() {
+                    this.first_ready = Some(now);
+                    this.wake_in(SETTLE, cx);
                 }
                 cx.notify();
             });
         });
         self.reads.insert(tab, task);
+    }
+
+    /// Notifies the screens after `wait`, once: they ask again
+    /// ([`Trending::want`]) or draw what settled.
+    fn wake_in(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        self.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
     }
 
     /// What the list holds now.
@@ -214,9 +245,18 @@ impl Trending {
                     .map_or(FeedState::Loading, discover::Feed::state)
             })
             .collect();
+        let loading = states.contains(&FeedState::Loading);
         if states.contains(&FeedState::Ready) {
-            TrendingState::Ready
-        } else if states.contains(&FeedState::Loading) {
+            // Both answered, or the other is late: show what there is.
+            let settled = self.first_ready.is_some_and(|at| {
+                cx.background_executor().now().saturating_duration_since(at) >= SETTLE
+            });
+            if loading && !settled {
+                TrendingState::Loading
+            } else {
+                TrendingState::Ready
+            }
+        } else if loading {
             TrendingState::Loading
         } else if states.iter().all(|s| *s == FeedState::Empty) {
             TrendingState::Empty
@@ -414,6 +454,152 @@ mod tests {
         assert_eq!(
             trending.read_with(cx, Trending::state),
             TrendingState::Unavailable
+        );
+    }
+
+    fn held(cx: &mut TestAppContext) -> (Fixture, Arc<Mutex<Vec<Job>>>) {
+        let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let queue = jobs.clone();
+        let f = fixture(Arc::new(move |job| queue.lock().unwrap().push(job)), cx);
+        (f, jobs)
+    }
+
+    fn run_jobs(jobs: &Arc<Mutex<Vec<Job>>>, n: usize, cx: &mut TestAppContext) {
+        let ready: Vec<Job> = {
+            let mut q = jobs.lock().unwrap();
+            let n = n.min(q.len());
+            q.drain(..n).collect()
+        };
+        for job in ready {
+            job();
+        }
+        cx.run_until_parked();
+    }
+
+    fn state(f: &Fixture, cx: &mut TestAppContext) -> TrendingState {
+        f.trending.read_with(cx, Trending::state)
+    }
+
+    #[gpui::test]
+    fn a_first_page_the_policy_emptied_reads_the_next(cx: &mut TestAppContext) {
+        let f = fixture(inline_runner(), cx);
+        // A full first page of adult works, which the fake leaves in.
+        for id in 1..=u64::from(discover::PER_PAGE) {
+            f.fake.put_work(RKind::Anime, id, "Adult", true);
+        }
+        f.fake.put_work(RKind::Anime, 999, "Allowed", false);
+        f.fake.leak_adult();
+        want(&f, cx);
+        assert_eq!(ids(&f, cx), [999]);
+        let anime_pages: Vec<u32> = f
+            .fake
+            .browses()
+            .iter()
+            .filter(|q| q.kind == RKind::Anime)
+            .map(|q| q.page.page)
+            .collect();
+        assert_eq!(anime_pages, [1, 2]);
+    }
+
+    #[gpui::test]
+    fn a_change_of_account_mid_read_drops_the_old_answer(cx: &mut TestAppContext) {
+        let (f, jobs) = held(cx);
+        f.fake.put_work(RKind::Anime, 1, "One", false);
+        want(&f, cx);
+        assert_eq!(jobs.lock().unwrap().len(), 2, "both reads under way");
+        f.shared.set(Some(session(Some(true))));
+        f.services.update(cx, |s, cx| s.apply(Event::Upstream, cx));
+        want(&f, cx);
+        assert_eq!(
+            jobs.lock().unwrap().len(),
+            4,
+            "read again for the new account"
+        );
+        // The old reads answer first: dropped.
+        run_jobs(&jobs, 2, cx);
+        assert!(ids(&f, cx).is_empty(), "{:?}", ids(&f, cx));
+        assert_eq!(state(&f, cx), TrendingState::Loading);
+        run_jobs(&jobs, 2, cx);
+        assert_eq!(ids(&f, cx), [1]);
+        assert_eq!(state(&f, cx), TrendingState::Ready);
+    }
+
+    #[gpui::test]
+    fn cards_hold_to_the_policy_now(cx: &mut TestAppContext) {
+        let f = fixture(inline_runner(), cx);
+        f.fake.put_work(RKind::Anime, 1, "One", false);
+        f.fake.put_work(RKind::Anime, 2, "Adult", true);
+        f.shared.set(Some(session(Some(true))));
+        want(&f, cx);
+        assert_eq!(ids(&f, cx), [1, 2]);
+        // Signed out, before anything tells the list: the cards it hands
+        // out already leave the adult work out.
+        f.shared.set(None);
+        assert_eq!(ids(&f, cx), [1]);
+    }
+
+    #[gpui::test]
+    fn one_medium_alone_waits_a_moment_for_the_other(cx: &mut TestAppContext) {
+        let (f, jobs) = held(cx);
+        f.fake.put_work(RKind::Anime, 1, "One", false);
+        f.fake.put_work(RKind::Manga, 10, "Ten", false);
+        want(&f, cx);
+        run_jobs(&jobs, 1, cx);
+        assert_eq!(
+            state(&f, cx),
+            TrendingState::Loading,
+            "manga still on its way"
+        );
+        let notified = Arc::new(Mutex::new(0));
+        let seen = notified.clone();
+        cx.update(|cx| {
+            cx.observe(&f.trending, move |_, _| *seen.lock().unwrap() += 1)
+                .detach();
+        });
+        cx.executor().advance_clock(SETTLE);
+        cx.run_until_parked();
+        assert!(*notified.lock().unwrap() > 0, "the screens are woken");
+        assert_eq!(state(&f, cx), TrendingState::Ready, "the anime shows");
+        run_jobs(&jobs, 1, cx);
+        assert_eq!(ids(&f, cx), [1, 10]);
+    }
+
+    #[gpui::test]
+    fn both_media_answered_is_ready_at_once(cx: &mut TestAppContext) {
+        let (f, jobs) = held(cx);
+        f.fake.put_work(RKind::Anime, 1, "One", false);
+        f.fake.put_work(RKind::Manga, 10, "Ten", false);
+        want(&f, cx);
+        run_jobs(&jobs, 2, cx);
+        assert_eq!(state(&f, cx), TrendingState::Ready);
+    }
+
+    #[gpui::test]
+    fn the_screens_are_woken_when_a_retry_is_due(cx: &mut TestAppContext) {
+        let f = fixture(inline_runner(), cx);
+        f.fake.fail_next(Error::Transport("offline".into()));
+        f.fake.fail_next(Error::Transport("offline".into()));
+        want(&f, cx);
+        let notified = Arc::new(Mutex::new(0));
+        let seen = notified.clone();
+        cx.update(|cx| {
+            cx.observe(&f.trending, move |_, _| *seen.lock().unwrap() += 1)
+                .detach();
+        });
+        cx.executor()
+            .advance_clock(RETRY.saturating_sub(Duration::from_secs(1)));
+        cx.run_until_parked();
+        assert_eq!(*notified.lock().unwrap(), 0);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(*notified.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn every_read_backs_off_alike() {
+        assert_eq!(
+            RETRY,
+            crate::services::airing::CacheTimes::default().retry_after
         );
     }
 }
