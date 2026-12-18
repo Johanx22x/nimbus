@@ -42,10 +42,10 @@ pub mod text;
 pub mod token;
 
 pub use catalog::{
-    AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters,
-    DiscoverList, DiscoverSort, Genre, MediaCard, MediaDetails, MediaFormat, NextAiring,
-    PageRequest, ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, Tag, TimeRange,
-    TitleOrder,
+    AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CountRange, Country,
+    DiscoverFilters, DiscoverList, DiscoverSort, Genre, MediaCard, MediaDetails, MediaFormat,
+    NextAiring, PageRequest, ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, Studio,
+    StudioId, Tag, TimeRange, TitleOrder,
 };
 pub use details::{
     CharacterCredit, CharacterRole, Credits, EpisodeInfo, Person, RankKind, RankScope, Ranking,
@@ -205,6 +205,23 @@ pub trait Tracker: Send + Sync {
         _query: &BrowseQuery,
     ) -> Result<ResultPage<MediaCard>, Error> {
         Err(Error::Unsupported("Discover"))
+    }
+
+    /// One page of the works of a studio, by id, most popular first:
+    /// what [`DiscoverFilters::ids`] narrows a list to. The same work may
+    /// come back on more than one page.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no such studio, [`Error::Invalid`] for a
+    /// bad page; see [`Error`].
+    fn studio_media(
+        &self,
+        _token: Option<&AccessToken>,
+        _studio: StudioId,
+        _page: PageRequest,
+    ) -> Result<ResultPage<RemoteId>, Error> {
+        Err(Error::Unsupported("a studio's works"))
     }
 
     /// The genres [`DiscoverFilters::genres`] accepts, each name once.

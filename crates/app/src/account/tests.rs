@@ -146,6 +146,7 @@ fn the_link_with_the_login_state_signs_in_and_syncs(cx: &mut TestAppContext) {
         phase(&h, cx),
         Phase::Done {
             name: "example-reader".into(),
+            avatar: None,
             stored: StoreStatus::Persistent,
         }
     );

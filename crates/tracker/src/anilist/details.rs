@@ -24,7 +24,8 @@ use super::{
 use crate::{
     AccessToken, AdultContent, CharacterCredit, CharacterRole, Credits, EpisodeInfo, Error,
     MediaKind, PageRequest, Person, RankKind, RankScope, Ranking, RelatedWork, Relation, RemoteId,
-    ResultPage, SeasonYear, SourceMaterial, StaffCredit, Trailer, VoiceCredit, WorkFacts, WorkTag,
+    ResultPage, SeasonYear, SourceMaterial, StaffCredit, Studio, StudioId, Trailer, VoiceCredit,
+    WorkFacts, WorkTag,
     text::{MAX_LABELS, MAX_NAME_CHARS, MAX_TITLE_CHARS, label},
 };
 
@@ -46,7 +47,7 @@ pub const FACTS: &str = concat!(
     "id isAdult duration source(version: 3) meanScore popularity favourites ",
     "rankings { rank type allTime year season } ",
     "tags { name rank isMediaSpoiler isGeneralSpoiler isAdult } ",
-    "studios { edges { isMain node { name isAnimationStudio } } } ",
+    "studios { edges { isMain node { id name isAnimationStudio } } } ",
     "relations { edges { relationType(version: 2) node { ",
     small_card_fields!(),
     " } } } ",
@@ -249,6 +250,7 @@ struct WireStudioEdge {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireStudio {
+    id: Option<u64>,
     name: Option<String>,
     is_animation_studio: Option<bool>,
 }
@@ -539,7 +541,7 @@ impl Client {
         let edges = f.studios.and_then(|s| s.edges).unwrap_or_default();
         for e in edges.into_iter().flatten() {
             let Some(node) = e.node else { continue };
-            let Some(name) = name_line(node.name) else {
+            let (Some(id), Some(name)) = (node.id, name_line(node.name)) else {
                 continue;
             };
             let list = if node.is_animation_studio == Some(true) && e.is_main != Some(false) {
@@ -547,8 +549,12 @@ impl Client {
             } else {
                 &mut producers
             };
-            if !list.contains(&name) && list.len() < MAX_LABELS {
-                list.push(name);
+            let studio = Studio {
+                id: StudioId(id),
+                name,
+            };
+            if !list.contains(&studio) && list.len() < MAX_LABELS {
+                list.push(studio);
             }
         }
         let other = kind;

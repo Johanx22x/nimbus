@@ -488,6 +488,7 @@ mod tests {
             hidden_from_status_lists: false,
             details: crate::EntryDetails::default(),
             cover: None,
+            cover_color: None,
             banner: None,
         }
     }
@@ -740,6 +741,7 @@ mod tests {
                 name: "Fictional".into(),
                 display_adult: None,
                 title_language: None,
+                avatar: None,
             })
         }
         fn list(&self, _: &AccessToken, _: UserId, _: MediaKind) -> Result<Vec<ListEntry>, Error> {

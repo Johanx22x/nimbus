@@ -72,17 +72,17 @@ pub enum ReleaseStatus {
 /// A quarter of the anime year.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Season {
-    /// December to February.
+    /// January to March.
     Winter,
-    /// March to May.
+    /// April to June.
     Spring,
-    /// June to August.
+    /// July to September.
     Summer,
-    /// September to November.
+    /// October to December.
     Fall,
 }
 
-/// A season of a given year. December belongs to the next year's winter.
+/// A season of a given year: a calendar quarter, counted in its own year.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SeasonYear {
     /// The season.
@@ -92,16 +92,16 @@ pub struct SeasonYear {
 }
 
 impl SeasonYear {
-    /// The season that `month` (1 to 12) of `year` falls in; `None` for a
-    /// month outside 1..=12 or a year that overflows.
+    /// The season that `month` (1 to 12) of `year` falls in, by calendar
+    /// quarter: January to March is Winter of `year`, October to December
+    /// Fall of `year`. `None` for a month outside 1..=12.
     #[must_use]
     pub fn of_month(year: u16, month: u8) -> Option<Self> {
-        let (season, year) = match month {
-            1 | 2 => (Season::Winter, year),
-            12 => (Season::Winter, year.checked_add(1)?),
-            3..=5 => (Season::Spring, year),
-            6..=8 => (Season::Summer, year),
-            9..=11 => (Season::Fall, year),
+        let season = match month {
+            1..=3 => Season::Winter,
+            4..=6 => Season::Spring,
+            7..=9 => Season::Summer,
+            10..=12 => Season::Fall,
             _ => return None,
         };
         Some(Self { season, year })
@@ -341,6 +341,89 @@ pub struct DiscoverFilters {
     pub year: Option<u16>,
     /// Only works of this season (anime; needs [`Self::year`]).
     pub season: Option<Season>,
+    /// Only works of any of these formats, each of the query's kind.
+    /// Narrows on top of [`Self::format`].
+    pub formats: Vec<MediaFormat>,
+    /// Only works in any of these places of their release. Narrows on
+    /// top of [`Self::status`].
+    pub statuses: Vec<ReleaseStatus>,
+    /// Leaves out works with any of these genres, named as
+    /// [`Self::genres`] names them.
+    pub genres_excluded: Vec<String>,
+    /// Leaves out works with any of these tags, named as [`Self::tags`]
+    /// names them.
+    pub tags_excluded: Vec<String>,
+    /// Only works from this country.
+    pub country: Option<Country>,
+    /// Only works adapted from any of these.
+    pub sources: Vec<crate::SourceMaterial>,
+    /// Only works that started in these years, both ends included. With
+    /// [`Self::year`] too, both must hold.
+    pub years: CountRange,
+    /// Only works with this many episodes (anime).
+    pub episodes: CountRange,
+    /// Only works whose episodes last this many minutes (anime).
+    pub duration: CountRange,
+    /// Only works with this many chapters (manga).
+    pub chapters: CountRange,
+    /// Only works with this many volumes (manga).
+    pub volumes: CountRange,
+    /// The tags of [`Self::tags`] count only where they rank at least
+    /// this, 0 to 100.
+    pub min_tag_rank: Option<u8>,
+    /// Only works in the logged-in user's lists (`true`), or only works
+    /// not in them (`false`). Needs a token.
+    pub on_list: Option<bool>,
+    /// Only these works; empty matches nothing. What a studio's works
+    /// are narrowed by, from [`crate::Tracker::studio_media`].
+    pub ids: Option<Vec<RemoteId>>,
+}
+
+/// A span of counts, both ends included; an end left `None` is open.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct CountRange {
+    /// The least, if any.
+    pub min: Option<u32>,
+    /// The most, if any.
+    pub max: Option<u32>,
+}
+
+impl CountRange {
+    /// Whether neither end is set.
+    #[must_use]
+    pub fn is_open(self) -> bool {
+        self.min.is_none() && self.max.is_none()
+    }
+}
+
+/// A country works come from, of those Discover narrows by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Country {
+    /// Japan.
+    Japan,
+    /// South Korea.
+    SouthKorea,
+    /// China.
+    China,
+    /// Taiwan.
+    Taiwan,
+}
+
+/// A studio, by the tracker's id.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct StudioId(pub u64);
+
+/// A company behind a work, as a work's page names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Studio {
+    /// Its id, for the list of its works.
+    pub id: StudioId,
+    /// Its name, one line.
+    pub name: String,
 }
 
 /// A Discover list, filtered and paginated.
@@ -491,34 +574,34 @@ mod tests {
     }
 
     #[test]
-    fn seasons_follow_the_months_and_december_is_next_winter() {
+    fn seasons_are_calendar_quarters_of_their_own_year() {
         let s = |y, m| SeasonYear::of_month(y, m).map(|s| (s.season, s.year));
         assert_eq!(s(2031, 1), Some((Season::Winter, 2031)));
-        assert_eq!(s(2031, 2), Some((Season::Winter, 2031)));
-        assert_eq!(s(2031, 3), Some((Season::Spring, 2031)));
-        assert_eq!(s(2031, 5), Some((Season::Spring, 2031)));
-        assert_eq!(s(2031, 6), Some((Season::Summer, 2031)));
-        assert_eq!(s(2031, 8), Some((Season::Summer, 2031)));
-        assert_eq!(s(2031, 9), Some((Season::Fall, 2031)));
-        assert_eq!(s(2031, 11), Some((Season::Fall, 2031)));
-        assert_eq!(s(2031, 12), Some((Season::Winter, 2032)));
+        assert_eq!(s(2031, 3), Some((Season::Winter, 2031)));
+        assert_eq!(s(2031, 4), Some((Season::Spring, 2031)));
+        assert_eq!(s(2031, 6), Some((Season::Spring, 2031)));
+        assert_eq!(s(2031, 7), Some((Season::Summer, 2031)));
+        assert_eq!(s(2031, 9), Some((Season::Summer, 2031)));
+        assert_eq!(s(2031, 10), Some((Season::Fall, 2031)));
+        assert_eq!(s(2031, 12), Some((Season::Fall, 2031)));
+        assert_eq!(s(u16::MAX, 12), Some((Season::Fall, u16::MAX)));
         assert_eq!(s(2031, 0), None);
         assert_eq!(s(2031, 13), None);
-        assert_eq!(s(u16::MAX, 12), None);
     }
 
     #[test]
     fn the_season_of_a_moment_uses_the_utc_calendar() {
         let s = |t| SeasonYear::at(at(t)).map(|s| (s.season, s.year));
         assert_eq!(s(0), Some((Season::Winter, 1970)));
-        // 2026-02-28T23:59:59Z and the next second, 2026-03-01.
-        assert_eq!(s(1_772_323_199), Some((Season::Winter, 2026)));
-        assert_eq!(s(1_772_323_200), Some((Season::Spring, 2026)));
+        // 2026-03-31T23:59:59Z and the next second, 2026-04-01.
+        assert_eq!(s(1_775_001_599), Some((Season::Winter, 2026)));
+        assert_eq!(s(1_775_001_600), Some((Season::Spring, 2026)));
         // 2028-02-29 (a leap day) and 2028-12-01.
         assert_eq!(s(1_835_395_200), Some((Season::Winter, 2028)));
-        assert_eq!(s(1_859_241_600), Some((Season::Winter, 2029)));
-        // 2026-11-30T23:59:59Z.
-        assert_eq!(s(1_796_083_199), Some((Season::Fall, 2026)));
+        assert_eq!(s(1_859_241_600), Some((Season::Fall, 2028)));
+        // 2026-12-31T23:59:59Z and the next second, 2027-01-01.
+        assert_eq!(s(1_798_761_599), Some((Season::Fall, 2026)));
+        assert_eq!(s(1_798_761_600), Some((Season::Winter, 2027)));
         assert_eq!(SeasonYear::at(UNIX_EPOCH - Duration::from_secs(1)), None);
     }
 
@@ -595,6 +678,7 @@ mod tests {
             hidden_from_status_lists: false,
             details: crate::EntryDetails::default(),
             cover: None,
+            cover_color: None,
             banner: None,
         };
         let entries = [
@@ -635,5 +719,20 @@ mod tests {
         );
         let e: ResultPage<()> = ResultPage::empty(3);
         assert!(e.items.is_empty() && !e.has_next && e.page == 3);
+    }
+
+    #[test]
+    fn the_new_filter_parts_round_trip_through_json() {
+        let range = CountRange {
+            min: Some(12),
+            max: None,
+        };
+        let studio = Studio {
+            id: StudioId(41),
+            name: "Hillside Works".into(),
+        };
+        let json = serde_json::to_string(&(range, Country::SouthKorea, &studio)).unwrap();
+        let back: (CountRange, Country, Studio) = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, (range, Country::SouthKorea, studio));
     }
 }

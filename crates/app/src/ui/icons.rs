@@ -70,11 +70,17 @@ pub enum Icon {
     Star,
     /// A countdown.
     Clock,
+    /// Picked out, in a checklist.
+    Minus,
+    /// More filters.
+    Filters,
+    /// A note.
+    Info,
 }
 
 impl Icon {
     /// Every icon, for the asset table and its tests.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 30] = [
         Self::Home,
         Self::Library,
         Self::Discover,
@@ -102,6 +108,9 @@ impl Icon {
         Self::SidebarExpand,
         Self::Star,
         Self::Clock,
+        Self::Minus,
+        Self::Filters,
+        Self::Info,
     ];
 
     /// The asset path GPUI loads it from.
@@ -135,6 +144,9 @@ impl Icon {
             Self::SidebarExpand => "icons/panel-left-open.svg",
             Self::Star => "icons/star.svg",
             Self::Clock => "icons/clock.svg",
+            Self::Minus => "icons/minus.svg",
+            Self::Filters => "icons/sliders-horizontal.svg",
+            Self::Info => "icons/info.svg",
         }
     }
 
@@ -174,6 +186,9 @@ impl Icon {
             Self::SidebarExpand => file!("panel-left-open"),
             Self::Star => file!("star"),
             Self::Clock => file!("clock"),
+            Self::Minus => file!("minus"),
+            Self::Filters => file!("sliders-horizontal"),
+            Self::Info => file!("info"),
         }
     }
 }

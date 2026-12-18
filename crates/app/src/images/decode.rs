@@ -102,9 +102,7 @@ pub fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<RenderImage, DecodeE
 /// sprite atlas.
 #[must_use]
 pub fn from_rgba(mut pixels: image::RgbaImage) -> RenderImage {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
+    pixels::rgba_to_bgra(&mut pixels);
     RenderImage::new(vec![Frame::new(pixels)])
 }
 

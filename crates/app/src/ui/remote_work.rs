@@ -108,6 +108,7 @@ pub struct RemoteWorkView {
 
 impl EventEmitter<Back> for RemoteWorkView {}
 impl EventEmitter<Navigate> for RemoteWorkView {}
+impl EventEmitter<super::discover::OpenDiscover> for RemoteWorkView {}
 
 impl TrackedHost for RemoteWorkView {
     fn tracked(&mut self) -> &mut Tracked {
@@ -142,11 +143,12 @@ impl RemoteWorkView {
             }
         })
         .detach();
+        let scroll = SmoothScrollHandle::new();
         Self {
             images,
             back_label: SharedString::default(),
-            scroll: SmoothScrollHandle::new(),
-            tracked: Tracked::new(services.clone(), cx),
+            tracked: Tracked::new(services.clone(), scroll.clone(), cx),
+            scroll,
             services,
         }
     }
@@ -185,24 +187,13 @@ impl RemoteWorkView {
         self.scroll.handle().clone()
     }
 
+    /// The Episodes tab's list, for tests.
+    #[cfg(test)]
+    pub(crate) fn nav(&self) -> &crate::ui::episode_list::EpisodeNav {
+        self.tracked.nav()
+    }
+
     /// Sets the clock the page reads, for tests.
-    #[cfg(test)]
-    pub(crate) fn row_focus(&self) -> (gpui::FocusHandle, Option<usize>) {
-        (self.tracked.row_focus(), self.tracked.focus_at())
-    }
-
-    /// What "Show earlier" does, without the frame a click draws.
-    #[cfg(test)]
-    pub(crate) fn show_earlier(&mut self, cx: &mut Context<Self>) {
-        let scroll = self.scroll.handle().clone();
-        self.tracked.earlier_rows(&scroll, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rows_corrected(&self) -> f32 {
-        self.tracked.rows_corrected().get()
-    }
-
     #[cfg(test)]
     pub(crate) fn set_now(&mut self, now: u64) {
         self.tracked.set_now(now);
@@ -294,12 +285,15 @@ impl RemoteWorkView {
             .debug_selector(|| "remote-work".into())
             .size_full()
             .overflow_y_scroll()
+            // Only up and down: a sideways swipe over a row of cards
+            // scrolls the row, never the page.
+            .restrict_scroll_to_axis()
             .track_scroll(self.scroll.handle())
             .flex()
             .flex_col()
-            .pt(theme.layout.page_top)
+            // No top padding: the banner starts at the top of the screen.
             .pb(theme.layout.page_bottom)
-            .child(page_row(cb, work_header::banner_band(banner, back, cx)))
+            .child(work_header::banner_band(banner, back, cb, cx))
             .child(page_row(cb, work_header::top(header, cover, info, cx)))
             .children(tabs.map(|tabs| page_row(cb, tabs)))
             .child(page_row(cb, body));
@@ -468,7 +462,7 @@ impl RemoteWorkView {
             .unwrap_or("?")
             .to_owned();
         let cover_url = covers::best(&d.card.cover);
-        let banner = banner_art(&title, d, &self.images, cx);
+        let banner = banner_art(&title, d, &self.images, work_header::banner_corners(), cx);
         let cover_art = cover::art(
             &title,
             source(cover_url.as_ref()),
@@ -491,9 +485,7 @@ impl RemoteWorkView {
             sections,
             width: details::main_width(cb.width, &theme),
             now: t.now(),
-            rows: t.rows(),
             images: &self.images,
-            earlier: t.earlier(),
             scroll: self.scroll.handle(),
             reveal: t.reveal(),
             language: self.services.read(cx).title_language(),
@@ -501,7 +493,7 @@ impl RemoteWorkView {
         };
         let main: Vec<AnyElement> = match t.tab() {
             Tab::Overview => details::overview(&m, cx),
-            Tab::Episodes => vec![details::episodes_tab(&m, cx)],
+            Tab::Episodes => vec![details::episodes_tab(&m, window.viewport_size().height, cx)],
             tab @ (Tab::Characters | Tab::Staff) => vec![details::credits_tab(&m, tab, cx)],
         };
         let side = details::side_panel(d, sections, t.spoilers(), cx);
@@ -622,19 +614,19 @@ pub(super) fn body(
 
 /// The banner of a work's page, filling its parent: the tracker's banner,
 /// else its cover as a blurred backdrop when there is no banner or it
-/// does not load, else generated art. See [`cover::banner_wash`].
+/// does not load, else generated art, its corners rounded as `corners`.
+/// See [`cover::banner_wash`].
 pub(super) fn banner_art<V: 'static>(
     title: &str,
     d: &MediaDetails,
     images: &Entity<ImageCache>,
+    corners: gpui::Corners<Pixels>,
     cx: &mut Context<V>,
 ) -> gpui::AnyElement {
     let cover_url = covers::best(&d.card.cover);
     let covers: Vec<cover::Art<'_>> = cover_url.iter().map(cover::Art::Remote).collect();
     // The page draws its own cover beside the banner: the wash alone.
-    // Rounded as the band it fills.
-    let radius = work_header::banner_radius(Theme::get(cx));
-    cover::banner_wash(title, d.banner.as_ref(), &covers, images, radius, cx).art
+    cover::banner_wash(title, d.banner.as_ref(), &covers, images, corners, cx).art
 }
 
 fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {
@@ -929,7 +921,7 @@ mod tests {
         // Only the banner is drawn: the banner fails, then the cover loads.
         for _ in 0..3 {
             probe.update(cx, |_, cx| {
-                banner_art("Kite Season", &d, &images, cx);
+                banner_art("Kite Season", &d, &images, px(0.0).into(), cx);
             });
             cx.run_until_parked();
         }
@@ -1029,22 +1021,25 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
+        // The banner runs edge to edge of the screen, from its top.
         let banner = cx.debug_bounds("work-banner").expect("the banner");
         assert!(
-            (banner.size.width - px(1500.0)).abs() < px(1.0),
-            "{banner:?}"
+            (banner.left() - left).abs() <= px(1.0) && (banner.right() - right).abs() <= px(1.0),
+            "{banner:?} {left:?}..{right:?}"
         );
-        let margins = (banner.left() - left, right - banner.right());
+        let screen = cx.debug_bounds("remote-work").expect("the page");
+        assert_eq!(banner.top(), screen.top());
+        // The box: 1500 wide, the same margin each side of it.
+        let page = cx.debug_bounds("work-top").expect("the header");
+        assert!((page.size.width - px(1500.0)).abs() < px(1.0), "{page:?}");
+        let margins = (page.left() - left, right - page.right());
         assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
+        let back = cx.debug_bounds("work-back").expect("the way back");
+        assert!((back.left() - page.left()).abs() <= px(0.5), "{back:?}");
         inside(
             cx,
-            banner,
-            &[
-                "work-top",
-                "work-info",
-                "remote-work-body",
-                "remote-work-synopsis",
-            ],
+            page,
+            &["work-info", "remote-work-body", "remote-work-synopsis"],
         );
         let text = cx.debug_bounds("remote-work-synopsis-text").expect("drawn");
         assert!(
@@ -1141,14 +1136,15 @@ mod tests {
         let (_, left, right, cx) = framed(cx, 880.0, 600.0, true);
         let banner = cx.debug_bounds("work-banner").expect("the banner");
         assert!(
-            banner.left() >= left && banner.right() <= right,
+            (banner.left() - left).abs() <= px(1.0) && (banner.right() - right).abs() <= px(1.0),
             "{banner:?}"
         );
+        let page = cx.debug_bounds("work-top").expect("the header");
+        assert!(page.left() >= left && page.right() <= right, "{page:?}");
         inside(
             cx,
-            banner,
+            page,
             &[
-                "work-top",
                 "work-cover",
                 "work-info",
                 "remote-work-title",

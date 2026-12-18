@@ -6,8 +6,11 @@
 //! from the theme tokens only.
 
 pub mod activity;
+pub mod art_frame;
 pub mod cover;
+pub mod cover_row;
 pub mod discover;
+pub mod episode_list;
 pub mod first_run;
 pub mod folders;
 pub mod home;
@@ -23,6 +26,7 @@ pub mod reading;
 pub mod remote_work;
 pub mod root;
 pub mod schedule;
+pub mod scrollbar;
 pub mod select;
 pub mod settings;
 pub mod sidebar;

@@ -10,10 +10,10 @@ use serde_json::{Map, Value, json};
 
 use super::{Client, MAX_SEARCH_LEN, WireEntry, WireFuzzyDate, WireMedia, kind_name, queries};
 use crate::{
-    AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
-    DiscoverList, DiscoverSort, Error, Genre, ImageUrl, Media, MediaCard, MediaDetails,
-    MediaFormat, MediaKind, NextAiring, PageRequest, ReleaseStatus, RemoteId, ResultPage, Rgb,
-    SearchQuery, Season, Tag, TimeRange, TitleOrder,
+    AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CountRange,
+    Country, CoverImages, DiscoverList, DiscoverSort, Error, Genre, ImageUrl, Media, MediaCard,
+    MediaDetails, MediaFormat, MediaKind, NextAiring, PageRequest, ReleaseStatus, RemoteId,
+    ResultPage, Rgb, SearchQuery, Season, StudioId, Tag, TimeRange, TitleOrder,
     error::clean,
     text::{MAX_GENRE_CHARS, MAX_LABELS, label, plain_text},
 };
@@ -42,6 +42,61 @@ pub const MAX_TAGS: usize = 2_000;
 
 /// Most genres, and most tags, one Discover read narrows by.
 pub const MAX_FILTER_NAMES: usize = 20;
+
+/// Most works one Discover read is narrowed to by id. The tracker took
+/// 161 at once when measured (2026-12-18); larger lists were not tried.
+pub const MAX_IDS: usize = 2_000;
+
+/// Most results per page of a studio's works: the tracker caps those
+/// pages at this (measured).
+pub const MAX_STUDIO_PER_PAGE: u8 = 25;
+
+/// The highest count a range may bound, well over any work's.
+const MAX_COUNT: u32 = 100_000;
+
+/// The tracker's country codes for the countries Discover narrows by.
+pub(crate) const COUNTRIES: [(&str, Country); 4] = [
+    ("JP", Country::Japan),
+    ("KR", Country::SouthKorea),
+    ("CN", Country::China),
+    ("TW", Country::Taiwan),
+];
+
+/// Every argument of `Page.media` a Discover read sends, for the schema
+/// check: a new name or a dropped one is drift.
+#[cfg(test)]
+pub(crate) const MEDIA_ARGS_USED: [&str; 30] = [
+    "type",
+    "search",
+    "sort",
+    "format",
+    "format_in",
+    "status",
+    "status_in",
+    "status_not",
+    "genre_in",
+    "genre_not_in",
+    "tag_in",
+    "tag_not_in",
+    "minimumTagRank",
+    "season",
+    "seasonYear",
+    "startDate_greater",
+    "startDate_lesser",
+    "countryOfOrigin",
+    "source_in",
+    "episodes_greater",
+    "episodes_lesser",
+    "duration_greater",
+    "duration_lesser",
+    "chapters_greater",
+    "chapters_lesser",
+    "volumes_greater",
+    "volumes_lesser",
+    "onList",
+    "id_in",
+    "isAdult",
+];
 
 /// The tracker's genres whose works are all adult (measured 2026-12-18:
 /// the tracker files its adult works under this genre alone).
@@ -89,10 +144,13 @@ const SORT_ROMAJI: &[&str] = &["TITLE_ROMAJI", "ID"];
 const SORT_ENGLISH: &[&str] = &["TITLE_ENGLISH", "ID"];
 const SORT_NATIVE: &[&str] = &["TITLE_NATIVE", "ID"];
 const SORT_AIRING: &[&str] = &["TIME", "ID"];
+// A studio's works, the best known first, so a list cut short keeps them.
+const SORT_STUDIO: &[&str] = &["POPULARITY_DESC", "ID"];
 
 /// Every `MediaSort` value sent, for the schema check.
 #[cfg(test)]
-pub(crate) const MEDIA_SORTS_USED: [&[&str]; 8] = [
+pub(crate) const MEDIA_SORTS_USED: [&[&str]; 9] = [
+    SORT_STUDIO,
     SORT_SEARCH,
     SORT_TRENDING,
     SORT_POPULAR,
@@ -370,6 +428,185 @@ fn sort_var(vars: &mut Map<String, Value>, sort: &[&str]) {
     vars.insert("sort".into(), json!(sort));
 }
 
+/// The bounds of `range` as the tracker's exclusive `_greater` and
+/// `_lesser` arguments.
+fn count_vars(
+    vars: &mut Map<String, Value>,
+    range: CountRange,
+    above: &str,
+    below: &str,
+) -> Result<(), Error> {
+    if [range.min, range.max]
+        .iter()
+        .flatten()
+        .any(|n| *n > MAX_COUNT)
+    {
+        return Err(Error::Invalid("a count out of range"));
+    }
+    if let (Some(lo), Some(hi)) = (range.min, range.max)
+        && lo > hi
+    {
+        return Err(Error::Invalid("an empty range of counts"));
+    }
+    // At least 0 is no bound at all.
+    if let Some(lo) = range.min.filter(|n| *n > 0) {
+        vars.insert(above.into(), json!(lo - 1));
+    }
+    if let Some(hi) = range.max {
+        vars.insert(below.into(), json!(hi + 1));
+    }
+    Ok(())
+}
+
+/// The variables of the advanced Discover filters: country, sources,
+/// counts, tag rank, the list filter and the ids. Returns false when the
+/// filters can match nothing, so nothing need be sent.
+fn advanced_vars(
+    vars: &mut Map<String, Value>,
+    f: &crate::DiscoverFilters,
+    token: Option<&AccessToken>,
+) -> Result<bool, Error> {
+    if let Some(country) = f.country {
+        vars.insert("country".into(), json!(name_of(&COUNTRIES, country)));
+    }
+    if !f.sources.is_empty() {
+        let names: Vec<&str> = f
+            .sources
+            .iter()
+            .map(|s| name_of(&super::details::SOURCES, *s))
+            .collect();
+        vars.insert("sources".into(), json!(names));
+    }
+    for (range, above, below) in [
+        (f.episodes, "episodesAbove", "episodesBelow"),
+        (f.duration, "durationAbove", "durationBelow"),
+        (f.chapters, "chaptersAbove", "chaptersBelow"),
+        (f.volumes, "volumesAbove", "volumesBelow"),
+    ] {
+        count_vars(vars, range, above, below)?;
+    }
+    if let Some(rank) = f.min_tag_rank {
+        if rank > 100 {
+            return Err(Error::Invalid("a tag rank is a percentage"));
+        }
+        vars.insert("minTagRank".into(), json!(rank));
+    }
+    if let Some(on) = f.on_list {
+        if token.is_none() {
+            return Err(Error::Invalid("the list filter needs a login"));
+        }
+        vars.insert("onList".into(), json!(on));
+    }
+    if let Some(ids) = &f.ids {
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        if ids.len() > MAX_IDS {
+            return Err(Error::Invalid("too many works to narrow by"));
+        }
+        let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        vars.insert("ids".into(), json!(ids));
+    }
+    Ok(true)
+}
+
+/// The format and release status variables of `q`, `status` being the
+/// one its list sets or the filters ask, in the order `sort`.
+fn release_vars(
+    vars: &mut Map<String, Value>,
+    q: &BrowseQuery,
+    status: Option<ReleaseStatus>,
+    sort: DiscoverSort,
+) -> Result<(), Error> {
+    let f = &q.filters;
+    if matches!(q.list, DiscoverList::Upcoming)
+        && f.statuses
+            .iter()
+            .any(|s| *s != ReleaseStatus::NotYetReleased)
+    {
+        return Err(Error::Invalid("the upcoming list sets its own status"));
+    }
+    if let Some(status) = status {
+        vars.insert("status".into(), json!(name_of(&RELEASE_STATUSES, status)));
+    } else if sort == DiscoverSort::Newest && f.statuses.is_empty() {
+        // Announced works carry start dates to come: the newest list is
+        // of works already out.
+        vars.insert("statusNot".into(), json!("NOT_YET_RELEASED"));
+    }
+    if !f.statuses.is_empty() {
+        let names: Vec<&str> = f
+            .statuses
+            .iter()
+            .map(|s| name_of(&RELEASE_STATUSES, *s))
+            .collect();
+        vars.insert("statuses".into(), json!(names));
+    }
+    for format in f.format.iter().chain(&f.formats) {
+        if q.kind.is_some_and(|k| format.kind() != k) {
+            return Err(Error::Invalid("the format belongs to the other kind"));
+        }
+    }
+    if let Some(format) = f.format {
+        vars.insert("format".into(), json!(name_of(&FORMATS, format)));
+    }
+    if !f.formats.is_empty() {
+        let names: Vec<&str> = f.formats.iter().map(|x| name_of(&FORMATS, *x)).collect();
+        vars.insert("formats".into(), json!(names));
+    }
+    Ok(())
+}
+
+/// The season and start date variables of `q`, `season` being the one
+/// its list sets or the filters ask, with its year.
+fn date_vars(
+    vars: &mut Map<String, Value>,
+    q: &BrowseQuery,
+    season: Option<(Season, Option<u16>)>,
+) -> Result<(), Error> {
+    let f = &q.filters;
+    let years = [f.year, season.and_then(|(_, y)| y)];
+    let range_years = [f.years.min, f.years.max].map(|y| y.and_then(|y| u16::try_from(y).ok()));
+    if years.iter().flatten().any(|y| !(1..=9999).contains(y))
+        || [f.years.min, f.years.max]
+            .iter()
+            .flatten()
+            .any(|y| !(1..=9999).contains(y))
+    {
+        return Err(Error::Invalid("year out of range"));
+    }
+    if let (Some(lo), Some(hi)) = (f.years.min, f.years.max)
+        && lo > hi
+    {
+        return Err(Error::Invalid("an empty range of years"));
+    }
+    match season {
+        Some((_, None)) => return Err(Error::Invalid("a season needs a year")),
+        Some(_) if q.kind == Some(MediaKind::Manga) => {
+            return Err(Error::Invalid("seasons are for anime"));
+        }
+        // The season and year as picked: the app counts seasons as
+        // calendar quarters (ADR-0015).
+        Some((s, Some(y))) => {
+            vars.insert("season".into(), json!(name_of(&SEASONS, s)));
+            vars.insert("seasonYear".into(), json!(y));
+        }
+        None => {}
+    }
+    // Started in the year, and in the range of years, both: dates
+    // are YYYYMMDD with unknown parts as zero, and both bounds are
+    // exclusive. A season's year is sent as its own.
+    let year = f.year.filter(|_| season.is_none());
+    let from = year.into_iter().chain(range_years[0]).max();
+    let to = year.into_iter().chain(range_years[1]).min();
+    if let Some(y) = from {
+        vars.insert("startAfter".into(), json!(u32::from(y) * 10_000 - 1));
+    }
+    if let Some(y) = to {
+        vars.insert("startBefore".into(), json!(u32::from(y) * 10_000 + 9_999));
+    }
+    Ok(())
+}
+
 impl Client {
     pub(super) fn read_details(
         &self,
@@ -465,22 +702,15 @@ impl Client {
             None => {}
         }
         sort_var(&mut vars, sort_of(sort));
-        if let Some(status) = status {
-            vars.insert("status".into(), json!(name_of(&RELEASE_STATUSES, status)));
-        } else if sort == DiscoverSort::Newest {
-            // Announced works carry start dates to come: the newest list is
-            // of works already out.
-            vars.insert("statusNot".into(), json!("NOT_YET_RELEASED"));
-        }
-        if let Some(format) = f.format {
-            if q.kind.is_some_and(|k| format.kind() != k) {
-                return Err(Error::Invalid("the format belongs to the other kind"));
-            }
-            vars.insert("format".into(), json!(name_of(&FORMATS, format)));
+        release_vars(&mut vars, q, status, sort)?;
+        if !advanced_vars(&mut vars, f, token)? {
+            return Ok(ResultPage::empty(q.page.page));
         }
         for (names, var, bad) in [
             (&f.genres, "genres", "bad genre name"),
             (&f.tags, "tags", "bad tag name"),
+            (&f.genres_excluded, "genresNot", "bad genre name"),
+            (&f.tags_excluded, "tagsNot", "bad tag name"),
         ] {
             if names.is_empty() {
                 continue;
@@ -494,31 +724,7 @@ impl Client {
             vars.insert(var.into(), json!(names));
         }
         self.check_adult_names(q)?;
-        if let Some(y) = f.year.or(season.and_then(|(_, y)| y))
-            && !(1..=9999).contains(&y)
-        {
-            return Err(Error::Invalid("year out of range"));
-        }
-        match season {
-            Some((_, None)) => return Err(Error::Invalid("a season needs a year")),
-            Some(_) if q.kind == Some(MediaKind::Manga) => {
-                return Err(Error::Invalid("seasons are for anime"));
-            }
-            // The season's year, which may start the December before.
-            Some((s, Some(y))) => {
-                vars.insert("season".into(), json!(name_of(&SEASONS, s)));
-                vars.insert("seasonYear".into(), json!(y));
-            }
-            // Started in the year: dates are YYYYMMDD with unknown parts
-            // as zero, and both bounds are exclusive.
-            None => {
-                if let Some(y) = f.year {
-                    let y = u32::from(y);
-                    vars.insert("startAfter".into(), json!(y * 10_000 - 1));
-                    vars.insert("startBefore".into(), json!(y * 10_000 + 9_999));
-                }
-            }
-        }
+        date_vars(&mut vars, q, season)?;
         adult_var(&mut vars, q.adult);
         self.media_page(token, q.kind, q.page, q.adult, vars)
     }
@@ -575,6 +781,63 @@ impl Client {
             };
             let card = wire.into_card(expected)?;
             Ok(allowed(&card.media, adult).then_some(card))
+        });
+        Ok(ResultPage {
+            items,
+            page: page.page,
+            has_next,
+            skipped,
+        })
+    }
+
+    pub(super) fn read_studio_media(
+        &self,
+        token: Option<&AccessToken>,
+        studio: StudioId,
+        page: PageRequest,
+    ) -> Result<ResultPage<RemoteId>, Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Data {
+            studio: Option<WireStudio>,
+        }
+        #[derive(Deserialize)]
+        struct WireStudio {
+            media: Option<WireConnection>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireConnection {
+            page_info: Option<WirePageInfo>,
+            nodes: Option<Vec<Value>>,
+        }
+        #[derive(Deserialize)]
+        struct WireNode {
+            id: u64,
+        }
+        check_page(page)?;
+        if page.per_page > MAX_STUDIO_PER_PAGE {
+            return Err(Error::Invalid("page size out of range"));
+        }
+        let id = i32::try_from(studio.0).map_err(|_| Error::Invalid("studio id out of range"))?;
+        let d: Data = self.run(
+            queries::STUDIO_MEDIA,
+            &json!({
+                "id": id,
+                "page": page.page,
+                "perPage": page.per_page,
+                "sort": SORT_STUDIO,
+            }),
+            token,
+        )?;
+        let media = d.studio.ok_or(Error::NotFound)?.media;
+        let has_next = media
+            .as_ref()
+            .and_then(|m| m.page_info.as_ref())
+            .and_then(|p| p.has_next_page)
+            .unwrap_or(false);
+        let (items, skipped) = decode_items(media.and_then(|m| m.nodes), |v| {
+            Ok(Some(RemoteId(from_value::<WireNode>(v)?.id)))
         });
         Ok(ResultPage {
             items,

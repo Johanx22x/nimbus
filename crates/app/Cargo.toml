@@ -21,6 +21,7 @@ path = "src/main.rs"
 domain = { path = "../domain" }
 fetch = { path = "../fetch" }
 parser = { path = "../parser" }
+pixels = { path = "../pixels" }
 reader = { path = "../reader" }
 storage = { path = "../storage" }
 tracker = { path = "../tracker" }

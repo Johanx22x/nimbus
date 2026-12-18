@@ -57,6 +57,12 @@ struct State {
     tags: Vec<Tag>,
     /// The tags of each work, by id, for the tag filter.
     work_tags: Vec<(RemoteId, Vec<String>)>,
+    /// Each studio's pages of work ids, as the tracker sends them.
+    studio_pages: Vec<(tracker::StudioId, Vec<Vec<RemoteId>>)>,
+    /// Every page of a studio's works asked for, in order.
+    studio_reads: Vec<(tracker::StudioId, u32)>,
+    /// Pages of a studio's works that fail once, and how.
+    studio_failures: Vec<(u32, Error)>,
 }
 
 /// The fake. Share it behind an [`Arc`].
@@ -77,6 +83,7 @@ impl CatalogFake {
                 name: "example-reader".into(),
                 display_adult: None,
                 title_language: None,
+                avatar: None,
             }),
             state: Mutex::new(State::default()),
         }
@@ -230,6 +237,30 @@ impl CatalogFake {
     /// Discover lists leave adult works in whatever the policy says.
     pub(crate) fn leak_adult(&self) {
         lock(&self.state).leaky = true;
+    }
+
+    /// Makes `studio`'s works these pages of ids, repeats and all.
+    pub(crate) fn put_studio(&self, studio: tracker::StudioId, pages: Vec<Vec<u64>>) {
+        let pages = pages
+            .into_iter()
+            .map(|p| p.into_iter().map(RemoteId).collect())
+            .collect();
+        lock(&self.state).studio_pages.push((studio, pages));
+    }
+
+    /// Page `page` of a studio's works fails once, unreachable.
+    pub(crate) fn fail_studio_page(&self, page: u32) {
+        self.fail_studio_page_with(page, Error::Transport("unreachable".into()));
+    }
+
+    /// Page `page` of a studio's works fails once with `e`.
+    pub(crate) fn fail_studio_page_with(&self, page: u32, e: Error) {
+        lock(&self.state).studio_failures.push((page, e));
+    }
+
+    /// Every page of a studio's works asked for: the studio and the page.
+    pub(crate) fn studio_reads(&self) -> Vec<(tracker::StudioId, u32)> {
+        lock(&self.state).studio_reads.clone()
     }
 
     /// Every Discover query so far.
@@ -485,6 +516,32 @@ impl Tracker for CatalogFake {
         })
     }
 
+    fn studio_media(
+        &self,
+        token: Option<&AccessToken>,
+        studio: tracker::StudioId,
+        page: tracker::PageRequest,
+    ) -> Result<ResultPage<RemoteId>, Error> {
+        let mut s = self.call("studio", token, AdultContent::Exclude)?;
+        s.studio_reads.push((studio, page.page));
+        if let Some(ix) = s.studio_failures.iter().position(|(p, _)| *p == page.page) {
+            return Err(s.studio_failures.remove(ix).1);
+        }
+        let pages = s
+            .studio_pages
+            .iter()
+            .find(|(id, _)| *id == studio)
+            .map(|(_, p)| p.clone())
+            .ok_or(Error::NotFound)?;
+        let at = page.page as usize - 1;
+        Ok(ResultPage {
+            items: pages.get(at).cloned().unwrap_or_default(),
+            page: page.page,
+            has_next: at + 1 < pages.len(),
+            skipped: 0,
+        })
+    }
+
     fn genres(&self) -> Result<Vec<Genre>, Error> {
         let mut s = self.call("genres", None, AdultContent::Exclude)?;
         if s.genre_failures > 0 {
@@ -546,9 +603,16 @@ fn matches(
         .find(|(id, _)| *id == card.media.id)
         .map_or(&[][..], |(_, t)| t.as_slice());
     f.genres.iter().all(|g| card.genres.contains(g))
+        && !f.genres_excluded.iter().any(|g| card.genres.contains(g))
         && f.tags.iter().all(|t| has_tags.contains(t))
+        && !f.tags_excluded.iter().any(|t| has_tags.contains(t))
         && f.status.is_none_or(|s| card.status == Some(s))
+        && (f.statuses.is_empty() || card.status.is_some_and(|s| f.statuses.contains(&s)))
         && f.format.is_none_or(|x| card.format == Some(x))
+        && (f.formats.is_empty() || card.format.is_some_and(|x| f.formats.contains(&x)))
+        && f.ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&card.media.id))
         && f.search.as_ref().is_none_or(|q| {
             card.media
                 .title

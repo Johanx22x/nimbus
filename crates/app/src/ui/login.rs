@@ -8,18 +8,18 @@
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnimationExt as _, AppContext as _, Context, Entity, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    prelude::FluentBuilder as _, px, relative,
+    AnimationExt as _, AppContext as _, Context, Entity, ImageSource, IntoElement, ObjectFit,
+    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _,
+    Window, div, img, prelude::FluentBuilder as _, px, relative,
 };
 use tracker::{
-    LoginFlow, TitleLanguage,
+    ImageUrl, LoginFlow, TitleLanguage,
     login::MAX_URI_LEN,
     secret::{StoreStatus, Unavailable},
 };
 
 use super::{
-    ghost_button, hint,
+    cover, ghost_button, hint,
     icons::{Icon, icon},
     input::{FieldEvent, TextField},
     primary_button,
@@ -27,6 +27,7 @@ use super::{
 use crate::{
     account::{Account, Phase, problem_text},
     i18n::Translate,
+    images::{ImageCache, ImageState},
     prefs::Prefs,
     services::{Services, session::SessionState},
     theme::Theme,
@@ -38,6 +39,9 @@ pub struct LoginView {
     services: Entity<Services>,
     field: Entity<TextField>,
     last_phase: Phase,
+    /// Where the account's profile picture is loaded; without it the
+    /// card shows the initial only.
+    images: Option<Entity<ImageCache>>,
 }
 
 impl LoginView {
@@ -76,7 +80,51 @@ impl LoginView {
             services,
             field,
             last_phase: Phase::Idle,
+            images: None,
         }
+    }
+
+    /// Loads the account's profile picture through `images`, the app's
+    /// image cache, so it shows in place of the initial once loaded.
+    #[must_use]
+    pub fn with_images(mut self, images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        self.images = Some(images);
+        self
+    }
+
+    /// The account's avatar: its profile picture once it has loaded, else
+    /// its initial on a colour picked from the name (while it loads, when
+    /// it fails and when there is none). Both are the same circle, so the
+    /// card does not move when the picture arrives.
+    fn avatar(
+        &self,
+        name: &str,
+        picture: Option<&ImageUrl>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let loaded = picture.zip(self.images.as_ref()).and_then(|(url, images)| {
+            match cover::remote_state(url, images, cx) {
+                Some(ImageState::Ready(image)) => Some(image),
+                Some(ImageState::Loading | ImageState::Failed(_)) | None => None,
+            }
+        });
+        let Some(image) = loaded else {
+            return initial(name, cx);
+        };
+        div()
+            .debug_selector(|| "login-avatar-image".into())
+            .flex_none()
+            .size(px(AVATAR))
+            .child(
+                // Rounded on the image itself: GPUI clips children to
+                // rectangles only.
+                img(ImageSource::Render(image))
+                    .size_full()
+                    .rounded_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+            .into_any_element()
     }
 
     /// The paste field, for tests.
@@ -191,9 +239,11 @@ impl LoginView {
     fn signed_in(
         &self,
         name: &str,
+        picture: Option<&ImageUrl>,
         note: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let avatar = self.avatar(name, picture, cx);
         let theme = Theme::get(cx);
         let account = self.account.clone();
         let mut args = FluentArgs::new();
@@ -217,7 +267,7 @@ impl LoginView {
             .gap(theme.spacing.lg)
             .child(
                 div().flex_1().min_w(px(220.0)).child(header_lines(
-                    avatar(name, cx),
+                    avatar,
                     cx.t_args("login-signed-in", &args),
                     titles
                         .map(|titles| {
@@ -252,6 +302,9 @@ impl LoginView {
             Phase::Saving => Self::busy("login-saving", cx),
             Phase::SigningOut => Self::busy("login-signing-out", cx),
             Phase::Confirm { name } => {
+                // The initial only: the picture is fetched once the
+                // account is confirmed.
+                let avatar = initial(&name, cx);
                 let theme = Theme::get(cx);
                 let (yes, no) = (self.account.clone(), self.account.clone());
                 let mut args = FluentArgs::new();
@@ -261,7 +314,7 @@ impl LoginView {
                     .flex_col()
                     .gap(theme.spacing.md)
                     .child(header(
-                        avatar(&name, cx),
+                        avatar,
                         cx.t_args("login-confirm-question", &args),
                         None,
                         cx,
@@ -298,10 +351,10 @@ impl LoginView {
                 // The session decides; a finished sign-in only fills in
                 // the name until its first pass has run.
                 match (session, phase) {
-                    (SessionState::SignedIn { name }, _)
-                    | (SessionState::Unknown, Phase::Done { name, .. }) => {
-                        self.signed_in(&name, note, cx).into_any_element()
-                    }
+                    (SessionState::SignedIn { name, avatar }, _)
+                    | (SessionState::Unknown, Phase::Done { name, avatar, .. }) => self
+                        .signed_in(&name, avatar.as_ref(), note, cx)
+                        .into_any_element(),
                     (SessionState::Unverified, _) => {
                         let theme = Theme::get(cx);
                         let account = self.account.clone();
@@ -355,8 +408,9 @@ impl LoginView {
 /// The 48 px circle on the left of the account card.
 const AVATAR: f32 = 48.0;
 
-/// The account's avatar: its initial on a colour picked from the name.
-fn avatar(name: &str, cx: &gpui::App) -> gpui::AnyElement {
+/// The account's initial on a colour picked from the name: its avatar
+/// when it has no profile picture, or it has not loaded.
+fn initial(name: &str, cx: &gpui::App) -> gpui::AnyElement {
     let theme = Theme::get(cx);
     let (from, to) = super::cover::palette_for(name);
     let initial: String = name
@@ -364,6 +418,7 @@ fn avatar(name: &str, cx: &gpui::App) -> gpui::AnyElement {
         .find(|c| c.is_alphanumeric())
         .map_or_else(String::new, |c| c.to_uppercase().collect());
     div()
+        .debug_selector(|| "login-avatar-letter".into())
         .flex_none()
         .size(px(AVATAR))
         .rounded_full()
@@ -650,6 +705,138 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Serves a generated picture for `good/…` addresses and fails every
+    /// other one, noting each address asked for.
+    #[derive(Default)]
+    struct Pictures(std::sync::Mutex<Vec<ImageUrl>>);
+
+    impl crate::services::covers::CoverFetch for Pictures {
+        fn fetch(&self, url: &ImageUrl) -> Result<Vec<u8>, String> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(url.clone());
+            if url.path().starts_with("/good/") {
+                Ok(crate::images::decode::tests::png(96, 64))
+            } else {
+                Err("fictional failure".into())
+            }
+        }
+    }
+
+    /// The account card with its pictures loaded through an image cache,
+    /// and the services whose session it shows.
+    fn with_pictures(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Services>,
+        Entity<LoginView>,
+        std::sync::Arc<Pictures>,
+        &mut VisualTestContext,
+    ) {
+        crate::ui::library::tests::init(cx);
+        let pictures = std::sync::Arc::new(Pictures::default());
+        let fetch: std::sync::Arc<dyn crate::services::covers::CoverFetch> = pictures.clone();
+        cx.update(|cx| cx.set_global(crate::services::covers::Covers::with(fetch)));
+        let services = cx.new(|_| Services::detached());
+        let images = cx.new(|_| ImageCache::new(16 * 1024 * 1024));
+        let s = services.clone();
+        let (screen, cx) = cx.add_window_view(move |_, cx| {
+            let inbox = cx.new(|_| LinkInbox::default());
+            let account = cx.new(|cx| Account::new(s.clone(), &inbox, cx));
+            Screen(cx.new(|cx| LoginView::new(account, s, cx).with_images(images, cx)))
+        });
+        let login = screen.read_with(cx, |screen, _| screen.0.clone());
+        (services, login, pictures, cx)
+    }
+
+    fn set_session(services: &Entity<Services>, session: SessionState, cx: &mut VisualTestContext) {
+        use crate::services::{sync::SyncStatus, worker::Event};
+        services.update(cx, |s, cx| {
+            s.apply(
+                Event::Status(SyncStatus {
+                    session,
+                    ..SyncStatus::default()
+                }),
+                cx,
+            );
+        });
+    }
+
+    fn signed_in(avatar: Option<ImageUrl>) -> SessionState {
+        SessionState::SignedIn {
+            name: "example-reader".into(),
+            avatar,
+        }
+    }
+
+    #[gpui::test]
+    fn the_card_shows_the_accounts_picture_in_the_initials_circle(cx: &mut TestAppContext) {
+        let (services, _, pictures, cx) = with_pictures(cx);
+        let good = cover::testing::url("good/avatar.png");
+        set_session(&services, signed_in(Some(good.clone())), cx);
+        let picture = drawn(cx, "login-avatar-image");
+        assert!(pictures.0.lock().unwrap().contains(&good));
+        assert!(
+            cx.debug_bounds("login-avatar-letter").is_none(),
+            "the picture replaces the initial"
+        );
+        assert_eq!(picture.size, size(px(AVATAR), px(AVATAR)));
+
+        // Without a picture, the initial, in the very same place.
+        set_session(&services, signed_in(None), cx);
+        let letter = drawn(cx, "login-avatar-letter");
+        assert!(cx.debug_bounds("login-avatar-image").is_none());
+        assert_eq!(letter, picture, "no layout shift between the two");
+
+        // A new picture with the session's next check shows.
+        let other = cover::testing::url("good/other.png");
+        set_session(&services, signed_in(Some(other.clone())), cx);
+        assert_eq!(drawn(cx, "login-avatar-image"), picture);
+        assert!(pictures.0.lock().unwrap().contains(&other));
+
+        // Signed out: no account, no picture.
+        set_session(&services, SessionState::SignedOut, cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("login-avatar-image").is_none());
+        assert!(cx.debug_bounds("login-avatar-letter").is_none());
+    }
+
+    /// The picture finishes loading after the card was drawn with the
+    /// initial: the card is told, and draws it without any other change.
+    #[gpui::test]
+    fn a_picture_that_loads_later_replaces_the_initial(cx: &mut TestAppContext) {
+        let (services, login, _, cx) = with_pictures(cx);
+        set_session(
+            &services,
+            signed_in(Some(cover::testing::url("good/late.png"))),
+            cx,
+        );
+        // Drawn before the load had a chance to run: the initial.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("login-avatar-letter").is_some());
+        assert!(cx.debug_bounds("login-avatar-image").is_none());
+        let told = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = told.clone();
+        let _watch = cx.update(|_, cx| cx.observe(&login, move |_, _| count.set(count.get() + 1)));
+        cx.run_until_parked();
+        assert!(told.get() > 0, "the finished load re-renders the card");
+        drawn(cx, "login-avatar-image");
+        assert!(cx.debug_bounds("login-avatar-letter").is_none());
+    }
+
+    #[gpui::test]
+    fn a_picture_that_does_not_load_leaves_the_initial(cx: &mut TestAppContext) {
+        let (services, _, pictures, cx) = with_pictures(cx);
+        let bad = cover::testing::url("bad/avatar.png");
+        set_session(&services, signed_in(Some(bad.clone())), cx);
+        drawn(cx, "login-avatar-letter");
+        assert!(pictures.0.lock().unwrap().contains(&bad), "it was tried");
+        assert!(cx.debug_bounds("login-avatar-image").is_none());
     }
 
     #[test]
