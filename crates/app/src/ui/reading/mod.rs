@@ -595,8 +595,8 @@ impl Reading {
     /// window, the docked one is a column beside the screen, and the mini
     /// card floats over the screens, beside the sidebar, so that it never
     /// covers the sidebar's foot and the activity indicator there;
-    /// `sidebar` is the sidebar's settled width, full or folded to its
-    /// rail. `None` without a session.
+    /// `sidebar` is the sidebar's width on screen, mid-slide included
+    /// (see [`super::sidebar::Sidebar::shown_width`]). `None` without a session.
     pub fn layer(
         &mut self,
         sidebar: gpui::Pixels,

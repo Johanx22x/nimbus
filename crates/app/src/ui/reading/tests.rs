@@ -940,6 +940,44 @@ fn the_mini_card_follows_the_folded_sidebar(cx: &mut TestAppContext) {
         folded,
         "ctrl-b did not fold the sidebar under the mini card"
     );
+    // Halfway through the slide: the area keeps clear of the edge as it
+    // closes in.
+    let fast = app
+        .cx
+        .update(|_, cx| crate::theme::Theme::get(cx).motion.fast);
+    let frame = |app: &mut App<'_>| {
+        app.cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    };
+    frame(&mut app);
+    app.cx.executor().advance_clock(fast / 2);
+    frame(&mut app);
+    frame(&mut app);
+    let edge = app.cx.debug_bounds("sidebar").expect("the sidebar").right();
+    let mid = area(&mut app).left();
+    assert!(
+        mid >= edge,
+        "mid-fold the mini area at {mid:?} is under the sidebar's edge at {edge:?}"
+    );
+    assert!(
+        mid < full,
+        "mid-fold the area did not follow the edge: {mid:?}"
+    );
+    // The slide's end redraws the root, which moves the area to the rail.
+    let told = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = told.clone();
+    let root = app.root.clone();
+    app.cx.update(|_, cx| {
+        cx.observe(&root, move |_, _| seen.set(seen.get() + 1))
+            .detach();
+    });
+    app.cx.executor().advance_clock(fast);
+    app.cx.run_until_parked();
+    assert!(
+        told.get() > 0,
+        "nothing redrew the root once the slide ended"
+    );
     app.draw();
     assert_eq!(
         area(&mut app).left(),

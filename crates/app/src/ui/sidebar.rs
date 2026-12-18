@@ -114,6 +114,8 @@ pub const SAVE_AFTER: Duration = Duration::from_millis(500);
 struct Slide {
     from: Pixels,
     moves: usize,
+    /// When it started, on the executor's clock the animation runs on.
+    at: std::time::Instant,
 }
 
 /// The highlight pill: the entry it slides from, the one it ends on, and
@@ -149,6 +151,9 @@ pub struct Sidebar {
     /// Saves the choice once the folding stops ([`SAVE_AFTER`]); `None`
     /// once saved.
     save: Option<gpui::Task<()>>,
+    /// Notifies once the slide is over, for what sits beside the edge
+    /// ([`Self::shown_width`]).
+    settle: Option<gpui::Task<()>>,
     /// The width GPUI last drew, mid-slide included: a fold during a
     /// slide starts from it. The animation times itself on the executor's
     /// clock, so this is read from what it drew, not worked out again.
@@ -180,6 +185,7 @@ impl Sidebar {
             nav_hover: None,
             collapsed: Prefs::settings(cx).sidebar.collapsed,
             slide: None,
+            settle: None,
             toggle_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             toggle_hovered: false,
             save: None,
@@ -218,6 +224,28 @@ impl Sidebar {
         }
     }
 
+    /// The widest the sidebar is on screen now: mid-slide, the edge GPUI
+    /// last drew or the width it slides to, whichever is wider, so what
+    /// sits beside it never goes under it while it folds or opens; else
+    /// [`Self::width`].
+    #[must_use]
+    pub fn shown_width(&self, window: &Window, cx: &App) -> Pixels {
+        let theme = Theme::get(cx);
+        let settled = self.width(window, theme);
+        match self.slide {
+            Some(s)
+                if cx
+                    .background_executor()
+                    .now()
+                    .saturating_duration_since(s.at)
+                    < theme.motion.fast =>
+            {
+                settled.max(self.drawn.get())
+            }
+            _ => settled,
+        }
+    }
+
     /// Folds the sidebar to its rail or opens it again, and remembers the
     /// choice. A window too narrow for the full sidebar keeps the rail, so
     /// there it does nothing.
@@ -235,9 +263,15 @@ impl Sidebar {
         self.slide = Some(Slide {
             from,
             moves: self.slide.map_or(0, |s| s.moves) + 1,
+            at: cx.background_executor().now(),
         });
         // The button moves away from under the pointer.
         self.toggle_hovered = false;
+        let fast = Theme::get(cx).motion.fast;
+        self.settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(fast).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
         // Saving changes the settings global, and what observes it (Home)
         // redraws: wait until the folding stops, then save once.
         self.save = Some(cx.spawn(async move |this, cx| {
@@ -279,7 +313,7 @@ impl Sidebar {
         let track = div().h_full().w(width - border);
         // With reduced motion GPUI draws where it ends.
         let track = match self.slide {
-            Some(Slide { from, moves }) => {
+            Some(Slide { from, moves, .. }) => {
                 let drawn = Rc::clone(&self.drawn);
                 track
                     .with_animation(

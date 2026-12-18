@@ -143,6 +143,14 @@ impl AppRoot {
         .detach();
         let sidebar = cx.new(|cx| Sidebar::new(activity.clone(), cx));
         Self::follow_navigation(&sidebar, cx);
+        // The mini reader sits beside the sidebar's edge, which moves
+        // while the sidebar folds or opens.
+        cx.observe(&sidebar, |this, _, cx| {
+            if this.reading.read(cx).presentation(cx) == Some(Presentation::Mini) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe_in(&sidebar, window, |this, _, _: &OpenPalette, window, cx| {
             this.toggle_palette(window, cx);
         })
@@ -733,7 +741,7 @@ impl Render for AppRoot {
         let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
         // Docked, a column after the screen; full or mini, over everything
         // but dialogs and the palette.
-        let sidebar = self.sidebar.read(cx).width(window, &theme);
+        let sidebar = self.sidebar.read(cx).shown_width(window, cx);
         let reader = self.reading.update(cx, |r, cx| r.layer(sidebar, cx));
         let screen = self.screen(cx);
         div()
