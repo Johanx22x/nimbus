@@ -558,9 +558,9 @@ impl Client {
         let (items, skipped) = decode_items(p.airing_schedules, |v| {
             let a: WireAiring = from_value(v)?;
             let (card, banner) = match a.media {
-                Some(m) => (
-                    Some(m.card.into_card(MediaKind::Anime)?),
-                    image(m.banner_image.as_deref()),
+                Some(work) => (
+                    Some(work.card.into_card(MediaKind::Anime)?),
+                    image(work.banner_image.as_deref()),
                 ),
                 None => (None, None),
             };

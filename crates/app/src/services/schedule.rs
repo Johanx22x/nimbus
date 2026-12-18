@@ -1101,8 +1101,8 @@ mod tests {
         ]
         .into_iter()
         .map(|(id, episode, format, episodes)| Listing {
-            format,
             episodes,
+            format,
             ..listing(
                 id,
                 episode,
