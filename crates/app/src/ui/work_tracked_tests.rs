@@ -504,3 +504,36 @@ fn a_page_the_tracker_hides_says_so_beside_the_list(cx: &mut TestAppContext) {
     rig.click("work-tab-episodes");
     assert!(rig.has("work-groups"), "the list stays");
 }
+
+#[gpui::test]
+fn under_the_tabs_the_rows_drawn_follow_the_list_itself(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let mut p = fixtures::page(RKind::Anime);
+    p.episodes = (1..=400)
+        .map(|n| tracker::EpisodeInfo {
+            number: n,
+            title: None,
+            airing_at: Some(NOW - 86_400 * u64::from(500 - n)),
+        })
+        .collect();
+    fake.put_page(1, p);
+    fake.edit_work(1, |d| d.card.next_airing = None);
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 900.0),
+        listed(RKind::Anime, 1),
+    );
+    rig.click("work-tab-episodes");
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll.clone());
+    for y in [-2000.0, -6000.0] {
+        scroll.handle().set_offset(gpui::point(px(0.0), px(y)));
+        rig.view.update(rig.cx, |_, cx| cx.notify());
+        rig.draw();
+        rig.view.update(rig.cx, |_, cx| cx.notify());
+        rig.draw();
+        super::tests::assert_span(&rig.view, rig.cx);
+    }
+}

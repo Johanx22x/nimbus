@@ -386,6 +386,10 @@ pub struct WorkView {
     /// A new work was opened: the layout the scroll handle recorded is
     /// the last work's, so the next frame must not trust it.
     layout_stale: bool,
+    /// Where the last frame painted the cards' top, and the scroll offset
+    /// it was painted at: under the tracker's tabs the cards are not a
+    /// child of the page of their own, so their place is measured.
+    list_top: Rc<std::cell::Cell<Option<(f32, f32)>>>,
     scroll: SmoothScrollHandle,
     load: Option<Task<()>>,
     /// The tracker's page of the work and its sections, when it has an
@@ -455,6 +459,7 @@ impl WorkView {
             drawn_spans: Vec::new(),
             drawn_cols: 1,
             layout_stale: false,
+            list_top: Rc::default(),
             scroll: SmoothScrollHandle::new(),
             load: None,
             tracked,
@@ -469,6 +474,7 @@ impl WorkView {
             self.by_volume = true;
             self.scroll.handle().set_offset(gpui::Point::default());
             self.layout_stale = true;
+            self.list_top.set(None);
         }
         self.back_label = back_label;
         self.refresh_item(cx);
@@ -656,9 +662,15 @@ impl WorkView {
             window.viewport_size().height
         }
         .as_f32();
-        let top = handle
-            .bounds_for_item(GROUPS_CHILD)
-            .map_or(0.0, |b| (b.top() - view.top()).as_f32());
+        // Where the cards start below the page's top, unscrolled.
+        let top = self.list_top.get().map_or_else(
+            || {
+                handle
+                    .bounds_for_item(GROUPS_CHILD)
+                    .map_or(0.0, |b| (b.top() - view.top()).as_f32())
+            },
+            |(painted, offset)| painted - offset - view.top().as_f32(),
+        );
         let scrolled = -handle.offset().y.as_f32();
         let from = scrolled - top;
         (from - height, from + 2.0 * height)
@@ -1142,11 +1154,27 @@ impl WorkView {
             })
             .into_any_element();
         let grid = Grid::fit(width, px(GROUP_MIN), px(GROUP_GAP));
+        let measured = Rc::clone(&self.list_top);
+        let handle = self.scroll.handle().clone();
         let body = div()
             .debug_selector(|| "work-groups".into())
+            .relative()
             .flex()
             .flex_col()
-            .gap(px(GROUP_GAP));
+            .gap(px(GROUP_GAP))
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        let offset = handle.offset().y.as_f32();
+                        measured.set(Some((bounds.top().as_f32(), offset)));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_0(),
+            );
         let body = if groups.is_empty() && (self.loading || self.tracker_rows_pending(item)) {
             body.child(Self::skeleton(grid.card, cx))
         } else if groups.is_empty() {
@@ -1690,7 +1718,7 @@ mod tests {
     /// The span down the groups that the frame just drawn should cover:
     /// what the page shows of them, and a viewport more each way, from
     /// where the frame put the page and the groups.
-    fn expected_span(cx: &mut gpui::VisualTestContext) -> (f32, f32) {
+    pub(super) fn expected_span(cx: &mut gpui::VisualTestContext) -> (f32, f32) {
         let page = cx.debug_bounds("work-page").expect("the page is drawn");
         let groups = cx
             .debug_bounds("work-groups")
@@ -1700,7 +1728,7 @@ mod tests {
         (from - h, from + 2.0 * h)
     }
 
-    fn assert_span(view: &Entity<WorkView>, cx: &mut gpui::VisualTestContext) {
+    pub(super) fn assert_span(view: &Entity<WorkView>, cx: &mut gpui::VisualTestContext) {
         let span = view.read_with(cx, |v, _| *v.drawn_spans.last().expect("drawn"));
         let want = expected_span(cx);
         assert!(
