@@ -28,14 +28,15 @@ spike has proposed a change that the maintainer has not decided yet.
 | zip | MIT | CBZ and EPUB archives; writing the generated test CBZ | in use (`reader`; app tests and the `reader-view` example) |
 | rbook | Apache-2.0 | EPUB package parsing | in use (`reader`) |
 | quick-xml | MIT | Scanning EPUB page markup for images | in use (`reader`) |
-| thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`) |
+| thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`) |
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
 | oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006 | in use (`tracker`) |
 | futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`) |
-| ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API | in use (`tracker`) |
-| rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`) |
-| aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`) |
-| rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`) |
+| ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API and cover images | in use (`tracker`, `fetch`) |
+| rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`) |
+| aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`) |
+| rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`) |
+| sha2 | MIT OR Apache-2.0 | Image cache file names (a hash of the URL) and content checks; already in the tree through oo7 | in use (`fetch`) |
 | serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies | in use (`tracker`) |
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
