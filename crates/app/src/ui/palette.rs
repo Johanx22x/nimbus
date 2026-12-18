@@ -280,9 +280,10 @@ impl Palette {
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
-        self.selected = 0;
         self.tracker.clear();
-        self.refresh_local(cx);
+        // A new query starts on its best match, not on what the last one
+        // had highlighted.
+        self.rank_local(None, cx);
         let query = self.query(cx);
         if query.trim().is_empty() {
             self.search = None;
@@ -380,8 +381,9 @@ impl Palette {
     fn row(&self, ix: usize, row: Row, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let on = ix == self.selected;
         let openable = self.route(row).is_some();
+        // With nothing that opens, nothing shows as highlighted.
+        let on = ix == self.selected && openable;
         let (title, detail, tab): (SharedString, SharedString, Option<MediaKind>) = match row {
             Row::Library(i) => match self.item(i) {
                 Some(item) => (

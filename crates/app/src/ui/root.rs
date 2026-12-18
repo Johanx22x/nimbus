@@ -1382,4 +1382,16 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(rows(&root, cx)[0], "library Ember Library");
     }
+
+    #[gpui::test]
+    fn typing_starts_on_the_best_match(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_keystrokes("down");
+        cx.simulate_input("s");
+        assert_eq!(
+            root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).selected()),
+            0
+        );
+    }
 }

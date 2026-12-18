@@ -19,7 +19,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Task, Window, div, linear_color_stop, linear_gradient,
     prelude::FluentBuilder as _, px, relative,
 };
-use jiff::{Timestamp, civil::Weekday, tz::TimeZone};
+use jiff::{
+    Timestamp,
+    civil::{Date, Weekday},
+    tz::TimeZone,
+};
 
 use super::{Navigate, cover, ghost_button, kind_badge, muted, primary_button};
 use crate::{
@@ -85,7 +89,16 @@ pub struct HomeView {
     /// Rebuilds at the next local midnight or airing time.
     refresh: Option<Task<()>>,
     rebuilds: usize,
+    /// The local date of the last rebuild.
+    built_on: Option<Date>,
     scroll: SmoothScrollHandle,
+}
+
+/// Today's local date.
+fn today() -> Option<Date> {
+    Timestamp::try_from(SystemTime::now())
+        .ok()
+        .map(|t| t.to_zoned(TimeZone::system()).date())
 }
 
 impl EventEmitter<Navigate> for HomeView {}
@@ -124,6 +137,12 @@ impl HomeView {
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             this.active = window.is_window_active();
+            // The midnight timer waits on a monotonic clock, which stops
+            // while the machine sleeps: catch up on a day change here.
+            if this.active && this.built_on != today() {
+                this.rebuild(cx);
+                cx.notify();
+            }
             this.sync_playing(cx);
         })
         .detach();
@@ -149,6 +168,7 @@ impl HomeView {
             active: window.is_window_active(),
             refresh: None,
             rebuilds: 0,
+            built_on: None,
             scroll: SmoothScrollHandle::new(),
         };
         this.rebuild(cx);
@@ -157,6 +177,7 @@ impl HomeView {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.rebuilds += 1;
+        self.built_on = today();
         let s = self.services.read(cx);
         let items: Vec<Item> = MediaKind::ALL
             .into_iter()
@@ -220,6 +241,12 @@ impl HomeView {
     #[must_use]
     pub fn customizing(&self) -> bool {
         self.customizing
+    }
+
+    /// Pretends the last rebuild was on another day, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_built_on(&mut self, date: Date) {
+        self.built_on = Some(date);
     }
 
     /// How many times Home picked its works again, for tests.
@@ -1237,5 +1264,21 @@ mod tests {
             view.read_with(cx, |v, _| v.rebuilds()) > before,
             "a rebuild was due when the episode aired"
         );
+    }
+
+    #[gpui::test]
+    fn a_day_change_while_asleep_is_caught_on_activation(cx: &mut TestAppContext) {
+        let (view, cx) = home(cx, 2);
+        cx.deactivate_window();
+        view.update(cx, |v, _| v.set_built_on(jiff::civil::date(2000, 1, 1)));
+        let before = view.read_with(cx, |v, _| v.rebuilds());
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.rebuilds()), before + 1);
+        // Same day: activation alone does not rebuild.
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.rebuilds()), before + 1);
     }
 }
