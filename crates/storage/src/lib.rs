@@ -50,6 +50,7 @@
 //!    unmatched records are marked missing, never deleted.
 
 mod codec;
+mod conflict;
 mod error;
 mod library;
 mod lock;

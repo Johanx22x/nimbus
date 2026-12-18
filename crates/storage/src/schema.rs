@@ -146,7 +146,53 @@ ALTER TABLE chapter_progress ADD COLUMN completed_at INTEGER;
 UPDATE chapter_progress SET completed_at = updated_at WHERE completed = 1;
 ";
 
-const LIST: &[M<'static>] = &[M::up(V1).foreign_key_check(), M::up(V2), M::up(V3)];
+/// Version 4: sync conflicts and the last lists seen (ADR 0016).
+///
+/// - `sync_conflicts` holds the works both this device and the tracker
+///   changed in ways only the user can settle: the base the last sync
+///   saw, each side's values and when they changed, and which fields
+///   differ. One row per work and account; another account's rows are
+///   never shown or resolved.
+/// - `remote_lists` is the account's lists as the last pass read them,
+///   encoded by the app: shown at start before the tracker answers, and
+///   the base the next pass compares with. One row per account.
+const V4: &str = r"
+CREATE TABLE sync_conflicts (
+    tracker          TEXT NOT NULL,
+    owner            TEXT NOT NULL CHECK (length(owner) BETWEEN 1 AND 128),
+    work_id          INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    base_progress    INTEGER NOT NULL CHECK (base_progress >= 0),
+    base_status      TEXT NOT NULL CHECK (base_status IN
+                         ('planning', 'current', 'completed', 'paused', 'dropped', 'repeating')),
+    local_progress   INTEGER NOT NULL CHECK (local_progress >= 0),
+    local_status     TEXT NOT NULL CHECK (local_status IN
+                         ('planning', 'current', 'completed', 'paused', 'dropped', 'repeating')),
+    local_at         INTEGER,
+    remote_progress  INTEGER NOT NULL CHECK (remote_progress >= 0),
+    remote_status    TEXT NOT NULL CHECK (remote_status IN
+                         ('planning', 'current', 'completed', 'paused', 'dropped', 'repeating')),
+    remote_at        INTEGER,
+    progress_differs INTEGER NOT NULL CHECK (progress_differs IN (0, 1)),
+    status_differs   INTEGER NOT NULL CHECK (status_differs IN (0, 1)),
+    PRIMARY KEY (tracker, owner, work_id)
+) STRICT;
+CREATE INDEX sync_conflicts_work ON sync_conflicts (work_id);
+
+CREATE TABLE remote_lists (
+    tracker  TEXT NOT NULL,
+    owner    TEXT NOT NULL CHECK (length(owner) BETWEEN 1 AND 128),
+    lists    TEXT NOT NULL,
+    saved_at INTEGER NOT NULL,
+    PRIMARY KEY (tracker, owner)
+) STRICT;
+";
+
+const LIST: &[M<'static>] = &[
+    M::up(V1).foreign_key_check(),
+    M::up(V2),
+    M::up(V3),
+    M::up(V4),
+];
 
 /// Every migration, oldest first.
 pub const MIGRATIONS: Migrations<'static> = Migrations::from_slice(LIST);
