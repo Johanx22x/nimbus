@@ -126,16 +126,7 @@ pub fn run() -> ExitCode {
         tracing::info!("UI font: {font}");
         cx.set_global(Theme::shelf_dark(font));
         cx.bind_keys(key_bindings());
-        cx.on_action(|_: &Quit, cx| {
-            // Quitting skips the close handler, so save the geometry here.
-            for window in cx.windows() {
-                let _ = window.update(cx, |_, window, cx| {
-                    let geometry = geometry(window.window_bounds());
-                    Prefs::record(cx, |s| s.window = Some(geometry));
-                });
-            }
-            cx.quit();
-        });
+        cx.on_action(|_: &Quit, cx| quit(cx));
 
         // The portal answers in milliseconds, but may need starting first.
         let motion = cx
@@ -185,6 +176,27 @@ pub fn run() -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// Saves the window geometry, then quits. Quitting skips the close handler,
+/// so the geometry is saved here.
+///
+/// The action is dispatched from inside the window, which GPUI holds while
+/// it runs: `window.update` would fail there, so the work waits until the
+/// window is free again.
+fn quit(cx: &mut App) {
+    cx.defer(|cx| {
+        for window in cx.windows() {
+            let saved = window.update(cx, |_, window, cx| {
+                let geometry = geometry(window.window_bounds());
+                Prefs::record(cx, |s| s.window = Some(geometry));
+            });
+            if let Err(err) = saved {
+                tracing::warn!("cannot save the window geometry: {err:#}");
+            }
+        }
+        cx.quit();
+    });
 }
 
 /// Keeps the running instance's bus name and socket for the app's lifetime.
@@ -251,6 +263,32 @@ mod tests {
                 .map(String::from),
         );
         assert_eq!(request.uris, ["x://y"]);
+    }
+
+    struct Empty;
+
+    impl gpui::Render for Empty {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::Empty
+        }
+    }
+
+    #[gpui::test]
+    fn the_quit_shortcut_saves_the_window_geometry(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Prefs::new(SettingsStore::memory()));
+            cx.bind_keys(key_bindings());
+            cx.on_action(|_: &Quit, cx| quit(cx));
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        cx.simulate_keystrokes("ctrl-q");
+        cx.run_until_parked();
+        let saved = cx.update(|_, cx| Prefs::settings(cx).window);
+        assert!(saved.is_some(), "the geometry was not saved");
     }
 
     #[test]

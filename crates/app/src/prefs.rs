@@ -85,10 +85,50 @@ pub fn apply(cx: &mut App) {
         .is_none_or(|i18n| i18n.language() != language)
     {
         cx.set_global(I18n::new(language));
-        let title = cx.t("window-title");
-        for window in cx.windows() {
-            let _ = window.update(cx, |_, window, _| window.set_window_title(&title));
-        }
+        // A language change comes from a click inside a window, which GPUI
+        // holds while the handler runs; the titles wait until it is free.
+        cx.defer(|cx| {
+            let title = cx.t("window-title");
+            for window in cx.windows() {
+                let renamed = window.update(cx, |_, window, _| window.set_window_title(&title));
+                if let Err(err) = renamed {
+                    tracing::warn!("cannot rename a window: {err:#}");
+                }
+            }
+        });
     }
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window};
+
+    use super::*;
+
+    struct Empty;
+
+    impl Render for Empty {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui::Empty
+        }
+    }
+
+    #[gpui::test]
+    fn a_language_change_from_inside_a_window_renames_it(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Prefs::new(SettingsStore::memory()));
+            cx.set_global(I18n::new("en"));
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        // Changed from a handler, as the settings screen does: the window is
+        // held by GPUI while this runs.
+        cx.update(|window, cx| {
+            window.set_window_title("stale");
+            Prefs::update(cx, |s| s.language = Some("es".into()));
+        });
+        cx.run_until_parked();
+        let expected = cx.update(|_, cx| cx.t("window-title"));
+        assert_eq!(cx.window_title().as_deref(), Some(expected.as_str()));
+    }
 }
