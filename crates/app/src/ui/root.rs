@@ -506,6 +506,10 @@ impl AppRoot {
 
     /// Tells the screen now on top what it shows.
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
+        // The library's covers are loaded ahead only while it is shown.
+        if self.history.current() != Route::Library {
+            self.images.update(cx, |images, _| images.cancel_prefetch());
+        }
         // Opened first, then told it is shown: shown first, a page would
         // start again the reads of the work it had open before.
         if let Route::Work(work) = self.history.current() {
@@ -927,6 +931,36 @@ mod tests {
             cx.debug_bounds("login-problem").is_some(),
             "no sign-in was started, so the link is refused on screen"
         );
+    }
+
+    #[gpui::test]
+    fn the_library_prefetches_its_covers_only_while_it_is_shown(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) = cx.add_window_view({
+            let images = images.clone();
+            |window, cx| AppRoot::new(images, services(cx), window, cx)
+        });
+        cx.run_until_parked();
+        let epoch =
+            |cx: &mut gpui::VisualTestContext| images.read_with(cx, |i, _| i.prefetch_epoch());
+        let start = epoch(cx);
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        cx.run_until_parked();
+        let shown = epoch(cx);
+        assert_ne!(shown, start, "the library asked for its covers");
+        cx.run_until_parked();
+        assert_eq!(epoch(cx), shown, "once");
+
+        // Left, the prefetch is cancelled; back, it is asked for again.
+        root.update(cx, |r, cx| r.navigate(Route::Settings, cx));
+        cx.run_until_parked();
+        let left = epoch(cx);
+        assert_ne!(left, shown);
+        images.read_with(cx, |i, _| assert_eq!(i.prefetch_waiting(), 0));
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        cx.run_until_parked();
+        assert_ne!(epoch(cx), left);
     }
 
     #[gpui::test]

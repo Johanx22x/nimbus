@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     i18n::Translate,
-    images::ImageCache,
+    images::{ImageCache, art::Kind},
     nav::{MediaKind, Route, WorkKey},
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
@@ -160,6 +160,10 @@ pub struct LibraryView {
     smooth: SmoothScrollHandle,
     /// The list column's scroll.
     lists_scroll: SmoothScrollHandle,
+    /// What the covers were last prefetched for: the cards, the cache's
+    /// prefetch epoch after asking and its display scale. Asked again
+    /// when any of them changes, so after leaving the screen too.
+    prefetched: Option<(Rc<[usize]>, u64, f32)>,
     /// How many times the screen was drawn, so tests can tell a cached
     /// frame from a fresh one.
     #[cfg(test)]
@@ -198,6 +202,7 @@ impl LibraryView {
             focus: layout::CardFocus::default(),
             smooth,
             lists_scroll: SmoothScrollHandle::new(),
+            prefetched: None,
             #[cfg(test)]
             renders: 0,
         };
@@ -270,6 +275,34 @@ impl LibraryView {
         self.filter = filter;
         self.reselect_from(&before);
         cx.notify();
+    }
+
+    /// Asks the image cache to load the covers of every card ahead, top
+    /// first, so the grid scrolls onto covers already held. The cache does
+    /// it when it has nothing else to do, within a share of its budget,
+    /// and never downloads for it. Once per list shown.
+    fn prefetch_covers(&mut self, cx: &mut Context<Self>) {
+        let cache = self.images.read(cx);
+        let (epoch, scale) = (cache.prefetch_epoch(), cache.scale());
+        if let Some((shown, at, was)) = &self.prefetched
+            && Rc::ptr_eq(shown, &self.shown)
+            && *at == epoch
+            && was.to_bits() == scale.to_bits()
+        {
+            return;
+        }
+        let items: Vec<_> = self
+            .shown
+            .iter()
+            .filter_map(|ix| {
+                let source = *cover::cover_sources(&self.items[*ix]).first()?;
+                cover::request_for(source, Kind::Cover, cache, cx)
+            })
+            .collect();
+        self.images
+            .update(cx, |cache, cx| cache.prefetch(items, cx));
+        let epoch = self.images.read(cx).prefetch_epoch();
+        self.prefetched = Some((Rc::clone(&self.shown), epoch, scale));
     }
 
     /// The works the grid shows, in order.
@@ -516,6 +549,11 @@ impl LibraryView {
         let count = shown.len();
         let rows = grid.rows(count);
         self.focus.follow(cols, &self.grid, window);
+        // After this frame, so the cards on screen ask first.
+        let view = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, LibraryView::prefetch_covers);
+        });
 
         let list_name = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
@@ -1048,6 +1086,105 @@ pub(crate) mod tests {
             cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
         cx.run_until_parked();
         assert!(recorder.asked(&url("list-cover/1.png")));
+    }
+
+    /// Every cover's resized copy is on disk and current; nothing is
+    /// ever downloaded.
+    struct Shelf {
+        thumbs: crate::images::thumbs::ThumbStore,
+        downloads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::services::covers::CoverFetch for Shelf {
+        fn fetch(&self, _: &tracker::ImageUrl) -> Result<Vec<u8>, String> {
+            self.downloads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("offline".into())
+        }
+
+        fn version(
+            &self,
+            _: &tracker::ImageUrl,
+            _: u64,
+        ) -> Option<crate::services::covers::Version> {
+            Some(crate::services::covers::Version {
+                version: "v1".into(),
+                stale: false,
+            })
+        }
+
+        fn thumbs(&self) -> Option<&crate::images::thumbs::ThumbStore> {
+            Some(&self.thumbs)
+        }
+    }
+
+    #[gpui::test]
+    fn the_library_loads_the_covers_below_the_fold_ahead(cx: &mut TestAppContext) {
+        use crate::ui::cover::testing::{url, with_art};
+        init(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = Arc::new(Shelf {
+            thumbs: crate::images::thumbs::ThumbStore::open(dir.path(), u64::MAX).unwrap(),
+            downloads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let fetch: Arc<dyn crate::services::covers::CoverFetch> = shelf.clone();
+        cx.update(|cx| cx.set_global(crate::services::covers::Covers::with(fetch)));
+        let mut snap = many(60);
+        snap.entries = snap.entries.into_iter().map(with_art).collect();
+        let images = cx.new(|_| ImageCache::new(64 * 1024 * 1024));
+        let key = |id: u64, cx: &mut TestAppContext| {
+            images.read_with(cx, |images, _| {
+                cover::remote_key(&url(&format!("list-cover/{id}.png")), Kind::Cover, images)
+            })
+        };
+        let picture = image::RgbaImage::from_pixel(4, 6, image::Rgba([200, 40, 40, 255]));
+        for id in 1..=60 {
+            shelf.thumbs.put(&key(id, cx), "v1", &picture).unwrap();
+        }
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        cx.run_until_parked();
+
+        // The window shows a few rows; every cover is held all the same,
+        // under the key the cards ask with, and none was downloaded.
+        let last = cx
+            .debug_bounds("card-59")
+            .is_none_or(|b| b.top() > px(800.0));
+        assert!(last, "the last card is below the fold");
+        for id in 1..=60 {
+            let key = key(id, cx);
+            images.update(cx, |images, cx| {
+                assert!(
+                    matches!(
+                        images.request(key, || unreachable!("held"), cx),
+                        crate::images::ImageState::Ready(_)
+                    ),
+                    "cover {id}"
+                );
+            });
+        }
+        assert_eq!(shelf.downloads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Its placeholder has its colour, as the app sets it up.
+        let tones = Arc::clone(&shelf);
+        let first = key(1, cx);
+        images.update(cx, |images, _| {
+            images.set_tones(Arc::new(move |key| tones.thumbs.tone(key)));
+            let tone = images.placeholder_color(&first).expect("a colour");
+            let rgba = tone.to_rgb();
+            assert!(rgba.r > 0.7 && rgba.g < 0.3, "{rgba:?}");
+        });
+
+        // Drawing again asks for nothing more.
+        let epoch = images.read_with(cx, |images, _| images.prefetch_epoch());
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            images.read_with(cx, |images, _| images.prefetch_epoch()),
+            epoch
+        );
     }
 
     fn sel(s: String) -> &'static str {

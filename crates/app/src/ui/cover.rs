@@ -717,6 +717,41 @@ fn state_of<V: 'static>(
     }
 }
 
+/// The image cache key of `source` drawn as `kind`, and the job that
+/// loads it, as the cover helpers ask for it: for a screen to hand to
+/// [`ImageCache::prefetch`], and to look its placeholder colour up with
+/// [`ImageCache::placeholder_color`]. `None` for generated art, and for a
+/// tracker image when this instance downloads none.
+pub fn request_for(
+    source: Art<'_>,
+    kind: Kind,
+    images: &ImageCache,
+    cx: &App,
+) -> Option<(SharedString, crate::images::Job)> {
+    let target = kind.target(images.scale());
+    match source {
+        Art::Generated => None,
+        Art::Remote(url) => {
+            let fetcher = Covers::get(cx)?;
+            let generation = fetcher.generation();
+            let key = remote_key(url, kind, images);
+            let job = art::remote_job(url.clone(), key.clone(), target, fetcher, generation);
+            Some((key.into(), job))
+        }
+        Art::File(file) => {
+            let key = art::key(kind, target, &format!("file:{}", file.display()));
+            let job = art::file_job(
+                file.to_owned(),
+                key.clone(),
+                target,
+                Covers::get(cx),
+                first_page,
+            );
+            Some((key.into(), job))
+        }
+    }
+}
+
 use gpui::prelude::FluentBuilder as _;
 
 /// Helpers for screen tests: a downloader that notes what it is asked
