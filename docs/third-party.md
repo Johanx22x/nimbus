@@ -20,7 +20,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | GPUI, gpui_platform | Apache-2.0 | UI framework | in use (app) |
 | GPUI Kit | Apache-2.0 | UI components | planned (S1); evaluated for the app shell and not adopted yet: its styled components would pre-empt the M1 design, and it brings its own i18n and many dependencies |
 | librqbit | Apache-2.0 | BitTorrent engine | planned (S3) |
-| anitomy-ng | MPL-2.0 | Release-name parsing | planned (M2) |
+| anitomy-ng | MPL-2.0 | Anime release-name parsing; manga release names use our own parser (`parser::release`, ADR 0021) | planned (M3) |
 | rusqlite, libsqlite3-sys (bundled SQLite) | MIT; SQLite is public domain | Storage (`storage` crate) | in use (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
 | image | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) | in use (`reader`, app) |
