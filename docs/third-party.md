@@ -76,10 +76,11 @@ fetched on 2026-12-18. Only the files the app draws are copied, unchanged,
 from the package's `icons/` folder into `crates/app/assets/icons/`:
 
 - ISC (`2026 Lucide Icons and Contributors`): `house`, `library-big`,
-  `settings`, `refresh-cw`, `pause`, `play`, `wifi-off`, `log-in`.
+  `settings`, `refresh-cw`, `pause`, `play`, `wifi-off`.
 - ISC and MIT (also `2013-present Cole Bemis`, listed in the package's
   licence as derived from Feather): `compass`, `search`, `calendar`, `rss`,
-  `download`, `check`, `x`, `chevron-up`, `chevron-down`, `circle-alert`.
+  `download`, `check`, `x`, `chevron-up`, `chevron-down`, `circle-alert`
+  (listed there as `alert-circle`), `log-in`.
 
 `REUSE.toml` records each file's licence; the texts are in
 `LICENSES/ISC.txt` and `LICENSES/MIT.txt`. To add an icon, copy it from the
