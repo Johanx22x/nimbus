@@ -181,11 +181,6 @@ impl RemoteWorkView {
         }
     }
 
-    /// The image cache the page draws with.
-    pub(super) fn images(&self) -> &Entity<ImageCache> {
-        &self.images
-    }
-
     /// Tells the page whether it is on screen. Hidden, it stops its
     /// section reads; shown again, it reads what it still lacks.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -276,9 +271,7 @@ impl RemoteWorkView {
             return;
         };
         let list_page = |next: Option<u32>, empty: bool, loading: bool| {
-            (!loading)
-                .then(|| next.or(empty.then_some(1)))
-                .flatten()
+            (!loading).then(|| next.or(empty.then_some(1))).flatten()
         };
         let page = match part {
             Part::Characters => list_page(
@@ -443,7 +436,6 @@ impl RemoteWorkView {
             });
         }));
     }
-
 
     /// Whether the page was read under another session than the one now.
     fn stale(&self, cx: &gpui::App) -> bool {
@@ -668,7 +660,13 @@ impl RemoteWorkView {
 
     /// The header's details: kind, format, counts and season; the title
     /// and the other titles; the list status; and the synopsis.
-    fn info(&self, d: &MediaDetails, title: String, header: Header, cx: &mut Context<Self>) -> AnyElement {
+    fn info(
+        &self,
+        d: &MediaDetails,
+        title: String,
+        header: Header,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let tab = convert::remote_tab(d.card.media.kind);
@@ -777,7 +775,9 @@ impl RemoteWorkView {
                         .text_size(theme.text.body)
                         .line_height(gpui::relative(theme.line.base))
                         .text_color(theme.colors.text_sub)
-                        .when(long && !open, |d| d.line_clamp(SYNOPSIS_LINES).text_ellipsis())
+                        .when(long && !open, |d| {
+                            d.line_clamp(SYNOPSIS_LINES).text_ellipsis()
+                        })
                         .child(text),
                 )
                 .children(toggle)
@@ -802,6 +802,7 @@ impl RemoteWorkView {
         );
         let info = self.info(d, title, header, cx);
         let tabs = details::tabs(self.tab, d.card.media.kind, cx);
+        let images = self.images.clone();
         let sections = self
             .key
             .and_then(|k| self.sections.get(&k).cloned())
@@ -812,6 +813,7 @@ impl RemoteWorkView {
             width: details::main_width(cb.width, &theme),
             now: self.now(),
             rows: self.rows,
+            images: &images,
         };
         let main: Vec<AnyElement> = match self.tab {
             Tab::Overview => details::overview(&m, cx),
@@ -910,9 +912,13 @@ const SYNOPSIS_SHORT: usize = 240;
 /// Kisetsu".
 fn other_titles(t: &tracker::Title, shown: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
-    for s in [t.native.as_deref(), t.romaji.as_deref(), t.english.as_deref()]
-        .into_iter()
-        .flatten()
+    for s in [
+        t.native.as_deref(),
+        t.romaji.as_deref(),
+        t.english.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         if s != shown && !out.contains(&s) {
             out.push(s);

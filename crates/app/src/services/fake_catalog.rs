@@ -16,7 +16,8 @@ use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
     EntryUpdate, Error, Genre, ImageUrl, ListEntry, LoginFlow, Media, MediaCard, MediaDetails,
     MediaKind, ReleaseStatus, RemoteId, ResultPage, SearchQuery, Title, Tracker, UserId, Viewer,
-    fake::{FakeTracker, WorkPage}, sync::WorkKey as RemoteKey,
+    fake::{FakeTracker, WorkPage},
+    sync::WorkKey as RemoteKey,
 };
 
 use super::catalog::lock;
@@ -148,6 +149,28 @@ impl CatalogFake {
         let mut s = lock(&self.state);
         if let Some(w) = s.works.iter_mut().find(|w| w.card.media.id == RemoteId(id)) {
             edit(&mut w.card);
+        }
+    }
+
+    /// The page of the work `id`, as put in.
+    ///
+    /// # Panics
+    ///
+    /// When there is no such work.
+    pub(crate) fn details(&self, id: u64) -> MediaDetails {
+        lock(&self.state)
+            .works
+            .iter()
+            .find(|w| w.card.media.id == RemoteId(id))
+            .cloned()
+            .expect("a work put in")
+    }
+
+    /// Changes the whole page of the work `id`.
+    pub(crate) fn edit_work(&self, id: u64, edit: impl FnOnce(&mut MediaDetails)) {
+        let mut s = lock(&self.state);
+        if let Some(w) = s.works.iter_mut().find(|w| w.card.media.id == RemoteId(id)) {
+            edit(w);
         }
     }
 

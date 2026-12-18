@@ -16,7 +16,7 @@ use std::{sync::Arc, time::SystemTime};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, Pixels,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels,
     SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 use jiff::{Timestamp, tz::TimeZone};
@@ -36,6 +36,7 @@ use super::{
 };
 use crate::{
     i18n::Translate,
+    images::ImageCache,
     nav::{Route, WorkKey},
     theme::{Theme, with_alpha},
 };
@@ -56,7 +57,12 @@ pub enum Tab {
 
 impl Tab {
     /// The tabs, in order.
-    pub const ALL: [Self; 4] = [Self::Overview, Self::Episodes, Self::Characters, Self::Staff];
+    pub const ALL: [Self; 4] = [
+        Self::Overview,
+        Self::Episodes,
+        Self::Characters,
+        Self::Staff,
+    ];
 
     /// The tab's element id, also its test selector.
     #[must_use]
@@ -232,7 +238,7 @@ const COVER_GAP: f32 = 14.0;
 const CARD_GAP: f32 = 12.0;
 
 /// The width the sections get in a page box `width` wide, beside the
-/// side panel or above it (see [`remote_work::SIDE_BESIDE_FROM`]).
+/// side panel or above it (under 900 px).
 #[must_use]
 pub fn main_width(width: Pixels, theme: &Theme) -> Pixels {
     if width >= px(remote_work::SIDE_BESIDE_FROM) {
@@ -358,7 +364,7 @@ pub fn grouped(n: u32, cx: &App) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push_str(&sep);
         }
         out.push(ch);
@@ -391,7 +397,11 @@ pub fn date_label(d: PartialDate, cx: &App) -> Option<String> {
 
 fn zoned(at: u64) -> Option<jiff::Zoned> {
     let secs = i64::try_from(at).ok()?;
-    Some(Timestamp::from_second(secs).ok()?.to_zoned(TimeZone::system()))
+    Some(
+        Timestamp::from_second(secs)
+            .ok()?
+            .to_zoned(TimeZone::system()),
+    )
 }
 
 /// "2 Oct 2031" for a moment, in the local time zone.
@@ -444,7 +454,11 @@ pub fn wait_label(now: u64, at: u64, cx: &App) -> SharedString {
         (0, 0) => unit("duration-minutes", minutes.max(1)),
         (0, h) => unit("duration-hours", h),
         (d, 0) => unit("duration-days", d),
-        (d, h) => format!("{}, {}", unit("duration-days", d), unit("duration-hours", h)),
+        (d, h) => format!(
+            "{}, {}",
+            unit("duration-days", d),
+            unit("duration-hours", h)
+        ),
     };
     text.into()
 }
@@ -524,10 +538,10 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
     let start = d.started.and_then(|s| date_label(s, cx));
     let end = d.ended.and_then(|e| date_label(e, cx));
     let dates = match (start, end) {
-        (Some(s), Some(e)) if s == e => Some(s),
-        (Some(s), Some(e)) => Some(format!("{s} – {e}")),
-        (Some(s), None) => Some(s),
-        (None, Some(e)) => Some(format!("? – {e}")),
+        (Some(from), Some(to)) if from == to => Some(from),
+        (Some(from), Some(to)) => Some(format!("{from} – {to}")),
+        (Some(from), None) => Some(from),
+        (None, Some(to)) => Some(format!("? – {to}")),
         (None, None) => None,
     };
     if manga {
@@ -564,7 +578,7 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
         f.and_then(|f| f.favourites).map(|n| grouped(n, cx)),
     );
     let join = |v: &[String]| (!v.is_empty()).then(|| v.join(", "));
-    let studios = f.map(|f| f.studios.as_slice()).unwrap_or_default();
+    let studios = f.map_or(&[][..], |f| f.studios.as_slice());
     push(
         "studio",
         if studios.len() > 1 {
@@ -740,8 +754,7 @@ pub fn side_panel(
     let c = theme.colors;
     let f = sections.facts.ready().map(AsRef::as_ref);
     let ranks: Vec<AnyElement> = f
-        .map(|f| f.rankings.iter().take(MAX_RANKS).collect::<Vec<_>>())
-        .unwrap_or_default()
+        .map_or_else(Vec::new, |f| f.rankings.iter().take(MAX_RANKS).collect())
         .into_iter()
         .enumerate()
         .map(|(i, r)| {
@@ -756,7 +769,12 @@ pub fn side_panel(
                 .gap(px(10.0))
                 .text_size(theme.text.caption)
                 .child(icon(Icon::Star, 15.0, c.accent))
-                .child(div().flex_none().font_weight(theme.weights.bold).child(rank))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(theme.weights.bold)
+                        .child(rank),
+                )
                 .child(div().min_w_0().text_color(c.text_sub).child(label))
                 .into_any_element()
         })
@@ -791,7 +809,6 @@ pub fn side_panel(
         }));
     let tags = match &sections.facts {
         Load::Ready(f) if !f.tags.is_empty() => Some(tags_panel(&f.tags, spoilers, cx)),
-        Load::Failed(why) => Some(failed(Part::Facts, *why, cx)),
         Load::Idle | Load::Loading => Some(skeleton(
             Part::Facts,
             1,
@@ -799,7 +816,9 @@ pub fn side_panel(
             px(180.0),
             cx,
         )),
-        Load::Ready(_) => None,
+        // A failure is told in the sections, with the way to try again,
+        // once.
+        Load::Ready(_) | Load::Failed(_) => None,
     };
     div()
         .debug_selector(|| "work-side".into())
@@ -869,13 +888,18 @@ fn tags_panel(tags: &[WorkTag], spoilers: bool, cx: &mut Context<RemoteWorkView>
                         ),
                 )
                 .child(
-                    div().h(px(3.0)).w_full().rounded(px(2.0)).bg(c.border).child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(pct))
-                            .rounded(px(2.0))
-                            .bg(with_alpha(bar, 0.75)),
-                    ),
+                    div()
+                        .h(px(3.0))
+                        .w_full()
+                        .rounded(px(2.0))
+                        .bg(c.border)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(pct))
+                                .rounded(px(2.0))
+                                .bg(with_alpha(bar, 0.75)),
+                        ),
                 )
         });
     panel(cx)
@@ -912,6 +936,8 @@ pub struct Main<'a> {
     pub now: u64,
     /// Episode or chapter rows drawn.
     pub rows: usize,
+    /// The images the page draws with.
+    pub images: &'a Entity<ImageCache>,
 }
 
 /// The overview: the countdown, related works, characters, staff, the
@@ -932,6 +958,7 @@ pub fn overview(m: &Main<'_>, cx: &mut Context<RemoteWorkView>) -> Vec<AnyElemen
                     cx.t("remote-work-related"),
                     &cards,
                     m.width,
+                    m.images,
                     cx,
                 ));
             }
@@ -947,7 +974,7 @@ pub fn overview(m: &Main<'_>, cx: &mut Context<RemoteWorkView>) -> Vec<AnyElemen
     out.extend(staff(m, false, cx));
     if let Some(f) = m.sections.facts.ready() {
         if let Some(t) = &f.trailer {
-            out.push(trailer(m.details, t, m.width, cx));
+            out.push(trailer(m.details, t, m.width, m.images, cx));
         }
         if !f.recommendations.is_empty() {
             let cards: Vec<(&MediaCard, Option<Relation>)> =
@@ -957,6 +984,7 @@ pub fn overview(m: &Main<'_>, cx: &mut Context<RemoteWorkView>) -> Vec<AnyElemen
                 cx.t("remote-work-recommendations"),
                 &cards,
                 m.width,
+                m.images,
                 cx,
             ));
         }
@@ -1041,6 +1069,7 @@ fn cover_section(
     title: SharedString,
     cards: &[(&MediaCard, Option<Relation>)],
     width: Pixels,
+    images: &Entity<ImageCache>,
     cx: &mut Context<RemoteWorkView>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
@@ -1048,7 +1077,6 @@ fn cover_section(
     let cols = cover_cols(width);
     let gap = px(COVER_GAP);
     let w = card_w(width, cols, gap);
-    let images = cx.entity().read(cx).images().clone();
     let items: Vec<AnyElement> = cards
         .iter()
         .enumerate()
@@ -1059,7 +1087,7 @@ fn cover_section(
                 &title,
                 url.as_ref()
                     .map_or(cover::Art::Generated, cover::Art::Remote),
-                &images,
+                images,
                 false,
                 theme.radii.md,
                 cx,
@@ -1135,13 +1163,13 @@ fn portrait(
     image: Option<&tracker::ImageUrl>,
     w: Pixels,
     h: Pixels,
+    images: &Entity<ImageCache>,
     cx: &mut Context<RemoteWorkView>,
 ) -> AnyElement {
-    let images = cx.entity().read(cx).images().clone();
     let art = cover::art(
         name,
         image.map_or(cover::Art::Generated, cover::Art::Remote),
-        &images,
+        images,
         false,
         px(0.0),
         cx,
@@ -1159,6 +1187,7 @@ fn character_card(
     i: usize,
     ch: &CharacterCredit,
     w: Pixels,
+    images: &Entity<ImageCache>,
     cx: &mut Context<RemoteWorkView>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
@@ -1168,6 +1197,7 @@ fn character_card(
         ch.character.image.as_ref(),
         px(56.0),
         px(CHARACTER_H),
+        images,
         cx,
     );
     let role = ch.role.map(|r| cx.t(role_label(r)));
@@ -1177,6 +1207,7 @@ fn character_card(
             v.actor.image.as_ref(),
             px(56.0),
             px(CHARACTER_H),
+            images,
             cx,
         );
         (v.actor.name.clone(), v.language.clone(), face)
@@ -1190,7 +1221,7 @@ fn character_card(
             .flex()
             .flex_col()
             .justify_between()
-            .when(right, |d| d.items_end())
+            .when(right, gpui::Styled::items_end)
             .child(
                 div()
                     .max_w_full()
@@ -1237,6 +1268,7 @@ fn staff_card(
     i: usize,
     s: &StaffCredit,
     w: Pixels,
+    images: &Entity<ImageCache>,
     cx: &mut Context<RemoteWorkView>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
@@ -1246,6 +1278,7 @@ fn staff_card(
         s.person.image.as_ref(),
         px(ROW_H),
         px(ROW_H),
+        images,
         cx,
     );
     div()
@@ -1288,11 +1321,7 @@ fn staff_card(
 
 /// The characters: six on the overview with "View all", or every one
 /// read so far on their tab, with "Show more".
-pub fn characters(
-    m: &Main<'_>,
-    all: bool,
-    cx: &mut Context<RemoteWorkView>,
-) -> Option<AnyElement> {
+pub fn characters(m: &Main<'_>, all: bool, cx: &mut Context<RemoteWorkView>) -> Option<AnyElement> {
     let list = &m.sections.characters;
     let gap = px(CARD_GAP);
     let cols = cols_for(m.width, 300.0, CARD_GAP, 1, 2);
@@ -1312,7 +1341,7 @@ pub fn characters(
             let cards: Vec<AnyElement> = list.items[..shown]
                 .iter()
                 .enumerate()
-                .map(|(i, ch)| character_card(i, ch, w, cx))
+                .map(|(i, ch)| character_card(i, ch, w, m.images, cx))
                 .collect();
             let more = if all {
                 more(Part::Characters, list, cx)
@@ -1367,7 +1396,7 @@ pub fn staff(m: &Main<'_>, all: bool, cx: &mut Context<RemoteWorkView>) -> Optio
             let cards: Vec<AnyElement> = list.items[..shown]
                 .iter()
                 .enumerate()
-                .map(|(i, s)| staff_card(i, s, w, cx))
+                .map(|(i, s)| staff_card(i, s, w, m.images, cx))
                 .collect();
             let more = if all {
                 more(Part::Staff, list, cx)
@@ -1435,23 +1464,23 @@ fn trailer(
     d: &MediaDetails,
     t: &tracker::Trailer,
     width: Pixels,
+    images: &Entity<ImageCache>,
     cx: &mut Context<RemoteWorkView>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
     let w = width.min(px(TRAILER_W));
-    let images = cx.entity().read(cx).images().clone();
     let title = d.card.media.title.preferred().unwrap_or("?").to_owned();
     let art = match &t.thumbnail {
         Some(url) => cover::art(
             &title,
             cover::Art::Remote(url),
-            &images,
+            images,
             false,
             theme.radii.card,
             cx,
         ),
-        None => remote_work::banner_art(&title, d, &images, cx),
+        None => remote_work::banner_art(&title, d, images, cx),
     };
     let url = t.url.clone();
     let el = div()
@@ -1653,6 +1682,7 @@ pub fn episodes_tab(m: &Main<'_>, cx: &mut Context<RemoteWorkView>) -> AnyElemen
     )
 }
 
+#[allow(clippy::too_many_lines)] // One row, drawn top to bottom.
 fn episode_row(r: &Row, kind: RemoteKind, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let c = theme.colors;
@@ -1682,9 +1712,11 @@ fn episode_row(r: &Row, kind: RemoteKind, cx: &App) -> AnyElement {
         (RowState::Done, RemoteKind::Anime) => ("remote-work-state-watched", c.success, done_fill),
         (RowState::Done, RemoteKind::Manga) => ("remote-work-state-read", c.success, done_fill),
         (RowState::Next, _) => ("remote-work-state-next", c.accent_hover, next_fill),
-        (RowState::NotAired, RemoteKind::Anime) => {
-            ("remote-work-state-not-aired", c.text_muted, c.surface_raised)
-        }
+        (RowState::NotAired, RemoteKind::Anime) => (
+            "remote-work-state-not-aired",
+            c.text_muted,
+            c.surface_raised,
+        ),
         (RowState::NotAired, RemoteKind::Manga) => {
             ("remote-work-state-not-out", c.text_muted, c.surface_raised)
         }
@@ -1790,3 +1822,7 @@ pub fn unix_now() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
+
+#[cfg(test)]
+#[path = "work_details_tests.rs"]
+mod tests;
