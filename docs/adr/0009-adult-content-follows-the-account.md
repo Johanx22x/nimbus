@@ -27,7 +27,9 @@ sign-out, with a refused token or when a read fails.
   Signed out, an account that does not say, a session that could not be
   opened (no viewer could be read, for example when offline), and a
   token the tracker refuses (the read is retried anonymously) all mean
-  excluded. The app has no setting of its own.
+  excluded. The app has no setting of its own. The maintainer chose this
+  policy on 2026-12-18, answering a direct question with "Follow your
+  account's setting".
 - **Enforced more than once.** The policy goes into the query (the
   adapter leaves the variable out only to include adult works). The
   adapter then filters the answer again, keeping only works the tracker
