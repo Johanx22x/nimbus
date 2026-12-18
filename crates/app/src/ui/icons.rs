@@ -133,11 +133,16 @@ impl Icon {
     }
 }
 
-/// `icon` at `size` pixels square, tinted with the text colour. Give it
-/// `text_color` for another colour.
+/// `icon` at `size` pixels square, tinted with `color`.
 #[must_use]
-pub fn icon(icon: Icon, size: f32) -> Svg {
-    svg().path(icon.path()).size(px(size)).flex_none()
+pub fn icon(icon: Icon, size: f32, color: impl Into<gpui::Hsla>) -> Svg {
+    // GPUI paints an svg with its own text colour, which it does not
+    // inherit from the parent: without one the icon is not drawn at all.
+    svg()
+        .path(icon.path())
+        .size(px(size))
+        .flex_none()
+        .text_color(color)
 }
 
 /// The app's built-in assets: the icons. Hand it to

@@ -269,7 +269,7 @@ impl Sidebar {
             .hover(move |s| s.border_color(c.border_strong).text_color(c.text_sub))
             .cursor_pointer()
             .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenPalette)))
-            .child(icon(Icon::Search, 15.0))
+            .child(icon(Icon::Search, 15.0, c.text_muted))
             .when(narrow, |d| {
                 d.tooltip(activity::tooltip(
                     format!("{} · {}", cx.t("nav-search"), cx.t("nav-search-keys")).into(),
@@ -350,7 +350,17 @@ impl Sidebar {
         let c = theme.colors;
         let on = NAV[self.nav_index()].3 == route;
         let hovered = self.nav_hover == Some(route);
-        let glyph = icon(glyph, 18.0).when(on, |s| s.text_color(c.accent));
+        let glyph = icon(
+            glyph,
+            18.0,
+            if on {
+                c.accent
+            } else if hovered {
+                c.text
+            } else {
+                c.text_muted
+            },
+        );
         // The icon grows a little under the pointer, on a spring as in
         // the prototype; GPUI skips it with reduced motion.
         let glyph = if hovered {

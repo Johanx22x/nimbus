@@ -766,7 +766,11 @@ impl ActivityIndicator {
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(ActivityEvent::ToggleDownload(id));
                     }))
-                    .child(icon(if d.paused { Icon::Play } else { Icon::Pause }, 14.0)),
+                    .child(icon(
+                        if d.paused { Icon::Play } else { Icon::Pause },
+                        14.0,
+                        c.text_muted,
+                    )),
             )
     }
 
@@ -963,7 +967,7 @@ impl ActivityIndicator {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(icon(Icon::Refresh, 16.0).text_color(c.text_sub))
+                    .child(icon(Icon::Refresh, 16.0, c.text_sub))
                     .child(
                         div()
                             .text_size(px(13.0))
