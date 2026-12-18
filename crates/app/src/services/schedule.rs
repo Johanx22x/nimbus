@@ -244,6 +244,9 @@ pub struct Entry {
     pub title: String,
     /// The file whose first page is the cover, for works on disk.
     pub cover: Option<PathBuf>,
+    /// The cover the tracker sent with the work's list entry, for works
+    /// on the user's lists; drawn when there is no file.
+    pub cover_url: Option<tracker::ImageUrl>,
     /// The episode number.
     pub episode: u32,
     /// When it airs.
@@ -309,15 +312,17 @@ pub fn entries(
             if scope == Scope::Mine && !mine {
                 return None;
             }
-            let (route, title, cover) = match item {
+            let (route, title, cover, cover_url) = match item {
                 Some(item) => (
                     home::open_target(item),
                     item.title.clone(),
                     item.cover.clone(),
+                    item.list_cover().cloned(),
                 ),
                 None => (
                     Route::Work(WorkKey::Remote(work)),
                     l.title.clone().filter(|t| !t.is_empty())?,
+                    None,
                     None,
                 ),
             };
@@ -326,6 +331,7 @@ pub fn entries(
                 route,
                 title,
                 cover,
+                cover_url,
                 episode: l.airing.episode,
                 at: l.airing.at,
                 mine,
@@ -737,6 +743,7 @@ mod tests {
             route: Route::Work(WorkKey::Remote(key(id))),
             title: format!("Show {id}"),
             cover: None,
+            cover_url: None,
             episode: 1,
             at,
             mine: true,

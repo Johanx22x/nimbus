@@ -32,7 +32,7 @@ use std::{
 use tracker::{AiringEpisode, AiringScope, Error, MediaCard, MediaKind, RemoteId, TimeRange};
 
 use super::{
-    catalog::{AiringFetch, Catalog, ReadTag, Update, lock},
+    catalog::{AiringFetch, Catalog, ReadTag, lock},
     home::{Airing, AiringSource},
     schedule::{Listing, Query, Schedule, ScheduleError, ScheduleSource},
 };
@@ -453,10 +453,6 @@ impl Catalog {
     /// Stores what a fetch found, unless the session changed while it
     /// ran, and says so.
     fn finish(&self, key: Key, range: TimeRange, tag: ReadTag, generation: u64, found: Found) {
-        let covers = match &found {
-            Found::Episodes { episodes, .. } => Self::covers_of(episodes),
-            _ => Vec::new(),
-        };
         {
             let mut cache = lock(&self.airing);
             // The session changed while this ran: its answer is not for
@@ -466,7 +462,7 @@ impl Catalog {
             }
             cache.store(tag, key, range, found);
         }
-        (self.notify)(Update { covers });
+        (self.notify)();
     }
 }
 
@@ -613,7 +609,7 @@ mod tests {
             fake.clone(),
             shared,
             runner,
-            Arc::new(|_| {}),
+            Arc::new(|| {}),
             times,
         ))
     }

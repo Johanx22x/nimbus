@@ -679,8 +679,8 @@ impl Render for WorkView {
                 .child(super::muted(cx.t("work-missing"), cx))
                 .into_any_element();
         };
-        let banner_art = cover::item_cover(&item, &self.services, &self.images, false, cx);
-        let cover_art = cover::item_cover(&item, &self.services, &self.images, true, cx);
+        let banner_art = cover::item_banner(&item, &self.images, cx);
+        let cover_art = cover::item_cover(&item, &self.images, true, cx);
         let side = theme.spacing.xl + px(16.0);
 
         // A manga's chapters on disk open in the reader.
@@ -819,5 +819,42 @@ mod tests {
         let groups = cx.update(|cx| episode_groups(4, 2, cx));
         let states: Vec<_> = groups[0].rows.iter().map(|r| r.state).collect();
         assert_eq!(states, [Done, Done, Current, Unread]);
+    }
+
+    #[gpui::test]
+    fn the_page_of_a_listed_work_shows_its_list_cover_and_banner(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use gpui::AppContext as _;
+        use tracker::{ListStatus, MediaKind as RKind, fake, sync::WorkKey as RemoteKey};
+
+        use crate::{
+            services::{model::RemoteSnapshot, worker::Event},
+            ui::cover::testing::{Recorder, url, with_art},
+        };
+        crate::ui::library::tests::init(cx);
+        let recorder = Recorder::install(cx);
+        let services = cx.new(|_| Services::detached());
+        let remote = RemoteSnapshot {
+            entries: vec![with_art(fake::entry(
+                RKind::Anime,
+                4,
+                "Kite Season",
+                ListStatus::Current,
+                1,
+            ))],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) = cx.add_window_view(|_, cx| WorkView::new(services, images, cx));
+        let key = WorkKey::Remote(RemoteKey {
+            kind: RKind::Anime,
+            id: tracker::RemoteId(4),
+        });
+        view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+        cx.run_until_parked();
+        assert!(recorder.asked(&url("list-cover/4.png")));
+        assert!(recorder.asked(&url("list-banner/4.png")));
     }
 }

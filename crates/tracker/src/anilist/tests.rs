@@ -552,3 +552,95 @@ fn both_custom_list_shapes_are_read() {
     );
     assert_eq!(enabled_lists(Some(Value::Null)), Vec::<String>::new());
 }
+
+#[test]
+fn list_entries_carry_the_works_art_and_bad_art_is_dropped() {
+    let host = catalog::IMAGE_HOSTS[0];
+    let with_art = |id: u64, cover: Value, banner: Value| {
+        let mut m = media_json(id, "ANIME");
+        m["coverImage"] = cover;
+        m["bannerImage"] = banner;
+        json!({ "status": "CURRENT", "progress": 1, "media": m })
+    };
+    let ok = format!("https://{host}/cover/1.jpg");
+    let body = json!({ "data": { "MediaListCollection": { "lists": [
+        { "isCustomList": false, "entries": [
+            // Valid: the largest size wins.
+            with_art(
+                1,
+                json!({ "extraLarge": ok, "large": format!("https://{host}/cover/1-small.jpg") }),
+                json!(format!("https://{host}/banner/1.jpg")),
+            ),
+            // The largest is off the allowlist: the next size is used.
+            with_art(
+                2,
+                json!({ "extraLarge": "https://elsewhere.example.test/2.jpg",
+                        "large": format!("https://{host}/cover/2.jpg") }),
+                json!("http://elsewhere.example.test/banner.jpg"),
+            ),
+            // Invalid in every way, and of the wrong shape.
+            with_art(
+                3,
+                json!({ "extraLarge": "javascript:alert(1)", "large": 7 }),
+                json!({ "not": "a string" }),
+            ),
+            with_art(4, json!("not an object"), json!(null)),
+            // Missing.
+            { "status": "PLANNING", "progress": 0, "media": media_json(5, "ANIME") },
+        ]},
+    ]}}})
+    .to_string();
+    let (c, server) = client(vec![Canned::json(200, &body)]);
+    let list = c.list(&token(), UserId(1), MediaKind::Anime).unwrap();
+    assert_eq!(list.len(), 5, "bad art loses no entry: {list:?}");
+    let url = |s: &str| ImageUrl::parse(s, catalog::IMAGE_HOSTS);
+    assert_eq!(list[0].cover, url(&ok));
+    assert_eq!(list[0].banner, url(&format!("https://{host}/banner/1.jpg")));
+    assert_eq!(list[1].cover, url(&format!("https://{host}/cover/2.jpg")));
+    assert_eq!(list[1].banner, None);
+    for e in &list[2..] {
+        assert_eq!((&e.cover, &e.banner), (&None, &None), "{:?}", e.media.id);
+    }
+    let query = sent(&server, 0)["query"].as_str().unwrap().to_owned();
+    assert!(
+        query.contains("coverImage { extraLarge large } bannerImage"),
+        "{query}"
+    );
+}
+
+#[test]
+fn a_saved_entry_keeps_its_art() {
+    let host = catalog::IMAGE_HOSTS[0];
+    let mut m = media_json(9, "MANGA");
+    m["coverImage"] = json!({ "large": format!("https://{host}/cover/9.jpg") });
+    let body = json!({ "data": { "SaveMediaListEntry": {
+        "id": 77, "status": "CURRENT", "progress": 3, "media": m
+    }}})
+    .to_string();
+    let (c, _s) = client(vec![Canned::json(200, &body)]);
+    let saved = c
+        .update_entry(
+            &token(),
+            &EntryUpdate {
+                entry: None,
+                kind: MediaKind::Manga,
+                media: RemoteId(9),
+                status: None,
+                progress: Some(Progress {
+                    count: 3,
+                    volumes: 0,
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        saved.cover,
+        ImageUrl::parse(&format!("https://{host}/cover/9.jpg"), catalog::IMAGE_HOSTS)
+    );
+    for q in [queries::ENTRY, queries::SAVE_ENTRY, queries::MEDIA_DETAILS] {
+        assert!(
+            q.contains("coverImage { extraLarge large } bannerImage }"),
+            "{q}"
+        );
+    }
+}

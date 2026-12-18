@@ -182,7 +182,7 @@ mod tests {
             fake,
             crate::services::session::SharedSession::default(),
             Arc::new(move |job| q.lock().unwrap().push(job)),
-            Arc::new(|_| {}),
+            Arc::new(|| {}),
         ));
         let s = TrackerSearch::new(c);
         s.run(Box::new(|| {}));

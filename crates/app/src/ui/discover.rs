@@ -46,7 +46,6 @@ use crate::{
     services::{
         Changed, Services,
         catalog::ReadTag,
-        covers,
         discover::{
             self, Discover, Failure, Feed, FeedKey, FeedState, MAX_ITEMS, Mode, Request, seasons_at,
         },
@@ -95,6 +94,9 @@ pub struct DiscoverView {
     visible: bool,
     /// The library's works by tracker key.
     index: HashMap<RemoteKey, Item>,
+    /// The library changed while the screen was hidden: index it again
+    /// when it shows.
+    index_stale: bool,
     /// The one read under way: always for the list shown.
     read: Option<(FeedKey, Task<()>)>,
     genre_read: Option<Task<()>>,
@@ -168,7 +170,7 @@ impl DiscoverView {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&services, |this, _, changed, cx| {
             if *changed == Changed::Library {
-                this.reindex(cx);
+                this.refresh_index(cx);
             }
             // A session that opened or closed may change the policy.
             if this.sync_policy(cx) {
@@ -192,6 +194,7 @@ impl DiscoverView {
             genre_failures: 0,
             visible: false,
             index: HashMap::new(),
+            index_stale: false,
             read: None,
             genre_read: None,
             debounce: None,
@@ -223,7 +226,18 @@ impl DiscoverView {
             .map_or_else(ReadTag::anonymous, |c| c.tag())
     }
 
+    /// Indexes the library now if the screen shows; a hidden screen only
+    /// marks the index out of date, as Home does.
+    fn refresh_index(&mut self, cx: &mut Context<Self>) {
+        if self.visible {
+            self.reindex(cx);
+        } else {
+            self.index_stale = true;
+        }
+    }
+
     fn reindex(&mut self, cx: &mut Context<Self>) {
+        self.index_stale = false;
         let s = self.services.read(cx);
         self.index = discover::library_index(s.local(), s.remote());
     }
@@ -350,6 +364,9 @@ impl DiscoverView {
         }
         self.visible = visible;
         if visible {
+            if self.index_stale {
+                self.reindex(cx);
+            }
             self.sync_policy(cx);
             self.arm_season_timer(cx);
             self.ensure(cx);
@@ -680,7 +697,7 @@ impl DiscoverView {
         let c = theme.colors;
         let (route, mine) = discover::target(&self.index, card);
         let title = title_of(card);
-        let url = covers::best(&card.cover);
+        let url = discover::cover_of(&self.index, card);
         let source = url
             .as_ref()
             .map_or(cover::Art::Generated, cover::Art::Remote);
@@ -1074,7 +1091,7 @@ mod tests {
             fake.clone(),
             shared.clone(),
             runner,
-            Arc::new(|_| {}),
+            Arc::new(|| {}),
         ));
         let services = cx.new(|_| Services::detached());
         services.update(cx, |s, _| s.set_catalog(catalog));
@@ -1426,6 +1443,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_card_without_a_cover_shows_its_list_cover(cx: &mut TestAppContext) {
+        use crate::ui::cover::testing::{Recorder, url, with_art};
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        f.fake
+            .edit_card(1, |c| c.cover = tracker::CoverImages::default());
+        let listed = |id| {
+            with_art(fake::entry(
+                RemoteKind::Anime,
+                id,
+                &format!("Show {id}"),
+                ListStatus::Current,
+                1,
+            ))
+        };
+        let remote = RemoteSnapshot {
+            entries: vec![listed(1), listed(2)],
+            ..RemoteSnapshot::default()
+        };
+        f.services
+            .update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let recorder = Recorder::install(cx);
+        let (view, cx) = windowed(&f, cx);
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert!(recorder.asked(&url("list-cover/1.png")), "no card cover");
+        assert!(recorder.asked(&url("cover/2.png")), "the card's own first");
+        assert!(!recorder.asked(&url("list-cover/2.png")));
+    }
+
+    #[gpui::test]
     fn library_works_are_marked_and_every_card_opens_its_page(cx: &mut TestAppContext) {
         let f = fixture(None, cx);
         anime(&f, 1..=2);
@@ -1477,6 +1525,38 @@ mod tests {
                 Route::Work(WorkKey::Remote(other))
             ]
         );
+    }
+
+    #[gpui::test]
+    fn the_library_is_indexed_again_only_when_the_screen_shows(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=1);
+        let view = headless(&f, cx);
+        let remote = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RemoteKind::Anime,
+                1,
+                "Show 1",
+                ListStatus::Current,
+                1,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        f.services
+            .update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        view.read_with(cx, |v, _| {
+            assert!(v.index.is_empty(), "hidden: left out of date");
+        });
+        show(&view, cx);
+        view.read_with(cx, |v, _| {
+            let card = &v.cards()[0];
+            assert!(discover::target(&v.index, card).1, "marked once shown");
+        });
+        // While it shows, a change is indexed at once.
+        f.services.update(cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(RemoteSnapshot::default())), cx);
+        });
+        view.read_with(cx, |v, _| assert!(v.index.is_empty()));
     }
 
     #[gpui::test]

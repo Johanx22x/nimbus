@@ -518,7 +518,7 @@ impl LibraryView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let route = Route::Work(item.key);
-        let art = cover::item_cover(item, &self.services, &self.images, true, cx);
+        let art = cover::item_cover(item, &self.images, true, cx);
         #[allow(clippy::cast_precision_loss)]
         let fraction = item
             .total
@@ -686,5 +686,29 @@ pub(crate) mod tests {
         view.read_with(cx, |v, _| assert_eq!(v.visible().len(), 0));
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
         view.read_with(cx, |v, _| assert_eq!(v.visible().len(), 1));
+    }
+
+    #[gpui::test]
+    fn tracker_only_works_show_their_list_cover(cx: &mut TestAppContext) {
+        use crate::ui::cover::testing::{Recorder, url, with_art};
+        init(cx);
+        let recorder = Recorder::install(cx);
+        let services = cx.new(|_| Services::detached());
+        let remote = RemoteSnapshot {
+            entries: vec![with_art(fake::entry(
+                RKind::Anime,
+                1,
+                "Kite Season",
+                ListStatus::Current,
+                3,
+            ))],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (_view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        cx.run_until_parked();
+        assert!(recorder.asked(&url("list-cover/1.png")));
     }
 }
