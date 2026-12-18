@@ -11,11 +11,13 @@
 //! - redirects are returned as is, so the fetcher decides;
 //! - no cookie store (ureq's `cookies` feature is off) and no
 //!   decompression (no `gzip` feature), so a compressed bomb cannot grow;
-//! - connect and per-read timeouts.
+//! - connect and per-read timeouts, and a total deadline per fetch that
+//!   covers every redirect and the body.
 
 use std::{
     io::{self, Read},
     sync::Arc,
+    time::Instant,
 };
 
 use crate::{Limits, error::Error};
@@ -23,6 +25,8 @@ use crate::{Limits, error::Error};
 /// What the fetcher asks for.
 pub(crate) struct Request<'a> {
     pub url: &'a str,
+    /// The whole call, body included, must end by then.
+    pub deadline: Instant,
     pub if_none_match: Option<&'a str>,
     pub if_modified_since: Option<&'a str>,
 }
@@ -57,7 +61,12 @@ impl Ureq {
         Self::build(limits, true)
     }
 
-    /// `https_only` is off only in tests, against the plain local server.
+    /// Plain HTTP, for tests against the local server only.
+    #[cfg(test)]
+    pub fn plain(limits: &Limits) -> Self {
+        Self::build(limits, false)
+    }
+
     fn build(limits: &Limits, https_only: bool) -> Self {
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
@@ -75,6 +84,8 @@ impl Ureq {
             .timeout_connect(Some(limits.connect_timeout))
             .timeout_per_read(Some(limits.read_timeout))
             .timeout_per_write(Some(limits.read_timeout))
+            // Each call also gets what is left of the fetch's deadline.
+            .timeout_global(Some(limits.total_timeout))
             .max_response_header_size(64 * 1024)
             .user_agent(user_agent())
             .build();
@@ -86,9 +97,16 @@ impl Ureq {
 
 impl Transport for Ureq {
     fn get(&self, req: &Request<'_>) -> Result<Response, Error> {
+        let left = req.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::Timeout);
+        }
         let mut r = self
             .agent
             .get(req.url)
+            .config()
+            .timeout_global(Some(left))
+            .build()
             .header("Accept", "image/jpeg, image/png, image/webp, image/gif");
         if let Some(v) = req.if_none_match {
             r = r.header("If-None-Match", v);
@@ -165,93 +183,52 @@ pub(crate) fn io_error(e: &io::Error) -> Error {
 
 /// The timeouts the agent was built with, for the tests.
 #[cfg(test)]
-fn timeouts(t: &Ureq) -> (Option<std::time::Duration>, Option<std::time::Duration>) {
+fn timeouts(
+    t: &Ureq,
+) -> (
+    Option<std::time::Duration>,
+    Option<std::time::Duration>,
+    Option<std::time::Duration>,
+) {
     let c = t.agent.config();
-    (c.timeouts().connect, c.timeout_per_read())
+    (
+        c.timeouts().connect,
+        c.timeout_per_read(),
+        c.timeouts().global,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{BufRead, BufReader, Write},
+        io::Write,
         net::{TcpListener, TcpStream},
-        sync::Mutex,
         thread,
         time::{Duration, Instant},
     };
 
     use super::*;
-
-    /// One scripted connection: what to write after reading the request.
-    type Script = Box<dyn FnOnce(&mut TcpStream) + Send>;
-
-    /// A plain HTTP server on 127.0.0.1 that runs one script per
-    /// connection and records each request head.
-    struct Server {
-        port: u16,
-        heads: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Server {
-        fn start(scripts: Vec<Script>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let heads = Arc::new(Mutex::new(Vec::new()));
-            let recorded = heads.clone();
-            thread::spawn(move || {
-                for script in scripts {
-                    let Ok((mut stream, _)) = listener.accept() else {
-                        return;
-                    };
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut head = String::new();
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                            break;
-                        }
-                        head.push_str(&line.to_ascii_lowercase());
-                    }
-                    recorded.lock().unwrap().push(head);
-                    script(&mut stream);
-                }
-            });
-            Self { port, heads }
-        }
-
-        fn url(&self) -> String {
-            format!("http://127.0.0.1:{}/cover.png", self.port)
-        }
-
-        fn heads(&self) -> Vec<String> {
-            self.heads.lock().unwrap().clone()
-        }
-    }
-
-    fn reply(raw: &'static str) -> Script {
-        Box::new(move |s| {
-            let _ = s.write_all(raw.as_bytes());
-        })
-    }
+    use crate::test_support::{Server, reply};
 
     fn plain(limits: &Limits) -> Ureq {
-        Ureq::build(limits, false)
+        Ureq::plain(limits)
     }
 
     fn get(t: &Ureq, url: &str) -> Result<Response, Error> {
         t.get(&Request {
             url,
+            deadline: Instant::now() + Duration::from_secs(30),
             if_none_match: None,
             if_modified_since: None,
         })
     }
 
     #[test]
-    fn the_user_agent_is_generic() {
+    fn the_user_agent_is_generic_and_nothing_asks_for_compression() {
         let server = Server::start(vec![reply(
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )]);
-        get(&plain(&Limits::default()), &server.url()).unwrap();
+        get(&plain(&Limits::default()), &server.url("/a.png")).unwrap();
         let head = &server.heads()[0];
         let ua = head
             .lines()
@@ -260,6 +237,7 @@ mod tests {
             .trim();
         assert_eq!(ua, format!("teno/{}", env!("CARGO_PKG_VERSION")));
         assert_eq!(user_agent(), format!("Teno/{}", env!("CARGO_PKG_VERSION")));
+        assert!(!head.contains("accept-encoding"), "{head}");
     }
 
     #[test]
@@ -267,8 +245,8 @@ mod tests {
         let set = "HTTP/1.1 200 OK\r\nSet-Cookie: id=FICTIONAL; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let server = Server::start(vec![reply(set), reply(set)]);
         let t = plain(&Limits::default());
-        get(&t, &server.url()).unwrap();
-        get(&t, &server.url()).unwrap();
+        get(&t, &server.url("/a.png")).unwrap();
+        get(&t, &server.url("/a.png")).unwrap();
         let heads = server.heads();
         assert_eq!(heads.len(), 2);
         assert!(!heads[1].contains("cookie"), "{}", heads[1]);
@@ -281,7 +259,8 @@ mod tests {
         )]);
         let r = plain(&Limits::default())
             .get(&Request {
-                url: &server.url(),
+                url: &server.url("/a.png"),
+                deadline: Instant::now() + Duration::from_secs(30),
                 if_none_match: Some("\"v1\""),
                 if_modified_since: Some("Tue, 01 Dec 2026 00:00:00 GMT"),
             })
@@ -297,25 +276,40 @@ mod tests {
 
     #[test]
     fn plain_http_is_refused_before_connecting() {
-        let server = Server::start(vec![reply("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")]);
-        let e = get(&Ureq::new(&Limits::default()), &server.url())
-            .err()
-            .unwrap();
+        // Nobody accepts: a connect would still complete into the backlog,
+        // where a non-blocking accept finds it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let e = get(
+            &Ureq::new(&Limits::default()),
+            &format!("http://127.0.0.1:{port}/a.png"),
+        )
+        .err()
+        .unwrap();
         assert!(matches!(e, Error::NotHttps), "{e:?}");
-        assert_eq!(server.heads().len(), 0);
+        listener.set_nonblocking(true).unwrap();
+        let accepted = listener.accept();
+        assert!(
+            matches!(&accepted, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "the client connected: {accepted:?}"
+        );
     }
 
     #[test]
     fn redirects_are_returned_not_followed() {
-        let server = Server::start(vec![reply(
-            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/elsewhere.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )]);
-        let r = get(&plain(&Limits::default()), &server.url()).unwrap();
+        // The redirect points back at the same server, which would answer
+        // 200 if ureq followed it.
+        let server = Server::start(vec![]);
+        let location = server.url("/elsewhere.png");
+        server.push(vec![
+            reply(format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )),
+            reply("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        ]);
+        let r = get(&plain(&Limits::default()), &server.url("/a.png")).unwrap();
         assert_eq!(r.status, 302);
-        assert_eq!(
-            r.location.as_deref(),
-            Some("http://127.0.0.1:9/elsewhere.png")
-        );
+        assert_eq!(r.location.as_deref(), Some(location.as_str()));
         assert_eq!(server.heads().len(), 1);
     }
 
@@ -329,7 +323,7 @@ mod tests {
             ..Limits::default()
         };
         let started = Instant::now();
-        let e = get(&plain(&limits), &server.url()).err().unwrap();
+        let e = get(&plain(&limits), &server.url("/a.png")).err().unwrap();
         assert!(matches!(e, Error::Timeout), "{e:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -345,7 +339,7 @@ mod tests {
             read_timeout: Duration::from_millis(300),
             ..Limits::default()
         };
-        let mut r = get(&plain(&limits), &server.url()).unwrap();
+        let mut r = get(&plain(&limits), &server.url("/a.png")).unwrap();
         let started = Instant::now();
         let mut buf = Vec::new();
         let e = r.body.read_to_end(&mut buf).unwrap_err();
@@ -354,19 +348,67 @@ mod tests {
     }
 
     #[test]
-    fn the_connect_timeout_is_set() {
+    fn a_dripping_body_hits_the_deadline() {
+        // One byte every 100 ms never trips the 20 s read timeout.
+        let server = Server::start(vec![Box::new(|s: &mut TcpStream| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+            for _ in 0..30 {
+                if s.write_all(b"x").and_then(|()| s.flush()).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        })]);
+        let t = plain(&Limits::default());
+        let started = Instant::now();
+        let mut r = t
+            .get(&Request {
+                url: &server.url("/a.png"),
+                deadline: started + Duration::from_millis(500),
+                if_none_match: None,
+                if_modified_since: None,
+            })
+            .unwrap();
+        let mut buf = Vec::new();
+        let e = r.body.read_to_end(&mut buf).unwrap_err();
+        assert!(matches!(io_error(&e), Error::Timeout), "{e:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_spent_deadline_does_not_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let e = plain(&Limits::default())
+            .get(&Request {
+                url: &format!("http://127.0.0.1:{port}/a.png"),
+                deadline: Instant::now(),
+                if_none_match: None,
+                if_modified_since: None,
+            })
+            .err()
+            .unwrap();
+        assert!(matches!(e, Error::Timeout), "{e:?}");
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
+    }
+
+    #[test]
+    fn the_timeouts_are_set() {
         // A connect that hangs cannot be produced reliably on a test
-        // machine; check that the agent carries the limit instead.
+        // machine; check that the agent carries the limits instead.
         let limits = Limits {
             connect_timeout: Duration::from_millis(1234),
             read_timeout: Duration::from_millis(567),
+            total_timeout: Duration::from_millis(8910),
             ..Limits::default()
         };
         assert_eq!(
             timeouts(&Ureq::new(&limits)),
             (
                 Some(Duration::from_millis(1234)),
-                Some(Duration::from_millis(567))
+                Some(Duration::from_millis(567)),
+                Some(Duration::from_millis(8910)),
             )
         );
     }
@@ -384,26 +426,5 @@ mod tests {
         .err()
         .unwrap();
         assert!(matches!(e, Error::Offline), "{e:?}");
-    }
-
-    #[test]
-    fn content_length_is_reported_but_not_trusted_by_the_reader() {
-        // Chunked, no Content-Length: the body is as long as the server
-        // likes, and only the fetcher's counter stops it.
-        let server = Server::start(vec![Box::new(|s: &mut TcpStream| {
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
-            let chunk = vec![b'x'; 64 * 1024];
-            for _ in 0..4 {
-                let _ = write!(s, "{:x}\r\n", chunk.len());
-                let _ = s.write_all(&chunk);
-                let _ = s.write_all(b"\r\n");
-            }
-            let _ = s.write_all(b"0\r\n\r\n");
-        })]);
-        let mut r = get(&plain(&Limits::default()), &server.url()).unwrap();
-        assert_eq!(r.content_length, None);
-        let mut buf = Vec::new();
-        r.body.read_to_end(&mut buf).unwrap();
-        assert_eq!(buf.len(), 256 * 1024);
     }
 }

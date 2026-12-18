@@ -1,10 +1,19 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{fs, os::unix::fs::PermissionsExt, sync::Barrier, thread, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    sync::Barrier,
+    thread,
+    time::{Duration, Instant},
+};
 
 use super::*;
-use crate::test_support::{Body, Canned, FakeClock, Mock, Seen, Step, image};
+use crate::{
+    test_support::{Body, Canned, FakeClock, Mock, Seen, Server, Step, image},
+    transport::Ureq,
+};
 
 const HOST: &str = "img.example.test";
 const URL: &str = "https://img.example.test/covers/1.png";
@@ -55,7 +64,10 @@ impl Rig {
 
     /// Names other than the index: images and leftovers.
     fn files(&self) -> Vec<String> {
-        self.names().into_iter().filter(|n| n != "index").collect()
+        self.names()
+            .into_iter()
+            .filter(|n| n != "index" && n != "lock")
+            .collect()
     }
 }
 
@@ -360,7 +372,10 @@ fn a_failed_refresh_keeps_the_old_file_and_leaves_no_temporary() {
     rig.mock.push([ok(png(5000))]);
     let img = f.fetch(URL).unwrap();
     assert_eq!(fs::read(&img.path).unwrap(), old);
-    assert_eq!(rig.names(), [cache::key(URL), "index".into()]);
+    assert_eq!(
+        rig.names(),
+        [cache::key(URL), "index".into(), "lock".into()]
+    );
 }
 
 #[test]
@@ -375,18 +390,28 @@ fn stale_temporaries_and_unknown_files_are_swept_on_open() {
     let _f = rig.fetcher();
     assert_eq!(
         rig.names(),
-        [cache::key(URL), "index".into(), "notes.txt".into()]
+        [
+            cache::key(URL),
+            "index".into(),
+            "lock".into(),
+            "notes.txt".into()
+        ]
     );
 }
 
 // --- Corruption ----------------------------------------------------------
 
-fn refetches_after(damage: impl FnOnce(&Path)) {
+/// Damages the file, optionally reopens the cache, and expects a refetch.
+fn refetches_after(reopen: bool, damage: impl FnOnce(&Path)) {
     let bytes = png(2000);
     let rig = Rig::new([ok(bytes.clone()), ok(bytes.clone())]);
-    let f = rig.fetcher();
+    let mut f = rig.fetcher();
     let img = f.fetch(URL).unwrap();
     damage(&img.path);
+    if reopen {
+        drop(f);
+        f = rig.fetcher();
+    }
     let again = f.fetch(URL).unwrap();
     assert_eq!(fs::read(&again.path).unwrap(), bytes);
     assert_eq!(rig.mock.calls(), 2);
@@ -394,15 +419,15 @@ fn refetches_after(damage: impl FnOnce(&Path)) {
 
 #[test]
 fn a_truncated_file_is_refetched() {
-    refetches_after(|p| {
+    refetches_after(false, |p| {
         let b = fs::read(p).unwrap();
         fs::write(p, &b[..b.len() / 2]).unwrap();
     });
 }
 
 #[test]
-fn a_flipped_byte_is_refetched() {
-    refetches_after(|p| {
+fn a_flipped_byte_is_refetched_after_a_restart() {
+    refetches_after(true, |p| {
         let mut b = fs::read(p).unwrap();
         b[1000] ^= 0xFF;
         fs::write(p, &b).unwrap();
@@ -411,7 +436,40 @@ fn a_flipped_byte_is_refetched() {
 
 #[test]
 fn a_missing_file_is_refetched() {
-    refetches_after(|p| fs::remove_file(p).unwrap());
+    refetches_after(false, |p| fs::remove_file(p).unwrap());
+}
+
+#[test]
+fn a_damaged_signature_is_refetched_at_once() {
+    refetches_after(false, |p| {
+        let mut b = fs::read(p).unwrap();
+        b[0] = b'<';
+        fs::write(p, &b).unwrap();
+    });
+}
+
+#[test]
+fn the_hash_is_checked_once_per_session() {
+    // A flipped byte past the signature keeps size and type: within the
+    // session it is not re-hashed on every hit, only after a reopen.
+    let bytes = png(2000);
+    let rig = Rig::new([ok(bytes.clone())]);
+    let f = rig.fetcher();
+    let img = f.fetch(URL).unwrap();
+    let mut b = fs::read(&img.path).unwrap();
+    b[1000] ^= 0xFF;
+    fs::write(&img.path, &b).unwrap();
+    f.fetch(URL).unwrap();
+    assert_eq!(rig.mock.calls(), 1, "re-hashed on a hit");
+    drop(f);
+    rig.mock.push([ok(bytes.clone())]);
+    let f = rig.fetcher();
+    let again = f.fetch(URL).unwrap();
+    assert_eq!(fs::read(&again.path).unwrap(), bytes);
+    assert_eq!(rig.mock.calls(), 2);
+    // Now hashed in this session: the next hit does not read it all again.
+    f.fetch(URL).unwrap();
+    assert_eq!(rig.mock.calls(), 2);
 }
 
 #[test]
@@ -437,8 +495,8 @@ fn a_bad_index_line_drops_only_that_entry() {
     let text: String = text
         .lines()
         .map(|l| {
-            if l.starts_with(&bad) {
-                format!("{bad}\tnot-a-number\n")
+            if l.starts_with(&format!("put\t{bad}")) {
+                format!("put\t{bad}\tnot-a-number\n")
             } else {
                 format!("{l}\n")
             }
@@ -688,22 +746,321 @@ fn two_fetches_of_one_url_download_once() {
 
 #[test]
 fn fetches_of_different_urls_run_side_by_side() {
+    // Each download waits for the other: if fetches of different URLs were
+    // serialised, the first would wait alone and fail.
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let rig = Rig::new((0..2).map(|_| {
-        Canned::ok(png(100))
-            .delayed(Duration::from_millis(400))
-            .into()
+        Canned {
+            meet: Some((count.clone(), 2)),
+            ..Canned::ok(png(100))
+        }
+        .into()
     }));
     let f = rig.fetcher();
-    let started = std::time::Instant::now();
     thread::scope(|s| {
         let a = s.spawn(|| f.fetch(&url(0)));
         let b = s.spawn(|| f.fetch(&url(1)));
         a.join().unwrap().unwrap();
         b.join().unwrap().unwrap();
     });
-    assert!(
-        started.elapsed() < Duration::from_millis(750),
-        "{:?}",
-        started.elapsed()
+}
+
+// --- Total timeout -------------------------------------------------------
+
+fn dripping() -> Step {
+    // One byte every 100 ms: never a read timeout, 3 s in all.
+    Canned {
+        body: Body::Drip {
+            prefix: png(16),
+            every: Duration::from_millis(100),
+            count: 30,
+        },
+        ..Canned::ok(Vec::new()).length(None)
+    }
+    .into()
+}
+
+fn short_total() -> Limits {
+    Limits {
+        total_timeout: Duration::from_millis(300),
+        ..Limits::new([HOST])
+    }
+}
+
+#[test]
+fn the_default_total_timeout_is_a_minute() {
+    assert_eq!(Limits::default().total_timeout, Duration::from_mins(1));
+}
+
+#[test]
+fn a_dripping_body_hits_the_total_timeout() {
+    let rig = Rig::new([dripping()]);
+    let started = Instant::now();
+    let e = rig.fetcher_with(short_total()).fetch(URL).unwrap_err();
+    assert!(matches!(e, Error::Timeout), "{e:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(rig.files().is_empty(), "left behind: {:?}", rig.files());
+}
+
+#[test]
+fn a_dripping_revalidation_serves_the_stale_copy() {
+    let bytes = png(100);
+    let rig = Rig::new([ok(bytes.clone())]);
+    let f = rig.fetcher_with(short_total());
+    f.fetch(URL).unwrap();
+    rig.clock.advance(8 * DAY);
+    rig.mock.push([dripping()]);
+    let started = Instant::now();
+    let img = f.fetch(URL).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(fs::read(&img.path).unwrap(), bytes);
+}
+
+// --- Index robustness ----------------------------------------------------
+
+#[test]
+fn a_non_utf8_index_reads_as_empty() {
+    let rig = Rig::new([ok(png(100)), ok(png(100))]);
+    rig.fetcher().fetch(URL).unwrap();
+    fs::write(rig.cache_dir().join("index"), b"\xff\xfe\x00junk\n").unwrap();
+    let f = rig.fetcher();
+    f.fetch(URL).unwrap();
+    assert_eq!(rig.mock.calls(), 2);
+}
+
+#[test]
+fn a_second_fetcher_on_the_folder_is_refused() {
+    let rig = Rig::new([]);
+    let first = rig.fetcher();
+    let e = Fetcher::with_parts(
+        &rig.cache_dir(),
+        Limits::new([HOST]),
+        Box::new(rig.mock.clone()),
+        Box::new(rig.clock.clone()),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(e, Error::CacheInUse), "{e:?}");
+    drop(first);
+    let _again = rig.fetcher();
+}
+
+#[test]
+fn a_commit_appends_to_the_index_instead_of_rewriting_it() {
+    let rig = Rig::new((0..3).map(|_| ok(png(100))));
+    let f = rig.fetcher();
+    let index = rig.cache_dir().join("index");
+    let inode = fs::metadata(&index).unwrap().ino();
+    for n in 0..3 {
+        f.fetch(&url(n)).unwrap();
+    }
+    assert_eq!(fs::metadata(&index).unwrap().ino(), inode, "rewritten");
+    drop(f);
+    let f = rig.fetcher();
+    for n in 0..3 {
+        f.fetch(&url(n)).unwrap();
+    }
+    assert_eq!(rig.mock.calls(), 3);
+}
+
+#[test]
+fn the_log_is_compacted_and_keeps_its_state() {
+    let rig = Rig::new([ok(png(100))]);
+    let f = rig.fetcher();
+    f.fetch(URL).unwrap();
+    // Every hit at a new second appends a line.
+    for _ in 0..(cache::COMPACT_SLACK * 3) {
+        rig.clock.advance(Duration::from_secs(1));
+        f.fetch(URL).unwrap();
+    }
+    let lines = fs::read_to_string(rig.cache_dir().join("index"))
+        .unwrap()
+        .lines()
+        .count();
+    assert!(lines <= cache::COMPACT_SLACK + 4, "{lines} lines");
+    let accessed = f.entry(URL).unwrap().accessed;
+    drop(f);
+    let f = rig.fetcher();
+    assert_eq!(f.entry(URL).unwrap().accessed, accessed);
+    f.fetch(URL).unwrap();
+    assert_eq!(rig.mock.calls(), 1);
+}
+
+#[test]
+fn a_torn_last_line_is_dropped() {
+    let rig = Rig::new([ok(png(100)), ok(png(100))]);
+    let f = rig.fetcher();
+    f.fetch(URL).unwrap();
+    drop(f);
+    let path = rig.cache_dir().join("index");
+    let text = fs::read_to_string(&path).unwrap();
+    // A crash mid-append: the entry's line lost its newline.
+    fs::write(&path, text.trim_end_matches('\n')).unwrap();
+    rig.fetcher().fetch(URL).unwrap();
+    assert_eq!(rig.mock.calls(), 2);
+}
+
+#[test]
+fn stored_validators_are_checked_when_read_back() {
+    let rig = Rig::new([Canned::ok(png(100)).etag("\"v1\"").into()]);
+    rig.fetcher().fetch(URL).unwrap();
+    let path = rig.cache_dir().join("index");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"v1\"", "\"v\x7f\"");
+    fs::write(&path, text).unwrap();
+    let f = rig.fetcher();
+    assert_eq!(f.entry(URL).unwrap().etag, None);
+}
+
+// --- Disk errors ---------------------------------------------------------
+
+#[test]
+fn a_disk_error_during_revalidation_serves_the_copy() {
+    let bytes = png(100);
+    let rig = Rig::new([ok(bytes.clone())]);
+    let f = rig.fetcher();
+    f.fetch(URL).unwrap();
+    rig.clock.advance(8 * DAY);
+    rig.mock.push([ok(png(200))]);
+    // No temporary file can be created: the download fails on our side.
+    let dir = rig.cache_dir();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let got = f.fetch(URL);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let img = got.unwrap();
+    assert_eq!(fs::read(&img.path).unwrap(), bytes);
+    assert_eq!(rig.mock.calls(), 2);
+    // Not counted as an answer from the server: the next fetch tries again.
+    rig.mock.push([Canned::status(304).into()]);
+    f.fetch(URL).unwrap();
+    assert_eq!(rig.mock.calls(), 3);
+}
+
+// --- Short bodies --------------------------------------------------------
+
+#[test]
+fn a_body_shorter_than_the_sniff_window_is_refused() {
+    let rig = Rig::new([ok(vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00])]);
+    let e = rig.fetcher().fetch(URL).unwrap_err();
+    assert!(matches!(e, Error::UnsupportedType), "{e:?}");
+}
+
+// --- Normalised keys -----------------------------------------------------
+
+#[test]
+fn spelling_variants_share_one_entry() {
+    let rig = Rig::new([ok(png(100))]);
+    let f = rig.fetcher();
+    let a = f.fetch(URL).unwrap();
+    let b = f
+        .fetch("HTTPS://IMG.Example.Test:443/covers/1.png#cover")
+        .unwrap();
+    assert_eq!(a, b);
+    assert_eq!(rig.mock.calls(), 1);
+    assert!(f.remove("https://img.EXAMPLE.test/covers/1.png").unwrap());
+    assert!(!a.path.exists());
+}
+
+// --- End to end on the real transport ------------------------------------
+
+/// A fetcher on the real ureq transport, over plain HTTP to the local
+/// server.
+fn real(rig: &Rig, limits: Limits) -> Fetcher {
+    let transport = Ureq::plain(&limits);
+    Fetcher::with_parts(
+        &rig.cache_dir(),
+        limits,
+        Box::new(transport),
+        Box::new(rig.clock.clone()),
+    )
+    .unwrap()
+    .plain_http()
+}
+
+fn png_reply(bytes: &[u8]) -> crate::test_support::Script {
+    let bytes = bytes.to_vec();
+    Box::new(move |s| {
+        use std::io::Write as _;
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        let _ = s.write_all(&bytes);
+    })
+}
+
+fn stalled_reply() -> crate::test_support::Script {
+    Box::new(|s| {
+        use std::io::Write as _;
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n\x89PNG\r\n\x1a\n");
+        let _ = s.flush();
+        thread::sleep(Duration::from_secs(3));
+    })
+}
+
+#[test]
+fn ureq_a_chunked_body_over_the_cap_is_cut_off() {
+    let server = Server::start(vec![Box::new(|s| {
+        use std::io::Write as _;
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        let mut chunk = png(64 * 1024);
+        for _ in 0..4 {
+            if write!(s, "{:x}\r\n", chunk.len())
+                .and_then(|()| s.write_all(&chunk))
+                .and_then(|()| s.write_all(b"\r\n"))
+                .is_err()
+            {
+                return;
+            }
+            chunk.fill(0);
+        }
+        let _ = s.write_all(b"0\r\n\r\n");
+    })]);
+    let rig = Rig::new([]);
+    let f = real(
+        &rig,
+        Limits {
+            max_body: 100 * 1024,
+            ..Limits::new(["127.0.0.1"])
+        },
     );
+    let e = f.fetch(&server.url("/a.png")).unwrap_err();
+    assert!(
+        matches!(e, Error::TooLarge { limit } if limit == 100 * 1024),
+        "{e:?}"
+    );
+    assert!(rig.files().is_empty(), "left behind: {:?}", rig.files());
+}
+
+#[test]
+fn ureq_a_stalled_body_times_out_then_the_stale_copy_is_served() {
+    let bytes = png(500);
+    let server = Server::start(vec![png_reply(&bytes), stalled_reply(), stalled_reply()]);
+    let rig = Rig::new([]);
+    // The read timeout alone would wait 20 s; the total one ends it.
+    let f = real(
+        &rig,
+        Limits {
+            total_timeout: Duration::from_millis(500),
+            ..Limits::new(["127.0.0.1"])
+        },
+    );
+    let url = server.url("/a.png");
+    f.fetch(&url).unwrap();
+
+    let started = Instant::now();
+    let e = f.fetch(&server.url("/b.png")).unwrap_err();
+    assert!(matches!(e, Error::Timeout), "{e:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    rig.clock.advance(8 * DAY);
+    let started = Instant::now();
+    let img = f.fetch(&url).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(fs::read(&img.path).unwrap(), bytes);
+    let heads = server.heads();
+    assert_eq!(heads.len(), 3);
+    assert!(heads[2].contains("if-none-match: \"v1\""), "{}", heads[2]);
 }

@@ -9,7 +9,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -51,12 +51,15 @@ impl Clock for SystemClock {
 /// Downloads and caches images. Share it between worker threads with an
 /// [`Arc`]: every method takes `&self`.
 ///
-/// One `Fetcher` per cache folder, and one process at a time: the index
-/// is kept in memory and written back as it changes.
+/// One `Fetcher` per cache folder at a time, enforced with a lock file:
+/// the index is kept in memory and appended to as it changes, so a second
+/// one, in this process or another, gets [`Error::CacheInUse`].
 pub struct Fetcher {
     limits: Limits,
     transport: Box<dyn Transport>,
     clock: Box<dyn Clock>,
+    /// `https`, except in tests against the plain local server.
+    scheme: &'static str,
     cache: Mutex<Cache>,
     /// One lock per URL being fetched, so a second caller waits for the
     /// first and then reads its result from the cache.
@@ -87,6 +90,7 @@ impl Fetcher {
     ///
     /// # Errors
     ///
+    /// [`Error::CacheInUse`] if another `Fetcher` holds the folder, and
     /// [`Error::Io`] if the folder or its index cannot be read or written.
     pub fn new(cache_dir: &Path, limits: Limits) -> Result<Self> {
         let transport = Ureq::new(&limits);
@@ -109,8 +113,16 @@ impl Fetcher {
             limits,
             transport,
             clock,
+            scheme: url::HTTPS,
             inflight: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Accepts plain `http` URLs, for tests against the local server.
+    #[cfg(test)]
+    pub(crate) fn plain_http(mut self) -> Self {
+        self.scheme = "http";
+        self
     }
 
     /// Returns a cached copy of the image at `url`, downloading it if it is
@@ -132,8 +144,8 @@ impl Fetcher {
     ///   nothing is cached;
     /// - [`Error::Io`]: the cache folder failed.
     pub fn fetch(&self, url: &str) -> Result<CachedImage> {
-        let target = url::check(url, &self.limits.allowed_hosts)?;
-        let key = cache::key(url);
+        let target = url::check(url, &self.limits.allowed_hosts, self.scheme)?;
+        let key = cache::key(&target.url);
         let claim = self.claim(&key);
         let _turn = claim.slot.lock().unwrap_or_else(PoisonError::into_inner);
         self.fetch_claimed(&target, &key)
@@ -162,9 +174,9 @@ impl Fetcher {
                 Ok(image)
             }
             Ok(Downloaded::Fresh(r)) => self.store(key, r, now),
-            Err(Error::Io(e)) => Err(Error::Io(e)),
-            Err(e) if e.is_network() => {
-                // Try again next time; serve what we have now.
+            Err(e) if e.is_network() || matches!(e, Error::Io(_)) => {
+                // Our side failed, not the copy: try again next time and
+                // serve what we have now.
                 self.cache().touch(key, now)?;
                 Ok(image)
             }
@@ -194,7 +206,7 @@ impl Fetcher {
     ///
     /// [`Error::Io`] if the file or the index cannot be written.
     pub fn remove(&self, url: &str) -> Result<bool> {
-        let key = cache::key(url);
+        let key = cache::key(&url::normalise(url, self.scheme));
         let claim = self.claim(&key);
         let _turn = claim.slot.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(self.cache().remove(&key)?)
@@ -205,28 +217,33 @@ impl Fetcher {
         self.cache().total_bytes()
     }
 
-    /// Writes access times that are still in memory. They are also written
-    /// on drop, by [`Self::prune`], and with any other change.
+    /// Forces the index to disk. Changes are written as they happen but not
+    /// synced, so a power cut can lose the last few; call this on exit.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] if the index cannot be written.
+    /// [`Error::Io`] if the index cannot be synced.
     pub fn flush(&self) -> Result<()> {
         Ok(self.cache().flush()?)
     }
 
     /// The entry for `key` if its file is intact; a damaged one is removed.
-    /// The caller holds the URL's claim, so no download can replace the
-    /// file meanwhile; a concurrent prune only makes it missing.
+    /// Size and type are checked on every hit, the content hash on the
+    /// first hit after open. The caller holds the URL's claim, so no
+    /// download can replace the file meanwhile; a concurrent prune only
+    /// makes it missing.
     fn verified(&self, key: &str) -> Result<Option<Entry>> {
-        let (entry, path) = {
+        let (entry, full, path) = {
             let cache = self.cache();
-            let Some(entry) = cache.get(key) else {
+            let Some((entry, full)) = cache.get(key) else {
                 return Ok(None);
             };
-            (entry, cache.path(key))
+            (entry, full, cache.path(key))
         };
-        if cache::check_file(&path, &entry)? {
+        if cache::check_file(&path, &entry, full)? {
+            if full {
+                self.cache().hashed(key);
+            }
             Ok(Some(entry))
         } else {
             self.cache().remove(key)?;
@@ -260,13 +277,16 @@ impl Fetcher {
         }
     }
 
-    /// GETs `origin`, following redirects on the same host.
+    /// GETs `origin`, following redirects on the same host, all within
+    /// [`Limits::total_timeout`].
     fn download(&self, origin: &Target, entry: Option<&Entry>) -> Result<Downloaded> {
+        let deadline = Instant::now() + self.limits.total_timeout;
         let mut current = origin.clone();
         let mut redirects = 0;
         loop {
             let resp = self.transport.get(&Request {
                 url: &current.url,
+                deadline,
                 if_none_match: entry.and_then(|e| e.etag.as_deref()),
                 if_modified_since: entry.and_then(|e| e.last_modified.as_deref()),
             })?;
@@ -277,7 +297,13 @@ impl Fetcher {
                     }
                     redirects += 1;
                     let location = resp.location.ok_or(Error::BadRedirect)?;
-                    current = url::follow(&location, &current, origin, &self.limits.allowed_hosts)?;
+                    current = url::follow(
+                        &location,
+                        &current,
+                        origin,
+                        &self.limits.allowed_hosts,
+                        self.scheme,
+                    )?;
                 }
                 304 if entry.is_some() => {
                     return Ok(Downloaded::NotModified {
@@ -285,14 +311,15 @@ impl Fetcher {
                         last_modified: resp.last_modified,
                     });
                 }
-                200 => return self.receive(resp).map(Downloaded::Fresh),
+                200 => return self.receive(resp, deadline).map(Downloaded::Fresh),
                 status => return Err(Error::Status(status)),
             }
         }
     }
 
-    /// Streams a 200 body into a temporary file within the limits.
-    fn receive(&self, mut resp: Response) -> Result<Received> {
+    /// Streams a 200 body into a temporary file within the limits, and
+    /// syncs it, before the cache lock is taken to commit it.
+    fn receive(&self, mut resp: Response, deadline: Instant) -> Result<Received> {
         let max = self.limits.max_body;
         // A declared length over the cap is refused at once; a smaller one
         // is not believed, the counter below decides.
@@ -316,13 +343,23 @@ impl Fetcher {
             if sink.head().len() >= SNIFF_LEN && sink.media().is_none() {
                 return Err(Error::UnsupportedType);
             }
+            // The transport enforces the deadline too; this catches a
+            // transport that does not.
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
         }
         if resp.content_length.is_some_and(|n| n != sink.len) {
             return Err(Error::LengthMismatch);
         }
+        // No real image is shorter than the sniff window.
+        if sink.head().len() < SNIFF_LEN {
+            return Err(Error::UnsupportedType);
+        }
         let media = sink.media().ok_or(Error::UnsupportedType)?;
         let size = sink.len;
         let (tmp, sha256) = sink.finish();
+        tmp.sync()?;
         Ok(Received {
             tmp,
             sha256,
@@ -356,7 +393,8 @@ impl Fetcher {
 
     #[cfg(test)]
     pub(crate) fn entry(&self, url: &str) -> Option<Entry> {
-        self.cache().get(&cache::key(url))
+        self.cache()
+            .entry(&cache::key(&url::normalise(url, self.scheme)))
     }
 }
 

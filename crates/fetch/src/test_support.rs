@@ -6,10 +6,11 @@
 
 use std::{
     collections::VecDeque,
-    io::{self, Read},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -63,6 +64,9 @@ pub(crate) struct Canned {
     pub content_length: Option<u64>,
     pub body: Body,
     pub delay: Duration,
+    /// Waits (up to 5 s) until this many calls share the counter, then
+    /// answers; fails with a timeout if they never meet.
+    pub meet: Option<(Arc<AtomicUsize>, usize)>,
 }
 
 pub(crate) enum Body {
@@ -74,6 +78,12 @@ pub(crate) enum Body {
     },
     /// Panics if read: for limits that must act before the body.
     Untouchable,
+    /// `prefix`, then one byte every `every`, `count` times.
+    Drip {
+        prefix: Vec<u8>,
+        every: Duration,
+        count: usize,
+    },
 }
 
 impl Canned {
@@ -86,6 +96,7 @@ impl Canned {
             content_length: Some(bytes.len() as u64),
             body: Body::Bytes(bytes),
             delay: Duration::ZERO,
+            meet: None,
         }
     }
 
@@ -185,12 +196,27 @@ impl Transport for Mock {
             Step::Fail(f) => return Err(f()),
         };
         thread::sleep(c.delay);
+        if let Some((count, n)) = &c.meet {
+            count.fetch_add(1, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            while count.load(Ordering::SeqCst) < *n {
+                if started.elapsed() > Duration::from_secs(5) {
+                    return Err(Error::Timeout);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let body: Box<dyn Read + Send> = match c.body {
             Body::Bytes(b) => Box::new(io::Cursor::new(b)),
             Body::Endless { prefix, len } => {
                 Box::new(io::Cursor::new(prefix).chain(io::repeat(0).take(len)))
             }
             Body::Untouchable => Box::new(Untouchable),
+            Body::Drip {
+                prefix,
+                every,
+                count,
+            } => Box::new(io::Cursor::new(prefix).chain(Drip { every, count })),
         };
         Ok(Response {
             status: c.status,
@@ -200,6 +226,23 @@ impl Transport for Mock {
             content_length: c.content_length,
             body,
         })
+    }
+}
+
+struct Drip {
+    every: Duration,
+    count: usize,
+}
+
+impl Read for Drip {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.count == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        thread::sleep(self.every);
+        self.count -= 1;
+        buf[0] = 0;
+        Ok(1)
     }
 }
 
@@ -228,5 +271,73 @@ impl FakeClock {
 impl Clock for FakeClock {
     fn now(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// One scripted connection of [`Server`]: what to write after reading the
+/// request head.
+pub(crate) type Script = Box<dyn FnOnce(&mut TcpStream) + Send>;
+
+/// A script that writes `raw` and closes.
+pub(crate) fn reply(raw: impl Into<String>) -> Script {
+    let raw = raw.into();
+    Box::new(move |s| {
+        let _ = s.write_all(raw.as_bytes());
+    })
+}
+
+/// A plain HTTP/1.1 server on 127.0.0.1 that runs the next script for each
+/// connection, on its own thread, and records each request head, in lower
+/// case. A connection
+/// with no script left is closed.
+pub(crate) struct Server {
+    port: u16,
+    scripts: Arc<Mutex<VecDeque<Script>>>,
+    heads: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    pub fn start(scripts: Vec<Script>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Self {
+            port,
+            scripts: Arc::new(Mutex::new(scripts.into())),
+            heads: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (queue, recorded) = (server.scripts.clone(), server.heads.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line.to_ascii_lowercase());
+                }
+                recorded.lock().unwrap().push(head);
+                let next = queue.lock().unwrap().pop_front();
+                if let Some(script) = next {
+                    // A stalling script must not hold up the next client.
+                    thread::spawn(move || script(&mut stream));
+                }
+            }
+        });
+        server
+    }
+
+    pub fn push(&self, scripts: Vec<Script>) {
+        self.scripts.lock().unwrap().extend(scripts);
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    pub fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
     }
 }

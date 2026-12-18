@@ -45,12 +45,17 @@ pub enum Error {
     /// The server could not be reached and nothing is cached.
     #[error("offline, and the image is not cached")]
     Offline,
-    /// The server stopped answering for longer than the read timeout.
+    /// The server stopped answering for longer than the read timeout, or
+    /// the whole fetch took longer than the total timeout.
     #[error("the image server timed out")]
     Timeout,
     /// Another transport failure (TLS, protocol).
     #[error("image transport error: {0}")]
     Transport(String),
+    /// Another [`crate::Fetcher`], in this process or another, already uses
+    /// the cache folder.
+    #[error("the image cache folder is already in use")]
+    CacheInUse,
     /// The disk cache could not be read or written.
     #[error("image cache: {0}")]
     Io(#[from] io::Error),

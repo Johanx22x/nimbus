@@ -10,7 +10,7 @@
 //!
 //! - HTTPS only, to hosts on the caller's allowlist ([`Limits::allowed_hosts`]);
 //! - at most [`MAX_REDIRECTS`] redirects, all on the starting host;
-//! - connect and read timeouts;
+//! - connect, read and total timeouts;
 //! - a body cap enforced while streaming, whatever `Content-Length` says;
 //! - the type decided from the first bytes (JPEG, PNG, WebP, GIF only),
 //!   never from `Content-Type`;
@@ -27,8 +27,12 @@
 //! ```no_run
 //! use fetch::{Fetcher, Limits};
 //!
+//! use std::path::PathBuf;
+//!
+//! // The app resolves `$XDG_CACHE_HOME` (or `~/.cache`) with `directories`.
+//! let cache_home = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap();
 //! let limits = Limits::new(["img.example.test"]);
-//! let fetcher = Fetcher::new("/tmp/teno-images".as_ref(), limits)?;
+//! let fetcher = Fetcher::new(&cache_home.join("teno/images"), limits)?;
 //! let image = fetcher.fetch("https://img.example.test/cover/1.png")?;
 //! println!("{} at {}", image.media_type.mime(), image.path.display());
 //! # Ok::<(), fetch::Error>(())
@@ -60,6 +64,8 @@ pub const DEFAULT_CACHE_BUDGET: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The default [`Limits::read_timeout`].
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// The default [`Limits::total_timeout`].
+pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_mins(1);
 /// The default [`Limits::revalidate_after`]: one week.
 pub const DEFAULT_REVALIDATE_AFTER: Duration = Duration::from_hours(7 * 24);
 
@@ -75,6 +81,9 @@ pub struct Limits {
     pub connect_timeout: Duration,
     /// The longest wait for any single read (or write) on the connection.
     pub read_timeout: Duration,
+    /// The whole fetch, redirects and body included. Bounds how long a
+    /// slow server can hold a worker and the URL's lock.
+    pub total_timeout: Duration,
     /// How long a cached copy is served before it is checked with the
     /// server again.
     pub revalidate_after: Duration,
@@ -104,6 +113,7 @@ impl Default for Limits {
             max_body: DEFAULT_MAX_BODY,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
+            total_timeout: DEFAULT_TOTAL_TIMEOUT,
             revalidate_after: DEFAULT_REVALIDATE_AFTER,
             cache_budget: DEFAULT_CACHE_BUDGET,
         }

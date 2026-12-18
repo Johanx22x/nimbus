@@ -1,48 +1,58 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The disk side: one file per image, named by the SHA-256 of its URL, and
-//! an index with each file's size, content hash, type, last access and
-//! validators.
+//! The disk side: one file per image, named by the SHA-256 of its
+//! normalised URL, and an index with each file's size, content hash, type,
+//! last access and validators.
 //!
-//! - Files are written to a temporary name and renamed into place, so a
-//!   reader never sees half a file; the index is replaced the same way.
+//! - Files are written to a temporary name, flushed and renamed into
+//!   place, so a reader never sees half a file.
+//! - The index is an append-only log: each change adds one line, without
+//!   an fsync, and the log is compacted (rewritten through a temporary
+//!   file) on open and when it grows past twice the live entries. A line
+//!   torn by a crash is dropped on the next open, and the file it described
+//!   is swept.
 //! - Files are 0600 and the directory 0700.
-//! - A file whose size, hash or first bytes do not match the index is
-//!   treated as missing.
-//! - On open, files the index does not know (left by a crash between the
-//!   rename and the index write) and stale temporary files are deleted.
-//!   Only names this module creates are touched.
+//! - A file whose size or first bytes do not match the index is treated as
+//!   missing; the content hash is checked too on the first hit after open.
+//! - On open, files the index does not know and stale temporary files are
+//!   deleted. Only names this module creates are touched.
+//! - A `lock` file, held with `flock` for the cache's lifetime, keeps a
+//!   second cache off the same folder.
 //! - No URL is ever written to disk.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
 };
 
 use sha2::{Digest, Sha256};
 
-use crate::sniff::{MediaType, SNIFF_LEN, sniff};
+use crate::{
+    error::Error,
+    sniff::{MediaType, SNIFF_LEN, sniff},
+};
 
 const INDEX: &str = "index";
-const INDEX_HEADER: &str = "teno-image-index 1";
+const LOCK: &str = "lock";
+const INDEX_HEADER: &str = "teno-image-index 2";
 const TMP_PREFIX: &str = ".tmp-";
 /// Validators longer than this are not stored.
 const MAX_VALIDATOR: usize = 256;
-/// How long access times may sit in memory before they are written.
-const TOUCH_FLUSH: Duration = Duration::from_secs(60);
+/// The log is compacted once it has this many lines more than twice the
+/// live entries.
+pub(crate) const COMPACT_SLACK: usize = 256;
 
-/// A cache key: the hex SHA-256 of the URL.
+/// A cache key: the hex SHA-256 of the normalised URL.
 pub(crate) type Key = String;
 
-pub(crate) fn key(url: &str) -> Key {
-    hex(&Sha256::digest(url.as_bytes()))
+pub(crate) fn key(normalised_url: &str) -> Key {
+    hex(&Sha256::digest(normalised_url.as_bytes()))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -81,59 +91,57 @@ pub(crate) fn validator(v: Option<String>) -> Option<String> {
 pub(crate) struct Cache {
     dir: PathBuf,
     entries: HashMap<Key, Entry>,
-    dirty: bool,
-    flushed_at: Instant,
+    /// The index, opened for appending.
+    log: File,
+    /// Lines in the log, header excluded.
+    log_lines: usize,
+    /// Entries whose content hash was checked (or written) in this session.
+    hashed: HashSet<Key>,
+    /// Held for the cache's lifetime; the `flock` goes with it.
+    _lock: File,
 }
 
 impl Cache {
     /// Opens or creates the cache under `dir`.
-    pub fn open(dir: &Path) -> io::Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CacheInUse`] if another cache holds the folder, and
+    /// [`Error::Io`] if it cannot be read or written.
+    pub fn open(dir: &Path) -> Result<Self, Error> {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         // The folder may predate us with looser permissions.
         let meta = fs::metadata(dir)?;
         if meta.permissions().mode() & 0o777 != 0o700 {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
-        let entries = match fs::read_to_string(dir.join(INDEX)) {
-            Ok(text) => parse_index(&text),
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join(LOCK))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::CacheInUse),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut entries = match fs::read(dir.join(INDEX)) {
+            Ok(bytes) => replay(&bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
-        let mut cache = Self {
+        sweep(dir, &mut entries)?;
+        let log = write_log(dir, &entries)?;
+        Ok(Self {
             dir: dir.to_owned(),
+            log_lines: entries.len(),
             entries,
-            dirty: false,
-            flushed_at: Instant::now(),
-        };
-        cache.sweep()?;
-        Ok(cache)
-    }
-
-    /// Drops index entries without a file, and files without an entry.
-    fn sweep(&mut self) -> io::Result<()> {
-        let mut on_disk = HashMap::new();
-        for item in fs::read_dir(&self.dir)? {
-            let item = item?;
-            let name = item.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.starts_with(TMP_PREFIX) {
-                let _ = fs::remove_file(item.path());
-            } else if is_key(name) {
-                on_disk.insert(name.to_owned(), item.metadata()?.len());
-            }
-        }
-        let before = self.entries.len();
-        self.entries
-            .retain(|k, e| on_disk.get(k).is_some_and(|len| *len == e.size));
-        for k in on_disk.keys() {
-            if !self.entries.contains_key(k) {
-                let _ = fs::remove_file(self.dir.join(k));
-            }
-        }
-        if self.entries.len() != before {
-            self.persist()?;
-        }
-        Ok(())
+            log,
+            hashed: HashSet::new(),
+            _lock: lock,
+        })
     }
 
     pub fn dir(&self) -> PathBuf {
@@ -148,32 +156,35 @@ impl Cache {
         self.entries.values().map(|e| e.size).sum()
     }
 
-    /// The entry for `key`, unchecked: see [`check_file`].
-    pub fn get(&self, key: &str) -> Option<Entry> {
-        self.entries.get(key).cloned()
+    /// The entry for `key`, unchecked, and whether its hash still needs a
+    /// check in this session: see [`check_file`].
+    pub fn get(&self, key: &str) -> Option<(Entry, bool)> {
+        self.entries
+            .get(key)
+            .map(|e| (e.clone(), !self.hashed.contains(key)))
     }
 
-    /// Records an access, written later (see [`Self::maybe_flush`]).
+    /// Records that `key`'s file passed a full check.
+    pub fn hashed(&mut self, key: &str) {
+        if self.entries.contains_key(key) {
+            self.hashed.insert(key.to_owned());
+        }
+    }
+
+    /// Records an access.
     pub fn touch(&mut self, key: &str, now: u64) -> io::Result<()> {
-        if let Some(e) = self.entries.get_mut(key)
-            && e.accessed != now
-        {
-            e.accessed = now;
-            self.dirty = true;
+        match self.entries.get_mut(key) {
+            Some(e) if e.accessed != now => {
+                e.accessed = now;
+                self.append(&format!("touch\t{key}\t{now}\n"))
+            }
+            _ => Ok(()),
         }
-        self.maybe_flush()
     }
 
-    fn maybe_flush(&mut self) -> io::Result<()> {
-        if self.dirty && self.flushed_at.elapsed() >= TOUCH_FLUSH {
-            self.persist()?;
-        }
-        Ok(())
-    }
-
-    /// Writes pending access times.
+    /// Forces the log to disk.
     pub fn flush(&mut self) -> io::Result<()> {
-        if self.dirty { self.persist() } else { Ok(()) }
+        self.log.sync_data()
     }
 
     /// Marks `key` as checked with the server at `now`, keeping or
@@ -185,36 +196,41 @@ impl Cache {
         etag: Option<String>,
         last_modified: Option<String>,
     ) -> io::Result<()> {
-        if let Some(e) = self.entries.get_mut(key) {
-            e.validated = now;
-            e.accessed = now;
-            if let Some(v) = validator(etag) {
-                e.etag = Some(v);
-            }
-            if let Some(v) = validator(last_modified) {
-                e.last_modified = Some(v);
-            }
+        let Some(e) = self.entries.get_mut(key) else {
+            return Ok(());
+        };
+        e.validated = now;
+        e.accessed = now;
+        if let Some(v) = validator(etag) {
+            e.etag = Some(v);
         }
-        self.persist()
+        if let Some(v) = validator(last_modified) {
+            e.last_modified = Some(v);
+        }
+        let line = put_line(key, e);
+        self.append(&line)
     }
 
-    /// Moves a finished temporary file into place for `key`.
+    /// Moves a finished, synced temporary file into place for `key`.
     pub fn commit(&mut self, key: &str, tmp: TempFile, entry: Entry) -> io::Result<()> {
-        tmp.persist(&self.path(key))?;
+        tmp.rename(&self.path(key))?;
+        let line = put_line(key, &entry);
         self.entries.insert(key.to_owned(), entry);
-        self.persist()
+        self.hashed.insert(key.to_owned());
+        self.append(&line)
     }
 
     /// Removes `key`'s entry and file. Returns whether it was cached.
     pub fn remove(&mut self, key: &str) -> io::Result<bool> {
         let had = self.entries.remove(key).is_some();
+        self.hashed.remove(key);
         match fs::remove_file(self.path(key)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
         if had {
-            self.persist()?;
+            self.append(&format!("del\t{key}\n"))?;
         }
         Ok(had)
     }
@@ -223,9 +239,6 @@ impl Cache {
     /// most `max_bytes`, sparing `keep`. Returns the bytes freed.
     pub fn prune(&mut self, max_bytes: u64, keep: Option<&str>) -> io::Result<u64> {
         let mut total = self.total_bytes();
-        if total <= max_bytes {
-            return self.flush().map(|()| 0);
-        }
         let mut order: Vec<(u64, Key)> = self
             .entries
             .iter()
@@ -238,94 +251,151 @@ impl Cache {
             if total <= max_bytes {
                 break;
             }
-            if let Some(e) = self.entries.remove(&k) {
-                match fs::remove_file(self.path(&k)) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        self.entries.insert(k, e);
-                        self.persist()?;
-                        return Err(err);
-                    }
-                }
-                total -= e.size;
-                freed += e.size;
-            }
+            let size = self.entries[&k].size;
+            self.remove(&k)?;
+            total -= size;
+            freed += size;
         }
-        self.persist()?;
         Ok(freed)
     }
 
-    /// Replaces the index file atomically.
-    fn persist(&mut self) -> io::Result<()> {
-        let mut text = String::from(INDEX_HEADER);
-        text.push('\n');
-        let mut keys: Vec<_> = self.entries.keys().collect();
-        keys.sort();
-        for k in keys {
-            let e = &self.entries[k];
-            let _ = writeln!(
-                text,
-                "{k}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                e.size,
-                e.sha256,
-                e.media.mime(),
-                e.accessed,
-                e.validated,
-                e.etag.as_deref().unwrap_or(""),
-                e.last_modified.as_deref().unwrap_or(""),
-            );
+    /// Adds one line to the log, compacting it when it has grown.
+    fn append(&mut self, line: &str) -> io::Result<()> {
+        // One write on an O_APPEND file: a crash tears at most this line.
+        self.log.write_all(line.as_bytes())?;
+        self.log_lines += 1;
+        if self.log_lines > 2 * self.entries.len() + COMPACT_SLACK {
+            self.compact()?;
         }
-        let mut tmp = TempFile::new(&self.dir)?;
-        tmp.file.write_all(text.as_bytes())?;
-        tmp.persist(&self.dir.join(INDEX))?;
-        self.dirty = false;
-        self.flushed_at = Instant::now();
         Ok(())
     }
-}
 
-impl Drop for Cache {
-    fn drop(&mut self) {
-        let _ = self.flush();
+    /// Rewrites the log with one line per live entry.
+    fn compact(&mut self) -> io::Result<()> {
+        self.log = write_log(&self.dir, &self.entries)?;
+        self.log_lines = self.entries.len();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn entry(&self, key: &str) -> Option<Entry> {
+        self.entries.get(key).cloned()
     }
 }
 
-/// Lines that do not parse are dropped: their files are then swept.
-fn parse_index(text: &str) -> HashMap<Key, Entry> {
-    let mut lines = text.lines();
-    if lines.next() != Some(INDEX_HEADER) {
-        return HashMap::new();
+/// Drops index entries without a file, and files without an entry.
+fn sweep(dir: &Path, entries: &mut HashMap<Key, Entry>) -> io::Result<()> {
+    let mut on_disk = HashMap::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(TMP_PREFIX) {
+            let _ = fs::remove_file(item.path());
+        } else if is_key(name) {
+            on_disk.insert(name.to_owned(), item.metadata()?.len());
+        }
     }
-    lines
-        .filter_map(|line| {
-            let f: Vec<&str> = line.split('\t').collect();
-            let [k, size, sha, media, accessed, validated, etag, lm] = f[..] else {
-                return None;
-            };
-            if !is_key(k) || !is_key(sha) {
-                return None;
+    entries.retain(|k, e| on_disk.get(k).is_some_and(|len| *len == e.size));
+    for k in on_disk.keys() {
+        if !entries.contains_key(k) {
+            let _ = fs::remove_file(dir.join(k));
+        }
+    }
+    Ok(())
+}
+
+/// Writes a compact log atomically and opens it for appending.
+fn write_log(dir: &Path, entries: &HashMap<Key, Entry>) -> io::Result<File> {
+    let mut text = String::from(INDEX_HEADER);
+    text.push('\n');
+    let mut keys: Vec<_> = entries.keys().collect();
+    keys.sort();
+    for k in keys {
+        text.push_str(&put_line(k, &entries[k]));
+    }
+    let path = dir.join(INDEX);
+    let mut tmp = TempFile::new(dir)?;
+    tmp.file.write_all(text.as_bytes())?;
+    tmp.sync()?;
+    tmp.rename(&path)?;
+    OpenOptions::new().append(true).open(&path)
+}
+
+fn put_line(k: &str, e: &Entry) -> String {
+    format!(
+        "put\t{k}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        e.size,
+        e.sha256,
+        e.media.mime(),
+        e.accessed,
+        e.validated,
+        e.etag.as_deref().unwrap_or(""),
+        e.last_modified.as_deref().unwrap_or(""),
+    )
+}
+
+/// Replays the log. A file that is not a log (wrong header, not UTF-8)
+/// reads as empty; a line that does not parse, or the unterminated last
+/// line a crash can leave, is skipped. Skipped entries' files are then
+/// swept.
+fn replay(bytes: &[u8]) -> HashMap<Key, Entry> {
+    let mut entries = HashMap::new();
+    let mut lines = bytes.split_inclusive(|b| *b == b'\n');
+    let header = format!("{INDEX_HEADER}\n");
+    if lines.next() != Some(header.as_bytes()) {
+        return entries;
+    }
+    for line in lines {
+        let Some(line) = line.strip_suffix(b"\n") else {
+            continue;
+        };
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let f: Vec<&str> = line.split('\t').collect();
+        match f[..] {
+            ["put", k, ..] => {
+                if let Some(e) = parse_put(&f[2..]).filter(|_| is_key(k)) {
+                    entries.insert(k.to_owned(), e);
+                }
             }
-            let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
-            Some((
-                k.to_owned(),
-                Entry {
-                    size: size.parse().ok()?,
-                    sha256: sha.to_owned(),
-                    media: MediaType::from_mime(media)?,
-                    accessed: accessed.parse().ok()?,
-                    validated: validated.parse().ok()?,
-                    etag: opt(etag),
-                    last_modified: opt(lm),
-                },
-            ))
-        })
-        .collect()
+            ["del", k] => {
+                entries.remove(k);
+            }
+            ["touch", k, t] => {
+                if let (Some(e), Ok(t)) = (entries.get_mut(k), t.parse()) {
+                    e.accessed = t;
+                }
+            }
+            _ => {}
+        }
+    }
+    entries
 }
 
-/// Whether the file matches its entry: size, then type, then hash. Reads
-/// the whole file, so it runs without the cache lock.
-pub(crate) fn check_file(path: &Path, entry: &Entry) -> io::Result<bool> {
+fn parse_put(f: &[&str]) -> Option<Entry> {
+    let [size, sha, media, accessed, validated, etag, lm] = f[..] else {
+        return None;
+    };
+    if !is_key(sha) {
+        return None;
+    }
+    Some(Entry {
+        size: size.parse().ok()?,
+        sha256: sha.to_owned(),
+        media: MediaType::from_mime(media)?,
+        accessed: accessed.parse().ok()?,
+        validated: validated.parse().ok()?,
+        etag: validator(Some(etag.to_owned())),
+        last_modified: validator(Some(lm.to_owned())),
+    })
+}
+
+/// Whether the file matches its entry: its size and first bytes always,
+/// and its content hash when `full`. A full check reads the whole file, so
+/// it runs without the cache lock.
+pub(crate) fn check_file(path: &Path, entry: &Entry, full: bool) -> io::Result<bool> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -334,25 +404,28 @@ pub(crate) fn check_file(path: &Path, entry: &Entry) -> io::Result<bool> {
     if file.metadata()?.len() != entry.size {
         return Ok(false);
     }
+    let mut head = [0; SNIFF_LEN];
+    if file.read_exact(&mut head).is_err() || sniff(&head) != Some(entry.media) {
+        return Ok(false);
+    }
+    if !full {
+        return Ok(true);
+    }
     let mut hasher = Sha256::new();
-    let mut head = Vec::with_capacity(SNIFF_LEN);
+    hasher.update(head);
     let mut buf = vec![0; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        if head.len() < SNIFF_LEN {
-            let take = (SNIFF_LEN - head.len()).min(n);
-            head.extend_from_slice(&buf[..take]);
-        }
         hasher.update(&buf[..n]);
     }
-    Ok(sniff(&head) == Some(entry.media) && hex(&hasher.finalize()) == entry.sha256)
+    Ok(hex(&hasher.finalize()) == entry.sha256)
 }
 
 /// A file being written under a temporary name in the cache folder. It is
-/// deleted on drop unless [`TempFile::persist`] moved it into place.
+/// deleted on drop unless [`TempFile::rename`] moved it into place.
 pub(crate) struct TempFile {
     pub file: File,
     path: PathBuf,
@@ -384,9 +457,13 @@ impl TempFile {
         }
     }
 
-    /// Flushes to disk and renames over `to`.
-    fn persist(mut self, to: &Path) -> io::Result<()> {
-        self.file.sync_all()?;
+    /// Flushes the contents to disk. Done before the cache lock is taken.
+    pub fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
+    /// Renames over `to`.
+    fn rename(mut self, to: &Path) -> io::Result<()> {
         fs::rename(&self.path, to)?;
         self.done = true;
         Ok(())
