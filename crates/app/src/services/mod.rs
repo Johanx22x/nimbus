@@ -78,6 +78,17 @@ pub enum Changed {
     Upstream,
 }
 
+/// Points Home, the palette and the Schedule at the tracker's catalogue.
+fn set_sources(catalog: &Arc<Catalog>, cx: &mut App) {
+    cx.set_global(upstream::Upstream {
+        airing: Arc::new(CatalogAiring(Arc::clone(catalog))),
+        search: Arc::new(tracker_search::TrackerSearch::new(Arc::clone(catalog))),
+    });
+    cx.set_global(upstream::Schedules(Arc::new(airing::CatalogSchedule(
+        Arc::clone(catalog),
+    ))));
+}
+
 /// Progress handed to background writes and not yet written, by write.
 type InFlight = Arc<Mutex<BTreeMap<u64, (ChapterId, ChapterProgress)>>>;
 
@@ -171,10 +182,7 @@ impl Services {
         let debounce = config.debounce;
         let (mut this, worker) = Self::prepare(config, catalog::thread_runner(), cx);
         if let Some(catalog) = &this.catalog {
-            cx.set_global(upstream::Upstream {
-                airing: Arc::new(CatalogAiring(Arc::clone(catalog))),
-                search: Arc::new(tracker_search::TrackerSearch::new(Arc::clone(catalog))),
-            });
+            set_sources(catalog, cx);
         }
         if let Some((engine, commands, events)) = worker
             && let Err(e) = worker::spawn_sync(engine, commands, events, debounce)
@@ -745,6 +753,31 @@ mod tests {
             ),
             "{writes:?}"
         );
+    }
+
+    #[gpui::test]
+    fn the_schedule_reads_the_catalogue_once_there_is_one(cx: &mut TestAppContext) {
+        use std::time::UNIX_EPOCH;
+
+        use crate::services::{
+            catalog::tests::catalog, fake_catalog, schedule::Query, upstream::Schedules,
+        };
+        let fake = fake_catalog::shared();
+        fake.put_work(tracker::MediaKind::Anime, 1, "Kite Season", false);
+        fake.put_airing(1, 4, 1_900_000_100);
+        let from = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let until = from + Duration::from_hours(24);
+        let everything = |cx: &mut TestAppContext| {
+            cx.update(|cx| Schedules::get(cx).airing(&Query::Everything, from, until))
+        };
+        // Without it, Home's source: nothing for Everything.
+        assert_eq!(everything(cx).unwrap().listings, []);
+        let catalog = catalog(&fake, None);
+        cx.update(|cx| set_sources(&catalog, cx));
+        everything(cx).unwrap();
+        let got = everything(cx).unwrap();
+        assert_eq!(got.listings.len(), 1);
+        assert_eq!(got.listings[0].title.as_deref(), Some("Kite Season"));
     }
 
     #[gpui::test]

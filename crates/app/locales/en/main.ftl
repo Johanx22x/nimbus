@@ -369,6 +369,7 @@ schedule-error = The schedule could not be loaded.
 schedule-retry = Try again
 schedule-empty-mine = Nothing from your lists airs in this period.
 schedule-empty-all = Nothing airs in this period.
+schedule-truncated = Not every episode in this period is shown: there are too many to load.
 schedule-needs-account = My lists needs a tracker account. Sign in, or see everything that airs.
 schedule-show-everything = Show everything
 schedule-sign-in = Sign in

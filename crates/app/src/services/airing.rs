@@ -34,6 +34,7 @@ use tracker::{AiringEpisode, AiringScope, Error, MediaCard, MediaKind, RemoteId,
 use super::{
     catalog::{AiringFetch, Catalog, ReadTag, Update, lock},
     home::{Airing, AiringSource},
+    schedule::{Listing, Query, Schedule, ScheduleError, ScheduleSource},
 };
 use tracker::sync::WorkKey as RemoteKey;
 
@@ -81,12 +82,30 @@ pub enum AiringState {
     /// fetch reads ([`super::catalog::MAX_AIRING_PAGES`]). Show what there
     /// is and say the list is incomplete.
     Truncated,
-    /// The last fetch failed, with why, in words for the log. The
-    /// episodes are what an earlier fetch found, if any. Tried again
-    /// after [`CacheTimes::retry_after`].
-    Failed(String),
+    /// The last fetch failed. The episodes are what an earlier fetch
+    /// found, if any. Tried again after [`CacheTimes::retry_after`].
+    Failed(AiringFailure),
     /// No tracker, or one without an airing schedule.
     Unavailable,
+}
+
+/// Why the last airing fetch failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiringFailure {
+    /// Why, in words for the log.
+    pub why: String,
+    /// The tracker could not be reached, or asked to wait: worth trying
+    /// again later, nothing wrong with the request.
+    pub offline: bool,
+}
+
+impl AiringFailure {
+    fn new(why: impl Into<String>, offline: bool) -> Self {
+        Self {
+            why: why.into(),
+            offline,
+        }
+    }
 }
 
 /// The answer to [`Catalog::airing_view`] and
@@ -181,7 +200,7 @@ enum Found {
         /// False when the read was cut at the page limit.
         complete: bool,
     },
-    Failed(String),
+    Failed(AiringFailure),
     /// The adapter has no airing schedule: never asked again.
     Unsupported,
 }
@@ -414,7 +433,10 @@ impl Catalog {
         let found = match result {
             // The token was refused and the read went out anonymously:
             // not what this tag may show. Wait as after a failure.
-            Ok(_) if used != tag => Found::Failed("the session changed during the read".into()),
+            Ok(_) if used != tag => Found::Failed(AiringFailure::new(
+                "the session changed during the read",
+                false,
+            )),
             Ok(AiringFetch { episodes, complete }) => Found::Episodes {
                 episodes: Arc::new(episodes),
                 complete,
@@ -422,7 +444,7 @@ impl Catalog {
             Err(Error::Unsupported(_)) => Found::Unsupported,
             Err(e) => {
                 tracing::info!("cannot read the airing schedule: {e}");
-                Found::Failed(e.to_string())
+                Found::Failed(AiringFailure::new(e.to_string(), e.is_transient()))
             }
         };
         self.finish(key, range, tag, generation, found);
@@ -480,8 +502,56 @@ impl Drop for AiringJob {
             self.range,
             self.tag,
             self.generation,
-            Found::Failed("the read did not finish".into()),
+            Found::Failed(AiringFailure::new("the read did not finish", false)),
         );
+    }
+}
+
+/// The Schedule's [`ScheduleSource`] over the catalogue's cache. It never
+/// waits: a window the cache does not have yet answers
+/// [`Schedule::pending`], and the read it starts announces itself through
+/// the services ([`super::Changed::Upstream`]).
+pub struct CatalogSchedule(pub Arc<Catalog>);
+
+impl ScheduleSource for CatalogSchedule {
+    fn airing(
+        &self,
+        query: &Query,
+        from: SystemTime,
+        until: SystemTime,
+    ) -> Result<Schedule, ScheduleError> {
+        let scope = match query {
+            Query::Works(works) => ScheduleScope::Works(works.clone()),
+            Query::Everything => ScheduleScope::Everything,
+        };
+        let view = self.0.airing_view(&scope, TimeWindow { from, until });
+        let listings = view
+            .episodes
+            .into_iter()
+            .map(|e| Listing {
+                title: e
+                    .card
+                    .as_ref()
+                    .and_then(|c| c.media.title.preferred())
+                    .map(str::to_owned),
+                airing: e.airing,
+            })
+            .collect();
+        let answer = |pending, truncated| Schedule {
+            listings,
+            pending,
+            truncated,
+        };
+        match view.state {
+            AiringState::Ready => Ok(answer(false, false)),
+            AiringState::Refreshing | AiringState::Loading => Ok(answer(true, false)),
+            AiringState::Truncated => Ok(answer(false, true)),
+            AiringState::Failed(f) if f.offline => Err(ScheduleError::Offline),
+            AiringState::Failed(f) => Err(ScheduleError::Failed(f.why)),
+            AiringState::Unavailable => Err(ScheduleError::Failed(
+                "the tracker has no airing schedule".into(),
+            )),
+        }
     }
 }
 
@@ -849,6 +919,100 @@ mod tests {
                 .windows(2)
                 .all(|w| w[0].airing.at <= w[1].airing.at)
         );
+    }
+
+    fn schedule_of(c: &Arc<Catalog>, query: &Query) -> Result<Schedule, ScheduleError> {
+        CatalogSchedule(Arc::clone(c)).airing(query, at(T0), at(T0 + 86_400))
+    }
+
+    #[test]
+    fn the_schedule_waits_for_nothing_and_names_the_works() {
+        let (fake, mine, _) = fixture();
+        let (runner, jobs) = queue();
+        let c = catalog(&fake, runner, CacheTimes::default());
+        let all = Query::Everything;
+        // Nothing yet: pending, and the read is left to the runner.
+        assert_eq!(
+            schedule_of(&c, &all),
+            Ok(Schedule {
+                listings: Vec::new(),
+                pending: true,
+                truncated: false,
+            })
+        );
+        assert_eq!(fake.count("airing"), 0, "it does not wait for the read");
+        for job in std::mem::take(&mut *lock(&jobs)) {
+            job();
+        }
+        let got = schedule_of(&c, &all).unwrap();
+        assert!(!got.pending && !got.truncated);
+        let titles: Vec<_> = got.listings.iter().map(|l| l.title.as_deref()).collect();
+        assert_eq!(titles, [Some("Kite Season"), Some("Quiet Station")]);
+        // My lists asks for the user's works only.
+        let mine = schedule_of(&c, &Query::Works(vec![mine])).unwrap();
+        assert!(mine.listings.iter().all(|l| l.airing.work.id.0 == 1));
+    }
+
+    #[test]
+    fn stale_schedule_data_shows_while_it_refreshes() {
+        let (fake, mine, _) = fixture();
+        let times = CacheTimes {
+            fresh_for: Duration::ZERO,
+            retry_after: Duration::from_hours(1),
+        };
+        let c = catalog(&fake, inline_runner(), times);
+        let query = Query::Works(vec![mine]);
+        schedule_of(&c, &query).unwrap();
+        let got = schedule_of(&c, &query).unwrap();
+        assert!(got.pending, "refreshing");
+        assert_eq!(got.listings.len(), 1, "the old data still shows");
+    }
+
+    #[test]
+    fn a_cut_schedule_is_marked_truncated() {
+        let fake = fake_catalog::shared();
+        fake.put_work(MediaKind::Anime, 1, "Endless", false);
+        let pages = u64::from(crate::services::catalog::MAX_AIRING_PAGES);
+        let per = u64::from(crate::services::catalog::AIRING_PER_PAGE);
+        for ep in 0..=(pages * per) {
+            fake.put_airing(1, u32::try_from(ep).unwrap() + 1, T0 + ep);
+        }
+        let c = catalog(&fake, inline_runner(), CacheTimes::default());
+        schedule_of(&c, &Query::Everything).unwrap();
+        let got = schedule_of(&c, &Query::Everything).unwrap();
+        assert!(got.truncated && !got.pending);
+        assert_eq!(got.listings.len(), usize::try_from(pages * per).unwrap());
+    }
+
+    #[test]
+    fn schedule_failures_say_whether_the_tracker_was_reached() {
+        let cases = [
+            (Error::Transport("offline".into()), true),
+            (Error::Decode("bad answer".into()), false),
+        ];
+        for (error, offline) in cases {
+            let (fake, mine, _) = fixture();
+            fake.fail_next(error);
+            let c = catalog(&fake, inline_runner(), CacheTimes::default());
+            let query = Query::Works(vec![mine]);
+            schedule_of(&c, &query).unwrap();
+            let got = schedule_of(&c, &query);
+            if offline {
+                assert_eq!(got, Err(ScheduleError::Offline));
+            } else {
+                assert!(matches!(got, Err(ScheduleError::Failed(_))), "{got:?}");
+            }
+        }
+        // An adapter without a schedule is a failure too, not loading.
+        let (fake, mine, _) = fixture();
+        fake.fail_next(Error::Unsupported("the airing schedule"));
+        let c = catalog(&fake, inline_runner(), CacheTimes::default());
+        let query = Query::Works(vec![mine]);
+        schedule_of(&c, &query).ok();
+        assert!(matches!(
+            schedule_of(&c, &query),
+            Err(ScheduleError::Failed(_))
+        ));
     }
 
     #[test]

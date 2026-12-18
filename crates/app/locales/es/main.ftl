@@ -369,6 +369,7 @@ schedule-error = No se pudo cargar el calendario.
 schedule-retry = Reintentar
 schedule-empty-mine = Nada de tus listas se emite en este periodo.
 schedule-empty-all = No se emite nada en este periodo.
+schedule-truncated = No se muestran todos los episodios de este periodo: son demasiados para cargarlos.
 schedule-needs-account = Mis listas necesita una cuenta del tracker. Inicia sesión o mira todo lo que se emite.
 schedule-show-everything = Ver todo
 schedule-sign-in = Iniciar sesión

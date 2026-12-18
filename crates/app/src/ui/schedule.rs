@@ -8,18 +8,15 @@
 //! window on screen and draws what comes back.
 //!
 //! The source is the [`Schedules`] global, or, without it, Home's airing
-//! source through [`FromAiring`]. Results fade in; the system's
+//! source through [`crate::services::schedule::FromAiring`]. Results fade in; the system's
 //! reduce-motion setting turns the fade off.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant, SystemTime},
-};
+use std::time::{Duration, Instant, SystemTime};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
-    FontWeight, Global, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -34,11 +31,10 @@ use crate::{
         home::{self, Airing},
         library::{self, Item},
         schedule::{
-            self, Cursor, DayColumn, Entry, FromAiring, Layout, MonthCell, Query, ScheduleError,
-            ScheduleSource, Scope, State, Timetable, View,
+            self, Cursor, DayColumn, Entry, Layout, MonthCell, Query, ScheduleError, Scope, State,
+            Timetable, View,
         },
         session::SessionState,
-        upstream::Upstream,
     },
     theme::Theme,
 };
@@ -46,23 +42,7 @@ use crate::{
 /// How long a new answer fades in.
 pub const FADE: Duration = Duration::from_millis(200);
 
-/// The schedule source in use, as a global. Without it the screen reads
-/// Home's airing source through [`FromAiring`].
-#[derive(Clone)]
-pub struct Schedules(pub Arc<dyn ScheduleSource>);
-
-impl Global for Schedules {}
-
-impl Schedules {
-    /// The source in use.
-    #[must_use]
-    pub fn get(cx: &App) -> Arc<dyn ScheduleSource> {
-        cx.try_global::<Self>().map_or_else(
-            || Arc::new(FromAiring(Upstream::get(cx).airing)) as Arc<dyn ScheduleSource>,
-            |s| s.0.clone(),
-        )
-    }
-}
+pub use crate::services::upstream::Schedules;
 
 /// The fade a new answer gets, or none when the system asks for less
 /// motion.
@@ -126,7 +106,9 @@ impl ScheduleView {
     ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&services, |this, services, changed, cx| match changed {
-            Changed::Library => this.refresh_data(cx),
+            // The library changed, or new airing times may be in: ask
+            // again, from what the source now has.
+            Changed::Library | Changed::Upstream => this.refresh_data(cx),
             Changed::Status => {
                 let session = services.read(cx).status().session.clone();
                 if session != this.session {
@@ -134,7 +116,6 @@ impl ScheduleView {
                 }
                 cx.notify();
             }
-            Changed::Upstream => {}
         })
         .detach();
         let session = services.read(cx).status().session.clone();
@@ -163,8 +144,8 @@ impl ScheduleView {
         }
     }
 
-    /// The library or the session changed: ask again, or, while hidden,
-    /// note that the answer is out of date.
+    /// The library, the session or the catalogue changed: ask again, or,
+    /// while hidden, note that the answer is out of date.
     fn refresh_data(&mut self, cx: &mut Context<Self>) {
         if self.visible {
             self.load(false, cx);
@@ -254,11 +235,7 @@ impl ScheduleView {
         }
         cx.notify();
         let Some((from, until)) = self.cursor.window(&self.tz) else {
-            self.answer = Some(Ok(Timetable {
-                layout: Layout::Week(Vec::new()),
-                count: 0,
-                drawn: Vec::new(),
-            }));
+            self.answer = Some(Ok(Timetable::empty()));
             return;
         };
         let items = self.items(cx);
@@ -272,10 +249,8 @@ impl ScheduleView {
         self.fetch = Some(cx.spawn(async move |this, cx| {
             let answer = cx
                 .background_spawn(async move {
-                    let listings = source.airing(&query, from, until)?;
-                    Ok(schedule::build(
-                        &items, scope, &listings, cursor, today, &tz,
-                    ))
+                    let answer = source.airing(&query, from, until)?;
+                    Ok(schedule::build(&items, scope, &answer, cursor, today, &tz))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| this.apply(generation, answer, cx));
@@ -922,17 +897,26 @@ impl ScheduleView {
             State::Empty(Scope::Everything) => {
                 message("schedule-empty-all", "schedule-empty-all", cx).into_any_element()
             }
-            State::Ready => match &self.answer {
-                Some(Ok(Timetable {
-                    layout: Layout::Week(days),
-                    ..
-                })) => self.week_view(days, cx),
-                Some(Ok(Timetable {
-                    layout: Layout::Month(cells),
-                    ..
-                })) => self.month_view(cells, cx),
-                _ => div().into_any_element(),
-            },
+            State::Ready => {
+                let Some(Ok(t)) = &self.answer else {
+                    return div().into_any_element();
+                };
+                let view = match &t.layout {
+                    Layout::Week(days) => self.week_view(days, cx),
+                    Layout::Month(cells) => self.month_view(cells, cx),
+                };
+                if !t.truncated {
+                    return view;
+                }
+                // Cut short by the source: what there is, and a quiet line.
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.spacing.md)
+                    .child(message("schedule-truncated", "schedule-truncated", cx))
+                    .child(view)
+                    .into_any_element()
+            }
         }
     }
 }
@@ -974,7 +958,10 @@ impl Render for ScheduleView {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use jiff::civil::date;
@@ -988,7 +975,7 @@ mod tests {
         prefs::Prefs,
         services::{
             model::RemoteSnapshot,
-            schedule::{FixedSchedule, Listing},
+            schedule::{FixedSchedule, Listing, Schedule, ScheduleSource},
             sync::SyncStatus,
             worker::Event,
         },
@@ -1028,6 +1015,10 @@ mod tests {
         /// Answer with everything, whatever the window, as a broken
         /// source might.
         ignore_window: bool,
+        /// Say the read is still under way.
+        pending: AtomicBool,
+        /// Say the answer was cut short.
+        truncated: AtomicBool,
     }
 
     impl ScheduleSource for Switch {
@@ -1036,14 +1027,19 @@ mod tests {
             query: &Query,
             from: SystemTime,
             until: SystemTime,
-        ) -> Result<Vec<Listing>, ScheduleError> {
+        ) -> Result<Schedule, ScheduleError> {
             self.calls.lock().unwrap().push(query.clone());
-            match self.answer.lock().unwrap().clone() {
-                Some(Ok(all)) if self.ignore_window => Ok(all),
+            let answer = match self.answer.lock().unwrap().clone() {
+                Some(Ok(all)) if self.ignore_window => Ok(Schedule::ready(all)),
                 Some(Ok(all)) => FixedSchedule(all).airing(query, from, until),
                 Some(Err(e)) => Err(e),
-                None => Ok(Vec::new()),
-            }
+                None => Ok(Schedule::default()),
+            };
+            answer.map(|a| Schedule {
+                pending: self.pending.load(Ordering::SeqCst),
+                truncated: self.truncated.load(Ordering::SeqCst),
+                ..a
+            })
         }
     }
 
@@ -1405,6 +1401,65 @@ mod tests {
         assert!(r.drawn("schedule-entry-0-0"));
     }
 
+    fn announce_new_data(r: &mut Rig<'_>) {
+        let services = r.services.clone();
+        services.update(r.cx, |s, cx| s.apply(Event::Upstream(Vec::new()), cx));
+        r.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_read_under_way_loads_until_the_catalogue_brings_it(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(Vec::new()));
+        r.source.pending.store(true, Ordering::SeqCst);
+        r.cx.run_until_parked();
+        assert_eq!(r.state(), State::Loading, "nothing yet, still reading");
+        assert!(r.drawn("schedule-loading"));
+        *r.source.answer.lock().unwrap() = Some(Ok(timetable()));
+        r.source.pending.store(false, Ordering::SeqCst);
+        announce_new_data(&mut r);
+        assert_eq!(r.state(), State::Ready);
+        assert!(r.drawn("schedule-entry-0-0"));
+    }
+
+    #[gpui::test]
+    fn older_episodes_show_while_they_refresh(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.source.pending.store(true, Ordering::SeqCst);
+        r.cx.run_until_parked();
+        assert_eq!(r.state(), State::Ready);
+        assert!(r.drawn("schedule-entry-0-0"));
+        assert!(!r.drawn("schedule-loading"));
+    }
+
+    #[gpui::test]
+    fn a_cut_schedule_says_so_quietly(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        assert!(!r.drawn("schedule-truncated"));
+        r.source.truncated.store(true, Ordering::SeqCst);
+        announce_new_data(&mut r);
+        assert_eq!(r.state(), State::Ready);
+        assert!(r.drawn("schedule-truncated"));
+        assert!(r.drawn("schedule-entry-0-0"), "what there is still shows");
+    }
+
+    #[gpui::test]
+    fn new_data_while_hidden_is_asked_for_only_when_shown(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        let calls = |r: &mut Rig<'_>| r.source.calls.lock().unwrap().len();
+        assert_eq!(calls(&mut r), 1);
+        announce_new_data(&mut r);
+        assert_eq!(calls(&mut r), 2, "shown: asked again");
+        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+        announce_new_data(&mut r);
+        announce_new_data(&mut r);
+        assert_eq!(calls(&mut r), 2, "hidden: nothing asked");
+        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+        r.cx.run_until_parked();
+        assert_eq!(calls(&mut r), 3, "one request on show");
+    }
+
     #[gpui::test]
     fn each_scope_has_its_own_empty_message(cx: &mut TestAppContext) {
         let mut r = rig(cx, Ok(Vec::new()));
@@ -1453,7 +1508,7 @@ mod tests {
             let late = schedule::build(
                 &[],
                 Scope::Everything,
-                &timetable(),
+                &Schedule::ready(timetable()),
                 Cursor::new(date(2026, 12, 17)),
                 date(2026, 12, 17),
                 &TimeZone::UTC,
