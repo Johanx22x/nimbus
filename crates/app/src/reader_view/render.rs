@@ -169,6 +169,18 @@ fn ghost(
         .hover(move |style| style.bg(colors.surface_raised).text_color(colors.text))
 }
 
+/// `el` at `opacity`, named for tests by the opacity it is drawn at
+/// ("mini-controls-0", "mini-controls-1"), so they see what is painted.
+fn faded(el: gpui::Div, opacity: f32) -> gpui::Div {
+    el.opacity(opacity).debug_selector(move || {
+        if opacity > 0.5 {
+            "mini-controls-1".into()
+        } else {
+            "mini-controls-0".into()
+        }
+    })
+}
+
 /// A glass icon button over the mini card's page: 32 px, dense fill.
 fn glass_button(
     id: &'static str,
@@ -1128,28 +1140,10 @@ impl ReaderView {
             )
     }
 
-    fn render_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The mini card's buttons over its page: full view, dock, close.
+    fn mini_controls(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
-        let view = cx.entity();
-        let measure_area = measure(view.clone(), |this, origin, size, _| {
-            let changed = this.mini_area != (origin, size);
-            this.mini_area = (origin, size);
-            changed
-        });
-        if self.mini_area.1.w <= 0.0 {
-            // Before the area is first laid out its size is unknown (it
-            // starts beside the sidebar, not at the window's edge): only
-            // measure it, and draw the card in the next frame.
-            return div()
-                .absolute()
-                .inset_0()
-                .child(measure_area)
-                .into_any_element();
-        }
-        let area = self.mini_area.1;
-        let target = self.card_origin(area);
-        let stage = self.compact_stage(px(MINI_PAD), true, cx);
-        let controls = div()
+        div()
             .absolute()
             .top(px(6.0))
             .right(px(6.0))
@@ -1157,10 +1151,15 @@ impl ReaderView {
             .gap(theme.spacing.xs)
             .track_focus(&self.mini_controls)
             // Shown under the pointer, and while one of them has focus.
-            .opacity(if self.mini_controls_shown(window, cx) {
-                1.0
-            } else {
-                0.0
+            .map(|d| {
+                faded(
+                    d,
+                    if self.mini_controls_shown(window, cx) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                )
             })
             .group_hover("mini-card", |s| s.opacity(1.0))
             .child(glass_button(
@@ -1183,7 +1182,33 @@ impl ReaderView {
                 cx.t("reader-close"),
                 cx,
                 cx.listener(|this, _, _, cx| this.close(cx)),
-            ));
+            ))
+    }
+
+    fn render_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let view = cx.entity();
+        let measure_area = measure(view.clone(), |this, origin, size, _| {
+            let changed = this.mini_area != (origin, size);
+            this.mini_area = (origin, size);
+            changed
+        });
+        if self.mini_area.1.w <= 0.0 {
+            // Before the area is first laid out its size is unknown (it
+            // starts beside the sidebar, not at the window's edge): only
+            // measure it, and draw the card in the next frame.
+            return div()
+                .absolute()
+                .inset_0()
+                .child(measure_area)
+                .into_any_element();
+        }
+        let area = self.mini_area.1;
+        #[cfg(test)]
+        self.cards_drawn.push(self.mini_area.1.w > 0.0);
+        let target = self.card_origin(area);
+        let stage = self.compact_stage(px(MINI_PAD), true, cx);
+        let controls = self.mini_controls(window, cx);
         let footer = self.mini_footer(cx);
         let panel = self
             .panel(cx)

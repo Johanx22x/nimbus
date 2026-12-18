@@ -1310,6 +1310,7 @@ fn the_mini_cards_buttons_show_while_one_has_focus(cx: &mut TestAppContext) {
             .update(|window, cx| reader.read(cx).mini_controls_shown(window, cx))
     };
     assert!(!shown(&mut rig));
+    assert!(rig.cx.debug_bounds("mini-controls-0").is_some());
     assert!(rig.cx.debug_bounds("expand").is_some(), "drawn, if hidden");
     // Tab walks onto the buttons.
     for _ in 0..3 {
@@ -1320,4 +1321,9 @@ fn the_mini_cards_buttons_show_while_one_has_focus(cx: &mut TestAppContext) {
         rig.draw();
     }
     assert!(shown(&mut rig), "a focused button stayed hidden");
+    assert!(
+        rig.cx.debug_bounds("mini-controls-1").is_some(),
+        "the buttons were not painted shown"
+    );
+    assert!(rig.cx.debug_bounds("mini-controls-0").is_none());
 }

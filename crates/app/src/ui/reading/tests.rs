@@ -932,3 +932,24 @@ fn a_local_works_page_shows_a_skeleton_until_its_chapters_are_read(cx: &mut Test
     assert!(!work.read_with(app.cx, |w, _| w.chapters().is_empty()));
     assert!(app.cx.debug_bounds("work-skeleton").is_none());
 }
+
+#[gpui::test]
+fn the_mini_card_is_never_placed_before_its_area_is_measured(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    // A new reader, its area beside the sidebar not measured yet.
+    app.present(Presentation::Mini);
+    let view = app.view().unwrap();
+    let frames = view.read_with(app.cx, |v, _| v.cards_drawn().to_vec());
+    assert!(!frames.is_empty(), "the card was never drawn");
+    assert!(
+        frames.iter().all(|measured| *measured),
+        "a frame placed the card from the window, not its area: {frames:?}"
+    );
+    let width = app.cx.update(|window, _| window.viewport_size().width);
+    let card = app
+        .cx
+        .debug_bounds("mini-card")
+        .expect("drawn once measured");
+    assert!(card.right() <= width, "{card:?}");
+}

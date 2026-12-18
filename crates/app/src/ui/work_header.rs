@@ -134,6 +134,7 @@ pub fn short_label(full: &SharedString) -> SharedString {
 /// The corner radius of the banner band. The art in it must be drawn
 /// with it too: GPUI clips children to rectangles, so only the image's
 /// own radius rounds its corners.
+// Untested on purpose: GPUI's test bounds do not expose an image's radius.
 #[must_use]
 pub fn banner_radius(theme: &Theme) -> Pixels {
     theme.radii.xl
