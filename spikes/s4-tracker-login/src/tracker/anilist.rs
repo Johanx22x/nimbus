@@ -64,8 +64,22 @@ pub fn valid_client_id(id: &str) -> bool {
 /// to show the expiry and to warn before it; the server stays the judge.
 #[derive(Debug, Deserialize)]
 pub struct Claims {
+    /// Seconds since the epoch. Read as a number of any kind: some JWT
+    /// libraries write it with a fraction.
+    #[serde(default, deserialize_with = "epoch_secs")]
     pub exp: Option<u64>,
     pub sub: Option<String>,
+}
+
+fn epoch_secs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let n: Option<serde_json::Number> = Option::deserialize(d)?;
+    Ok(n.and_then(|n| {
+        n.as_u64().or_else(|| {
+            let f = n.as_f64()?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            (0.0..1e15).contains(&f).then(|| f.trunc() as u64)
+        })
+    }))
 }
 
 pub fn claims(token: &AccessToken) -> Option<Claims> {
@@ -203,13 +217,13 @@ impl Client {
             if status == 429 {
                 continue;
             }
-            let parsed: GqlResponse<T> = resp
+            let body: Result<Value, String> = resp
                 .body_mut()
                 .with_config()
                 .limit(MAX_BODY)
                 .read_json()
-                .map_err(|e| ApiError::Decode(e.to_string()))?;
-            return classify(status, parsed);
+                .map_err(|e| e.to_string());
+            return decode(status, body);
         }
         Err(ApiError::RateLimited)
     }
@@ -261,6 +275,27 @@ fn observe(h: &ureq::http::HeaderMap, status: u16) -> Observed {
         reset_at: header_u64(h, "x-ratelimit-reset"),
         too_many: status == 429,
     }
+}
+
+/// Turns a response into a result. Errors and status are judged before the
+/// typed data is decoded, so an error body (`"Viewer": null`, or HTML from
+/// a proxy) is reported as what it is, not as a decode failure.
+fn decode<T: DeserializeOwned>(status: u16, body: Result<Value, String>) -> Result<T, ApiError> {
+    let body = match body {
+        Ok(v) => v,
+        Err(why) => {
+            return Err(match status {
+                200..=299 => ApiError::Decode(why),
+                401 => ApiError::Unauthorized,
+                403 => ApiError::Unavailable(format!("HTTP 403, body not JSON: {why}")),
+                s => ApiError::Server(s, "body not JSON".into()),
+            });
+        }
+    };
+    let r: GqlResponse<Value> =
+        serde_json::from_value(body).map_err(|e| ApiError::Decode(e.to_string()))?;
+    let data = classify(status, r)?;
+    serde_json::from_value(data).map_err(|e| ApiError::Decode(e.to_string()))
 }
 
 fn classify<T>(status: u16, r: GqlResponse<T>) -> Result<T, ApiError> {
@@ -412,5 +447,39 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(classify(404, r), Err(ApiError::Server(404, _))));
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct ViewerData {
+        #[allow(dead_code)]
+        viewer: Viewer,
+    }
+
+    #[test]
+    fn typed_401_with_null_viewer_means_log_in_again() {
+        let body: Value = serde_json::from_str(
+            r#"{"errors":[{"message":"Unauthorized.","status":401}],"data":{"Viewer":null}}"#,
+        )
+        .unwrap();
+        let r: Result<ViewerData, _> = decode(401, Ok(body));
+        assert!(matches!(r, Err(ApiError::Unauthorized)), "{r:?}");
+    }
+
+    #[test]
+    fn non_json_error_bodies_map_by_status() {
+        let r: Result<ViewerData, _> = decode(403, Err("expected value".into()));
+        assert!(matches!(r, Err(ApiError::Unavailable(_))), "{r:?}");
+        let r: Result<ViewerData, _> = decode(502, Err("expected value".into()));
+        assert!(matches!(r, Err(ApiError::Server(502, _))), "{r:?}");
+        let r: Result<ViewerData, _> = decode(200, Err("expected value".into()));
+        assert!(matches!(r, Err(ApiError::Decode(_))), "{r:?}");
+    }
+
+    #[test]
+    fn fractional_exp_is_read() {
+        let payload = URL_SAFE_NO_PAD.encode(br#"{"sub":"42","exp":2000000000.25}"#);
+        let t = AccessToken::parse(&format!("eyJhbGciOiJSUzI1NiJ9.{payload}.c2ln")).unwrap();
+        assert_eq!(claims(&t).unwrap().exp, Some(2_000_000_000));
     }
 }
