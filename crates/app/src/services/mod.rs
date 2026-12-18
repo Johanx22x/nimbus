@@ -17,6 +17,7 @@ pub mod discover;
 #[cfg(test)]
 pub(crate) mod fake_catalog;
 pub mod home;
+pub mod last_lists;
 pub mod library;
 pub mod model;
 pub mod scan;
@@ -161,6 +162,9 @@ pub struct Services {
     /// The session the sync worker opened, shared with the catalogue: the
     /// one source of the account's title language.
     session: SharedSession,
+    /// The title language the lists kept from the last run were shown
+    /// in, until a session opens.
+    warm_language: Option<tracker::TitleLanguage>,
     /// Adds asked for that the worker has not answered yet: shown in the
     /// lists from the moment they are asked for, over any lists that
     /// come meanwhile.
@@ -251,6 +255,7 @@ impl Services {
             probing: Arc::default(),
             revalidating: Arc::default(),
             session: SharedSession::default(),
+            warm_language: None,
             adding: BTreeMap::new(),
             add_failed: BTreeMap::new(),
             add_reads: BTreeSet::new(),
@@ -376,7 +381,10 @@ impl Services {
             }
             Event::Remote(remote) => {
                 // Stamped with the session's title language below,
-                // before any screen reads it.
+                // before any screen reads it. Lists kept from the last
+                // run carry the language they were shown in, which holds
+                // until a session says otherwise.
+                self.warm_language = remote.title_language;
                 self.remote = remote;
                 self.show_adding();
                 self.revalidate_list_pages();
@@ -396,6 +404,7 @@ impl Services {
                 Changed::Status
             }
             Event::Ended(ended) => {
+                self.warm_language = None;
                 // The last good sync and a pending retry were the old
                 // session's, and so were its adds.
                 self.sync_activity.session_ended();
@@ -451,11 +460,13 @@ impl Services {
         true
     }
 
-    /// The title language the session's account names, if any.
+    /// The title language the session's account names, if any; before a
+    /// session opens, the one the lists kept from the last run carry.
     fn session_title_language(&self) -> Option<tracker::TitleLanguage> {
-        self.session
-            .get(std::time::SystemTime::now())
-            .and_then(|s| s.viewer.title_language)
+        match self.session.get(std::time::SystemTime::now()) {
+            Some(s) => s.viewer.title_language,
+            None => self.warm_language,
+        }
     }
 
     /// Uses `session` as the one the worker opened, for screen tests that
@@ -722,6 +733,18 @@ impl Services {
     /// Runs a sync pass now, loading the token again first.
     pub fn sync_now(&self) {
         self.send(Command::SyncNow);
+    }
+
+    /// Settles the sync conflict `shown` as the user chose: this
+    /// device's values go to the tracker, or the tracker's are kept. One
+    /// that changed since it was shown is not settled; the worker sends
+    /// it anew instead.
+    pub fn resolve_conflict(
+        &self,
+        shown: domain::conflict::SyncConflict,
+        keep: domain::conflict::Keep,
+    ) {
+        self.send(Command::ResolveConflict(Box::new(shown), keep));
     }
 
     /// Records reading progress at once, on a background thread, with the
@@ -1604,6 +1627,84 @@ mod tests {
     /// The title language is the session's: known as soon as a session
     /// opens, even when its lists cannot be read, and never another
     /// account's.
+    #[gpui::test]
+    fn a_warm_start_shows_titles_in_the_language_of_the_last_session(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        f.fake.switch_account(tracker::Viewer {
+            id: fixtures::OWNER,
+            name: "example-reader".into(),
+            display_adult: None,
+            title_language: Some(TitleLanguage::Native),
+            avatar: None,
+        });
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let calls = f.fake.calls();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        assert_eq!(f.fake.calls(), calls, "no session yet");
+        assert_eq!(
+            services.read_with(cx, |s, _| s.title_language()),
+            TitleLanguage::Native
+        );
+    }
+
+    #[gpui::test]
+    fn a_warm_start_shows_the_lists_last_seen_before_the_tracker_answers(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let mut kite = tracker::fake::entry(
+            tracker::MediaKind::Anime,
+            12,
+            "Kite Season",
+            tracker::ListStatus::Current,
+            3,
+        );
+        let host = tracker::fake::IMAGE_HOST;
+        kite.cover = tracker::ImageUrl::parse(&format!("https://{host}/cover/12.jpg"), &[host]);
+        f.fake.put_entry(kite.clone());
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let calls = f.fake.calls();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        // No pass ran: the lists come from the library database.
+        assert_eq!(f.fake.calls(), calls);
+        let items = services.read_with(cx, |s, _| {
+            library::items(s.local(), s.remote(), crate::nav::MediaKind::Anime)
+        });
+        let kite_card = items
+            .iter()
+            .find(|i| i.title == "Kite Season")
+            .expect("the tracker-only work is on the first frame");
+        assert!(!kite_card.on_disk);
+        assert_eq!(kite_card.list_cover(), kite.cover.as_ref());
+        // The kept lists name the account on record, but until its
+        // session opens no work counts as listed (no add is offered
+        // or refused on them).
+        let key = WorkKey {
+            kind: tracker::MediaKind::Anime,
+            id: tracker::RemoteId(12),
+        };
+        services.read_with(cx, |s, _| {
+            assert_eq!(s.remote().owner, Some(fixtures::OWNER));
+            assert_eq!(s.listed(key), None);
+        });
+    }
+
     #[gpui::test]
     fn the_title_language_follows_the_session_not_the_list_read(cx: &mut TestAppContext) {
         use tracker::TitleLanguage::{Native, Romaji};

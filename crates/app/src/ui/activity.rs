@@ -65,6 +65,8 @@ pub enum ActivityEvent {
     ToggleDownload(u64),
     /// Show the waiting and refused changes: the settings' sync section.
     SeeChanges,
+    /// Open the dialog of changes made on both sides (ADR 0016).
+    ReviewConflicts,
 }
 
 /// The indicator. The root view owns one and tells it the sidebar's
@@ -514,6 +516,68 @@ impl ActivityIndicator {
         }
     }
 
+    /// How many works wait for the user's choice.
+    fn conflicts(&self, cx: &App) -> usize {
+        self.services.read(cx).status().conflicts.len()
+    }
+
+    /// `mark`, with a small accent dot at its corner while `conflicts`
+    /// wait: calm, but there to be found.
+    fn with_dot(mark: gpui::Div, conflicts: usize, theme: &Theme) -> gpui::Div {
+        mark.when(conflicts > 0, |d| {
+            d.child(
+                div()
+                    .debug_selector(|| "activity-needs-you-dot".into())
+                    .absolute()
+                    .top(px(-1.0))
+                    .right(px(-1.0))
+                    .size(px(7.0))
+                    .rounded_full()
+                    .bg(theme.colors.accent),
+            )
+        })
+    }
+
+    /// The popover's entry for works waiting for the user: one calm line
+    /// that opens the dialog.
+    fn needs_you(n: usize, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme.colors;
+        div()
+            .id("activity-needs-you")
+            .debug_selector(|| "activity-needs-you".into())
+            .mt(px(6.0))
+            .px(theme.spacing.md)
+            .py(px(10.0))
+            .rounded(theme.radii.lg)
+            .border_1()
+            .border_color(c.border)
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(c.surface_low))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open = false;
+                cx.emit(ActivityEvent::ReviewConflicts);
+                cx.notify();
+            }))
+            .child(div().size(px(7.0)).flex_none().rounded_full().bg(c.accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.5))
+                    .text_color(c.text)
+                    .child(cx.t_args("activity-needs-you", &count(n))),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(c.text_sub)
+                    .child(cx.t("activity-review")),
+            )
+    }
+
     /// The narrow mark's count.
     fn badge(n: usize, theme: &Theme) -> impl IntoElement {
         div()
@@ -591,7 +655,15 @@ impl ActivityIndicator {
                     d.hover(move |s| s.bg(theme.colors.surface_low))
                 })
                 .tooltip(tooltip(words.tooltip()))
-                .child(Self::mark(activity, &theme))
+                .child(Self::with_dot(
+                    Self::mark(activity, &theme),
+                    if badge.is_some() {
+                        0
+                    } else {
+                        self.conflicts(cx)
+                    },
+                    &theme,
+                ))
                 .when_some(badge, |d, n| d.child(Self::badge(n, &theme)));
         }
         base.w_full()
@@ -604,7 +676,11 @@ impl ActivityIndicator {
             .when(matches!(activity, Activity::Idle { .. }), |d| {
                 d.hover(move |s| s.bg(theme.colors.surface_low))
             })
-            .child(Self::mark(activity, &theme))
+            .child(Self::with_dot(
+                Self::mark(activity, &theme),
+                self.conflicts(cx),
+                &theme,
+            ))
             .child(
                 div()
                     .flex()
@@ -854,6 +930,7 @@ impl ActivityIndicator {
         let network = services.network();
         let downloads = services.downloads().to_vec();
         let covers = self.covers_row(cx);
+        let conflicts = self.conflicts(cx);
         let (net, net_color) = match network {
             Network::Online => (Some(cx.t("activity-online")), c.success),
             Network::Offline => (Some(cx.t("activity-no-connection")), c.accent_hover),
@@ -908,6 +985,9 @@ impl ActivityIndicator {
                         .flex()
                         .flex_col()
                         .child(Self::card_element(card, &theme, cx))
+                        .when(conflicts > 0, |d| {
+                            d.child(Self::needs_you(conflicts, &theme, cx))
+                        })
                         .child(Self::downloads(&downloads, &theme, cx)),
                 ))
                 .when_some(covers, |d, row| d.child(Self::covers(row, &theme, cx))),

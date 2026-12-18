@@ -15,6 +15,7 @@ use super::{
     Back, Navigate, ReadChapter,
     activity::{ActivityEvent, ActivityIndicator},
     button,
+    conflicts::{ConflictDialog, ConflictEvent},
     discover::{DiscoverView, OpenDiscover},
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
@@ -72,6 +73,8 @@ pub struct AppRoot {
     first_run: Entity<FirstRunView>,
     inbox: Entity<LinkInbox>,
     dialog: Option<Entity<ListDialog>>,
+    /// The dialog of changes made on both sides, when open.
+    conflicts: Option<Entity<ConflictDialog>>,
     palette: Option<Entity<Palette>>,
     /// The covers, for the palette's results.
     images: Entity<ImageCache>,
@@ -148,14 +151,21 @@ impl AppRoot {
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
         let activity = cx.new(|cx| ActivityIndicator::new(services.clone(), images.clone(), cx));
         Self::follow_navigation(&activity, cx);
-        cx.subscribe(&activity, |this, _, event: &ActivityEvent, cx| {
-            if *event == ActivityEvent::SeeChanges {
-                // Waiting and refused changes are listed with the sync.
-                this.settings
-                    .update(cx, |s, cx| s.show(super::settings::Section::Tracker, cx));
-                this.navigate(Route::Settings, cx);
-            }
-        })
+        cx.subscribe_in(
+            &activity,
+            window,
+            |this, _, event: &ActivityEvent, window, cx| {
+                if *event == ActivityEvent::ReviewConflicts {
+                    this.open_conflicts(window, cx);
+                }
+                if *event == ActivityEvent::SeeChanges {
+                    // Waiting and refused changes are listed with the sync.
+                    this.settings
+                        .update(cx, |s, cx| s.show(super::settings::Section::Tracker, cx));
+                    this.navigate(Route::Settings, cx);
+                }
+            },
+        )
         .detach();
         let sidebar = cx.new(|cx| Sidebar::new(activity.clone(), cx));
         Self::follow_navigation(&sidebar, cx);
@@ -271,6 +281,7 @@ impl AppRoot {
             trending,
             inbox,
             dialog: None,
+            conflicts: None,
             palette: None,
             images,
             palette_return: None,
@@ -429,6 +440,35 @@ impl AppRoot {
         .detach();
         self.dialog = Some(dialog);
         cx.notify();
+    }
+
+    /// Opens the dialog of changes made on both sides.
+    pub fn open_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.conflicts.is_some() {
+            return;
+        }
+        let services = self.services.clone();
+        let dialog = cx.new(|cx| ConflictDialog::new(services, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, ConflictEvent::Close, window, cx| {
+                this.conflicts = None;
+                // Back where the dialog was opened from.
+                let chip = this.activity.read(cx).focus_handle().clone();
+                window.focus(&chip, cx);
+                cx.notify();
+            },
+        )
+        .detach();
+        self.conflicts = Some(dialog);
+        cx.notify();
+    }
+
+    /// The open conflicts dialog, for tests.
+    #[must_use]
+    pub fn conflict_dialog(&self) -> Option<&Entity<ConflictDialog>> {
+        self.conflicts.as_ref()
     }
 
     /// Opens the command palette over whatever is on screen, or closes it.
@@ -844,6 +884,22 @@ impl Render for AppRoot {
                         .child(dialog),
                 )
             })
+            .when_some(self.conflicts.clone(), |d, dialog| {
+                d.child(
+                    div()
+                        .id("conflict-backdrop")
+                        .debug_selector(|| "conflict-backdrop".into())
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(theme.layout.page_pad.0)
+                        .bg(theme.colors.backdrop)
+                        .occlude()
+                        .child(dialog),
+                )
+            })
             .when_some(self.palette.clone(), |d, palette| {
                 d.child(Self::palette_overlay(palette, &theme, window, cx))
             })
@@ -1010,6 +1066,7 @@ mod tests {
             last_error: None,
             sign_out_pending: false,
             held: 0,
+            conflicts: Vec::new(),
         })
     }
 

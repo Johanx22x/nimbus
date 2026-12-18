@@ -131,7 +131,8 @@ impl Store {
     ///   changes queued before any account signed in.
     /// - Another account's state is never used for this one: every link
     ///   to `tracker` is removed, with the remote status, score and
-    ///   progress it mirrored, and the old account's queued changes stay
+    ///   progress it mirrored and the lists last read, and the old
+    ///   account's queued changes and conflicts stay
     ///   tagged with it, held until it signs in again. Reading progress on
     ///   this device stays, but only chapters completed after the switch
     ///   count as the new account's reading. The switch is put after
@@ -160,6 +161,11 @@ impl Store {
                 Some(o) => {
                     tx.execute(
                         "DELETE FROM tracker_links WHERE tracker = ?1",
+                        [tracker.as_str()],
+                    )?;
+                    // The lists last read are the old account's.
+                    tx.execute(
+                        "DELETE FROM remote_lists WHERE tracker = ?1",
                         [tracker.as_str()],
                     )?;
                     let latest: Option<i64> = tx.query_row(
@@ -342,7 +348,8 @@ impl Store {
         self.write(move |tx| {
             Ok(tx.execute(
                 "UPDATE tracker_links
-                 SET status = NULL, score = NULL, remote_progress = NULL, synced_at = NULL
+                 SET status = NULL, score = NULL, remote_progress = NULL, synced_at = NULL,
+                     device_progress = NULL
                  WHERE tracker = ?1",
                 [tracker.as_str()],
             )?)

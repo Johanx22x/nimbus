@@ -5,12 +5,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0013: Single instance is a hard lock on the database
 
-- **Status:** Proposed. Being implemented on the branch
-  `m1/account-bound`; the details below may change with that work.
+- **Status:** Accepted. The maintainer accepted the hard lock on
+  2026-12-18.
 - **Date:** 2026-12-18
 - **Type:** Two-way door: one lock taken at start-up
-- **Note:** ADR 0007 is reserved for the account-bound sync ADR ("sync
-  state belongs to one account"), written on `m1/account-bound`.
 
 ## Context
 
@@ -41,9 +39,14 @@ database writer is possible.
   (`storage::Store`, `crates/storage/src/store.rs`).
 - The lock is held for the process's lifetime and released by the
   kernel when it exits, so a crash leaves no stale lock.
-- A process that cannot take the lock does not open a writer. What it
-  does instead (hand its request over, or tell the user and exit) is
-  settled by the implementation.
+- A process that cannot take the lock does not open a writer. As
+  implemented (`crates/app/src/shell.rs`): a second launch first hands
+  its request to the running instance over D-Bus or the socket, which
+  raises its window, and exits. Only when that hand-off is impossible
+  does it reach the lock; it waits a moment for a copy that is quitting,
+  then exits with an error saying the library is in use. A lock that
+  cannot be taken for another reason runs the app without the library
+  database, never with an unlocked writer.
 - D-Bus and the runtime-directory socket stay as they are: they carry
   links to the running instance. The data-directory lock is what makes
   single instance a guarantee rather than a convention.
@@ -65,8 +68,11 @@ database writer is possible.
 
 - A second launch never writes to the same library.
 - If the lock cannot be taken for a reason other than another instance
-  (a file system where `flock` fails, for example), the app cannot open
-  its library; the implementation decides what the user sees.
+  (a file system where `flock` fails, for example), the app runs
+  without its library.
+- Raising the running window is best effort: GPUI cannot pass the
+  launcher's activation token on, so a compositor that prevents focus
+  stealing may only mark the window as asking for attention.
 
 ## What would reopen it
 

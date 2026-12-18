@@ -51,6 +51,7 @@
 
 mod catalog_cache;
 mod codec;
+mod conflict;
 mod error;
 mod library;
 mod lock;

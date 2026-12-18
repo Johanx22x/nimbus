@@ -348,6 +348,13 @@ pub trait Tracker: Send + Sync {
         Capabilities::default()
     }
 
+    /// The hosts this adapter's image addresses may point to, for
+    /// [`ImageUrl::parse`] when an address kept earlier is read back.
+    /// None by default: an address that cannot be checked is dropped.
+    fn image_hosts(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// One entry of the user's list, read fresh; `None` if the work is not
     /// in the list.
     ///
