@@ -510,7 +510,9 @@ pub struct Feed {
     pending: Option<u64>,
     failure: Option<Failure>,
     /// Works an answer had that the policy left out.
-    hidden: usize,
+    /// The works the adult policy left out, each counted once however
+    /// often it comes back.
+    hidden: HashSet<RemoteId>,
     used: u64,
 }
 
@@ -522,7 +524,7 @@ impl Feed {
             next: Some(PageRequest::first(PER_PAGE)),
             pending: None,
             failure: None,
-            hidden: 0,
+            hidden: HashSet::new(),
             used,
         }
     }
@@ -569,7 +571,7 @@ impl Feed {
     /// Works the adult policy left out of the answers.
     #[must_use]
     pub fn hidden(&self) -> usize {
-        self.hidden
+        self.hidden.len()
     }
 
     /// What the list shows.
@@ -759,8 +761,14 @@ impl Discover {
     /// page on. Its works of the tab's medium, in order, are the top of
     /// the tab's own list, so they are kept, filtered as an answer is,
     /// and the next read is the tab's first page: what it repeats is
-    /// dropped, and the list goes on from there. `hidden` is how many
-    /// works of the medium the policy left out.
+    /// dropped, and the list goes on from there. `hidden` are the works
+    /// of the medium the policy left out of the shared list; a page that
+    /// brings them again does not count them twice.
+    ///
+    /// The tab's first page is read later than the shared list was, and
+    /// the ranking may have moved in between: its works already kept stay
+    /// where they are and only new ones are added, so the order may drift
+    /// a little from the tracker's until the list is read afresh.
     ///
     /// Does nothing, returning false, for another list, under another
     /// account or policy, for a list already kept or being read, or
@@ -770,7 +778,7 @@ impl Discover {
         &mut self,
         key: &FeedKey,
         cards: &[MediaCard],
-        hidden: usize,
+        hidden: &HashSet<RemoteId>,
         read_with: ReadTag,
     ) -> bool {
         if !Self::shares_trending(key)
@@ -782,13 +790,15 @@ impl Discover {
         let kind = convert::tab_kind(key.tab);
         let adult = stricter(self.tag.adult, read_with.adult);
         let mut ids = HashSet::new();
-        let items: Vec<MediaCard> = cards
-            .iter()
-            .filter(|c| c.media.kind == kind && allowed(c, adult))
-            .filter(|c| ids.insert(c.media.id))
-            .take(MAX_ITEMS)
-            .cloned()
-            .collect();
+        let mut hidden = hidden.clone();
+        let mut items = Vec::new();
+        for card in cards.iter().filter(|c| c.media.kind == kind) {
+            if !allowed(card, adult) {
+                hidden.insert(card.media.id);
+            } else if items.len() < MAX_ITEMS && ids.insert(card.media.id) {
+                items.push(card.clone());
+            }
+        }
         if items.len() < MIN_SHARED {
             return false;
         }
@@ -894,7 +904,7 @@ impl Discover {
                 let items = Arc::make_mut(&mut feed.items);
                 for card in page.items {
                     if !allowed(&card, adult) {
-                        feed.hidden += 1;
+                        feed.hidden.insert(card.media.id);
                         continue;
                     }
                     if card.media.kind == kind
@@ -1580,7 +1590,8 @@ mod tests {
         let k = key(MediaKind::Anime, DiscoverSort::Trending);
         assert!(Discover::shares_trending(&k));
         let shared = mixed(MIN_SHARED as u64 + 2);
-        assert!(d.seed(&k, &shared, 3, ReadTag::anonymous()));
+        let hidden: HashSet<RemoteId> = (7000..7003).map(RemoteId).collect();
+        assert!(d.seed(&k, &shared, &hidden, ReadTag::anonymous()));
         let feed = d.feed(&k).unwrap();
         let ids: Vec<u64> = feed.items().iter().map(|c| c.media.id.0).collect();
         let want: Vec<u64> = (1..=MIN_SHARED as u64 + 2).collect();
@@ -1611,21 +1622,21 @@ mod tests {
         let mut d = discover();
         let other_sort = key(MediaKind::Anime, DiscoverSort::Score);
         assert!(!Discover::shares_trending(&other_sort));
-        assert!(!d.seed(&other_sort, &shared, 0, ReadTag::anonymous()));
+        assert!(!d.seed(&other_sort, &shared, &HashSet::new(), ReadTag::anonymous()));
         let mut narrowed = key(MediaKind::Anime, DiscoverSort::Trending);
         narrowed.filters.year = Some(2026);
-        assert!(!d.seed(&narrowed, &shared, 0, ReadTag::anonymous()));
+        assert!(!d.seed(&narrowed, &shared, &HashSet::new(), ReadTag::anonymous()));
         let k = key(MediaKind::Anime, DiscoverSort::Trending);
         assert!(
-            !d.seed(&k, &shared, 0, open_tag()),
+            !d.seed(&k, &shared, &HashSet::new(), open_tag()),
             "another account's read"
         );
         // A list being read is left to its read.
         let r = d.open(&k).unwrap();
-        assert!(!d.seed(&k, &shared, 0, ReadTag::anonymous()));
+        assert!(!d.seed(&k, &shared, &HashSet::new(), ReadTag::anonymous()));
         assert!(d.finish(&k, r.generation, ok(page(1..3, 1, false))));
         assert!(
-            !d.seed(&k, &shared, 0, ReadTag::anonymous()),
+            !d.seed(&k, &shared, &HashSet::new(), ReadTag::anonymous()),
             "already kept"
         );
         assert_eq!(d.feed(&k).unwrap().items().len(), 2);
@@ -1637,10 +1648,10 @@ mod tests {
         let manga = key(MediaKind::Manga, DiscoverSort::Trending);
         // 4 * MIN_SHARED anime bring MIN_SHARED manga; one less is short.
         let shared = mixed(MIN_SHARED as u64 * 4 - 4);
-        assert!(!d.seed(&manga, &shared, 0, ReadTag::anonymous()));
+        assert!(!d.seed(&manga, &shared, &HashSet::new(), ReadTag::anonymous()));
         assert!(d.feed(&manga).is_none(), "nothing kept");
         let shared = mixed(MIN_SHARED as u64 * 4);
-        assert!(d.seed(&manga, &shared, 0, ReadTag::anonymous()));
+        assert!(d.seed(&manga, &shared, &HashSet::new(), ReadTag::anonymous()));
         assert!(
             d.feed(&manga)
                 .unwrap()
@@ -1657,14 +1668,39 @@ mod tests {
         let mut shared = mixed(MIN_SHARED as u64 + 1);
         shared[0].media.is_adult = Some(true);
         shared[1].media.is_adult = None;
-        assert!(d.seed(&k, &shared, 0, open_tag()));
+        assert!(d.seed(&k, &shared, &HashSet::new(), open_tag()));
         assert_eq!(d.feed(&k).unwrap().items().len(), MIN_SHARED + 1, "allowed");
         let mut d = discover();
         let tag = ReadTag::anonymous();
-        assert!(!d.seed(&k, &shared, 0, tag), "two left out: too few");
+        assert!(
+            !d.seed(&k, &shared, &HashSet::new(), tag),
+            "two left out: too few"
+        );
         shared.extend((5000..5002).map(|id| card(id, RKind::Anime, Some(false))));
-        assert!(d.seed(&k, &shared, 0, tag));
+        assert!(d.seed(&k, &shared, &HashSet::new(), tag));
         let items = d.feed(&k).unwrap().items();
         assert!(items.iter().all(|c| c.media.is_adult == Some(false)));
+    }
+
+    #[test]
+    fn a_work_left_out_of_the_seed_is_not_counted_again() {
+        let mut d = discover();
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
+        let mut shared = mixed(MIN_SHARED as u64);
+        // One adult work in the shared list, one the list already left out.
+        shared.push(card(8000, RKind::Anime, Some(true)));
+        let hidden: HashSet<RemoteId> = std::iter::once(RemoteId(8001)).collect();
+        assert!(d.seed(&k, &shared, &hidden, ReadTag::anonymous()));
+        assert_eq!(d.feed(&k).unwrap().hidden(), 2);
+        // The tab's first page brings both again, and one new one.
+        let r = d.more(&k).unwrap();
+        let mut p = page(1..3, 1, false);
+        p.items.extend(
+            [8000, 8001, 8002]
+                .into_iter()
+                .map(|id| card(id, RKind::Anime, Some(true))),
+        );
+        assert!(d.finish(&k, r.generation, ok(p)));
+        assert_eq!(d.feed(&k).unwrap().hidden(), 3, "each counted once");
     }
 }

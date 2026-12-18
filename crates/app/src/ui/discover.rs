@@ -819,14 +819,16 @@ impl DiscoverView {
         let shared = trending.read(cx);
         match shared.state(cx) {
             TrendingState::Loading => true,
-            TrendingState::Ready => shared.shared().is_some_and(|s| {
-                let hidden = s
-                    .hidden
-                    .get(&convert::tab_kind(key.tab))
-                    .copied()
-                    .unwrap_or(0);
-                self.lists.seed(key, s.cards, hidden, s.tag)
-            }),
+            TrendingState::Ready => {
+                let now = cx.background_executor().now();
+                // An old list, or one with too few of the tab's works:
+                // the tab reads its own.
+                shared.shared(now).is_some_and(|s| {
+                    let none = HashSet::new();
+                    let hidden = s.hidden.get(&convert::tab_kind(key.tab)).unwrap_or(&none);
+                    self.lists.seed(key, s.cards, hidden, s.tag)
+                })
+            }
             TrendingState::Unavailable | TrendingState::Empty | TrendingState::Failed => false,
         }
     }
@@ -2184,6 +2186,41 @@ mod tests {
         run_all(cx);
         assert_eq!(f.fake.browses().len(), 3);
         assert_eq!(f.fake.browses()[2].kind, Some(RemoteKind::Anime));
+    }
+
+    #[gpui::test]
+    fn an_old_shared_list_leaves_the_view_to_read_its_own(cx: &mut TestAppContext) {
+        use crate::services::{discover::MIN_SHARED, trending::SHARE_FOR};
+        let f = fixture(None, cx);
+        anime(&f, 1..=MIN_SHARED as u64 + 4);
+        let trending = cx.new(|cx| Trending::new(f.services.clone(), cx));
+        // Home read it a while ago.
+        trending.update(cx, Trending::want);
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(SHARE_FOR + Duration::from_secs(1));
+        let view = sharing(&f, &trending, cx);
+        show(&view, cx);
+        let kinds: Vec<_> = f.fake.browses().iter().map(|q| q.kind).collect();
+        assert_eq!(kinds, [None, Some(RemoteKind::Anime)], "read afresh");
+        assert_eq!(ids(&view, cx).len(), MIN_SHARED + 4);
+    }
+
+    #[gpui::test]
+    fn an_unrelated_services_event_leaves_the_list_where_it_is(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=3);
+        let view = headless(&f, cx);
+        show(&view, cx);
+        settle(cx);
+        let reads = f.fake.count("browse");
+        status_changed(&f, cx);
+        view.read_with(cx, |v, _| {
+            assert!(v.debounce.is_none(), "the title order changed nothing");
+        });
+        settle(cx);
+        assert_eq!(f.fake.count("browse"), reads, "nothing read again");
+        assert_eq!(ids(&view, cx), [1, 2, 3]);
     }
 
     #[gpui::test]

@@ -45,6 +45,12 @@ use super::{
 /// list notifies when it is up, so a screen still showing it asks again.
 pub const RETRY: Duration = super::airing::RETRY_AFTER;
 
+/// How long what was read may start another list ([`Trending::shared`]):
+/// the ranking moves slowly, so a list read a few minutes ago is still
+/// the top of a medium's own; an older one is left alone and that list
+/// reads itself.
+pub const SHARE_FOR: Duration = Duration::from_mins(5);
+
 /// What [`Trending::cards`] holds, as a screen draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrendingState {
@@ -67,8 +73,8 @@ pub struct Shared<'a> {
     pub tag: ReadTag,
     /// The works, anime and manga, in the tracker's order.
     pub cards: &'a [MediaCard],
-    /// How many works of each medium the policy left out.
-    pub hidden: &'a HashMap<MediaKind, usize>,
+    /// The works of each medium the policy left out.
+    pub hidden: &'a HashMap<MediaKind, HashSet<RemoteId>>,
 }
 
 /// The shared trending list.
@@ -82,7 +88,9 @@ pub struct Trending {
     /// The works kept, in the tracker's order, without repeats.
     cards: Vec<MediaCard>,
     ids: HashSet<RemoteId>,
-    hidden: HashMap<MediaKind, usize>,
+    hidden: HashMap<MediaKind, HashSet<RemoteId>>,
+    /// When the works kept were read, for [`SHARE_FOR`].
+    read_at: Option<Instant>,
     /// The page to read while nothing is kept; `None` once one kept
     /// something or the list ran out.
     next: Option<PageRequest>,
@@ -113,6 +121,7 @@ impl Trending {
             cards: Vec::new(),
             ids: HashSet::new(),
             hidden: HashMap::new(),
+            read_at: None,
             next: Some(PageRequest::first(PER_PAGE)),
             failure: None,
             failed_at: None,
@@ -144,6 +153,7 @@ impl Trending {
             cards: Vec::new(),
             ids: HashSet::new(),
             hidden: HashMap::new(),
+            read_at: None,
             next: Some(PageRequest::first(PER_PAGE)),
             failure: None,
             failed_at: None,
@@ -213,7 +223,10 @@ impl Trending {
                         let adult = discover::stricter(this.tag.adult, read_with.adult);
                         for card in answer.items {
                             if !discover::allowed(&card, adult) {
-                                *this.hidden.entry(card.media.kind).or_default() += 1;
+                                this.hidden
+                                    .entry(card.media.kind)
+                                    .or_default()
+                                    .insert(card.media.id);
                             } else if this.ids.insert(card.media.id) {
                                 this.cards.push(card);
                             }
@@ -223,6 +236,9 @@ impl Trending {
                                 this.cards.is_empty() && answer.has_next && p.page < MAX_PAGES
                             })
                             .map(PageRequest::next);
+                        if !this.cards.is_empty() {
+                            this.read_at = Some(now);
+                        }
                         // A page the policy emptied: read the next.
                         if let Some(next) = this.next {
                             this.run(next, cx);
@@ -274,12 +290,15 @@ impl Trending {
             .collect()
     }
 
-    /// What was read, for another list to start from: `None` until a
-    /// read kept works. Whoever takes it checks the tag and filters by
-    /// its own policy.
+    /// What was read, for another list to start from at `now`: `None`
+    /// until a read kept works, and once it is older than [`SHARE_FOR`].
+    /// Whoever takes it checks the tag and filters by its own policy.
     #[must_use]
-    pub fn shared(&self) -> Option<Shared<'_>> {
-        (!self.cards.is_empty()).then_some(Shared {
+    pub fn shared(&self, now: Instant) -> Option<Shared<'_>> {
+        let fresh = self
+            .read_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= SHARE_FOR);
+        (fresh && !self.cards.is_empty()).then_some(Shared {
             tag: self.tag,
             cards: &self.cards,
             hidden: &self.hidden,
@@ -448,7 +467,9 @@ mod tests {
         f.fake.put_work(RKind::Anime, 1, "One", false);
         want(&f, cx);
         assert_eq!(state(&f, cx), TrendingState::Loading);
-        assert!(f.trending.read_with(cx, |t, _| t.shared().is_none()));
+        assert!(f.trending.read_with(cx, |t, cx| {
+            t.shared(cx.background_executor().now()).is_none()
+        }));
         run_jobs(&jobs, 1, cx);
         assert_eq!(state(&f, cx), TrendingState::Ready);
     }
@@ -500,8 +521,9 @@ mod tests {
         assert_eq!(ids(&f, cx), [999]);
         let pages: Vec<u32> = f.fake.browses().iter().map(|q| q.page.page).collect();
         assert_eq!(pages, [1, 2]);
-        let hidden = f.trending.read_with(cx, |t, _| {
-            t.shared().map(|s| s.hidden.get(&RKind::Anime).copied())
+        let hidden = f.trending.read_with(cx, |t, cx| {
+            t.shared(cx.background_executor().now())
+                .map(|s| s.hidden.get(&RKind::Anime).map(HashSet::len))
         });
         assert_eq!(hidden, Some(Some(usize::from(discover::PER_PAGE))));
     }
@@ -551,8 +573,8 @@ mod tests {
         f.shared.set(Some(session(Some(true))));
         f.services.update(cx, |s, cx| s.apply(Event::Upstream, cx));
         want(&f, cx);
-        let (tag, shared) = f.trending.read_with(cx, |t, _| {
-            let s = t.shared().expect("read");
+        let (tag, shared) = f.trending.read_with(cx, |t, cx| {
+            let s = t.shared(cx.background_executor().now()).expect("read");
             (
                 s.tag,
                 s.cards.iter().map(|c| c.media.id.0).collect::<Vec<_>>(),
@@ -563,6 +585,42 @@ mod tests {
             .read_with(cx, |s, _| s.catalog().map(|c| c.tag()));
         assert_eq!(Some(tag), now);
         assert_eq!(shared, [1, 10], "both media, as read");
+    }
+
+    #[gpui::test]
+    fn a_work_twice_in_the_answer_is_kept_once(cx: &mut TestAppContext) {
+        let f = fixture(inline_runner(), cx);
+        f.fake.put_work(RKind::Anime, 1, "One", false);
+        f.fake.put_work(RKind::Manga, 10, "Ten", false);
+        f.fake.put_work(RKind::Anime, 1, "One again", false);
+        want(&f, cx);
+        assert_eq!(ids(&f, cx), [1, 10]);
+    }
+
+    #[gpui::test]
+    fn an_answer_read_under_a_stricter_policy_keeps_to_it(cx: &mut TestAppContext) {
+        let (f, jobs) = held(cx);
+        f.fake.put_work(RKind::Anime, 1, "One", false);
+        f.fake.put_work(RKind::Anime, 2, "Adult", true);
+        f.fake.leak_adult();
+        // The list asks under a session that allows adult works.
+        f.shared.set(Some(session(Some(true))));
+        f.services.update(cx, |s, cx| s.apply(Event::Upstream, cx));
+        want(&f, cx);
+        // The read itself runs once the account turned adult works off,
+        // before anything told the list.
+        f.shared.set(Some(session(Some(false))));
+        run_jobs(&jobs, 1, cx);
+        let kept: Vec<u64> = f.trending.read_with(cx, |t, cx| {
+            let s = t.shared(cx.background_executor().now()).expect("read");
+            s.cards.iter().map(|c| c.media.id.0).collect()
+        });
+        assert_eq!(kept, [1], "the stricter of the two policies");
+        let hidden = f.trending.read_with(cx, |t, cx| {
+            t.shared(cx.background_executor().now())
+                .and_then(|s| s.hidden.get(&RKind::Anime).map(HashSet::len))
+        });
+        assert_eq!(hidden, Some(1));
     }
 
     #[gpui::test]
