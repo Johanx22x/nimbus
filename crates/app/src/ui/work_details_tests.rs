@@ -396,6 +396,14 @@ fn the_trailers_shade_covers_exactly_its_thumbnail(cx: &mut TestAppContext) {
     let shade = rig.bounds("work-trailer-shade").expect("its shade");
     assert_eq!(art, card);
     assert_eq!(shade, art);
+    // Both rounded as the card, on every corner.
+    let r = crate::theme::Theme::shelf_dark("sans-serif".into())
+        .radii
+        .card;
+    let want = art_frame::testing::expected(art_frame::all(r));
+    for part in ["work-trailer-art", "work-trailer-shade"] {
+        assert_eq!(art_frame::testing::corners_of(part), Some(want), "{part}");
+    }
 }
 
 #[gpui::test]

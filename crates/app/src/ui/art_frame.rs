@@ -152,6 +152,8 @@ impl ArtFrame {
         let corners = self.corners;
         let fill = |selector: Option<String>| {
             let d = round(div().absolute().inset_0(), corners);
+            #[cfg(test)]
+            let d = testing::record(selector.as_deref(), d);
             match selector {
                 Some(s) => d.debug_selector(move || s.clone()),
                 None => d,
@@ -164,7 +166,10 @@ impl ArtFrame {
             .into_iter()
             .map(|(part, layer)| {
                 let d = round(layer.absolute().inset_0(), corners);
-                match name(part) {
+                let selector = name(part);
+                #[cfg(test)]
+                let d = testing::record(selector.as_deref(), d);
+                match selector {
                     Some(s) => d.debug_selector(move || s.clone()),
                     None => d,
                 }
@@ -174,6 +179,64 @@ impl ArtFrame {
             .children(art)
             .children(layers)
             .children(self.children)
+    }
+}
+
+/// What frames were built with, for tests: GPUI's test bounds say where
+/// a layer is, not how it is rounded.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::{cell::RefCell, collections::HashMap};
+
+    use gpui::{AbsoluteLength, Corners, Div, Pixels, Styled as _};
+
+    thread_local! {
+        static BUILT: RefCell<HashMap<String, Corners<Option<AbsoluteLength>>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    /// Notes the corner radii `part` (a frame's art or layer, by its
+    /// selector) was given, as its style holds them.
+    pub(super) fn record(part: Option<&str>, mut d: Div) -> Div {
+        let Some(part) = part else { return d };
+        let c = d.style().corner_radii.clone();
+        let corners = Corners {
+            top_left: c.top_left,
+            top_right: c.top_right,
+            bottom_right: c.bottom_right,
+            bottom_left: c.bottom_left,
+        };
+        BUILT.with(|b| b.borrow_mut().insert(part.to_owned(), corners));
+        d
+    }
+
+    /// The corners the frame part `selector` was last built with; `None`
+    /// for a part never built, and for a corner left unrounded.
+    pub(crate) fn corners_of(selector: &str) -> Option<Corners<Option<Pixels>>> {
+        BUILT.with(|b| {
+            b.borrow().get(selector).map(|c| {
+                let px = |l: &Option<AbsoluteLength>| match l {
+                    Some(AbsoluteLength::Pixels(p)) => Some(*p),
+                    _ => None,
+                };
+                Corners {
+                    top_left: px(&c.top_left),
+                    top_right: px(&c.top_right),
+                    bottom_right: px(&c.bottom_right),
+                    bottom_left: px(&c.bottom_left),
+                }
+            })
+        })
+    }
+
+    /// `corners` as [`corners_of`] gives them.
+    pub(crate) fn expected(corners: Corners<Pixels>) -> Corners<Option<Pixels>> {
+        Corners {
+            top_left: Some(corners.top_left),
+            top_right: Some(corners.top_right),
+            bottom_right: Some(corners.bottom_right),
+            bottom_left: Some(corners.bottom_left),
+        }
     }
 }
 
@@ -280,6 +343,11 @@ mod tests {
         assert_eq!(art, frame);
         for layer in ["probe-shade", "probe-tint"] {
             assert_eq!(cx.debug_bounds(layer), Some(art), "{layer}");
+        }
+        // And every one is rounded as the frame.
+        let want = testing::expected(top(px(12.0)));
+        for part in ["probe-art", "probe-shade", "probe-tint"] {
+            assert_eq!(testing::corners_of(part), Some(want), "{part}");
         }
         let chip = cx.debug_bounds("probe-chip").expect("the chip");
         assert!(art.contains(&chip.origin) && chip.right() <= art.right());

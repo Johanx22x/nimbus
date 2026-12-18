@@ -905,6 +905,7 @@ impl ScheduleView {
         )
         .art;
         let group = SharedString::from(format!("schedule-entry-{d}-{n}"));
+        let mark_selector = format!("schedule-entry-{d}-{n}-mine");
         let chip = |text: SharedString, bg: gpui::Rgba, fg: gpui::Rgba| {
             div()
                 .absolute()
@@ -1003,6 +1004,7 @@ impl ScheduleView {
                     // Clear of the card's rounded corners: a square bar
                     // flush with them would stand past them.
                     div()
+                        .debug_selector(move || mark_selector.clone())
                         .absolute()
                         .left_0()
                         .top(theme.radii.card)
@@ -2270,6 +2272,33 @@ mod tests {
             r.opened.lock().unwrap().as_slice(),
             [Route::Work(WorkKey::Remote(key(7)))]
         );
+    }
+
+    #[gpui::test]
+    fn the_mark_of_a_work_of_mine_stays_clear_of_the_cards_corners(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.click("schedule-scope-all");
+        let radius = Theme::shelf_dark("sans-serif".into()).radii.card;
+        let mut marks = 0;
+        for d in 0..7 {
+            for n in 0..6 {
+                let Some(bar) = bounds(&mut r, &format!("schedule-entry-{d}-{n}-mine")) else {
+                    continue;
+                };
+                let card = bounds(&mut r, &format!("schedule-entry-{d}-{n}")).expect("its card");
+                assert!(
+                    bar.top() >= card.top() + radius - px(0.01),
+                    "{bar:?} {card:?}"
+                );
+                assert!(
+                    bar.bottom() <= card.bottom() - radius + px(0.01),
+                    "{bar:?} {card:?}"
+                );
+                assert!(bar.size.height > px(0.0));
+                marks += 1;
+            }
+        }
+        assert!(marks > 0, "a work of mine is marked");
     }
 
     #[gpui::test]
