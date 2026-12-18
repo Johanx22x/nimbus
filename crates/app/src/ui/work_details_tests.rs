@@ -1126,7 +1126,7 @@ fn the_last_earlier_rows_hand_focus_to_the_first_row_in_view(cx: &mut TestAppCon
 
 /// [`fake`] with fourteen related works and fourteen recommendations on
 /// the anime, more than any window fits in a row.
-fn fake_with_many() -> Arc<CatalogFake> {
+pub(crate) fn fake_with_many() -> Arc<CatalogFake> {
     let fake = fake();
     let mut p = page(MediaKind::Anime);
     p.facts.related = (0..14)
@@ -1143,27 +1143,35 @@ fn fake_with_many() -> Arc<CatalogFake> {
 }
 
 /// The bounds of `selector`, built at run time.
-fn named(rig: &mut Rig<'_>, selector: String) -> Option<Bounds<Pixels>> {
-    rig.cx.debug_bounds(Box::leak(selector.into_boxed_str()))
+pub(crate) fn named(cx: &mut VisualTestContext, selector: String) -> Option<Bounds<Pixels>> {
+    cx.debug_bounds(Box::leak(selector.into_boxed_str()))
+}
+
+/// Lets the page settle and draws it.
+fn redraw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
 }
 
 /// Checks that the `section`'s cards are one row inside the page box,
 /// then walks focus along it with the Right key to its last card, which
 /// ends in view.
-fn one_row_to_the_end(rig: &mut Rig<'_>, section: &str, row: &CoverRow) {
-    let page = rig.bounds("work-top").expect("the header");
-    let strip = named(rig, format!("{section}-row")).expect("the row");
+pub(crate) fn one_row_to_the_end(cx: &mut VisualTestContext, section: &str, row: &CoverRow) {
+    let page = cx.debug_bounds("work-top").expect("the header");
+    let strip = named(cx, format!("{section}-row")).expect("the row");
     assert!(
         strip.left() >= page.left() - px(0.5) && strip.right() <= page.right() + px(0.5),
         "{section}: {strip:?} past {page:?}"
     );
-    let first = named(rig, format!("{section}-0")).expect("a card");
+    let first = named(cx, format!("{section}-0")).expect("a card");
     for i in 1..14 {
-        let b = named(rig, format!("{section}-{i}")).expect("every card is drawn");
+        let b = named(cx, format!("{section}-{i}")).expect("every card is drawn");
         assert_eq!(b.top(), first.top(), "{section}-{i} is on the first row");
         assert!(b.left() > first.left());
     }
-    let last = named(rig, format!("{section}-13")).expect("the last card");
+    let last = named(cx, format!("{section}-13")).expect("the last card");
     assert!(
         last.right() > strip.right(),
         "the last card starts out of view"
@@ -1174,40 +1182,40 @@ fn one_row_to_the_end(rig: &mut Rig<'_>, section: &str, row: &CoverRow) {
         "{first:?} {strip:?}"
     );
     assert!(
-        named(rig, format!("{section}-row-on")).is_some(),
+        named(cx, format!("{section}-row-on")).is_some(),
         "an arrow says there is more"
     );
     assert!(
-        named(rig, format!("{section}-row-back")).is_none(),
+        named(cx, format!("{section}-row-back")).is_none(),
         "nothing before the start"
     );
-    let h = rig.cx.update(|_, cx| row.handle(0, cx));
-    rig.cx.update(|window, cx| h.focus(window, cx));
-    rig.draw();
+    let h = cx.update(|_, cx| row.handle(0, cx));
+    cx.update(|window, cx| h.focus(window, cx));
+    redraw(cx);
     for _ in 0..13 {
-        rig.cx.simulate_keystrokes("right");
-        rig.draw();
+        cx.simulate_keystrokes("right");
+        redraw(cx);
     }
-    let last_focus = rig.cx.update(|_, cx| row.handle(13, cx));
-    assert!(rig.cx.update(|window, _| last_focus.is_focused(window)));
-    let last = named(rig, format!("{section}-13")).expect("the last card");
+    let last_focus = cx.update(|_, cx| row.handle(13, cx));
+    assert!(cx.update(|window, _| last_focus.is_focused(window)));
+    let last = named(cx, format!("{section}-13")).expect("the last card");
     // In view with its whole focus ring, inside the strip that scrolls.
     let focus_ring = crate::ui::FOCUS_RING;
-    let strip = named(rig, format!("{section}-row-strip")).expect("the strip");
+    let strip = named(cx, format!("{section}-row-strip")).expect("the strip");
     assert!(
         last.left() - focus_ring >= strip.left() - px(0.01)
             && last.right() + focus_ring <= strip.right() + px(0.01),
         "{section}: {last:?} and its ring in view of {strip:?}"
     );
     // At the end, the arrow on is gone and the one back is there.
-    assert!(named(rig, format!("{section}-row-on")).is_none());
-    assert!(named(rig, format!("{section}-row-back")).is_some());
+    assert!(named(cx, format!("{section}-row-on")).is_none());
+    assert!(named(cx, format!("{section}-row-back")).is_some());
 }
 
 #[gpui::test]
 fn related_works_and_recommendations_are_one_row_on_a_wide_window(cx: &mut TestAppContext) {
     let fake = fake_with_many();
-    let mut rig = rig_with(
+    let rig = rig_with(
         cx,
         &fake,
         inline_runner(),
@@ -1221,14 +1229,14 @@ fn related_works_and_recommendations_are_one_row_on_a_wide_window(cx: &mut TestA
             v.tracked().recommended_row().clone(),
         )
     });
-    one_row_to_the_end(&mut rig, "work-related", &rows.0);
-    one_row_to_the_end(&mut rig, "work-recommendations", &rows.1);
+    one_row_to_the_end(rig.cx, "work-related", &rows.0);
+    one_row_to_the_end(rig.cx, "work-recommendations", &rows.1);
 }
 
 #[gpui::test]
 fn related_works_and_recommendations_are_one_row_at_the_minimum_window(cx: &mut TestAppContext) {
     let fake = fake_with_many();
-    let mut rig = rig_with(
+    let rig = rig_with(
         cx,
         &fake,
         inline_runner(),
@@ -1242,8 +1250,8 @@ fn related_works_and_recommendations_are_one_row_at_the_minimum_window(cx: &mut 
             v.tracked().recommended_row().clone(),
         )
     });
-    one_row_to_the_end(&mut rig, "work-related", &rows.0);
-    one_row_to_the_end(&mut rig, "work-recommendations", &rows.1);
+    one_row_to_the_end(rig.cx, "work-related", &rows.0);
+    one_row_to_the_end(rig.cx, "work-recommendations", &rows.1);
 }
 
 #[gpui::test]

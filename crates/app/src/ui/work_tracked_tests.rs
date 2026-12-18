@@ -894,3 +894,26 @@ fn an_offline_listed_page_offers_to_try_again(cx: &mut TestAppContext) {
     assert!(!rig.has("work-page-failed") && !rig.has("work-page-retry"));
     assert!(rig.has("work-side") && rig.has("work-characters"));
 }
+
+#[gpui::test]
+fn a_listed_works_related_works_and_recommendations_are_one_row(cx: &mut TestAppContext) {
+    for (w, h) in [(2560.0, 1440.0), (880.0, 600.0)] {
+        let fake = fixtures::fake_with_many();
+        let rig = rig_with(
+            cx,
+            &fake,
+            inline_runner(),
+            LocalSnapshot::default(),
+            (w, h),
+            listed(RKind::Anime, 1),
+        );
+        let rows = rig.view.update(rig.cx, |v, _| {
+            (
+                v.tracked().related_row().clone(),
+                v.tracked().recommended_row().clone(),
+            )
+        });
+        fixtures::one_row_to_the_end(rig.cx, "work-related", &rows.0);
+        fixtures::one_row_to_the_end(rig.cx, "work-recommendations", &rows.1);
+    }
+}
