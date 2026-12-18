@@ -227,10 +227,31 @@ impl Services {
         self.send(Command::SyncNow);
     }
 
-    /// Records reading progress; the sync worker sends it after a quiet
-    /// moment. For the reader (phase 2).
+    /// Records reading progress: the sync worker writes it, with the
+    /// tracker update it calls for, and sends that after a quiet moment.
+    /// Without a sync worker it is written here, so reading is never lost
+    /// for want of a tracker.
     pub fn record_progress(&self, chapter: ChapterId, progress: ChapterProgress) {
-        self.send(Command::Progress(chapter, progress));
+        if !self.send(Command::Progress(chapter, progress)) {
+            self.save_progress_now(chapter, progress);
+        }
+    }
+
+    /// Writes reading progress on this thread, with its tracker update,
+    /// instead of handing it to the worker: for the last progress of a
+    /// session as the app quits, when the worker may not get to it. The
+    /// next sync pass sends what was queued.
+    pub fn save_progress_now(&self, chapter: ChapterId, progress: ChapterProgress) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let written = match &self.tracker_key {
+            Some(key) => sync::record_progress(store, key, chapter, progress).map(|_| ()),
+            None => store.set_progress(chapter, progress).map(|_| ()),
+        };
+        if let Err(e) = written {
+            tracing::warn!("cannot record progress: {e}");
+        }
     }
 
     /// Scans `folders` again in the background. For the settings screen
@@ -366,5 +387,28 @@ mod tests {
             ),
             "{writes:?}"
         );
+    }
+
+    #[gpui::test]
+    fn progress_is_kept_without_a_tracker(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: None,
+            tokens: Box::new(Fixed(None)),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        let work = f.store.works(None).unwrap()[0].id;
+        let chapter = f.store.chapters(work).unwrap()[0].id;
+        let progress = ChapterProgress {
+            page: 3,
+            completed: false,
+            updated_at: Timestamp::from_millis(5),
+        };
+        services.read_with(cx, |s, _| s.record_progress(chapter, progress));
+        assert_eq!(f.store.progress(chapter).unwrap(), Some(progress));
     }
 }
