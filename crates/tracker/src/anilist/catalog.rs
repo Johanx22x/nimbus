@@ -13,7 +13,7 @@ use crate::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
     DiscoverList, DiscoverSort, Error, Genre, ImageUrl, Media, MediaCard, MediaDetails,
     MediaFormat, MediaKind, NextAiring, PageRequest, ReleaseStatus, RemoteId, ResultPage, Rgb,
-    SearchQuery, Season, Tag, TimeRange,
+    SearchQuery, Season, Tag, TimeRange, TitleOrder,
     error::clean,
     text::{MAX_GENRE_CHARS, MAX_LABELS, label, plain_text},
 };
@@ -85,18 +85,22 @@ const SORT_TRENDING: &[&str] = &["TRENDING_DESC", "POPULARITY_DESC", "ID"];
 const SORT_POPULAR: &[&str] = &["POPULARITY_DESC", "ID"];
 const SORT_TOP: &[&str] = &["SCORE_DESC", "POPULARITY_DESC", "ID"];
 const SORT_NEWEST: &[&str] = &["START_DATE_DESC", "ID"];
-const SORT_TITLE: &[&str] = &["TITLE_ROMAJI", "ID"];
+const SORT_ROMAJI: &[&str] = &["TITLE_ROMAJI", "ID"];
+const SORT_ENGLISH: &[&str] = &["TITLE_ENGLISH", "ID"];
+const SORT_NATIVE: &[&str] = &["TITLE_NATIVE", "ID"];
 const SORT_AIRING: &[&str] = &["TIME", "ID"];
 
 /// Every `MediaSort` value sent, for the schema check.
 #[cfg(test)]
-pub(crate) const MEDIA_SORTS_USED: [&[&str]; 6] = [
+pub(crate) const MEDIA_SORTS_USED: [&[&str]; 8] = [
     SORT_SEARCH,
     SORT_TRENDING,
     SORT_POPULAR,
     SORT_TOP,
     SORT_NEWEST,
-    SORT_TITLE,
+    SORT_ROMAJI,
+    SORT_ENGLISH,
+    SORT_NATIVE,
 ];
 /// Every `AiringSort` value sent, for the schema check.
 #[cfg(test)]
@@ -109,7 +113,9 @@ fn sort_of(sort: DiscoverSort) -> &'static [&'static str] {
         DiscoverSort::Popularity => SORT_POPULAR,
         DiscoverSort::Score => SORT_TOP,
         DiscoverSort::Newest => SORT_NEWEST,
-        DiscoverSort::Title => SORT_TITLE,
+        DiscoverSort::Title(TitleOrder::Romaji) => SORT_ROMAJI,
+        DiscoverSort::Title(TitleOrder::English) => SORT_ENGLISH,
+        DiscoverSort::Title(TitleOrder::Native) => SORT_NATIVE,
         DiscoverSort::Relevance => SORT_SEARCH,
     }
 }
@@ -331,11 +337,14 @@ fn check_page(p: PageRequest) -> Result<(), Error> {
     Ok(())
 }
 
-fn page_vars(p: PageRequest, kind: MediaKind) -> Map<String, Value> {
+/// The page variables, with the type unless the list mixes both.
+fn page_vars(p: PageRequest, kind: Option<MediaKind>) -> Map<String, Value> {
     let mut vars = Map::new();
     vars.insert("page".into(), json!(p.page));
     vars.insert("perPage".into(), json!(p.per_page));
-    vars.insert("type".into(), json!(kind_name(kind)));
+    if let Some(kind) = kind {
+        vars.insert("type".into(), json!(kind_name(kind)));
+    }
     vars
 }
 
@@ -399,11 +408,11 @@ impl Client {
     ) -> Result<ResultPage<MediaCard>, Error> {
         check_page(q.page)?;
         let text = search_text(&q.text)?;
-        let mut vars = page_vars(q.page, q.kind);
+        let mut vars = page_vars(q.page, Some(q.kind));
         vars.insert("search".into(), json!(text));
         sort_var(&mut vars, SORT_SEARCH);
         adult_var(&mut vars, q.adult);
-        self.media_page(token, q.kind, q.page, q.adult, vars)
+        self.media_page(token, Some(q.kind), q.page, q.adult, vars)
     }
     pub(super) fn read_browse(
         &self,
@@ -446,9 +455,13 @@ impl Client {
         sort_var(&mut vars, sort_of(sort));
         if let Some(status) = status {
             vars.insert("status".into(), json!(name_of(&RELEASE_STATUSES, status)));
+        } else if sort == DiscoverSort::Newest {
+            // Announced works carry start dates to come: the newest list is
+            // of works already out.
+            vars.insert("statusNot".into(), json!("NOT_YET_RELEASED"));
         }
         if let Some(format) = f.format {
-            if format.kind() != q.kind {
+            if q.kind.is_some_and(|k| format.kind() != k) {
                 return Err(Error::Invalid("the format belongs to the other kind"));
             }
             vars.insert("format".into(), json!(name_of(&FORMATS, format)));
@@ -468,17 +481,7 @@ impl Client {
             }
             vars.insert(var.into(), json!(names));
         }
-        // Adult works are out: a genre that holds nothing else is never
-        // asked for, whatever the caller sent.
-        if q.adult == AdultContent::Exclude
-            && f.genres
-                .iter()
-                .any(|g| ADULT_ONLY_GENRES.iter().any(|a| a.eq_ignore_ascii_case(g)))
-        {
-            return Err(Error::Invalid(
-                "an adult-only genre while adult works are out",
-            ));
-        }
+        self.check_adult_names(q)?;
         if let Some(y) = f.year.or(season.and_then(|(_, y)| y))
             && !(1..=9999).contains(&y)
         {
@@ -486,7 +489,7 @@ impl Client {
         }
         match season {
             Some((_, None)) => return Err(Error::Invalid("a season needs a year")),
-            Some(_) if q.kind == MediaKind::Manga => {
+            Some(_) if q.kind == Some(MediaKind::Manga) => {
                 return Err(Error::Invalid("seasons are for anime"));
             }
             // The season's year, which may start the December before.
@@ -508,10 +511,36 @@ impl Client {
         self.media_page(token, q.kind, q.page, q.adult, vars)
     }
 
+    /// Adult works are out: a genre that holds nothing else, or a tag the
+    /// last tag read marked adult, is never asked for, whatever the caller
+    /// sent.
+    fn check_adult_names(&self, q: &BrowseQuery) -> Result<(), Error> {
+        if q.adult == AdultContent::Include {
+            return Ok(());
+        }
+        let f = &q.filters;
+        if f.genres
+            .iter()
+            .any(|g| ADULT_ONLY_GENRES.iter().any(|a| a.eq_ignore_ascii_case(g)))
+        {
+            return Err(Error::Invalid(
+                "an adult-only genre while adult works are out",
+            ));
+        }
+        let adult = self
+            .adult_tags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if f.tags.iter().any(|t| adult.contains(t)) {
+            return Err(Error::Invalid("an adult tag while adult works are out"));
+        }
+        Ok(())
+    }
+
     fn media_page(
         &self,
         token: Option<&AccessToken>,
-        kind: MediaKind,
+        kind: Option<MediaKind>,
         page: PageRequest,
         adult: AdultContent,
         vars: Map<String, Value>,
@@ -523,7 +552,16 @@ impl Client {
         let has_next = p.has_next();
         // The query already filters; this is the second line of defence.
         let (items, skipped) = decode_items(p.media, |v| {
-            let card = from_value::<WireCard>(v)?.into_card(kind)?;
+            let wire = from_value::<WireCard>(v)?;
+            // A mixed list has no kind to fall back on: each work must say
+            // which it is (an unknown type is refused when decoding).
+            let expected = match (kind, wire.media.kind.as_deref()) {
+                (Some(kind), _) => kind,
+                (None, Some("MANGA")) => MediaKind::Manga,
+                (None, Some(_)) => MediaKind::Anime,
+                (None, None) => return Err(Error::Decode("a work without a type".into())),
+            };
+            let card = wire.into_card(expected)?;
             Ok(allowed(&card.media, adult).then_some(card))
         });
         Ok(ResultPage {
@@ -577,26 +615,29 @@ impl Client {
         }
         let d: Data = self.run(queries::TAGS, &json!({}), None)?;
         let mut seen = std::collections::HashSet::new();
-        Ok(d.tags
+        let tags: Vec<Tag> = d
+            .tags
             .unwrap_or_default()
             .into_iter()
             .flatten()
             .filter_map(|t| {
-                // As with genres: a name that could not be sent back as
-                // it came is left out, not changed.
+                // The name goes back exactly as it came, so one that could
+                // not be sent is left out. The label is only for showing.
                 let name = t.name?;
-                if name.chars().any(char::is_control) {
+                if !filter_name(&name) {
                     return None;
                 }
-                let name = label(&name, MAX_GENRE_CHARS + 1);
-                if name.is_empty() || name.chars().count() > MAX_GENRE_LEN {
-                    return None;
-                }
+                let shown = label(&name, MAX_GENRE_CHARS);
                 let category = t
                     .category
                     .map(|c| label(&c, MAX_GENRE_CHARS))
                     .filter(|c| !c.is_empty());
                 Some(Tag {
+                    label: if shown.is_empty() {
+                        name.clone()
+                    } else {
+                        shown
+                    },
                     name,
                     category,
                     // Unknown is adult: it stays out while adult works do.
@@ -605,7 +646,17 @@ impl Client {
             })
             .filter(|t| seen.insert(t.name.clone()))
             .take(MAX_TAGS)
-            .collect())
+            .collect();
+        // Remembered so a browse that leaves adult works out refuses them.
+        *self
+            .adult_tags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tags
+            .iter()
+            .filter(|t| t.adult)
+            .map(|t| t.name.clone())
+            .collect();
+        Ok(tags)
     }
 
     pub(super) fn read_airing(

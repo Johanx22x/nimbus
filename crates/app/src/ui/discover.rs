@@ -43,7 +43,7 @@ use gpui::{
 };
 use tracker::{
     AdultContent, DiscoverSort, Genre, MediaCard, MediaFormat, MediaKind as RemoteKind,
-    ReleaseStatus, Season, SeasonYear, Tag, sync::WorkKey as RemoteKey,
+    ReleaseStatus, Season, SeasonYear, Tag, TitleOrder, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -169,7 +169,7 @@ const SORTS: [DiscoverSort; 5] = [
     DiscoverSort::Popularity,
     DiscoverSort::Score,
     DiscoverSort::Newest,
-    DiscoverSort::Title,
+    DiscoverSort::Title(TitleOrder::Romaji),
 ];
 
 /// The release statuses offered, in the Status control's order.
@@ -323,7 +323,7 @@ fn sort_label(s: DiscoverSort) -> &'static str {
         DiscoverSort::Popularity => "discover-sort-popularity",
         DiscoverSort::Score => "discover-sort-score",
         DiscoverSort::Newest => "discover-sort-newest",
-        DiscoverSort::Title => "discover-sort-title",
+        DiscoverSort::Title(_) => "discover-sort-title",
         DiscoverSort::Relevance => "discover-sort-relevance",
     }
 }
@@ -1186,7 +1186,7 @@ impl DiscoverView {
             (_, DiscoverSort::Popularity) => cx.t("discover-caption-popularity"),
             (_, DiscoverSort::Score) => cx.t("discover-caption-score"),
             (_, DiscoverSort::Newest) => cx.t("discover-caption-newest"),
-            (_, DiscoverSort::Title) => cx.t("discover-caption-title"),
+            (_, DiscoverSort::Title(_)) => cx.t("discover-caption-title"),
         });
         if let Some(text) = f
             .search
@@ -1996,7 +1996,10 @@ mod tests {
         view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
         settle(cx);
         assert_eq!(ids(&view, cx), [10]);
-        assert_eq!(f.fake.browses().pop().unwrap().kind, RemoteKind::Manga);
+        assert_eq!(
+            f.fake.browses().pop().unwrap().kind,
+            Some(RemoteKind::Manga)
+        );
 
         // Back on anime: shown at once, from memory.
         view.update(cx, |v, cx| v.set_tab(MediaKind::Anime, cx));
@@ -2189,7 +2192,7 @@ mod tests {
         });
         settle(cx);
         assert_eq!(ids(&view, cx), [1, 2]);
-        let kinds: Vec<_> = f.fake.browses().iter().map(|q| q.kind).collect();
+        let kinds: Vec<_> = f.fake.browses().iter().filter_map(|q| q.kind).collect();
         assert_eq!(
             kinds,
             [RemoteKind::Anime, RemoteKind::Manga, RemoteKind::Anime]
@@ -2236,7 +2239,7 @@ mod tests {
             .browse(
                 None,
                 &tracker::BrowseQuery {
-                    kind: RemoteKind::Anime,
+                    kind: Some(RemoteKind::Anime),
                     list: DiscoverList::Trending,
                     filters: tracker::DiscoverFilters::default(),
                     adult: AdultContent::Include,

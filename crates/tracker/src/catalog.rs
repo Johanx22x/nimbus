@@ -292,10 +292,23 @@ pub enum DiscoverSort {
     Score,
     /// Started most recently.
     Newest,
-    /// By title, A to Z.
-    Title,
+    /// By title, A to Z, in the titles of this language.
+    Title(TitleOrder),
     /// Best match for [`DiscoverFilters::search`] first; needs a search.
     Relevance,
+}
+
+/// Which of a work's titles an A to Z order follows. The tracker sorts
+/// by one of them; pick the one the cards show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TitleOrder {
+    /// The romanised title.
+    #[default]
+    Romaji,
+    /// The English title.
+    English,
+    /// The title in its own script.
+    Native,
 }
 
 /// Narrows a Discover list. Fields left `None` or empty do not filter.
@@ -325,8 +338,10 @@ pub struct DiscoverFilters {
 /// A Discover list, filtered and paginated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowseQuery {
-    /// Anime or manga.
-    pub kind: MediaKind,
+    /// Anime or manga; `None` mixes both in one list, in the list's
+    /// order. A format or a season narrows it to that format's kind or
+    /// to anime.
+    pub kind: Option<MediaKind>,
     /// Which list.
     pub list: DiscoverList,
     /// What narrows it.
@@ -351,8 +366,12 @@ pub struct Genre {
 /// "Time Skip" or "Female Protagonist".
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Tag {
-    /// Its name, as [`DiscoverFilters::tags`] takes it.
+    /// Its name exactly as the tracker sent it, which is what
+    /// [`DiscoverFilters::tags`] takes.
     pub name: String,
+    /// The name made safe to show: one line, free of invisible
+    /// characters.
+    pub label: String,
     /// The group the tracker files it under, if any.
     pub category: Option<String>,
     /// The tag marks adult works: it is never offered, nor sent, while

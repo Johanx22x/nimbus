@@ -131,15 +131,18 @@ pub const MEDIA_DETAILS: &str = concat!(
 );
 
 /// One page of works: a text search or a Discover list. Every filter is
-/// optional; a variable left out of the request does not filter. Both
+/// optional, the type too (a mixed list); a variable left out of the
+/// request does not filter. Both
 /// date bounds are exclusive, like the airing time bounds (measured).
 pub const MEDIA_PAGE: &str = concat!(
-    "query MediaPage($page: Int!, $perPage: Int!, $type: MediaType!, $search: String, ",
-    "$sort: [MediaSort], $format: MediaFormat, $status: MediaStatus, $genres: [String], ",
+    "query MediaPage($page: Int!, $perPage: Int!, $type: MediaType, $search: String, ",
+    "$sort: [MediaSort], $format: MediaFormat, $status: MediaStatus, ",
+    "$statusNot: MediaStatus, $genres: [String], ",
     "$tags: [String], $season: MediaSeason, $seasonYear: Int, $startAfter: FuzzyDateInt, ",
     "$startBefore: FuzzyDateInt, $isAdult: Boolean) { ",
     "Page(page: $page, perPage: $perPage) { pageInfo { hasNextPage } ",
     "media(type: $type, search: $search, sort: $sort, format: $format, status: $status, ",
+    "status_not: $statusNot, ",
     "genre_in: $genres, tag_in: $tags, season: $season, seasonYear: $seasonYear, ",
     "startDate_greater: $startAfter, startDate_lesser: $startBefore, isAdult: $isAdult) { ",
     card_fields!(),

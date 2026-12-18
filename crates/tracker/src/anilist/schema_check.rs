@@ -1033,7 +1033,7 @@ mod live {
         assert!(!genres.is_empty(), "no genres");
 
         let mut q = BrowseQuery {
-            kind: MediaKind::Anime,
+            kind: Some(MediaKind::Anime),
             list: DiscoverList::Trending,
             filters: DiscoverFilters::default(),
             adult: AdultContent::Exclude,
@@ -1057,7 +1057,7 @@ mod live {
 
         // The year filter's bounds keep exactly that year.
         q.list = DiscoverList::AllTimeTop;
-        q.kind = MediaKind::Manga;
+        q.kind = Some(MediaKind::Manga);
         q.filters.year = Some(2020);
         let top = client.browse(None, &q).expect("top of a year");
         assert_ne!(top.items.len(), 0, "no works of 2020");
@@ -1143,7 +1143,7 @@ mod live {
         // Several genres, a tag, a status, a search and a sort of its own.
         let tag = tags.iter().find(|t| !t.adult).map(|t| t.name.clone());
         let narrowed = BrowseQuery {
-            kind: MediaKind::Anime,
+            kind: Some(MediaKind::Anime),
             list: DiscoverList::Browse,
             filters: DiscoverFilters {
                 sort: Some(crate::DiscoverSort::Newest),
@@ -1168,6 +1168,32 @@ mod live {
             ..DiscoverFilters::default()
         };
         client.browse(None, &searched).expect("a searched list");
+        // The newest works with no status asked (announced ones left out),
+        // by an English title order, and both kinds in one list.
+        let mut newest = narrowed.clone();
+        newest.filters = DiscoverFilters {
+            sort: Some(crate::DiscoverSort::Newest),
+            ..DiscoverFilters::default()
+        };
+        let page = client.browse(None, &newest).expect("the newest list");
+        assert!(
+            page.items
+                .iter()
+                .all(|c| c.status != Some(crate::ReleaseStatus::NotYetReleased)),
+            "an announced work in the newest list"
+        );
+        let mut titled = newest.clone();
+        titled.filters.sort = Some(crate::DiscoverSort::Title(crate::TitleOrder::English));
+        client
+            .browse(None, &titled)
+            .expect("an English title order");
+        let mixed = BrowseQuery {
+            kind: None,
+            list: DiscoverList::Trending,
+            filters: DiscoverFilters::default(),
+            ..narrowed
+        };
+        client.browse(None, &mixed).expect("a mixed list");
     }
 
     #[test]

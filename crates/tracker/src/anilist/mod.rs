@@ -116,6 +116,9 @@ pub fn authorize_url(client: &ClientId, state: &str) -> String {
 pub struct Client {
     http: Http,
     clients: ClientIds,
+    /// The names of the adult tags, from the last tag read: a browse that
+    /// leaves adult works out refuses them.
+    adult_tags: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Client {
@@ -129,6 +132,7 @@ impl Client {
                 http::Settings::default(),
             ),
             clients,
+            adult_tags: std::sync::Mutex::default(),
         }
     }
 
@@ -137,6 +141,7 @@ impl Client {
         Self {
             http,
             clients: ClientIds::default(),
+            adult_tags: std::sync::Mutex::default(),
         }
     }
 

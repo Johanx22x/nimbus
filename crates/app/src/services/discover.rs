@@ -870,6 +870,7 @@ mod tests {
             .iter()
             .map(|(n, a)| Tag {
                 name: (*n).into(),
+                label: (*n).into(),
                 category: None,
                 adult: *a,
             })
@@ -994,11 +995,13 @@ mod tests {
         let tags = [
             Tag {
                 name: "Time Skip".into(),
+                label: "Time Skip".into(),
                 category: None,
                 adult: false,
             },
             Tag {
                 name: "Adult tag".into(),
+                label: "Adult tag".into(),
                 category: None,
                 adult: true,
             },

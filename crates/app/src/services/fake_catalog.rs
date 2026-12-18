@@ -168,6 +168,7 @@ impl CatalogFake {
             .iter()
             .map(|(name, adult)| Tag {
                 name: (*name).to_owned(),
+                label: (*name).to_owned(),
                 category: None,
                 adult: *adult,
             })
@@ -366,7 +367,10 @@ impl Tracker for CatalogFake {
             .works
             .iter()
             .map(|w| &w.card)
-            .filter(|c| c.media.kind == query.kind && (leaky || allowed(&c.media, query.adult)))
+            .filter(|c| {
+                query.kind.is_none_or(|k| c.media.kind == k)
+                    && (leaky || allowed(&c.media, query.adult))
+            })
             .filter(|c| matches(c, &query.filters, &s.work_tags))
             .collect();
         let per = usize::from(query.page.per_page);

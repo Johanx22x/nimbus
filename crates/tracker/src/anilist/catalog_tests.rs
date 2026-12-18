@@ -10,7 +10,7 @@ use super::{catalog::*, *};
 use crate::{
     AdultContent, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters, DiscoverList,
     DiscoverSort, ImageUrl, MediaFormat, PageRequest, ReleaseStatus, Rgb, SearchQuery, Season,
-    SeasonYear, TimeRange,
+    SeasonYear, TimeRange, TitleOrder,
     http::tests::{FakeClock, test_settings},
     test_server::{Canned, FakeServer},
 };
@@ -383,7 +383,7 @@ fn a_page_without_its_page_is_a_decode_error() {
 
 fn browse(kind: MediaKind, list: DiscoverList, filters: DiscoverFilters) -> BrowseQuery {
     BrowseQuery {
-        kind,
+        kind: Some(kind),
         list,
         filters,
         adult: AdultContent::Exclude,
@@ -488,8 +488,18 @@ fn the_browse_list_takes_its_sort_status_and_search_from_the_filters() {
             DiscoverSort::Score,
             json!(["SCORE_DESC", "POPULARITY_DESC", "ID"]),
         ),
-        (DiscoverSort::Newest, json!(["START_DATE_DESC", "ID"])),
-        (DiscoverSort::Title, json!(["TITLE_ROMAJI", "ID"])),
+        (
+            DiscoverSort::Title(TitleOrder::Romaji),
+            json!(["TITLE_ROMAJI", "ID"]),
+        ),
+        (
+            DiscoverSort::Title(TitleOrder::English),
+            json!(["TITLE_ENGLISH", "ID"]),
+        ),
+        (
+            DiscoverSort::Title(TitleOrder::Native),
+            json!(["TITLE_NATIVE", "ID"]),
+        ),
     ] {
         assert_eq!(
             browse_vars(&browse(
@@ -501,6 +511,27 @@ fn the_browse_list_takes_its_sort_status_and_search_from_the_filters() {
             "{sort:?}"
         );
     }
+    // The newest list is of works already out, unless a status is asked.
+    assert_eq!(
+        browse_vars(&browse(
+            anime,
+            DiscoverList::Browse,
+            with(Some(DiscoverSort::Newest), None, None)
+        )),
+        json!({ "sort": ["START_DATE_DESC", "ID"], "statusNot": "NOT_YET_RELEASED" })
+    );
+    assert_eq!(
+        browse_vars(&browse(
+            anime,
+            DiscoverList::Browse,
+            with(
+                Some(DiscoverSort::Newest),
+                None,
+                Some(ReleaseStatus::Finished)
+            )
+        )),
+        json!({ "sort": ["START_DATE_DESC", "ID"], "status": "FINISHED" })
+    );
     assert_eq!(
         browse_vars(&browse(
             anime,
@@ -518,7 +549,7 @@ fn the_browse_list_takes_its_sort_status_and_search_from_the_filters() {
         browse_vars(&browse(
             MediaKind::Manga,
             DiscoverList::Upcoming,
-            with(Some(DiscoverSort::Title), None, None)
+            with(Some(DiscoverSort::Title(TitleOrder::Romaji)), None, None)
         )),
         json!({ "sort": ["TITLE_ROMAJI", "ID"], "status": "NOT_YET_RELEASED" })
     );
@@ -532,6 +563,7 @@ fn tags_are_read_once_each_and_unknown_flags_count_as_adult() {
         { "name": "Fictional Adult Tag", "category": "Sexual Content", "isAdult": true },
         { "name": "No Flag", "category": null, "isAdult": null },
         { "name": "Bad\u{7}Name", "category": "Theme", "isAdult": false },
+        { "name": "Odd\u{200b}Name", "category": "Theme", "isAdult": false },
         { "name": null, "category": "Theme", "isAdult": false },
         null
     ] } })
@@ -550,8 +582,109 @@ fn tags_are_read_once_each_and_unknown_flags_count_as_adult() {
             ("Time Skip", Some("Setting-Time"), false),
             ("Fictional Adult Tag", Some("Sexual Content"), true),
             ("No Flag", None, true),
+            ("Odd\u{200b}Name", Some("Theme"), false),
         ]
     );
+    // The name goes back exactly as it came; only its label is cleaned.
+    assert_eq!(tags[3].label, "OddName");
+    assert_eq!(tags[0].label, "Time Skip");
+}
+
+#[test]
+fn adult_tags_are_refused_while_adult_works_are_out() {
+    let body = json!({ "data": { "MediaTagCollection": [
+        { "name": "Time Skip", "category": "Theme", "isAdult": false },
+        { "name": "Fictional Adult Tag", "category": "Theme", "isAdult": true }
+    ] } })
+    .to_string();
+    let (c, server) = client(vec![
+        Canned::json(200, &body),
+        Canned::json(200, &page_json("media", &[], false)),
+        Canned::json(200, &page_json("media", &[], false)),
+    ]);
+    c.tags().unwrap();
+    let with = |tag: &str, adult| BrowseQuery {
+        adult,
+        ..browse(
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                tags: vec![tag.into()],
+                ..DiscoverFilters::default()
+            },
+        )
+    };
+    assert!(matches!(
+        c.browse(None, &with("Fictional Adult Tag", AdultContent::Exclude)),
+        Err(Error::Invalid("an adult tag while adult works are out"))
+    ));
+    assert_eq!(server.requests().len(), 1, "refused before sending");
+    c.browse(None, &with("Time Skip", AdultContent::Exclude))
+        .unwrap();
+    c.browse(None, &with("Fictional Adult Tag", AdultContent::Include))
+        .unwrap();
+    assert_eq!(
+        sent(&server, 2)["variables"]["tags"],
+        json!(["Fictional Adult Tag"])
+    );
+}
+
+#[test]
+fn a_mixed_browse_is_one_read_of_both_kinds() {
+    let mut manga = card_json(2, false, None);
+    manga["type"] = json!("MANGA");
+    manga["format"] = json!("MANGA");
+    let mut untyped = card_json(3, false, None);
+    untyped["type"] = Value::Null;
+    let (c, server) = client(vec![
+        Canned::json(
+            200,
+            &page_json(
+                "media",
+                &[card_json(1, false, Some(12)), manga, untyped],
+                false,
+            ),
+        ),
+        Canned::json(200, &page_json("media", &[], false)),
+    ]);
+    let q = BrowseQuery {
+        kind: None,
+        ..browse(
+            MediaKind::Anime,
+            DiscoverList::Trending,
+            DiscoverFilters::default(),
+        )
+    };
+    let page = c.browse(None, &q).unwrap();
+    let vars = &sent(&server, 0)["variables"];
+    assert_eq!(vars.get("type"), None, "no type: both kinds");
+    let kinds: Vec<_> = page.items.iter().map(|c| c.media.kind).collect();
+    assert_eq!(kinds, [MediaKind::Anime, MediaKind::Manga]);
+    assert_eq!(page.skipped, 1, "a work without a type is skipped");
+    // With a kind, the type is sent.
+    c.browse(
+        None,
+        &browse(
+            MediaKind::Manga,
+            DiscoverList::Trending,
+            DiscoverFilters::default(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(sent(&server, 1)["variables"]["type"], "MANGA");
+    // A format narrows a mixed list to its own kind.
+    let q = BrowseQuery {
+        kind: None,
+        ..browse(
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                format: Some(MediaFormat::Movie),
+                ..DiscoverFilters::default()
+            },
+        )
+    };
+    assert_eq!(browse_vars(&q)["format"], "MOVIE");
 }
 
 #[test]

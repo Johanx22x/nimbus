@@ -42,6 +42,7 @@ pub use catalog::{
     AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters,
     DiscoverList, DiscoverSort, Genre, MediaCard, MediaDetails, MediaFormat, NextAiring,
     PageRequest, ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, Tag, TimeRange,
+    TitleOrder,
 };
 pub use editor::{ListOp, PlannedMutation};
 pub use error::{Error, UnexpectedChange};
