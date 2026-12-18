@@ -545,33 +545,33 @@ impl Engine {
             })
         };
         let taken: BTreeSet<WorkKey> = links.iter().filter_map(|(w, l)| work_key(w, l)).collect();
-        let mut linked_now = BTreeSet::new();
+        // Progress read before a work was linked is queued once, as it is
+        // linked, and before the link is stored: a crash in between leaves
+        // a row for an unlinked work, which is harmless, never a link
+        // without its catch-up. Later only reading queues updates, so a
+        // progress the user lowered on the tracker stays lowered.
         for (work, entry) in auto_link(&unlinked, &remote.entries, &taken) {
+            let read = store
+                .work_progress(work)?
+                .highest_completed
+                .map_or(0, domain::library::Number::floor);
+            if read > entry.progress.count {
+                let update = ProgressUpdate {
+                    chapters: read,
+                    volumes: None,
+                    status: None,
+                };
+                store.outbox_enqueue(work, key, update, Timestamp::from_system_time(now))?;
+            }
             let link = link_from(work, key, entry, now);
             store.set_link(link.clone())?;
             links.insert(work, link);
-            linked_now.insert(work);
             links_changed = true;
         }
         let by_work: BTreeMap<WorkId, WorkKey> = links
             .iter()
             .filter_map(|(w, l)| Some((*w, work_key(w, l)?)))
             .collect();
-        let entries: BTreeMap<WorkKey, &ListEntry> = remote
-            .entries
-            .iter()
-            .map(|e| {
-                let k = WorkKey {
-                    kind: e.media.kind,
-                    id: e.media.id,
-                };
-                (k, e)
-            })
-            .collect();
-
-        // Progress read before a work was linked is queued once, in the
-        // pass that links it. Later, only reading queues updates, so a
-        // progress the user lowered on the tracker stays lowered.
         let mut local = Vec::new();
         for (work, wk) in &by_work {
             let link = &links[work];
@@ -579,15 +579,6 @@ impl Engine {
                 .work_progress(*work)?
                 .highest_completed
                 .map_or(0, domain::library::Number::floor);
-            let caught_up = linked_now.contains(work);
-            if caught_up && entries.get(wk).is_some_and(|e| read > e.progress.count) {
-                let update = ProgressUpdate {
-                    chapters: read,
-                    volumes: None,
-                    status: None,
-                };
-                store.outbox_enqueue(*work, key, update, Timestamp::from_system_time(now))?;
-            }
             local.push(LocalEntry {
                 key: *wk,
                 progress: Progress {
@@ -631,7 +622,11 @@ impl Engine {
                 local: &local,
                 remote: &remote.entries,
             },
-            Limits::default(),
+            // Given-up changes are planned but never pushed, so they get
+            // room of their own: they cannot crowd out the sendable ones.
+            Limits {
+                max_pushes: Limits::default().max_pushes + given_up.len(),
+            },
         );
         let outbox_id =
             |id: &u64| domain::ids::OutboxId::from_raw(i64::try_from(*id).unwrap_or(-1));
@@ -738,8 +733,13 @@ impl Engine {
         progress: ChapterProgress,
     ) -> storage::Result<bool> {
         let store = &self.store;
+        // The progress is recorded even if the update cannot be worked
+        // out; the work's next link catch-up or reading queues it then.
         let queue = if progress.completed {
-            self.update_for(chapter)?
+            self.update_for(chapter).unwrap_or_else(|e| {
+                tracing::warn!("cannot work out the tracker update for a chapter: {e}");
+                None
+            })
         } else {
             None
         };

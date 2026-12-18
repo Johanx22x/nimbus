@@ -207,3 +207,19 @@ fn open_refuses_links_fifos_and_devices_without_blocking() {
     assert!(reader::ArchiveSource::open(&fifo, BookLimits::default()).is_err());
     assert!(reader::open(Path::new("/dev/zero"), BookLimits::default()).is_err());
 }
+
+#[test]
+fn pages_are_read_from_the_folder_that_was_opened_even_after_a_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path().join("book");
+    let other = dir.path().join("other");
+    fs::create_dir(&book).unwrap();
+    fs::create_dir(&other).unwrap();
+    write(&book, "1.png", &png(1, 1));
+    write(&other, "1.png", &png(3, 3));
+    let source = FolderSource::open(&book, BookLimits::default()).unwrap();
+    // Swap the folder for another with the same page names.
+    fs::rename(&book, dir.path().join("moved")).unwrap();
+    fs::rename(&other, &book).unwrap();
+    assert_eq!(source.read_page(0).unwrap(), png(1, 1));
+}
