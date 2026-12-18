@@ -766,3 +766,36 @@ fn the_planned_panel_holds_the_text_as_it_wraps(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[gpui::test]
+fn reached_with_the_keyboard_a_chip_not_applied_says_why(cx: &mut TestAppContext) {
+    let f = fixture(None, cx);
+    anime(&f, 1..=2);
+    f.fake.set_genres(&[("Drama", false)]);
+    f.fake.fail_genres(1);
+    let (view, _, cx) = beside_sidebar(&f, 1600.0, 1000.0, cx);
+    view.update(cx, |v, cx| v.update_filters(|f| f.toggle_genre("Drama"), cx));
+    settle_in(cx);
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.chips(cx)[0].look),
+        ChipLook::NotRead
+    );
+    assert!(!drawn(cx, "discover-chip-remove-0-hint"));
+    let focus = |key: &str, cx: &mut VisualTestContext| {
+        let handle = view.read_with(cx, |v, _| v.hint_focus.get(key).cloned().unwrap());
+        // A key pressed first: focus from the keyboard.
+        cx.simulate_keystrokes("shift");
+        cx.update(|window, cx| handle.focus(window, cx));
+        cx.run_until_parked();
+    };
+    focus("discover-chip-remove-0", cx);
+    assert!(drawn(cx, "discover-chip-remove-0-hint"));
+    // Under the chip, not over the row.
+    let hint = cx.debug_bounds("discover-chip-remove-0-hint").unwrap();
+    let chip = cx.debug_bounds("discover-chip-0").unwrap();
+    assert!(hint.top() >= chip.bottom(), "{hint:?} {chip:?}");
+    // The sliders button, icon only on a wide bar, says what it opens.
+    focus("discover-more-filters", cx);
+    assert!(drawn(cx, "discover-more-filters-hint"));
+    assert!(!drawn(cx, "discover-chip-remove-0-hint"), "one at a time");
+}

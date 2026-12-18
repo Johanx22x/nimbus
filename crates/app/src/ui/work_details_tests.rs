@@ -1150,6 +1150,14 @@ fn discover_links_read_as_links_at_rest_and_take_the_accent_on_hover(cx: &mut Te
             }
         );
         assert_ne!(link_look(&theme, false).text, c.text_muted);
+        // The element drawn carries them: a 1 px underline in the quiet
+        // colour over the body text.
+        let mut el = super::link_styled(gpui::div().id("link"), &theme);
+        let text = &gpui::Styled::style(&mut el).text;
+        let underline = text.underline.expect("underlined at rest");
+        assert_eq!(underline.thickness, gpui::px(1.0));
+        assert_eq!(underline.color, Some(c.border_strong.into()));
+        assert_eq!(text.color, Some(c.text.into()));
         assert_eq!(
             link_look(&theme, true),
             LinkLook {

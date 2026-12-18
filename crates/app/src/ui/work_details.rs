@@ -687,6 +687,25 @@ pub fn link_look(theme: &Theme, hovered: bool) -> LinkLook {
     }
 }
 
+/// `el` drawn as a link, with [`link_look`] at rest and under the
+/// pointer: the underline is applied here, where a test can see it.
+pub(crate) fn link_styled(
+    el: gpui::Stateful<gpui::Div>,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let (rest, hover) = (link_look(theme, false), link_look(theme, true));
+    el.cursor_pointer()
+        .rounded(px(3.0))
+        .text_color(rest.text)
+        .underline()
+        .text_decoration_color(rest.underline)
+        .hover(move |s| {
+            s.text_color(hover.text)
+                .underline()
+                .text_decoration_color(hover.underline)
+        })
+}
+
 /// A word of the side panel that opens Discover narrowed by `link`: the
 /// same text, drawn as a link ([`link_look`]), reachable with Tab and
 /// pressed with Enter. `selector` names it for tests.
@@ -698,21 +717,9 @@ fn discover_link<V: TrackedHost>(
     cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
-    let (rest, hover) = (link_look(&theme, false), link_look(&theme, true));
     let id = SharedString::from(selector.clone());
-    let el = div()
-        .id(id)
+    let el = link_styled(div().id(id), &theme)
         .debug_selector(move || selector.clone())
-        .cursor_pointer()
-        .rounded(px(3.0))
-        .text_color(rest.text)
-        .underline()
-        .text_decoration_color(rest.underline)
-        .hover(move |s| {
-            s.text_color(hover.text)
-                .underline()
-                .text_decoration_color(hover.underline)
-        })
         .on_click(cx.listener(move |_, _, _, cx| {
             cx.emit(OpenDiscover {
                 tab,

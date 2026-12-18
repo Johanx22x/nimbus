@@ -287,6 +287,9 @@ pub struct DiscoverView {
     studio_read: Option<(StudioRequest, Task<()>)>,
     /// Collects a studio's works again once the tracker's wait is over.
     studio_resume: Option<Task<()>>,
+    /// The focus of the controls that show their tooltip under them
+    /// while focused from the keyboard, by name.
+    hint_focus: HashMap<SharedString, gpui::FocusHandle>,
     /// Where each slider's track was drawn, for a press on it.
     tracks: Rc<std::cell::RefCell<HashMap<filters::Slider, Bounds<Pixels>>>>,
 }
@@ -551,6 +554,7 @@ impl DiscoverView {
             chips_open: false,
             studio_read: None,
             studio_resume: None,
+            hint_focus: HashMap::new(),
             tracks: Rc::default(),
         };
         this.reindex(cx);
@@ -1724,7 +1728,7 @@ impl DiscoverView {
         let tab_pick = cx.entity().downgrade();
         let plan = self.header_plan(cb.width, window, cx);
         let height = Self::header_height(&plan, &theme);
-        let filters = self.filter_area(&plan, cb.width, cx);
+        let filters = self.filter_area(&plan, cb.width, window, cx);
         let caption = self.caption(cx);
         let head = div()
             .debug_selector(|| "discover-header".into())

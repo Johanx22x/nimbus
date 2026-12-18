@@ -1104,14 +1104,15 @@ impl DiscoverView {
         &mut self,
         plan: &HeaderPlan,
         width: Pixels,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let bar = self.filter_bar(plan.bar, width, cx);
+        let bar = self.filter_bar(plan.bar, width, window, cx);
         let panel = plan
             .panel
             .as_ref()
             .map(|p| self.advanced_panel(p, width, cx));
-        let chips = (!plan.chips.rows.is_empty()).then(|| self.chips_row(&plan.chips, cx));
+        let chips = (!plan.chips.rows.is_empty()).then(|| self.chips_row(&plan.chips, window, cx));
         div()
             .flex()
             .flex_col()
@@ -1122,7 +1123,13 @@ impl DiscoverView {
             .into_any_element()
     }
 
-    fn filter_bar(&self, plan: BarPlan, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn filter_bar(
+        &mut self,
+        plan: BarPlan,
+        width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = &self.controls;
         let labelled = |label: &str, el: AnyElement, cx: &App| {
@@ -1161,7 +1168,7 @@ impl DiscoverView {
                 .into_any_element(),
             cx,
         );
-        let button = self.filters_button(!plan.wide, cx);
+        let button = self.filters_button(!plan.wide, window, cx);
         // The button lines up with the controls: an empty label above it.
         let button = div()
             .flex()
@@ -1206,7 +1213,12 @@ impl DiscoverView {
 
     /// The sliders button: an icon (with its label on a narrow bar), and
     /// the badge while advanced filters are on.
-    fn filters_button(&self, labelled: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn filters_button(
+        &mut self,
+        labelled: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let open = self.panel_open;
@@ -1246,6 +1258,15 @@ impl DiscoverView {
                 }
             }))
             .tooltip(crate::ui::activity::tooltip(cx.t("discover-advanced")))
+            .when(!labelled, |el| {
+                self.with_focus_hint(
+                    "discover-more-filters",
+                    el,
+                    cx.t("discover-advanced"),
+                    window,
+                    cx,
+                )
+            })
             .child(icon(Icon::Filters, 18.0, fg))
             .when(labelled, |d| d.child(cx.t("discover-more-filters")))
             .when(count > 0, |d| {
@@ -1805,12 +1826,17 @@ impl DiscoverView {
             .into_any_element()
     }
 
-    fn chips_row(&self, plan: &ChipsPlan, cx: &mut Context<Self>) -> AnyElement {
+    fn chips_row(
+        &mut self,
+        plan: &ChipsPlan,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let mut items: Vec<AnyElement> = Vec::new();
         if !plan.collapsed {
             for (ix, (chip, w)) in plan.chips.iter().zip(&plan.widths).enumerate() {
-                items.push(Self::filter_chip(ix, chip, *w, cx));
+                items.push(self.filter_chip(ix, chip, *w, window, cx));
             }
         }
         let folds = plan.items.len() > plan.chips.len() + 1 || plan.collapsed;
@@ -1881,7 +1907,14 @@ impl DiscoverView {
         focusable(el, &theme).into_any_element()
     }
 
-    fn filter_chip(ix: usize, chip: &Chip, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn filter_chip(
+        &mut self,
+        ix: usize,
+        chip: &Chip,
+        width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let tint = |color: gpui::Rgba, a: f32| gpui::Rgba { a, ..color };
@@ -1897,6 +1930,11 @@ impl DiscoverView {
         let mut args = FluentArgs::new();
         args.set("label", chip.label.to_string());
         let remove_label = cx.t_args("discover-chip-remove", &args);
+        // Reached with Tab, the remove button says what the tooltip would:
+        // a chip not applied, why.
+        let hint = chip
+            .not_applied()
+            .map_or_else(|| remove_label.clone(), |why| cx.t(why));
         let remove = div()
             .id(("discover-chip-remove", ix))
             .debug_selector(move || format!("discover-chip-remove-{ix}"))
@@ -1911,7 +1949,13 @@ impl DiscoverView {
             .tooltip(crate::ui::activity::tooltip(remove_label))
             .on_click(cx.listener(move |this, _, _, cx| this.remove_chip(&action, cx)))
             .child(icon(Icon::Close, 13.0, fg));
-        let remove = focusable(remove, &theme);
+        let remove = self.with_focus_hint(
+            format!("discover-chip-remove-{ix}"),
+            focusable(remove, &theme),
+            hint,
+            window,
+            cx,
+        );
         let el = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -1945,6 +1989,54 @@ impl DiscoverView {
             })
             .child(remove);
         el.into_any_element()
+    }
+}
+
+impl DiscoverView {
+    /// `el`, tracked by a focus handle of its own under `key`, showing
+    /// `hint` under it while focused from the keyboard: what its tooltip
+    /// says to the pointer, which GPUI shows on hover only.
+    fn with_focus_hint(
+        &mut self,
+        key: impl Into<SharedString>,
+        el: gpui::Stateful<gpui::Div>,
+        hint: SharedString,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let key = key.into();
+        let handle = self
+            .hint_focus
+            .entry(key.clone())
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
+        let shown = handle.is_focused(window) && window.last_input_was_keyboard();
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        el.track_focus(&handle).relative().when(shown, |el| {
+            el.child(
+                gpui::deferred(
+                    div()
+                        .debug_selector(move || format!("{key}-hint"))
+                        .absolute()
+                        .top(relative(1.0))
+                        .right_0()
+                        .mt(px(6.0))
+                        .px(theme.spacing.sm)
+                        .py(theme.spacing.xs)
+                        .rounded(theme.radii.md)
+                        .bg(c.surface_raised)
+                        .border_1()
+                        .border_color(c.border_strong)
+                        .text_size(theme.text.small)
+                        .font_weight(theme.weights.regular)
+                        .text_color(c.text)
+                        .whitespace_nowrap()
+                        .child(hint),
+                )
+                .with_priority(1),
+            )
+        })
     }
 }
 
