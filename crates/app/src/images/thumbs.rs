@@ -339,6 +339,12 @@ fn name(key: &str) -> String {
     name
 }
 
+/// The file name of `key`, for tests that lay out a folder.
+#[cfg(test)]
+pub(crate) fn file_name(key: &str) -> String {
+    name(key)
+}
+
 fn is_name(s: &str) -> bool {
     s.strip_suffix(SUFFIX).is_some_and(|hex| {
         hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))

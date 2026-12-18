@@ -21,7 +21,7 @@
 //! The decoded pixels go to GPUI as they are ([`super::decode::from_rgba`]),
 //! with no encoding in between.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Instant};
 
 use tracker::ImageUrl;
 
@@ -218,17 +218,36 @@ pub fn remote_job(
     Job::new(Lane::Art, move || from_disk(remote))
 }
 
+/// Logs how long one stage of loading `key` took since `since`, at the
+/// debug level, naming the key by its [`super::tag`] only.
+fn stage(key: &str, stage: &'static str, since: Instant) {
+    tracing::debug!(
+        image = %super::tag(key),
+        stage,
+        us = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX),
+        "image stage"
+    );
+}
+
 /// Step 1: what is on disk, without any request.
 fn from_disk(r: Arc<Remote>) -> Result<Step, DecodeError> {
+    let at = Instant::now();
     let peek = r.fetch.cached(&r.url, r.generation);
+    stage(&r.key, "peek", at);
+    let at = Instant::now();
+    let thumb = r.fetch.thumbs().and_then(|thumbs| thumbs.get(&r.key));
+    stage(&r.key, "thumb_read", at);
     if let Some(thumbs) = r.fetch.thumbs()
-        && let Some(thumb) = thumbs.get(&r.key)
+        && let Some(thumb) = thumb
     {
         // Without the original to compare with (it is downloading, or was
         // pruned), the copy is shown and the download decides.
         let current = peek.as_ref().is_none_or(|p| p.version == thumb.version);
         if current {
-            match decode::decode(&thumb.bytes, thumb_limits()) {
+            let at = Instant::now();
+            let decoded = decode::decode(&thumb.bytes, thumb_limits());
+            stage(&r.key, "thumb_decode", at);
+            match decoded {
                 Ok(image) => {
                     let fresh = peek.as_ref().is_some_and(|p| !p.stale);
                     return Ok(if fresh {
@@ -244,7 +263,9 @@ fn from_disk(r: Arc<Remote>) -> Result<Step, DecodeError> {
     if let Some(p) = peek
         && let Ok(bytes) = super::read_capped(&p.path, fetch::DEFAULT_MAX_BODY)
     {
+        let at = Instant::now();
         let pixels = shrink(&bytes, r.target)?;
+        stage(&r.key, "original_resize", at);
         r.keep(&pixels, &p.version);
         let image = decode::from_rgba(pixels);
         return Ok(if p.stale {
@@ -260,16 +281,18 @@ fn from_disk(r: Arc<Remote>) -> Result<Step, DecodeError> {
 /// copy on screen, if any.
 fn download(r: Arc<Remote>, shown: Option<String>) -> Job {
     Job::new(Lane::Fetch, move || {
-        let got = r
-            .fetch
-            .fetch_fresh(&r.url, r.generation)
-            .map_err(DecodeError::Invalid)?;
+        let at = Instant::now();
+        let got = r.fetch.fetch_fresh(&r.url, r.generation);
+        stage(&r.key, "network", at);
+        let got = got.map_err(DecodeError::Invalid)?;
         if shown.is_some() && got.version == shown {
             return Ok(Step::Keep);
         }
         // Step 3: decoded in its own lane, so the download slot is free.
         Ok(Step::Then(Job::new(Lane::Art, move || {
+            let at = Instant::now();
             let pixels = shrink(&got.bytes, r.target)?;
+            stage(&r.key, "original_resize", at);
             if let Some(version) = &got.version {
                 r.keep(&pixels, version);
             }

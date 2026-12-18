@@ -22,12 +22,18 @@
 //! evicted ones from GPUI's sprite atlas. Views observe the cache entity
 //! to redraw when an image arrives.
 //!
+//! At the debug level it logs how long each image took, from the first
+//! request to the image held, and each job's wait for a slot and run.
+//! Keys hold addresses and paths, so the log names them by [`tag`] only.
+//!
 //! ```ignore
 //! let state = cache.update(cx, |cache, cx| cache.request(key, || ImageInput::Path(path), cx));
 //! if let ImageState::Ready(image) = state { img(ImageSource::Render(image)) }
 //! ```
 
 pub mod art;
+#[cfg(test)]
+mod bench;
 pub mod decode;
 pub mod lru;
 pub mod thumbs;
@@ -36,6 +42,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
+    time::Instant,
 };
 
 use gpui::{Context, RenderImage, SharedString, Task};
@@ -99,6 +106,8 @@ pub enum Step {
 pub struct Job {
     lane: Lane,
     run: Box<dyn FnOnce() -> Result<Step, DecodeError> + Send>,
+    /// When it was made: its wait for a slot starts here.
+    born: Instant,
 }
 
 impl Job {
@@ -110,6 +119,7 @@ impl Job {
         Self {
             lane,
             run: Box::new(run),
+            born: Instant::now(),
         }
     }
 
@@ -309,6 +319,8 @@ struct Running {
     /// It revalidates an image already shown (or follows such a job): its
     /// failure keeps what is shown, and never marks the key failed.
     revalidation: bool,
+    /// When it started, for the log.
+    started: Instant,
     _task: Task<()>,
 }
 
@@ -349,6 +361,9 @@ pub struct ImageCache {
     notifying: bool,
     /// Artwork jobs ended so far; see [`ImageCache::artwork_finished`].
     artwork_finished: usize,
+    /// When each key loading now was first asked for, for the log. A key
+    /// leaves when its image is held, it fails or it is forgotten.
+    asked: HashMap<SharedString, Instant>,
 }
 
 impl ImageCache {
@@ -382,6 +397,7 @@ impl ImageCache {
             scale: DEFAULT_SCALE,
             notifying: false,
             artwork_finished: 0,
+            asked: HashMap::new(),
         }
     }
 
@@ -531,6 +547,11 @@ impl ImageCache {
             queue.retain(|(k, _)| *k != key);
         }
         let job = input().into_job(self.limits);
+        if self.asked.len() >= MAX_FAILED {
+            // Keys dropped from a full queue and never asked for again.
+            self.asked.clear();
+        }
+        self.asked.entry(key.clone()).or_insert(job.born);
         self.enqueue(key, job, false);
         self.pump(cx);
         ImageState::Loading
@@ -588,6 +609,13 @@ impl ImageCache {
     fn start(&mut self, key: SharedString, job: Job, revalidation: bool, cx: &mut Context<Self>) {
         let lane = job.lane;
         let run = job.run;
+        tracing::debug!(
+            image = %tag(&key),
+            ?lane,
+            revalidation,
+            waited_us = micros(job.born),
+            "image job started"
+        );
         let id = self.next_job;
         self.next_job += 1;
         let threaded = lane == Lane::Fetch && self.download_threads;
@@ -612,6 +640,7 @@ impl ImageCache {
                 key,
                 lane,
                 revalidation,
+                started: Instant::now(),
                 _task: task,
             },
         );
@@ -624,6 +653,12 @@ impl ImageCache {
             return;
         };
         self.busy[job.lane.index()] -= 1;
+        tracing::debug!(
+            image = %tag(&job.key),
+            lane = ?job.lane,
+            ran_us = micros(job.started),
+            "image job ended"
+        );
         if !job.revalidation && ARTWORK_LANES.contains(&job.lane) {
             self.artwork_finished += 1;
         }
@@ -651,14 +686,17 @@ impl ImageCache {
                 self.enqueue(key, next, true);
             }
             Ok(Step::Then(next)) => self.enqueue(key, next, revalidation),
-            Ok(Step::Keep) => {}
+            Ok(Step::Keep) => {
+                self.asked.remove(&key);
+            }
             Err(err) if revalidation || self.holds(&key) => {
                 // A revalidation failed: keep the copy shown, if it still
                 // is; an evicted one loads from disk when asked for again.
-                tracing::debug!("image {key} was not refreshed: {err}");
+                tracing::debug!(image = %tag(&key), "image not refreshed: {err}");
             }
             Err(err) => {
-                tracing::debug!("image {key} did not load: {err}");
+                tracing::debug!(image = %tag(&key), "image did not load: {err}");
+                self.asked.remove(&key);
                 if self.failed.len() >= MAX_FAILED {
                     self.failed.clear();
                 }
@@ -673,6 +711,9 @@ impl ImageCache {
     }
 
     fn store(&mut self, key: SharedString, image: RenderImage, cx: &mut Context<Self>) {
+        if let Some(asked) = self.asked.remove(&key) {
+            tracing::debug!(image = %tag(&key), total_us = micros(asked), "image ready");
+        }
         let bytes = decode::weight(&image);
         let image = Arc::new(image);
         if let Some(at) = self.oversized.iter().position(|(k, _)| *k == key)
@@ -707,6 +748,7 @@ impl ImageCache {
         }
         self.deferred.remove(key);
         self.failed.remove(key);
+        self.asked.remove(key);
         if let Some(image) = self.ready.remove(key) {
             cx.drop_image(image, None);
         }
@@ -717,6 +759,25 @@ impl ImageCache {
         }
         self.pump(cx);
     }
+}
+
+/// A short, stable name for `key` in the log: the first bytes of its
+/// SHA-256. Keys hold addresses and file paths, which the log never shows.
+#[must_use]
+pub fn tag(key: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(key.as_bytes());
+    let mut out = String::with_capacity(12);
+    for b in &digest[..6] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Microseconds since `since`, for the log.
+fn micros(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// How often a download on a thread of its own is checked for its end.
