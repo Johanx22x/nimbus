@@ -70,9 +70,10 @@ pub struct TextField {
     /// on every focus change today; this keeps the field right without
     /// leaning on that. Made at the first frame, which has the window.
     focus_watch: Vec<gpui::Subscription>,
-    /// Whether the last frame drew the field focused, for tests.
+    /// Whether the last frame drew the field focused, `None` before the
+    /// first; for tests.
     #[cfg(test)]
-    drawn_focused: bool,
+    drawn_focused: Option<bool>,
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
@@ -101,7 +102,7 @@ impl TextField {
             last_bounds: None,
             focus_watch: Vec::new(),
             #[cfg(test)]
-            drawn_focused: false,
+            drawn_focused: None,
         }
     }
 
@@ -788,7 +789,7 @@ impl Render for TextField {
         let focused = self.focus.is_focused(window);
         #[cfg(test)]
         {
-            self.drawn_focused = focused;
+            self.drawn_focused = Some(focused);
         }
         div()
             .id("text-field")
@@ -871,11 +872,15 @@ mod tests {
         let drawn = |cx: &mut VisualTestContext| field.read_with(cx, |f, _| f.drawn_focused);
         cx.update(|window, cx| window.focus(&field.read(cx).focus_handle(cx), cx));
         cx.run_until_parked();
-        assert!(drawn(cx), "drawn focused");
+        assert_eq!(drawn(cx), Some(true), "drawn focused");
         let other = cx.update(|_, cx| cx.focus_handle());
         cx.update(|window, cx| window.focus(&other, cx));
         cx.run_until_parked();
-        assert!(!drawn(cx), "drawn unfocused, not left from the cache");
+        assert_eq!(
+            drawn(cx),
+            Some(false),
+            "drawn unfocused, not left from the cache"
+        );
     }
 
     #[gpui::test]
