@@ -23,6 +23,9 @@ pub struct RemoteHit {
     pub title: String,
     /// The year it started, if known.
     pub year: Option<u16>,
+    /// Every title it has, so it can be titled again in another language
+    /// ([`RemoteHit::retitle`]).
+    pub titles: tracker::Title,
 }
 
 impl RemoteHit {
@@ -42,6 +45,15 @@ impl RemoteHit {
             },
             title: media.title.preferred_in(language).unwrap_or("?").to_owned(),
             year: media.start_year,
+            titles: media.title.clone(),
+        }
+    }
+
+    /// Titles the hit in `language` first, as when the account's setting
+    /// changed while it was shown. A hit with no titles keeps its own.
+    pub fn retitle(&mut self, language: TitleLanguage) {
+        if let Some(t) = self.titles.preferred_in(language) {
+            t.clone_into(&mut self.title);
         }
     }
 }

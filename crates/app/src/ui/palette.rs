@@ -150,6 +150,11 @@ impl Palette {
                 // old row indices point at other works.
                 let keep = this.selected_id();
                 this.index = index_of(services.read(cx));
+                // The account's title language may have changed with them.
+                let language = services.read(cx).title_language();
+                for hit in &mut this.tracker {
+                    hit.retitle(language);
+                }
                 this.rank_local(keep, cx);
             }
         });
