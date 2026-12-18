@@ -1653,16 +1653,20 @@ fn more<T, V: TrackedHost>(part: Part, list: &Paged<T>, cx: &mut Context<V>) -> 
 }
 
 /// The trailer: a still with a play mark; a click opens the browser.
-fn trailer<V: TrackedHost>(m: &Main<'_>, t: &tracker::Trailer, cx: &mut Context<V>) -> AnyElement {
-    let (d, images) = (m.details, m.images);
+fn trailer<V: TrackedHost>(
+    main: &Main<'_>,
+    t: &tracker::Trailer,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let (d, images) = (main.details, main.images);
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
-    let w = m.width.min(px(TRAILER_W));
+    let w = main.width.min(px(TRAILER_W));
     let title = d
         .card
         .media
         .title
-        .preferred_in(m.language)
+        .preferred_in(main.language)
         .unwrap_or("?")
         .to_owned();
     let art = match &t.thumbnail {
