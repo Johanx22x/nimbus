@@ -632,6 +632,26 @@ fn shade(alpha: f32) -> gpui::Rgba {
     }
 }
 
+/// The width of [`spot_edge`]: twice the banner's inset, so its inner
+/// edge falls on the banner's solid pixels.
+const SPOT_EDGE: Pixels = px(2.0);
+
+/// A ring of the window's background around the Spotlight's whole box,
+/// over the banner and its shades. The banner sits a hairline inside the
+/// box, so the ring's outer edge is over nothing and its solid part over
+/// the banner's anti-aliased edge, which then never blends with a shade
+/// on any side: where there is no shade (the top right), the ring is the
+/// background the banner's edge would show anyway.
+fn spot_edge(cx: &App) -> gpui::Div {
+    div()
+        .debug_selector(|| "spot-edge".into())
+        .absolute()
+        .inset_0()
+        .rounded(SPOT_RADIUS)
+        .border(SPOT_EDGE)
+        .border_color(Theme::get(cx).colors.background)
+}
+
 /// Narrowest a day of "This week" gets: a 30 px cover beside two lines
 /// of a title still holds about 15 characters a line.
 const DAY_MIN: Pixels = px(160.0);
@@ -742,12 +762,12 @@ impl HomeView {
     }
 
     /// A slide's banner. It sits a hairline inside the Spotlight's box,
-    /// rounded that much less, so the near-opaque shades over it, which
-    /// fill the whole box, cover its anti-aliased edge: laid over the
-    /// same edge, they would blend with it and let its colour show along
-    /// the rounded corners.
+    /// rounded that much less, under [`spot_edge`], which covers its
+    /// anti-aliased edge all round: a shade laid over the same edge would
+    /// blend with it and let its colour show along the rounded corners.
     fn banner(&self, slide: &Slide, cx: &mut Context<Self>) -> AnyElement {
         div()
+            .debug_selector(|| "spot-art".into())
             .absolute()
             .inset(art_frame::HAIRLINE)
             .child(cover::item_banner(
@@ -1030,6 +1050,7 @@ impl HomeView {
                 .child(current)
                 .children(shades)
                 .child(bottom)
+                .child(spot_edge(cx))
                 .child(
                     div()
                         .debug_selector(|| "spot-body".into())
@@ -1788,6 +1809,21 @@ mod tests {
         assert_eq!(index(&view, cx), 0);
         wait(cx, Duration::from_secs(1));
         assert_eq!(index(&view, cx), 1);
+    }
+
+    #[gpui::test]
+    fn the_spotlights_edge_covers_its_banners_edge_all_round(cx: &mut TestAppContext) {
+        let (_, cx) = home(cx, 2);
+        let spot = cx.debug_bounds("spotlight").expect("the spotlight");
+        let edge = cx.debug_bounds("spot-edge").expect("its edge");
+        let art = cx.debug_bounds("spot-art").expect("its banner");
+        assert_eq!(edge, spot, "the ring runs round the whole box");
+        // The banner a hairline in on every side: its edge lies under the
+        // ring's solid part, not under the ring's own edge.
+        let h = art_frame::HAIRLINE;
+        assert_eq!(art.origin, spot.origin + gpui::point(h, h));
+        assert_eq!(art.size, spot.size - gpui::size(h * 2.0, h * 2.0));
+        assert!(SPOT_EDGE > h, "the ring reaches past the banner's edge");
     }
 
     #[gpui::test]
