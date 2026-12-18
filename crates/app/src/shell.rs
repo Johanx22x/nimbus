@@ -23,7 +23,7 @@ use crate::{
     services::{self, Services, session::LazyKeyring},
     settings::{Settings, SettingsStore, WindowGeometry},
     theme::{FONT_PREFERENCE, Theme, pick_font},
-    ui::root::AppRoot,
+    ui::{palette::TogglePalette, root::AppRoot},
 };
 
 actions!(
@@ -52,6 +52,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-left", GoBack, None),
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-1", ShowLibrary, None),
+        KeyBinding::new("ctrl-k", TogglePalette, None),
         KeyBinding::new("ctrl-,", ShowSettings, None),
         KeyBinding::new("ctrl-q", Quit, None),
     ]

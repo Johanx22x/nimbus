@@ -145,3 +145,59 @@ link-error-bad-character = it contains spaces or control characters.
 link-error-wrong-scheme = it is not one of this app's links.
 link-error-unknown-host = it points to something this app does not handle.
 link-error-unexpected-path = it has an unexpected path.
+
+## Home
+
+nav-home = Home
+nav-schedule = Schedule
+nav-search = Search
+nav-search-keys = Ctrl K
+spotlight-airs-today = Episode { $episode } airs today { $time }
+spotlight-behind = { $count ->
+    [one] You are one episode behind
+   *[other] You are { $count } episodes behind
+}
+spotlight-new-chapters = { $count ->
+    [one] 1 new chapter
+   *[other] { $count } new chapters
+}
+spotlight-next-episode = Up next: episode { $number }
+spotlight-next-chapter = Up next: chapter { $number }
+spotlight-continue = Continue
+spotlight-details = Details
+home-week = This week
+home-week-open = Open schedule
+home-week-nothing = Nothing airs
+home-week-episode = Ep. { $episode } · { $time }
+home-today = Today
+home-recent = Recently added
+home-empty = Nothing here yet. Works in your folders and lists show up here.
+home-customize = Customize home
+home-customize-hint = Show, hide and reorder the sections of Home.
+home-customize-done = Done
+home-section-spotlight = Spotlight
+home-section-this-week = This week
+home-section-recently-added = Recently added
+home-section-shown = Shown
+home-section-hidden = Hidden
+home-move-up = Move up
+home-move-down = Move down
+weekday-mon = Mon
+weekday-tue = Tue
+weekday-wed = Wed
+weekday-thu = Thu
+weekday-fri = Fri
+weekday-sat = Sat
+weekday-sun = Sun
+schedule-title = Schedule
+schedule-placeholder = The schedule arrives with the airing times from your tracker.
+
+## Command palette
+
+palette-placeholder = Search your library, or type where to go…
+palette-library = Your library
+palette-tracker = From the tracker
+palette-goto = Go to
+palette-nothing = Nothing matches.
+palette-searching = Searching the tracker…
+palette-keys = ↑ ↓ move · Enter opens · Esc closes

@@ -14,9 +14,11 @@ use gpui::{
 
 use super::{
     Back, Navigate, button,
+    home::HomeView,
     library::LibraryView,
     lists::{DialogEvent, ListDialog, OpenListDialog},
     login::LoginView,
+    palette::{Palette, PaletteEvent, TogglePalette},
     reader::ReaderView,
     work::WorkView,
 };
@@ -39,12 +41,16 @@ pub struct AppRoot {
     history: History,
     focus: FocusHandle,
     services: Entity<Services>,
+    home: Entity<HomeView>,
     library: Entity<LibraryView>,
     work: Entity<WorkView>,
     reader: Entity<ReaderView>,
     login: Entity<LoginView>,
     inbox: Entity<LinkInbox>,
     dialog: Option<Entity<ListDialog>>,
+    palette: Option<Entity<Palette>>,
+    /// Where focus goes back to when the palette closes.
+    palette_return: Option<FocusHandle>,
     notice: Option<UriError>,
 }
 
@@ -57,11 +63,16 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> Self {
         let inbox = cx.new(|_| LinkInbox::default());
+        let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
         let work = cx.new(|cx| WorkView::new(services.clone(), images, cx));
         let reader = cx.new(|_| ReaderView::new());
         let login = cx.new(|cx| LoginView::new(inbox.clone(), cx));
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&home, |this, _, Navigate(route), cx| {
+            this.navigate(*route, cx);
+        })
+        .detach();
         cx.subscribe(&library, |this, _, Navigate(route), cx| {
             this.navigate(*route, cx);
         })
@@ -102,12 +113,15 @@ impl AppRoot {
             history: History::default(),
             focus,
             services,
+            home,
             library,
             work,
             reader,
             login,
             inbox,
             dialog: None,
+            palette: None,
+            palette_return: None,
             notice: None,
         }
     }
@@ -122,6 +136,12 @@ impl AppRoot {
     #[must_use]
     pub fn dialog(&self) -> Option<&Entity<ListDialog>> {
         self.dialog.as_ref()
+    }
+
+    /// The open command palette, for tests.
+    #[must_use]
+    pub fn palette(&self) -> Option<&Entity<Palette>> {
+        self.palette.as_ref()
     }
 
     /// The work page, for tests.
@@ -158,10 +178,50 @@ impl AppRoot {
         cx.notify();
     }
 
+    /// Opens the command palette over whatever is on screen, or closes it.
+    pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+            return;
+        }
+        self.palette_return = window.focused(cx);
+        let services = self.services.clone();
+        let palette = cx.new(|cx| Palette::new(services, window, cx));
+        cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| {
+                this.close_palette(window, cx);
+                if let PaletteEvent::Open(route) = *event {
+                    this.navigate(route, cx);
+                }
+            },
+        )
+        .detach();
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    /// Closes the palette and puts focus back where it was.
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+        palette.update(cx, |p, _| p.release());
+        let back = self
+            .palette_return
+            .take()
+            .unwrap_or_else(|| self.focus.clone());
+        window.focus(&back, cx);
+        cx.notify();
+    }
+
     /// What the work page's back button says: the screen behind it.
     fn back_label(&self, cx: &mut Context<Self>) -> SharedString {
         match self.history.previous() {
             Some(Route::Library) | None => self.library.read(cx).back_label(cx),
+            Some(Route::Home) => cx.t("nav-home"),
+            Some(Route::Schedule) => cx.t("nav-schedule"),
             Some(Route::Settings) => cx.t("nav-settings"),
             Some(Route::Login) => cx.t("nav-account"),
             Some(Route::Work(_) | Route::Reader(_)) => cx.t("nav-back"),
@@ -266,11 +326,49 @@ impl AppRoot {
                     )))
                     .child(domain::product::NAME),
             )
+            .child(Self::search_button(cx))
+            .child(self.nav_entry("nav-home", cx.t("nav-home"), Route::Home, cx))
             .child(self.nav_entry("nav-library", cx.t("nav-library"), Route::Library, cx))
+            .child(self.nav_entry("nav-schedule", cx.t("nav-schedule"), Route::Schedule, cx))
             .child(self.nav_entry("nav-settings", cx.t("nav-settings"), Route::Settings, cx))
             .child(self.nav_entry("nav-account", cx.t("nav-account"), Route::Login, cx))
             .child(div().flex_1())
             .when_some(notice, |d, notice| d.child(Self::sync_line(notice, cx)))
+    }
+
+    /// "Search", with its shortcut: opens the palette.
+    fn search_button(cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        div()
+            .id("nav-search")
+            .debug_selector(|| "nav-search".into())
+            .h(theme.layout.control)
+            .mb(theme.spacing.md)
+            .px(theme.spacing.md)
+            .flex()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(c.border_strong)
+            .bg(c.surface)
+            .text_size(theme.text.body)
+            .text_color(c.text_muted)
+            .hover(move |s| s.bg(c.surface_raised).text_color(c.text))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)))
+            .child(div().flex_1().child(cx.t("nav-search")))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(theme.radii.sm)
+                    .border_1()
+                    .border_color(c.border_strong)
+                    .text_size(px(11.0))
+                    .child(cx.t("nav-search-keys")),
+            )
     }
 
     /// The one quiet line the sidebar shows when sync needs attention.
@@ -390,6 +488,8 @@ impl Render for AppRoot {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let screen = match self.history.current() {
+            Route::Home => self.home.clone().into_any_element(),
+            Route::Schedule => super::schedule::render(cx).into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
             Route::Work(_) => self.work.clone().into_any_element(),
             Route::Reader(_) => self.reader.clone().into_any_element(),
@@ -409,6 +509,9 @@ impl Render for AppRoot {
                 cx.listener(|this, _: &ShowSettings, _, cx| this.navigate(Route::Settings, cx)),
             )
             .on_action(cx.listener(|this, _: &ShowAccount, _, cx| this.navigate(Route::Login, cx)))
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                this.toggle_palette(window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, _, cx| this.back(cx)),
@@ -448,6 +551,25 @@ impl Render for AppRoot {
                         .bg(theme.colors.backdrop)
                         .occlude()
                         .child(dialog),
+                )
+            })
+            .when_some(self.palette.clone(), |d, palette| {
+                d.child(
+                    div()
+                        .id("palette-backdrop")
+                        .debug_selector(|| "palette-backdrop".into())
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .justify_center()
+                        .pt(px(110.0))
+                        .bg(theme.colors.backdrop)
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+                        )
+                        .child(palette),
                 )
             })
     }
@@ -549,7 +671,7 @@ mod tests {
         });
         cx.simulate_keystrokes("alt-left");
         root.read_with(cx, |root, _| {
-            assert_eq!(root.history().current(), Route::Library);
+            assert_eq!(root.history().current(), Route::Home);
         });
         cx.simulate_keystrokes("alt-right");
         root.read_with(cx, |root, _| {
@@ -625,6 +747,7 @@ mod tests {
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
         cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
         let open = |cx: &mut gpui::VisualTestContext| {
             let card = cx.debug_bounds("card-0").expect("the card is drawn");
             cx.simulate_click(card.center(), gpui::Modifiers::none());
@@ -693,6 +816,7 @@ mod tests {
         worker.pump();
         worker.pass();
         cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
         assert!(services.read_with(cx, |s, _| matches!(
             s.status().session,
             SessionState::SignedIn { .. }
@@ -748,9 +872,231 @@ mod tests {
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
         cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
         let new = cx.debug_bounds("list-new").unwrap();
         cx.simulate_click(new.center(), gpui::Modifiers::none());
         cx.simulate_keystrokes("escape");
         assert!(root.read_with(cx, |root, _| root.dialog().is_none()));
+    }
+
+    /// A root over a library with two anime and a manga, and a tracker
+    /// search that also knows a work outside it.
+    fn palette_root(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<AppRoot>,
+        Arc<crate::services::search::FixedSearch>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use crate::services::{home::NoAiring, search::FixedSearch, upstream::Upstream};
+        init(cx);
+        let mut orchard = fake::entry(RKind::Manga, 3, "Garasu no Kaju-en", ListStatus::Current, 2);
+        orchard.media.synonyms = vec!["Glass Orchard".into()];
+        let entries = vec![
+            fake::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 3),
+            fake::entry(RKind::Anime, 2, "Skies of Kites", ListStatus::Planning, 0),
+            orchard,
+        ];
+        let catalogue = vec![
+            entries[0].media.clone(),
+            fake::entry(
+                RKind::Anime,
+                50,
+                "Kite Runner Days",
+                ListStatus::Planning,
+                0,
+            )
+            .media,
+        ];
+        let search = Arc::new(FixedSearch::new(catalogue));
+        let upstream = Upstream {
+            airing: Arc::new(NoAiring),
+            search: search.clone(),
+        };
+        cx.update(|cx| cx.set_global(upstream));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let services = cx.new(|_| Services::detached());
+        let snapshot = RemoteSnapshot {
+            entries,
+            custom_lists: std::collections::BTreeMap::default(),
+        };
+        services.update(cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(snapshot)), cx);
+            s.apply(status(signed_in(), 0), cx);
+        });
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        cx.run_until_parked();
+        (root, search, cx)
+    }
+
+    fn rows(root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext) -> Vec<String> {
+        use crate::ui::palette::Row;
+        root.read_with(cx, |root, cx| {
+            root.palette()
+                .expect("the palette is open")
+                .read(cx)
+                .rows()
+                .iter()
+                .map(|r| match r {
+                    Row::Library(i) => format!("library {}", i.title),
+                    Row::Tracker(h) => format!("tracker {}", h.title),
+                    Row::Go(route, _) => format!("go {route:?}"),
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn ctrl_k_opens_the_palette_and_its_keys_move_open_and_close(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        assert!(root.read_with(cx, |r, _| r.palette().is_some()));
+        cx.simulate_input("kite");
+        assert_eq!(
+            rows(&root, cx),
+            ["library Kite Season", "library Skies of Kites"],
+            "the library is ranked at once"
+        );
+        let selected = |root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).selected())
+        };
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(&root, cx), 1);
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(&root, cx), 1, "the last row stays selected");
+        cx.simulate_keystrokes("up up");
+        assert_eq!(selected(&root, cx), 0);
+        cx.simulate_keystrokes("down enter");
+        root.read_with(cx, |r, _| {
+            assert!(r.palette().is_none(), "Enter closes it");
+            assert!(matches!(r.history().current(), Route::Work(_)));
+        });
+        let opened = root.read_with(cx, |r, cx| r.work_view().read(cx).back_label().to_string());
+        assert_eq!(opened, "Home", "and the second row opened, from Home");
+
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_keystrokes("escape");
+        assert!(
+            root.read_with(cx, |r, _| r.palette().is_none()),
+            "Esc closes it"
+        );
+
+        cx.simulate_keystrokes("ctrl-k");
+        let panel = cx.debug_bounds("palette").expect("the palette is drawn");
+        cx.simulate_click(
+            panel.origin + gpui::point(px(4.0), px(4.0)),
+            gpui::Modifiers::none(),
+        );
+        assert!(
+            root.read_with(cx, |r, _| r.palette().is_some()),
+            "a click inside keeps it"
+        );
+        let outside = panel.bottom_right() + gpui::point(px(20.0), px(20.0));
+        cx.simulate_click(outside, gpui::Modifiers::none());
+        assert!(
+            root.read_with(cx, |r, _| r.palette().is_none()),
+            "a click outside closes it"
+        );
+
+        let button = cx
+            .debug_bounds("nav-search")
+            .expect("the sidebar search is drawn");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        assert!(
+            root.read_with(cx, |r, _| r.palette().is_some()),
+            "the sidebar opens it"
+        );
+        cx.simulate_input("sett");
+        cx.simulate_keystrokes("enter");
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.history().current(), Route::Settings);
+        });
+    }
+
+    #[gpui::test]
+    fn synonyms_rank_in_the_palette(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("orchard");
+        assert_eq!(rows(&root, cx), ["library Garasu no Kaju-en"]);
+    }
+
+    #[gpui::test]
+    fn the_tracker_is_asked_once_the_typing_pauses(cx: &mut TestAppContext) {
+        use crate::ui::palette::DEBOUNCE;
+        let (root, search, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("ki");
+        cx.executor().advance_clock(DEBOUNCE / 2);
+        cx.run_until_parked();
+        cx.simulate_input("te");
+        cx.executor().advance_clock(DEBOUNCE / 2);
+        cx.run_until_parked();
+        assert_eq!(search.calls(), 0, "not while typing");
+        assert!(root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).searching()));
+
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(search.calls(), 1, "once, for the last query");
+        assert_eq!(
+            rows(&root, cx),
+            [
+                "library Kite Season",
+                "library Skies of Kites",
+                "tracker Kite Runner Days"
+            ],
+            "what is already in the library is not repeated"
+        );
+    }
+
+    #[gpui::test]
+    fn focus_stays_in_the_palette_and_returns_where_it_was(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        // Focus events reach only an active window.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
+        let new = cx
+            .debug_bounds("list-new")
+            .expect("signed in, so lists can be made");
+        cx.simulate_click(new.center(), gpui::Modifiers::none());
+        let field_focused = |root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let dialog = root.read(cx).dialog().expect("the dialog is open").clone();
+                let field = dialog.read(cx).field().unwrap().clone();
+                gpui::Focusable::focus_handle(field.read(cx), cx).is_focused(window)
+            })
+        };
+        assert!(field_focused(&root, cx));
+
+        cx.simulate_keystrokes("ctrl-k");
+        let in_palette = |root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let palette = root.read(cx).palette().unwrap().clone();
+                gpui::Focusable::focus_handle(palette.read(cx), cx).is_focused(window)
+            })
+        };
+        assert!(in_palette(&root, cx));
+        // Something takes focus: it comes back.
+        cx.update(|window, cx| {
+            let focus = root.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        assert!(in_palette(&root, cx), "focus is trapped in the palette");
+        cx.simulate_keystrokes("tab");
+        assert!(in_palette(&root, cx));
+
+        cx.simulate_keystrokes("escape");
+        assert!(root.read_with(cx, |r, _| r.palette().is_none()));
+        assert!(
+            root.read_with(cx, |r, _| r.dialog().is_some()),
+            "the dialog stays"
+        );
+        assert!(
+            field_focused(&root, cx),
+            "focus is back in the dialog's field"
+        );
     }
 }
