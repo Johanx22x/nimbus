@@ -137,8 +137,8 @@ dialog-back = Back
 
 ## Reader
 
-reader-title = Reader
-reader-page = Page { $number }
+reader-next-chapter = Next chapter ›
+reader-open-failed = This chapter cannot be opened. The file may have moved or be damaged.
 
 ## Reader view
 
@@ -350,7 +350,52 @@ weekday-fri = Fri
 weekday-sat = Sat
 weekday-sun = Sun
 schedule-title = Schedule
-schedule-placeholder = The schedule arrives with the airing times from your tracker.
+schedule-scope-mine = My lists
+schedule-scope-all = Everything
+schedule-view-week = Week
+schedule-view-month = Month
+schedule-today = Today
+schedule-week-range = { $from } – { $until }
+schedule-day-month = { $day } { $month }
+schedule-day-month-year = { $day } { $month } { $year }
+schedule-month-title = { $month } { $year }
+schedule-time-zone = Times are in your time zone.
+schedule-episode = Ep. { $episode }
+schedule-aired = Ep. { $episode } · aired
+schedule-nothing = Nothing airs
+schedule-more = +{ $count } more
+schedule-loading = Loading the schedule…
+schedule-error = The schedule could not be loaded.
+schedule-retry = Try again
+schedule-empty-mine = Nothing from your lists airs in this period.
+schedule-empty-all = Nothing airs in this period.
+schedule-needs-account = My lists needs a tracker account. Sign in, or see everything that airs.
+schedule-show-everything = Show everything
+schedule-sign-in = Sign in
+month-1 = January
+month-2 = February
+month-3 = March
+month-4 = April
+month-5 = May
+month-6 = June
+month-7 = July
+month-8 = August
+month-9 = September
+month-10 = October
+month-11 = November
+month-12 = December
+month-short-1 = Jan
+month-short-2 = Feb
+month-short-3 = Mar
+month-short-4 = Apr
+month-short-5 = May
+month-short-6 = Jun
+month-short-7 = Jul
+month-short-8 = Aug
+month-short-9 = Sep
+month-short-10 = Oct
+month-short-11 = Nov
+month-short-12 = Dec
 
 ## Command palette
 

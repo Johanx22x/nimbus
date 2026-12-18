@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use super::{
-    Back, Navigate, button,
+    Back, Navigate, ReadChapter, button,
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
     home::HomeView,
@@ -21,8 +21,9 @@ use super::{
     lists::{DialogEvent, ListDialog, OpenListDialog},
     login::LoginView,
     palette::{Palette, PaletteEvent, TogglePalette},
-    reader::ReaderView,
+    reading::{CloseReading, Reading, ReadingEvent},
     remote_work::RemoteWorkView,
+    schedule::ScheduleView,
     settings::SettingsView,
     work::WorkView,
 };
@@ -37,6 +38,7 @@ use crate::{
     links::{LinkEvent, LinkInbox},
     nav::{History, Route, WorkKey},
     prefs::Prefs,
+    reader_view::Presentation,
     services::{
         Services, convert,
         library::{self as lib, ListSel},
@@ -52,11 +54,12 @@ pub struct AppRoot {
     focus: FocusHandle,
     services: Entity<Services>,
     home: Entity<HomeView>,
+    schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
     work: Entity<WorkView>,
     /// The page of a work outside the user's lists.
     remote_work: Entity<RemoteWorkView>,
-    reader: Entity<ReaderView>,
+    reading: Entity<Reading>,
     login: Entity<LoginView>,
     account: Entity<Account>,
     settings: Entity<SettingsView>,
@@ -68,10 +71,23 @@ pub struct AppRoot {
     palette_return: Option<FocusHandle>,
     /// Focus the root at the next frame.
     focus_root: bool,
+    /// Focus the reader at the next frame, after `focus_root`.
+    focus_reader: bool,
     notice: Option<UriError>,
 }
 
 impl AppRoot {
+    /// Goes where `screen` asks.
+    fn follow_navigation<V: gpui::EventEmitter<Navigate>>(
+        screen: &Entity<V>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(screen, |this, _, Navigate(route), cx| {
+            this.navigate(*route, cx);
+        })
+        .detach();
+    }
+
     /// Builds the screens and focuses the root, so shortcuts work at once.
     pub fn new(
         images: Entity<ImageCache>,
@@ -82,11 +98,12 @@ impl AppRoot {
         let inbox = cx.new(|_| LinkInbox::default());
         let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
+        let schedule = cx.new(|cx| ScheduleView::new(services.clone(), images.clone(), cx));
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
-        let work = cx.new(|cx| WorkView::new(services.clone(), images, cx));
-        let reader = cx.new(|_| ReaderView::new());
+        let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
+        let reading = cx.new(|cx| Reading::new(services.clone(), images, cx));
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
         let login = cx.new(|cx| LoginView::new(account.clone(), services.clone(), cx));
         let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
@@ -109,14 +126,9 @@ impl AppRoot {
         })
         .detach();
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&home, |this, _, Navigate(route), cx| {
-            this.navigate(*route, cx);
-        })
-        .detach();
-        cx.subscribe(&library, |this, _, Navigate(route), cx| {
-            this.navigate(*route, cx);
-        })
-        .detach();
+        Self::follow_navigation(&home, cx);
+        Self::follow_navigation(&library, cx);
+        Self::follow_navigation(&schedule, cx);
         cx.subscribe_in(
             &library,
             window,
@@ -125,12 +137,10 @@ impl AppRoot {
             },
         )
         .detach();
-        cx.subscribe(&work, |this, _, Navigate(route), cx| {
-            this.navigate(*route, cx);
-        })
-        .detach();
+        Self::follow_navigation(&work, cx);
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
+        Self::wire_reading(&reading, &work, cx);
         cx.subscribe_in(
             &work,
             window,
@@ -158,10 +168,11 @@ impl AppRoot {
             focus,
             services,
             home,
+            schedule,
             library,
             work,
             remote_work,
-            reader,
+            reading,
             login,
             account,
             settings,
@@ -171,11 +182,34 @@ impl AppRoot {
             palette: None,
             palette_return: None,
             focus_root: false,
+            focus_reader: false,
             notice: None,
         };
         // Home starts hidden behind the first run.
         this.sync_screen(cx);
         this
+    }
+
+    /// Opens chapters the work page asks for, and follows the reading
+    /// session: focus, Home's autoplay, redraws.
+    fn wire_reading(reading: &Entity<Reading>, work: &Entity<WorkView>, cx: &mut Context<Self>) {
+        cx.subscribe(work, |this, _, read: &ReadChapter, cx| {
+            this.dismiss_palette(cx);
+            let key = WorkKey::Local(read.work);
+            this.reading
+                .update(cx, |r, cx| r.open(key, Some(read.chapter), cx));
+        })
+        .detach();
+        cx.observe(reading, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(reading, |this, _, event: &ReadingEvent, cx| {
+            match event {
+                ReadingEvent::Focus => this.focus_reader = true,
+                ReadingEvent::Release => this.focus_root = true,
+            }
+            this.sync_seen(cx);
+            cx.notify();
+        })
+        .detach();
     }
 
     /// The history, for tests and the window title.
@@ -202,10 +236,28 @@ impl AppRoot {
         self.palette.as_ref()
     }
 
+    /// The reading session, for tests.
+    #[must_use]
+    pub fn reading(&self) -> &Entity<Reading> {
+        &self.reading
+    }
+
+    /// Home, for tests.
+    #[cfg(test)]
+    pub(crate) fn home_view(&self) -> &Entity<HomeView> {
+        &self.home
+    }
+
     /// The work page, for tests.
     #[must_use]
     pub fn work_view(&self) -> &Entity<WorkView> {
         &self.work
+    }
+
+    /// The schedule screen, for tests.
+    #[must_use]
+    pub fn schedule_view(&self) -> &Entity<ScheduleView> {
+        &self.schedule
     }
 
     fn open_dialog(
@@ -300,23 +352,28 @@ impl AppRoot {
         }
     }
 
+    /// Tells Home and the Schedule whether they are seen: on top, with
+    /// neither the first run nor the full reader over them.
+    fn sync_seen(&mut self, cx: &mut Context<Self>) {
+        let uncovered = Prefs::settings(cx).first_run.is_none() && !self.reader_full(cx);
+        let home = self.history.current() == Route::Home && uncovered;
+        self.home.update(cx, |h, cx| h.set_visible(home, cx));
+        let schedule = self.history.current() == Route::Schedule && uncovered;
+        self.schedule
+            .update(cx, |s, cx| s.set_visible(schedule, cx));
+    }
+
     /// Tells the screen now on top what it shows.
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
-        // The first run covers every screen.
-        let home = self.history.current() == Route::Home && Prefs::settings(cx).first_run.is_none();
-        self.home.update(cx, |h, cx| h.set_visible(home, cx));
-        match self.history.current() {
-            Route::Reader(work) => self.reader.update(cx, |reader, cx| reader.open(work, cx)),
-            Route::Work(work) => {
-                let label = self.back_label(cx);
-                if let Some(remote) = self.remote_only(work, cx) {
-                    let label = label.clone();
-                    self.remote_work
-                        .update(cx, |w, cx| w.open(remote, label, cx));
-                }
-                self.work.update(cx, |w, cx| w.open(work, label, cx));
+        self.sync_seen(cx);
+        if let Route::Work(work) = self.history.current() {
+            let label = self.back_label(cx);
+            if let Some(remote) = self.remote_only(work, cx) {
+                let label = label.clone();
+                self.remote_work
+                    .update(cx, |w, cx| w.open(remote, label, cx));
             }
-            _ => {}
+            self.work.update(cx, |w, cx| w.open(work, label, cx));
         }
     }
 
@@ -332,19 +389,57 @@ impl AppRoot {
             .then_some(remote)
     }
 
-    /// Shows `route`.
+    /// Shows `route`. The reader is not a screen of the history: it opens
+    /// over the screen, and a full one ends when another screen is asked
+    /// for. Docked or mini, it stays while the user browses.
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
+        if let Route::Reader(work) = route {
+            self.reading.update(cx, |r, cx| r.open(work, None, cx));
+            return;
+        }
+        self.leave_full_reader(cx);
         if self.history.navigate(route) {
             self.sync_screen(cx);
             cx.notify();
-        } else if let Route::Reader(_) = route {
-            self.sync_screen(cx);
+        }
+    }
+
+    /// Whether the reader covers the window.
+    fn reader_full(&self, cx: &gpui::App) -> bool {
+        self.reading.read(cx).covers(cx)
+    }
+
+    /// Ends a full reader, saving its progress: the user asked for a screen
+    /// it would cover.
+    fn leave_full_reader(&mut self, cx: &mut Context<Self>) {
+        if self.reader_full(cx) {
+            self.reading.update(cx, Reading::end);
+        }
+    }
+
+    /// Esc: closes the full reader, or the docked one while the app itself
+    /// has focus. The palette, a dialog and fields keep the key.
+    fn close_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let docked = self.reading.read(cx).presentation(cx) == Some(Presentation::Docked);
+        let app_focused = window.focused(cx).is_none_or(|f| f == self.focus);
+        if self.palette.is_none()
+            && self.dialog.is_none()
+            && (self.reader_full(cx) || (docked && app_focused))
+        {
+            self.reading.update(cx, Reading::end);
+        } else {
+            cx.propagate();
         }
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
+        if self.reader_full(cx) {
+            // Back from the full reader is the screen under it.
+            self.reading.update(cx, Reading::end);
+            return;
+        }
         if self.history.back() {
             self.sync_screen(cx);
             cx.notify();
@@ -353,6 +448,7 @@ impl AppRoot {
 
     fn forward(&mut self, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
+        self.leave_full_reader(cx);
         if self.history.forward() {
             self.sync_screen(cx);
             cx.notify();
@@ -616,11 +712,25 @@ impl AppRoot {
     }
 }
 
-impl Render for AppRoot {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl AppRoot {
+    /// Moves focus as the last updates asked: to the root, then to the
+    /// reader.
+    fn move_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.focus_root) {
             window.focus(&self.focus, cx);
         }
+        if std::mem::take(&mut self.focus_reader)
+            && let Some(reader) = self.reading.read(cx).view()
+        {
+            let handle = gpui::Focusable::focus_handle(reader.read(cx), cx);
+            window.focus(&handle, cx);
+        }
+    }
+}
+
+impl Render for AppRoot {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.move_focus(window, cx);
         let theme = Theme::get(cx).clone();
         if Prefs::settings(cx).first_run.is_some() {
             return div()
@@ -630,15 +740,20 @@ impl Render for AppRoot {
                 .child(self.first_run.clone())
                 .into_any_element();
         }
+        let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
+        // Docked, a column after the screen; full or mini, over everything
+        // but dialogs and the palette.
+        let reader = self.reading.update(cx, Reading::layer);
         let screen = match self.history.current() {
             Route::Home => self.home.clone().into_any_element(),
-            Route::Schedule => super::schedule::render(cx).into_any_element(),
+            Route::Schedule => self.schedule.clone().into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
             Route::Work(key) if self.remote_only(key, cx).is_some() => {
                 self.remote_work.clone().into_any_element()
             }
             Route::Work(_) => self.work.clone().into_any_element(),
-            Route::Reader(_) => self.reader.clone().into_any_element(),
+            // Never in the history: the reader opens over the screen.
+            Route::Reader(_) => gpui::Empty.into_any_element(),
             Route::Settings => self.settings.clone().into_any_element(),
             Route::Login => div()
                 .p(theme.spacing.xl)
@@ -666,6 +781,9 @@ impl Render for AppRoot {
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CloseReading, window, cx| {
+                this.close_reading(window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, _, cx| this.back(cx)),
@@ -691,8 +809,10 @@ impl Render for AppRoot {
                     .when_some(self.notice, |this, err| {
                         this.child(Self::notice_bar(err, cx))
                     })
+                    .children(reading_notice)
                     .child(div().flex_1().min_h_0().child(screen)),
             )
+            .when_some(reader, |d, (_, reader)| d.child(reader))
             .when_some(self.dialog.clone(), |d, dialog| {
                 d.child(
                     div()

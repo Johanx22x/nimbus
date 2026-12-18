@@ -39,8 +39,7 @@ pub enum Route {
     Home,
     /// The user's library.
     Library,
-    /// The airing schedule. A placeholder until the tracker's airing
-    /// times land.
+    /// The airing schedule: a week or a month of episodes.
     Schedule,
     /// One work's detail page.
     Work(WorkKey),
