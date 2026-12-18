@@ -1778,3 +1778,70 @@ fn a_session_that_ends_takes_its_shown_adds_and_keeps_their_changes() {
     // Kept for the account, which gets it when it signs in again.
     assert_eq!(f.store.outbox_dequeue(e.key(), 10).unwrap().len(), 1);
 }
+
+#[test]
+fn an_add_whose_answer_cannot_be_read_stays_queued_and_is_checked_again() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    f.fake
+        .refuse_updates(RemoteId(40), Error::Decode("garbled answer".into()));
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    let report = e.cycle(now());
+    assert_eq!(report.refused_adds.len(), 0, "not a refusal");
+    assert!(report.retry_in.is_some(), "tried again soon");
+    let rows = add_rows(&f, &e);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attempts, 1);
+    assert_eq!(shown_status(&e.shown(), 40), Some(ListStatus::Planning));
+    // The write had happened after all: the next fresh read settles it.
+    f.fake.clear_refusals();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Anime,
+        40,
+        "Paper Harbour",
+        ListStatus::Planning,
+        0,
+    ));
+    let writes = f.fake.writes().len();
+    let report = e.cycle(now());
+    assert_eq!(f.fake.writes().len(), writes, "nothing written twice");
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(report.refused_adds.len(), 0);
+    assert_eq!(shown_status(&e.shown(), 40), Some(ListStatus::Planning));
+}
+
+#[test]
+fn an_add_that_keeps_failing_unclearly_is_taken_back_after_its_tries() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    f.fake
+        .refuse_updates(RemoteId(40), Error::Decode("garbled answer".into()));
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    for _ in 1..MAX_ATTEMPTS {
+        assert_eq!(e.cycle(now()).refused_adds.len(), 0);
+    }
+    let report = e.cycle(now());
+    assert_eq!(report.refused_adds.len(), 1);
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(shown_status(&e.shown(), 40), None);
+}
+
+#[test]
+fn a_sent_add_removed_on_the_site_does_not_come_back() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    e.cycle(now());
+    assert_eq!(shown_status(&e.shown(), 40), Some(ListStatus::Planning));
+    // Removed on the site: the next lists have no entry for it.
+    f.fake.remove_entry(MediaKind::Anime, RemoteId(40));
+    let report = e.cycle(now());
+    assert_eq!(shown_status(&report.remote.unwrap(), 40), None, "no ghost");
+    assert_eq!(shown_status(&e.shown(), 40), None);
+}

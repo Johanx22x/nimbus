@@ -1051,7 +1051,12 @@ impl Engine {
                 })
             })
             .collect();
-        // The adds of this batch, by row, to take back when refused.
+        // The adds of this batch, by row, to take back when refused, with
+        // their failed tries so far.
+        let failed_tries: BTreeMap<u64, u32> = outbox
+            .iter()
+            .filter_map(|o| Some((u64::try_from(o.id.raw()).ok()?, o.attempts)))
+            .collect();
         let add_rows: BTreeMap<u64, WorkKey> = changes
             .iter()
             .filter(|c| c.adds)
@@ -1083,6 +1088,8 @@ impl Engine {
         let mut stopped_by = None;
         let mut refusal = None;
         let mut refused_adds = Vec::new();
+        // An add failed without a clear refusal: it is tried again soon.
+        let mut add_unsure = false;
         let sendable = plan
             .push
             .iter()
@@ -1109,9 +1116,20 @@ impl Engine {
                 Some(e) => {
                     tracing::info!("the tracker refused a change: {e}");
                     for id in &sent.remaining {
-                        // An add is not tried again: it comes off the
-                        // lists at once, and the user is told.
+                        // An add the tracker clearly refused is not tried
+                        // again: it comes off the lists at once, and the
+                        // user is told. Any other failure (an answer that
+                        // could not be read, say, after the write may
+                        // have happened) keeps it queued, for the next
+                        // pass's fresh read to settle, up to the tries
+                        // every change gets.
                         if let Some(wk) = add_rows.get(id) {
+                            let attempt = failed_tries.get(id).copied().unwrap_or(0) + 1;
+                            if !refuses(&e) && attempt < MAX_ATTEMPTS {
+                                store.outbox_fail(outbox_id(id), &e.to_string())?;
+                                add_unsure = true;
+                                continue;
+                            }
                             store.outbox_ack(outbox_id(id))?;
                             self.adds.remove(wk);
                             if !refused_adds.iter().any(|r: &AddRefused| r.key == *wk) {
@@ -1166,7 +1184,7 @@ impl Engine {
             }
             // A refusal is not retried on a timer: the next pass, from
             // new progress or the user, tries again up to MAX_ATTEMPTS.
-            None if !plan.deferred.is_empty() => {
+            None if !plan.deferred.is_empty() || add_unsure => {
                 (refusal.map(|e| e.to_string()), Some(Duration::from_mins(1)))
             }
             None => (refusal.map(|e| e.to_string()), None),
@@ -1489,6 +1507,20 @@ fn update_for(
             status: None,
         },
     }))
+}
+
+/// Whether `e` is the tracker plainly refusing a change, as opposed to a
+/// failure whose outcome is unknown.
+fn refuses(e: &Error) -> bool {
+    match e {
+        Error::NotFound
+        | Error::Invalid(_)
+        | Error::Conflict(_)
+        | Error::Unsupported(_)
+        | Error::AdultHidden => true,
+        Error::Server { status, .. } => (400..500).contains(status),
+        _ => false,
+    }
 }
 
 /// How long to wait after a failure that may pass.

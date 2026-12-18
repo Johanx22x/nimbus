@@ -245,6 +245,9 @@ impl RemoteWorkView {
     /// Tells the page whether it is on screen. Hidden, it stops its
     /// section reads; shown again, it reads what it still lacks.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.dismiss_note(cx);
+        }
         self.tracked.set_visible(visible, cx);
     }
 
@@ -303,6 +306,11 @@ impl RemoteWorkView {
     /// shown. `back_label` names where the back button returns.
     pub fn open(&mut self, key: RemoteKey, back_label: SharedString, cx: &mut Context<Self>) {
         self.back_label = back_label;
+        let same = matches!(self.tracked.state(), PageState::Ready(d)
+            if d.card.media.kind == key.kind && d.card.media.id == key.id);
+        if !same {
+            self.dismiss_note(cx);
+        }
         self.tracked.open(key, cx);
         let options = add_as_options(key.kind, cx);
         self.add_as.update(cx, |s, cx| {
@@ -591,17 +599,7 @@ impl RemoteWorkView {
                         .flex()
                         .items_center()
                         .gap(theme.spacing.md)
-                        .child(
-                            action_button(
-                                "remote-work-add-disabled",
-                                label,
-                                ButtonKind::Secondary,
-                                cx,
-                            )
-                            .debug_selector(|| "remote-work-add-disabled".into())
-                            .opacity(0.5)
-                            .cursor_default(),
-                        )
+                        .child(Self::disabled_button(label, &theme))
                         .child(
                             div()
                                 .debug_selector(|| "remote-work-add-reason".into())
@@ -613,8 +611,48 @@ impl RemoteWorkView {
         }
     }
 
-    /// Why the last add of the work did not happen, if it did not.
-    fn add_note(&self, d: &MediaDetails, cx: &App) -> Option<AnyElement> {
+    /// "Add to Planning" as it looks when it cannot be used: the outline
+    /// at half strength, with no hover, no click and no tab stop.
+    fn disabled_button(label: SharedString, theme: &Theme) -> AnyElement {
+        let c = theme.colors;
+        div()
+            .debug_selector(|| "remote-work-add-disabled".into())
+            .h(theme.layout.control)
+            .flex_none()
+            .px(theme.spacing.lg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme.radii.lg)
+            .border_1()
+            .border_color(c.border_strong)
+            .text_size(theme.text.body)
+            .line_height(gpui::relative(theme.line.control))
+            .whitespace_nowrap()
+            .text_color(c.text)
+            .opacity(0.5)
+            .child(label)
+            .into_any_element()
+    }
+
+    /// Forgets why the last add of the open work did not happen: the user
+    /// dismissed it, or left the work.
+    fn dismiss_note(&self, cx: &mut Context<Self>) {
+        let PageState::Ready(d) = self.tracked.state() else {
+            return;
+        };
+        let key = RemoteKey {
+            kind: d.card.media.kind,
+            id: d.card.media.id,
+        };
+        self.services
+            .update(cx, |s, cx| s.dismiss_add_failure(key, cx));
+    }
+
+    /// Why the last add of the work did not happen, if it did not, with
+    /// a button to dismiss it. It stays until dismissed or the user
+    /// leaves the work, even if the work is in the lists again.
+    fn add_note(&self, d: &MediaDetails, cx: &mut Context<Self>) -> Option<AnyElement> {
         let key = RemoteKey {
             kind: d.card.media.kind,
             id: d.card.media.id,
@@ -626,13 +664,28 @@ impl RemoteWorkView {
             AddFailure::Hidden => "remote-work-add-hidden",
             AddFailure::Failed => "remote-work-add-failed",
         };
-        let theme = Theme::get(cx);
+        let theme = Theme::get(cx).clone();
+        let dismiss = action_button(
+            "remote-work-add-dismiss",
+            cx.t("notice-dismiss"),
+            ButtonKind::Ghost,
+            cx,
+        )
+        .debug_selector(|| "remote-work-add-dismiss".into())
+        .on_click(cx.listener(|this, _, _, cx| this.dismiss_note(cx)));
         Some(
             div()
                 .debug_selector(move || format!("remote-work-add-failure:{failure:?}"))
-                .text_size(theme.text.small)
-                .text_color(theme.colors.error)
-                .child(cx.t(message))
+                .flex()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .child(
+                    div()
+                        .text_size(theme.text.small)
+                        .text_color(theme.colors.error)
+                        .child(cx.t(message)),
+                )
+                .child(dismiss)
                 .into_any_element(),
         )
     }
@@ -676,11 +729,7 @@ impl RemoteWorkView {
             } else {
                 None
             },
-            note: if entry.is_none() {
-                self.add_note(d, cx)
-            } else {
-                None
-            },
+            note: self.add_note(d, cx),
             entry,
         };
         let info = Self::info(d, title, language, header, synopsis, lists, cx);

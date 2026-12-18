@@ -258,6 +258,22 @@ fn a_refused_add_comes_off_the_lists_and_the_page_says_why(cx: &mut TestAppConte
     assert_eq!(r.adds().len(), 0);
     assert!(r.shown("remote-work-not-listed"));
     assert!(r.shown("remote-work-add-failure:Refused"));
+    // Back in the lists (added on the site): the note stays until the
+    // user dismisses it.
+    r.f.fake.put_entry(tracker::fake::entry(
+        MediaKind::Anime,
+        40,
+        "Paper Harbour",
+        ListStatus::Current,
+        2,
+    ));
+    r.pass();
+    assert_eq!(r.listed_as(), Some(ListStatus::Current));
+    assert!(r.shown("remote-work-add-failure:Refused"));
+    r.click("remote-work-add-dismiss");
+    assert!(!r.shown("remote-work-add-failure:Refused"));
+    r.f.fake.remove_entry(MediaKind::Anime, RemoteId(40));
+    r.pass();
     // It can be tried again, which clears the message.
     r.f.fake.clear_refusals();
     r.click("remote-work-add-planning");
@@ -291,4 +307,69 @@ fn an_adult_work_offers_no_add_for_an_account_without_adult_works(cx: &mut TestA
     };
     let blocked = r.services.read_with(r.cx, |s, _| s.can_add(&media));
     assert_eq!(blocked, Err(AddBlocked::Hidden));
+}
+
+#[gpui::test]
+fn the_refusal_note_goes_when_the_user_leaves_the_work(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    r.f.fake.refuse_updates(RemoteId(40), Error::NotFound);
+    r.click("remote-work-add-planning");
+    r.worker_answers();
+    r.pass();
+    assert!(r.shown("remote-work-add-failure:Refused"));
+    r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+    r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+    r.draw();
+    assert!(!r.shown("remote-work-add-failure:Refused"));
+}
+
+#[gpui::test]
+fn the_services_send_one_add_for_a_double_click(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    let add = r.view.read_with(r.cx, |v, cx| {
+        let PageState::Ready(d) = v.state() else {
+            panic!("shown")
+        };
+        let owner = v.services.read(cx).account().unwrap();
+        ListAdd {
+            media: d.card.media.clone(),
+            status: ListStatus::Planning,
+            cover: None,
+            banner: None,
+            owner,
+        }
+    });
+    r.services.update(r.cx, |s, cx| {
+        s.add_to_list(&add, cx);
+        s.add_to_list(&add, cx);
+    });
+    assert_eq!(r.worker.pump(), 1, "one command reached the worker");
+}
+
+#[gpui::test]
+fn an_add_the_worker_could_not_queue_comes_off_with_its_reason(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    // Built for another account's lists: the worker refuses it.
+    let add = r.view.read_with(r.cx, |v, _| {
+        let PageState::Ready(d) = v.state() else {
+            panic!("shown")
+        };
+        ListAdd {
+            media: d.card.media.clone(),
+            status: ListStatus::Planning,
+            cover: None,
+            banner: None,
+            owner: tracker::UserId(99),
+        }
+    });
+    r.services.update(r.cx, |s, cx| s.add_to_list(&add, cx));
+    r.draw();
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning), "shown at once");
+    r.worker_answers();
+    assert_eq!(r.listed_as(), None, "taken back");
+    assert_eq!(r.adds().len(), 0);
+    let failure = r.services.read_with(r.cx, |s, _| s.add_failure(r.key));
+    assert_eq!(failure, Some(AddFailure::SignedOut));
+    assert!(r.shown("remote-work-add-failure:SignedOut"));
+    assert!(r.shown("remote-work-not-listed"));
 }

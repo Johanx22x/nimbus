@@ -804,6 +804,14 @@ impl Services {
         self.add_failed.get(&key).copied()
     }
 
+    /// Forgets why the last add of a work did not happen.
+    pub fn dismiss_add_failure(&mut self, key: WorkKey, cx: &mut Context<Self>) {
+        if self.add_failed.remove(&key).is_some() {
+            cx.emit(Changed::Library);
+            cx.notify();
+        }
+    }
+
     /// Adds `add`'s work to the lists of the account signed in: it shows
     /// there at once, and the change goes through the outbox, so it is
     /// kept offline and sent, and retried, by the sync worker. If it
