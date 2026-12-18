@@ -1692,6 +1692,17 @@ mod tests {
             .expect("the tracker-only work is on the first frame");
         assert!(!kite_card.on_disk);
         assert_eq!(kite_card.list_cover(), kite.cover.as_ref());
+        // The kept lists name the account on record, but until its
+        // session opens no work counts as listed (no add is offered
+        // or refused on them).
+        let key = WorkKey {
+            kind: tracker::MediaKind::Anime,
+            id: tracker::RemoteId(12),
+        };
+        services.read_with(cx, |s, _| {
+            assert_eq!(s.remote().owner, Some(fixtures::OWNER));
+            assert_eq!(s.listed(key), None);
+        });
     }
 
     #[gpui::test]
