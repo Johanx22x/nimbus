@@ -47,6 +47,8 @@ gpui = { version = "=0.3.0", features = ["test-support"] }
 tempfile = "3"
 tracker = { path = "../tracker", features = ["test-support"] }
 fluent-syntax = "0.12"
+# Writes the generated test CBZ; already in the tree through `reader`.
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Tests break the outbox table through a second connection to check that
 # progress and its update are written in one transaction.
 rusqlite = { version = "0.43.0", features = ["bundled"] }

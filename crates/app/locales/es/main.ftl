@@ -126,6 +126,38 @@ dialog-back = Atrás
 reader-title = Lector
 reader-page = Página { $number }
 
+## Reader view
+
+reader-close = Cerrar
+reader-close-glyph = ×
+reader-dock = Acoplar
+reader-mini = Mini
+reader-expand = Vista completa
+reader-mode-single = Una página
+reader-mode-spread = Dos páginas
+reader-mode-webtoon = Tira
+reader-fit-width = Ajustar al ancho
+reader-fit-height = Ajustar al alto
+reader-fit-original = Original
+reader-left-glyph = ‹
+reader-right-glyph = ›
+reader-page-of = { $page } / { $count }
+reader-pages-of = { $first }–{ $last } / { $count }
+reader-loading = Cargando página…
+reader-error-title = No se puede mostrar la página { $number }
+reader-error-missing = El libro no tiene esa página.
+reader-error-too-large = La página es más grande de lo que permite el lector.
+reader-error-unsupported = La página está en un formato que el lector no admite.
+reader-error-damaged = Los datos de la página están dañados.
+reader-error-unreadable = No se pudo leer el archivo.
+reader-error-hint = Las demás páginas se pueden seguir leyendo.
+reader-retry = Reintentar
+reader-empty = Este libro no tiene páginas.
+reader-skipped = { $count ->
+    [one] Se omitió un archivo de esta carpeta.
+   *[other] Se omitieron { $count } archivos de esta carpeta.
+}
+
 ## Settings
 
 settings-title = Ajustes
