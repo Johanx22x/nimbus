@@ -123,6 +123,10 @@ CREATE TABLE tracker_state (
 ///   belong to; `owner_since` is when it took over from another account,
 ///   `NULL` for the first account on the device; `adopted_by` is that
 ///   first account, which reading done before any account belongs to.
+/// - `tracker_state.session_open` says an account is signed in: set with
+///   every claim, cleared when a session ends (a sign-out, a refused or
+///   expired token). A start without it knows nobody is signed in before
+///   it loads any token.
 /// - `outbox.owner` is the account a change was queued for: a change is
 ///   only ever sent to that account. Rows from before this version have
 ///   no owner, and the first account to open a session adopts them, as
@@ -134,6 +138,8 @@ const V3: &str = r"
 ALTER TABLE tracker_state ADD COLUMN owner TEXT CHECK (length(owner) BETWEEN 1 AND 128);
 ALTER TABLE tracker_state ADD COLUMN owner_since INTEGER;
 ALTER TABLE tracker_state ADD COLUMN adopted_by TEXT CHECK (length(adopted_by) BETWEEN 1 AND 128);
+ALTER TABLE tracker_state ADD COLUMN session_open INTEGER NOT NULL DEFAULT 0
+    CHECK (session_open IN (0, 1));
 ALTER TABLE outbox ADD COLUMN owner TEXT CHECK (length(owner) BETWEEN 1 AND 128);
 CREATE INDEX outbox_owner ON outbox (tracker, owner);
 ALTER TABLE chapter_progress ADD COLUMN completed_at INTEGER;

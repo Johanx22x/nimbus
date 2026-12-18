@@ -484,12 +484,11 @@ impl Services {
         let (tx, rx) = async_channel::bounded(1);
         // Nothing read from now on is queued until the worker has claimed
         // the sync state for `viewer` or refused the sign-in.
-        self.signed.begin_sign_in();
-        let sent = self.send(Command::SignIn(token, viewer, tx));
-        if !sent {
-            self.signed.finish_sign_in();
-        }
-        sent.then_some(rx)
+        // The guard goes with the command: the sign-in finishes when the
+        // worker is done with it, or when the command is dropped.
+        let signing_in = self.signed.begin_sign_in();
+        self.send(Command::SignIn(token, viewer, signing_in, tx))
+            .then_some(rx)
     }
 
     /// Removes the token from the secret store and ends the session.

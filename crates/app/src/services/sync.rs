@@ -418,6 +418,12 @@ impl Engine {
                 (false, true)
             }
         };
+        // Whether an account was signed in when the last run stopped: if
+        // not, nobody is until a session opens, whatever token is kept.
+        let open = store.tracker_session_open(&key).unwrap_or_else(|e| {
+            tracing::error!("cannot read whether a session is open: {e}");
+            false
+        });
         Self {
             store,
             tracker,
@@ -437,7 +443,7 @@ impl Engine {
             ended: None,
             signed: {
                 let signed = SignedInAccount::default();
-                if noted || unread {
+                if noted || unread || !open {
                     signed.set(Signed::Nobody);
                 }
                 signed
@@ -531,24 +537,12 @@ impl Engine {
     /// for it and never for the account that owned the state before, and
     /// a kept token is always the owner's on record. If the claim cannot
     /// be written the sign-in is refused: no token is kept and nothing
-    /// changes. Either way it finishes the sign-in that
-    /// [`super::Services::sign_in`] noted on the shared account.
+    /// changes.
     ///
     /// # Errors
     ///
     /// [`SignInRefused`] when the claim cannot be written.
     pub fn sign_in(
-        &mut self,
-        token: &AccessToken,
-        viewer: &Viewer,
-        now: SystemTime,
-    ) -> Result<SignedIn, SignInRefused> {
-        let signed_in = self.keep_sign_in(token, viewer, now);
-        self.signed.finish_sign_in();
-        signed_in
-    }
-
-    fn keep_sign_in(
         &mut self,
         token: &AccessToken,
         viewer: &Viewer,
@@ -614,7 +608,13 @@ impl Engine {
         self.delete_pending = removed.is_err();
         self.set_session(None);
         self.state = SessionState::SignedOut;
-        self.signed.set(Signed::Nobody);
+        // The note closed the session too; if it could not be written,
+        // this tries on its own.
+        if noted {
+            self.signed.set(Signed::Nobody);
+        } else {
+            self.close_session();
+        }
         self.end(true);
         // What the links mirror is the account's list: it goes with the
         // account. The links themselves stay, so signing in again finds
@@ -693,7 +693,17 @@ impl Engine {
         }
         self.set_session(None);
         self.state = SessionState::Expired;
+        self.close_session();
         self.end(false);
+    }
+
+    /// Notes that nobody is signed in any more, here and for the next
+    /// start.
+    fn close_session(&self) {
+        self.signed.set(Signed::Nobody);
+        if let Err(e) = self.store.close_tracker_session(&self.key) {
+            tracing::warn!("cannot note that the session ended: {e}");
+        }
     }
 
     fn signed_out_report(&self, retry_in: Option<Duration>, error: Option<String>) -> Report {
@@ -714,6 +724,7 @@ impl Engine {
             }
             self.set_session(None);
             self.state = SessionState::Expired;
+            self.close_session();
             self.end(false);
             return Err(Box::new(self.signed_out_report(None, None)));
         }
@@ -728,7 +739,7 @@ impl Engine {
         }
         let Some(token) = self.tokens.load() else {
             self.state = SessionState::SignedOut;
-            self.signed.set(Signed::Nobody);
+            self.close_session();
             return Err(Box::new(self.signed_out_report(None, None)));
         };
         let token_digest = digest(&token);
@@ -758,6 +769,7 @@ impl Engine {
             Opened::Not(state, err) => {
                 if err.as_ref().is_some_and(Error::needs_login) {
                     self.refused = Some(token_digest);
+                    self.close_session();
                 }
                 let retry_in = err.as_ref().filter(|e| e.is_transient()).map(retry_after);
                 self.state = state;
@@ -1227,9 +1239,10 @@ pub fn record_progress(
 ///   queued. The reading stays on the device; the first account to sign
 ///   in there adopts it all, and an account that takes the state over
 ///   counts only what is read after it did.
-/// - Not known yet in this run: the owner on record's, whose token is
-///   the one kept, since a sign-in claims the state before it keeps the
-///   token.
+/// - Not known yet in this run, with the database saying an account was
+///   signed in when the last run stopped: the owner on record's, whose
+///   token is the one kept, since a sign-in claims the state before it
+///   keeps the token. Without that, the run starts with nobody signed in.
 fn update_for(
     store: &Store,
     key: &TrackerKey,
