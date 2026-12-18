@@ -372,7 +372,9 @@ pub struct DiscoverFilters {
 }
 
 /// A span of counts, both ends included; an end left `None` is open.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct CountRange {
     /// The least, if any.
     pub min: Option<u32>,
@@ -389,7 +391,7 @@ impl CountRange {
 }
 
 /// A country works come from, of those Discover narrows by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Country {
     /// Japan.
     Japan,
@@ -402,11 +404,13 @@ pub enum Country {
 }
 
 /// A studio, by the tracker's id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct StudioId(pub u64);
 
 /// A company behind a work, as a work's page names it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Studio {
     /// Its id, for the list of its works.
     pub id: StudioId,
@@ -706,5 +710,20 @@ mod tests {
         );
         let e: ResultPage<()> = ResultPage::empty(3);
         assert!(e.items.is_empty() && !e.has_next && e.page == 3);
+    }
+
+    #[test]
+    fn the_new_filter_parts_round_trip_through_json() {
+        let range = CountRange {
+            min: Some(12),
+            max: None,
+        };
+        let studio = Studio {
+            id: StudioId(41),
+            name: "Hillside Works".into(),
+        };
+        let json = serde_json::to_string(&(range, Country::SouthKorea, &studio)).unwrap();
+        let back: (CountRange, Country, Studio) = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, (range, Country::SouthKorea, studio));
     }
 }
