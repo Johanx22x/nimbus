@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use super::{Client, MAX_SEARCH_LEN, WireEntry, WireFuzzyDate, WireMedia, kind_name, queries};
 use crate::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
-    DiscoverList, Error, ImageUrl, Media, MediaCard, MediaDetails, MediaFormat, MediaKind,
+    DiscoverList, Error, Genre, ImageUrl, Media, MediaCard, MediaDetails, MediaFormat, MediaKind,
     NextAiring, PageRequest, ReleaseStatus, RemoteId, ResultPage, Rgb, SearchQuery, Season,
     TimeRange,
     error::clean,
@@ -33,6 +33,13 @@ pub const MAX_AIRING_MEDIA: usize = 10_000;
 
 /// Longest genre name sent, in characters.
 pub const MAX_GENRE_LEN: usize = 64;
+
+/// Most genres kept from the tracker's list (it had 19 when measured).
+pub const MAX_GENRES: usize = 100;
+
+/// The tracker's genres whose works are all adult (measured 2026-12-18:
+/// the tracker files its adult works under this genre alone).
+const ADULT_ONLY_GENRES: &[&str] = &["Hentai"];
 
 /// The tracker's `MediaFormat` values.
 pub(crate) const FORMATS: [(&str, MediaFormat); 10] = [
@@ -451,19 +458,29 @@ impl Client {
         })
     }
 
-    pub(super) fn read_genres(&self) -> Result<Vec<String>, Error> {
+    pub(super) fn read_genres(&self) -> Result<Vec<Genre>, Error> {
         #[derive(Deserialize)]
         struct Data {
             #[serde(rename = "GenreCollection")]
             genres: Option<Vec<Option<String>>>,
         }
         let d: Data = self.run(queries::GENRES, &json!({}), None)?;
+        let mut seen = std::collections::HashSet::new();
         Ok(d.genres
             .unwrap_or_default()
             .into_iter()
             .flatten()
-            .map(|g| label(&g, MAX_GENRE_CHARS))
-            .filter(|g| !g.is_empty())
+            // A name that is not one the tracker could filter by as sent
+            // is left out, not changed: a filter needs the exact name.
+            .filter(|g| !g.chars().any(char::is_control))
+            .map(|g| label(&g, MAX_GENRE_CHARS + 1))
+            .filter(|g| !g.is_empty() && g.chars().count() <= MAX_GENRE_LEN)
+            .filter(|g| seen.insert(g.clone()))
+            .take(MAX_GENRES)
+            .map(|name| Genre {
+                adult_only: ADULT_ONLY_GENRES.contains(&name.as_str()),
+                name,
+            })
             .collect())
     }
 

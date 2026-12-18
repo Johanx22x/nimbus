@@ -673,7 +673,7 @@ impl Tracker for Client {
         self.read_browse(token, query)
     }
 
-    fn genres(&self) -> Result<Vec<String>, Error> {
+    fn genres(&self) -> Result<Vec<crate::Genre>, Error> {
         self.read_genres()
     }
 

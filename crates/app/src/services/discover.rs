@@ -26,7 +26,7 @@ use std::{
 };
 
 use tracker::{
-    AdultContent, DiscoverFilters, DiscoverList, Error, MediaCard, PageRequest, RemoteId,
+    AdultContent, DiscoverFilters, DiscoverList, Error, Genre, MediaCard, PageRequest, RemoteId,
     ResultPage, Season, SeasonYear, sync::WorkKey as RemoteKey,
 };
 
@@ -48,11 +48,6 @@ pub const MAX_PAGES: u32 = 20;
 
 /// Most lists kept in memory; the least recently shown goes first.
 pub const MAX_FEEDS: usize = 24;
-
-/// Genres left out of the filter while adult works are excluded: the
-/// tracker lists its adult-only genre with the others, and a chip for it
-/// would only ever show an empty list.
-const ADULT_GENRES: [&str; 1] = ["Hentai"];
 
 /// The ready-made lists Discover offers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -150,15 +145,13 @@ pub fn query_for(key: &FeedKey, seasons: Seasons) -> Option<(DiscoverList, Disco
     Some((list, filters))
 }
 
-/// The genres offered as chips under `adult`.
+/// The genre names offered as chips under `adult`: an adult-only genre
+/// would only ever show an empty list while adult works are excluded.
 #[must_use]
-pub fn shown_genres(all: &[String], adult: AdultContent) -> Vec<String> {
+pub fn shown_genres(all: &[Genre], adult: AdultContent) -> Vec<String> {
     all.iter()
-        .filter(|g| {
-            adult == AdultContent::Include
-                || !ADULT_GENRES.iter().any(|a| a.eq_ignore_ascii_case(g))
-        })
-        .cloned()
+        .filter(|g| adult == AdultContent::Include || !g.adult_only)
+        .map(|g| g.name.clone())
         .collect()
 }
 
@@ -845,12 +838,16 @@ mod tests {
         d.finish(&k2, r.generation, Ok((p2, AdultContent::Exclude)));
         assert_eq!(d.feed(&k2).unwrap().items(), []);
 
-        let genres = vec!["Drama".to_owned(), "hentai".to_owned()];
+        let genre = |name: &str, adult_only| Genre {
+            name: name.into(),
+            adult_only,
+        };
+        let genres = [genre("Drama", false), genre("Adult only", true)];
+        assert_eq!(shown_genres(&genres, AdultContent::Exclude), ["Drama"]);
         assert_eq!(
-            shown_genres(&genres, AdultContent::Exclude),
-            vec!["Drama".to_owned()]
+            shown_genres(&genres, AdultContent::Include),
+            ["Drama", "Adult only"]
         );
-        assert_eq!(shown_genres(&genres, AdultContent::Include), genres);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use std::{
 
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
-    DiscoverFilters, DiscoverList, Error, ImageUrl, MediaCard, MediaDetails, MediaKind,
+    DiscoverFilters, DiscoverList, Error, Genre, ImageUrl, MediaCard, MediaDetails, MediaKind,
     PageRequest, ResultPage, SearchQuery, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
 };
 
@@ -276,12 +276,12 @@ impl Catalog {
         result.map(|page| (page, tag.adult))
     }
 
-    /// The genre names a Discover list can be narrowed by.
+    /// The genres a Discover list can be narrowed by.
     ///
     /// # Errors
     ///
     /// The tracker's.
-    pub fn genres(&self) -> Result<Vec<String>, Error> {
+    pub fn genres(&self) -> Result<Vec<Genre>, Error> {
         self.tracker.genres()
     }
 
@@ -460,7 +460,7 @@ pub(crate) mod tests {
         let fake = Arc::new(CatalogFake::new());
         fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
         fake.put_work(MediaKind::Anime, 2, "Night Garden", true);
-        fake.set_genres(&["Drama"]);
+        fake.set_genres(&[("Drama", false)]);
         let page = PageRequest::first(10);
         let filters = DiscoverFilters::default();
 
@@ -469,7 +469,8 @@ pub(crate) mod tests {
             .browse(MediaKind::Anime, DiscoverList::Trending, &filters, page)
             .unwrap();
         assert_eq!((got.items.len(), adult), (2, AdultContent::Include));
-        assert_eq!(open.genres().unwrap(), vec!["Drama".to_owned()]);
+        let names: Vec<_> = open.genres().unwrap().into_iter().map(|g| g.name).collect();
+        assert_eq!(names, ["Drama"]);
 
         let closed = catalog(&fake, None);
         let (got, adult) = closed

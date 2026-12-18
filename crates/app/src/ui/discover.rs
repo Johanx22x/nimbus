@@ -25,7 +25,7 @@ use gpui::{
     Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use tracker::{
-    AdultContent, MediaCard, MediaFormat, MediaKind as RemoteKind, Season, SeasonYear,
+    AdultContent, Genre, MediaCard, MediaFormat, MediaKind as RemoteKind, Season, SeasonYear,
     sync::WorkKey as RemoteKey,
 };
 
@@ -53,7 +53,7 @@ const SKELETONS: usize = 12;
 enum Genres {
     Unread,
     Loading,
-    Ready(Vec<String>),
+    Ready(Vec<Genre>),
     /// Read again the next time the screen shows.
     Failed,
 }
@@ -1186,7 +1186,7 @@ mod tests {
         f.fake.put_work(RemoteKind::Anime, 2, "Night Garden", true);
         // Even from an adapter that ignores the policy.
         f.fake.leak_adult();
-        f.fake.set_genres(&["Drama", "Hentai"]);
+        f.fake.set_genres(&[("Drama", false), ("Adult only", true)]);
         let view = headless(&f, cx);
         show(&view, cx);
         assert_eq!(ids(&view, cx), [1]);
@@ -1237,7 +1237,7 @@ mod tests {
         let f = fixture(None, cx);
         anime(&f, 1..=2);
         f.fake.edit_card(2, |c| c.genres = vec!["Mystery".into()]);
-        f.fake.set_genres(&["Drama", "Mystery"]);
+        f.fake.set_genres(&[("Drama", false), ("Mystery", false)]);
         let (view, cx) = windowed(&f, cx);
         view.update(cx, |v, cx| v.set_visible(true, cx));
         cx.run_until_parked();

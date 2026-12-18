@@ -14,8 +14,8 @@ use std::{
 
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
-    EntryUpdate, Error, ImageUrl, ListEntry, LoginFlow, Media, MediaCard, MediaDetails, MediaKind,
-    ReleaseStatus, RemoteId, ResultPage, SearchQuery, Title, Tracker, UserId, Viewer,
+    EntryUpdate, Error, Genre, ImageUrl, ListEntry, LoginFlow, Media, MediaCard, MediaDetails,
+    MediaKind, ReleaseStatus, RemoteId, ResultPage, SearchQuery, Title, Tracker, UserId, Viewer,
     fake::FakeTracker, sync::WorkKey as RemoteKey,
 };
 
@@ -46,7 +46,7 @@ struct State {
     /// Every Discover query, in order.
     browses: Vec<BrowseQuery>,
     /// What `genres` answers.
-    genres: Vec<String>,
+    genres: Vec<Genre>,
     /// Discover lists ignore the adult policy, as a broken adapter would.
     leaky: bool,
 }
@@ -144,9 +144,16 @@ impl CatalogFake {
         }
     }
 
-    /// The genres `genres` answers with.
-    pub(crate) fn set_genres(&self, genres: &[&str]) {
-        lock(&self.state).genres = genres.iter().map(|g| (*g).to_owned()).collect();
+    /// The genres `genres` answers with: names, and whether each is
+    /// adult-only.
+    pub(crate) fn set_genres(&self, genres: &[(&str, bool)]) {
+        lock(&self.state).genres = genres
+            .iter()
+            .map(|(name, adult_only)| Genre {
+                name: (*name).to_owned(),
+                adult_only: *adult_only,
+            })
+            .collect();
     }
 
     /// Discover lists leave adult works in whatever the policy says.
@@ -354,7 +361,7 @@ impl Tracker for CatalogFake {
         })
     }
 
-    fn genres(&self) -> Result<Vec<String>, Error> {
+    fn genres(&self) -> Result<Vec<Genre>, Error> {
         let s = self.call("genres", None, AdultContent::Exclude)?;
         Ok(s.genres.clone())
     }
