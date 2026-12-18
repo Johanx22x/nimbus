@@ -28,12 +28,13 @@
 //!
 //! # Days and weeks
 //!
-//! Times are shown in the system time zone. A week is seven local days
-//! from its first, as Home's "This week" is ([`home::days_span`]), so a
-//! week that crosses a daylight saving change is an hour short or long and
-//! every episode still lands on its local day. The month grid runs Monday
-//! to Sunday, with the days of the neighbouring months that fill its
-//! first and last rows.
+//! Times are shown in the system time zone. A week is the calendar week,
+//! Monday to Sunday ([`week_start`]): seven local days, measured as
+//! Home's "This week" is ([`home::days_span`]), though that one starts
+//! today. A week that crosses a daylight saving change is an hour short
+//! or long and every episode still lands on its local day. The month grid
+//! runs Monday to Sunday too, with the days of the neighbouring months
+//! that fill its first and last rows.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -473,13 +474,18 @@ pub struct MonthCell {
     pub premiere: bool,
 }
 
+/// The Monday of `date`'s calendar week, which runs Monday to Sunday.
+#[must_use]
+pub fn week_start(date: Date) -> Date {
+    let back = i64::from(date.weekday().to_monday_zero_offset());
+    date.checked_sub(Span::new().days(back)).unwrap_or(date)
+}
+
 /// The Monday the grid of `month`'s month starts on: the first of the
 /// month, or the last Monday of the month before.
 #[must_use]
 pub fn grid_start(month: Date) -> Date {
-    let first = month.first_of_month();
-    let back = i64::from(first.weekday().to_monday_zero_offset());
-    first.checked_sub(Span::new().days(back)).unwrap_or(first)
+    week_start(month.first_of_month())
 }
 
 /// How many days the grid of `month`'s month has: whole weeks, from
@@ -520,17 +526,18 @@ pub fn month(month: Date, today: Date, entries: &[Entry], tz: &TimeZone) -> Vec<
 pub struct Cursor {
     /// Week or month.
     pub view: View,
-    /// The week's first day; in the month view, any day of the month.
+    /// The week's Monday ([`week_start`]); in the month view, any day of
+    /// the month.
     pub anchor: Date,
 }
 
 impl Cursor {
-    /// The week view from `today`.
+    /// The week view of the week with `today` in it.
     #[must_use]
     pub fn new(today: Date) -> Self {
         Self {
             view: View::Week,
-            anchor: today,
+            anchor: week_start(today),
         }
     }
 
@@ -538,7 +545,7 @@ impl Cursor {
     pub fn step(&mut self, forward: bool) {
         let sign = if forward { 1 } else { -1 };
         let next = match self.view {
-            View::Week => self.anchor.checked_add(Span::new().days(7 * sign)),
+            View::Week => week_start(self.anchor).checked_add(Span::new().days(7 * sign)),
             View::Month => self
                 .anchor
                 .first_of_month()
@@ -549,37 +556,41 @@ impl Cursor {
         }
     }
 
-    /// Back to the week or month with `today` in it; a week starts today.
+    /// Back to the week or month with `today` in it.
     pub fn today(&mut self, today: Date) {
-        self.anchor = today;
+        self.anchor = match self.view {
+            View::Week => week_start(today),
+            View::Month => today,
+        };
     }
 
-    /// Switches to `view`. A month keeps the week's month; a week opens on
-    /// today if the month has it, or on the month's first day.
+    /// Switches to `view`. A month keeps the week's month (its Monday's);
+    /// a week opens on the week with today if the month has it, or else
+    /// on the week with the month's first day.
     pub fn set_view(&mut self, view: View, today: Date) {
         if view == View::Week && self.view == View::Month {
             let first = self.anchor.first_of_month();
-            self.anchor = if today.first_of_month() == first {
+            self.anchor = week_start(if today.first_of_month() == first {
                 today
             } else {
                 first
-            };
+            });
         }
         self.view = view;
     }
 
-    /// Opens the week from `date`, as a click on a month cell does.
+    /// Opens the week with `date` in it, as a click on a month cell does.
     pub fn open_day(&mut self, date: Date) {
         self.view = View::Week;
-        self.anchor = date;
+        self.anchor = week_start(date);
     }
 
     /// Whether the week or month on screen is the one with `today`: the
-    /// week starting today, or today's month.
+    /// week with today in it, or today's month.
     #[must_use]
     pub fn on_today(&self, today: Date) -> bool {
         match self.view {
-            View::Week => self.anchor == today,
+            View::Week => week_start(self.anchor) == week_start(today),
             View::Month => self.anchor.first_of_month() == today.first_of_month(),
         }
     }
@@ -596,7 +607,7 @@ impl Cursor {
     #[must_use]
     pub fn days(&self) -> (Date, i64) {
         match self.view {
-            View::Week => (self.anchor, 7),
+            View::Week => (week_start(self.anchor), 7),
             View::Month => (grid_start(self.anchor), grid_days(self.anchor)),
         }
     }
@@ -683,7 +694,7 @@ pub fn build_for(
         View::Month => Vec::new(),
     };
     let layout = match cursor.view {
-        View::Week => Layout::Week(week(cursor.anchor, today, &all, tz)),
+        View::Week => Layout::Week(week(week_start(cursor.anchor), today, &all, tz)),
         View::Month => Layout::Month(month(cursor.anchor, today, &all, tz)),
     };
     let drawn = match &layout {
@@ -1062,8 +1073,9 @@ mod tests {
         let Layout::Week(days) = &t.layout else {
             panic!("a week");
         };
-        assert_eq!(days[0].entries.len(), COLUMN_LIMIT);
-        assert_eq!(days[0].more, WINDOW_LIMIT - COLUMN_LIMIT);
+        // Thursday, the week's fourth day.
+        assert_eq!(days[3].entries.len(), COLUMN_LIMIT);
+        assert_eq!(days[3].more, WINDOW_LIMIT - COLUMN_LIMIT);
         assert_eq!(t.count, WINDOW_LIMIT);
         assert_eq!(t.drawn.len(), COLUMN_LIMIT, "only what is drawn");
     }
@@ -1175,10 +1187,14 @@ mod tests {
         let (was, now) = (date(2026, 12, 17), date(2026, 12, 18));
         let mut c = Cursor::new(was);
         c.roll_over(was, now);
-        assert_eq!(c.anchor, now, "this week follows today");
+        assert_eq!(c.anchor, date(2026, 12, 14), "still this week");
+        assert!(c.on_today(now));
+        // Sunday night into Monday: this week moves on to the next.
+        c.roll_over(date(2026, 12, 20), date(2026, 12, 21));
+        assert_eq!(c.anchor, date(2026, 12, 21), "this week follows today");
         c.step(true);
-        c.roll_over(now, date(2026, 12, 19));
-        assert_eq!(c.anchor, date(2026, 12, 25), "next week stays put");
+        c.roll_over(date(2026, 12, 21), date(2026, 12, 22));
+        assert_eq!(c.anchor, date(2026, 12, 28), "next week stays put");
         let mut m = Cursor::new(was);
         m.set_view(View::Month, was);
         m.roll_over(date(2026, 12, 31), date(2027, 1, 1));
@@ -1186,6 +1202,99 @@ mod tests {
         m.step(true);
         m.roll_over(date(2027, 1, 1), date(2027, 1, 2));
         assert_eq!(m.anchor, date(2027, 2, 1));
+    }
+
+    #[test]
+    fn a_week_runs_monday_to_sunday() {
+        let monday = date(2026, 12, 14);
+        assert_eq!(week_start(monday), monday, "a Monday");
+        assert_eq!(week_start(date(2026, 12, 20)), monday, "a Sunday");
+        assert_eq!(week_start(date(2026, 12, 18)), monday, "mid-week");
+        assert_eq!(
+            week_start(date(2026, 12, 3)),
+            date(2026, 11, 30),
+            "across a month's end"
+        );
+        assert_eq!(
+            week_start(date(2027, 1, 1)),
+            date(2026, 12, 28),
+            "across a year's end"
+        );
+        let days = week(monday, date(2026, 12, 18), &[], &TimeZone::UTC);
+        let names: Vec<i8> = days
+            .iter()
+            .map(|d| d.date.weekday().to_monday_one_offset())
+            .collect();
+        assert_eq!(names, [1, 2, 3, 4, 5, 6, 7], "Monday to Sunday");
+        let today: Vec<bool> = days.iter().map(|d| d.today).collect();
+        assert_eq!(today, [false, false, false, false, true, false, false]);
+    }
+
+    #[test]
+    fn the_week_reads_monday_to_next_monday_and_lays_out_both_ends() {
+        // Friday 18 December 2026, 12:00 in Central Europe.
+        let tz = cet();
+        let local = |d: Date, h, m| {
+            SystemTime::from(d.at(h, m, 0, 0).to_zoned(tz.clone()).unwrap().timestamp())
+        };
+        let today = date(2026, 12, 18);
+        let cursor = Cursor::new(today);
+        let (from, until) = cursor.window(&tz).unwrap();
+        assert_eq!(from, local(date(2026, 12, 14), 0, 0));
+        assert_eq!(until, local(date(2026, 12, 21), 0, 0));
+        let items = vec![item(1, "Kite Season", ListStatus::Current)];
+        let listings = [
+            listing(1, 1, local(date(2026, 12, 14), 0, 30), None),
+            listing(1, 2, local(date(2026, 12, 18), 9, 0), None),
+            listing(1, 3, local(date(2026, 12, 20), 23, 30), None),
+            listing(1, 4, local(date(2026, 12, 21), 0, 0), None),
+            listing(1, 5, local(date(2026, 12, 13), 23, 59), None),
+        ];
+        let t = build(
+            &items,
+            Scope::Mine,
+            &Schedule::ready(listings.to_vec()),
+            cursor,
+            today,
+            &tz,
+        );
+        let Layout::Week(days) = &t.layout else {
+            panic!("a week");
+        };
+        let episodes: Vec<Vec<u32>> = days
+            .iter()
+            .map(|d| d.entries.iter().map(|e| e.episode).collect())
+            .collect();
+        assert_eq!(
+            episodes,
+            [vec![1], vec![], vec![], vec![], vec![2], vec![], vec![3]],
+            "Monday, today and Sunday; neither neighbouring week"
+        );
+        let now = local(today, 12, 0);
+        assert!(days[0].entries[0].aired(now), "earlier this week");
+        assert!(!days[6].entries[0].aired(now), "later this week");
+        assert!(days[4].today);
+    }
+
+    #[test]
+    fn homes_this_week_still_starts_today() {
+        // Home's strip is seven days from today, whatever the weekday.
+        let tz = cet();
+        let friday = SystemTime::from(
+            date(2026, 12, 18)
+                .at(12, 0, 0, 0)
+                .to_zoned(tz.clone())
+                .unwrap()
+                .timestamp(),
+        );
+        let (from, until) = home::week_span(friday, &tz).unwrap();
+        assert_eq!(
+            (from, until),
+            home::days_span(date(2026, 12, 18), 7, &tz).unwrap()
+        );
+        let strip = home::week(&[], &[], friday, &tz);
+        assert_eq!(strip.first().map(|d| d.date), Some(date(2026, 12, 18)));
+        assert_eq!(strip.last().map(|d| d.date), Some(date(2026, 12, 24)));
     }
 
     #[test]
@@ -1234,13 +1343,27 @@ mod tests {
             entry(2, local(date(2027, 3, 29), 0, 30)),
             entry(3, local(date(2027, 3, 27), 23, 30)),
         ];
+        // Thursday 25 March: the week is Monday 22 to Sunday 28.
         let mut cursor = Cursor::new(date(2027, 3, 25));
-        let days = week(cursor.anchor, cursor.anchor, &es, &tz);
-        assert_eq!(ids(&days[2].entries), [3]);
-        assert_eq!(ids(&days[3].entries), [1]);
-        assert_eq!(ids(&days[4].entries), [2]);
+        assert_eq!(cursor.anchor, date(2027, 3, 22));
+        let days = week(cursor.anchor, date(2027, 3, 25), &es, &tz);
+        assert_eq!(ids(&days[5].entries), [3], "Saturday");
+        assert_eq!(ids(&days[6].entries), [1], "Sunday, after the change");
+        assert!(
+            days.iter().all(|d| !ids(&d.entries).contains(&2)),
+            "next Monday"
+        );
         let (from, until) = cursor.window(&tz).unwrap();
         assert_eq!(until.duration_since(from).unwrap(), HOUR * (7 * 24 - 1));
+        assert_eq!(from, local(date(2027, 3, 22), 0, 0));
+        assert_eq!(until, local(date(2027, 3, 29), 0, 0));
+        // Summer time ends on Sunday 31 October 2027 at 03:00: that week
+        // is an hour long.
+        let autumn = Cursor::new(date(2027, 10, 29));
+        assert_eq!(autumn.anchor, date(2027, 10, 25));
+        let (from, until) = autumn.window(&tz).unwrap();
+        assert_eq!(until.duration_since(from).unwrap(), HOUR * (7 * 24 + 1));
+        assert_eq!(until, local(date(2027, 11, 1), 0, 0));
         cursor.view = View::Month;
         let cells = month(cursor.anchor, cursor.anchor, &es, &tz);
         let on = |d| cells.iter().find(|c| c.date == d).unwrap();
@@ -1304,19 +1427,23 @@ mod tests {
     #[test]
     fn previous_next_and_today_move_by_weeks_and_months() {
         let today = date(2026, 12, 17);
+        let monday = date(2026, 12, 14);
         let mut c = Cursor::new(today);
-        assert_eq!((c.view, c.anchor), (View::Week, today));
+        assert_eq!((c.view, c.anchor), (View::Week, monday));
+        assert_eq!(c.days(), (monday, 7));
         c.step(true);
-        assert_eq!(c.anchor, date(2026, 12, 24));
+        assert_eq!(c.anchor, date(2026, 12, 21));
+        assert!(!c.on_today(today));
         c.step(true);
-        assert_eq!(c.anchor, date(2026, 12, 31), "into the new year");
-        assert_eq!(c.days(), (date(2026, 12, 31), 7));
+        assert_eq!(c.anchor, date(2026, 12, 28), "into the new year");
+        assert_eq!(c.days(), (date(2026, 12, 28), 7));
         c.step(false);
         c.step(false);
         c.step(false);
-        assert_eq!(c.anchor, date(2026, 12, 10));
+        assert_eq!(c.anchor, date(2026, 12, 7));
         c.today(today);
-        assert_eq!(c.anchor, today);
+        assert_eq!(c.anchor, monday);
+        assert!(c.on_today(today));
 
         c.set_view(View::Month, today);
         assert_eq!(c.view, View::Month);
@@ -1327,15 +1454,19 @@ mod tests {
         c.step(false);
         assert_eq!(c.anchor, date(2026, 11, 1));
         c.set_view(View::Week, today);
-        assert_eq!(c.anchor, date(2026, 11, 1), "a month without today");
+        // November 2026 starts on a Sunday.
+        assert_eq!(c.anchor, date(2026, 10, 26), "a month without today");
         c.set_view(View::Month, today);
         c.today(today);
+        assert_eq!(c.anchor, today);
         c.set_view(View::Week, today);
-        assert_eq!(c.anchor, today, "the month with today opens on today");
+        assert_eq!(c.anchor, monday, "the month with today opens on its week");
 
         c.set_view(View::Month, today);
         c.open_day(date(2026, 12, 3));
-        assert_eq!((c.view, c.anchor), (View::Week, date(2026, 12, 3)));
+        assert_eq!((c.view, c.anchor), (View::Week, date(2026, 11, 30)));
+        c.open_day(date(2026, 12, 20));
+        assert_eq!(c.anchor, monday, "a Sunday opens the week it ends");
     }
 
     #[test]
