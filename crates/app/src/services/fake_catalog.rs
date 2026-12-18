@@ -15,8 +15,8 @@ use std::{
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
     EntryUpdate, Error, Genre, ImageUrl, ListEntry, LoginFlow, Media, MediaCard, MediaDetails,
-    MediaKind, ReleaseStatus, RemoteId, ResultPage, SearchQuery, Title, Tracker, UserId, Viewer,
-    fake::FakeTracker, sync::WorkKey as RemoteKey,
+    MediaKind, ReleaseStatus, RemoteId, ResultPage, SearchQuery, Tag, Title, Tracker, UserId,
+    Viewer, fake::FakeTracker, sync::WorkKey as RemoteKey,
 };
 
 use super::catalog::lock;
@@ -51,6 +51,10 @@ struct State {
     leaky: bool,
     /// Genre reads still to fail.
     genre_failures: usize,
+    /// What `tags` answers.
+    tags: Vec<Tag>,
+    /// The tags of each work, by id, for the tag filter.
+    work_tags: Vec<(RemoteId, Vec<String>)>,
 }
 
 /// The fake. Share it behind an [`Arc`].
@@ -154,9 +158,37 @@ impl CatalogFake {
             .iter()
             .map(|(name, adult_only)| Genre {
                 name: (*name).to_owned(),
+                label: (*name).to_owned(),
                 adult_only: *adult_only,
             })
             .collect();
+    }
+
+    /// The tags `tags` answers with: names, and whether each is adult.
+    pub(crate) fn set_tags(&self, tags: &[(&str, bool)]) {
+        lock(&self.state).tags = tags
+            .iter()
+            .map(|(name, adult)| Tag {
+                name: (*name).to_owned(),
+                label: (*name).to_owned(),
+                category: None,
+                adult: *adult,
+            })
+            .collect();
+    }
+
+    /// Gives the tag `name` the label `label` to show.
+    pub(crate) fn label_tag(&self, name: &str, label: &str) {
+        for t in lock(&self.state).tags.iter_mut().filter(|t| t.name == name) {
+            label.clone_into(&mut t.label);
+        }
+    }
+
+    /// Gives the work `id` these tags, for the tag filter.
+    pub(crate) fn tag_work(&self, id: u64, tags: &[&str]) {
+        lock(&self.state)
+            .work_tags
+            .push((RemoteId(id), tags.iter().map(|t| (*t).to_owned()).collect()));
     }
 
     /// The next `n` genre reads fail as if offline.
@@ -344,14 +376,11 @@ impl Tracker for CatalogFake {
             .works
             .iter()
             .map(|w| &w.card)
-            .filter(|c| c.media.kind == query.kind && (leaky || allowed(&c.media, query.adult)))
             .filter(|c| {
-                query
-                    .filters
-                    .genre
-                    .as_ref()
-                    .is_none_or(|g| c.genres.contains(g))
+                query.kind.is_none_or(|k| c.media.kind == k)
+                    && (leaky || allowed(&c.media, query.adult))
             })
+            .filter(|c| matches(c, &query.filters, &s.work_tags))
             .collect();
         let per = usize::from(query.page.per_page);
         let skip = per * (query.page.page as usize - 1);
@@ -376,6 +405,11 @@ impl Tracker for CatalogFake {
             return Err(Error::Transport("offline".into()));
         }
         Ok(s.genres.clone())
+    }
+
+    fn tags(&self) -> Result<Vec<Tag>, Error> {
+        let s = self.call("tags", None, AdultContent::Exclude)?;
+        Ok(s.tags.clone())
     }
 
     fn airing(
@@ -410,6 +444,30 @@ impl Tracker for CatalogFake {
             skipped: 0,
         })
     }
+}
+
+/// Whether `card` passes `f`: every genre and tag asked for, the status
+/// and the format, and the search text in its title. The order is the
+/// order the works were put in, whatever the sort.
+fn matches(
+    card: &MediaCard,
+    f: &tracker::DiscoverFilters,
+    tags: &[(RemoteId, Vec<String>)],
+) -> bool {
+    let has_tags = tags
+        .iter()
+        .find(|(id, _)| *id == card.media.id)
+        .map_or(&[][..], |(_, t)| t.as_slice());
+    f.genres.iter().all(|g| card.genres.contains(g))
+        && f.tags.iter().all(|t| has_tags.contains(t))
+        && f.status.is_none_or(|s| card.status == Some(s))
+        && f.format.is_none_or(|x| card.format == Some(x))
+        && f.search.as_ref().is_none_or(|q| {
+            card.media
+                .title
+                .preferred()
+                .is_some_and(|t| t.to_lowercase().contains(&q.to_lowercase()))
+        })
 }
 
 /// Shared, as the services take it.

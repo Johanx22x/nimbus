@@ -2017,7 +2017,7 @@ mod tests {
         cx.simulate_keystrokes("ctrl-1");
         root.update(cx, |r, cx| {
             r.discover.update(cx, |d, cx| {
-                d.set_mode(crate::services::discover::Mode::Top, cx);
+                d.set_sort(tracker::DiscoverSort::Score, cx);
             });
         });
         cx.run_until_parked();

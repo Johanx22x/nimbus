@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Discover, without GPUI: the lists it offers, the seasons they follow,
-//! what each list asks the tracker for, and the pages read so far, kept
-//! in memory per tab, list and genre so that coming back to one is
-//! instant.
+//! Discover, without GPUI: the filters a tab is narrowed by, the seasons
+//! they follow, what each set of filters asks the tracker for, and the
+//! pages read so far, kept in memory per tab and filters so that coming
+//! back to one is instant.
 //!
 //! [`Discover`] hands out [`Request`]s and takes their answers back. Each
 //! request carries a generation; an answer whose generation is no longer
@@ -21,7 +21,14 @@
 //! here with the stricter of the policy it was read with and the one
 //! [`Discover`] holds, and the whole cache is dropped when the read tag
 //! (policy and account) changes, so a list read while adult works were
-//! allowed never shows after they stop being allowed.
+//! allowed never shows after they stop being allowed. Genres and tags
+//! follow the same rule, failing closed: while adult works are left out,
+//! a request carries only the genres and tags the tracker said are not
+//! adult ([`Discover::set_vocabulary`]); with no such word yet, none.
+//!
+//! A list is cached under what it sends ([`Discover::key`]), not under
+//! what was picked: a name left out for now, or a title order that
+//! follows the account, is a different list once it is sent.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -31,8 +38,9 @@ use std::{
 };
 
 use tracker::{
-    AdultContent, DiscoverFilters, DiscoverList, Error, Genre, ImageUrl, ListStatus, MediaCard,
-    PageRequest, RemoteId, ResultPage, Season, SeasonYear, sync::WorkKey as RemoteKey,
+    AdultContent, DiscoverFilters, DiscoverList, DiscoverSort, Error, Genre, ImageUrl, ListStatus,
+    MediaCard, MediaFormat, PageRequest, ReleaseStatus, RemoteId, ResultPage, Season, SeasonYear,
+    Tag, TitleOrder, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -54,32 +62,6 @@ pub const MAX_PAGES: u32 = 20;
 
 /// Most lists kept in memory; the least recently shown goes first.
 pub const MAX_FEEDS: usize = 24;
-
-/// The ready-made lists Discover offers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Mode {
-    /// Most active now. The default.
-    #[default]
-    Trending,
-    /// Most popular in the current season (anime only).
-    Popular,
-    /// Not out yet, most awaited first: the next season's, for anime.
-    Upcoming,
-    /// Best scored of all time.
-    Top,
-}
-
-impl Mode {
-    /// The lists a tab offers, in display order. Seasons are for anime,
-    /// so manga has no seasonal list.
-    #[must_use]
-    pub fn for_tab(tab: MediaKind) -> &'static [Self] {
-        match tab {
-            MediaKind::Anime => &[Self::Trending, Self::Popular, Self::Upcoming, Self::Top],
-            MediaKind::Manga => &[Self::Trending, Self::Upcoming, Self::Top],
-        }
-    }
-}
 
 /// The season now and the one after, by the tracker's calendar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -144,50 +126,258 @@ fn days_from_civil(year: i64, month: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// What a tab is narrowed by and in which order. Genres and tags are
+/// kept sorted, so the same choice is the same list whatever order it was
+/// made in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Filters {
+    /// The order. [`DiscoverSort::Relevance`] only goes with a search.
+    pub sort: DiscoverSort,
+    /// Title text, trimmed; `None` for no search.
+    pub search: Option<String>,
+    /// Genre names.
+    pub genres: Vec<String>,
+    /// Tag names.
+    pub tags: Vec<String>,
+    /// The year the works started, or the year of [`Self::season`].
+    pub year: Option<u16>,
+    /// The season (anime). Without a year, the current one or the next
+    /// of that name: see [`season_year`].
+    pub season: Option<Season>,
+    /// The format; one of the tab's.
+    pub format: Option<MediaFormat>,
+    /// Where the works are in their release.
+    pub status: Option<ReleaseStatus>,
+}
+
+impl Filters {
+    /// Whether anything narrows the list, the order aside.
+    #[must_use]
+    pub fn narrowed(&self) -> bool {
+        self.search.is_some()
+            || !self.genres.is_empty()
+            || !self.tags.is_empty()
+            || self.year.is_some()
+            || self.season.is_some()
+            || self.format.is_some()
+            || self.status.is_some()
+    }
+
+    /// Sets the search text: trimmed, at most [`MAX_SEARCH_CHARS`], and
+    /// none when blank. A search sorts by relevance when the order was
+    /// the default; clearing it puts the default back.
+    pub fn set_search(&mut self, text: &str) {
+        let text: String = text.trim().chars().take(MAX_SEARCH_CHARS).collect();
+        let text = text.trim().to_owned();
+        self.search = (!text.is_empty()).then_some(text);
+        match (self.search.is_some(), self.sort) {
+            (true, DiscoverSort::Trending) => self.sort = DiscoverSort::Relevance,
+            (false, DiscoverSort::Relevance) => self.sort = DiscoverSort::Trending,
+            _ => {}
+        }
+    }
+
+    /// Picks or unpicks the genre `name`.
+    pub fn toggle_genre(&mut self, name: &str) {
+        toggle(&mut self.genres, name);
+    }
+
+    /// Picks or unpicks the tag `name`.
+    pub fn toggle_tag(&mut self, name: &str) {
+        toggle(&mut self.tags, name);
+    }
+
+    /// Keeps only the genres and tags `keep` allows; returns whether any
+    /// was dropped.
+    pub fn retain_names(
+        &mut self,
+        keep_genre: impl Fn(&str) -> bool,
+        keep_tag: impl Fn(&str) -> bool,
+    ) -> bool {
+        let before = (self.genres.len(), self.tags.len());
+        self.genres.retain(|g| keep_genre(g));
+        self.tags.retain(|t| keep_tag(t));
+        before != (self.genres.len(), self.tags.len())
+    }
+}
+
+/// Adds `name` to the sorted `names`, or takes it out.
+fn toggle(names: &mut Vec<String>, name: &str) {
+    match names.binary_search_by(|n| n.as_str().cmp(name)) {
+        Ok(at) => {
+            names.remove(at);
+        }
+        Err(at) => {
+            if names.len() < MAX_NAMES {
+                names.insert(at, name.to_owned());
+            }
+        }
+    }
+}
+
+/// Longest search text sent, in characters.
+pub const MAX_SEARCH_CHARS: usize = 100;
+
+/// Most genres, and most tags, picked at once.
+pub const MAX_NAMES: usize = 20;
+
 /// Which list is shown: one cache entry each.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FeedKey {
     /// Anime or manga.
     pub tab: MediaKind,
-    /// Which list.
-    pub mode: Mode,
-    /// The genre it is narrowed to, if any.
-    pub genre: Option<String>,
+    /// What narrows it.
+    pub filters: Filters,
 }
 
-/// What a list asks the tracker for, in `seasons`. `None` for a list the
-/// tab does not offer.
+/// The year a season picked without one stands for, in `seasons`: the
+/// current season's year when the season is the current one or later in
+/// that year, else the next year. In December 2026 (Winter 2027),
+/// "Spring" is Spring 2027 and "Winter" is Winter 2027.
 #[must_use]
-pub fn query_for(key: &FeedKey, seasons: Seasons) -> Option<(DiscoverList, DiscoverFilters)> {
-    if !Mode::for_tab(key.tab).contains(&key.mode) {
-        return None;
+pub fn season_year(season: Season, seasons: Seasons) -> Option<u16> {
+    let order = |s: Season| match s {
+        Season::Winter => 0,
+        Season::Spring => 1,
+        Season::Summer => 2,
+        Season::Fall => 3,
+    };
+    let now = seasons.current;
+    if order(season) >= order(now.season) {
+        Some(now.year)
+    } else {
+        now.year.checked_add(1)
     }
-    let mut filters = DiscoverFilters {
-        genre: key.genre.clone(),
-        ..DiscoverFilters::default()
-    };
-    let list = match key.mode {
-        Mode::Trending => DiscoverList::Trending,
-        Mode::Popular => DiscoverList::PopularInSeason(seasons.current),
-        Mode::Upcoming => {
-            if key.tab == MediaKind::Anime {
-                filters.season = Some(seasons.next.season);
-                filters.year = Some(seasons.next.year);
-            }
-            DiscoverList::Upcoming
-        }
-        Mode::Top => DiscoverList::AllTimeTop,
-    };
-    Some((list, filters))
 }
 
-/// The genre names offered as chips under `adult`: an adult-only genre
-/// would only ever show an empty list while adult works are excluded.
+/// The genre and tag names a request may carry while adult works are
+/// left out: those the tracker said are not adult.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Vocabulary {
+    genres: Option<HashSet<String>>,
+    tags: Option<HashSet<String>>,
+}
+
+impl Vocabulary {
+    /// Whether the genre `name` may be sent under `adult`.
+    #[must_use]
+    pub fn genre_allowed(&self, name: &str, adult: AdultContent) -> bool {
+        adult == AdultContent::Include || self.genres.as_ref().is_some_and(|g| g.contains(name))
+    }
+
+    /// Whether the tag `name` may be sent under `adult`.
+    #[must_use]
+    pub fn tag_allowed(&self, name: &str, adult: AdultContent) -> bool {
+        adult == AdultContent::Include || self.tags.as_ref().is_some_and(|t| t.contains(name))
+    }
+}
+
+/// The list `filters` show on `tab`, as it is sent: a format of the
+/// other kind, a season for manga and the genres and tags `vocabulary`
+/// does not allow under `adult` are left out; relevance without a search
+/// is trending, and a title order is `title`'s.
+#[must_use]
+pub fn sent_key(
+    tab: MediaKind,
+    filters: &Filters,
+    vocabulary: &Vocabulary,
+    adult: AdultContent,
+    title: TitleOrder,
+) -> FeedKey {
+    let f = filters;
+    let kind = convert::tab_kind(tab);
+    let sort = match (f.sort, &f.search) {
+        (DiscoverSort::Relevance, None) => DiscoverSort::Trending,
+        (DiscoverSort::Title(_), _) => DiscoverSort::Title(title),
+        (sort, _) => sort,
+    };
+    let names = |names: &[String], ok: &dyn Fn(&str) -> bool| -> Vec<String> {
+        names
+            .iter()
+            .filter(|n| ok(n))
+            .take(MAX_NAMES)
+            .cloned()
+            .collect()
+    };
+    FeedKey {
+        tab,
+        filters: Filters {
+            sort,
+            search: f.search.clone(),
+            genres: names(&f.genres, &|g| vocabulary.genre_allowed(g, adult)),
+            tags: names(&f.tags, &|t| vocabulary.tag_allowed(t, adult)),
+            year: f.year,
+            season: f.season.filter(|_| tab == MediaKind::Anime),
+            format: f.format.filter(|x| x.kind() == kind),
+            status: f.status,
+        },
+    }
+}
+
+/// What a list asks the tracker for, in `seasons` and under `adult`. A
+/// format of the other kind, a season for manga and any genre or tag
+/// `vocabulary` does not allow are left out.
+#[must_use]
+pub fn query_for(
+    key: &FeedKey,
+    seasons: Seasons,
+    vocabulary: &Vocabulary,
+    adult: AdultContent,
+) -> (DiscoverList, DiscoverFilters) {
+    let f = &key.filters;
+    let kind = convert::tab_kind(key.tab);
+    let anime = key.tab == MediaKind::Anime;
+    let season = f.season.filter(|_| anime);
+    let year = match (season, f.year) {
+        (Some(s), None) => season_year(s, seasons),
+        (_, year) => year,
+    };
+    let sort = match (f.sort, &f.search) {
+        (DiscoverSort::Relevance, None) => DiscoverSort::Trending,
+        (sort, _) => sort,
+    };
+    let filters = DiscoverFilters {
+        sort: Some(sort),
+        search: f.search.clone(),
+        format: f.format.filter(|x| x.kind() == kind),
+        status: f.status,
+        genres: f
+            .genres
+            .iter()
+            .filter(|g| vocabulary.genre_allowed(g, adult))
+            .take(MAX_NAMES)
+            .cloned()
+            .collect(),
+        tags: f
+            .tags
+            .iter()
+            .filter(|t| vocabulary.tag_allowed(t, adult))
+            .take(MAX_NAMES)
+            .cloned()
+            .collect(),
+        year,
+        season,
+    };
+    (DiscoverList::Browse, filters)
+}
+
+/// The genre names offered under `adult`: an adult-only genre would only
+/// ever show an empty list while adult works are excluded.
 #[must_use]
 pub fn shown_genres(all: &[Genre], adult: AdultContent) -> Vec<String> {
     all.iter()
         .filter(|g| adult == AdultContent::Include || !g.adult_only)
         .map(|g| g.name.clone())
+        .collect()
+}
+
+/// The tags offered under `adult`: no adult tag while adult works are
+/// excluded.
+#[must_use]
+pub fn shown_tags(all: &[Tag], adult: AdultContent) -> Vec<Tag> {
+    all.iter()
+        .filter(|t| adult == AdultContent::Include || !t.adult)
+        .cloned()
         .collect()
 }
 
@@ -416,6 +606,8 @@ pub struct Discover {
     clock: u64,
     tag: ReadTag,
     seasons: Option<Seasons>,
+    vocabulary: Vocabulary,
+    title: TitleOrder,
 }
 
 impl Discover {
@@ -428,7 +620,52 @@ impl Discover {
             clock: 0,
             tag,
             seasons,
+            vocabulary: Vocabulary::default(),
+            title: TitleOrder::default(),
         }
+    }
+
+    /// The list `filters` show on `tab`, as it would be sent now: the key
+    /// it is cached under. See [`sent_key`].
+    #[must_use]
+    pub fn key(&self, tab: MediaKind, filters: &Filters) -> FeedKey {
+        sent_key(tab, filters, &self.vocabulary, self.tag.adult, self.title)
+    }
+
+    /// Which title an A to Z order follows: the one the cards show.
+    pub fn set_title_order(&mut self, title: TitleOrder) {
+        self.title = title;
+    }
+
+    /// Notes the genres and tags the tracker offers, for what a request
+    /// may carry while adult works are left out. `None` keeps what was
+    /// known of that one. The lists read so far stay: each is cached
+    /// under what it sent, and a name allowed now makes [`Discover::key`]
+    /// another list.
+    pub fn set_vocabulary(&mut self, genres: Option<&[Genre]>, tags: Option<&[Tag]>) {
+        if let Some(genres) = genres {
+            self.vocabulary.genres = Some(
+                genres
+                    .iter()
+                    .filter(|g| !g.adult_only)
+                    .map(|g| g.name.clone())
+                    .collect(),
+            );
+        }
+        if let Some(tags) = tags {
+            self.vocabulary.tags = Some(
+                tags.iter()
+                    .filter(|t| !t.adult)
+                    .map(|t| t.name.clone())
+                    .collect(),
+            );
+        }
+    }
+
+    /// The genres and tags known to be allowed to everyone.
+    #[must_use]
+    pub fn vocabulary(&self) -> &Vocabulary {
+        &self.vocabulary
     }
 
     /// The tag the lists are held to.
@@ -543,7 +780,10 @@ impl Discover {
     }
 
     fn request(&mut self, key: &FeedKey) -> Option<Request> {
-        let query = self.seasons.and_then(|s| query_for(key, s));
+        let adult = self.tag.adult;
+        let query = self
+            .seasons
+            .map(|s| query_for(key, s, &self.vocabulary, adult));
         let feed = self.feeds.get_mut(key)?;
         let page = feed.next?;
         let Some((list, filters)) = query else {
@@ -669,51 +909,214 @@ mod tests {
         assert_eq!(seasons_at(UNIX_EPOCH - Duration::from_secs(1)), None);
     }
 
-    fn key(tab: MediaKind, mode: Mode) -> FeedKey {
+    fn key(tab: MediaKind, sort: DiscoverSort) -> FeedKey {
         FeedKey {
             tab,
-            mode,
-            genre: None,
+            filters: Filters {
+                sort,
+                ..Filters::default()
+            },
         }
     }
 
+    fn vocabulary(genres: &[(&str, bool)], tags: &[(&str, bool)]) -> Discover {
+        let mut d = discover();
+        let genres: Vec<_> = genres
+            .iter()
+            .map(|(n, a)| Genre {
+                name: (*n).into(),
+                label: (*n).into(),
+                adult_only: *a,
+            })
+            .collect();
+        let tags: Vec<_> = tags
+            .iter()
+            .map(|(n, a)| Tag {
+                name: (*n).into(),
+                label: (*n).into(),
+                category: None,
+                adult: *a,
+            })
+            .collect();
+        d.set_vocabulary(Some(&genres), Some(&tags));
+        d
+    }
+
     #[test]
-    fn each_list_asks_for_its_season_and_genre() {
-        let q = |tab, mode| query_for(&key(tab, mode), now());
+    fn filters_become_the_query_with_seasons_and_sorts_resolved() {
+        let none = Vocabulary::default();
+        let query = |k: &FeedKey| query_for(k, now(), &none, AdultContent::Include);
+        let (list, sent) = query(&key(MediaKind::Anime, DiscoverSort::Trending));
+        assert_eq!(list, DiscoverList::Browse);
         assert_eq!(
-            q(MediaKind::Anime, Mode::Popular),
-            Some((
-                DiscoverList::PopularInSeason(sy(Season::Winter, 2027)),
-                DiscoverFilters::default()
-            ))
+            sent,
+            DiscoverFilters {
+                sort: Some(DiscoverSort::Trending),
+                ..DiscoverFilters::default()
+            }
         );
-        let (list, filters) = q(MediaKind::Anime, Mode::Upcoming).unwrap();
-        assert_eq!(list, DiscoverList::Upcoming);
+        // A season without a year: this one or the next of that name.
+        let mut winter = key(MediaKind::Anime, DiscoverSort::Popularity);
+        winter.filters.season = Some(Season::Winter);
         assert_eq!(
-            (filters.season, filters.year),
-            (Some(Season::Spring), Some(2027))
+            (query(&winter).1.season, query(&winter).1.year),
+            (Some(Season::Winter), Some(2027))
         );
-        // Manga has no seasons: upcoming is everything not out yet, and
-        // there is no seasonal list.
+        winter.filters.season = Some(Season::Fall);
+        assert_eq!(query(&winter).1.year, Some(2027));
+        winter.filters.year = Some(2019);
+        assert_eq!(query(&winter).1.year, Some(2019), "a year picked wins");
+        // Fall 2026 is followed by Winter 2027.
+        let fall = seasons_at(at(1_796_083_199)).unwrap();
+        assert_eq!(season_year(Season::Winter, fall), Some(2027));
+        assert_eq!(season_year(Season::Fall, fall), Some(2026));
+        // Manga has no seasons, and a format of the other kind goes.
+        let mut m = key(MediaKind::Manga, DiscoverSort::Score);
+        m.filters.season = Some(Season::Spring);
+        m.filters.format = Some(MediaFormat::Tv);
+        let (_, manga) = query(&m);
+        assert_eq!((manga.season, manga.year, manga.format), (None, None, None));
+        // Relevance needs a search.
+        let mut r = key(MediaKind::Anime, DiscoverSort::Relevance);
+        assert_eq!(query(&r).1.sort, Some(DiscoverSort::Trending));
+        r.filters.search = Some("kite".into());
+        assert_eq!(query(&r).1.sort, Some(DiscoverSort::Relevance));
+    }
+
+    #[test]
+    fn a_search_sorts_by_relevance_until_it_is_cleared() {
+        let mut f = Filters::default();
+        f.set_search("  kite  ");
         assert_eq!(
-            q(MediaKind::Manga, Mode::Upcoming),
-            Some((DiscoverList::Upcoming, DiscoverFilters::default()))
+            (f.search.as_deref(), f.sort),
+            (Some("kite"), DiscoverSort::Relevance)
         );
-        assert_eq!(q(MediaKind::Manga, Mode::Popular), None);
-        assert!(!Mode::for_tab(MediaKind::Manga).contains(&Mode::Popular));
-        assert_eq!(Mode::default(), Mode::Trending);
-        let mut drama = key(MediaKind::Anime, Mode::Top);
-        drama.genre = Some("Drama".into());
+        f.set_search("   ");
         assert_eq!(
-            query_for(&drama, now()),
-            Some((
-                DiscoverList::AllTimeTop,
-                DiscoverFilters {
-                    genre: Some("Drama".into()),
-                    ..DiscoverFilters::default()
-                }
-            ))
+            (f.search.as_deref(), f.sort),
+            (None, DiscoverSort::Trending)
         );
+        f.sort = DiscoverSort::Score;
+        f.set_search("kite");
+        assert_eq!(f.sort, DiscoverSort::Score, "an order picked stays");
+        f.set_search(&"x".repeat(500));
+        assert_eq!(f.search.unwrap().chars().count(), MAX_SEARCH_CHARS);
+    }
+
+    #[test]
+    fn genres_and_tags_are_kept_sorted_and_toggle() {
+        let mut f = Filters::default();
+        for g in ["Mystery", "Drama", "Mystery", "Comedy"] {
+            f.toggle_genre(g);
+        }
+        assert_eq!(f.genres, ["Comedy", "Drama"]);
+        f.toggle_tag("Time Skip");
+        assert!(f.narrowed());
+        for n in 0..MAX_NAMES + 5 {
+            f.toggle_tag(&format!("T{n:02}"));
+        }
+        assert_eq!(f.tags.len(), MAX_NAMES, "capped");
+        assert!(f.retain_names(|g| g == "Drama", |_| false));
+        assert_eq!(
+            (f.genres.as_slice(), f.tags.len()),
+            (&["Drama".to_owned()][..], 0)
+        );
+    }
+
+    #[test]
+    fn a_list_is_keyed_by_what_it_sends() {
+        let mut d = discover();
+        let mut picked = Filters::default();
+        picked.toggle_genre("Drama");
+        picked.toggle_tag("Time Skip");
+        picked.format = Some(MediaFormat::Tv);
+        picked.season = Some(Season::Spring);
+        // Nothing vouched for yet: the key, and so the cache and the
+        // caption, carry none of the names; nor a format or season the
+        // tab does not have.
+        let early = d.key(MediaKind::Manga, &picked);
+        assert_eq!(early.filters, Filters::default());
+        let r = d.open(&early).unwrap();
+        assert!(r.filters.genres.is_empty() && r.filters.tags.is_empty());
+        // Once the names arrive, the same pick is another list.
+        d.set_vocabulary(
+            Some(&[Genre {
+                name: "Drama".into(),
+                label: "Drama".into(),
+                adult_only: false,
+            }]),
+            None,
+        );
+        let later = d.key(MediaKind::Manga, &picked);
+        assert_ne!(later, early);
+        assert_eq!(later.filters.genres, ["Drama"]);
+        assert!(later.filters.tags.is_empty(), "tags still unread");
+        assert_eq!(d.open(&later).unwrap().filters.genres, ["Drama"]);
+        // A title order follows the account's, and relevance needs a search.
+        let mut sorted = Filters {
+            sort: DiscoverSort::Title(TitleOrder::Romaji),
+            ..Filters::default()
+        };
+        d.set_title_order(TitleOrder::Native);
+        assert_eq!(
+            d.key(MediaKind::Anime, &sorted).filters.sort,
+            DiscoverSort::Title(TitleOrder::Native)
+        );
+        sorted.sort = DiscoverSort::Relevance;
+        assert_eq!(
+            d.key(MediaKind::Anime, &sorted).filters.sort,
+            DiscoverSort::Trending
+        );
+    }
+
+    #[test]
+    fn adult_genres_and_tags_are_never_sent_while_adult_works_are_out() {
+        let d = vocabulary(
+            &[("Drama", false), ("Adult only", true)],
+            &[("Time Skip", false), ("Adult tag", true)],
+        );
+        let mut k = key(MediaKind::Anime, DiscoverSort::Trending);
+        for g in ["Drama", "Adult only", "Unknown"] {
+            k.filters.toggle_genre(g);
+        }
+        for t in ["Time Skip", "Adult tag"] {
+            k.filters.toggle_tag(t);
+        }
+        let (_, f) = query_for(&k, now(), d.vocabulary(), AdultContent::Exclude);
+        assert_eq!(
+            (f.genres.as_slice(), f.tags.as_slice()),
+            (&["Drama".to_owned()][..], &["Time Skip".to_owned()][..])
+        );
+        let (_, f) = query_for(&k, now(), d.vocabulary(), AdultContent::Include);
+        assert_eq!(
+            (f.genres.len(), f.tags.len()),
+            (3, 2),
+            "the account allows them"
+        );
+        // Nothing known yet: nothing sent.
+        let (_, f) = query_for(&k, now(), &Vocabulary::default(), AdultContent::Exclude);
+        assert!(f.genres.is_empty() && f.tags.is_empty());
+        // The request itself carries the policy the lists are held to.
+        let mut d = d;
+        let r = d.open(&k).unwrap();
+        assert_eq!(r.filters.genres, ["Drama"]);
+
+        let tags = [
+            Tag {
+                name: "Time Skip".into(),
+                label: "Time Skip".into(),
+                category: None,
+                adult: false,
+            },
+            Tag {
+                name: "Adult tag".into(),
+                label: "Adult tag".into(),
+                category: None,
+                adult: true,
+            },
+        ];
+        assert_eq!(shown_tags(&tags, AdultContent::Exclude), tags[..1]);
+        assert_eq!(shown_tags(&tags, AdultContent::Include), tags);
     }
 
     fn card(id: u64, kind: RKind, adult: Option<bool>) -> MediaCard {
@@ -771,7 +1174,7 @@ mod tests {
     #[test]
     fn pages_follow_has_next_and_stop_at_the_cap() {
         let mut d = discover();
-        let k = key(MediaKind::Anime, Mode::Trending);
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
         let first = d.open(&k).unwrap();
         assert_eq!(first.page, PageRequest::first(PER_PAGE));
         assert_eq!(d.feed(&k).unwrap().state(), FeedState::Loading);
@@ -798,7 +1201,7 @@ mod tests {
     #[test]
     fn short_pages_stop_at_the_page_cap_and_the_last_page_ends_it() {
         let mut d = discover();
-        let k = key(MediaKind::Anime, Mode::Top);
+        let k = key(MediaKind::Anime, DiscoverSort::Score);
         let mut r = d.open(&k);
         let mut pages = 0;
         while let Some(req) = r {
@@ -813,7 +1216,7 @@ mod tests {
         }
         assert_eq!(pages, MAX_PAGES);
 
-        let k = key(MediaKind::Anime, Mode::Popular);
+        let k = key(MediaKind::Anime, DiscoverSort::Popularity);
         let req = d.open(&k).unwrap();
         d.finish(&k, req.generation, ok(page(0..3, 1, false)));
         assert!(!d.feed(&k).unwrap().has_more());
@@ -823,7 +1226,7 @@ mod tests {
     #[test]
     fn late_answers_are_dropped() {
         let mut d = discover();
-        let k = key(MediaKind::Anime, Mode::Trending);
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
         let old = d.open(&k).unwrap();
         // The account's policy changes while the read is under way.
         assert!(d.reset_if_changed(open_tag(), Some(now())));
@@ -843,36 +1246,35 @@ mod tests {
         // The same answer twice is taken once.
         assert!(!d.finish(&k, new.generation, ok(page(20..22, 1, false))));
         // An answer for a list that was dropped is dropped too.
-        let other = key(MediaKind::Manga, Mode::Top);
+        let other = key(MediaKind::Manga, DiscoverSort::Score);
         assert!(!d.finish(&other, new.generation, ok(page(0..1, 1, false))));
     }
 
     #[test]
     fn a_new_season_drops_the_lists_read_in_the_old_one() {
         let mut d = discover();
-        let k = key(MediaKind::Anime, Mode::Popular);
+        let mut k = key(MediaKind::Anime, DiscoverSort::Popularity);
+        k.filters.season = Some(Season::Winter);
         let r = d.open(&k).unwrap();
+        assert_eq!(r.filters.year, Some(2027));
         d.finish(&k, r.generation, ok(page(0..2, 1, false)));
         assert!(!d.reset_if_changed(ReadTag::anonymous(), Some(now())));
         assert!(d.open(&k).is_none(), "cached");
         let spring = seasons_at(at(DEC_2026 + 90 * 86_400));
         assert!(d.reset_if_changed(ReadTag::anonymous(), spring));
         let r = d.open(&k).unwrap();
-        assert_eq!(
-            r.list,
-            DiscoverList::PopularInSeason(sy(Season::Spring, 2027))
-        );
+        assert_eq!(r.filters.year, Some(2028), "the next winter now");
     }
 
     #[test]
     fn every_state_is_told_apart() {
         let mut d = discover();
-        let k = key(MediaKind::Anime, Mode::Trending);
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
         let r = d.open(&k).unwrap();
         d.finish(&k, r.generation, ok(page(0..0, 1, false)));
         assert_eq!(d.feed(&k).unwrap().state(), FeedState::Empty);
 
-        let k = key(MediaKind::Anime, Mode::Top);
+        let k = key(MediaKind::Anime, DiscoverSort::Score);
         let r = d.open(&k).unwrap();
         d.finish(
             &k,
@@ -906,7 +1308,7 @@ mod tests {
         );
         assert_eq!(d.retry(&k).unwrap().page.page, 2);
 
-        let k = key(MediaKind::Manga, Mode::Trending);
+        let k = key(MediaKind::Manga, DiscoverSort::Trending);
         let r = d.open(&k).unwrap();
         d.finish(
             &k,
@@ -923,7 +1325,7 @@ mod tests {
     #[test]
     fn adult_works_never_get_in_under_the_exclude_policy() {
         let mut d = discover();
-        let k = key(MediaKind::Anime, Mode::Trending);
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
         let r = d.open(&k).unwrap();
         let p = ResultPage {
             items: vec![
@@ -952,13 +1354,14 @@ mod tests {
         p2.items.push(card(2, RKind::Anime, Some(true)));
         d.finish(&k, r.generation, (Ok(p2.clone()), open_tag()));
         assert_eq!(d.feed(&k).unwrap().items().len(), 1);
-        let k2 = key(MediaKind::Anime, Mode::Top);
+        let k2 = key(MediaKind::Anime, DiscoverSort::Score);
         let r = d.open(&k2).unwrap();
         d.finish(&k2, r.generation, (Ok(p2), ReadTag::anonymous()));
         assert_eq!(d.feed(&k2).unwrap().items(), []);
 
         let genre = |name: &str, adult_only| Genre {
             name: name.into(),
+            label: name.into(),
             adult_only,
         };
         let genres = [genre("Drama", false), genre("Adult only", true)];
@@ -972,7 +1375,7 @@ mod tests {
     #[test]
     fn a_page_that_keeps_nothing_reads_the_next_until_there_is_no_more() {
         let mut d = discover();
-        let k = key(MediaKind::Anime, Mode::Trending);
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
         let adult_page = |page_no, has_next| ResultPage {
             items: vec![card(u64::from(page_no), RKind::Anime, Some(true))],
             page: page_no,
@@ -990,7 +1393,7 @@ mod tests {
         assert!(d.open(&k).is_none());
 
         // Bounded by the page cap.
-        let k = key(MediaKind::Anime, Mode::Top);
+        let k = key(MediaKind::Anime, DiscoverSort::Score);
         let mut pages = 0;
         while let Some(r) = d.open(&k) {
             pages += 1;
@@ -1003,7 +1406,7 @@ mod tests {
     #[test]
     fn an_abandoned_read_is_dropped_and_read_afresh() {
         let mut d = discover();
-        let k = key(MediaKind::Anime, Mode::Trending);
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
         let old = d.open(&k).unwrap();
         d.abandon(&k);
         assert!(!d.finish(&k, old.generation, ok(page(0..3, 1, false))));
@@ -1016,7 +1419,7 @@ mod tests {
     #[test]
     fn a_read_that_never_answers_fails_and_can_be_retried() {
         let mut d = discover();
-        let k = key(MediaKind::Anime, Mode::Trending);
+        let k = key(MediaKind::Anime, DiscoverSort::Trending);
         let r = d.open(&k).unwrap();
         assert!(!d.lost(&k, r.generation + 1), "not the read it waits for");
         assert!(d.lost(&k, r.generation));
@@ -1045,10 +1448,10 @@ mod tests {
     #[test]
     fn the_least_recently_shown_list_goes_first() {
         let mut d = discover();
-        let genre = |n: usize| FeedKey {
-            tab: MediaKind::Anime,
-            mode: Mode::Trending,
-            genre: Some(format!("g{n}")),
+        let genre = |n: usize| {
+            let mut k = key(MediaKind::Anime, DiscoverSort::Trending);
+            k.filters.toggle_genre(&format!("g{n}"));
+            k
         };
         for n in 0..MAX_FEEDS {
             d.open(&genre(n));

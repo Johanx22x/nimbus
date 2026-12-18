@@ -26,7 +26,7 @@ use std::{
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
     DiscoverFilters, DiscoverList, Error, Genre, MediaCard, MediaDetails, MediaKind, PageRequest,
-    ResultPage, SearchQuery, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
+    ResultPage, SearchQuery, Tag, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -274,6 +274,28 @@ impl Catalog {
         filters: &DiscoverFilters,
         page: PageRequest,
     ) -> (Result<ResultPage<MediaCard>, Error>, ReadTag) {
+        self.browse_kinds(Some(kind), list, filters, page)
+    }
+
+    /// [`Catalog::browse`] over anime and manga at once: one read, one
+    /// list in the list's order, each card saying its kind. A format or
+    /// a season narrows it to that format's kind, or to anime.
+    pub fn browse_mixed(
+        &self,
+        list: DiscoverList,
+        filters: &DiscoverFilters,
+        page: PageRequest,
+    ) -> (Result<ResultPage<MediaCard>, Error>, ReadTag) {
+        self.browse_kinds(None, list, filters, page)
+    }
+
+    fn browse_kinds(
+        &self,
+        kind: Option<MediaKind>,
+        list: DiscoverList,
+        filters: &DiscoverFilters,
+        page: PageRequest,
+    ) -> (Result<ResultPage<MediaCard>, Error>, ReadTag) {
         self.read(|token, adult| {
             self.tracker.browse(
                 token,
@@ -295,6 +317,17 @@ impl Catalog {
     /// The tracker's.
     pub fn genres(&self) -> Result<Vec<Genre>, Error> {
         let result = self.tracker.genres();
+        self.connectivity.report(Reach::of(&result));
+        result
+    }
+
+    /// The tags a Discover list can be narrowed by, adult ones marked.
+    ///
+    /// # Errors
+    ///
+    /// The tracker's.
+    pub fn tags(&self) -> Result<Vec<Tag>, Error> {
+        let result = self.tracker.tags();
         self.connectivity.report(Reach::of(&result));
         result
     }
@@ -468,6 +501,22 @@ pub(crate) mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].adult, AdultContent::Exclude);
         assert!(!calls[1].token);
+    }
+
+    #[test]
+    fn a_mixed_browse_reads_both_kinds_at_once() {
+        let fake = Arc::new(CatalogFake::new());
+        fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
+        fake.put_work(MediaKind::Manga, 2, "Paper Lantern", false);
+        let c = catalog(&fake, None);
+        let (page, filters) = (PageRequest::first(10), DiscoverFilters::default());
+        let (got, _) = c.browse_mixed(DiscoverList::Trending, &filters, page);
+        let kinds: Vec<_> = got.unwrap().items.iter().map(|w| w.media.kind).collect();
+        assert_eq!(kinds, [MediaKind::Anime, MediaKind::Manga]);
+        let (got, _) = c.browse(MediaKind::Manga, DiscoverList::Trending, &filters, page);
+        assert_eq!(got.unwrap().items.len(), 1);
+        let kinds: Vec<_> = fake.browses().iter().map(|q| q.kind).collect();
+        assert_eq!(kinds, [None, Some(MediaKind::Manga)], "one read each");
     }
 
     #[test]

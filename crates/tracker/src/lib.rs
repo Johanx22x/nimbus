@@ -40,8 +40,9 @@ pub mod token;
 
 pub use catalog::{
     AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters,
-    DiscoverList, Genre, MediaCard, MediaDetails, MediaFormat, NextAiring, PageRequest,
-    ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, TimeRange,
+    DiscoverList, DiscoverSort, Genre, MediaCard, MediaDetails, MediaFormat, NextAiring,
+    PageRequest, ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, Tag, TimeRange,
+    TitleOrder,
 };
 pub use editor::{ListOp, PlannedMutation};
 pub use error::{Error, UnexpectedChange};
@@ -196,13 +197,24 @@ pub trait Tracker: Send + Sync {
         Err(Error::Unsupported("Discover"))
     }
 
-    /// The genres [`DiscoverFilters::genre`] accepts, each name once.
+    /// The genres [`DiscoverFilters::genres`] accepts, each name once.
     ///
     /// # Errors
     ///
     /// See [`Error`].
     fn genres(&self) -> Result<Vec<Genre>, Error> {
         Err(Error::Unsupported("genres"))
+    }
+
+    /// The tags [`DiscoverFilters::tags`] accepts, each name once, adult
+    /// ones included and marked: the caller leaves them out under its
+    /// policy.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn tags(&self) -> Result<Vec<Tag>, Error> {
+        Err(Error::Unsupported("tags"))
     }
 
     /// One page of the episodes airing in a time range, earliest first.
