@@ -10,7 +10,8 @@ lists. Rust dependencies are also checked by `cargo deny` (`deny.toml`);
 release builds bundle the licence notices that their licences require.
 
 Status: **in use** means it is in the code today; **planned** means an
-accepted ADR has chosen it for a later milestone.
+accepted ADR has chosen it for a later milestone; **under review** means a
+spike has proposed a change that the maintainer has not decided yet.
 
 ## Libraries
 
@@ -22,11 +23,12 @@ accepted ADR has chosen it for a later milestone.
 | anitomy-ng | MPL-2.0 | Release-name parsing | planned (M2) |
 | rusqlite, SQLite | MIT; SQLite is public domain | Storage | planned (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations | planned (M1) |
-| cynic | MPL-2.0 | GraphQL client | planned (S4) |
+| cynic | MPL-2.0 | GraphQL client | planned; under review: S4 proposes hand-written queries instead (docs/spikes/s4.md, decision G) |
 | image, fast_image_resize | MIT OR Apache-2.0 | Image decoding and thumbnails | planned (M1) |
 | zip | MIT | CBZ archives | planned (M1) |
 | rbook | Apache-2.0 | EPUB | planned (M1) |
-| keyring-core | MIT OR Apache-2.0 | Token storage | planned (S4) |
+| keyring-core | MIT OR Apache-2.0 | Token storage | planned; under review: S4 proposes oo7 (decision D) |
+| oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak) | under review (S4, decision D) |
 | directories, toml, serde | MIT OR Apache-2.0 | Paths, config | planned (M1) |
 | tracing | MIT | Logs | planned (M1) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
@@ -45,6 +47,6 @@ The licences above were read from each project's published metadata on
 
 | Service | Terms | Use | Status |
 |---|---|---|---|
-| AniList | AniList API terms of use: free for non-commercial use; no hoarding or mass collection; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | planned (S4) |
+| AniList | AniList API terms of use: free for non-commercial use; no hoarding or mass collection; no use within competing list or tracker services; a product name containing "AniList" must say it is unofficial | First tracker adapter: user login, lists, metadata, progress | planned (S4) |
 
 Teno is not affiliated with or endorsed by any service listed here.

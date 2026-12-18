@@ -5,7 +5,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0002: Build on GPUI, mpv, librqbit and SQLite
 
-- **Status:** Accepted
+- **Status:** Accepted. The "Tracker" and "Secrets" rows are superseded by
+  ADR-0006.
 - **Date:** 2026-12-17
 - **Type:** One-way door for the UI framework; two-way doors elsewhere,
   because each piece sits behind its own crate
