@@ -157,7 +157,7 @@ pub fn run() -> ExitCode {
         })
         .detach();
 
-        let images = cx.new(|_| ImageCache::with_lanes(DEFAULT_BUDGET, Lanes::for_machine()));
+        let images = cx.new(|_| image_cache());
         // One cover downloader per app; it locks its cache folder.
         let covers = Covers::default_dir().map_or_else(
             || Covers::without(CoverMode::GeneratedNoCache),
@@ -207,6 +207,12 @@ pub fn run() -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// The app's image cache: lanes sized to this machine, and downloads on
+/// threads of their own so they never hold GPUI's background threads.
+fn image_cache() -> ImageCache {
+    ImageCache::with_lanes(DEFAULT_BUDGET, Lanes::for_machine()).with_download_threads()
 }
 
 /// Sizes artwork for the screen the window is on, now and whenever it
