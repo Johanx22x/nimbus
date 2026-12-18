@@ -26,10 +26,11 @@
       ],
       "studios": {
         "edges": [
-          { "isMain": true, "node": { "name": "Hillside Works", "isAnimationStudio": true } },
-          { "isMain": false, "node": { "name": "Mizuhara Film", "isAnimationStudio": false } },
-          { "isMain": false, "node": { "name": "Kite Records", "isAnimationStudio": false } },
-          { "isMain": true, "node": { "name": "Hillside Works", "isAnimationStudio": true } },
+          { "isMain": true, "node": { "id": 41, "name": "Hillside Works", "isAnimationStudio": true } },
+          { "isMain": false, "node": { "id": 42, "name": "Mizuhara Film", "isAnimationStudio": false } },
+          { "isMain": false, "node": { "id": 43, "name": "Kite Records", "isAnimationStudio": false } },
+          { "isMain": true, "node": { "id": 41, "name": "Hillside Works", "isAnimationStudio": true } },
+          { "isMain": true, "node": { "name": "No Id Works", "isAnimationStudio": true } },
           null
         ]
       },

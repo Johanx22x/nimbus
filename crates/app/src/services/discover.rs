@@ -378,6 +378,7 @@ pub fn query_for(
             .collect(),
         year,
         season,
+        ..DiscoverFilters::default()
     };
     (DiscoverList::Browse, filters)
 }

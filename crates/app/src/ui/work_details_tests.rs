@@ -64,8 +64,8 @@ pub(crate) fn page(kind: MediaKind) -> WorkPage {
             mean_score: Some(85),
             popularity: Some(124_792),
             favourites: Some(3548),
-            studios: vec!["Hillside Works".into()],
-            producers: vec!["Mizuhara Film".into()],
+            studios: vec![studio(41, "Hillside Works")],
+            producers: vec![studio(42, "Mizuhara Film")],
             rankings: vec![Ranking {
                 rank: 75,
                 kind: RankKind::Rated,
@@ -510,7 +510,7 @@ fn facts_without_a_value_are_left_out(cx: &mut TestAppContext) {
     );
     let some = WorkFacts {
         mean_score: Some(70),
-        studios: vec!["A".into(), "B".into()],
+        studios: vec![studio(1, "A"), studio(2, "B")],
         ..WorkFacts::default()
     };
     let rows = cx.update(|cx| facts(&d, Some(&some), cx));
@@ -1114,4 +1114,11 @@ fn the_last_earlier_rows_hand_focus_to_the_first_row_in_view(cx: &mut TestAppCon
         row.top() >= page.top() && row.bottom() <= page.bottom(),
         "{row:?} in {page:?}"
     );
+}
+
+fn studio(id: u64, name: &str) -> tracker::Studio {
+    tracker::Studio {
+        id: tracker::StudioId(id),
+        name: name.into(),
+    }
 }

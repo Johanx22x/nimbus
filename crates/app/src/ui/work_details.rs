@@ -585,7 +585,9 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
         f.and_then(|f| f.favourites).map(|n| grouped(n, cx)),
     );
     let join = |v: &[String]| (!v.is_empty()).then(|| v.join(", "));
-    let studios = f.map_or(&[][..], |f| f.studios.as_slice());
+    let names =
+        |v: &[tracker::Studio]| -> Vec<String> { v.iter().map(|s| s.name.clone()).collect() };
+    let studios = names(f.map_or(&[][..], |f| f.studios.as_slice()));
     push(
         "studio",
         if studios.len() > 1 {
@@ -593,12 +595,12 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
         } else {
             "remote-work-fact-studio"
         },
-        join(studios),
+        join(&studios),
     );
     push(
         "producers",
         "remote-work-fact-producers",
-        f.and_then(|f| join(&f.producers)),
+        f.and_then(|f| join(&names(&f.producers))),
     );
     push(
         "source",

@@ -333,6 +333,85 @@ pub struct DiscoverFilters {
     pub year: Option<u16>,
     /// Only works of this season (anime; needs [`Self::year`]).
     pub season: Option<Season>,
+    /// Only works of any of these formats, each of the query's kind.
+    /// Narrows on top of [`Self::format`].
+    pub formats: Vec<MediaFormat>,
+    /// Only works in any of these places of their release. Narrows on
+    /// top of [`Self::status`].
+    pub statuses: Vec<ReleaseStatus>,
+    /// Leaves out works with any of these genres, named as
+    /// [`Self::genres`] names them.
+    pub genres_excluded: Vec<String>,
+    /// Leaves out works with any of these tags, named as [`Self::tags`]
+    /// names them.
+    pub tags_excluded: Vec<String>,
+    /// Only works from this country.
+    pub country: Option<Country>,
+    /// Only works adapted from any of these.
+    pub sources: Vec<crate::SourceMaterial>,
+    /// Only works that started in these years, both ends included. With
+    /// [`Self::year`] too, both must hold.
+    pub years: CountRange,
+    /// Only works with this many episodes (anime).
+    pub episodes: CountRange,
+    /// Only works whose episodes last this many minutes (anime).
+    pub duration: CountRange,
+    /// Only works with this many chapters (manga).
+    pub chapters: CountRange,
+    /// Only works with this many volumes (manga).
+    pub volumes: CountRange,
+    /// The tags of [`Self::tags`] count only where they rank at least
+    /// this, 0 to 100.
+    pub min_tag_rank: Option<u8>,
+    /// Only works in the logged-in user's lists (`true`), or only works
+    /// not in them (`false`). Needs a token.
+    pub on_list: Option<bool>,
+    /// Only these works; empty matches nothing. What a studio's works
+    /// are narrowed by, from [`crate::Tracker::studio_media`].
+    pub ids: Option<Vec<RemoteId>>,
+}
+
+/// A span of counts, both ends included; an end left `None` is open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct CountRange {
+    /// The least, if any.
+    pub min: Option<u32>,
+    /// The most, if any.
+    pub max: Option<u32>,
+}
+
+impl CountRange {
+    /// Whether neither end is set.
+    #[must_use]
+    pub fn is_open(self) -> bool {
+        self.min.is_none() && self.max.is_none()
+    }
+}
+
+/// A country works come from, of those Discover narrows by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Country {
+    /// Japan.
+    Japan,
+    /// South Korea.
+    SouthKorea,
+    /// China.
+    China,
+    /// Taiwan.
+    Taiwan,
+}
+
+/// A studio, by the tracker's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StudioId(pub u64);
+
+/// A company behind a work, as a work's page names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Studio {
+    /// Its id, for the list of its works.
+    pub id: StudioId,
+    /// Its name, one line.
+    pub name: String,
 }
 
 /// A Discover list, filtered and paginated.

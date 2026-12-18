@@ -63,9 +63,17 @@ fn facts_are_read_from_the_recorded_response() {
     assert_eq!(f.mean_score, Some(85));
     assert_eq!(f.popularity, Some(124_792));
     assert_eq!(f.favourites, Some(3548));
-    // The main animation studio, once; the other companies as producers.
-    assert_eq!(f.studios, vec!["Hillside Works"]);
-    assert_eq!(f.producers, vec!["Mizuhara Film", "Kite Records"]);
+    // The main animation studio, once; the other companies as producers;
+    // one without an id cannot be linked and is left out.
+    let studio = |id, name: &str| crate::Studio {
+        id: crate::StudioId(id),
+        name: name.into(),
+    };
+    assert_eq!(f.studios, vec![studio(41, "Hillside Works")]);
+    assert_eq!(
+        f.producers,
+        vec![studio(42, "Mizuhara Film"), studio(43, "Kite Records")]
+    );
 }
 
 #[test]
