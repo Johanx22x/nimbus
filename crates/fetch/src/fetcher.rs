@@ -170,8 +170,8 @@ impl Fetcher {
     /// half of stale-while-revalidate. `Ok(None)` when nothing is cached,
     /// the copy is damaged (it is removed), or a fetch of the same URL is
     /// under way right now (call [`Fetcher::fetch`], which waits for it).
-    /// Never blocks on the network. Does not count as a use for pruning;
-    /// the [`Fetcher::fetch`] that revalidates or serves it does.
+    /// Never blocks on the network. Counts as a use for pruning: a copy
+    /// shown through something derived from it (a thumbnail) is in use.
     ///
     /// # Errors
     ///
@@ -190,7 +190,9 @@ impl Fetcher {
         let Some(entry) = self.verified(&key)? else {
             return Ok(None);
         };
-        let age = self.clock.now().saturating_sub(entry.validated);
+        let now = self.clock.now();
+        self.cache().touch(&key, now)?;
+        let age = now.saturating_sub(entry.validated);
         Ok(Some(Cached {
             stale: age >= self.limits.revalidate_after.as_secs(),
             image: self.image(&key, &entry),

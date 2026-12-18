@@ -557,8 +557,14 @@ fn a_cached_copy_is_found_without_a_request_and_marked_stale_after_a_week() {
     assert_eq!(fresh.image.sha256.len(), 64);
 
     rig.clock.advance(8 * DAY);
+    let before = f.entry(URL).unwrap().accessed;
     let stale = f.cached(URL).unwrap().unwrap();
     assert!(stale.stale, "a week old: shown, then revalidated");
+    assert_eq!(
+        f.entry(URL).unwrap().accessed,
+        before + 8 * DAY.as_secs(),
+        "looking it up counts as a use for pruning"
+    );
     assert_eq!(rig.mock.calls(), 1, "still no request");
 
     // A host off the allowlist is refused here too.
