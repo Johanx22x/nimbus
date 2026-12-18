@@ -763,6 +763,77 @@ mod tests {
         );
     }
 
+    /// The dialog over a backdrop as the root draws it.
+    struct Backdrop(Entity<ListDialog>);
+
+    impl Render for Backdrop {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(16.0))
+                .child(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn a_long_review_scrolls_and_its_buttons_stay_in_the_dialog(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            Backdrop(cx.new(|cx| {
+                ListDialog::new(
+                    services.clone(),
+                    OpenListDialog::Create(MediaKind::Anime),
+                    window,
+                    cx,
+                )
+            }))
+        });
+        cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+        // A review far taller than the window.
+        let planned: Vec<PlannedMutation> = (0..20)
+            .map(|n| PlannedMutation {
+                operation: format!("SaveList{n}"),
+                document: String::new(),
+                variables: serde_json::json!({ "name": format!("Shelf {n}"), "kind": "ANIME" }),
+            })
+            .collect();
+        let dialog = host.read_with(cx, |h, _| h.0.clone());
+        dialog.update(cx, |d, cx| {
+            d.step = Step::Review(
+                ListEdit::Create {
+                    kind: MediaKind::Anime,
+                    name: "Shelf".into(),
+                },
+                planned,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let frame = cx.debug_bounds("list-dialog").expect("drawn");
+        let body = cx.debug_bounds("list-dialog-body").expect("drawn");
+        let confirm = cx.debug_bounds("dialog-confirm").expect("drawn");
+        assert!(
+            frame.top() >= px(0.0) && frame.bottom() <= px(600.0),
+            "{frame:?}"
+        );
+        assert!(
+            confirm.top() >= body.bottom() && confirm.bottom() <= frame.bottom(),
+            "Confirm {confirm:?} stays under the body {body:?}, in the dialog {frame:?}"
+        );
+        let scroll = dialog.read_with(cx, |d, _| d.scroll.clone());
+        assert!(
+            scroll.handle().max_offset().y > px(0.0),
+            "the body, not the dialog, scrolls"
+        );
+    }
+
     #[gpui::test]
     fn a_bad_name_is_refused_before_asking_the_tracker(cx: &mut TestAppContext) {
         crate::ui::library::tests::init(cx);
