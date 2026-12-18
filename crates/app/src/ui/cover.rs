@@ -1102,4 +1102,54 @@ mod tests {
             "the file on disk is drawn"
         );
     }
+
+    /// One card, drawn with `progress` and `status`.
+    struct OneCard(Option<f32>, Option<ListStatus>);
+
+    impl gpui::Render for OneCard {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let art = gpui::div().size_full().into_any_element();
+            CoverCard::new("one", "one".into(), px(150.0), art, "A work".into())
+                .progress(self.0)
+                .status(self.1, MediaKind::Anime)
+                .render(cx)
+        }
+    }
+
+    fn bar_drawn(
+        progress: Option<f32>,
+        status: Option<ListStatus>,
+        cx: &mut gpui::TestAppContext,
+    ) -> bool {
+        cx.update(|cx| {
+            cx.set_global(crate::i18n::I18n::new("en"));
+            cx.set_global(Theme::shelf_dark("sans-serif".into()));
+        });
+        let (_, cx) = cx.add_window_view(|_, _| OneCard(progress, status));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("one").is_some(), "the card is drawn");
+        cx.debug_bounds("one-bar").is_some()
+    }
+
+    #[gpui::test]
+    fn a_card_with_nothing_done_draws_no_bar(cx: &mut gpui::TestAppContext) {
+        assert!(!bar_drawn(Some(0.0), None, cx));
+        assert!(!bar_drawn(Some(0.0), Some(ListStatus::Current), cx));
+        assert!(!bar_drawn(None, Some(ListStatus::Current), cx));
+    }
+
+    #[gpui::test]
+    fn a_planned_card_draws_no_bar(cx: &mut gpui::TestAppContext) {
+        assert!(!bar_drawn(Some(0.5), Some(ListStatus::Planning), cx));
+    }
+
+    #[gpui::test]
+    fn a_started_card_draws_its_bar(cx: &mut gpui::TestAppContext) {
+        assert!(bar_drawn(Some(8.0 / 26.0), Some(ListStatus::Current), cx));
+        assert!(bar_drawn(Some(0.5), None, cx));
+    }
 }
