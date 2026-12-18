@@ -416,6 +416,7 @@ mod tests {
         let viewer = Viewer {
             id: UserId(7),
             name: "example-reader".into(),
+            display_adult: None,
         };
         let fake = FakeTracker::new(viewer);
         fake.put_entry(entry(
@@ -462,6 +463,7 @@ mod tests {
         let fake = FakeTracker::new(Viewer {
             id: UserId(7),
             name: "example-reader".into(),
+            display_adult: None,
         });
         let update = |id| EntryUpdate {
             entry: None,

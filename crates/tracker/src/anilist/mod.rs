@@ -283,6 +283,13 @@ fn parse_status(s: &str) -> Result<ListStatus, Error> {
 struct WireViewer {
     id: u64,
     name: String,
+    options: Option<WireUserOptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireUserOptions {
+    display_adult_content: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -506,6 +513,7 @@ impl Tracker for Client {
         Ok(Viewer {
             id: UserId(v.id),
             name: v.name,
+            display_adult: v.options.and_then(|o| o.display_adult_content),
         })
     }
 

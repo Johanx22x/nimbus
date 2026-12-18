@@ -37,6 +37,9 @@ pub struct Viewer {
     pub id: UserId,
     /// Account name, shown to the user to confirm a login.
     pub name: String,
+    /// Whether the account's own settings ask to see adult works; `None`
+    /// when the tracker did not say. Callers must treat `None` as no.
+    pub display_adult: Option<bool>,
 }
 
 /// A work's title in the forms trackers commonly hold.

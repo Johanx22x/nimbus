@@ -80,6 +80,7 @@ pub(crate) fn fixture() -> Fixture {
     let fake = Arc::new(FakeTracker::new(Viewer {
         id: UserId(7),
         name: "example-reader".into(),
+        display_adult: None,
     }));
     fake.put_entry(fake::entry(
         MediaKind::Manga,
@@ -481,6 +482,7 @@ fn given_up_changes_never_crowd_out_new_ones() {
     let fake = Arc::new(FakeTracker::new(Viewer {
         id: OWNER,
         name: "example-reader".into(),
+        display_adult: None,
     }));
     for n in 1..=22 {
         fake.put_entry(fake::entry(
