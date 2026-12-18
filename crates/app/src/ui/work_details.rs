@@ -629,6 +629,27 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
                 .iter()
                 .map(|g| (g.clone().into(), DiscoverLink::Genre(g.clone())))
                 .collect(),
+            // Each studio opens Discover narrowed to its works.
+            "studio" | "producers" => {
+                let list = f.map_or(&[][..], |f| {
+                    if row.key == "studio" {
+                        f.studios.as_slice()
+                    } else {
+                        f.producers.as_slice()
+                    }
+                });
+                list.iter()
+                    .map(|s| {
+                        (
+                            s.name.clone().into(),
+                            DiscoverLink::Studio(crate::services::discover::StudioPick {
+                                id: s.id,
+                                name: s.name.clone(),
+                            }),
+                        )
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         };
     }

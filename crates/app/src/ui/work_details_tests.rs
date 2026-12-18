@@ -451,7 +451,7 @@ fn a_manga_has_chapters_volumes_and_publication_dates(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_season_and_each_genre_link_to_discover_and_studios_do_not(cx: &mut TestAppContext) {
+fn the_season_each_genre_and_each_studio_link_to_discover(cx: &mut TestAppContext) {
     use crate::ui::discover::DiscoverLink;
     crate::ui::library::tests::init(cx);
     let fake = fake();
@@ -485,8 +485,18 @@ fn the_season_and_each_genre_link_to_discover_and_studios_do_not(cx: &mut TestAp
             ),
         ]
     );
-    // Studios and producers wait for their own view.
-    assert!(links("studio").is_empty() && links("producers").is_empty());
+    // Each studio and producer opens Discover narrowed to its works.
+    let studio = |id, name: &str| {
+        (
+            name.to_owned().into(),
+            DiscoverLink::Studio(crate::services::discover::StudioPick {
+                id: tracker::StudioId(id),
+                name: name.into(),
+            }),
+        )
+    };
+    assert_eq!(links("studio"), [studio(41, "Hillside Works")]);
+    assert_eq!(links("producers"), [studio(42, "Mizuhara Film")]);
 }
 
 #[gpui::test]

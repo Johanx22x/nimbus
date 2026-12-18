@@ -235,7 +235,6 @@ impl CatalogFake {
         lock(&self.state).leaky = true;
     }
 
-    /// Every Discover query so far.
     /// Makes `studio`'s works these pages of ids, repeats and all.
     pub(crate) fn put_studio(&self, studio: tracker::StudioId, pages: Vec<Vec<u64>>) {
         let pages = pages
@@ -250,6 +249,7 @@ impl CatalogFake {
         lock(&self.state).studio_reads.clone()
     }
 
+    /// Every Discover query so far.
     pub(crate) fn browses(&self) -> Vec<BrowseQuery> {
         lock(&self.state).browses.clone()
     }

@@ -2336,6 +2336,25 @@ mod tests {
         );
         back(cx, anime);
 
+        // A studio: its works, newest first, and nothing else.
+        fake.put_studio(tracker::StudioId(41), vec![vec![1]]);
+        let (_, filters, drawn) = open(cx, anime, "work-fact-studio-0");
+        assert_eq!(
+            filters,
+            Filters {
+                sort: DiscoverSort::Newest,
+                studio: Some(crate::services::discover::StudioPick {
+                    id: tracker::StudioId(41),
+                    name: "Hillside Works".into(),
+                }),
+                ..Filters::default()
+            }
+        );
+        assert!(drawn[3].starts_with("Works by Hillside Works"), "{drawn:?}");
+        let q = sent();
+        assert_eq!(q.filters.ids, Some(vec![tracker::RemoteId(1)]));
+        back(cx, anime);
+
         // The tracker's page of a manga opens the manga tab.
         let manga = work(RKind::Manga, 2);
         let (tab, filters, drawn) = open(cx, manga, "work-fact-genres-0");
