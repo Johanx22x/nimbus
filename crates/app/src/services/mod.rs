@@ -5,6 +5,7 @@
 //! and the sync worker, wired together. Everything slow runs on worker
 //! threads; [`Services`] is the GPUI entity the screens read.
 
+pub mod activity;
 pub mod airing;
 pub mod catalog;
 pub mod convert;
@@ -41,6 +42,7 @@ use gpui::{App, Context, EventEmitter, Task};
 use storage::Store;
 use tracker::{AccessToken, PlannedMutation, Tracker, UserId};
 
+use activity::{Activity, Connectivity, Download, Network, SyncActivity};
 use airing::{AiringView, CatalogAiring, ScheduleScope, TimeWindow};
 use catalog::{Catalog, Runner};
 use model::{LocalSnapshot, RemoteSnapshot};
@@ -142,6 +144,12 @@ pub struct Services {
     catalog: Option<Arc<Catalog>>,
     in_flight: InFlight,
     next_write: AtomicU64,
+    /// Sync passes beyond the outbox counts: running, last success, retry.
+    sync_activity: SyncActivity,
+    /// The one offline signal, shared with the catalogue.
+    connectivity: Arc<Connectivity>,
+    /// The downloads; none until the download engine exists.
+    downloads: Vec<Download>,
 }
 
 impl EventEmitter<Changed> for Services {}
@@ -169,6 +177,9 @@ impl Services {
             catalog: None,
             in_flight: InFlight::default(),
             next_write: AtomicU64::new(0),
+            sync_activity: SyncActivity::default(),
+            connectivity: Arc::default(),
+            downloads: Vec::new(),
         }
     }
 
@@ -240,17 +251,19 @@ impl Services {
             }
         }));
         let shared = SharedSession::default();
+        let wake = events.clone();
+        this.connectivity.on_change(Arc::new(move || {
+            let _ = wake.send_blocking(Event::Network);
+        }));
         if let Some(tracker) = &config.tracker {
             let events = events.clone();
             let notify: catalog::Notify = Arc::new(move || {
                 let _ = events.send_blocking(Event::Upstream);
             });
-            this.catalog = Some(Arc::new(Catalog::new(
-                Arc::clone(tracker),
-                shared.clone(),
-                runner,
-                notify,
-            )));
+            this.catalog = Some(Arc::new(
+                Catalog::new(Arc::clone(tracker), shared.clone(), runner, notify)
+                    .reporting_to(Arc::clone(&this.connectivity)),
+            ));
         }
         let Some(store) = config.store else {
             return (this, None);
@@ -299,6 +312,18 @@ impl Services {
                 Self::session_ended(ended, cx);
                 Changed::Upstream
             }
+            Event::Pass(pass) => {
+                self.sync_activity.apply(pass);
+                if let activity::Pass::Ended { reach, .. } = pass {
+                    self.connectivity.report(reach);
+                }
+                Changed::Status
+            }
+            Event::Network => Changed::Status,
+            Event::Downloads(downloads) => {
+                self.downloads = downloads;
+                Changed::Status
+            }
         };
         cx.emit(changed);
         cx.notify();
@@ -346,6 +371,44 @@ impl Services {
     #[must_use]
     pub fn scanning(&self) -> bool {
         self.scanning
+    }
+
+    /// Sync passes: whether one runs, when one last ended well and when
+    /// the next retry is due.
+    #[must_use]
+    pub fn sync_activity(&self) -> &SyncActivity {
+        &self.sync_activity
+    }
+
+    /// The connection as the last tracker call found it: the one offline
+    /// signal, which sync passes and catalogue reads both report into.
+    #[must_use]
+    pub fn network(&self) -> Network {
+        self.connectivity.get()
+    }
+
+    /// The shared connection state, for code that calls the tracker
+    /// outside the catalogue and the sync worker to report into.
+    #[must_use]
+    pub fn connectivity(&self) -> &Arc<Connectivity> {
+        &self.connectivity
+    }
+
+    /// The downloads, empty until the download engine exists.
+    #[must_use]
+    pub fn downloads(&self) -> &[Download] {
+        &self.downloads
+    }
+
+    /// The one background state the activity indicator shows.
+    #[must_use]
+    pub fn activity(&self) -> Activity {
+        activity::summarize(
+            &self.status,
+            &self.sync_activity,
+            self.network(),
+            &self.downloads,
+        )
     }
 
     /// The tracker's catalogue, for reads off the UI thread. `None`

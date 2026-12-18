@@ -21,7 +21,10 @@ use tracker::{
 };
 
 use super::*;
-use crate::services::session::{FakeSecrets, Fixed, Signed};
+use crate::services::{
+    activity::Reach,
+    session::{FakeSecrets, Fixed, Signed},
+};
 
 pub(crate) struct Fixture {
     pub dir: tempfile::TempDir,
@@ -248,11 +251,13 @@ fn offline_changes_wait_and_go_out_once_the_tracker_answers() {
     let report = e.cycle(now());
     assert_eq!(report.status.notice(), Some(Notice::Waiting(1)));
     assert!(report.retry_in.is_some(), "a transport error is retried");
+    assert_eq!(report.reach, Reach::Unreachable, "offline is told apart");
     assert_eq!(f.fake.writes(), Vec::<FakeWrite>::new());
 
     f.fake.set_offline(false);
     let report = e.cycle(now());
     assert_eq!(report.status.notice(), None);
+    assert_eq!(report.reach, Reach::Answered);
     assert_eq!(f.fake.writes().len(), 1);
 }
 
@@ -297,6 +302,7 @@ fn without_a_token_nothing_is_sent_and_the_sidebar_stays_quiet() {
     assert_eq!(report.status.session, SessionState::SignedOut);
     assert_eq!(report.status.notice(), None);
     assert_eq!(f.fake.calls(), 0);
+    assert_eq!(report.reach, Reach::NotTried);
 }
 
 #[test]

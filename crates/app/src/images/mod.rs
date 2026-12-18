@@ -147,6 +147,13 @@ impl ImageCache {
         self.decoding.len()
     }
 
+    /// Images loading now or waiting for a turn: what the activity
+    /// indicator counts as covers loading.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.decoding.len() + self.queued.len()
+    }
+
     /// The image under `key`, starting a load from `input` if it is
     /// neither cached nor loading. `input` is only called in that case.
     pub fn request(

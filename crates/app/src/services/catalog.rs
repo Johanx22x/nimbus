@@ -30,6 +30,7 @@ use tracker::{
 };
 
 use super::{
+    activity::{Connectivity, Reach},
     airing::{AiringCache, CacheTimes},
     session::{Session, SharedSession},
 };
@@ -133,6 +134,8 @@ pub struct Catalog {
     pub(super) runner: Runner,
     pub(super) notify: Notify,
     pub(super) airing: Mutex<AiringCache>,
+    /// Where every read reports whether the tracker answered.
+    connectivity: Arc<Connectivity>,
 }
 
 impl Catalog {
@@ -163,7 +166,16 @@ impl Catalog {
             runner,
             notify,
             airing: Mutex::new(AiringCache::new(times)),
+            connectivity: Arc::default(),
         }
+    }
+
+    /// Reports whether each read reached the tracker into `connectivity`,
+    /// the app's one offline signal.
+    #[must_use]
+    pub fn reporting_to(mut self, connectivity: Arc<Connectivity>) -> Self {
+        self.connectivity = connectivity;
+        self
     }
 
     /// Runs `job` on the catalogue's runner, for a blocking read a
@@ -194,13 +206,15 @@ impl Catalog {
     ) -> (Result<T, Error>, ReadTag) {
         let session = self.session.get(SystemTime::now());
         let tag = ReadTag::of(session.as_ref());
-        match read(session.as_ref().map(|s| &s.token), tag.adult) {
+        let (result, tag) = match read(session.as_ref().map(|s| &s.token), tag.adult) {
             Err(e) if e.needs_login() && session.is_some() => {
                 let anonymous = ReadTag::anonymous();
                 (read(None, anonymous.adult), anonymous)
             }
             other => (other, tag),
-        }
+        };
+        self.connectivity.report(Reach::of(&result));
+        (result, tag)
     }
 
     /// Everything a work's page shows.
@@ -280,7 +294,9 @@ impl Catalog {
     ///
     /// The tracker's.
     pub fn genres(&self) -> Result<Vec<Genre>, Error> {
-        self.tracker.genres()
+        let result = self.tracker.genres();
+        self.connectivity.report(Reach::of(&result));
+        result
     }
 
     /// Every episode airing in `range` for `scope`, reading page after

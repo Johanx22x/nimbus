@@ -23,6 +23,7 @@ use storage::Store;
 use tracker::{AccessToken, PlannedMutation, UserId};
 
 use super::{
+    activity::{Download, Pass},
     model::{self, LocalSnapshot, RemoteSnapshot},
     scan,
     sync::{Ended, Engine, ListEdit, ListError, SyncStatus},
@@ -85,6 +86,14 @@ pub enum Event {
     /// A session ended. An [`Event::Remote`] with empty lists comes
     /// before it.
     Ended(Ended),
+    /// A sync pass started or ended.
+    Pass(Pass),
+    /// The shared connection state changed; read it from
+    /// [`super::Services::network`].
+    Network,
+    /// The downloads, as the download engine reports them. Nothing sends
+    /// this yet: downloads are a later milestone.
+    Downloads(Vec<Download>),
 }
 
 /// When the next pass is due, if one is.
@@ -244,7 +253,10 @@ fn send_local(engine: &Engine, events: &Sender<Event>) {
 }
 
 fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule) {
+    let _ = events.send_blocking(Event::Pass(Pass::Started));
     let report = engine.cycle(SystemTime::now());
+    // Ended well: the lists were read and nothing stopped the pass.
+    let ok = report.remote.is_some() && report.status.last_error.is_none();
     // Before the new lists: an account that took over must not see the
     // last one's lists, even for a moment, nor have them cleared later.
     send_ended(engine, events);
@@ -258,6 +270,12 @@ fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule
         tracing::info!("sync pass stopped: {e}");
     }
     let _ = events.send_blocking(Event::Status(report.status));
+    let _ = events.send_blocking(Event::Pass(Pass::Ended {
+        at: SystemTime::now(),
+        ok,
+        reach: report.reach,
+        retry_in: report.retry_in,
+    }));
     if let Some(delay) = report.retry_in {
         schedule.retry(Instant::now(), delay);
     }

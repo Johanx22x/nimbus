@@ -54,6 +54,7 @@ use tracker::{
 };
 
 use super::{
+    activity::Reach,
     convert,
     model::RemoteSnapshot,
     session::{
@@ -129,6 +130,8 @@ pub struct Report {
     pub links_changed: bool,
     /// When to try again, after a failure that may pass.
     pub retry_in: Option<Duration>,
+    /// Whether its calls reached the tracker, for the one offline signal.
+    pub reach: Reach,
 }
 
 /// Why a list edit did not happen.
@@ -714,6 +717,20 @@ impl Engine {
         }
     }
 
+    /// [`Engine::signed_out_report`] for a stop after the tracker was
+    /// asked.
+    fn stopped_report(
+        &self,
+        reach: Reach,
+        retry_in: Option<Duration>,
+        error: Option<String>,
+    ) -> Report {
+        Report {
+            reach,
+            ..self.signed_out_report(retry_in, error)
+        }
+    }
+
     /// Opens the session if there is none yet. `Err` carries the report
     /// to return.
     fn ensure_session(&mut self, now: SystemTime) -> Result<Session, Box<Report>> {
@@ -752,7 +769,8 @@ impl Engine {
                 if let Err(e) = self.claim(&s.viewer, now) {
                     tracing::error!("cannot tell whose sync state this is: {e}");
                     self.state = SessionState::Unverified;
-                    return Err(Box::new(self.signed_out_report(
+                    return Err(Box::new(self.stopped_report(
+                        Reach::Answered,
                         Some(Duration::from_mins(1)),
                         Some(e.to_string()),
                     )));
@@ -776,10 +794,13 @@ impl Engine {
                     self.close_session();
                 }
                 let retry_in = err.as_ref().filter(|e| e.is_transient()).map(retry_after);
+                let reach = err.as_ref().map_or(Reach::NotTried, Reach::of_error);
                 self.state = state;
-                Err(Box::new(
-                    self.signed_out_report(retry_in, err.map(|e| e.to_string())),
-                ))
+                Err(Box::new(self.stopped_report(
+                    reach,
+                    retry_in,
+                    err.map(|e| e.to_string()),
+                )))
             }
         }
     }
@@ -813,6 +834,7 @@ impl Engine {
         Report {
             status: self.status(Some(e.to_string())),
             retry_in: (!e.needs_login()).then(|| retry_after(e)),
+            reach: Reach::of_error(e),
             ..Report::default()
         }
     }
@@ -851,6 +873,8 @@ impl Engine {
                 Report {
                     status: self.status(Some(e.to_string())),
                     retry_in: Some(Duration::from_mins(1)),
+                    // The lists were read.
+                    reach: Reach::Answered,
                     ..Report::default()
                 }
             }
@@ -1049,6 +1073,7 @@ impl Engine {
         }
 
         self.remote = remote;
+        let reach = stopped_by.as_ref().map_or(Reach::Answered, Reach::of_error);
         let (error, retry_in) = match stopped_by {
             Some(e) => {
                 let retry = (!e.needs_login()).then(|| retry_after(&e));
@@ -1069,6 +1094,7 @@ impl Engine {
             remote: Some(Arc::new(self.remote.clone())),
             links_changed,
             retry_in,
+            reach,
         })
     }
 
