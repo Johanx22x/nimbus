@@ -367,7 +367,7 @@ impl Engine {
     }
 
     /// Writes the session as it is now to the shared handle. Every change
-    /// of the session already does, through [`Engine::set_session`].
+    /// of the session already does, through the engine's one session setter.
     pub fn publish_session(&self) {
         self.shared.set(self.session.clone());
     }
