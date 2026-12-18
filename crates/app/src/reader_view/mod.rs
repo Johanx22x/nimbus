@@ -257,6 +257,8 @@ pub struct ReaderView {
     stage: Extent,
     /// The window's width at the last frame.
     window_width: f32,
+    /// Device pixels per logical pixel at the last frame.
+    device_scale: f32,
 
     dock_width: f32,
     /// A dock resize in progress: pointer x and width when it began.
@@ -334,6 +336,7 @@ impl ReaderView {
             strip_visible: 0..0,
             stage: Extent::default(),
             window_width: 0.0,
+            device_scale: 1.0,
             dock_width: DOCK_DEFAULT,
             resizing: None,
             corner: Corner::default(),
@@ -594,15 +597,40 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// Reports the chapter finished the first time its last page shows.
+    /// Reports the chapter finished the first time its last page shows:
+    /// the last view is current, or the strip's end is on screen.
     fn check_finished(&mut self, cx: &mut Context<Self>) {
         let count = self.count();
-        if count > 0 && self.visible().end == count && !self.finished {
+        if count == 0 || self.finished {
+            return;
+        }
+        if self.visible().end == count || self.strip_at_end() {
             self.finished = true;
             cx.emit(ReaderEvent::ChapterFinished {
                 chapter: self.book.chapter,
             });
         }
+    }
+
+    /// Whether the strip, laid out on a measured stage, shows its end.
+    fn strip_at_end(&self) -> bool {
+        if self.paging() != Mode::Webtoon {
+            return false;
+        }
+        let strip = self.strip_layout();
+        !strip.is_empty() && strip.at_end(strip.offset_of(self.anchor, self.stage.h), self.stage.h)
+    }
+
+    /// Runs [`Self::check_finished`] after the current update: layout
+    /// changes found while rendering call this.
+    fn check_finished_later(&self, cx: &mut Context<Self>) {
+        if self.finished || self.paging() != Mode::Webtoon {
+            return;
+        }
+        let entity = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = entity.update(cx, Self::check_finished);
+        });
     }
 
     fn flush_progress(&mut self, cx: &mut Context<Self>) {
@@ -667,12 +695,30 @@ impl ReaderView {
         let keep = self.keep();
         self.slots
             .retain(|index, slot| keep.contains(index) || matches!(slot, Slot::Failed(_)));
-        self.decoded.retain(|index, _| keep.contains(index));
+        self.waiting.retain(|i| keep.contains(i));
+        self.release_unheld(cx);
+    }
+
+    /// The pages this reader holds decoded pixels for: the ones drawn now.
+    /// Every other page lives only in the image cache, within its budget.
+    fn held(&self) -> Range<usize> {
+        let view = self.visible();
+        if self.paging() == Mode::Webtoon && !self.strip_visible.is_empty() {
+            view.start.min(self.strip_visible.start)..view.end.max(self.strip_visible.end)
+        } else {
+            view
+        }
+    }
+
+    /// Lets go of decoded pages and tiles that are no longer drawn.
+    fn release_unheld(&mut self, cx: &mut Context<Self>) {
+        let held = self.held();
+        self.decoded.retain(|index, _| held.contains(index));
         let dropped: Vec<usize> = self
             .tiles
             .keys()
             .copied()
-            .filter(|i| !keep.contains(i))
+            .filter(|i| !held.contains(i))
             .collect();
         for index in dropped {
             if let Some(Tiles::Ready(image)) = self.tiles.remove(&index) {
@@ -681,7 +727,6 @@ impl ReaderView {
                 }
             }
         }
-        self.waiting.retain(|i| keep.contains(i));
     }
 
     /// The pages kept read: around the current view and what the strip
@@ -754,8 +799,15 @@ impl ReaderView {
             }
             ImageState::Ready(image) => {
                 self.waiting.remove(&index);
-                self.decoded.insert(index, image);
-                true
+                // Its size is known now: spreads and the strip lay out with
+                // it. Pages not drawn stay in the cache only.
+                self.record_size(index, pages::size_of(&image), cx);
+                if self.held().contains(&index) {
+                    self.decoded.insert(index, image);
+                    true
+                } else {
+                    false
+                }
             }
             ImageState::Failed(err) => {
                 self.waiting.remove(&index);
@@ -874,6 +926,7 @@ impl ReaderView {
     fn record_size(&mut self, index: usize, size: Extent, cx: &mut Context<Self>) {
         if self.sizes.insert(index, size) != Some(size) {
             self.clamp_scroll();
+            self.check_finished_later(cx);
             cx.notify();
         }
     }
@@ -983,8 +1036,12 @@ impl ReaderView {
         }
     }
 
-    /// The strip laid out on the current stage.
+    /// The strip laid out on the current stage; empty until the stage has
+    /// a size, so nothing is drawn or read from a layout of zeros.
     fn strip_layout(&self) -> Strip {
+        if self.stage.w <= 0.0 || self.stage.h <= 0.0 {
+            return Strip::default();
+        }
         let fit = self.strip_fit();
         Strip::new((0..self.count()).map(|i| page_box(fit, self.stage, 1, self.size_of(i)).h))
     }

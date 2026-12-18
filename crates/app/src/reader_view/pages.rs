@@ -127,6 +127,23 @@ pub fn size_of(image: &RenderImage) -> Extent {
     Extent::new(size.width.0 as f32, size.height.0 as f32)
 }
 
+/// Where tiles `heights` pixels tall start and end once scaled by `scale`,
+/// from 0 to the page's bottom: each edge on a whole device pixel
+/// (`device` per logical pixel), and each tile starting where the one
+/// above ends.
+#[must_use]
+pub fn tile_edges(heights: &[f32], scale: f32, device: f32) -> Vec<f32> {
+    let device = if device > 0.0 { device } else { 1.0 };
+    let mut edges = Vec::with_capacity(heights.len() + 1);
+    let mut y = 0.0;
+    edges.push(0.0);
+    for h in heights {
+        y += h;
+        edges.push((y * scale * device).round() / device);
+    }
+    edges
+}
+
 /// Cuts `image` into tiles at most `limit` pixels tall, top first. The
 /// pixels are copied as they are: the atlas format stays.
 #[must_use]
@@ -192,5 +209,20 @@ mod tests {
         let last = tiles[2].as_bytes(0).unwrap();
         assert_eq!(&last[3 * 4 + 4..3 * 4 + 8], &[9, 1, 0, 255]);
         assert_eq!(cut(&image, 10).len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn tile_edges_fall_on_whole_device_pixels() {
+        // 3 tiles of 333 px scaled by 0.37 at 1.5 device pixels per pixel.
+        let edges = tile_edges(&[333.0, 333.0, 334.0], 0.37, 1.5);
+        assert_eq!(edges.len(), 4);
+        assert_eq!(edges[0], 0.0);
+        for edge in &edges {
+            let device = edge * 1.5;
+            assert!((device - device.round()).abs() < 1e-3, "{edge}");
+        }
+        assert!(edges.windows(2).all(|w| w[0] < w[1]));
+        assert!((edges[3] - 370.0).abs() < 1.0);
     }
 }

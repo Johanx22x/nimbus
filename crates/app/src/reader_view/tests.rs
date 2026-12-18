@@ -900,3 +900,209 @@ fn the_fixture_draws_short_wide_pages() {
         assert!(cbz::page_png(5, w, h).len() > 8, "{w}×{h}");
     }
 }
+
+/// A book that remembers which pages were read.
+struct Counting {
+    inner: FakeBook,
+    reads: std::sync::Mutex<Vec<usize>>,
+}
+
+impl PageSource for Counting {
+    fn pages(&self) -> &[Page] {
+        self.inner.pages()
+    }
+
+    fn read_page(&self, index: usize) -> Result<Vec<u8>, ReaderError> {
+        self.reads.lock().unwrap().push(index);
+        self.inner.read_page(index)
+    }
+}
+
+#[gpui::test]
+fn opening_the_strip_reads_only_pages_near_the_start(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let source = Arc::new(Counting {
+        inner: FakeBook::sized(40, 32, 48),
+        reads: std::sync::Mutex::default(),
+    });
+    let book = Book {
+        source: source.clone(),
+        chapter: CHAPTER,
+        key: "counting".into(),
+        title: "A Fictional Work".into(),
+        chapter_label: "Chapter 1".into(),
+    };
+    let mut rig = open_book(cx, book, 10, Mode::Webtoon);
+    rig.draw();
+    let reads = source.reads.lock().unwrap().clone();
+    assert!(
+        reads.iter().all(|page| (9..=14).contains(page)),
+        "read {reads:?}"
+    );
+    assert_eq!(rig.page(), 10);
+}
+
+#[gpui::test]
+fn a_strip_that_fits_on_screen_finishes_without_input(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let rig = open(cx, FakeBook::sized(2, 480, 100), 0, Mode::Webtoon);
+    assert_eq!(rig.count(FINISHED), 1);
+    // A long strip opened at its start does not.
+    let rig = open(cx, FakeBook::sized(40, 32, 480), 0, Mode::Webtoon);
+    assert_eq!(rig.count(FINISHED), 0);
+}
+
+#[gpui::test]
+fn decoded_pages_beyond_the_view_stay_in_the_cache_budget(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(I18n::new("en"));
+        cx.set_global(Theme::shelf_dark("sans-serif".into()));
+    });
+    // Each 1024×1024 page weighs 4 MiB decoded, over the whole budget.
+    let budget = 3 * 1024 * 1024;
+    let images = cx.new(|_| ImageCache::new(budget));
+    let cache = images.clone();
+    let book = book(FakeBook::sized(20, 1024, 1024));
+    let (host, cx) = cx.add_window_view(move |_, cx| {
+        let reader = cx.new(|cx| ReaderView::new(book, 5, Mode::Spread, cache, cx));
+        Host { reader }
+    });
+    for _ in 0..6 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    let reader = host.read_with(cx, |host, _| host.reader.clone());
+    let (held, visible, tiles) = reader.read_with(cx, |r, _| {
+        (
+            r.decoded.keys().copied().collect::<Vec<_>>(),
+            r.visible(),
+            r.tiles.len(),
+        )
+    });
+    assert!(
+        held.iter().all(|i| visible.contains(i)),
+        "{held:?} beyond {visible:?}"
+    );
+    assert!(held.len() <= visible.len());
+    assert_eq!(tiles, 0);
+    // What the reader holds is what the cache holds for the view: the
+    // cache's two oversized slots, nothing more.
+    let page = 1024 * 1024 * 4;
+    let used = images.read_with(cx, |c, _| c.used_bytes());
+    assert!(used <= budget.max(2 * page), "cache over: {used}");
+    let reader_bytes: usize = reader.read_with(cx, |r, _| {
+        r.decoded
+            .values()
+            .map(|i| crate::images::decode::weight(i))
+            .sum()
+    });
+    assert!(reader_bytes <= visible.len() * page);
+}
+
+#[gpui::test]
+fn the_strip_lets_go_of_pages_scrolled_past(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, FakeBook::sized(200, 32, 48), 0, Mode::Webtoon);
+    rig.keys("end");
+    rig.draw();
+    let (held, visible) = rig.reader.read_with(rig.cx, |r, _| {
+        (r.decoded.keys().copied().collect::<Vec<_>>(), r.held())
+    });
+    assert!(held.contains(&199), "the last page is not held: {held:?}");
+    assert!(
+        held.iter().all(|i| visible.contains(i)),
+        "{held:?} beyond {visible:?}"
+    );
+    assert_eq!(rig.page(), 199);
+    assert_eq!(rig.count(FINISHED), 1);
+    rig.keys("home");
+    assert_eq!(rig.page(), 0);
+}
+
+#[gpui::test]
+fn tiles_meet_without_a_seam(cx: &mut TestAppContext) {
+    // 32×300 pages at the window's width, cut at 70 px: five tiles with
+    // fractional heights before rounding.
+    let mut rig = open(cx, FakeBook::sized(2, 32, 300), 0, Mode::Single);
+    rig.update(|r, cx| {
+        r.set_texture_limit(70);
+        r.set_fit(Fit::Height, cx);
+    });
+    rig.state(0);
+    assert!(rig.state(0).is_ready());
+    rig.draw();
+    let tiles: Vec<_> = (0..5)
+        .map(|k| {
+            let name: &'static str = [
+                "reader-tile-0-0",
+                "reader-tile-0-1",
+                "reader-tile-0-2",
+                "reader-tile-0-3",
+                "reader-tile-0-4",
+            ][k];
+            rig.cx
+                .debug_bounds(name)
+                .unwrap_or_else(|| panic!("{name} not drawn"))
+        })
+        .collect();
+    let scale = rig.cx.update(|window, _| window.scale_factor());
+    for pair in tiles.windows(2) {
+        assert_eq!(pair[0].bottom(), pair[1].top(), "a seam between tiles");
+    }
+    for tile in &tiles {
+        let top = tile.top().as_f32() * scale;
+        let page_top = tiles[0].top().as_f32() * scale;
+        assert!(((top - page_top) - (top - page_top).round()).abs() < 1e-3);
+    }
+}
+
+#[gpui::test]
+fn a_page_exactly_at_the_limit_is_one_tile(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::sized(2, 10, 100), 0, Mode::Single);
+    rig.update(|r, _| r.set_texture_limit(100));
+    rig.state(0);
+    let PageState::Ready(image) = rig.state(0) else {
+        panic!("not ready");
+    };
+    assert_eq!(image.tiles.len(), 1);
+    rig.update(|r, cx| {
+        r.set_texture_limit(99);
+        r.retry(0, cx);
+    });
+    rig.state(0);
+    let PageState::Ready(image) = rig.state(0) else {
+        panic!("not ready");
+    };
+    let heights: Vec<_> = image.tiles.iter().map(|t| t.size(0).height.0).collect();
+    assert_eq!(heights, [99, 1]);
+}
+
+#[gpui::test]
+fn dropping_the_reader_while_a_page_is_cut_is_safe(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::sized(2, 10, 1000), 0, Mode::Single);
+    rig.update(|r, _| r.set_texture_limit(10));
+    let reader = rig.reader.clone();
+    rig.cx.update(|_, cx| {
+        reader.update(cx, |r, cx| {
+            r.page_state(0, cx);
+        });
+    });
+    drop(reader);
+    rig.draw();
+}
+
+#[gpui::test]
+fn a_wide_page_found_late_repairs_the_spreads(cx: &mut TestAppContext) {
+    let mut source = FakeBook::new(9);
+    source.data[1] = Some(cbz::page_png(1, 96, 48));
+    let mut rig = open(cx, source, 3, Mode::Spread);
+    // Page 1 loads as the previous view and turns out wide: 2 and 3 pair.
+    let visible = rig.reader.read_with(rig.cx, |r, _| r.visible());
+    assert_eq!(visible, 2..4);
+    rig.keys("pageup");
+    assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.visible()), 1..2);
+    rig.keys("pagedown pagedown");
+    assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.visible()), 4..6);
+}

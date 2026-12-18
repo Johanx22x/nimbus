@@ -41,6 +41,7 @@ impl Render for ReaderView {
         }
         let viewport = window.viewport_size();
         self.window_width = viewport.width.as_f32();
+        self.device_scale = window.scale_factor();
         let body = match self.presentation {
             Presentation::Full => self.render_full(window, cx),
             Presentation::Docked => self.render_docked(cx),
@@ -115,11 +116,12 @@ fn measure(
 
 /// Records the stage size.
 fn measure_stage(view: Entity<ReaderView>) -> impl IntoElement {
-    measure(view, |this, _, size, _| {
+    measure(view, |this, _, size, cx| {
         let changed = this.stage != size;
         this.stage = size;
         if changed {
             this.clamp_scroll();
+            this.check_finished(cx);
         }
         changed
     })
@@ -216,6 +218,7 @@ impl ReaderView {
         state: PageState,
         size: Extent,
         compact: bool,
+        device: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx).clone();
@@ -226,9 +229,8 @@ impl ReaderView {
             .h(px(size.h));
         match state {
             PageState::Ready(image) => frame
-                .flex()
-                .flex_col()
-                .children(tiles(image, size))
+                .relative()
+                .children(tiles(index, image, size, device))
                 .into_any_element(),
             PageState::Loading => frame
                 .bg(theme.colors.placeholder)
@@ -316,11 +318,12 @@ impl ReaderView {
     ) -> AnyElement {
         let view = self.visible();
         let states: Vec<_> = view.clone().map(|i| (i, self.drawn(i, cx))).collect();
+        let device = self.device_scale;
         let mut pages: Vec<AnyElement> = states
             .into_iter()
             .map(|(i, state)| {
                 let size = boxes(self, view.len(), self.size_of(i));
-                Self::page_element(i, state, size, compact, cx)
+                Self::page_element(i, state, size, compact, device, cx)
             })
             .collect();
         if self.rtl() {
@@ -368,9 +371,11 @@ impl ReaderView {
         {
             self.stats.1 = visible.len();
         }
+        self.release_unheld(cx);
         let fit = self.strip_fit();
         let stage = self.stage;
         let pan = self.pan_x;
+        let device = self.device_scale;
         let mut pages = Vec::with_capacity(visible.len());
         for i in visible {
             let page = self.drawn(i, cx);
@@ -385,7 +390,7 @@ impl ReaderView {
                     .absolute()
                     .top(px(strip.top(i) - shown))
                     .left(px(left))
-                    .child(Self::page_element(i, page, size, false, cx)),
+                    .child(Self::page_element(i, page, size, false, device, cx)),
             );
         }
         div()
@@ -913,22 +918,34 @@ impl ReaderView {
     }
 }
 
-/// The tiles of `image` stacked to fill `size`.
-fn tiles(image: PageImage, size: Extent) -> Vec<AnyElement> {
+/// The tiles of page `index` stacked to fill `size`, their edges on whole
+/// device pixels so that no seam shows between them.
+fn tiles(index: usize, image: PageImage, size: Extent, device: f32) -> Vec<AnyElement> {
     let scale = if image.size.h > 0.0 {
         size.h / image.size.h
     } else {
         0.0
     };
+    let heights: Vec<f32> = image
+        .tiles
+        .iter()
+        .map(|tile| super::pages::size_of(tile).h)
+        .collect();
+    let edges = super::pages::tile_edges(&heights, scale, device);
     image
         .tiles
         .into_iter()
-        .map(|tile| {
-            let h = super::pages::size_of(&tile).h * scale;
-            img(ImageSource::Render(tile))
+        .enumerate()
+        .map(|(k, tile)| {
+            let (top, bottom) = (edges[k], edges[k + 1]);
+            div()
+                .absolute()
+                .left_0()
+                .top(px(top))
                 .w(px(size.w))
-                .h(px(h))
-                .flex_none()
+                .h(px(bottom - top))
+                .debug_selector(move || format!("reader-tile-{index}-{k}"))
+                .child(img(ImageSource::Render(tile)).size_full())
                 .into_any_element()
         })
         .collect()

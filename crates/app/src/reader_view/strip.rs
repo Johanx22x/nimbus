@@ -30,10 +30,17 @@ impl Anchor {
 }
 
 /// Page tops laid out one under another.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Strip {
     /// `tops[i]` is the top of page `i`; one more entry ends the last page.
     tops: Vec<f32>,
+}
+
+impl Default for Strip {
+    /// A strip without pages.
+    fn default() -> Self {
+        Self { tops: vec![0.0] }
+    }
 }
 
 impl Strip {
@@ -103,12 +110,17 @@ impl Strip {
         if self.is_empty() {
             return Anchor::default();
         }
-        // The last page whose top is at or above the offset.
-        let page = self
-            .tops
-            .partition_point(|top| *top <= offset)
-            .saturating_sub(1)
-            .min(self.len() - 1);
+        // The first page that ends below the offset, so that of pages
+        // sharing a top (empty ones) the first wins. Past the end: the last
+        // page, or the first when every page is empty.
+        let ends_below = self.tops[1..].partition_point(|bottom| *bottom <= offset);
+        let page = if ends_below < self.len() {
+            ends_below
+        } else if self.total() > 0.0 {
+            self.len() - 1
+        } else {
+            0
+        };
         let height = self.height(page);
         let fraction = if height > 0.0 {
             ((offset - self.top(page)) / height).clamp(0.0, 1.0)
@@ -175,6 +187,21 @@ mod tests {
         let after = Strip::new((0..40).map(|i| if i < 30 { 900.0 } else { 100.0 }));
         let offset = after.offset_of(anchor, 500.0);
         assert_eq!(after.anchor_at(offset), anchor);
+    }
+
+    #[test]
+    fn tied_tops_resolve_to_the_first_page() {
+        // Before layout every page is empty: the strip is at page 0, not
+        // at the last of the pages that all start at 0.
+        let empty = Strip::new([0.0; 40]);
+        assert_eq!(empty.anchor_at(0.0), Anchor::top_of(0));
+        assert_eq!(empty.visible(0.0, 0.0), 0..1);
+        // An empty page before a real one gives way to it.
+        let strip = Strip::new([0.0, 100.0, 100.0]);
+        assert_eq!(strip.anchor_at(0.0), Anchor::top_of(1));
+        assert_eq!(strip.anchor_at(250.0).page, 2);
+        assert_eq!(strip.anchor_at(100.0), Anchor::top_of(2));
+        assert!(Strip::default().is_empty());
     }
 
     #[test]
