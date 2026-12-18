@@ -205,11 +205,23 @@ impl LibraryView {
     pub fn back_label(&self, cx: &gpui::App) -> SharedString {
         let list = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
-            ListSel::Custom(name) => tracker::text::list_label(&name).into(),
+            ListSel::Custom(name) => self.custom_label(&name, cx),
         };
         let mut args = FluentArgs::new();
         args.set("list", list.to_string());
         cx.t_args("back-to-library-list", &args)
+    }
+
+    /// The custom list `name` of this tab, as the sidebar shows it.
+    fn custom_label(&self, name: &str, cx: &gpui::App) -> SharedString {
+        let kind = convert::tab_kind(self.tab);
+        let s = self.services.read(cx);
+        let names = s
+            .remote()
+            .custom_lists
+            .get(&kind)
+            .map_or(&[][..], Vec::as_slice);
+        super::lists::list_label_in(names, name, cx)
     }
 
     fn list_row(
@@ -298,15 +310,17 @@ impl LibraryView {
             .get(&kind)
             .cloned()
             .unwrap_or_default();
+        let labels = super::lists::list_labels(&names, cx);
         let custom_rows: Vec<_> = names
             .iter()
+            .zip(labels)
             .enumerate()
-            .map(|(i, name)| {
+            .map(|(i, (name, label))| {
                 let sel = ListSel::Custom(name.clone());
                 let n = library::count(&self.items, &sel);
                 self.list_row(
                     format!("list-custom-{i}").into(),
-                    tracker::text::list_label(name).into(),
+                    label,
                     n,
                     sel,
                     Some(swatch(i)),
@@ -387,7 +401,7 @@ impl Render for LibraryView {
 
         let list_name = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
-            ListSel::Custom(n) => tracker::text::list_label(&n).into(),
+            ListSel::Custom(n) => self.custom_label(&n, cx),
         };
         let mut args = FluentArgs::new();
         args.set("count", count);
@@ -684,6 +698,37 @@ pub(crate) mod tests {
             // The list is still found by its name as the tracker has it.
             assert_eq!(v.visible().len(), 1);
             assert_eq!(v.back_label(cx), "Library · Weekend reads");
+        });
+    }
+
+    #[gpui::test]
+    fn the_sidebar_tells_apart_lists_that_look_the_same(cx: &mut TestAppContext) {
+        init(cx);
+        let names: Vec<String> = ["Weekend reads", "Weekend\u{200b} reads", "\u{3164}"]
+            .map(str::to_owned)
+            .into();
+        let mut snap = remote();
+        snap.entries[2].custom_lists = vec![names[1].clone()];
+        snap.custom_lists = [(RKind::Manga, names.clone())].into();
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Manga, ListSel::Custom(names[1].clone()), cx);
+        });
+        view.read_with(cx, |v, cx| {
+            // The raw name still finds the list's works.
+            assert_eq!(v.visible().len(), 1);
+            assert_eq!(v.back_label(cx), "Library · Weekend reads (2)");
+        });
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Manga, ListSel::Custom(names[2].clone()), cx);
+        });
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.visible().len(), 0);
+            assert_eq!(v.back_label(cx), "Library · Untitled list");
         });
     }
 

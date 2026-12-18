@@ -457,6 +457,7 @@ impl WorkView {
             )
             .children(item.custom_lists.iter().map(|name| {
                 let ix = available.iter().position(|n| n == name).unwrap_or(0);
+                let label = super::lists::list_label_in(&available, name, cx);
                 div()
                     .h(px(32.0))
                     .px(px(11.0))
@@ -467,7 +468,7 @@ impl WorkView {
                     .bg(c.surface_raised)
                     .text_size(theme.text.small)
                     .child(div().size(px(9.0)).rounded(px(3.0)).bg(swatch(ix)))
-                    .child(tracker::text::list_label(name))
+                    .child(label)
             }))
             .when_some(add, |d, request| {
                 d.child(

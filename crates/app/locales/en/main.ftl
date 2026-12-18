@@ -122,6 +122,7 @@ list-confirm = Confirm
 list-applying = Sending…
 list-pick-note = Pick a list
 list-pick-none = This work is already in all your lists.
+list-untitled = Untitled list
 list-error-signed-out = Sign in to change your lists.
 list-error-expired = Your sign-in has expired. Sign in again to change your lists.
 list-error-offline = Your tracker cannot be reached. Try again later.

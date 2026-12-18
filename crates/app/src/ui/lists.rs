@@ -118,6 +118,38 @@ pub fn error_text(e: &ListError, cx: &gpui::App) -> SharedString {
     cx.t(id)
 }
 
+/// How custom list names are shown, in order: cleaned of hidden
+/// characters, a placeholder for a name that shows nothing, and " (2)",
+/// " (3)" and so on for a label already shown. Only for display: the
+/// names as read are what goes back to the tracker.
+pub fn list_labels(names: &[String], cx: &gpui::App) -> Vec<SharedString> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    names
+        .iter()
+        .map(|name| {
+            let mut label = tracker::text::list_label(name);
+            if tracker::text::looks_blank(&label) {
+                label = cx.t("list-untitled").to_string();
+            }
+            let n = seen.entry(label.clone()).or_insert(0);
+            *n += 1;
+            if *n > 1 {
+                label = format!("{label} ({n})");
+            }
+            label.into()
+        })
+        .collect()
+}
+
+/// The label of `name` among `names`, as [`list_labels`] shows it; for a
+/// name not among them, its label alone.
+pub fn list_label_in(names: &[String], name: &str, cx: &gpui::App) -> SharedString {
+    match names.iter().position(|n| n == name) {
+        Some(ix) => list_labels(names, cx).swap_remove(ix),
+        None => list_labels(&[name.to_owned()], cx).swap_remove(0),
+    }
+}
+
 impl ListDialog {
     /// A dialog for `request`.
     pub fn new(
@@ -309,10 +341,12 @@ impl ListDialog {
                 else {
                     return div().into_any_element();
                 };
+                let labels = list_labels(available, cx);
                 let free: Vec<_> = available
                     .iter()
-                    .filter(|n| !current.contains(n))
-                    .cloned()
+                    .zip(labels)
+                    .filter(|(n, _)| !current.contains(n))
+                    .map(|(n, l)| (n.clone(), l))
                     .collect();
                 if free.is_empty() {
                     return note(cx.t("list-pick-none")).into_any_element();
@@ -322,8 +356,7 @@ impl ListDialog {
                     .flex_col()
                     .gap(px(2.0))
                     .child(note(cx.t("list-pick-note")))
-                    .children(free.into_iter().enumerate().map(|(i, name)| {
-                        let label = tracker::text::list_label(&name);
+                    .children(free.into_iter().enumerate().map(|(i, (name, label))| {
                         div()
                             .id(("pick", i))
                             .min_h(px(40.0))
@@ -582,5 +615,39 @@ mod tests {
             &scroll,
             gpui::point(px(230.0), px(300.0)),
         );
+    }
+
+    #[gpui::test]
+    fn blank_and_repeated_list_names_are_told_apart(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let names: Vec<String> = [
+            "Shelf",
+            "\u{202e}Shelf",
+            "\u{3164}",
+            "\u{2800}\u{200b}",
+            "Sh\u{200b}elf",
+            "Other",
+        ]
+        .map(str::to_owned)
+        .into();
+        let labels = cx.update(|cx| list_labels(&names, cx));
+        assert_eq!(
+            labels,
+            [
+                "Shelf",
+                "Shelf (2)",
+                "Untitled list",
+                "Untitled list (2)",
+                "Shelf (3)",
+                "Other"
+            ]
+        );
+        let one = cx.update(|cx| list_label_in(&names, "\u{3164}", cx));
+        assert_eq!(one, "Untitled list");
+        let missing = cx.update(|cx| list_label_in(&names, "\u{202e}New", cx));
+        assert_eq!(missing, "New");
+        cx.update(|cx| cx.set_global(crate::i18n::I18n::new("es")));
+        let es = cx.update(|cx| list_labels(&names[2..3], cx));
+        assert_eq!(es, ["Lista sin título"]);
     }
 }
