@@ -20,7 +20,10 @@
 //!    links, so the library shows the tracker's state offline too.
 //!
 //! Errors never lose a change: an outbox row is only removed once the
-//! tracker has it.
+//! tracker has it. The one exception is an add to the lists of a work
+//! known only on the tracker ([`Engine::queue_add`]): one the tracker
+//! refuses is taken back at once, and the screens are told, rather than
+//! left in the lists to fail again.
 //!
 //! The links and the outbox belong to one account (ADR 0007). A session
 //! for another account than the one that owns them resets the links and
@@ -37,7 +40,7 @@ use std::{
 use domain::{
     ids::{ChapterId, WorkId},
     library,
-    outbox::ProgressUpdate,
+    outbox::{OutboxTarget, ProgressUpdate},
     progress::ChapterProgress,
     time::Timestamp,
     tracker::{AccountId, Claim, TrackerKey, TrackerLink, TrackerOwner},
@@ -103,6 +106,8 @@ pub struct Report {
     pub retry_in: Option<Duration>,
     /// Whether its calls reached the tracker, for the one offline signal.
     pub reach: Reach,
+    /// Adds the tracker refused, now off the lists.
+    pub refused_adds: Vec<AddRefused>,
 }
 
 /// Why a list edit did not happen.
@@ -248,6 +253,80 @@ pub struct Engine {
     ended: Option<Ended>,
     /// Who is signed in, for the progress writes off this thread.
     signed: SignedInAccount,
+    /// Works added to the lists whose add is still queued, as the lists
+    /// show them until the tracker has them: every snapshot sent carries
+    /// them ([`Engine::shown`]). They go when the add is sent or refused,
+    /// and with the session.
+    adds: BTreeMap<WorkKey, ListEntry>,
+}
+
+/// A work to add to the user's lists, as its page or card knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListAdd {
+    /// The work: id, kind, titles, counts and the adult flag.
+    pub media: tracker::Media,
+    /// The status to add it with.
+    pub status: tracker::ListStatus,
+    /// Its cover, for the lists to show until the tracker sends its own.
+    pub cover: Option<tracker::ImageUrl>,
+    /// Its banner, likewise.
+    pub banner: Option<tracker::ImageUrl>,
+    /// The account whose lists the user was looking at: the add goes to
+    /// that account only.
+    pub owner: UserId,
+}
+
+impl ListAdd {
+    /// The work's key.
+    #[must_use]
+    pub fn key(&self) -> WorkKey {
+        WorkKey {
+            kind: self.media.kind,
+            id: self.media.id,
+        }
+    }
+
+    /// The entry the lists show while the add waits: the status, no
+    /// progress, no score, no own lists.
+    #[must_use]
+    pub fn entry(&self) -> ListEntry {
+        ListEntry {
+            entry_id: None,
+            media: self.media.clone(),
+            status: self.status,
+            progress: Progress::default(),
+            score: None,
+            updated_at: None,
+            custom_lists: Vec::new(),
+            hidden_from_status_lists: false,
+            details: tracker::EntryDetails::default(),
+            cover: self.cover.clone(),
+            banner: self.banner.clone(),
+        }
+    }
+}
+
+/// Why an add was not queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddError {
+    /// Nobody is signed in, or a sign-in is under way.
+    SignedOut,
+    /// The account signed in is not the one whose lists were shown.
+    WrongAccount,
+    /// The work is adult, or not known not to be, and the account does
+    /// not show adult works.
+    Hidden,
+    /// The database could not queue it.
+    Store,
+}
+
+/// An add the tracker refused: it was taken off the lists again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddRefused {
+    /// The work.
+    pub key: WorkKey,
+    /// The tracker's error, for the logs.
+    pub error: String,
 }
 
 /// How a sign-in was kept.
@@ -422,6 +501,7 @@ impl Engine {
                 }
                 signed
             },
+            adds: BTreeMap::new(),
         }
     }
 
@@ -447,6 +527,8 @@ impl Engine {
         // too, in defence, so nothing built from it later (a list edit's
         // answer) can bring the old account's lists back.
         self.remote = RemoteSnapshot::default();
+        // The adds were that account's; its own queue keeps them.
+        self.adds.clear();
         let ended = Ended {
             account_gone,
             adult,
@@ -949,10 +1031,17 @@ impl Engine {
         let changes: Vec<OutboxChange> = outbox
             .iter()
             .filter_map(|o| {
-                let wk = by_work.get(&o.work)?;
+                let wk = match &o.target {
+                    OutboxTarget::Work(w) => *by_work.get(w)?,
+                    OutboxTarget::Remote { kind, id } => WorkKey {
+                        kind: convert::to_remote_kind(*kind),
+                        id: convert::to_remote_id(id)?,
+                    },
+                };
                 Some(OutboxChange {
                     outbox_id: u64::try_from(o.id.raw()).ok()?,
-                    key: *wk,
+                    key: wk,
+                    adds: o.adds,
                     progress: Progress {
                         count: o.update.chapters,
                         volumes: o.update.volumes.unwrap_or(0),
@@ -961,6 +1050,12 @@ impl Engine {
                     changed_at: convert::to_system_time(o.enqueued_at),
                 })
             })
+            .collect();
+        // The adds of this batch, by row, to take back when refused.
+        let add_rows: BTreeMap<u64, WorkKey> = changes
+            .iter()
+            .filter(|c| c.adds)
+            .map(|c| (c.outbox_id, c.key))
             .collect();
 
         let plan = plan_sync::plan(
@@ -987,6 +1082,7 @@ impl Engine {
         // stops the batch, and those rows wait without counting a try.
         let mut stopped_by = None;
         let mut refusal = None;
+        let mut refused_adds = Vec::new();
         let sendable = plan
             .push
             .iter()
@@ -1013,7 +1109,20 @@ impl Engine {
                 Some(e) => {
                     tracing::info!("the tracker refused a change: {e}");
                     for id in &sent.remaining {
-                        store.outbox_fail(outbox_id(id), &e.to_string())?;
+                        // An add is not tried again: it comes off the
+                        // lists at once, and the user is told.
+                        if let Some(wk) = add_rows.get(id) {
+                            store.outbox_ack(outbox_id(id))?;
+                            self.adds.remove(wk);
+                            if !refused_adds.iter().any(|r: &AddRefused| r.key == *wk) {
+                                refused_adds.push(AddRefused {
+                                    key: *wk,
+                                    error: e.to_string(),
+                                });
+                            }
+                        } else {
+                            store.outbox_fail(outbox_id(id), &e.to_string())?;
+                        }
                     }
                     refusal = Some(e);
                 }
@@ -1045,6 +1154,7 @@ impl Engine {
         }
 
         self.remote = remote;
+        self.prune_adds()?;
         let reach = stopped_by.as_ref().map_or(Reach::Answered, Reach::of_error);
         let (error, retry_in) = match stopped_by {
             Some(e) => {
@@ -1063,10 +1173,11 @@ impl Engine {
         };
         Ok(Report {
             status: self.status(error),
-            remote: Some(Arc::new(self.remote.clone())),
+            remote: Some(Arc::new(self.shown())),
             links_changed,
             retry_in,
             reach,
+            refused_adds,
         })
     }
 
@@ -1179,7 +1290,99 @@ impl Engine {
             (_, Applied::Entry(entry)) => self.remote.upsert(*entry),
             _ => {}
         }
-        Ok(Arc::new(self.remote.clone()))
+        Ok(Arc::new(self.shown()))
+    }
+
+    /// The lists as the screens show them: the tracker's, with the works
+    /// whose add is still queued.
+    #[must_use]
+    pub fn shown(&self) -> RemoteSnapshot {
+        let mut snap = self.remote.clone();
+        for (key, entry) in &self.adds {
+            let listed = snap
+                .entries
+                .iter()
+                .any(|e| e.media.kind == key.kind && e.media.id == key.id);
+            if !listed {
+                snap.entries.push(entry.clone());
+            }
+        }
+        snap
+    }
+
+    /// Forgets the shown adds whose queued add is gone: sent, settled or
+    /// taken back.
+    fn prune_adds(&mut self) -> storage::Result<()> {
+        if self.adds.is_empty() {
+            return Ok(());
+        }
+        let queued: BTreeSet<WorkKey> = self
+            .store
+            .outbox_dequeue(&self.key, usize::MAX >> 1)?
+            .into_iter()
+            .filter(|o| o.adds)
+            .filter_map(|o| match o.target {
+                OutboxTarget::Remote { kind, id } => Some(WorkKey {
+                    kind: convert::to_remote_kind(kind),
+                    id: convert::to_remote_id(&id)?,
+                }),
+                OutboxTarget::Work(_) => None,
+            })
+            .collect();
+        self.adds.retain(|k, _| queued.contains(k));
+        Ok(())
+    }
+
+    /// Queues adding `add` to the lists of the account signed in, and
+    /// shows it there at once. The add is the account's (ADR 0007): it is
+    /// queued only when that account is the one whose lists were shown,
+    /// and sent only while it owns the sync state. Returns the lists as
+    /// they show now.
+    ///
+    /// # Errors
+    ///
+    /// [`AddError`].
+    pub fn queue_add(
+        &mut self,
+        add: &ListAdd,
+        now: SystemTime,
+    ) -> Result<Arc<RemoteSnapshot>, AddError> {
+        // The page only offers it for works the account may see; checked
+        // again here, so no other path adds a hidden work.
+        if add.media.is_adult != Some(false) && self.adult != Some(true) {
+            return Err(AddError::Hidden);
+        }
+        let owner = self.store.tracker_owner(&self.key).map_err(|e| {
+            tracing::warn!("cannot read whose sync state this is: {e}");
+            AddError::Store
+        })?;
+        let account = match self.signed.get() {
+            Signed::Account(a) => a,
+            Signed::OnRecord => owner
+                .as_ref()
+                .map(|o| o.account.clone())
+                .ok_or(AddError::SignedOut)?,
+            Signed::Nobody | Signed::SigningIn => return Err(AddError::SignedOut),
+        };
+        if account != account_id(add.owner) || owner.map(|o| o.account) != Some(account.clone()) {
+            return Err(AddError::WrongAccount);
+        }
+        let key = add.key();
+        self.store
+            .outbox_enqueue_add(
+                &self.key,
+                &account,
+                convert::to_local_kind(key.kind),
+                &convert::to_domain_remote(key.id),
+                convert::to_domain_status(add.status),
+                Timestamp::from_system_time(now),
+            )
+            .map_err(|e| {
+                tracing::warn!("cannot queue the add: {e}");
+                AddError::Store
+            })?;
+        self.adds.insert(key, add.entry());
+        Ok(Arc::new(self.shown()))
     }
 
     fn list_failed(&mut self, e: Error) -> ListError {

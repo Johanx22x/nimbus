@@ -1548,3 +1548,233 @@ fn a_sign_out_whose_note_cannot_be_written_still_closes_the_session() {
     assert_eq!(e.signed_in_account().get(), Signed::Nobody);
     assert!(!session_open(&f, &e));
 }
+
+/// An add of the fixture's anime 40, which no list holds, for `owner`.
+pub(crate) fn add_of(owner: UserId, status: ListStatus) -> ListAdd {
+    ListAdd {
+        media: fake::entry(MediaKind::Anime, 40, "Paper Harbour", status, 0).media,
+        status,
+        cover: None,
+        banner: None,
+        owner,
+    }
+}
+
+fn shown_status(snap: &RemoteSnapshot, id: u64) -> Option<ListStatus> {
+    snap.entries
+        .iter()
+        .find(|e| e.media.kind == MediaKind::Anime && e.media.id == RemoteId(id))
+        .map(|e| e.status)
+}
+
+fn add_rows(f: &Fixture, e: &Engine) -> Vec<domain::outbox::OutboxEntry> {
+    f.store
+        .outbox_dequeue(e.key(), 10)
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.adds)
+        .collect()
+}
+
+#[test]
+fn an_add_queues_one_planning_change_for_the_account_and_shows_at_once() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    let writes = f.fake.writes().len();
+
+    let snap = e
+        .queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    assert_eq!(shown_status(&snap, 40), Some(ListStatus::Planning));
+    // Asked again, as a double click does: still one change.
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    let rows = add_rows(&f, &e);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].target,
+        OutboxTarget::Remote {
+            kind: domain::library::MediaKind::Anime,
+            id: domain::tracker::RemoteId::new("40").unwrap(),
+        }
+    );
+    assert_eq!(
+        rows[0].update.status,
+        Some(domain::tracker::ListStatus::Planning)
+    );
+    assert_eq!(f.store.outbox_held(e.key()).unwrap(), 0);
+    assert_eq!(e.current_status().pending, 1);
+    assert_eq!(
+        f.fake.writes().len(),
+        writes,
+        "nothing is sent before a pass"
+    );
+
+    let report = e.cycle(now());
+    let snap = report.remote.unwrap();
+    assert_eq!(shown_status(&snap, 40), Some(ListStatus::Planning));
+    let entry = snap
+        .entries
+        .iter()
+        .find(|x| x.media.id == RemoteId(40))
+        .unwrap();
+    assert!(entry.entry_id.is_some(), "the tracker's own entry now");
+    assert_eq!(
+        f.fake.writes()[writes..],
+        [FakeWrite::UpdateEntry(EntryUpdate {
+            entry: None,
+            kind: MediaKind::Anime,
+            media: RemoteId(40),
+            status: Some(ListStatus::Planning),
+            progress: Some(Progress::default()),
+        })]
+    );
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(report.refused_adds.len(), 0);
+}
+
+#[test]
+fn an_add_offline_waits_in_the_outbox_and_is_sent_when_the_tracker_answers() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    f.fake.set_offline(true);
+    let snap = e
+        .queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    assert_eq!(shown_status(&snap, 40), Some(ListStatus::Planning));
+    let report = e.cycle(now());
+    assert!(report.retry_in.is_some(), "tried again later");
+    assert_eq!(add_rows(&f, &e).len(), 1);
+    assert_eq!(
+        add_rows(&f, &e)[0].attempts,
+        0,
+        "a failure that passes is no try"
+    );
+    assert_eq!(
+        shown_status(&e.shown(), 40),
+        Some(ListStatus::Planning),
+        "still shown"
+    );
+
+    // The lists come but the write does not: still queued and shown.
+    f.fake.set_offline(false);
+    f.fake
+        .refuse_updates(RemoteId(40), Error::Transport("connection reset".into()));
+    let report = e.cycle(now());
+    assert!(report.retry_in.is_some());
+    assert_eq!(
+        shown_status(&report.remote.unwrap(), 40),
+        Some(ListStatus::Planning)
+    );
+    assert_eq!(add_rows(&f, &e).len(), 1);
+
+    f.fake.clear_refusals();
+    let report = e.cycle(now());
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(
+        f.fake
+            .entries(MediaKind::Anime)
+            .iter()
+            .find(|x| x.media.id == RemoteId(40))
+            .map(|x| x.status),
+        Some(ListStatus::Planning)
+    );
+    assert_eq!(report.refused_adds.len(), 0);
+}
+
+#[test]
+fn an_add_the_tracker_refuses_comes_off_the_lists_and_is_not_tried_again() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    f.fake.refuse_updates(
+        RemoteId(40),
+        Error::Server {
+            status: 400,
+            message: "refused".into(),
+        },
+    );
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    let report = e.cycle(now());
+    assert_eq!(report.refused_adds.len(), 1);
+    assert_eq!(
+        report.refused_adds[0].key,
+        WorkKey {
+            kind: MediaKind::Anime,
+            id: RemoteId(40)
+        }
+    );
+    assert_eq!(shown_status(&report.remote.unwrap(), 40), None);
+    assert_eq!(add_rows(&f, &e).len(), 0, "taken back, not kept");
+    assert_eq!(e.current_status().refused, 0);
+    // The other lists are untouched.
+    assert_eq!(shown_status(&e.shown(), 12), Some(ListStatus::Current));
+}
+
+#[test]
+fn an_add_never_changes_an_entry_the_tracker_already_has() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    let writes = f.fake.writes().len();
+    // Kite Season is being watched: adding it to Planning leaves it so.
+    let mut add = add_of(OWNER, ListStatus::Planning);
+    add.media.id = RemoteId(12);
+    let snap = e.queue_add(&add, now()).unwrap();
+    assert_eq!(shown_status(&snap, 12), Some(ListStatus::Current));
+    e.cycle(now());
+    assert_eq!(f.fake.writes().len(), writes);
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(shown_status(&e.shown(), 12), Some(ListStatus::Current));
+}
+
+#[test]
+fn an_add_needs_the_account_whose_lists_were_shown() {
+    let f = fixture();
+    // Signed out.
+    let mut e = engine(&f, false);
+    e.cycle(now());
+    assert_eq!(
+        e.queue_add(&add_of(OWNER, ListStatus::Planning), now()),
+        Err(AddError::SignedOut)
+    );
+    // Signed in as someone else than the lists shown.
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    assert_eq!(
+        e.queue_add(&add_of(UserId(99), ListStatus::Planning), now()),
+        Err(AddError::WrongAccount)
+    );
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(shown_status(&e.shown(), 40), None);
+}
+
+#[test]
+fn an_add_of_a_work_not_known_to_be_safe_is_refused_without_adult_works() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let mut add = add_of(OWNER, ListStatus::Planning);
+    for adult in [None, Some(true)] {
+        add.media.is_adult = adult;
+        assert_eq!(e.queue_add(&add, now()), Err(AddError::Hidden));
+    }
+    assert_eq!(add_rows(&f, &e).len(), 0);
+}
+
+#[test]
+fn a_session_that_ends_takes_its_shown_adds_and_keeps_their_changes() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    f.fake.set_offline(true);
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    e.sign_out();
+    assert_eq!(shown_status(&e.shown(), 40), None);
+    // Kept for the account, which gets it when it signs in again.
+    assert_eq!(f.store.outbox_dequeue(e.key(), 10).unwrap().len(), 1);
+}

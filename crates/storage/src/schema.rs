@@ -146,7 +146,52 @@ ALTER TABLE chapter_progress ADD COLUMN completed_at INTEGER;
 UPDATE chapter_progress SET completed_at = updated_at WHERE completed = 1;
 ";
 
-const LIST: &[M<'static>] = &[M::up(V1).foreign_key_check(), M::up(V2), M::up(V3)];
+/// Version 4: changes for works known only on the tracker, such as a
+/// work added to the user's lists from its page. A row names either a
+/// local work (`work_id`) or a remote one (`remote_kind` and
+/// `remote_id`), never both. `adds` marks a change that only creates the
+/// entry: it carries the status to create it with, and is dropped
+/// without a write when the tracker already has an entry. SQLite cannot
+/// relax a `NOT NULL` column, so the table is rebuilt with its rows,
+/// ids and queue order kept.
+const V4: &str = r"
+CREATE TABLE outbox_v4 (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_id     INTEGER REFERENCES works(id) ON DELETE CASCADE,
+    remote_kind TEXT CHECK (remote_kind IN ('manga', 'anime')),
+    remote_id   TEXT CHECK (length(remote_id) BETWEEN 1 AND 256),
+    adds        INTEGER NOT NULL DEFAULT 0 CHECK (adds IN (0, 1)),
+    tracker     TEXT NOT NULL,
+    chapters    INTEGER NOT NULL CHECK (chapters >= 0),
+    volumes     INTEGER CHECK (volumes >= 0),
+    status      TEXT CHECK (status IN
+                    ('planning', 'current', 'completed', 'paused', 'dropped', 'repeating')),
+    enqueued_at INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error  TEXT,
+    owner       TEXT CHECK (length(owner) BETWEEN 1 AND 128),
+    CHECK ((work_id IS NULL) <> (remote_id IS NULL)),
+    CHECK ((remote_kind IS NULL) = (remote_id IS NULL)),
+    CHECK (adds = 0 OR (remote_id IS NOT NULL AND status IS NOT NULL AND owner IS NOT NULL))
+) STRICT;
+INSERT INTO outbox_v4
+    (id, work_id, tracker, chapters, volumes, status, enqueued_at, attempts, last_error, owner)
+    SELECT id, work_id, tracker, chapters, volumes, status, enqueued_at, attempts, last_error,
+           owner
+    FROM outbox;
+DROP TABLE outbox;
+ALTER TABLE outbox_v4 RENAME TO outbox;
+CREATE INDEX outbox_target ON outbox (tracker, work_id);
+CREATE INDEX outbox_remote ON outbox (tracker, remote_kind, remote_id);
+CREATE INDEX outbox_owner ON outbox (tracker, owner);
+";
+
+const LIST: &[M<'static>] = &[
+    M::up(V1).foreign_key_check(),
+    M::up(V2),
+    M::up(V3),
+    M::up(V4).foreign_key_check(),
+];
 
 /// Every migration, oldest first.
 pub const MIGRATIONS: Migrations<'static> = Migrations::from_slice(LIST);
@@ -235,5 +280,68 @@ mod tests {
                 .is_err(),
             "an owner is never empty"
         );
+    }
+
+    #[test]
+    fn a_version_3_database_keeps_its_queue_and_takes_remote_works() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        Migrations::from_slice(&LIST[..3])
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders (id, path) VALUES (1, x'2f6c6962');
+             INSERT INTO works (id, folder_id, kind, title, path)
+                 VALUES (1, 1, 'manga', 'W', x'57');
+             INSERT INTO outbox (id, work_id, tracker, chapters, enqueued_at, attempts, owner)
+                 VALUES (7, 1, 't', 3, 40, 2, 'a');",
+        )
+        .unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let kept: (i64, i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT id, work_id, chapters, attempts, owner FROM outbox",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (7, 1, 3, 2, "a".into()), "the row is kept as it was");
+        // Ids are never reused, so the next row comes after it.
+        let next: i64 = conn
+            .query_row(
+                "INSERT INTO outbox (remote_kind, remote_id, adds, tracker, chapters, status,
+                     enqueued_at, owner)
+                 VALUES ('anime', '42', 1, 't', 0, 'planning', 50, 'a') RETURNING id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(next > 7);
+        let bad = [
+            // Both a local and a remote work.
+            "INSERT INTO outbox (work_id, remote_kind, remote_id, tracker, chapters, enqueued_at)
+                 VALUES (1, 'anime', '1', 't', 0, 1)",
+            // Neither.
+            "INSERT INTO outbox (tracker, chapters, enqueued_at) VALUES ('t', 0, 1)",
+            // A remote id without its kind.
+            "INSERT INTO outbox (remote_id, tracker, chapters, enqueued_at)
+                 VALUES ('1', 't', 0, 1)",
+            // An add without a status or an owner.
+            "INSERT INTO outbox (remote_kind, remote_id, adds, tracker, chapters, enqueued_at,
+                 owner) VALUES ('anime', '1', 1, 't', 0, 1, 'a')",
+            "INSERT INTO outbox (remote_kind, remote_id, adds, tracker, chapters, status,
+                 enqueued_at) VALUES ('anime', '1', 1, 't', 0, 'planning', 1)",
+            // A local work that does not exist.
+            "INSERT INTO outbox (work_id, tracker, chapters, enqueued_at) VALUES (9, 't', 0, 1)",
+        ];
+        for sql in bad {
+            assert!(conn.execute(sql, []).is_err(), "refused: {sql}");
+        }
+        // Removing the work still removes its changes.
+        conn.execute("DELETE FROM works", []).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1, "only the remote work's change is left");
     }
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use common::{Fixture, at, sample};
 use domain::ids::{OutboxId, WorkId};
-use domain::outbox::ProgressUpdate;
+use domain::outbox::{OutboxTarget, ProgressUpdate};
 use domain::tracker::{
     AccountId, Claim, ListStatus, RemoteId, Score, TrackerKey, TrackerLink, TrackerOwner,
 };
@@ -61,7 +61,7 @@ fn entries_come_out_in_the_order_they_went_in() {
     let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
     let order: Vec<_> = pending
         .iter()
-        .map(|e| (e.id, e.work, e.update.chapters))
+        .map(|e| (e.id, e.work().unwrap(), e.update.chapters))
         .collect();
     assert_eq!(order, [(first, a, 1), (second, b, 4)]);
     assert_eq!(pending[0].enqueued_at, at(10));
@@ -116,7 +116,7 @@ fn a_newer_update_replaces_the_pending_one_and_moves_to_the_back() {
     let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
     let order: Vec<_> = pending
         .iter()
-        .map(|e| (e.work, e.update.chapters))
+        .map(|e| (e.work().unwrap(), e.update.chapters))
         .collect();
     assert_eq!(order, [(b, 4), (a, 2)]);
     assert_eq!(pending[1].update.volumes, Some(1));
@@ -359,7 +359,10 @@ fn progress_and_its_update_are_written_together_or_not_at_all() {
     assert!(f.store.progress(chapter).unwrap().is_some());
     let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!((pending[0].work, pending[0].update.chapters), (a, 1));
+    assert_eq!(
+        (pending[0].work().unwrap(), pending[0].update.chapters),
+        (a, 1)
+    );
     assert_eq!(pending[0].enqueued_at, at(20));
 
     // Older progress is not recorded, so nothing is queued with it.
@@ -674,4 +677,100 @@ fn a_trackers_link_state_is_forgotten_and_its_links_and_queue_stay() {
     );
     assert_eq!(f.store.link(a, &other).unwrap(), Some(link_to(a, &other)));
     assert_eq!(pending(&f, &tracker), [3]);
+}
+
+#[test]
+fn an_add_names_the_remote_work_and_asking_twice_queues_it_once() {
+    let (f, _, _, tracker) = setup();
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(5))
+        .unwrap();
+    let id = RemoteId::new("42").unwrap();
+    let kind = domain::library::MediaKind::Anime;
+    let first = f
+        .store
+        .outbox_enqueue_add(
+            &tracker,
+            &account("1"),
+            kind,
+            &id,
+            ListStatus::Planning,
+            at(10),
+        )
+        .unwrap();
+    assert!(first.applied);
+    let again = f
+        .store
+        .outbox_enqueue_add(
+            &tracker,
+            &account("1"),
+            kind,
+            &id,
+            ListStatus::Planning,
+            at(11),
+        )
+        .unwrap();
+    assert!(!again.applied, "the same add twice is one add");
+    assert_eq!(again.id, first.id);
+    let rows = f.store.outbox_dequeue(&tracker, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        row.target,
+        OutboxTarget::Remote {
+            kind,
+            id: id.clone()
+        }
+    );
+    assert!(row.adds);
+    assert_eq!(row.work(), None);
+    assert_eq!(row.update.status, Some(ListStatus::Planning));
+    assert_eq!(row.update.chapters, 0);
+
+    // Another status replaces it, at the back of the queue.
+    let other = f
+        .store
+        .outbox_enqueue_add(
+            &tracker,
+            &account("1"),
+            kind,
+            &id,
+            ListStatus::Current,
+            at(12),
+        )
+        .unwrap();
+    assert!(other.applied);
+    assert_ne!(other.id, first.id);
+    let rows = f.store.outbox_dequeue(&tracker, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].update.status, Some(ListStatus::Current));
+}
+
+#[test]
+fn an_add_for_another_account_is_held_for_it() {
+    let (f, _, _, tracker) = setup();
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(5))
+        .unwrap();
+    let id = RemoteId::new("42").unwrap();
+    let kind = domain::library::MediaKind::Manga;
+    f.store
+        .outbox_enqueue_add(
+            &tracker,
+            &account("1"),
+            kind,
+            &id,
+            ListStatus::Planning,
+            at(10),
+        )
+        .unwrap();
+    f.store
+        .claim_tracker(&tracker, &account("2"), at(20))
+        .unwrap();
+    assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 0);
+    assert_eq!(f.store.outbox_held(&tracker).unwrap(), 1);
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(30))
+        .unwrap();
+    assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 1);
 }
