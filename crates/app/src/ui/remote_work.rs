@@ -143,11 +143,12 @@ impl RemoteWorkView {
             }
         })
         .detach();
+        let scroll = SmoothScrollHandle::new();
         Self {
             images,
             back_label: SharedString::default(),
-            scroll: SmoothScrollHandle::new(),
-            tracked: Tracked::new(services.clone(), cx),
+            tracked: Tracked::new(services.clone(), scroll.clone(), cx),
+            scroll,
             services,
         }
     }
@@ -186,24 +187,13 @@ impl RemoteWorkView {
         self.scroll.handle().clone()
     }
 
+    /// The Episodes tab's list, for tests.
+    #[cfg(test)]
+    pub(crate) fn nav(&self) -> &crate::ui::episode_list::EpisodeNav {
+        self.tracked.nav()
+    }
+
     /// Sets the clock the page reads, for tests.
-    #[cfg(test)]
-    pub(crate) fn row_focus(&self) -> (gpui::FocusHandle, Option<usize>) {
-        (self.tracked.row_focus(), self.tracked.focus_at())
-    }
-
-    /// What "Show earlier" does, without the frame a click draws.
-    #[cfg(test)]
-    pub(crate) fn show_earlier(&mut self, cx: &mut Context<Self>) {
-        let scroll = self.scroll.handle().clone();
-        self.tracked.earlier_rows(&scroll, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rows_corrected(&self) -> f32 {
-        self.tracked.rows_corrected().get()
-    }
-
     #[cfg(test)]
     pub(crate) fn set_now(&mut self, now: u64) {
         self.tracked.set_now(now);
@@ -495,9 +485,7 @@ impl RemoteWorkView {
             sections,
             width: details::main_width(cb.width, &theme),
             now: t.now(),
-            rows: t.rows(),
             images: &self.images,
-            earlier: t.earlier(),
             scroll: self.scroll.handle(),
             reveal: t.reveal(),
             language: self.services.read(cx).title_language(),
@@ -505,7 +493,7 @@ impl RemoteWorkView {
         };
         let main: Vec<AnyElement> = match t.tab() {
             Tab::Overview => details::overview(&m, cx),
-            Tab::Episodes => vec![details::episodes_tab(&m, cx)],
+            Tab::Episodes => vec![details::episodes_tab(&m, window.viewport_size().height, cx)],
             tab @ (Tab::Characters | Tab::Staff) => vec![details::credits_tab(&m, tab, cx)],
         };
         let side = details::side_panel(d, sections, t.spoilers(), cx);
