@@ -30,7 +30,12 @@
 //! to Sunday, with the days of the neighbouring months that fill its
 //! first and last rows.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::SystemTime,
+};
 
 use jiff::{Span, civil::Date, tz::TimeZone};
 use tracker::{ListStatus, sync::WorkKey as RemoteKey};
@@ -293,13 +298,16 @@ pub fn entries(
             })
         })
         .collect();
+    // Before the sort: copies of one episode may carry different titles,
+    // which the sort would set apart.
+    let mut seen = HashSet::with_capacity(out.len());
+    out.retain(|e| seen.insert((e.work, e.episode, e.at)));
     out.sort_by(|a, b| {
         a.at.cmp(&b.at)
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.work.id.0.cmp(&b.work.id.0))
             .then_with(|| a.episode.cmp(&b.episode))
     });
-    out.dedup_by_key(|e| (e.work, e.episode, e.at));
     out.truncate(WINDOW_LIMIT);
     out
 }
@@ -815,6 +823,18 @@ mod tests {
             state(Scope::Mine, &SessionState::Unknown, Some(&Ok(t))),
             State::Empty(Scope::Mine)
         );
+    }
+
+    #[test]
+    fn copies_of_an_episode_under_other_titles_show_once() {
+        let listings = vec![
+            listing(1, 1, at(5), Some("A")),
+            listing(2, 1, at(5), Some("B")),
+            listing(1, 1, at(5), Some("C")),
+        ];
+        let got = entries(&[], Scope::Everything, &listings, at(0), at(24));
+        let titles: Vec<&str> = got.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["A", "B"], "the first copy wins");
     }
 
     #[test]
