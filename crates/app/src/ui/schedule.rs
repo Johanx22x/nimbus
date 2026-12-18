@@ -28,6 +28,7 @@ use crate::{
     nav::{MediaKind, Route},
     services::{
         Changed, Services,
+        catalog::ReadTag,
         home::{self, Airing},
         library::{self, Item},
         schedule::{
@@ -50,6 +51,23 @@ fn fade(cx: &App) -> Option<Animation> {
     (!cx.reduce_motion()).then(|| Animation::new(FADE))
 }
 
+/// Who an answer is for: the session, and what the catalogue reads
+/// under, which also changes with the account's own content setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Viewer {
+    session: SessionState,
+    tag: Option<ReadTag>,
+}
+
+impl Viewer {
+    fn of(services: &Services) -> Self {
+        Self {
+            session: services.status().session.clone(),
+            tag: services.catalog().map(|c| c.tag()),
+        }
+    }
+}
+
 /// The Schedule screen.
 pub struct ScheduleView {
     services: Entity<Services>,
@@ -64,8 +82,12 @@ pub struct ScheduleView {
     fetch: Option<Task<()>>,
     /// Redraws when the next episode airs or the day changes.
     refresh: Option<Task<()>>,
-    /// The session the last request was made under.
-    session: SessionState,
+    /// Who the last request was made for.
+    session: Viewer,
+    /// Who the answer shown was made for: an answer for anyone else is
+    /// never drawn, as it may hold what they could see and the viewer now
+    /// may not.
+    answer_for: Option<Viewer>,
     /// Counts the answers that fade in: new windows and scopes only.
     fades: u64,
     /// The fade the last frame drew the schedule with, for tests.
@@ -110,15 +132,14 @@ impl ScheduleView {
             // again, from what the source now has.
             Changed::Library | Changed::Upstream => this.refresh_data(cx),
             Changed::Status => {
-                let session = services.read(cx).status().session.clone();
-                if session != this.session {
+                if Viewer::of(services.read(cx)) != this.session {
                     this.refresh_data(cx);
                 }
                 cx.notify();
             }
         })
         .detach();
-        let session = services.read(cx).status().session.clone();
+        let session = Viewer::of(services.read(cx));
         let test_clock = fixed_now.map(|t| (t, cx.background_executor().now()));
         let today = home::local_date(fixed_now.unwrap_or_else(SystemTime::now), &tz)
             .unwrap_or_else(|| jiff::civil::date(1970, 1, 1));
@@ -133,6 +154,7 @@ impl ScheduleView {
             fetch: None,
             refresh: None,
             session,
+            answer_for: None,
             fades: 0,
             drawn_fade: None,
             visible: false,
@@ -228,14 +250,16 @@ impl ScheduleView {
         self.stale = false;
         self.generation += 1;
         let generation = self.generation;
-        self.session = self.services.read(cx).status().session.clone();
-        if clear {
+        self.session = Viewer::of(self.services.read(cx));
+        // Another viewer's answer goes at once, not when the new one comes.
+        if clear || (self.answer.is_some() && self.answer_for.as_ref() != Some(&self.session)) {
             self.answer = None;
             self.fades += 1;
         }
         cx.notify();
         let Some((from, until)) = self.cursor.window(&self.tz) else {
             self.answer = Some(Ok(Timetable::empty()));
+            self.answer_for = Some(self.session.clone());
             return;
         };
         let items = self.items(cx);
@@ -270,6 +294,7 @@ impl ScheduleView {
             tracing::warn!(?err, "the schedule could not be read");
         }
         self.answer = Some(answer);
+        self.answer_for = Some(self.session.clone());
         self.arm_refresh(cx);
         cx.notify();
     }
@@ -317,11 +342,18 @@ impl ScheduleView {
     /// What the screen shows now.
     #[must_use]
     pub fn state(&self, cx: &App) -> State {
+        let services = self.services.read(cx);
         schedule::state(
             self.scope,
-            &self.services.read(cx).status().session,
-            self.answer.as_ref(),
+            &services.status().session,
+            self.answer(services),
         )
+    }
+
+    /// The answer on hand, if it was made for who is looking now.
+    fn answer(&self, services: &Services) -> Option<&Result<Timetable, ScheduleError>> {
+        let current = self.answer_for.as_ref() == Some(&Viewer::of(services));
+        self.answer.as_ref().filter(|_| current)
     }
 
     /// The view and the date it is on.
@@ -898,7 +930,7 @@ impl ScheduleView {
                 message("schedule-empty-all", "schedule-empty-all", cx).into_any_element()
             }
             State::Ready => {
-                let Some(Ok(t)) = &self.answer else {
+                let Some(Ok(t)) = self.answer(self.services.read(cx)) else {
                     return div().into_any_element();
                 };
                 let view = match &t.layout {
@@ -1458,6 +1490,67 @@ mod tests {
         r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
         r.cx.run_until_parked();
         assert_eq!(calls(&mut r), 3, "one request on show");
+    }
+
+    /// Changes the session without letting the new request run.
+    fn change_session(r: &mut Rig<'_>, session: SessionState) {
+        let services = r.services.clone();
+        services.update(r.cx, |s, cx| {
+            s.apply(
+                Event::Status(SyncStatus {
+                    session,
+                    ..SyncStatus::default()
+                }),
+                cx,
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn the_last_sessions_answer_is_never_shown_after_a_change(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        set_session(&r.services.clone(), signed_in(), r.cx);
+        r.click("schedule-scope-all");
+        assert_eq!(r.state(), State::Ready);
+        // Signed out: the old answer goes before the new one comes.
+        change_session(&mut r, SessionState::SignedOut);
+        assert_eq!(r.state(), State::Loading);
+        r.cx.run_until_parked();
+        assert_eq!(r.state(), State::Ready, "the new answer");
+
+        // Hidden meanwhile: shown again, it does not draw the old answer
+        // while it asks.
+        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+        change_session(&mut r, signed_in());
+        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+        assert_eq!(r.state(), State::Loading);
+        r.cx.run_until_parked();
+        assert_eq!(r.state(), State::Ready);
+    }
+
+    #[gpui::test]
+    fn an_answer_for_another_tag_is_not_shown(cx: &mut TestAppContext) {
+        use crate::services::{catalog::tests::catalog, fake_catalog};
+        let mut r = rig(cx, Ok(timetable()));
+        r.click("schedule-scope-all");
+        assert_eq!(r.state(), State::Ready);
+        // The catalogue now reads under another tag, as when the account's
+        // content setting changed: the answer is not for this viewer.
+        let services = r.services.clone();
+        services.update(r.cx, |s, _| {
+            s.set_catalog(catalog(
+                &fake_catalog::shared(),
+                Some(crate::services::catalog::tests::session(Some(true))),
+            ));
+        });
+        assert_eq!(r.state(), State::Loading);
+        // The status that comes with it asks again, even with the same
+        // session state.
+        let before = r.source.calls.lock().unwrap().len();
+        let session = services.read_with(r.cx, |s, _| s.status().session.clone());
+        set_session(&services, session, r.cx);
+        assert_eq!(r.source.calls.lock().unwrap().len(), before + 1);
+        assert_eq!(r.state(), State::Ready);
     }
 
     #[gpui::test]
