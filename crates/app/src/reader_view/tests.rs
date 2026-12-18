@@ -1316,7 +1316,7 @@ fn the_mini_cards_buttons_show_while_one_has_focus(cx: &mut TestAppContext) {
         if shown(&mut rig) {
             break;
         }
-        rig.cx.update(|window, cx| window.focus_next(cx));
+        rig.cx.update(gpui::Window::focus_next);
         rig.draw();
     }
     assert!(shown(&mut rig), "a focused button stayed hidden");
