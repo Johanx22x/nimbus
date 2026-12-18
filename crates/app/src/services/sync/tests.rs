@@ -1380,3 +1380,94 @@ fn a_restart_after_a_refused_token_queues_nothing_before_any_pass() {
     let chapters = chapters_of(&f.store, "Lantern Atlas");
     assert!(!e.record_progress(chapters[1], read_now()).unwrap());
 }
+
+/// Whether the database says a session is open, as the next start reads.
+fn session_open(f: &Fixture, e: &Engine) -> bool {
+    f.store.tracker_session_open(e.key()).unwrap()
+}
+
+#[test]
+fn a_token_that_ran_out_while_the_app_was_closed_closes_the_session() {
+    let f = fixture();
+    let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    let start = || {
+        Engine::new(
+            f.store.clone(),
+            f.fake.clone(),
+            Box::new(Fixed(Some(expiring_token()))),
+            f.backups.clone(),
+        )
+    };
+    let mut e = start();
+    e.cycle(at(1_700_000_100 - 60));
+    assert!(session_open(&f, &e));
+    drop(e);
+
+    // The next start, after the token ran out.
+    let mut e = start();
+    assert_eq!(e.signed_in_account().get(), Signed::OnRecord);
+    let report = e.cycle(at(1_700_000_100 + 1));
+    assert_eq!(report.status.session, SessionState::Expired);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    assert!(!session_open(&f, &e));
+    drop(e);
+    assert_eq!(start().signed_in_account().get(), Signed::Nobody);
+}
+
+#[test]
+fn a_kept_session_whose_token_runs_out_closes_the_session() {
+    let f = fixture();
+    let mut e = Engine::new(
+        f.store.clone(),
+        f.fake.clone(),
+        Box::new(Fixed(Some(expiring_token()))),
+        f.backups.clone(),
+    );
+    let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    e.cycle(at(1_700_000_100 - 60));
+    assert!(session_open(&f, &e));
+    let calls = f.fake.calls();
+    e.cycle(at(1_700_000_100 + 1));
+    assert_eq!(
+        f.fake.calls(),
+        calls,
+        "the kept session ran out, not a new one"
+    );
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    assert!(!session_open(&f, &e));
+}
+
+#[test]
+fn a_token_the_tracker_refuses_as_the_session_opens_closes_the_session() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    assert!(session_open(&f, &e));
+    // The next pass opens a new session, and the tracker refuses it.
+    e.reset_session();
+    f.fake.fail_next(Error::Unauthorized);
+    let report = e.cycle(now());
+    assert_eq!(report.status.session, SessionState::Expired);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    assert!(!session_open(&f, &e));
+}
+
+#[test]
+fn a_sign_out_whose_note_cannot_be_written_still_closes_the_session() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    assert!(session_open(&f, &e));
+    sql(
+        &f,
+        "CREATE TRIGGER keep_notes BEFORE UPDATE OF signed_out ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    e.sign_out();
+    assert!(
+        !f.store.signed_out(e.key()).unwrap(),
+        "the note was not written"
+    );
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    assert!(!session_open(&f, &e));
+}
