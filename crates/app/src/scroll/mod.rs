@@ -93,7 +93,8 @@ impl ScrollClock {
         Self(Rc::new(now))
     }
 
-    fn now(cx: &App) -> Instant {
+    /// The time now: the installed clock's, real time without one.
+    pub(crate) fn now(cx: &App) -> Instant {
         cx.try_global::<Self>()
             .map_or_else(Instant::now, |clock| (clock.0)())
     }
