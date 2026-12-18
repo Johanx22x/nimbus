@@ -4369,6 +4369,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "khronos-egl",
+ "libc",
  "raw-window-handle",
  "serde_json",
  "wayland-backend",

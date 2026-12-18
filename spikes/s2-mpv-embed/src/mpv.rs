@@ -7,7 +7,12 @@
 
 use std::{
     ffi::{CStr, CString, c_char, c_double, c_int, c_void},
+    marker::PhantomData,
     ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[repr(C)]
@@ -123,6 +128,7 @@ pub fn error_string(code: c_int) -> String {
 /// wrapper is Send + Sync; the render context lives on the render thread.
 pub struct Mpv {
     pub raw: *mut MpvHandle,
+    events_taken: AtomicBool,
 }
 
 // SAFETY: libmpv documents every mpv_handle function as thread-safe.
@@ -136,7 +142,10 @@ impl Mpv {
         if raw.is_null() {
             return Err("mpv_create failed".into());
         }
-        let mpv = Mpv { raw };
+        let mpv = Mpv {
+            raw,
+            events_taken: AtomicBool::new(false),
+        };
         for (k, v) in options {
             let (k, v) = (cstr(k), cstr(v));
             // SAFETY: valid handle and NUL-terminated strings.
@@ -203,10 +212,31 @@ impl Mpv {
         self.get(name)?.parse().ok()
     }
 
-    /// Waits for the next event. Only one thread may call this.
-    pub fn wait_event(&self, timeout: f64) -> Event {
-        // SAFETY: valid handle; the event stays valid until the next call.
-        let ev = unsafe { &*mpv_wait_event(self.raw, timeout) };
+    /// The event reader. client.h allows only one thread in
+    /// `mpv_wait_event`, so there is one reader, which is Send but not Sync
+    /// and needs `&mut self`.
+    pub fn events(self: &Arc<Self>) -> Option<MpvEvents> {
+        if self.events_taken.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(MpvEvents {
+            mpv: self.clone(),
+            _not_sync: PhantomData,
+        })
+    }
+}
+
+pub struct MpvEvents {
+    mpv: Arc<Mpv>,
+    _not_sync: PhantomData<std::cell::Cell<()>>,
+}
+
+impl MpvEvents {
+    /// Waits for the next event.
+    pub fn wait_event(&mut self, timeout: f64) -> Event {
+        // SAFETY: valid handle; only this reader calls mpv_wait_event, and
+        // the event stays valid until its next call, which needs &mut self.
+        let ev = unsafe { &*mpv_wait_event(self.mpv.raw, timeout) };
         match ev.event_id {
             EVENT_LOG_MESSAGE => {
                 // SAFETY: data is an mpv_event_log_message for this event id.
@@ -228,7 +258,8 @@ impl Mpv {
 
 impl Drop for Mpv {
     fn drop(&mut self) {
-        // SAFETY: the render context is freed before this (see video.rs).
+        // SAFETY: the render thread holds an Arc<Mpv> and frees its render
+        // context before dropping it (render.h:123), so none is alive here.
         unsafe { mpv_terminate_destroy(self.raw) };
     }
 }

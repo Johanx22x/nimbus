@@ -15,12 +15,34 @@
 //!   --volume N      mpv volume (default 0: the bench runs silently)
 //!   --scale-check   bench only the 1080p H.264 file (quick runs)
 //!   --timing-offset S  mpv video-timing-offset (default 0)
+//!   --shot-dir DIR  where screenshots go (default target/shots)
 //!
 //! Keys: space pause, f fullscreen, s/a cycle subtitle/audio track,
 //! left/right seek 5 s, [ ] speed, q quit.
 
+const USAGE: &str = "\
+Usage:
+  s2-mpv-embed [--file F] [--sub S]   interactive: watch and use the keys
+  s2-mpv-embed --bench                plays the test media, prints a report
+
+Options:
+  --media DIR        test media from gen-media.sh (default target/media)
+  --above            put the video above GPUI's surface instead of below
+  --hwdec MODE       mpv hwdec (default auto)
+  --no-cap           lift GPUI's 30 fps cap for unfocused windows
+  --volume N         mpv volume (default 0: the bench runs silently)
+  --scale-check      bench only the 1080p H.264 file (quick runs)
+  --timing-offset S  mpv video-timing-offset (default 0)
+  --shot-dir DIR     where screenshots go (default target/shots)
+
+Environment: S2_TRACE=FILE writes a timing trace at exit.
+
+Keys: space pause, f fullscreen, s/a cycle subtitle/audio track,
+left/right seek 5 s, [ ] speed, q quit.";
+
 mod bench;
 mod mpv;
+mod trace;
 mod video;
 
 use std::{
@@ -55,6 +77,7 @@ pub struct Opts {
     pub volume: String,
     pub quick: bool,
     pub timing_offset: String,
+    pub shot_dir: PathBuf,
 }
 
 /// What the mpv event thread publishes for the UI and the bench.
@@ -96,11 +119,12 @@ impl Player {
 }
 
 fn spawn_event_thread(player: Arc<Player>) {
+    let mut events = player.mpv.events().expect("one event reader");
     std::thread::Builder::new()
         .name("mpv-events".into())
         .spawn(move || {
             loop {
-                match player.mpv.wait_event(0.05) {
+                match events.wait_event(0.05) {
                     Event::Log {
                         prefix,
                         level,
@@ -110,6 +134,7 @@ fn spawn_event_thread(player: Arc<Player>) {
                         if level == "error" || level == "fatal" || level == "warn" {
                             eprintln!("mpv {line}");
                         }
+                        trace::event(|| format!("mpv {line}"));
                         player.logs.lock().unwrap().push(line);
                     }
                     Event::Other(id) => {
@@ -343,6 +368,10 @@ fn main() {
     .init();
     let args: Vec<String> = std::env::args().collect();
     let has = |n: &str| args.iter().any(|a| a == n);
+    if has("--help") || has("-h") {
+        println!("{}", USAGE);
+        return;
+    }
     let opts = Opts {
         bench: has("--bench"),
         media: arg(&args, "--media")
@@ -356,8 +385,13 @@ fn main() {
         volume: arg(&args, "--volume").unwrap_or_else(|| "0".into()),
         quick: has("--scale-check"),
         timing_offset: arg(&args, "--timing-offset").unwrap_or_else(|| "0".into()),
+        shot_dir: arg(&args, "--shot-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target/shots")),
     };
-    let shot_dir = std::env::temp_dir();
+    // Screenshots go under the build directory, never to a shared /tmp.
+    let shot_dir = opts.shot_dir.clone();
+    std::fs::create_dir_all(&shot_dir).expect("create the screenshot directory");
     let mpv = Mpv::new(&[
         ("vo", "libmpv"),
         ("hwdec", &opts.hwdec),
@@ -409,6 +443,18 @@ fn main() {
                         .unwrap_or_else(|e| panic!("video surface: {e}")),
                 );
                 *player2.video.lock().unwrap() = Some(video.clone());
+                // Closing the window from the compositor (close-window, a
+                // key binding) skips the view: GPUI drops the window and,
+                // with it the last one, quits and disconnects the display.
+                // Both hooks run before that, so EGL and our event thread
+                // stop while the wl_display is still connected.
+                let v = video.clone();
+                window.on_window_should_close(cx, move |_, _| {
+                    v.shutdown();
+                    true
+                });
+                let v = video.clone();
+                cx.on_window_closed(move |_, _| v.shutdown()).detach();
                 if opts2.bench {
                     bench::start(player2.clone(), opts2.clone(), focused_before);
                 } else {
@@ -423,6 +469,9 @@ fn main() {
                     let mpv = player2.mpv.clone();
                     let player3 = player2.clone();
                     std::thread::spawn(move || {
+                        if !player3.video().wait_ready(Duration::from_secs(5)) {
+                            eprintln!("video surface not ready after 5 s");
+                        }
                         let loaded = player3.status.lock().unwrap().loaded;
                         if let Err(e) = mpv.command(&["loadfile", &file.to_string_lossy()]) {
                             eprintln!("{e}");

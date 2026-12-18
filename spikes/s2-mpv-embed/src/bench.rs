@@ -40,6 +40,28 @@ fn niri_window_workspace(id: u64) -> Option<u64> {
         .find_map(|w| (w.get("id")?.as_u64()? == id).then(|| w.get("workspace_id")?.as_u64())?)
 }
 
+/// Whether our window is the active column of the active workspace on its
+/// output. niri's IPC has no on-screen flag; with one window per screen
+/// width this is the nearest proxy: a non-active column may be scrolled out
+/// of view, and a hidden window's buffers are discarded.
+fn niri_own_in_view() -> bool {
+    let Some((id, ws)) = niri_own_window() else {
+        return false;
+    };
+    let Ok(out) = Command::new("niri")
+        .args(["msg", "--json", "workspaces"])
+        .output()
+    else {
+        return false;
+    };
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    v.as_array().into_iter().flatten().any(|w| {
+        w.get("id").and_then(|x| x.as_u64()) == Some(ws)
+            && w.get("is_active").and_then(|x| x.as_bool()) == Some(true)
+            && w.get("active_window_id").and_then(|x| x.as_u64()) == Some(id)
+    })
+}
+
 fn niri_own_window() -> Option<(u64, u64)> {
     let out = Command::new("niri")
         .args(["msg", "--json", "windows"])
@@ -146,9 +168,18 @@ struct Snap {
     geom: u64,
     waits_n: usize,
     timeouts: u64,
+    holds_n: usize,
+    hold_timeouts: u64,
+    visible: Duration,
+    focused: bool,
+    in_view: bool,
 }
 
 fn snap(p: &Player) -> Snap {
+    // Ask niri first: never hold the stats lock across a subprocess.
+    let focused =
+        niri_focused_window().is_some_and(|f| niri_own_window().is_some_and(|(o, _)| o == f));
+    let in_view = niri_own_in_view();
     let mpv = &p.mpv;
     let int = |n: &str| mpv.get(n).and_then(|s| s.parse().ok()).unwrap_or(-1);
     let v = p.video();
@@ -168,6 +199,11 @@ fn snap(p: &Player) -> Snap {
         geom: s.geometry_changes,
         waits_n: s.sync_wait_ms.len(),
         timeouts: s.sync_timeouts,
+        holds_n: s.hold_ms.len(),
+        hold_timeouts: s.hold_timeouts,
+        visible: s.visible_total(),
+        focused,
+        in_view,
     }
 }
 
@@ -196,6 +232,14 @@ impl Ctx {
     fn measure(&mut self, label: &str, fps: f64, dur: Duration, during: impl FnOnce()) {
         let speed = self.p.mpv.get_f64("speed").unwrap_or(1.0);
         let a = snap(&self.p);
+        crate::trace::event(|| {
+            format!(
+                "phase {label}: time-pos {:?} pause {:?} eof {:?}",
+                self.p.mpv.get("time-pos"),
+                self.p.mpv.get("pause"),
+                self.p.mpv.get("eof-reached")
+            )
+        });
         during();
         let elapsed = a.t.elapsed();
         if elapsed < dur {
@@ -225,6 +269,9 @@ impl Ctx {
         let mut waits = s.sync_wait_ms[a.waits_n..b.waits_n].to_vec();
         let w50 = pct(&mut waits, 0.5);
         let wmax = pct(&mut waits, 1.0);
+        let mut holds = s.hold_ms[a.holds_n..b.holds_n].to_vec();
+        let h50 = pct(&mut holds, 0.5);
+        let hmax = pct(&mut holds, 1.0);
         drop(s);
         let cpu = (b.cpu - a.cpu) as f64 / 100.0 / dt * 100.0;
         let g = self.gpu.lock().unwrap();
@@ -235,11 +282,19 @@ impl Ctx {
         let n = in_win.len().max(1) as f64;
         let gpu = in_win.iter().map(|x| x.1).sum::<f64>() / n;
         let dec = in_win.iter().map(|x| x.2).sum::<f64>() / n;
+        let on_output = (b.visible - a.visible).as_secs_f64() * 100.0 / dt;
+        let both = |x: bool, y: bool| match (x, y) {
+            (true, true) => "yes",
+            (false, false) => "no",
+            _ => "changed",
+        };
+        let focus = both(a.focused, b.focused);
+        let view = both(a.in_view, b.in_view);
         let line = format!(
-            "{label:<34} presented {presented:>5}/{expected:>5.0} ({:>5.1}%)  hitches {hitches:>3}  \
+            "{label:<34} focused {focus:<7} in view {view:<7} on output {on_output:>3.0}%  presented {presented:>5}/{expected:>5.0} ({:>5.1}%)  hitches {hitches:>3}  \
              iv p50/p99/max {p50:>5.1}/{p99:>5.1}/{max:>5.1} ms  drops vo {} delayed {} dec {}  \
              discarded {}  renders {} ({r50:.2}/{r99:.2} ms)  gpui {:.0}/{:.0} fps (rendered/presented)  \
-             geom {} wait p50/max {w50:.2}/{wmax:.2} ms timeouts {}  cpu {cpu:.0}%  gpu {gpu:.0}% dec {dec:.0}%",
+             geom {} wait p50/max {w50:.2}/{wmax:.2} ms timeouts {}  hold p50/max {h50:.1}/{hmax:.1} ms timeouts {}  cpu {cpu:.0}%  gpu {gpu:.0}% dec {dec:.0}%",
             presented as f64 * 100.0 / expected,
             b.drops - a.drops,
             b.delayed - a.delayed,
@@ -250,6 +305,7 @@ impl Ctx {
             gpui_presented as f64 / dt,
             b.geom - a.geom,
             b.timeouts - a.timeouts,
+            b.hold_timeouts - a.hold_timeouts,
         );
         println!("{line}");
         self.rows.push(line);
@@ -302,6 +358,9 @@ fn run(p: &Arc<Player>, opts: &Opts, focused_before: Option<u64>) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    if !p.video().wait_ready(Duration::from_secs(5)) {
+        eprintln!("video surface not ready after 5 s");
+    }
     println!("niri window: {own:?}, focused before: {focused_before:?}");
     // Unfocusing by focusing the previous window can scroll ours out of
     // view on the same output, and a hidden surface gets no presentations.
@@ -317,7 +376,7 @@ fn run(p: &Arc<Player>, opts: &Opts, focused_before: Option<u64>) {
         std::thread::sleep(Duration::from_millis(500));
         niri(&["focus-window", "--id", &id.to_string()]);
         // A moved window keeps a narrow column; give the video room.
-        niri(&["set-window-width", "--id", &id.to_string(), "1600"]);
+        niri(&["set-window-width", "--id", &id.to_string(), "90%"]);
         own = niri_own_window();
         println!("moved the player to {other}; previous window is on {prev_output}");
     }
@@ -386,50 +445,87 @@ fn run(p: &Arc<Player>, opts: &Opts, focused_before: Option<u64>) {
             Some(&sub),
         )
     {
+        // The geometry phases take longer than the 30 s file.
+        let _ = p.mpv.set("loop-file", "inf");
         std::thread::sleep(SETTLE);
-        c.measure(
-            &format!("{heavy} resize x10"),
-            60.0,
-            Duration::from_secs(7),
-            || {
-                for i in 0..10 {
-                    let w = if i % 2 == 0 { "1800" } else { "1100" };
-                    niri(&["set-window-width", "--id", id, w]);
-                    std::thread::sleep(Duration::from_millis(600));
-                }
-            },
-        );
-        c.measure(
-            &format!("{heavy} fullscreen on+off"),
-            60.0,
-            Duration::from_secs(7),
-            || {
-                niri(&["fullscreen-window", "--id", id]);
-                std::thread::sleep(Duration::from_secs(3));
-                niri(&["fullscreen-window", "--id", id]);
-            },
-        );
         let here = own.and_then(|(_, ws)| niri_output_of_workspace(ws));
         let other = niri_outputs()
             .into_iter()
             .find(|o| Some(o) != here.as_ref());
-        if let (Some(here), Some(other)) = (here, other) {
+        // Each action twice: focused (GPUI at the refresh rate) and
+        // unfocused (GPUI capped at 30 fps), since the sync handover depends
+        // on GPUI's commits.
+        for focused in [true, false] {
+            let tag = if focused { "focused" } else { "unfocused" };
+            if !focused {
+                let Some(prev) = focused_before else { break };
+                niri(&["focus-window", "--id", &prev.to_string()]);
+                std::thread::sleep(Duration::from_millis(300));
+            }
             c.measure(
-                &format!("{heavy} move {here}->{other}->{here}"),
+                &format!("{heavy} resize x10, {tag}"),
                 60.0,
                 Duration::from_secs(7),
                 || {
-                    niri(&["move-window-to-monitor", "--id", id, &other]);
-                    std::thread::sleep(Duration::from_secs(3));
-                    niri(&["move-window-to-monitor", "--id", id, &here]);
-                    std::thread::sleep(Duration::from_millis(300));
-                    niri(&["focus-window", "--id", id]);
+                    for i in 0..10 {
+                        let w = if i % 2 == 0 { "90%" } else { "60%" };
+                        niri(&["set-window-width", "--id", id, w]);
+                        std::thread::sleep(Duration::from_millis(600));
+                    }
                 },
             );
+            c.measure(
+                &format!("{heavy} fullscreen on+off, {tag}"),
+                60.0,
+                Duration::from_secs(7),
+                || {
+                    niri(&["fullscreen-window", "--id", id]);
+                    std::thread::sleep(Duration::from_secs(3));
+                    niri(&["fullscreen-window", "--id", id]);
+                },
+            );
+            if let (Some(here), Some(other)) = (&here, &other) {
+                c.measure(
+                    &format!("{heavy} move {here}->{other}->{here}, {tag}"),
+                    60.0,
+                    Duration::from_secs(7),
+                    || {
+                        niri(&["move-window-to-monitor", "--id", id, other]);
+                        std::thread::sleep(Duration::from_secs(3));
+                        niri(&["move-window-to-monitor", "--id", id, here]);
+                        std::thread::sleep(Duration::from_millis(300));
+                        // Moved unfocused, the window lands next to the
+                        // output's active column, out of view. Focusing it
+                        // makes it the active column there; handing focus
+                        // back then leaves it in view but unfocused.
+                        niri(&["focus-window", "--id", id]);
+                        if !focused && let Some(prev) = focused_before {
+                            std::thread::sleep(Duration::from_millis(200));
+                            niri(&["focus-window", "--id", &prev.to_string()]);
+                        }
+                    },
+                );
+            }
         }
+        niri(&["focus-window", "--id", id]);
+        std::thread::sleep(Duration::from_millis(300));
+        // Narrower than the side panel: the video area has no width, and
+        // the subsurface must unmap instead of sending a zero-size viewport.
+        c.measure(
+            &format!("{heavy} narrower than the side panel"),
+            60.0,
+            Duration::from_secs(5),
+            || {
+                niri(&["set-window-width", "--id", id, "150"]);
+                std::thread::sleep(Duration::from_secs(2));
+                let g = p.video().geometry();
+                println!("narrow window: video geometry {g:?}");
+                niri(&["set-window-width", "--id", id, "90%"]);
+            },
+        );
     }
 
-    contract(&c, &media, &sub);
+    contract(&c, &media, &sub, &opts.shot_dir);
 
     if let Some(prev) = focused_before {
         niri(&["focus-window", "--id", &prev.to_string()]);
@@ -446,6 +542,7 @@ fn run(p: &Arc<Player>, opts: &Opts, focused_before: Option<u64>) {
         s.errors
     );
     drop(s);
+    crate::trace::dump();
     if let Some(ch) = child.as_mut() {
         let _ = ch.kill();
         let _ = ch.wait();
@@ -460,7 +557,7 @@ fn check(name: &str, ok: bool, detail: String) {
     );
 }
 
-fn contract(c: &Ctx, media: &std::path::Path, sub: &str) {
+fn contract(c: &Ctx, media: &std::path::Path, sub: &str, shot_dir: &std::path::Path) {
     let p = &c.p;
     let mpv = &p.mpv;
     let file = media.join("h264-1080p60.mkv");
@@ -472,10 +569,28 @@ fn contract(c: &Ctx, media: &std::path::Path, sub: &str) {
     let get = |n: &str| mpv.get(n).unwrap_or_default();
     let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
 
-    // Subtitle tracks: 1 is embedded, 2 is the external .ass.
+    // Subtitle tracks: 1 is embedded, 2 is the external .ass. The embedded
+    // track's only event starts at 0 s; after a mid-file switch mpv may
+    // need a refresh seek to show it, which the check reports.
     let _ = mpv.set("sid", "1");
-    sleep(400);
-    let t1 = get("sub-text");
+    let poll = || {
+        for _ in 0..10 {
+            sleep(200);
+            let t = get("sub-text");
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        String::new()
+    };
+    let mut t1 = poll();
+    let mut refreshed = false;
+    if t1.is_empty() {
+        let _ = mpv.command(&["seek", "0", "relative+exact"]);
+        refreshed = true;
+        t1 = poll();
+    }
+    println!("sid=1 text needed a refresh seek: {refreshed}");
     let _ = mpv.set("sid", "2");
     sleep(400);
     let t2 = get("sub-text");
@@ -578,7 +693,7 @@ fn contract(c: &Ctx, media: &std::path::Path, sub: &str) {
 
     // Screenshots in each mode.
     for mode in ["video", "subtitles", "window"] {
-        let path = std::env::temp_dir().join(format!("s2-shot-{mode}-{}.png", std::process::id()));
+        let path = shot_dir.join(format!("s2-shot-{mode}-{}.png", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let r = mpv.command(&["screenshot-to-file", &path.to_string_lossy(), mode]);
         let dims = std::fs::read(&path).ok().and_then(|b| {

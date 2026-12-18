@@ -13,8 +13,10 @@ out=${1:-target/media}
 dur=${DUR:-30}
 mkdir -p "$out"
 
-# Encoder: NVENC when present (fast), libx264/libx265 otherwise.
-if grep -q h264_nvenc <<<"$(ffmpeg -hide_banner -encoders 2>/dev/null)"; then
+# Encoder: NVENC when it really works (a one-frame test encode: being listed
+# in -encoders is not enough without a usable GPU), libx264/libx265 otherwise.
+if ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=256x256:rate=1 \
+  -frames:v 1 -c:v h264_nvenc -f null - 2>/dev/null; then
   h264=(-c:v h264_nvenc -preset p4 -rc vbr -cq 23)
   hevc=(-c:v hevc_nvenc -preset p4 -rc vbr -cq 25)
 else
@@ -50,6 +52,9 @@ gen() { # name size rate codec-args... (extra -pix_fmt for 10-bit)
   local file="$out/$name.mkv"
   [[ -s $file ]] && { echo "exists: $file"; return; }
   echo "generating $file"
+  # Encode to a temporary name and rename at the end, so an interrupted run
+  # never leaves a partial file that a later run takes as done.
+  local tmp="$out/.$name.tmp.mkv"
   ffmpeg -hide_banner -loglevel error -y \
     -f lavfi -i "testsrc2=size=$size:rate=$rate:duration=$dur" \
     -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=$dur" \
@@ -61,7 +66,8 @@ gen() { # name size rate codec-args... (extra -pix_fmt for 10-bit)
     -metadata:s:a:0 language=eng -metadata:s:a:0 title="Low tone" \
     -metadata:s:a:1 language=jpn -metadata:s:a:1 title="High tone" \
     -metadata:s:s:0 language=eng -metadata:s:s:0 title="Embedded" \
-    "$file"
+    "$tmp"
+  mv -f "$tmp" "$file"
 }
 
 gen h264-1080p60 1920x1080 60 "${h264[@]}"
