@@ -8,6 +8,7 @@
 pub mod activity;
 pub mod cover;
 pub mod discover;
+pub mod episode_list;
 pub mod first_run;
 pub mod folders;
 pub mod home;
