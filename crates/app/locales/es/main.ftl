@@ -517,6 +517,7 @@ discover-caption-score = Las mejor valoradas
 discover-caption-newest = Las más recientes primero
 discover-caption-title = Por título
 discover-caption-relevance = Mejores coincidencias para «{ $text }»
+discover-caption-search = «{ $text }»
 discover-caption-source = del tracker
 discover-meta-airing = en emisión
 discover-meta-publishing = en publicación

@@ -169,6 +169,7 @@ const SORTS: [DiscoverSort; 5] = [
     DiscoverSort::Popularity,
     DiscoverSort::Score,
     DiscoverSort::Newest,
+    // Sent in the account's title order: see `DiscoverView::set_title_order`.
     DiscoverSort::Title(TitleOrder::Romaji),
 ];
 
@@ -540,16 +541,17 @@ impl DiscoverView {
             .detach();
         }
         cx.subscribe(&names, |this, _, e: &MultiSelectEvent, cx| {
-            let f = this.filters.entry(this.tab).or_default();
-            match e {
-                MultiSelectEvent::Toggled { group: 0, name } => f.toggle_genre(name),
-                MultiSelectEvent::Toggled { name, .. } => f.toggle_tag(name),
-                MultiSelectEvent::Cleared => {
-                    f.genres.clear();
-                    f.tags.clear();
-                }
-            }
-            this.filters_changed(cx);
+            this.update_filters(
+                |f| match e {
+                    MultiSelectEvent::Toggled { group: 0, name } => f.toggle_genre(name),
+                    MultiSelectEvent::Toggled { name, .. } => f.toggle_tag(name),
+                    MultiSelectEvent::Cleared => {
+                        f.genres.clear();
+                        f.tags.clear();
+                    }
+                },
+                cx,
+            );
         })
         .detach();
         cx.subscribe(&search, |this, field, e: &FieldEvent, cx| match e {
@@ -705,13 +707,11 @@ impl DiscoverView {
         self.filters.get(&self.tab).cloned().unwrap_or_default()
     }
 
-    /// Which list is shown.
+    /// Which list is shown: the filters as they are sent, which leaves
+    /// out a genre or tag not vouched for yet (see [`Discover::key`]).
     #[must_use]
     pub fn key(&self) -> FeedKey {
-        FeedKey {
-            tab: self.tab,
-            filters: self.filters(),
-        }
+        self.lists.key(self.tab, &self.filters())
     }
 
     /// The list shown, once it was opened.
@@ -776,12 +776,26 @@ impl DiscoverView {
         }
     }
 
-    /// Changes what the tab shown is narrowed by.
+    /// Changes what the tab shown is narrowed by. Safe before the genres
+    /// and tags are read: a name not vouched for yet is kept as picked
+    /// but not sent, and the list it makes is read once it is.
     pub fn update_filters(&mut self, edit: impl FnOnce(&mut Filters), cx: &mut Context<Self>) {
-        let before = self.key();
+        let (picked, key) = (self.filters(), self.key());
         edit(self.filters.entry(self.tab).or_default());
-        if self.key() != before {
-            self.filters_changed(cx);
+        self.changed(&picked, &key, cx);
+    }
+
+    /// After the filters moved from `picked` (sent as `key`): the controls
+    /// show the pick, and a list that changed reads.
+    fn changed(&mut self, picked: &Filters, key: &FeedKey, cx: &mut Context<Self>) {
+        if self.filters() == *picked {
+            return;
+        }
+        self.sync_controls(cx);
+        if self.key() == *key {
+            cx.notify();
+        } else {
+            self.shown_changed(cx);
         }
     }
 
@@ -793,25 +807,47 @@ impl DiscoverView {
     /// Searches every tab for `text`, at once: what the search field does
     /// after [`SEARCH_DEBOUNCE`].
     pub fn set_search(&mut self, text: &str, cx: &mut Context<Self>) {
-        let before = self.key();
+        let (picked, key) = (self.filters(), self.key());
         for tab in MediaKind::ALL {
             self.filters.entry(tab).or_default().set_search(text);
         }
-        if self.key() != before {
-            self.filters_changed(cx);
+        self.changed(&picked, &key, cx);
+    }
+
+    /// Shows the trending list of the tab shown, with nothing narrowing
+    /// it on any tab: no search, no filter. What a "view all" of
+    /// trending works opens.
+    pub fn show_trending(&mut self, cx: &mut Context<Self>) {
+        let (picked, key) = (self.filters(), self.key());
+        self.controls.search.update(cx, TextField::clear);
+        self.search_debounce = None;
+        for tab in MediaKind::ALL {
+            self.filters.insert(tab, Filters::default());
+        }
+        self.changed(&picked, &key, cx);
+    }
+
+    /// Which title an A to Z order follows: the one the cards show, as
+    /// the account picked it.
+    pub fn set_title_order(&mut self, title: TitleOrder, cx: &mut Context<Self>) {
+        let key = self.key();
+        self.lists.set_title_order(title);
+        if self.key() != key {
+            self.shown_changed(cx);
         }
     }
 
     /// Drops every filter of the tab shown, the order and the search
     /// included.
     pub fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        let (picked, key) = (self.filters(), self.key());
         self.controls.search.update(cx, TextField::clear);
         self.search_debounce = None;
         for tab in MediaKind::ALL {
             self.filters.entry(tab).or_default().set_search("");
         }
-        self.update_filters(|f| *f = Filters::default(), cx);
-        self.sync_controls(cx);
+        self.filters.insert(self.tab, Filters::default());
+        self.changed(&picked, &key, cx);
     }
 
     fn apply_search(&mut self, cx: &mut Context<Self>) {
@@ -904,7 +940,9 @@ impl DiscoverView {
             .map_or(0, |i| i + 1);
         let sorts = self.sorts();
         let sort_labels = sorts.iter().map(|s| cx.t(sort_label(*s))).collect();
-        let sort_ix = sorts.iter().position(|s| *s == f.sort);
+        let sort_ix = sorts
+            .iter()
+            .position(|s| std::mem::discriminant(s) == std::mem::discriminant(&f.sort));
         let c = &self.controls;
         for (select, labels, ix) in [
             (&c.year, year_labels, year_ix),
@@ -951,11 +989,6 @@ impl DiscoverView {
                 chosen: chosen(&f.tags),
             },
         ]
-    }
-
-    fn filters_changed(&mut self, cx: &mut Context<Self>) {
-        self.sync_controls(cx);
-        self.shown_changed(cx);
     }
 
     /// Drops the read under way, if any: its list reads afresh when it
@@ -1139,6 +1172,7 @@ impl DiscoverView {
         };
         match answer {
             Ok(names) => {
+                let before = self.key();
                 self.vocab_failures.remove(name);
                 match names {
                     Names::Genres(genres) => {
@@ -1150,7 +1184,7 @@ impl DiscoverView {
                         self.tags = Vocab::Ready(tags);
                     }
                 }
-                let before = self.key();
+                // A name not sent until now makes the list shown another.
                 self.keep_names(cx);
                 self.sync_controls(cx);
                 if self.key() != before {
@@ -1176,7 +1210,9 @@ impl DiscoverView {
 
     /// The caption: what the list is, by its order and its filters.
     fn caption(&self, cx: &App) -> SharedString {
-        let f = self.filters();
+        // What is sent, not what was picked: a name not vouched for yet
+        // narrows nothing, so it is not said either.
+        let f = self.key().filters;
         let mut parts: Vec<SharedString> = Vec::new();
         parts.push(match (&f.search, f.sort) {
             (Some(text), DiscoverSort::Relevance) => {
@@ -1197,7 +1233,9 @@ impl DiscoverView {
             .as_ref()
             .filter(|_| f.sort != DiscoverSort::Relevance)
         {
-            parts.push(format!("“{text}”").into());
+            let mut args = FluentArgs::new();
+            args.set("text", text.clone());
+            parts.push(cx.t_args("discover-caption-search", &args));
         }
         let names: Vec<&str> = f.genres.iter().chain(&f.tags).map(String::as_str).collect();
         if !names.is_empty() {
@@ -1708,7 +1746,7 @@ impl DiscoverView {
         let card_rows = grid.rows(shown.len());
         let (cols, len) = (grid.cols, shown.len());
         let header_h = header_height(cb.width, self.control_count(), &theme);
-        let ranked = ranks(self.filters().sort);
+        let ranked = ranks(self.key().filters.sort);
         self.focus.follow(cols, &self.grid, window);
         let overlay = Overlay {
             view: cx.entity().downgrade(),
@@ -3173,5 +3211,88 @@ mod tests {
         scroll_by(&view, px(40.0), cx);
         let open = view.read_with(cx, |v, cx| v.controls.names.read(cx).is_open());
         assert!(!open);
+    }
+
+    #[gpui::test]
+    fn names_picked_before_they_are_read_are_sent_once_they_are(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=3);
+        f.fake.tag_work(2, &["Time Skip"]);
+        let view = headless(&f, cx);
+        // Picked while hidden: nothing is read yet, so nothing vouches for
+        // the tag, and neither the list nor the caption carries it.
+        view.update(cx, |v, cx| {
+            v.update_filters(|f| f.toggle_tag("Time Skip"), cx);
+        });
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.filters().tags, ["Time Skip"], "kept as picked");
+            assert!(v.key().filters.tags.is_empty(), "not sent");
+            assert_eq!(v.caption(cx), "Trending now · from the tracker");
+        });
+        show(&view, cx);
+        settle(cx);
+        // The tags arrived: the list shown is the narrowed one.
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(last.filters.tags, ["Time Skip"]);
+        assert_eq!(ids(&view, cx), [2]);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.caption(cx), "Trending now · Time Skip");
+        });
+    }
+
+    #[gpui::test]
+    fn show_trending_drops_every_filter_and_search(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=3);
+        f.fake.put_work(RemoteKind::Anime, 4, "Kite Season", false);
+        let (view, cx) = windowed(&f, cx);
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.set_search("kite", cx);
+            v.set_sort(DiscoverSort::Score, cx);
+            v.update_filters(|f| f.year = Some(2026), cx);
+            v.set_tab(MediaKind::Manga, cx);
+            v.update_filters(|f| f.status = Some(ReleaseStatus::Finished), cx);
+            v.set_tab(MediaKind::Anime, cx);
+        });
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.caption(cx), "Top rated · “kite” · 2026");
+        });
+        view.update(cx, DiscoverView::show_trending);
+        settle_in(cx);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.filters(), Filters::default());
+            assert_eq!(v.controls.search.read(cx).text(), "");
+            assert_eq!(v.caption(cx), "Trending now · from the tracker");
+        });
+        assert_eq!(ids(&view, cx), [1, 2, 3, 4]);
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
+        view.read_with(cx, |v, _| assert_eq!(v.filters(), Filters::default()));
+    }
+
+    #[gpui::test]
+    fn the_title_order_follows_the_titles_shown(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        let view = headless(&f, cx);
+        show(&view, cx);
+        view.update(cx, |v, cx| {
+            v.set_sort(DiscoverSort::Title(TitleOrder::Romaji), cx);
+        });
+        settle(cx);
+        let sent = |f: &Fixture| f.fake.browses().pop().unwrap().filters.sort;
+        assert_eq!(sent(&f), Some(DiscoverSort::Title(TitleOrder::Romaji)));
+        view.update(cx, |v, cx| v.set_title_order(TitleOrder::English, cx));
+        settle(cx);
+        assert_eq!(sent(&f), Some(DiscoverSort::Title(TitleOrder::English)));
+        let reads = f.fake.count("browse");
+        // Another order is not sent in titles at all: nothing to read.
+        view.update(cx, |v, cx| v.set_title_order(TitleOrder::Native, cx));
+        view.update(cx, |v, cx| v.set_sort(DiscoverSort::Score, cx));
+        settle(cx);
+        view.update(cx, |v, cx| v.set_title_order(TitleOrder::Romaji, cx));
+        settle(cx);
+        assert_eq!(f.fake.count("browse"), reads + 1, "only the score list");
     }
 }

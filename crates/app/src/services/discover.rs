@@ -25,6 +25,10 @@
 //! follow the same rule, failing closed: while adult works are left out,
 //! a request carries only the genres and tags the tracker said are not
 //! adult ([`Discover::set_vocabulary`]); with no such word yet, none.
+//!
+//! A list is cached under what it sends ([`Discover::key`]), not under
+//! what was picked: a name left out for now, or a title order that
+//! follows the account, is a different list once it is sent.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -36,7 +40,7 @@ use std::{
 use tracker::{
     AdultContent, DiscoverFilters, DiscoverList, DiscoverSort, Error, Genre, ImageUrl, ListStatus,
     MediaCard, MediaFormat, PageRequest, ReleaseStatus, RemoteId, ResultPage, Season, SeasonYear,
-    Tag, sync::WorkKey as RemoteKey,
+    Tag, TitleOrder, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -265,6 +269,48 @@ impl Vocabulary {
     #[must_use]
     pub fn tag_allowed(&self, name: &str, adult: AdultContent) -> bool {
         adult == AdultContent::Include || self.tags.as_ref().is_some_and(|t| t.contains(name))
+    }
+}
+
+/// The list `filters` show on `tab`, as it is sent: a format of the
+/// other kind, a season for manga and the genres and tags `vocabulary`
+/// does not allow under `adult` are left out; relevance without a search
+/// is trending, and a title order is `title`'s.
+#[must_use]
+pub fn sent_key(
+    tab: MediaKind,
+    filters: &Filters,
+    vocabulary: &Vocabulary,
+    adult: AdultContent,
+    title: TitleOrder,
+) -> FeedKey {
+    let f = filters;
+    let kind = convert::tab_kind(tab);
+    let sort = match (f.sort, &f.search) {
+        (DiscoverSort::Relevance, None) => DiscoverSort::Trending,
+        (DiscoverSort::Title(_), _) => DiscoverSort::Title(title),
+        (sort, _) => sort,
+    };
+    let names = |names: &[String], ok: &dyn Fn(&str) -> bool| -> Vec<String> {
+        names
+            .iter()
+            .filter(|n| ok(n))
+            .take(MAX_NAMES)
+            .cloned()
+            .collect()
+    };
+    FeedKey {
+        tab,
+        filters: Filters {
+            sort,
+            search: f.search.clone(),
+            genres: names(&f.genres, &|g| vocabulary.genre_allowed(g, adult)),
+            tags: names(&f.tags, &|t| vocabulary.tag_allowed(t, adult)),
+            year: f.year,
+            season: f.season.filter(|_| tab == MediaKind::Anime),
+            format: f.format.filter(|x| x.kind() == kind),
+            status: f.status,
+        },
     }
 }
 
@@ -561,6 +607,7 @@ pub struct Discover {
     tag: ReadTag,
     seasons: Option<Seasons>,
     vocabulary: Vocabulary,
+    title: TitleOrder,
 }
 
 impl Discover {
@@ -574,12 +621,27 @@ impl Discover {
             tag,
             seasons,
             vocabulary: Vocabulary::default(),
+            title: TitleOrder::default(),
         }
+    }
+
+    /// The list `filters` show on `tab`, as it would be sent now: the key
+    /// it is cached under. See [`sent_key`].
+    #[must_use]
+    pub fn key(&self, tab: MediaKind, filters: &Filters) -> FeedKey {
+        sent_key(tab, filters, &self.vocabulary, self.tag.adult, self.title)
+    }
+
+    /// Which title an A to Z order follows: the one the cards show.
+    pub fn set_title_order(&mut self, title: TitleOrder) {
+        self.title = title;
     }
 
     /// Notes the genres and tags the tracker offers, for what a request
     /// may carry while adult works are left out. `None` keeps what was
-    /// known of that one.
+    /// known of that one. The lists read so far stay: each is cached
+    /// under what it sent, and a name allowed now makes [`Discover::key`]
+    /// another list.
     pub fn set_vocabulary(&mut self, genres: Option<&[Genre]>, tags: Option<&[Tag]>) {
         if let Some(genres) = genres {
             self.vocabulary.genres = Some(
@@ -957,6 +1019,51 @@ mod tests {
         assert_eq!(
             (f.genres.as_slice(), f.tags.len()),
             (&["Drama".to_owned()][..], 0)
+        );
+    }
+
+    #[test]
+    fn a_list_is_keyed_by_what_it_sends() {
+        let mut d = discover();
+        let mut picked = Filters::default();
+        picked.toggle_genre("Drama");
+        picked.toggle_tag("Time Skip");
+        picked.format = Some(MediaFormat::Tv);
+        picked.season = Some(Season::Spring);
+        // Nothing vouched for yet: the key, and so the cache and the
+        // caption, carry none of the names; nor a format or season the
+        // tab does not have.
+        let early = d.key(MediaKind::Manga, &picked);
+        assert_eq!(early.filters, Filters::default());
+        let r = d.open(&early).unwrap();
+        assert!(r.filters.genres.is_empty() && r.filters.tags.is_empty());
+        // Once the names arrive, the same pick is another list.
+        d.set_vocabulary(
+            Some(&[Genre {
+                name: "Drama".into(),
+                adult_only: false,
+            }]),
+            None,
+        );
+        let later = d.key(MediaKind::Manga, &picked);
+        assert_ne!(later, early);
+        assert_eq!(later.filters.genres, ["Drama"]);
+        assert!(later.filters.tags.is_empty(), "tags still unread");
+        assert_eq!(d.open(&later).unwrap().filters.genres, ["Drama"]);
+        // A title order follows the account's, and relevance needs a search.
+        let mut sorted = Filters {
+            sort: DiscoverSort::Title(TitleOrder::Romaji),
+            ..Filters::default()
+        };
+        d.set_title_order(TitleOrder::Native);
+        assert_eq!(
+            d.key(MediaKind::Anime, &sorted).filters.sort,
+            DiscoverSort::Title(TitleOrder::Native)
+        );
+        sorted.sort = DiscoverSort::Relevance;
+        assert_eq!(
+            d.key(MediaKind::Anime, &sorted).filters.sort,
+            DiscoverSort::Trending
         );
     }
 
