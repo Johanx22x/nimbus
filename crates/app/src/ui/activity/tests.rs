@@ -683,25 +683,36 @@ fn a_long_downloads_list_scrolls_in_a_short_window(cx: &mut TestAppContext) {
     );
 }
 
+fn failing_covers(images: &Entity<ImageCache>, from: usize, n: usize, cx: &mut VisualTestContext) {
+    use crate::images::{ImageInput, Job, Lane, decode::DecodeError};
+    images.update(cx, |cache, cx| {
+        for i in from..from + n {
+            let job = Job::new(Lane::Art, || Err(DecodeError::UnknownFormat));
+            cache.request(format!("cover-{i}"), || ImageInput::Job(job), cx);
+        }
+    });
+}
+
 #[gpui::test]
 fn covers_show_only_while_they_load(cx: &mut TestAppContext) {
-    use crate::images::{ImageInput, Job, Lane, Lanes, decode::DecodeError};
+    use crate::images::Lanes;
 
     init(cx);
-    // No artwork slot: what is asked for waits, so the count holds still.
+    // One artwork slot: the covers end one by one.
     let lanes = Lanes {
         pages: 1,
         fetches: 1,
-        art: 0,
+        art: 1,
     };
     let images = cx.new(|_| ImageCache::with_lanes(1024 * 1024, lanes));
     let services = cx.new(|_| Services::detached());
-    let (_root, cx) = cx.add_window_view({
+    let (root, cx) = cx.add_window_view({
         let images = images.clone();
         |window, cx| AppRoot::new(images, services, window, cx)
     });
     cx.simulate_resize(size(px(1280.0), px(800.0)));
     cx.run_until_parked();
+    let activity = indicator(&root, cx);
     click(cx, "activity-chip");
     assert!(cx.debug_bounds("activity-popover").is_some());
     assert!(
@@ -709,22 +720,60 @@ fn covers_show_only_while_they_load(cx: &mut TestAppContext) {
         "nothing loads: no row, and no footer either"
     );
 
-    images.update(cx, |cache, cx| {
-        for i in 0..4 {
-            let job = Job::new(Lane::Art, || Err(DecodeError::UnknownFormat));
-            cache.request(format!("cover-{i}"), || ImageInput::Job(job), cx);
+    failing_covers(&images, 0, 4, cx);
+    let row = |cx: &mut VisualTestContext| activity.read_with(cx, ActivityIndicator::covers_row);
+    let first = row(cx).expect("the row shows");
+    assert_eq!(first.left, 4);
+    assert!(first.done.abs() < 1e-6, "it starts empty: {first:?}");
+    let label = cx.update(|_, cx| cx.t_args("activity-covers-left", &count(4)));
+    assert_eq!(label, "4 left");
+
+    // Step by step, the count follows the cache and the bar only grows.
+    let mut last = 0.0_f32;
+    let mut steps = 0;
+    while cx.executor().tick() {
+        let loading = images.read_with(cx, |c, _| c.artwork_loading());
+        if loading == 0 {
+            break;
         }
-        assert_eq!(cache.in_flight(), 4);
-        // Nothing started, so the cache did not announce it.
-        cx.notify();
-    });
+        let now = row(cx).expect("still loading");
+        assert_eq!(now.left, loading);
+        assert!(now.done + 1e-6 >= last, "the bar never shrinks: {now:?}");
+        last = now.done;
+        steps += 1;
+    }
+    assert!(steps > 0 && last >= 0.74, "it came near the end: {last}");
     cx.run_until_parked();
-    let row = bounds(cx, "activity-covers");
+    let row_bounds = bounds(cx, "activity-covers");
     let popover = bounds(cx, "activity-popover");
-    assert!(row.bottom() <= popover.bottom(), "the popover's last row");
-    assert!(row.top() > bounds(cx, "activity-body").bottom() - px(0.5));
-    let left = cx.update(|_, cx| cx.t_args("activity-covers-left", &count(4)));
-    assert_eq!(left, "4 left");
-    let bar = bounds(cx, "activity-covers-bar");
-    assert!(bar.size.width < px(0.5), "none done yet: {bar:?}");
+    assert!(
+        row_bounds.bottom() <= popover.bottom(),
+        "the popover's last row"
+    );
+    assert!(row_bounds.top() > bounds(cx, "activity-body").bottom() - px(0.5));
+    let full = bounds(cx, "activity-covers-bar");
+    assert!(
+        (full.size.width - (row_bounds.size.width - px(12.0))).abs() < px(1.0),
+        "a moment full once done: {full:?} in {row_bounds:?}"
+    );
+    assert_eq!(row(cx), Some(CoversRow { left: 0, done: 1.0 }));
+
+    cx.executor()
+        .advance_clock(COVERS_GRACE + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(row(cx), None);
+    assert!(cx.debug_bounds("activity-covers").is_none(), "then it goes");
+
+    // A new batch starts empty, even inside the last one's grace.
+    failing_covers(&images, 10, 2, cx);
+    cx.run_until_parked();
+    assert_eq!(
+        row(cx),
+        Some(CoversRow { left: 0, done: 1.0 }),
+        "in its grace"
+    );
+    failing_covers(&images, 20, 2, cx);
+    let next = row(cx).expect("loading again");
+    assert_eq!(next.left, 2);
+    assert!(next.done.abs() < 1e-6, "{next:?}");
 }

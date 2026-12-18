@@ -45,6 +45,18 @@ const POPOVER_WIDTH: f32 = 340.0;
 const TICK: Duration = Duration::from_secs(30);
 /// One turn of the syncing spinner.
 const SPIN: Duration = Duration::from_millis(900);
+/// How long the covers row stays, full, after the last cover loaded.
+const COVERS_GRACE: Duration = Duration::from_millis(400);
+
+/// The popover's covers row: covers left, and how much of the batch is
+/// done, from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoversRow {
+    /// Covers and banners still loading.
+    pub left: usize,
+    /// The share of the batch done since the cache was last idle.
+    pub done: f32,
+}
 
 /// What the indicator asks of the root and the download engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,9 +81,12 @@ pub struct ActivityIndicator {
     focus: FocusHandle,
     /// The popover's body, which scrolls in a short window.
     scroll: SmoothScrollHandle,
-    /// The most images in flight since the cache was last idle: the
-    /// covers row's bar measures what is left against it.
-    covers_peak: usize,
+    /// The cache's [`ImageCache::artwork_finished`] when it was last
+    /// idle: what ended since then is the batch the covers row shows.
+    covers_base: usize,
+    /// A batch just ended: the row stays full a moment, so a pause
+    /// between two bursts of covers does not make it flicker.
+    covers_grace: Option<Task<()>>,
     _tick: Task<()>,
 }
 
@@ -296,13 +311,8 @@ impl ActivityIndicator {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
-        cx.observe(&images, |this, images, cx| {
-            let left = images.read(cx).in_flight();
-            this.covers_peak = if left == 0 {
-                0
-            } else {
-                this.covers_peak.max(left)
-            };
+        cx.observe(&images, |this, _, cx| {
+            this.follow_covers(cx);
             if this.open {
                 cx.notify();
             }
@@ -325,9 +335,50 @@ impl ActivityIndicator {
             chip_hovered: false,
             focus: cx.focus_handle().tab_stop(true).tab_index(0),
             scroll: SmoothScrollHandle::new(),
-            covers_peak: 0,
+            covers_base: 0,
+            covers_grace: None,
             _tick: tick,
         }
+    }
+
+    /// Follows the cache's covers: a batch starts once nothing was
+    /// loading, and when it ends the row lingers for [`COVERS_GRACE`].
+    fn follow_covers(&mut self, cx: &mut Context<Self>) {
+        let images = self.images.read(cx);
+        let (left, finished) = (images.artwork_loading(), images.artwork_finished());
+        if left > 0 {
+            self.covers_grace = None;
+            return;
+        }
+        if finished > self.covers_base {
+            self.covers_base = finished;
+            self.covers_grace = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COVERS_GRACE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.covers_grace = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    /// The covers row now, or `None` when nothing loads. The bar is the
+    /// covers done since the cache was last idle over those and the ones
+    /// left, so it starts empty and only new requests take it back.
+    #[must_use]
+    pub fn covers_row(&self, cx: &App) -> Option<CoversRow> {
+        let images = self.images.read(cx);
+        let left = images.artwork_loading();
+        if left == 0 {
+            return self
+                .covers_grace
+                .is_some()
+                .then_some(CoversRow { left: 0, done: 1.0 });
+        }
+        let done = images.artwork_finished().saturating_sub(self.covers_base);
+        #[allow(clippy::cast_precision_loss)] // A few hundred at most.
+        let share = done as f32 / (done + left) as f32;
+        Some(CoversRow { left, done: share })
     }
 
     /// Draws the 68 px sidebar's mark (`true`) or the full chip.
@@ -797,7 +848,7 @@ impl ActivityIndicator {
         let services = self.services.read(cx);
         let network = services.network();
         let downloads = services.downloads().to_vec();
-        let left = self.images.read(cx).in_flight();
+        let covers = self.covers_row(cx);
         let (net, net_color) = match network {
             Network::Online => (Some(cx.t("activity-online")), c.success),
             Network::Offline => (Some(cx.t("activity-no-connection")), c.accent_hover),
@@ -854,9 +905,7 @@ impl ActivityIndicator {
                         .child(Self::card_element(card, &theme, cx))
                         .child(Self::downloads(&downloads, &theme, cx)),
                 ))
-                .when(left > 0, |d| {
-                    d.child(Self::covers(left, self.covers_peak.max(left), &theme, cx))
-                }),
+                .when_some(covers, |d, row| d.child(Self::covers(row, &theme, cx))),
         )
         .with_priority(1)
     }
@@ -934,11 +983,10 @@ impl ActivityIndicator {
 
     /// The popover's last row while covers load, like a download: how
     /// many are left, and a bar of how far the batch has come. It goes
-    /// away once nothing is loading.
-    fn covers(left: usize, peak: usize, theme: &Theme, cx: &App) -> impl IntoElement {
+    /// away a moment after nothing is loading.
+    fn covers(row: CoversRow, theme: &Theme, cx: &App) -> impl IntoElement {
         let c = theme.colors;
-        #[allow(clippy::cast_precision_loss)] // A few hundred at most.
-        let done = 1.0 - left as f32 / peak.max(1) as f32;
+        let CoversRow { left, done } = row;
         div()
             .debug_selector(|| "activity-covers".into())
             .mx(px(6.0))
@@ -1077,6 +1125,8 @@ impl ActivityIndicator {
 
 impl Render for ActivityIndicator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Requests that start no job yet do not notify; catch up here.
+        self.follow_covers(cx);
         let activity = self.activity(cx);
         let now = SystemTime::now();
         let has_tracker = self.services.read(cx).tracker().is_some();
