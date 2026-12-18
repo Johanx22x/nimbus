@@ -769,6 +769,10 @@ impl Engine {
             Opened::Not(state, err) => {
                 if err.as_ref().is_some_and(Error::needs_login) {
                     self.refused = Some(token_digest);
+                }
+                // Refused by the tracker, or ran out while the app was
+                // closed: either way nobody is signed in now.
+                if state == SessionState::Expired {
                     self.close_session();
                 }
                 let retry_in = err.as_ref().filter(|e| e.is_transient()).map(retry_after);
