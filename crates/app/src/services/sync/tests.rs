@@ -1007,3 +1007,76 @@ fn an_adult_work_in_the_lists_counts_whatever_the_setting() {
     e.sign_out();
     assert_eq!(e.take_ended().map(|x| x.adult), Some(false));
 }
+
+#[test]
+fn without_an_owner_on_record_no_session_opens() {
+    let f = fixture();
+    // The owner cannot be written; the sign-out note still reads.
+    sql(
+        &f,
+        "CREATE TRIGGER no_owner BEFORE INSERT ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    let shared = crate::services::session::SharedSession::default();
+    let mut e = engine(&f, true);
+    e.share_session(shared.clone());
+    let report = e.cycle(now());
+    assert_eq!(report.status.session, SessionState::Unverified);
+    assert!(report.status.last_error.is_some());
+    assert!(report.retry_in.is_some(), "tried again later");
+    assert!(report.remote.is_none(), "no lists read");
+    assert!(shared.get(now()).is_none(), "no session for the catalogue");
+    let work = f.store.works(None).unwrap()[0].id;
+    assert_eq!(f.store.link(work, e.key()).unwrap(), None, "nothing linked");
+}
+
+#[test]
+fn a_pass_stops_if_the_state_changed_hands_under_its_session() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    // Another owner on record, behind the kept session's back.
+    sql(
+        &f,
+        "UPDATE tracker_state SET owner = '99'; DELETE FROM tracker_links;",
+    );
+    let report = e.cycle(now());
+    assert!(report.status.last_error.is_some());
+    assert!(!report.links_changed);
+    let work = f.store.works(None).unwrap()[0].id;
+    assert_eq!(
+        f.store.link(work, e.key()).unwrap(),
+        None,
+        "the session's lists are not linked into another account's state"
+    );
+}
+
+#[test]
+fn the_catch_up_after_a_switch_goes_to_the_new_account() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    e.sign_in(&token());
+    e.cycle(now());
+    // Read by the second account before its list has the work.
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(
+        !e.record_progress(chapters[1], read_now()).unwrap(),
+        "unlinked"
+    );
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Planning,
+        0,
+    ));
+    let before = f.fake.writes().len();
+    let report = e.cycle(now());
+    let pushed = pushed_since(&f, before);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].progress.map(|p| p.count), Some(2));
+    assert_eq!(report.status.held, 0);
+}

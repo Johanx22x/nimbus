@@ -623,6 +623,38 @@ mod tests {
         assert!(s.take_due(t0 + Duration::from_secs(30)));
     }
 
+    #[test]
+    fn an_account_switch_clears_the_old_lists_before_the_new_ones_show() {
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let mut engine = fixtures::engine(&f, true);
+        let (tx, rx) = async_channel::unbounded();
+        let mut schedule = Schedule::default();
+        run_pass(&mut engine, &tx, &mut schedule);
+        while rx.try_recv().is_ok() {}
+
+        f.fake.switch_account(tracker::Viewer {
+            id: tracker::UserId(8),
+            name: "second-reader".into(),
+            display_adult: None,
+        });
+        engine.sign_in(&fixtures::token());
+        run_pass(&mut engine, &tx, &mut schedule);
+        let mut order = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Event::Remote(r) => order.push(match r.owner {
+                    None => "cleared",
+                    Some(tracker::UserId(8)) => "new lists",
+                    Some(_) => "old lists",
+                }),
+                Event::Ended(_) => order.push("ended"),
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["cleared", "ended", "new lists"]);
+    }
+
     /// Waits up to five seconds for an event that `want` accepts.
     fn wait_for<T>(rx: &async_channel::Receiver<Event>, want: impl Fn(&Event) -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(5);
