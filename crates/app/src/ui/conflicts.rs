@@ -6,14 +6,19 @@
 //! both values with when they changed, and two choices: keep this
 //! device's, or keep the tracker's. Nothing of a work is sent until it is
 //! answered; the rest of the sync goes on meanwhile.
+//!
+//! Escape closes it, as "Later" does, and focus goes back to the
+//! activity chip. Its buttons are reached with Tab and pressed with
+//! Enter or Space. A choice is made only on the conflict as it was
+//! drawn: one that changed meanwhile is drawn again instead.
 
 use std::time::SystemTime;
 
 use domain::conflict::{ConflictSide, Keep, SyncConflict};
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, App, Context, Entity, EventEmitter, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 
@@ -66,9 +71,19 @@ impl ConflictDialog {
         }
     }
 
-    /// Settles the conflict of `work` as `keep` says.
-    pub fn choose(&mut self, work: domain::ids::WorkId, keep: Keep, cx: &mut Context<Self>) {
-        self.services.read(cx).resolve_conflict(work, keep);
+    /// Settles `shown`, the conflict as drawn, as `keep` says. If what
+    /// is stored changed since it was drawn, nothing is settled and the
+    /// dialog draws it again, so the user answers what they see.
+    pub fn choose(&mut self, shown: &SyncConflict, keep: Keep, cx: &mut Context<Self>) {
+        let services = self.services.read(cx);
+        let now = services
+            .status()
+            .conflicts
+            .iter()
+            .find(|c| c.work == shown.work);
+        if now == Some(shown) {
+            services.resolve_conflict(*shown, keep);
+        }
         cx.notify();
     }
 }
@@ -99,12 +114,13 @@ fn progress_text(n: u32, tab: MediaKind, cx: &App) -> SharedString {
     )
 }
 
-/// One side's column.
+/// One side's column. `gone` draws the tracker's side of an entry it
+/// no longer has.
 fn side(
     label: SharedString,
     s: &ConflictSide,
     c: &SyncConflict,
-    tab: MediaKind,
+    (tab, gone): (MediaKind, bool),
     now: SystemTime,
     cx: &App,
 ) -> impl IntoElement {
@@ -145,17 +161,24 @@ fn side(
                 .text_color(col.text_sub)
                 .child(label),
         )
-        .child(value(progress_text(s.progress, tab, cx), c.progress))
-        .child(value(
-            status_label(convert::to_remote_status(s.status), tab, cx),
-            c.status,
-        ))
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(col.text_muted)
-                .child(when),
-        )
+        .when(gone, |d| {
+            d.child(
+                value(cx.t("conflict-removed"), true).debug_selector(|| "conflict-removed".into()),
+            )
+        })
+        .when(!gone, |d| {
+            d.child(value(progress_text(s.progress, tab, cx), c.progress))
+                .child(value(
+                    status_label(convert::to_remote_status(s.status), tab, cx),
+                    c.status,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(col.text_muted)
+                        .child(when),
+                )
+        })
 }
 
 impl ConflictDialog {
@@ -168,7 +191,7 @@ impl ConflictDialog {
     ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let (title, tab) = work_of(c, self.services.read(cx));
-        let work = c.work;
+        let shown = *c;
         div()
             .debug_selector(|| "conflict-row".into())
             .flex()
@@ -193,7 +216,7 @@ impl ConflictDialog {
                         cx.t("conflict-this-device"),
                         &c.device,
                         c,
-                        tab,
+                        (tab, false),
                         now,
                         cx,
                     ))
@@ -201,7 +224,7 @@ impl ConflictDialog {
                         cx.t("conflict-the-tracker"),
                         &c.tracker,
                         c,
-                        tab,
+                        (tab, c.removed),
                         now,
                         cx,
                     )),
@@ -221,7 +244,7 @@ impl ConflictDialog {
                         )
                         .debug_selector(|| "conflict-keep-tracker".into())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose(work, Keep::Tracker, cx);
+                            this.choose(&shown, Keep::Tracker, cx);
                         })),
                     )
                     .child(
@@ -233,7 +256,7 @@ impl ConflictDialog {
                         )
                         .debug_selector(|| "conflict-keep-device".into())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose(work, Keep::Device, cx);
+                            this.choose(&shown, Keep::Device, cx);
                         })),
                     ),
             )
@@ -276,6 +299,12 @@ impl Render for ConflictDialog {
         );
         super::focus_trap(div().id("conflict-dialog"), &self.trap)
             .debug_selector(|| "conflict-dialog".into())
+            .on_key_down(cx.listener(|_, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    cx.emit(ConflictEvent::Close);
+                }
+            }))
             .w_full()
             .max_w(CONFLICT_DIALOG_MAX)
             .max_h(tall)

@@ -66,8 +66,9 @@ pub enum Command {
     ),
     /// Remove the token and end the session.
     SignOut(Sender<super::sync::SignOut>),
-    /// Settle a sync conflict as the user chose (ADR 0016).
-    ResolveConflict(domain::ids::WorkId, domain::conflict::Keep),
+    /// Settle a sync conflict as the user chose (ADR 0016), if it is
+    /// still as the user saw it.
+    ResolveConflict(Box<domain::conflict::SyncConflict>, domain::conflict::Keep),
     /// Queue adding a work to the lists, show it there and send it.
     AddToList(
         super::sync::ListAdd,
@@ -230,8 +231,8 @@ fn handle(
             let _ = events.send_blocking(Event::Status(engine.current_status()));
             let _ = reply.send_blocking(signed_in);
         }
-        Command::ResolveConflict(work, keep) => {
-            match engine.resolve_conflict(work, keep, SystemTime::now()) {
+        Command::ResolveConflict(shown, keep) => {
+            match engine.resolve_shown_conflict(*shown, keep, SystemTime::now()) {
                 // This device's values go out with the next pass.
                 Ok(true) => schedule.now(now),
                 Ok(false) => {}

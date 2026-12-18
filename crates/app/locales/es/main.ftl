@@ -132,8 +132,8 @@ activity-sign-in-again = Volver a iniciar sesión
 activity-open-settings = Abrir ajustes
 activity-see-changes = Ver cambios
 activity-needs-you = { $count ->
-    [one] 1 cambio te necesita
-   *[other] { $count } cambios te necesitan
+    [one] 1 cambio requiere tu decisión
+   *[other] { $count } cambios requieren tu decisión
 }
 activity-review = Revisar
 conflict-title = Cambios en los dos lados
@@ -155,6 +155,7 @@ conflict-changed-unknown = Cambiado en un momento desconocido
 conflict-keep-device = Quedarme con este dispositivo
 conflict-keep-tracker = Quedarme con el tracker
 conflict-later = Más tarde
+conflict-removed = Quitado en el tracker
 activity-download-left = { $rate } · quedan { $minutes } min
 activity-downloads = Descargas
 activity-nothing-downloading = No se está descargando nada.

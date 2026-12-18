@@ -155,6 +155,7 @@ conflict-changed-unknown = Changed at an unknown time
 conflict-keep-device = Keep this device
 conflict-keep-tracker = Keep the tracker
 conflict-later = Later
+conflict-removed = Removed on the tracker
 activity-download-left = { $rate } · { $minutes } min left
 activity-downloads = Downloads
 activity-nothing-downloading = Nothing downloading.

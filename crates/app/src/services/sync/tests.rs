@@ -2216,7 +2216,7 @@ fn a_write_whose_answer_was_lost_is_not_taken_for_a_change_on_the_tracker() {
 }
 
 /// "Lantern Atlas" read to 3 here while removed from the tracker.
-fn removed_while_reading(f: &Fixture, e: &mut Engine) {
+pub(crate) fn removed_while_reading(f: &Fixture, e: &mut Engine) {
     e.cycle(now());
     let chapters = chapters_of(&f.store, "Lantern Atlas");
     for (at, c) in (10..).zip(chapters.iter().take(3)) {

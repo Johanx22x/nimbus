@@ -639,10 +639,16 @@ impl Services {
         self.send(Command::SyncNow);
     }
 
-    /// Settles the sync conflict of `work` as the user chose: this
-    /// device's values go to the tracker, or the tracker's are kept.
-    pub fn resolve_conflict(&self, work: domain::ids::WorkId, keep: domain::conflict::Keep) {
-        self.send(Command::ResolveConflict(work, keep));
+    /// Settles the sync conflict `shown` as the user chose: this
+    /// device's values go to the tracker, or the tracker's are kept. One
+    /// that changed since it was shown is not settled; the worker sends
+    /// it anew instead.
+    pub fn resolve_conflict(
+        &self,
+        shown: domain::conflict::SyncConflict,
+        keep: domain::conflict::Keep,
+    ) {
+        self.send(Command::ResolveConflict(Box::new(shown), keep));
     }
 
     /// Records reading progress at once, on a background thread, with the

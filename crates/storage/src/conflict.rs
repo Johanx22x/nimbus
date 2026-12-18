@@ -211,6 +211,35 @@ impl Store {
         keep: Keep,
         now: Timestamp,
     ) -> Result<bool> {
+        self.resolve_in(tracker, work, None, keep, now)
+    }
+
+    /// As [`Store::resolve_sync_conflict`], only if the stored conflict
+    /// is still `shown`, as the user saw it: one that changed since it
+    /// was drawn is left for the user to see again. Returns whether it
+    /// was settled.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only. Nothing changes then.
+    pub fn resolve_sync_conflict_as_shown(
+        &self,
+        tracker: &TrackerKey,
+        shown: SyncConflict,
+        keep: Keep,
+        now: Timestamp,
+    ) -> Result<bool> {
+        self.resolve_in(tracker, shown.work, Some(shown), keep, now)
+    }
+
+    fn resolve_in(
+        &self,
+        tracker: &TrackerKey,
+        work: WorkId,
+        shown: Option<SyncConflict>,
+        keep: Keep,
+        now: Timestamp,
+    ) -> Result<bool> {
         let tracker = tracker.clone();
         self.write(move |tx| {
             let Some(owner) = owner_in(tx, &tracker)?.map(|o| o.account) else {
@@ -222,6 +251,9 @@ impl Store {
             else {
                 return Ok(false);
             };
+            if shown.is_some_and(|s| s != c) {
+                return Ok(false);
+            }
             tx.execute(
                 "DELETE FROM sync_conflicts WHERE tracker = ?1 AND owner = ?2 AND work_id = ?3",
                 params![tracker.as_str(), owner.as_str(), work.raw()],
@@ -846,5 +878,38 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn a_conflict_changed_since_it_was_shown_is_not_settled() {
+        let (_dir, store, key, work) = setup();
+        let shown = conflict(work);
+        let mut stored = shown;
+        stored.tracker.progress = 2;
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![stored])
+            .unwrap();
+        assert!(
+            !store
+                .resolve_sync_conflict_as_shown(
+                    &key,
+                    shown,
+                    Keep::Device,
+                    Timestamp::from_millis(9)
+                )
+                .unwrap()
+        );
+        assert_eq!(store.sync_conflicts(&key).unwrap(), [stored]);
+        assert_eq!(queued(&store, &key), []);
+        assert!(
+            store
+                .resolve_sync_conflict_as_shown(
+                    &key,
+                    stored,
+                    Keep::Device,
+                    Timestamp::from_millis(9)
+                )
+                .unwrap()
+        );
     }
 }

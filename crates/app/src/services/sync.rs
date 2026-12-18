@@ -569,6 +569,30 @@ impl Engine {
             .resolve_sync_conflict(&self.key, work, keep, Timestamp::from_system_time(now))
     }
 
+    /// As [`Engine::resolve_conflict`], only if the stored conflict is
+    /// still `shown`: one that changed since the user saw it is left, and
+    /// the screens get it anew.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub fn resolve_shown_conflict(
+        &self,
+        shown: SyncConflict,
+        keep: Keep,
+        now: SystemTime,
+    ) -> storage::Result<bool> {
+        if !matches!(self.signed.get(), Signed::OnRecord | Signed::Account(_)) {
+            return Ok(false);
+        }
+        self.store.resolve_sync_conflict_as_shown(
+            &self.key,
+            shown,
+            keep,
+            Timestamp::from_system_time(now),
+        )
+    }
+
     /// Who is signed in, as the progress writes read it.
     #[must_use]
     pub fn signed_in_account(&self) -> SignedInAccount {

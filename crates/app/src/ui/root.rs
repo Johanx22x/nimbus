@@ -454,7 +454,9 @@ impl AppRoot {
             window,
             |this, _, ConflictEvent::Close, window, cx| {
                 this.conflicts = None;
-                window.focus(&this.focus, cx);
+                // Back where the dialog was opened from.
+                let chip = this.activity.read(cx).focus_handle().clone();
+                window.focus(&chip, cx);
                 cx.notify();
             },
         )

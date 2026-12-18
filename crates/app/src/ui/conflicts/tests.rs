@@ -35,10 +35,20 @@ fn init(cx: &mut TestAppContext) {
 /// A library whose "Lantern Atlas" waits for the user: read to 3 here,
 /// reset to 0 on the tracker. Services start over it, as a new run.
 fn waiting(cx: &mut TestAppContext) -> (Fixture, Entity<Services>, Inline) {
+    waiting_on(cx, |f, e| {
+        fixtures::reset_while_reading(f, e);
+        e.cycle(SystemTime::now());
+    })
+}
+
+/// As [`waiting`], with the conflict `make` leaves.
+fn waiting_on(
+    cx: &mut TestAppContext,
+    make: impl FnOnce(&Fixture, &mut crate::services::sync::Engine),
+) -> (Fixture, Entity<Services>, Inline) {
     let f = fixtures::fixture();
     let mut e = fixtures::engine(&f, true);
-    fixtures::reset_while_reading(&f, &mut e);
-    e.cycle(SystemTime::now());
+    make(&f, &mut e);
     assert_eq!(e.current_status().conflicts.len(), 1);
     drop(e);
     let config = Config {
@@ -211,4 +221,104 @@ fn the_dialog_is_centred_and_fits_at_any_size(cx: &mut TestAppContext) {
             );
         }
     }
+}
+
+fn press(cx: &mut VisualTestContext, key: &'static str) {
+    cx.simulate_keystrokes(key);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn escape_closes_the_dialog_and_gives_focus_back_to_the_chip(cx: &mut TestAppContext) {
+    init(cx);
+    let (f, services, mut worker) = waiting(cx);
+    let (root, cx) = root(&services, 1280.0, 800.0, cx);
+    open_dialog(&mut worker, cx);
+    // From one of its buttons, as from the dialog itself.
+    press(cx, "tab");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(root.read_with(cx, |r, _| r.conflict_dialog().is_none()));
+    assert_eq!(worker.pump(), 0, "nothing was chosen");
+    let chip = root.read_with(cx, |r, cx| r.activity().read(cx).focus_handle().clone());
+    assert!(cx.update(|window, _| chip.is_focused(window)));
+    worker.pass();
+    assert_eq!(updates(&f), Vec::<u32>::new(), "still held");
+}
+
+#[gpui::test]
+fn the_choices_are_reached_with_tab_and_pressed_with_enter(cx: &mut TestAppContext) {
+    init(cx);
+    let (f, services, mut worker) = waiting(cx);
+    let (root, cx) = root(&services, 1280.0, 800.0, cx);
+    open_dialog(&mut worker, cx);
+    // Keep the tracker, then Keep this device.
+    press(cx, "tab");
+    press(cx, "tab");
+    press(cx, "enter");
+    assert_eq!(worker.pump(), 1);
+    cx.run_until_parked();
+    assert!(root.read_with(cx, |r, _| r.conflict_dialog().is_none()));
+    worker.pass();
+    assert_eq!(updates(&f), [3], "this device's value went");
+}
+
+#[gpui::test]
+fn space_presses_a_choice_too(cx: &mut TestAppContext) {
+    init(cx);
+    let (f, services, mut worker) = waiting(cx);
+    let (_root, cx) = root(&services, 1280.0, 800.0, cx);
+    open_dialog(&mut worker, cx);
+    press(cx, "tab");
+    press(cx, "space");
+    assert_eq!(worker.pump(), 1);
+    worker.pass();
+    cx.run_until_parked();
+    assert_eq!(updates(&f), Vec::<u32>::new(), "the tracker's was kept");
+}
+
+#[gpui::test]
+fn a_conflict_that_changed_since_it_was_drawn_is_drawn_again(cx: &mut TestAppContext) {
+    init(cx);
+    let (f, services, mut worker) = waiting(cx);
+    let (root, cx) = root(&services, 1280.0, 800.0, cx);
+    open_dialog(&mut worker, cx);
+    // A pass stored new values the dialog has not drawn yet.
+    let key = fixtures::engine(&f, true).key().clone();
+    let mut stored = f.store.sync_conflicts(&key).unwrap();
+    stored[0].tracker.progress = 2;
+    let owner = crate::services::sync::account_id(tracker::UserId(7));
+    f.store
+        .set_sync_conflicts(&key, &owner, stored.clone())
+        .unwrap();
+    click(cx, "conflict-keep-device");
+    assert_eq!(worker.pump(), 1);
+    cx.run_until_parked();
+    assert!(
+        root.read_with(cx, |r, _| r.conflict_dialog().is_some()),
+        "still asking"
+    );
+    assert_eq!(
+        services.read_with(cx, |s, _| s.status().conflicts.clone()),
+        stored,
+        "with the values stored now"
+    );
+    assert_eq!(f.store.sync_conflicts(&key).unwrap(), stored);
+    // Answered as drawn now, it settles.
+    click(cx, "conflict-keep-device");
+    assert_eq!(worker.pump(), 1);
+    cx.run_until_parked();
+    assert!(root.read_with(cx, |r, _| r.conflict_dialog().is_none()));
+}
+
+#[gpui::test]
+fn a_removal_on_the_tracker_says_so(cx: &mut TestAppContext) {
+    init(cx);
+    let (_f, services, mut worker) = waiting_on(cx, fixtures::removed_while_reading);
+    let (_root, cx) = root(&services, 1280.0, 800.0, cx);
+    open_dialog(&mut worker, cx);
+    assert!(cx.debug_bounds("conflict-removed").is_some());
 }
