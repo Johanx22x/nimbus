@@ -142,13 +142,7 @@ pub fn run() -> ExitCode {
         cx.set_global(InstanceGuard(primary, writer));
         cx.set_global(Prefs::new(store));
         prefs::apply(cx);
-        let theme = Theme::for_installed(&cx.text_system().all_font_names());
-        tracing::info!(
-            "UI font: {}, titles: {}",
-            theme.font_family,
-            theme.display_family
-        );
-        cx.set_global(theme);
+        install_theme(cx);
         cx.bind_keys(key_bindings());
         cx.on_action(|_: &Quit, cx| quit(cx));
 
@@ -212,6 +206,17 @@ pub fn run() -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// Sets the theme for the fonts installed on this machine.
+fn install_theme(cx: &mut App) {
+    let theme = Theme::for_installed(&cx.text_system().all_font_names());
+    tracing::info!(
+        "UI font: {}, titles: {}",
+        theme.font_family,
+        theme.display_family
+    );
+    cx.set_global(theme);
 }
 
 /// The app's image cache: lanes sized to this machine, and downloads on
