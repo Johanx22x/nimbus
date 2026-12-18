@@ -1,0 +1,13 @@
+{
+  "data": {
+    "Media": {
+      "staff": {
+        "pageInfo": { "total": 38, "hasNextPage": false },
+        "edges": [
+          { "role": "Director", "node": { "id": 3001, "name": { "full": "Yuki Arai", "native": null }, "image": { "large": null, "medium": "https://s4.anilist.co/fictional/s3001-m.jpg" } } },
+          { "role": null, "node": { "id": 3002, "name": { "full": "Mei Kono", "native": "河野芽衣" }, "image": null } }
+        ]
+      }
+    }
+  }
+}

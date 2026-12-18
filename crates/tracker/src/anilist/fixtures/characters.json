@@ -1,0 +1,23 @@
+{
+  "data": {
+    "Media": {
+      "characters": {
+        "pageInfo": { "total": 24, "hasNextPage": true },
+        "edges": [
+          { "role": "MAIN",
+            "node": { "id": 1001, "name": { "full": "Hana Mizuno", "native": "水野花" }, "image": { "large": "https://s4.anilist.co/fictional/c1001-l.jpg", "medium": "https://s4.anilist.co/fictional/c1001-m.jpg" } },
+            "voiceActors": [
+              null,
+              { "id": 2001, "name": { "full": "Aoi Kanda", "native": "神田葵" }, "image": { "large": "https://s4.anilist.co/fictional/s2001-l.jpg", "medium": null }, "languageV2": "Japanese" }
+            ] },
+          { "role": "BACKGROUND",
+            "node": { "id": 1002, "name": { "full": "The Pine", "native": "The Pine" }, "image": { "large": "https://elsewhere.invalid/p.jpg", "medium": null } },
+            "voiceActors": [] },
+          { "role": "SUPPORTING", "node": { "id": 1003, "name": { "full": null, "native": null } }, "voiceActors": null },
+          { "role": "SUPPORTING", "node": { "id": "bad" } },
+          null
+        ]
+      }
+    }
+  }
+}

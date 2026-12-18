@@ -1,0 +1,11 @@
+{
+  "data": {
+    "Media": {
+      "streamingEpisodes": [ { "title": "Episode 9 - Ignored on Later Pages" } ],
+      "airingSchedule": {
+        "pageInfo": { "hasNextPage": false },
+        "nodes": [ { "episode": 3, "airingAt": 1950209600 }, { "episode": -1, "airingAt": 5 }, null ]
+      }
+    }
+  }
+}
