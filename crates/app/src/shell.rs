@@ -8,7 +8,7 @@ use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 use domain::product;
 use gpui::{
-    App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
+    App, AppContext as _, Bounds, KeyBinding, Pixels, TitlebarOptions, WindowBounds, WindowOptions,
     actions, point, px, size,
 };
 
@@ -238,7 +238,9 @@ fn window_options(settings: &Settings, cx: &App) -> WindowOptions {
             ))
         },
         |g| {
-            let bounds = Bounds::new(point(px(g.x), px(g.y)), size(px(g.width), px(g.height)));
+            let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+            let bounds = restored_bounds(&g, &displays)
+                .unwrap_or_else(|| Bounds::centered(None, size(px(g.width), px(g.height)), cx));
             if g.maximized {
                 WindowBounds::Maximized(bounds)
             } else {
@@ -256,6 +258,25 @@ fn window_options(settings: &Settings, cx: &App) -> WindowOptions {
         inactive_frame_interval: settings.inactive_frame_interval(defaults.inactive_frame_interval),
         ..defaults
     }
+}
+
+/// The least of a restored window that must be on a display: enough of the
+/// title bar to grab it.
+const MIN_VISIBLE: (f32, f32) = (64.0, 32.0);
+
+/// The saved bounds, if enough of them is on one of today's displays.
+/// `None` when a display was unplugged or the file holds a position no
+/// display has (X11 also wraps coordinates past 32767): the window then
+/// opens centred, at the saved size.
+fn restored_bounds(g: &WindowGeometry, displays: &[Bounds<Pixels>]) -> Option<Bounds<Pixels>> {
+    let bounds = Bounds::new(point(px(g.x), px(g.y)), size(px(g.width), px(g.height)));
+    displays
+        .iter()
+        .any(|display| {
+            let seen = display.intersect(&bounds).size;
+            seen.width >= px(MIN_VISIBLE.0) && seen.height >= px(MIN_VISIBLE.1)
+        })
+        .then_some(bounds)
 }
 
 fn geometry(bounds: WindowBounds) -> WindowGeometry {
@@ -321,6 +342,31 @@ mod tests {
             });
         }
         assert_eq!(events.len(), EVENT_QUEUE);
+    }
+
+    #[test]
+    fn a_saved_position_off_every_display_is_dropped() {
+        let screens = [
+            Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
+            Bounds::new(point(px(1920.0), px(0.0)), size(px(2560.0), px(1440.0))),
+        ];
+        let at = |x, y| WindowGeometry {
+            x,
+            y,
+            width: 800.0,
+            height: 600.0,
+            maximized: false,
+        };
+        // On the second screen, and hanging off the first one's left edge
+        // with its title bar still in reach: kept.
+        assert!(restored_bounds(&at(3000.0, 200.0), &screens).is_some());
+        assert!(restored_bounds(&at(-700.0, 100.0), &screens).is_some());
+        // Where an unplugged third screen was, past the X11 range, or
+        // with only a sliver left: dropped.
+        assert!(restored_bounds(&at(5000.0, 0.0), &screens).is_none());
+        assert!(restored_bounds(&at(40_000.0, 40_000.0), &screens).is_none());
+        assert!(restored_bounds(&at(-780.0, 100.0), &screens).is_none());
+        assert!(restored_bounds(&at(0.0, 0.0), &[]).is_none());
     }
 
     #[test]
