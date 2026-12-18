@@ -50,22 +50,42 @@ pub use loader::{LoaderConfig, PageLoader, ReadyCallback};
 pub use natural::natural_cmp;
 pub use source::{Direction, Page, PageSource};
 
+/// Opens a regular file for reading without following a link at the
+/// last component and without blocking on a FIFO or a device: paths come
+/// from folders and databases the user does not fully control.
+///
+/// # Errors
+///
+/// The open fails, or `path` is not a regular file.
+pub fn open_file(path: &Path) -> std::io::Result<File> {
+    let file = folder::open_page(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Opens a folder, CBZ/ZIP or EPUB, choosing by what `path` is.
 ///
 /// A folder is read as a folder of images. A file is read as an EPUB when
 /// it starts with the EPUB `mimetype` entry or ends in `.epub`, and as a
-/// ZIP of images otherwise.
+/// ZIP of images otherwise. A link is never followed, and anything that
+/// is neither a folder nor a regular file is refused.
 ///
 /// # Errors
 ///
 /// [`ReaderError::MalformedArchive`] for a file that is not a ZIP archive,
 /// and any error of the source it opens as.
 pub fn open(path: &Path, limits: BookLimits) -> Result<Box<dyn PageSource>, ReaderError> {
-    if path.is_dir() {
-        return Ok(Box::new(FolderSource::open(path, limits)?));
+    // `symlink_metadata` does not follow a link, unlike `is_dir`.
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        return Ok(Box::new(open_folder(path, limits, || {})?));
     }
     let mut head = Vec::with_capacity(58);
-    File::open(path)?.take(58).read_to_end(&mut head)?;
+    open_file(path)?.take(58).read_to_end(&mut head)?;
     if !head.starts_with(b"PK\x03\x04") {
         return Err(ReaderError::MalformedArchive("not a ZIP archive".into()));
     }
@@ -79,5 +99,38 @@ pub fn open(path: &Path, limits: BookLimits) -> Result<Box<dyn PageSource>, Read
         Ok(Box::new(EpubSource::open(path, limits)?))
     } else {
         Ok(Box::new(ArchiveSource::open(path, limits)?))
+    }
+}
+
+/// Opens `path` as a folder of images without following a link there.
+/// `between` runs after the open and before the listing, for tests.
+fn open_folder(
+    path: &Path,
+    limits: BookLimits,
+    between: impl FnOnce(),
+) -> Result<FolderSource, ReaderError> {
+    FolderSource::open_with(path, limits, false, between)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_swapped_for_a_link_while_opening_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("book");
+        let other = dir.path().join("other");
+        for d in [&book, &other] {
+            std::fs::create_dir(d).unwrap();
+            let png = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+            png.save(d.join("1.png")).unwrap();
+        }
+        assert!(open_folder(&book, BookLimits::default(), || {}).is_ok());
+        let swap = || {
+            std::fs::rename(&book, dir.path().join("moved")).unwrap();
+            std::os::unix::fs::symlink(&other, &book).unwrap();
+        };
+        assert!(open_folder(&book, BookLimits::default(), swap).is_err());
     }
 }

@@ -7,7 +7,6 @@
 //! time, after the whole central directory has been checked.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -48,7 +47,7 @@ pub(crate) struct GuardedZip {
 
 impl GuardedZip {
     pub(crate) fn open(path: &Path, limits: BookLimits) -> Result<Self, ReaderError> {
-        let file = File::open(path)?;
+        let file = crate::open_file(path)?;
         Self::new(Box::new(BufReader::new(file)), limits)
     }
 

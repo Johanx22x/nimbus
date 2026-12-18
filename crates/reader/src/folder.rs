@@ -18,8 +18,15 @@ use crate::{BookLimits, Page, PageSource, ReaderError};
 /// and other files are ignored. Symbolic links and names that are not
 /// UTF-8 are never read either; those that look like pages are counted in
 /// [`PageSource::skipped`], so the UI can say some pages were left out.
-/// The folder path itself may be a link: it is the user's choice.
+/// The folder path itself may be a link: it is the user's choice. The
+/// folder is held open, and pages are opened relative to it, so moving
+/// or swapping the folder after it was opened cannot redirect a read.
 pub struct FolderSource {
+    /// The folder, held open.
+    dir: File,
+    /// Page file names, in page order.
+    names: Vec<String>,
+    #[cfg(not(unix))]
     files: Vec<PathBuf>,
     pages: Vec<Page>,
     skipped: usize,
@@ -34,6 +41,35 @@ impl FolderSource {
     /// I/O errors, [`ReaderError::TooManyEntries`],
     /// [`ReaderError::EntryTooLarge`] or [`ReaderError::NoPages`].
     pub fn open(path: &Path, limits: BookLimits) -> Result<Self, ReaderError> {
+        Self::open_with(path, limits, true, || {})
+    }
+
+    /// Opens the folder at `path`, following a link there only when
+    /// `follow` is set, lists it, and checks that the path still names
+    /// the folder that was opened. `between` runs after the open and
+    /// before the listing, so tests can swap the folder there.
+    pub(crate) fn open_with(
+        path: &Path,
+        limits: BookLimits,
+        follow: bool,
+        between: impl FnOnce(),
+    ) -> Result<Self, ReaderError> {
+        let dir = open_dir(path, follow)?;
+        between();
+        let mut source = Self::list(path, limits, dir)?;
+        let now = if follow {
+            fs::metadata(path)?
+        } else {
+            fs::symlink_metadata(path)?
+        };
+        if !now.is_dir() || !same_inode(&source.dir.metadata()?, &now) {
+            return Err(io::Error::other("the folder changed while it was read").into());
+        }
+        source.limits = limits;
+        Ok(source)
+    }
+
+    fn list(path: &Path, limits: BookLimits, dir: File) -> Result<Self, ReaderError> {
         let mut found: Vec<(String, PathBuf, u64)> = Vec::new();
         let mut count: u64 = 0;
         let mut skipped = 0;
@@ -80,8 +116,13 @@ impl FolderSource {
                 size: Some(*size),
             })
             .collect();
-        let files = found.into_iter().map(|(_, path, _)| path).collect();
+        #[cfg(not(unix))]
+        let files = found.iter().map(|(_, path, _)| path.clone()).collect();
+        let names = found.into_iter().map(|(name, _, _)| name).collect();
         Ok(Self {
+            dir,
+            names,
+            #[cfg(not(unix))]
             files,
             pages,
             skipped,
@@ -110,9 +151,8 @@ impl PageSource for FolderSource {
 
     fn read_page(&self, index: usize) -> Result<Vec<u8>, ReaderError> {
         check_index(index, self.pages.len())?;
-        let path = &self.files[index];
         // The file may have been swapped since the folder was listed.
-        let file = open_page(path).map_err(|e| {
+        let file = self.open_page_at(index).map_err(|e| {
             if is_loop(&e) {
                 ReaderError::Symlink {
                     name: self.pages[index].name.to_string(),
@@ -141,10 +181,56 @@ impl PageSource for FolderSource {
     }
 }
 
+impl FolderSource {
+    /// Opens page `index` relative to the held folder.
+    #[cfg(unix)]
+    fn open_page_at(&self, index: usize) -> io::Result<File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = openat(&self.dir, self.names[index].as_str(), flags, Mode::empty())?;
+        Ok(File::from(fd))
+    }
+
+    #[cfg(not(unix))]
+    fn open_page_at(&self, index: usize) -> io::Result<File> {
+        open_page(&self.files[index])
+    }
+}
+
+/// Opens a folder, following a link at `path` only when `follow` is set.
+#[cfg(unix)]
+fn open_dir(path: &Path, follow: bool) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let nofollow = if follow { 0 } else { libc::O_NOFOLLOW };
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK | nofollow)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_dir(path: &Path, follow: bool) -> io::Result<File> {
+    if !follow && fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::other("symbolic link"));
+    }
+    File::open(path)
+}
+
+#[cfg(unix)]
+fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_inode(_: &fs::Metadata, b: &fs::Metadata) -> bool {
+    b.is_dir()
+}
+
 /// Opens a page without following a link and without blocking on a FIFO
 /// or a device, so a file swapped after listing cannot hang the reader.
 #[cfg(unix)]
-fn open_page(path: &Path) -> io::Result<File> {
+pub(crate) fn open_page(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .read(true)
@@ -154,7 +240,7 @@ fn open_page(path: &Path) -> io::Result<File> {
 
 /// Elsewhere, a check just before opening is the best std offers.
 #[cfg(not(unix))]
-fn open_page(path: &Path) -> io::Result<File> {
+pub(crate) fn open_page(path: &Path) -> io::Result<File> {
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(io::Error::other("symbolic link"));
     }

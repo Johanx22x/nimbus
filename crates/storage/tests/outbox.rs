@@ -327,3 +327,93 @@ fn a_late_update_cannot_lower_or_overwrite_a_newer_one() {
         12
     );
 }
+
+fn done(at_ms: i64) -> domain::progress::ChapterProgress {
+    domain::progress::ChapterProgress {
+        page: 9,
+        completed: true,
+        updated_at: at(at_ms),
+    }
+}
+
+#[test]
+fn progress_and_its_update_are_written_together_or_not_at_all() {
+    let (f, a, _, tracker) = setup();
+    let chapter = f.store.chapters(a).unwrap()[0].id;
+    let (recorded, queued) = f
+        .store
+        .set_progress_and_enqueue(chapter, done(20), Some((tracker.clone(), update(1))))
+        .unwrap();
+    assert!(recorded);
+    assert!(queued.is_some_and(|q| q.applied));
+    assert!(f.store.progress(chapter).unwrap().is_some());
+    let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!((pending[0].work, pending[0].update.chapters), (a, 1));
+    assert_eq!(pending[0].enqueued_at, at(20));
+
+    // Older progress is not recorded, so nothing is queued with it.
+    let (recorded, queued) = f
+        .store
+        .set_progress_and_enqueue(chapter, done(10), Some((tracker.clone(), update(5))))
+        .unwrap();
+    assert!(!recorded);
+    assert_eq!(queued, None);
+    assert_eq!(
+        f.store.outbox_dequeue(&tracker, 10).unwrap()[0]
+            .update
+            .chapters,
+        1
+    );
+
+    // An unknown chapter writes neither.
+    let missing = domain::ids::ChapterId::from_raw(9_999);
+    assert!(matches!(
+        f.store
+            .set_progress_and_enqueue(missing, done(30), Some((tracker.clone(), update(7)))),
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(
+        f.store.outbox_dequeue(&tracker, 10).unwrap()[0]
+            .update
+            .chapters,
+        1
+    );
+}
+
+#[test]
+fn resetting_attempts_gives_failed_entries_another_try() {
+    let (f, a, b, tracker) = setup();
+    let id = f
+        .store
+        .outbox_enqueue(a, &tracker, update(1), at(1))
+        .unwrap()
+        .id;
+    f.store
+        .outbox_enqueue(b, &tracker, update(2), at(2))
+        .unwrap();
+    f.store.outbox_fail(id, "refused").unwrap();
+    f.store.outbox_fail(id, "refused").unwrap();
+    assert_eq!(f.store.outbox_reset_attempts(&tracker).unwrap(), 1);
+    let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
+    assert!(pending.iter().all(|e| e.attempts == 0));
+}
+
+#[test]
+fn a_failed_enqueue_rolls_the_progress_back() {
+    let (f, a, _, tracker) = setup();
+    let chapter = f.store.chapters(a).unwrap()[0].id;
+    // Another connection makes every outbox insert fail.
+    let conn = rusqlite::Connection::open(f.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+    assert!(
+        f.store
+            .set_progress_and_enqueue(chapter, done(20), Some((tracker.clone(), update(1))))
+            .is_err()
+    );
+    assert_eq!(f.store.progress(chapter).unwrap(), None, "nothing was kept");
+    assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 0);
+}

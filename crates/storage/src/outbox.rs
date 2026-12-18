@@ -85,64 +85,23 @@ impl Store {
         at: Timestamp,
     ) -> Result<Enqueued> {
         let tracker = tracker.clone();
+        self.write(move |tx| enqueue_in(tx, work, &tracker, update, at))
+    }
+
+    /// Sets the failed attempts of every pending entry for `tracker`
+    /// back to zero, as when the user asks for another try. Returns how
+    /// many had failed.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn outbox_reset_attempts(&self, tracker: &TrackerKey) -> Result<usize> {
+        let tracker = tracker.clone();
         self.write(move |tx| {
-            require_work(tx, work)?;
-            let pending: Option<PendingRow> = tx
-                .query_row(
-                    "SELECT id, chapters, volumes, status, enqueued_at FROM outbox
-                     WHERE work_id = ?1 AND tracker = ?2",
-                    params![work.raw(), tracker.as_str()],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let (merged, at) = match pending {
-                None => (update, at),
-                Some((id, chapters, volumes, status, enqueued_at)) => {
-                    let old = ProgressUpdate {
-                        chapters: to_u32(chapters, "chapters")?,
-                        volumes: volumes.map(|v| to_u32(v, "volumes")).transpose()?,
-                        status: status
-                            .map(|s| s.parse::<ListStatus>())
-                            .transpose()
-                            .map_err(|e| Error::Invalid(e.to_string()))?,
-                    };
-                    let old_at = Timestamp::from_millis(enqueued_at);
-                    let merged = merge(old, old_at, update, at);
-                    if merged == old {
-                        return Ok(Enqueued {
-                            id: OutboxId::from_raw(id),
-                            applied: false,
-                        });
-                    }
-                    tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
-                    (merged, old_at.max(at))
-                }
-            };
-            let id: i64 = tx.query_row(
-                "INSERT INTO outbox (work_id, tracker, chapters, volumes, status, enqueued_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
-                params![
-                    work.raw(),
-                    tracker.as_str(),
-                    merged.chapters,
-                    merged.volumes,
-                    merged.status.map(ListStatus::as_str),
-                    at.as_millis()
-                ],
-                |row| row.get(0),
-            )?;
-            Ok(Enqueued {
-                id: OutboxId::from_raw(id),
-                applied: true,
-            })
+            Ok(tx.execute(
+                "UPDATE outbox SET attempts = 0 WHERE tracker = ?1 AND attempts > 0",
+                [tracker.as_str()],
+            )?)
         })
     }
 
@@ -224,4 +183,71 @@ impl Store {
             Ok(updated > 0)
         })
     }
+}
+
+/// [`Store::outbox_enqueue`] inside a write transaction.
+pub(crate) fn enqueue_in(
+    tx: &rusqlite::Transaction<'_>,
+    work: WorkId,
+    tracker: &TrackerKey,
+    update: ProgressUpdate,
+    at: Timestamp,
+) -> Result<Enqueued> {
+    require_work(tx, work)?;
+    let pending: Option<PendingRow> = tx
+        .query_row(
+            "SELECT id, chapters, volumes, status, enqueued_at FROM outbox
+                 WHERE work_id = ?1 AND tracker = ?2",
+            params![work.raw(), tracker.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (merged, at) = match pending {
+        None => (update, at),
+        Some((id, chapters, volumes, status, enqueued_at)) => {
+            let old = ProgressUpdate {
+                chapters: to_u32(chapters, "chapters")?,
+                volumes: volumes.map(|v| to_u32(v, "volumes")).transpose()?,
+                status: status
+                    .map(|s| s.parse::<ListStatus>())
+                    .transpose()
+                    .map_err(|e| Error::Invalid(e.to_string()))?,
+            };
+            let old_at = Timestamp::from_millis(enqueued_at);
+            let merged = merge(old, old_at, update, at);
+            if merged == old {
+                return Ok(Enqueued {
+                    id: OutboxId::from_raw(id),
+                    applied: false,
+                });
+            }
+            tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+            (merged, old_at.max(at))
+        }
+    };
+    let id: i64 = tx.query_row(
+        "INSERT INTO outbox (work_id, tracker, chapters, volumes, status, enqueued_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+        params![
+            work.raw(),
+            tracker.as_str(),
+            merged.chapters,
+            merged.volumes,
+            merged.status.map(ListStatus::as_str),
+            at.as_millis()
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(Enqueued {
+        id: OutboxId::from_raw(id),
+        applied: true,
+    })
 }

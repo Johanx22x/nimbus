@@ -39,13 +39,30 @@ const MAX_FAILED: usize = 4096;
 /// Encoded files larger than this are not read.
 pub const MAX_ENCODED: u64 = 64 * 1024 * 1024;
 
+/// Produces encoded bytes on the background executor, such as a cover
+/// page read out of an archive. Returns why it failed, for the log.
+pub type Loader = Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>;
+
 /// Where an image's encoded data comes from.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum ImageInput {
     /// Encoded bytes already in memory, such as a page from an archive.
     Bytes(Arc<[u8]>),
     /// A file on disk, such as a cached cover.
     Path(PathBuf),
+    /// Bytes a function reads when the decode starts, off the UI thread.
+    /// The cache still needs nothing from the crate that knows how.
+    Load(Loader),
+}
+
+impl std::fmt::Debug for ImageInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes(b) => write!(f, "Bytes({} bytes)", b.len()),
+            Self::Path(p) => f.debug_tuple("Path").field(p).finish(),
+            Self::Load(_) => f.write_str("Load(..)"),
+        }
+    }
 }
 
 /// What a request finds.
@@ -248,6 +265,13 @@ impl ImageCache {
 fn load(input: ImageInput, limits: DecodeLimits) -> Result<RenderImage, DecodeError> {
     match input {
         ImageInput::Bytes(bytes) => decode::decode(&bytes, limits),
+        ImageInput::Load(load) => {
+            let bytes = load().map_err(DecodeError::Invalid)?;
+            if bytes.len() as u64 > MAX_ENCODED {
+                return Err(DecodeError::TooLarge);
+            }
+            decode::decode(&bytes, limits)
+        }
         ImageInput::Path(path) => {
             use std::io::Read;
             let file =
@@ -300,6 +324,28 @@ mod tests {
             assert!(matches!(
                 cache.request("page-0", || input, cx),
                 ImageState::Loading
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn loaders_run_off_the_ui_thread_and_their_errors_count_as_failures(cx: &mut TestAppContext) {
+        let cache = cx.new(|_| ImageCache::new(1024 * 1024));
+        let ok: Loader = Arc::new(|| Ok(png(3, 3)));
+        let bad: Loader = Arc::new(|| Err("no such page".into()));
+        cache.update(cx, |cache, cx| {
+            cache.request("ok", || ImageInput::Load(ok), cx);
+            cache.request("bad", || ImageInput::Load(bad), cx);
+        });
+        cx.run_until_parked();
+        cache.update(cx, |cache, cx| {
+            assert!(matches!(
+                cache.request("ok", || unreachable!(), cx),
+                ImageState::Ready(_)
+            ));
+            assert!(matches!(
+                cache.request("bad", || unreachable!(), cx),
+                ImageState::Failed(_)
             ));
         });
     }

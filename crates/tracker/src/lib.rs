@@ -20,6 +20,8 @@ pub mod anilist;
 pub mod backup;
 pub mod editor;
 mod error;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
 mod http;
 pub mod limiter;
 pub mod login;
@@ -38,6 +40,17 @@ pub use model::{
     valid_list_name,
 };
 pub use token::AccessToken;
+
+/// Id of the adapter [`default_client`] returns, e.g. for its secret
+/// store entry, so the app needs no adapter's name.
+pub const DEFAULT_ID: &str = anilist::ID;
+
+/// The adapter the app uses, with its registered client ids read from
+/// the environment (ADR 0006).
+#[must_use]
+pub fn default_client() -> std::sync::Arc<dyn Tracker> {
+    std::sync::Arc::new(anilist::Client::new(anilist::ClientIds::from_env()))
+}
 
 /// Which registered client a login goes through (ADR 0006, fallback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,5 +293,15 @@ pub trait Tracker: Send + Sync {
         _op: &ListOp,
     ) -> Result<Vec<PlannedMutation>, Error> {
         Err(Error::Unsupported("custom lists"))
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+
+    #[test]
+    fn the_default_client_has_the_default_id() {
+        assert_eq!(default_client().id(), DEFAULT_ID);
     }
 }

@@ -36,8 +36,8 @@ spike has proposed a change that the maintainer has not decided yet.
 | rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`) |
 | aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`) |
 | rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`) |
-| sha2 | MIT OR Apache-2.0 | Image cache file names (a hash of the URL) and content checks; already in the tree through oo7 | in use (`fetch`) |
-| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies | in use (`tracker`) |
+| sha2 | MIT OR Apache-2.0 | Image cache file names and content checks (`fetch`); content hashes of scanned chapter files, so a moved file keeps its progress (app). Already in the tree through oo7 | in use (`fetch`, app) |
+| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming | in use (`tracker`, app) |
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
 | getrandom | MIT OR Apache-2.0 | Login state from the OS random source | in use (`tracker`) |
@@ -48,8 +48,8 @@ spike has proposed a change that the maintainer has not decided yet.
 | tracing, tracing-subscriber | MIT | Logs | in use (app) |
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
-| async-channel | Apache-2.0 OR MIT | Hands D-Bus and socket events to the UI thread | in use (app) |
-| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`) | in use (app) |
+| async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread | in use (app) |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`) | in use (app, `reader`) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
 Considered and left out: AVIF page decoding. The image crate decodes

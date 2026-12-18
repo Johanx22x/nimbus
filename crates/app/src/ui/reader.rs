@@ -24,7 +24,7 @@ const PAGE: (f32, f32) = (560.0, 800.0);
 
 /// The reader screen.
 pub struct ReaderView {
-    work: WorkKey,
+    work: Option<WorkKey>,
     scroll: SmoothScrollHandle,
 }
 
@@ -33,15 +33,15 @@ impl ReaderView {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            work: WorkKey(0),
+            work: None,
             scroll: SmoothScrollHandle::new(),
         }
     }
 
     /// Opens `work`, from the first page when it is another work.
     pub fn open(&mut self, work: WorkKey, cx: &mut Context<Self>) {
-        if self.work != work {
-            self.work = work;
+        if self.work != Some(work) {
+            self.work = Some(work);
             self.scroll.handle().set_offset(gpui::Point::default());
         }
         cx.notify();
@@ -57,8 +57,6 @@ impl Default for ReaderView {
 impl Render for ReaderView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
-        let mut title = FluentArgs::new();
-        title.set("number", self.work.0);
         let pages = (1..=PAGES).map(|n| {
             let mut args = FluentArgs::new();
             args.set("number", n);
@@ -92,7 +90,7 @@ impl Render for ReaderView {
                 div()
                     .px(theme.spacing.lg)
                     .py(theme.spacing.sm)
-                    .child(muted(cx.t_args("reader-title", &title), cx)),
+                    .child(muted(cx.t("reader-title"), cx)),
             )
             .child(
                 div()
