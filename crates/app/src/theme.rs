@@ -170,8 +170,12 @@ pub struct TypeScale {
     pub hero: Pixels,
 }
 
-/// Font weights, by role. Inter is a variable font, so the in-between
-/// weights the prototype uses render as written.
+/// Font weights, by role. Only weights a static font has are used: the
+/// Inter found on Linux is usually the static collection, where the
+/// prototype's in-between 550 and 650 snap to a neighbour chosen by the
+/// font matcher, not by the design. Card titles take 500, which keeps two
+/// lines of 14 px text light, and section titles and the primary button
+/// 700, a step above the 600 of segments and the selected nav row.
 #[derive(Clone, Copy, Debug)]
 pub struct Weights {
     /// Running text.
@@ -286,6 +290,11 @@ pub const FONT_PREFERENCE: &[&str] = &[
 /// The cut of the UI font for large titles, if installed. The prototype
 /// tightens its headings by 2% of the size; GPUI has no letter spacing,
 /// and Inter's display cut is drawn with that tighter spacing.
+///
+/// The fallback order for titles: "Inter Display" when the UI font is
+/// Inter and the display cut is installed too (the static collection
+/// ships both); else the UI font itself, Inter or whichever family of
+/// [`FONT_PREFERENCE`] was found first, at the same weights.
 pub const DISPLAY_FAMILY: (&str, &str) = ("Inter", "Inter Display");
 
 /// The design tokens.
@@ -398,9 +407,9 @@ impl Theme {
             },
             weights: Weights {
                 regular: FontWeight::NORMAL,
-                medium: FontWeight(550.0),
+                medium: FontWeight::MEDIUM,
                 semibold: FontWeight::SEMIBOLD,
-                strong: FontWeight(650.0),
+                strong: FontWeight::BOLD,
                 bold: FontWeight::BOLD,
                 heavy: FontWeight::EXTRA_BOLD,
             },
@@ -563,6 +572,15 @@ mod tests {
 
     fn installed(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn every_weight_is_one_a_static_font_has() {
+        let w = Theme::shelf_dark("Inter".into()).weights;
+        for weight in [w.regular, w.medium, w.semibold, w.strong, w.bold, w.heavy] {
+            assert!(weight.0 % 100.0 == 0.0, "{weight:?} would snap");
+        }
+        assert!(w.medium.0 < w.semibold.0 && w.semibold.0 < w.strong.0);
     }
 
     #[test]
