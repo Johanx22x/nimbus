@@ -1123,3 +1123,144 @@ fn the_last_earlier_rows_hand_focus_to_the_first_row_in_view(cx: &mut TestAppCon
         "{row:?} in {page:?}"
     );
 }
+
+/// [`fake`] with fourteen related works and fourteen recommendations on
+/// the anime, more than any window fits in a row.
+fn fake_with_many() -> Arc<CatalogFake> {
+    let fake = fake();
+    let mut p = page(MediaKind::Anime);
+    p.facts.related = (0..14)
+        .map(|i| RelatedWork {
+            relation: Relation::Sequel,
+            card: card(300 + i, MediaKind::Anime, &format!("Related {i}")),
+        })
+        .collect();
+    p.facts.recommendations = (0..14)
+        .map(|i| card(400 + i, MediaKind::Anime, &format!("Liked {i}")))
+        .collect();
+    fake.put_page(1, p);
+    fake
+}
+
+/// The bounds of `selector`, built at run time.
+fn named(rig: &mut Rig<'_>, selector: String) -> Option<Bounds<Pixels>> {
+    rig.cx.debug_bounds(Box::leak(selector.into_boxed_str()))
+}
+
+/// Checks that the `section`'s cards are one row inside the page box,
+/// then walks focus along it with the Right key to its last card, which
+/// ends in view.
+fn one_row_to_the_end(rig: &mut Rig<'_>, section: &str, row: &CoverRow) {
+    let page = rig.bounds("work-top").expect("the header");
+    let strip = named(rig, format!("{section}-row")).expect("the row");
+    assert!(
+        strip.left() >= page.left() - px(0.5) && strip.right() <= page.right() + px(0.5),
+        "{section}: {strip:?} past {page:?}"
+    );
+    let first = named(rig, format!("{section}-0")).expect("a card");
+    for i in 1..14 {
+        let b = named(rig, format!("{section}-{i}")).expect("every card is drawn");
+        assert_eq!(b.top(), first.top(), "{section}-{i} is on the first row");
+        assert!(b.left() > first.left());
+    }
+    let last = named(rig, format!("{section}-13")).expect("the last card");
+    assert!(
+        last.right() > strip.right(),
+        "the last card starts out of view"
+    );
+    assert!(
+        named(rig, format!("{section}-row-on")).is_some(),
+        "an arrow says there is more"
+    );
+    let h = rig.cx.update(|_, cx| row.handle(0, cx));
+    rig.cx.update(|window, cx| h.focus(window, cx));
+    rig.draw();
+    for _ in 0..13 {
+        rig.cx.simulate_keystrokes("right");
+        rig.draw();
+    }
+    let last_focus = rig.cx.update(|_, cx| row.handle(13, cx));
+    assert!(rig.cx.update(|window, _| last_focus.is_focused(window)));
+    let strip = named(rig, format!("{section}-row")).expect("the row");
+    let last = named(rig, format!("{section}-13")).expect("the last card");
+    // In view of the row's strip, which reaches a focus ring past it.
+    let slack = crate::ui::FOCUS_RING + px(0.5);
+    assert!(
+        last.left() >= strip.left() - slack && last.right() <= strip.right() + slack,
+        "{section}: {last:?} in view of {strip:?}"
+    );
+}
+
+#[gpui::test]
+fn related_works_and_recommendations_are_one_row_on_a_wide_window(cx: &mut TestAppContext) {
+    let fake = fake_with_many();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        2560.0,
+        1440.0,
+        key(MediaKind::Anime, 1),
+    );
+    let rows = rig.view.update(rig.cx, |v, _| {
+        (
+            v.tracked().related_row().clone(),
+            v.tracked().recommended_row().clone(),
+        )
+    });
+    one_row_to_the_end(&mut rig, "work-related", &rows.0);
+    one_row_to_the_end(&mut rig, "work-recommendations", &rows.1);
+}
+
+#[gpui::test]
+fn related_works_and_recommendations_are_one_row_at_the_minimum_window(cx: &mut TestAppContext) {
+    let fake = fake_with_many();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        880.0,
+        600.0,
+        key(MediaKind::Anime, 1),
+    );
+    let rows = rig.view.update(rig.cx, |v, _| {
+        (
+            v.tracked().related_row().clone(),
+            v.tracked().recommended_row().clone(),
+        )
+    });
+    one_row_to_the_end(&mut rig, "work-related", &rows.0);
+    one_row_to_the_end(&mut rig, "work-recommendations", &rows.1);
+}
+
+#[gpui::test]
+fn the_arrows_page_the_row_to_its_end_and_back(cx: &mut TestAppContext) {
+    let fake = fake_with_many();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        1600.0,
+        3200.0,
+        key(MediaKind::Anime, 1),
+    );
+    let row = rig
+        .view
+        .update(rig.cx, |v, _| v.tracked().related_row().clone());
+    for _ in 0..20 {
+        rig.click("work-related-row-on");
+    }
+    let strip = rig.bounds("work-related-row").expect("the row");
+    let last = rig.bounds("work-related-13").expect("the last card");
+    assert!(
+        last.right() <= strip.right() + px(0.5),
+        "{last:?} in {strip:?}"
+    );
+    assert_eq!(row.scroll().offset().x, -row.scroll().max_offset().x);
+    for _ in 0..20 {
+        rig.click("work-related-row-back");
+    }
+    assert_eq!(row.scroll().offset().x, px(0.0));
+    let first = rig.bounds("work-related-0").expect("the first card");
+    assert!(first.left() >= strip.left() - px(0.5));
+}

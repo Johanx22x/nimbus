@@ -8,6 +8,7 @@
 pub mod activity;
 pub mod art_frame;
 pub mod cover;
+pub mod cover_row;
 pub mod discover;
 pub mod first_run;
 pub mod folders;

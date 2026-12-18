@@ -29,6 +29,7 @@ use tracker::{
 
 use super::{
     ButtonKind, Navigate, action_button, art_frame, cover,
+    cover_row::{self, CoverRow},
     discover::season_label,
     icons::{Icon, icon},
     muted,
@@ -1133,9 +1134,8 @@ pub fn overview<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> Vec<AnyEle
                     "work-related",
                     cx.t("remote-work-related"),
                     &cards,
-                    m.width,
-                    m.images,
-                    m.language,
+                    m.tracked.related_row(),
+                    m,
                     cx,
                 ));
             }
@@ -1161,9 +1161,8 @@ pub fn overview<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> Vec<AnyEle
                 "work-recommendations",
                 cx.t("remote-work-recommendations"),
                 &cards,
-                m.width,
-                m.images,
-                m.language,
+                m.tracked.recommended_row(),
+                m,
                 cx,
             ));
         }
@@ -1242,21 +1241,22 @@ fn card_meta(card: &MediaCard, cx: &App) -> SharedString {
     parts.join(" · ").into()
 }
 
-/// A grid of small covers that open their work.
+/// One row of small covers that open their work, as wide as Home's
+/// trending cards, scrolling sideways when there are more than fit: it
+/// never wraps into a grid.
 fn cover_section<V: TrackedHost>(
     selector: &'static str,
     title: SharedString,
     cards: &[(&MediaCard, Option<Relation>)],
-    width: Pixels,
-    images: &Entity<ImageCache>,
-    language: TitleLanguage,
+    row: &CoverRow,
+    m: &Main<'_>,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    let (width, images, language) = (m.width, m.images, m.language);
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
-    let cols = cover_cols(width);
-    let gap = px(COVER_GAP);
-    let w = card_w(width, cols, gap);
+    let grid = super::layout::Grid::covers(width, theme.layout.card_min, &theme);
+    let (gap, w) = (grid.gap, grid.card);
     let items: Vec<AnyElement> = cards
         .iter()
         .enumerate()
@@ -1296,9 +1296,11 @@ fn cover_section<V: TrackedHost>(
                     .child(cx.t(relation_label(r)))
             });
             let meta = relation.is_some().then(|| card_meta(card, cx));
+            let focus = row.handle(i, cx);
             let el = div()
                 .id(SharedString::from(format!("{selector}-{i}")))
                 .debug_selector(move || format!("{selector}-{i}"))
+                .track_focus(&focus)
                 .w(w)
                 .flex_none()
                 .flex()
@@ -1338,11 +1340,8 @@ fn cover_section<V: TrackedHost>(
             super::focusable(el, &theme).into_any_element()
         })
         .collect();
-    section(
-        selector,
-        heading_row(title, None, cx),
-        div().flex().flex_wrap().gap(gap).children(items),
-    )
+    let strip = cover_row::cover_row(format!("{selector}-row"), row, items, (w, gap, width), cx);
+    section(selector, heading_row(title, None, cx), strip)
 }
 
 /// A portrait `w` × `h`, generated art without one, its corners rounded
