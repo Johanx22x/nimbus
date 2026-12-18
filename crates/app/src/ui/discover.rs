@@ -927,14 +927,29 @@ impl DiscoverView {
 
     /// The groups of the Genres and tags control.
     fn name_groups(&self, f: &Filters, cx: &App) -> Vec<multi_select::Group> {
-        let group = |title: &str, names: Vec<String>, chosen: &[String]| multi_select::Group {
-            title: cx.t(title),
-            options: names.into_iter().map(SharedString::from).collect(),
-            chosen: chosen.iter().cloned().map(SharedString::from).collect(),
-        };
+        let chosen = |names: &[String]| names.iter().cloned().map(SharedString::from).collect();
+        // A tag is handed back by its name as the tracker sent it, and
+        // shows its cleaned label.
+        let tags = self.tags.ready().map_or_else(Vec::new, |all| {
+            discover::shown_tags(all, Self::tag_of(&self.services, cx).adult)
+        });
         vec![
-            group("discover-names-genres", self.genre_names(cx), &f.genres),
-            group("discover-names-tags", self.tag_names(cx), &f.tags),
+            multi_select::Group {
+                title: cx.t("discover-names-genres"),
+                options: self
+                    .genre_names(cx)
+                    .into_iter()
+                    .map(SharedString::from)
+                    .collect(),
+                labels: Vec::new(),
+                chosen: chosen(&f.genres),
+            },
+            multi_select::Group {
+                title: cx.t("discover-names-tags"),
+                labels: tags.iter().map(|t| t.label.clone().into()).collect(),
+                options: tags.into_iter().map(|t| t.name.into()).collect(),
+                chosen: chosen(&f.tags),
+            },
         ]
     }
 
@@ -954,6 +969,9 @@ impl DiscoverView {
     /// A list shown from memory shows at once; reading waits out
     /// [`DEBOUNCE`], and a read for the list left behind is dropped.
     fn shown_changed(&mut self, cx: &mut Context<Self>) {
+        // The header goes back to the top with the grid: a Genres and tags
+        // menu left open moves with it.
+        self.controls.names.update(cx, |m, _| m.follow_moves());
         self.grid.scroll_to_item(0, gpui::ScrollStrategy::Top);
         if self.read.as_ref().is_some_and(|(k, _)| *k != self.key()) {
             self.drop_read();
@@ -3125,5 +3143,35 @@ mod tests {
             .debug_bounds(card(2 * cols))
             .expect("the row coming in is drawn");
         assert!((third.top() - px(660.0)).abs() < px(1.0), "{third:?}");
+    }
+
+    #[gpui::test]
+    fn the_names_menu_stays_open_as_a_toggle_brings_the_list_back_up(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=40);
+        f.fake.set_genres(&[("Mystery", false)]);
+        f.fake.edit_card(2, |c| c.genres = vec!["Mystery".into()]);
+        let (view, _side, cx) = beside_sidebar(&f, 1280.0, 700.0, cx);
+        scroll_by(&view, px(40.0), cx);
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let b = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector}"));
+            cx.simulate_click(b.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let before = cx.debug_bounds("discover-names").unwrap();
+        click(cx, "discover-names");
+        click(cx, "discover-names-option-0-0");
+        settle_in(cx);
+        let after = cx.debug_bounds("discover-names").unwrap();
+        assert!(after.top() > before.top(), "the list went back up");
+        assert_eq!(ids(&view, cx), [2]);
+        let open = view.read_with(cx, |v, cx| v.controls.names.read(cx).is_open());
+        assert!(open, "still open to pick the next");
+        // A scroll of the reader's own still closes it.
+        scroll_by(&view, px(40.0), cx);
+        let open = view.read_with(cx, |v, cx| v.controls.names.read(cx).is_open());
+        assert!(!open);
     }
 }

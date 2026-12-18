@@ -51,10 +51,32 @@ const FILTER_MAX: usize = 64;
 pub struct Group {
     /// The heading.
     pub title: SharedString,
-    /// The options, in the order shown.
+    /// The options, in the order shown: the names handed back.
     pub options: Vec<SharedString>,
+    /// What each option shows, by index, when that differs from its
+    /// name; an option past the end shows its name.
+    pub labels: Vec<SharedString>,
     /// The options chosen.
     pub chosen: HashSet<SharedString>,
+}
+
+impl Group {
+    /// What option `ix` shows.
+    fn shown(&self, ix: usize) -> SharedString {
+        self.labels
+            .get(ix)
+            .or_else(|| self.options.get(ix))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// What the chosen `name` shows.
+    fn shown_name(&self, name: &SharedString) -> SharedString {
+        self.options
+            .iter()
+            .position(|o| o == name)
+            .map_or_else(|| name.clone(), |ix| self.shown(ix))
+    }
 }
 
 /// The words the select shows.
@@ -101,6 +123,9 @@ pub struct MultiSelect {
     highlighted: Option<usize>,
     rows: Vec<Row>,
     trigger: Bounds<Pixels>,
+    /// The open menu follows the trigger instead of closing when it
+    /// moves: see [`MultiSelect::follow_moves`].
+    follow: bool,
     focus: FocusHandle,
     filter: Entity<TextField>,
     list: UniformListScrollHandle,
@@ -149,6 +174,7 @@ impl MultiSelect {
             highlighted: None,
             rows: Vec::new(),
             trigger: Bounds::default(),
+            follow: false,
             focus: cx.focus_handle().tab_stop(true),
             filter,
             list: UniformListScrollHandle::new(),
@@ -162,6 +188,14 @@ impl MultiSelect {
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// The owner is about to move the trigger itself (a choice changed
+    /// what the screen shows, and it went back to the top): an open menu
+    /// moves with the trigger instead of closing, until a frame finds the
+    /// trigger where it was.
+    pub fn follow_moves(&mut self) {
+        self.follow = self.open;
     }
 
     /// The groups and their choices.
@@ -193,11 +227,12 @@ impl MultiSelect {
                 .iter()
                 .filter(|o| g.chosen.contains(*o))
                 .chain(g.chosen.iter().filter(|c| !g.options.contains(c)))
+                .map(|name| g.shown_name(name))
         });
         let first = chosen.next()?;
         let more = chosen.count();
         Some(if more == 0 {
-            first.clone()
+            first
         } else {
             format!("{first}, +{more}").into()
         })
@@ -209,6 +244,7 @@ impl MultiSelect {
             return;
         }
         self.open = true;
+        self.follow = false;
         self.highlighted = self.first_option();
         self.list.scroll_to_item(0, gpui::ScrollStrategy::Top);
         window.focus(&self.filter.focus_handle(cx), cx);
@@ -231,8 +267,8 @@ impl MultiSelect {
                 .options
                 .iter()
                 .enumerate()
-                .filter(|(_, o)| needle.is_empty() || o.to_lowercase().contains(&needle))
                 .map(|(ix, _)| ix)
+                .filter(|ix| needle.is_empty() || group.shown(*ix).to_lowercase().contains(&needle))
                 .collect();
             if hits.is_empty() {
                 continue;
@@ -325,14 +361,17 @@ impl MultiSelect {
     }
 
     /// Notes where the trigger is drawn; an open menu closes when the
-    /// trigger moves, as the screen under it scrolls.
+    /// trigger moves, as the screen under it scrolls, unless it follows
+    /// a move of the owner's.
     fn place(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         if self.trigger == bounds {
+            // Settled: the owner's move is over.
+            self.follow = false;
             return;
         }
         let placed = self.trigger != Bounds::default();
         self.trigger = bounds;
-        if self.open && placed {
+        if self.open && placed && !self.follow {
             self.open = false;
         }
         cx.notify();
@@ -355,6 +394,7 @@ impl MultiSelect {
                 .into_any_element(),
             Row::Option(g, o) => {
                 let name = self.groups[g].options[o].clone();
+                let shown = self.groups[g].shown(o);
                 let on = self.groups[g].chosen.contains(&name);
                 let lit = self.highlighted == Some(ix);
                 let selector = format!("{}-option-{g}-{o}", self.id);
@@ -381,7 +421,7 @@ impl MultiSelect {
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_row(ix, cx)))
                     .child(check_box(on, &theme))
-                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(div().flex_1().min_w_0().truncate().child(shown))
                     .into_any_element()
             }
         }
@@ -583,6 +623,7 @@ mod tests {
         Group {
             title: title.to_owned().into(),
             options: options.iter().map(|o| (*o).to_owned().into()).collect(),
+            labels: Vec::new(),
             chosen: chosen.iter().map(|o| (*o).to_owned().into()).collect(),
         }
     }
@@ -703,6 +744,34 @@ mod tests {
             select.read_with(cx, |s, _| s.label()),
             Some("Comedy, +1".into()),
             "in the order shown"
+        );
+    }
+
+    #[gpui::test]
+    fn an_option_shows_its_label_and_hands_back_its_name(cx: &mut TestAppContext) {
+        let (select, seen, cx) = picker(cx);
+        let mut tags = group("Tags", &["Odd\u{200b}Name"], &[]);
+        tags.labels = vec!["OddName".into()];
+        select.update(cx, |s, cx| s.set_groups(vec![tags], cx));
+        cx.update(|window, cx| window.focus(&select.read(cx).focus_handle(cx), cx));
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("oddn");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("genres-option-0-0").is_some(),
+            "found by its label"
+        );
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            *seen.borrow(),
+            [MultiSelectEvent::Toggled {
+                group: 0,
+                name: "Odd\u{200b}Name".into()
+            }]
+        );
+        assert_eq!(
+            select.read_with(cx, |s, _| s.label()),
+            Some("OddName".into())
         );
     }
 }
