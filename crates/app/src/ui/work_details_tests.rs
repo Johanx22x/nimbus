@@ -1122,3 +1122,30 @@ fn studio(id: u64, name: &str) -> tracker::Studio {
         name: name.into(),
     }
 }
+
+#[gpui::test]
+fn discover_links_read_as_links_at_rest_and_take_the_accent_on_hover(cx: &mut TestAppContext) {
+    use super::{LinkLook, link_look};
+    crate::ui::library::tests::init(cx);
+    cx.update(|cx| {
+        let theme = crate::theme::Theme::get(cx).clone();
+        let c = theme.colors;
+        // At rest: the body text over a quiet underline, not the muted
+        // colour of the plain facts around it, and not the accent.
+        assert_eq!(
+            link_look(&theme, false),
+            LinkLook {
+                text: c.text,
+                underline: c.border_strong,
+            }
+        );
+        assert_ne!(link_look(&theme, false).text, c.text_muted);
+        assert_eq!(
+            link_look(&theme, true),
+            LinkLook {
+                text: c.accent,
+                underline: c.accent,
+            }
+        );
+    });
+}

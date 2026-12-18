@@ -635,9 +635,40 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
     rows
 }
 
+/// How a link of the side panel is drawn: its text and underline
+/// colours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinkLook {
+    /// The text.
+    pub text: gpui::Rgba,
+    /// The 1 px underline.
+    pub underline: gpui::Rgba,
+}
+
+/// The look of a side panel link, at rest or under the pointer. At rest
+/// it reads as a link without shouting: the body text colour over a
+/// quiet underline in the control outline colour, where the plain facts
+/// around it are muted. Under the pointer, text and underline take the
+/// accent.
+#[must_use]
+pub fn link_look(theme: &Theme, hovered: bool) -> LinkLook {
+    let c = &theme.colors;
+    if hovered {
+        LinkLook {
+            text: c.accent,
+            underline: c.accent,
+        }
+    } else {
+        LinkLook {
+            text: c.text,
+            underline: c.border_strong,
+        }
+    }
+}
+
 /// A word of the side panel that opens Discover narrowed by `link`: the
-/// same text, in the accent colour and underlined on hover, reachable
-/// with Tab and pressed with Enter. `selector` names it for tests.
+/// same text, drawn as a link ([`link_look`]), reachable with Tab and
+/// pressed with Enter. `selector` names it for tests.
 fn discover_link<V: TrackedHost>(
     selector: String,
     text: SharedString,
@@ -646,14 +677,21 @@ fn discover_link<V: TrackedHost>(
     cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = Theme::get(cx).clone();
-    let accent = theme.colors.accent;
+    let (rest, hover) = (link_look(&theme, false), link_look(&theme, true));
     let id = SharedString::from(selector.clone());
     let el = div()
         .id(id)
         .debug_selector(move || selector.clone())
         .cursor_pointer()
         .rounded(px(3.0))
-        .hover(move |s| s.text_color(accent).underline())
+        .text_color(rest.text)
+        .underline()
+        .text_decoration_color(rest.underline)
+        .hover(move |s| {
+            s.text_color(hover.text)
+                .underline()
+                .text_decoration_color(hover.underline)
+        })
         .on_click(cx.listener(move |_, _, _, cx| {
             cx.emit(OpenDiscover {
                 tab,
