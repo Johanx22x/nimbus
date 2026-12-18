@@ -10,6 +10,7 @@ pub mod discover;
 pub mod first_run;
 pub mod folders;
 pub mod home;
+pub mod icons;
 pub mod input;
 pub mod library;
 pub mod lists;

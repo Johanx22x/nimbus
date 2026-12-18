@@ -108,7 +108,8 @@ pub fn run() -> ExitCode {
     // Before any thread starts: creating the platform takes the activation
     // token out of the environment (`remove_var`, sound only while this is
     // the sole thread). The zbus and socket threads come after it.
-    let application = gpui_platform::application();
+    // The icons are built in; `svg().path(..)` reads them from here.
+    let application = gpui_platform::application().with_assets(crate::ui::icons::Assets);
     let (sink, events_rx) = event_channel();
     let config = InstanceConfig {
         app_id: product::APP_ID.to_owned(),
