@@ -695,9 +695,7 @@ mod tests {
 mod properties {
     use proptest::prelude::*;
 
-    use super::{
-        MAX_ENTITY, MAX_INPUT, convert, is_invisible, label, plain_text, single_line, tidy,
-    };
+    use super::{MAX_ENTITY, MAX_INPUT, convert, label, plain_text, single_line, tidy};
 
     /// Pieces the converter branches on, and characters it must remove.
     const PIECES: &[&str] = &[
@@ -755,6 +753,12 @@ mod properties {
         "\u{fe0f}",
         "\u{fffa}",
         "\u{e0041}",
+        "\u{e0100}",
+        "\u{180b}",
+        "\u{17b4}",
+        "\u{206a}",
+        "\u{1d173}",
+        "\u{2800}",
         "a",
         "Kite",
         "é",
@@ -770,12 +774,58 @@ mod properties {
         proptest::collection::vec(piece, 0..120).prop_map(|p| p.concat())
     }
 
-    /// No invisible character, no control character but the line break,
-    /// and no more than two line breaks in a row.
+    /// Characters that must never come out, listed here rather than taken
+    /// from the code under test: bidirectional controls, zero-width
+    /// spaces and non-joiners, word joiners, the byte order mark, tag
+    /// characters and the blank fillers.
+    fn dangerous(c: char) -> bool {
+        matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'
+                | '\u{200c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'
+                | '\u{202b}'
+                | '\u{202c}'
+                | '\u{202d}'
+                | '\u{202e}'
+                | '\u{2060}'
+                | '\u{2066}'
+                | '\u{2067}'
+                | '\u{2068}'
+                | '\u{2069}'
+                | '\u{feff}'
+                | '\u{e0001}'
+                | '\u{e0020}'
+                ..='\u{e007f}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{00ad}'
+        )
+    }
+
+    /// Joiners and selectors, which may only follow something visible.
+    fn selector(c: char) -> bool {
+        matches!(
+            c,
+            '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{180b}'..='\u{180d}' | '\u{180f}'
+        )
+    }
+
+    /// No dangerous character, no control character but the line break,
+    /// no selector at the start of a line or after a space, and no more
+    /// than two line breaks in a row.
     fn assert_clean(out: &str) -> Result<(), TestCaseError> {
+        let mut before: Option<char> = None;
         for c in out.chars() {
-            prop_assert!(!is_invisible(c), "{c:?} in {out:?}");
+            prop_assert!(!dangerous(c), "{c:?} in {out:?}");
             prop_assert!(c == '\n' || !c.is_control(), "{c:?} in {out:?}");
+            if selector(c) {
+                prop_assert!(
+                    before.is_some_and(|b| !b.is_whitespace()),
+                    "{c:?} with nothing before it in {out:?}"
+                );
+            }
+            before = Some(c);
         }
         prop_assert!(!out.contains("\n\n\n"), "{out:?}");
         prop_assert_eq!(out, out.trim());
