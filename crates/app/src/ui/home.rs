@@ -63,11 +63,8 @@ pub const FADE: Duration = Duration::from_millis(400);
 const RECENT: usize = 16;
 
 /// How long after a failed read Home asks again: the catalogue's own
-/// back-off ([`CacheTimes::retry_after`]), so the ask finds it ready to
-/// read again. A test keeps the two in step.
-///
-/// [`CacheTimes::retry_after`]: crate::services::airing::CacheTimes::retry_after
-const AIRING_RETRY: Duration = Duration::from_mins(2);
+/// back-off, so the ask finds it ready to read again.
+const AIRING_RETRY: Duration = crate::services::airing::RETRY_AFTER;
 
 /// The line under a "Trending now" card. The row mixes anime and manga,
 /// so it names the medium, then what the work holds when known ("Anime ·
@@ -2134,7 +2131,7 @@ mod tests {
         };
         show_again(cx);
         assert_eq!(fake.count("browse"), 2, "too soon");
-        wait(cx, AIRING_RETRY);
+        wait(cx, crate::services::trending::RETRY);
         show_again(cx);
         assert_eq!(fake.count("browse"), 4, "both read again");
         assert!(cx.debug_bounds("trending-0").is_some());
@@ -2566,6 +2563,62 @@ mod tests {
             ]
         );
         assert!(cx.debug_bounds("trending-2").is_some(), "all three drawn");
+    }
+
+    #[gpui::test]
+    fn a_seen_home_asks_again_when_the_back_off_is_up(cx: &mut TestAppContext) {
+        let (services, fake) = trending_fixture(&[(1, false)], false, cx);
+        fake.fail_next(tracker::Error::Transport("offline".into()));
+        fake.fail_next(tracker::Error::Transport("offline".into()));
+        let (_view, cx) = sized(services, 1600.0, 900.0, cx);
+        assert_eq!(fake.count("browse"), 2);
+        // No event, no navigation: the wait alone.
+        wait(cx, crate::services::trending::RETRY);
+        assert_eq!(fake.count("browse"), 4);
+        assert!(cx.debug_bounds("trending-0").is_some());
+    }
+
+    /// Home drawn as the app draws it: a cached view, which draws again
+    /// only when Home itself notifies.
+    struct CachedHome(Entity<HomeView>);
+
+    impl Render for CachedHome {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let style = gpui::StyleRefinement::default().size_full();
+            div().size_full().child(self.0.clone().cached(style))
+        }
+    }
+
+    #[gpui::test]
+    fn a_cached_home_draws_the_trending_row_when_it_lands(cx: &mut TestAppContext) {
+        let (services, fake) = trending_fixture(&[(1, false)], false, cx);
+        let jobs: Arc<std::sync::Mutex<Vec<crate::services::catalog::Job>>> = Arc::default();
+        let queue = jobs.clone();
+        let catalog = Arc::new(crate::services::catalog::Catalog::new(
+            fake.clone(),
+            crate::services::session::SharedSession::default(),
+            Arc::new(move |job| queue.lock().unwrap().push(job)),
+            Arc::new(|| {}),
+        ));
+        services.update(cx, |s, _| s.set_catalog(catalog));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.new(|cx| HomeView::new(services, images, window, cx));
+            CachedHome(home)
+        });
+        cx.simulate_resize(gpui::size(px(1600.0), px(900.0)));
+        let home = root.read_with(cx, |r, _| r.0.clone());
+        home.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("trending-skeleton-0").is_some(), "loading");
+        for job in std::mem::take(&mut *jobs.lock().unwrap()) {
+            job();
+        }
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("trending-0").is_some(),
+            "the cached view drew again"
+        );
     }
 
     #[gpui::test]
