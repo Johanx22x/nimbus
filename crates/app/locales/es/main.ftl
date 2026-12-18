@@ -28,7 +28,7 @@ work-read = Leer
 
 ## Reader
 
-reader-title = Obra { $number }
+reader-title = Lector
 reader-page = Página { $number }
 
 ## Settings

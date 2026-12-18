@@ -21,7 +21,7 @@ pub fn render(
 ) -> impl IntoElement {
     let theme = Theme::get(cx);
     let mut args = FluentArgs::new();
-    args.set("number", work.0);
+    args.set("number", 0);
     div()
         .p(theme.spacing.xl)
         .flex()

@@ -86,7 +86,9 @@ impl Render for LibraryView {
                         let mut args = FluentArgs::new();
                         args.set("number", ix + 1);
                         let label = cx.t_args("library-item", &args);
-                        let key = WorkKey(ix as u64 + 1);
+                        let key = WorkKey::Local(domain::ids::WorkId::from_raw(
+                            i64::try_from(ix).unwrap_or(0) + 1,
+                        ));
                         div()
                             .id(ix)
                             .h(px(ROW_HEIGHT))

@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What the workers hand the UI: the local library as storage holds it,
+//! and the user's lists as the tracker last showed them. Both are
+//! immutable snapshots, replaced whole.
+
+use std::{collections::BTreeMap, path::PathBuf};
+
+use domain::{
+    library::Work,
+    progress::WorkProgress,
+    tracker::{TrackerKey, TrackerLink},
+};
+use storage::Store;
+use tracker::{ListEntry, MediaKind};
+
+/// One local work with what the library screen shows of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalWork {
+    /// The stored work.
+    pub work: Work,
+    /// Its reading progress.
+    pub progress: WorkProgress,
+    /// Its link to the tracker, if any.
+    pub link: Option<TrackerLink>,
+    /// The first chapter on disk, absolute: its first page is the cover.
+    pub cover: Option<PathBuf>,
+}
+
+/// The local library.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalSnapshot {
+    /// Works present on disk, by title.
+    pub works: Vec<LocalWork>,
+}
+
+/// The user's lists on the tracker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteSnapshot {
+    /// Every entry of both kinds.
+    pub entries: Vec<ListEntry>,
+    /// The user's own list names, by kind, in the tracker's order.
+    pub custom_lists: BTreeMap<MediaKind, Vec<String>>,
+}
+
+impl RemoteSnapshot {
+    /// Replaces the entry for the same work, or adds it.
+    pub fn upsert(&mut self, entry: ListEntry) {
+        self.entries
+            .retain(|e| !(e.media.kind == entry.media.kind && e.media.id == entry.media.id));
+        self.entries.push(entry);
+    }
+}
+
+/// Reads the local snapshot. Blocking: call it off the UI thread.
+///
+/// # Errors
+///
+/// Database errors.
+pub fn load_local(store: &Store, tracker: Option<&TrackerKey>) -> storage::Result<LocalSnapshot> {
+    let folders: BTreeMap<_, _> = store
+        .folders()?
+        .into_iter()
+        .map(|f| (f.id, f.path))
+        .collect();
+    let mut works = Vec::new();
+    for work in store.works(None)? {
+        let progress = store.work_progress(work.id)?;
+        let link = match tracker {
+            Some(key) => store.link(work.id, key)?,
+            None => None,
+        };
+        let cover = store.chapters(work.id)?.first().and_then(|c| {
+            folders
+                .get(&work.folder)
+                .map(|root| root.join(&c.file.path))
+        });
+        works.push(LocalWork {
+            work,
+            progress,
+            link,
+            cover,
+        });
+    }
+    Ok(LocalSnapshot { works })
+}
+
+/// One chapter on the detail screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterRow {
+    /// The stored chapter.
+    pub chapter: domain::library::Chapter,
+    /// Its volume number, if any.
+    pub volume: Option<domain::library::Number>,
+    /// Its reading progress, if it was opened.
+    pub progress: Option<domain::progress::ChapterProgress>,
+}
+
+/// A work's chapters on disk, in reading order.
+///
+/// # Errors
+///
+/// Database errors.
+pub fn load_chapters(store: &Store, work: domain::ids::WorkId) -> storage::Result<Vec<ChapterRow>> {
+    let volumes: BTreeMap<_, _> = store
+        .volumes(work)?
+        .into_iter()
+        .map(|v| (v.id, v.number))
+        .collect();
+    store
+        .chapters(work)?
+        .into_iter()
+        .map(|chapter| {
+            Ok(ChapterRow {
+                volume: chapter.volume.and_then(|v| volumes.get(&v).copied()),
+                progress: store.progress(chapter.id)?,
+                chapter,
+            })
+        })
+        .collect()
+}

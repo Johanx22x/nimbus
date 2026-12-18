@@ -29,6 +29,17 @@ pub struct Settings {
     pub performance: Performance,
     /// The main window's last geometry.
     pub window: Option<WindowGeometry>,
+    /// The library folders.
+    pub library: LibrarySettings,
+}
+
+/// The library folders, scanned at start. The settings screen (phase 2)
+/// edits them; relative paths are ignored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibrarySettings {
+    /// Absolute paths of the folders.
+    pub folders: Vec<PathBuf>,
 }
 
 /// Frame pacing. The embedded player will lift the unfocused-window cap
@@ -194,6 +205,7 @@ mod tests {
         assert_eq!(store.get(), &Settings::default());
         store.update(|s| {
             s.language = Some("es".into());
+            s.library.folders = vec![PathBuf::from("/srv/books")];
             s.window = Some(WindowGeometry {
                 x: 10.0,
                 y: 20.0,

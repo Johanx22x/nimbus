@@ -5,10 +5,15 @@
 //! root view (`crate::ui::root`) owns a [`History`] and renders its current
 //! [`Route`].
 
-/// Placeholder identifier of a work (a series or a book) until the storage
-/// crate defines the real one. Only navigation uses it.
+/// A work the app can open: one in the local library, or an entry that
+/// is only on the tracker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WorkKey(pub u64);
+pub enum WorkKey {
+    /// A stored work, which may also be on the tracker.
+    Local(domain::ids::WorkId),
+    /// An entry of the user's tracker list with nothing on disk.
+    Remote(tracker::sync::WorkKey),
+}
 
 /// Which kind of work a media switch shows. Every screen with one (the
 /// library, discovery, and the home sections later) lists the tabs in
@@ -77,6 +82,12 @@ impl History {
         self.current
     }
 
+    /// The route [`History::back`] would return to.
+    #[must_use]
+    pub fn previous(&self) -> Option<Route> {
+        self.back.last().copied()
+    }
+
     /// Goes to `route`. Returns false, and changes nothing, if it is
     /// already the current route.
     pub fn navigate(&mut self, route: Route) -> bool {
@@ -129,6 +140,11 @@ impl History {
 mod tests {
     use super::*;
 
+    #[allow(non_snake_case)]
+    fn WorkKey(n: u64) -> super::WorkKey {
+        super::WorkKey::Local(domain::ids::WorkId::from_raw(i64::try_from(n).unwrap()))
+    }
+
     #[test]
     fn anime_is_the_default_media_tab_and_comes_first() {
         assert_eq!(MediaKind::default(), MediaKind::Anime);
@@ -142,6 +158,7 @@ mod tests {
         assert!(history.navigate(Route::Reader(WorkKey(1))));
         assert!(history.back());
         assert_eq!(history.current(), Route::Work(WorkKey(1)));
+        assert_eq!(history.previous(), Some(Route::Library));
         assert!(history.back());
         assert_eq!(history.current(), Route::Library);
         assert!(!history.back());

@@ -47,7 +47,8 @@ spike has proposed a change that the maintainer has not decided yet.
 | tracing, tracing-subscriber | MIT | Logs | in use (app) |
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
-| async-channel | Apache-2.0 OR MIT | Hands D-Bus and socket events to the UI thread | in use (app) |
+| sha2 | MIT OR Apache-2.0 | Content hashes of scanned chapter files, so a moved file keeps its progress (already in the tree through oo7) | in use (app) |
+| async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread | in use (app) |
 | rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`) | in use (app) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 

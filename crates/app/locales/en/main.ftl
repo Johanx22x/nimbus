@@ -28,7 +28,7 @@ work-read = Read
 
 ## Reader
 
-reader-title = Work { $number }
+reader-title = Reader
 reader-page = Page { $number }
 
 ## Settings
