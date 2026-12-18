@@ -15,7 +15,7 @@
 //! - The adapter's HTTP client owns the rate limiter, so every read here
 //!   waits its turn with the sync worker's requests.
 //!
-//! - Answers are kept on disk ([`super::catalog_cache`], ADR 0008): a
+//! - Answers are kept on disk ([`super::catalog_cache`], ADR 0014): a
 //!   fresh one is served without a request, a stale one is read again
 //!   and served as it was if the read fails. [`Catalog::peek_details`]
 //!   and its kin read only the disk, so a screen can draw what it last

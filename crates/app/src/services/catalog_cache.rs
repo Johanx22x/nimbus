@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! What the catalogue keeps on disk between runs (ADR 0008): the kinds of
+//! What the catalogue keeps on disk between runs (ADR 0014): the kinds of
 //! read, how long each answer stays fresh, the key an answer is kept
 //! under, and a count of the requests each kind sent.
 //!

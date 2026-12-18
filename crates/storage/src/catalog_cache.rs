@@ -7,7 +7,7 @@
 //!
 //! What goes in is the app's business: this module never looks inside a
 //! value. The app keeps only public catalogue data here, never list data
-//! or tokens (ADR 0008).
+//! or tokens (ADR 0014).
 //!
 //! - **Its own file**, in the user's cache folder, which is made `0700`;
 //!   the database is `0600`, in WAL mode. Losing it loses nothing but

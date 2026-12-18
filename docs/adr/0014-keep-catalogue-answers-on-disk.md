@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 The Teno contributors
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
-# ADR-0008: Keep the tracker's catalogue answers on disk
+# ADR-0014: Keep the tracker's catalogue answers on disk
 
 - **Status:** Accepted
 - **Date:** 2026-12-18
