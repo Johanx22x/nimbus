@@ -8,8 +8,9 @@
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
-    Window, div, prelude::FluentBuilder as _,
+    AnimationExt as _, AppContext as _, Context, Entity, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use tracker::{
     LoginFlow,
@@ -18,9 +19,10 @@ use tracker::{
 };
 
 use super::{
-    ghost_button,
+    ghost_button, hint,
+    icons::{Icon, icon},
     input::{FieldEvent, TextField},
-    muted, primary_button,
+    primary_button,
 };
 use crate::{
     account::{Account, Phase, problem_text},
@@ -95,6 +97,7 @@ impl LoginView {
         let (a, b) = (self.account.clone(), self.account.clone());
         div()
             .flex()
+            .flex_wrap()
             .gap(theme.spacing.sm)
             .child(primary_button(
                 "login-connect",
@@ -135,12 +138,22 @@ impl LoginView {
             .flex()
             .flex_col()
             .gap(theme.spacing.md)
-            .child(muted(cx.t(note), cx))
+            .child(header(
+                badge(Icon::SignIn, cx),
+                cx.t("login-waiting-title"),
+                Some(cx.t(note)),
+                cx,
+            ))
+            // The paste step, set apart on the window background.
             .child(
                 div()
+                    .p(px(14.0))
+                    .rounded(theme.radii.lg)
+                    .bg(theme.colors.background)
                     .flex()
+                    .flex_wrap()
                     .gap(theme.spacing.sm)
-                    .child(div().flex_1().child(self.field.clone()))
+                    .child(div().flex_1().min_w(px(200.0)).child(self.field.clone()))
                     .child(primary_button(
                         "login-paste-submit",
                         cx.t("login-paste-submit"),
@@ -153,6 +166,7 @@ impl LoginView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(theme.spacing.sm)
                     .child(ghost_button(
                         other_id,
@@ -169,6 +183,8 @@ impl LoginView {
             )
     }
 
+    /// The account as the prototype's card shows it: an avatar, "Signed in
+    /// as …", where the sign-in is kept, and Sign out on the right.
     fn signed_in(
         &self,
         name: &str,
@@ -181,49 +197,55 @@ impl LoginView {
         args.set("name", name.to_owned());
         div()
             .flex()
-            .flex_col()
-            .gap(theme.spacing.md)
-            .child(
-                div()
-                    .text_color(theme.colors.text)
-                    .child(cx.t_args("login-signed-in", &args)),
-            )
-            .when_some(note, |d, note| {
-                d.child(
-                    div()
-                        .debug_selector(|| "login-store-note".into())
-                        .child(muted(cx.t(note), cx)),
-                )
-            })
-            .child(div().flex().child(ghost_button(
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.lg)
+            .child(div().flex_1().min_w(px(220.0)).child(header(
+                avatar(name, cx),
+                cx.t_args("login-signed-in", &args),
+                note.map(|note| cx.t(note)),
+                cx,
+            )))
+            .child(ghost_button(
                 "login-sign-out",
                 cx.t("login-sign-out"),
                 cx,
                 move |_, _, cx| account.update(cx, Account::sign_out),
-            )))
+            ))
     }
 
+    fn busy(key: &'static str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        header(spinner(cx), cx.t(key), None, cx).into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)] // One arm per phase, each a small tree.
     fn body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let phase = self.account.read(cx).phase().clone();
         let session = self.services.read(cx).status().session.clone();
         match phase {
             Phase::Waiting(flow) => self.waiting(flow, cx).into_any_element(),
-            Phase::Checking => muted(cx.t("login-checking"), cx).into_any_element(),
-            Phase::Saving => muted(cx.t("login-saving"), cx).into_any_element(),
-            Phase::SigningOut => muted(cx.t("login-signing-out"), cx).into_any_element(),
+            Phase::Checking => Self::busy("login-checking", cx),
+            Phase::Saving => Self::busy("login-saving", cx),
+            Phase::SigningOut => Self::busy("login-signing-out", cx),
             Phase::Confirm { name } => {
                 let theme = Theme::get(cx);
                 let (yes, no) = (self.account.clone(), self.account.clone());
                 let mut args = FluentArgs::new();
-                args.set("name", name);
+                args.set("name", name.clone());
                 div()
                     .flex()
                     .flex_col()
                     .gap(theme.spacing.md)
-                    .child(cx.t_args("login-confirm-question", &args))
+                    .child(header(
+                        avatar(&name, cx),
+                        cx.t_args("login-confirm-question", &args),
+                        None,
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(theme.spacing.sm)
                             .child(primary_button(
                                 "login-confirm",
@@ -261,17 +283,23 @@ impl LoginView {
                         let account = self.account.clone();
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(theme.spacing.md)
-                            .child(muted(cx.t("login-unverified"), cx))
-                            .child(div().flex().child(ghost_button(
+                            .flex_wrap()
+                            .items_center()
+                            .gap(theme.spacing.lg)
+                            .child(div().flex_1().min_w(px(220.0)).child(header(
+                                badge(Icon::Offline, cx),
+                                cx.t("login-unverified-title"),
+                                Some(cx.t("login-unverified")),
+                                cx,
+                            )))
+                            .child(ghost_button(
                                 "login-sign-out",
                                 cx.t("login-sign-out"),
                                 cx,
                                 move |_, _, cx| {
                                     account.update(cx, Account::sign_out);
                                 },
-                            )))
+                            ))
                             .into_any_element()
                     }
                     (session, _) => {
@@ -284,8 +312,13 @@ impl LoginView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(theme.spacing.md)
-                            .child(muted(cx.t(note), cx))
+                            .gap(theme.spacing.lg)
+                            .child(header(
+                                badge(Icon::SignIn, cx),
+                                cx.t("login-not-connected"),
+                                Some(cx.t(note)),
+                                cx,
+                            ))
                             .child(self.connect_buttons(cx))
                             .into_any_element()
                     }
@@ -293,6 +326,148 @@ impl LoginView {
             }
         }
     }
+}
+
+/// The 48 px circle on the left of the account card.
+const AVATAR: f32 = 48.0;
+
+/// The account's avatar: its initial on a colour picked from the name.
+fn avatar(name: &str, cx: &gpui::App) -> gpui::AnyElement {
+    let theme = Theme::get(cx);
+    let (from, to) = super::cover::palette_for(name);
+    let initial: String = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(String::new, |c| c.to_uppercase().collect());
+    div()
+        .flex_none()
+        .size(px(AVATAR))
+        .rounded_full()
+        .bg(gpui::linear_gradient(
+            135.0,
+            gpui::linear_color_stop(from, 0.0),
+            gpui::linear_color_stop(to, 1.0),
+        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(20.0))
+        .font_weight(theme.weights.heavy)
+        .text_color(theme.colors.text)
+        .child(initial)
+        .into_any_element()
+}
+
+/// An icon in the avatar's place, for the states with no account yet.
+fn badge(which: Icon, cx: &gpui::App) -> gpui::AnyElement {
+    let theme = Theme::get(cx);
+    div()
+        .flex_none()
+        .size(px(AVATAR))
+        .rounded_full()
+        .bg(theme.colors.surface_raised)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(which, 22.0, theme.colors.text_sub))
+        .into_any_element()
+}
+
+/// A turning ring in the avatar's place while the tracker is asked; still
+/// under reduced motion.
+fn spinner(cx: &gpui::App) -> gpui::AnyElement {
+    let theme = Theme::get(cx);
+    let ring = icon(Icon::Refresh, 22.0, theme.colors.accent);
+    let ring = if cx.reduce_motion() {
+        ring.into_any_element()
+    } else {
+        ring.with_animation(
+            "login-spinner",
+            gpui::Animation::new(std::time::Duration::from_millis(1200)).repeat(),
+            |svg, t| svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(t))),
+        )
+        .into_any_element()
+    };
+    div()
+        .debug_selector(|| "login-busy".into())
+        .flex_none()
+        .size(px(AVATAR))
+        .rounded_full()
+        .bg(theme.colors.surface_raised)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(ring)
+        .into_any_element()
+}
+
+/// The card's head: `lead` (an avatar or an icon), a bold line and an
+/// optional muted one under it.
+fn header(
+    lead: gpui::AnyElement,
+    title: SharedString,
+    detail: Option<SharedString>,
+    cx: &gpui::App,
+) -> impl IntoElement {
+    let theme = Theme::get(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap(theme.spacing.lg)
+        .child(lead)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(theme.text.base)
+                        .font_weight(theme.weights.bold)
+                        .line_height(relative(theme.line.card))
+                        .text_color(theme.colors.text)
+                        .child(title),
+                )
+                .when_some(detail, |d, text| {
+                    d.child(hint(text, cx).debug_selector(|| "login-store-note".into()))
+                }),
+        )
+}
+
+/// The login screen: the account card under its heading, centred in the
+/// window at any size, scrolling when the window is too short for it.
+pub fn screen(login: &Entity<LoginView>, cx: &gpui::App) -> gpui::AnyElement {
+    let theme = Theme::get(cx);
+    div()
+        .id("login-screen")
+        .size_full()
+        .overflow_y_scroll()
+        .child(
+            div()
+                .min_h_full()
+                .w_full()
+                .px(theme.layout.page_pad.0)
+                .py(px(48.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .debug_selector(|| "login-screen-card".into())
+                        .w_full()
+                        .max_w(px(560.0))
+                        .flex()
+                        .flex_col()
+                        .gap(theme.spacing.lg)
+                        .child(super::headline(cx.t("login-title"), cx))
+                        .child(hint(cx.t("login-pitch"), cx))
+                        .child(login.clone()),
+                ),
+        )
+        .into_any_element()
 }
 
 /// What to say about where a new token went: nothing when it is in the
@@ -312,25 +487,41 @@ fn store_note(stored: &StoreStatus) -> Option<&'static str> {
 impl Render for LoginView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
+        let c = theme.colors;
         let problem: Option<SharedString> =
             self.account.read(cx).problem().map(|p| problem_text(p, cx));
         let account = self.account.clone();
         div()
+            .debug_selector(|| "login-card".into())
+            .w_full()
+            .p(px(18.0))
+            .rounded(theme.radii.xl)
+            .bg(c.surface)
             .flex()
             .flex_col()
-            .gap(theme.spacing.md)
+            .gap(theme.spacing.lg)
             .child(self.body(cx))
             .when_some(problem, |d, text| {
                 d.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(theme.spacing.md)
+                        .p(theme.spacing.md)
+                        .rounded(theme.radii.lg)
+                        .bg(c.error_fill)
+                        .border_1()
+                        .border_color(c.error_border)
+                        .child(icon(Icon::Alert, 18.0, c.error))
                         .child(
                             div()
                                 .debug_selector(|| "login-problem".into())
-                                .text_size(theme.text.small)
-                                .text_color(theme.colors.accent)
+                                .flex_1()
+                                .min_w(px(160.0))
+                                .text_size(theme.text.caption)
+                                .line_height(relative(theme.line.base))
+                                .text_color(c.error)
                                 .child(text),
                         )
                         .child(ghost_button(
@@ -350,7 +541,67 @@ use gpui::InteractiveElement as _;
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, size};
+
     use super::*;
+    use crate::links::LinkInbox;
+
+    struct Screen(Entity<LoginView>);
+
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(screen(&self.0, cx))
+        }
+    }
+
+    fn open(cx: &mut TestAppContext) -> &mut VisualTestContext {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let (_, cx) = cx.add_window_view(move |_, cx| {
+            let inbox = cx.new(|_| LinkInbox::default());
+            let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
+            Screen(cx.new(|cx| LoginView::new(account, services, cx)))
+        });
+        cx
+    }
+
+    fn drawn(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+    }
+
+    #[gpui::test]
+    fn the_login_screen_is_centred_at_any_size(cx: &mut TestAppContext) {
+        let cx = open(cx);
+        for (w, h) in [
+            (2560.0, 1440.0),
+            (1280.0, 700.0),
+            (880.0, 600.0),
+            (400.0, 600.0),
+        ] {
+            cx.simulate_resize(size(px(w), px(h)));
+            let card = drawn(cx, "login-screen-card");
+            assert!(card.size.width <= px(560.5), "{w}: {card:?}");
+            let (left, right) = (card.left(), px(w) - card.right());
+            assert!((left - right).abs() <= px(1.0), "{w}: {left:?} {right:?}");
+            let (top, bottom) = (card.top(), px(h) - card.bottom());
+            assert!(
+                (top - bottom).abs() <= px(1.0),
+                "{w}x{h}: {top:?} {bottom:?}"
+            );
+            for inner in ["login-card", "login-connect", "login-use-code"] {
+                let b = drawn(cx, inner);
+                assert!(
+                    b.left() >= card.left() - px(0.5) && b.right() <= card.right() + px(0.5),
+                    "{w}: {inner} {b:?} leaves {card:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_refused_save_is_told_apart_from_no_store() {

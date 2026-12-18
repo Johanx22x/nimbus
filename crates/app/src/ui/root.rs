@@ -615,7 +615,6 @@ impl AppRoot {
     /// The screen on top, cached so that the sidebar's hover does not
     /// draw it again.
     fn screen(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::get(cx).clone();
         match self.history.current() {
             Route::Home => cached(&self.home),
             Route::Schedule => cached(&self.schedule),
@@ -626,15 +625,7 @@ impl AppRoot {
             // Never in the history: the reader opens over the screen.
             Route::Reader(_) => gpui::Empty.into_any_element(),
             Route::Settings => cached(&self.settings),
-            Route::Login => div()
-                .p(theme.spacing.xl)
-                .flex()
-                .flex_col()
-                .gap(theme.spacing.lg)
-                .max_w(px(760.0))
-                .child(super::headline(cx.t("login-title"), cx))
-                .child(self.login.clone())
-                .into_any_element(),
+            Route::Login => super::login::screen(&self.login, cx),
         }
     }
 
