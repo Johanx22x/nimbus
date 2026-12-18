@@ -43,7 +43,7 @@ use gpui::{
 };
 use tracker::{
     AdultContent, DiscoverSort, Genre, MediaCard, MediaFormat, MediaKind as RemoteKind,
-    ReleaseStatus, Season, SeasonYear, Tag, TitleOrder, sync::WorkKey as RemoteKey,
+    ReleaseStatus, Season, SeasonYear, Tag, TitleLanguage, TitleOrder, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -257,6 +257,19 @@ pub struct DiscoverView {
 }
 
 impl EventEmitter<Navigate> for DiscoverView {}
+
+/// The title an A to Z order follows for an account whose title
+/// language is `language`: the one its cards show first. Signed out, or
+/// when the account does not say, the romanised title, which every work
+/// has, so the order never runs into works without the title it sorts by.
+#[must_use]
+pub fn title_order(language: Option<TitleLanguage>) -> TitleOrder {
+    match language {
+        Some(TitleLanguage::English) => TitleOrder::English,
+        Some(TitleLanguage::Native) => TitleOrder::Native,
+        Some(TitleLanguage::Romaji) | None => TitleOrder::Romaji,
+    }
+}
 
 /// The label of a season: "Winter 2027".
 pub fn season_label(s: SeasonYear, cx: &App) -> SharedString {
@@ -472,7 +485,9 @@ impl DiscoverView {
             if *changed == Changed::Library {
                 this.refresh_index(cx);
             }
-            // A session that opened or closed may change the policy.
+            // A session that opened or closed may change the policy, and
+            // new lists may come with another title language.
+            this.follow_title_language(cx);
             if this.sync_policy(cx) {
                 this.ensure(cx);
             }
@@ -512,6 +527,7 @@ impl DiscoverView {
             trending: None,
         };
         this.reindex(cx);
+        this.follow_title_language(cx);
         this.sync_controls(cx);
         this
     }
@@ -896,6 +912,13 @@ impl DiscoverView {
             self.filters.insert(tab, Filters::default());
         }
         self.changed(&picked, &key, cx);
+    }
+
+    /// Sorts A to Z by the account's title language
+    /// ([`title_order`]).
+    fn follow_title_language(&mut self, cx: &mut Context<Self>) {
+        let language = self.services.read(cx).account_title_language();
+        self.set_title_order(title_order(language), cx);
     }
 
     /// Which title an A to Z order follows: the one the cards show, as

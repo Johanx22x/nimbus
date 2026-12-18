@@ -264,6 +264,44 @@ fn discover_draws_the_accounts_title(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn discover_sorts_a_to_z_by_the_accounts_title_language(cx: &mut TestAppContext) {
+    use tracker::{DiscoverSort, TitleOrder};
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    let services = services(&shared, cx);
+    services.update(cx, |s, cx| s.apply(Event::Network, cx));
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let (view, cx) = cx.add_window_view(|_, cx| DiscoverView::new(services.clone(), images, cx));
+    view.update(cx, |v, cx| {
+        v.set_visible(true, cx);
+        // Whichever title the pick names, the account's is sent.
+        v.set_sort(DiscoverSort::Title(TitleOrder::Romaji), cx);
+    });
+    cx.run_until_parked();
+    let sent = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.key().filters.sort);
+    assert_eq!(sent(cx), DiscoverSort::Title(TitleOrder::Native));
+    sign_in(&shared, Some(TitleLanguage::English));
+    tell(&services, cx);
+    assert_eq!(sent(cx), DiscoverSort::Title(TitleOrder::English));
+    sign_in(&shared, None);
+    tell(&services, cx);
+    assert_eq!(
+        sent(cx),
+        DiscoverSort::Title(TitleOrder::Romaji),
+        "an account that does not say"
+    );
+    sign_in(&shared, Some(TitleLanguage::Native));
+    tell(&services, cx);
+    shared.set(None);
+    tell(&services, cx);
+    assert_eq!(
+        sent(cx),
+        DiscoverSort::Title(TitleOrder::Romaji),
+        "signed out"
+    );
+}
+
+#[gpui::test]
 fn the_work_page_draws_the_accounts_title(cx: &mut TestAppContext) {
     let shared = SharedSession::default();
     sign_in(&shared, Some(TitleLanguage::Native));
