@@ -12,17 +12,22 @@
 //! dropped. A list holds at most [`MAX_ITEMS`] works and reads at most
 //! [`MAX_PAGES`] pages.
 //!
+//! A list whose pages keep nothing (every work left out after the fact)
+//! asks for the next page as soon as it is opened again, until a page
+//! keeps something or there is no more: [`Discover::open`].
+//!
 //! Adult works: the catalogue already reads with the account's policy
 //! ([`super::catalog::adult_content`]). Every answer is filtered again
 //! here with the stricter of the policy it was read with and the one
-//! [`Discover`] holds, and the whole cache is dropped when the policy
-//! changes, so a list read while adult works were allowed never shows
-//! after they stop being allowed.
+//! [`Discover`] holds, and the whole cache is dropped when the read tag
+//! (policy and account) changes, so a list read while adult works were
+//! allowed never shows after they stop being allowed.
 
 use std::{
     collections::{HashMap, HashSet},
     hash::BuildHasher,
-    time::SystemTime,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tracker::{
@@ -31,6 +36,7 @@ use tracker::{
 };
 
 use super::{
+    catalog::ReadTag,
     convert, home,
     library::{self, Item},
     model::{LocalSnapshot, RemoteSnapshot},
@@ -106,6 +112,36 @@ pub fn next_season(s: SeasonYear) -> Option<SeasonYear> {
         Season::Fall => (Season::Winter, s.year.checked_add(1)?),
     };
     Some(SeasonYear { season, year })
+}
+
+/// When the season `now` is in ends, by the tracker's calendar (UTC):
+/// the first day of the next season's first month. `None` where
+/// [`seasons_at`] has none.
+#[must_use]
+pub fn season_ends_at(now: SystemTime) -> Option<SystemTime> {
+    let next = seasons_at(now)?.next;
+    let year = i64::from(next.year);
+    let (year, month) = match next.season {
+        // Winter starts in the December before its year.
+        Season::Winter => (year - 1, 12),
+        Season::Spring => (year, 3),
+        Season::Summer => (year, 6),
+        Season::Fall => (year, 9),
+    };
+    let days = u64::try_from(days_from_civil(year, month)).ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(days * 86_400))
+}
+
+/// Days from 1970-01-01 to the first of `month` in `year` (proleptic
+/// Gregorian).
+fn days_from_civil(year: i64, month: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// Which list is shown: one cache entry each.
@@ -255,7 +291,8 @@ pub enum FeedState {
 /// One list: the works read so far and where reading stopped.
 #[derive(Clone, Debug)]
 pub struct Feed {
-    items: Vec<MediaCard>,
+    /// Shared with the grid, which draws them without copying.
+    items: Arc<Vec<MediaCard>>,
     ids: HashSet<RemoteId>,
     /// The page to read next; `None` when there is no more.
     next: Option<PageRequest>,
@@ -270,7 +307,7 @@ pub struct Feed {
 impl Feed {
     fn new(used: u64) -> Self {
         Self {
-            items: Vec::new(),
+            items: Arc::default(),
             ids: HashSet::new(),
             next: Some(PageRequest::first(PER_PAGE)),
             pending: None,
@@ -284,6 +321,21 @@ impl Feed {
     #[must_use]
     pub fn items(&self) -> &[MediaCard] {
         &self.items
+    }
+
+    /// The works, shared: a cheap copy for the grid.
+    #[must_use]
+    pub fn shared(&self) -> Arc<Vec<MediaCard>> {
+        Arc::clone(&self.items)
+    }
+
+    /// Nothing kept yet and a page to read, with no read under way and
+    /// no failure: [`Discover::open`] reads it.
+    fn wants_page(&self) -> bool {
+        self.items.is_empty()
+            && self.pending.is_none()
+            && self.failure.is_none()
+            && self.next.is_some()
     }
 
     /// Whether a read is under way.
@@ -342,8 +394,8 @@ pub struct Request {
     pub page: PageRequest,
 }
 
-/// What a read returned: the page, and the policy it was read with.
-pub type Answer = Result<(ResultPage<MediaCard>, AdultContent), Error>;
+/// What a read returned: the page, and the tag it was read under.
+pub type Answer = (Result<ResultPage<MediaCard>, Error>, ReadTag);
 
 /// Every list read so far, and the reads under way.
 #[derive(Debug)]
@@ -351,27 +403,33 @@ pub struct Discover {
     feeds: HashMap<FeedKey, Feed>,
     generation: u64,
     clock: u64,
-    adult: AdultContent,
+    tag: ReadTag,
     seasons: Option<Seasons>,
 }
 
 impl Discover {
-    /// Nothing read yet, under `adult` and in `seasons`.
+    /// Nothing read yet, under `tag` and in `seasons`.
     #[must_use]
-    pub fn new(adult: AdultContent, seasons: Option<Seasons>) -> Self {
+    pub fn new(tag: ReadTag, seasons: Option<Seasons>) -> Self {
         Self {
             feeds: HashMap::new(),
             generation: 0,
             clock: 0,
-            adult,
+            tag,
             seasons,
         }
+    }
+
+    /// The tag the lists are held to.
+    #[must_use]
+    pub fn tag(&self) -> ReadTag {
+        self.tag
     }
 
     /// The policy the lists are held to.
     #[must_use]
     pub fn adult(&self) -> AdultContent {
-        self.adult
+        self.tag.adult
     }
 
     /// The seasons the lists were read in.
@@ -398,30 +456,44 @@ impl Discover {
         self.feeds.is_empty()
     }
 
-    /// Drops every list and read under way if the policy or the season
+    /// Drops every list and read under way if the tag or the season
     /// changed. Returns whether it did.
-    pub fn reset_if_changed(&mut self, adult: AdultContent, seasons: Option<Seasons>) -> bool {
-        if adult == self.adult && seasons == self.seasons {
+    pub fn reset_if_changed(&mut self, tag: ReadTag, seasons: Option<Seasons>) -> bool {
+        if tag == self.tag && seasons == self.seasons {
             return false;
         }
-        self.adult = adult;
+        self.tag = tag;
         self.seasons = seasons;
         self.feeds.clear();
         true
     }
 
     /// Starts reading `key` unless it is already read, being read, or
-    /// failed (see [`Discover::retry`]). Marks it as just shown.
+    /// failed (see [`Discover::retry`]). A list that kept nothing yet
+    /// and has a page to read (its last read was abandoned, or kept
+    /// nothing) reads it. Marks the list as just shown.
     pub fn open(&mut self, key: &FeedKey) -> Option<Request> {
         self.clock += 1;
         let clock = self.clock;
         if let Some(feed) = self.feeds.get_mut(key) {
             feed.used = clock;
-            return None;
+            return if feed.wants_page() {
+                self.request(key)
+            } else {
+                None
+            };
         }
         self.evict();
         self.feeds.insert(key.clone(), Feed::new(clock));
         self.request(key)
+    }
+
+    /// Forgets the read under way for `key`: its answer will be dropped,
+    /// and opening the list again reads afresh.
+    pub fn abandon(&mut self, key: &FeedKey) {
+        if let Some(feed) = self.feeds.get_mut(key) {
+            feed.pending = None;
+        }
     }
 
     /// Reads the next page of `key`, if it has one and nothing is being
@@ -467,7 +539,7 @@ impl Discover {
     /// Takes the answer to a request. Returns false, changing nothing,
     /// for an answer its list no longer waits for.
     pub fn finish(&mut self, key: &FeedKey, generation: u64, answer: Answer) -> bool {
-        let policy = self.adult;
+        let policy = self.tag.adult;
         let Some(feed) = self.feeds.get_mut(key) else {
             return false;
         };
@@ -476,24 +548,26 @@ impl Discover {
         }
         feed.pending = None;
         let asked = feed.next;
-        match answer {
+        let (result, read_with) = answer;
+        match result {
             Err(e) => {
                 tracing::info!("cannot read a Discover list: {e}");
                 feed.failure = Some(Failure::of(&e));
             }
-            Ok((page, read_with)) => {
-                let adult = stricter(policy, read_with);
+            Ok(page) => {
+                let adult = stricter(policy, read_with.adult);
                 let kind = convert::tab_kind(key.tab);
+                let items = Arc::make_mut(&mut feed.items);
                 for card in page.items {
                     if !allowed(&card, adult) {
                         feed.hidden += 1;
                         continue;
                     }
                     if card.media.kind == kind
-                        && feed.items.len() < MAX_ITEMS
+                        && items.len() < MAX_ITEMS
                         && feed.ids.insert(card.media.id)
                     {
-                        feed.items.push(card);
+                        items.push(card);
                     }
                 }
                 feed.next = asked
@@ -652,16 +726,20 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "an answer, as the catalogue gives it"
-    )]
     fn ok(p: ResultPage<MediaCard>) -> Answer {
-        Ok((p, AdultContent::Exclude))
+        (Ok(p), ReadTag::anonymous())
+    }
+
+    /// A signed-in read whose account allows adult works.
+    fn open_tag() -> ReadTag {
+        ReadTag {
+            adult: AdultContent::Include,
+            viewer: Some(tracker::UserId(7)),
+        }
     }
 
     fn discover() -> Discover {
-        Discover::new(AdultContent::Exclude, Some(now()))
+        Discover::new(ReadTag::anonymous(), Some(now()))
     }
 
     #[test]
@@ -722,7 +800,7 @@ mod tests {
         let k = key(MediaKind::Anime, Mode::Trending);
         let old = d.open(&k).unwrap();
         // The account's policy changes while the read is under way.
-        assert!(d.reset_if_changed(AdultContent::Include, Some(now())));
+        assert!(d.reset_if_changed(open_tag(), Some(now())));
         let new = d.open(&k).unwrap();
         assert!(new.generation > old.generation);
         assert!(!d.finish(&k, old.generation, ok(page(0..5, 1, false))));
@@ -749,10 +827,10 @@ mod tests {
         let k = key(MediaKind::Anime, Mode::Popular);
         let r = d.open(&k).unwrap();
         d.finish(&k, r.generation, ok(page(0..2, 1, false)));
-        assert!(!d.reset_if_changed(AdultContent::Exclude, Some(now())));
+        assert!(!d.reset_if_changed(ReadTag::anonymous(), Some(now())));
         assert!(d.open(&k).is_none(), "cached");
         let spring = seasons_at(at(DEC_2026 + 90 * 86_400));
-        assert!(d.reset_if_changed(AdultContent::Exclude, spring));
+        assert!(d.reset_if_changed(ReadTag::anonymous(), spring));
         let r = d.open(&k).unwrap();
         assert_eq!(
             r.list,
@@ -770,7 +848,14 @@ mod tests {
 
         let k = key(MediaKind::Anime, Mode::Top);
         let r = d.open(&k).unwrap();
-        d.finish(&k, r.generation, Err(Error::Transport("offline".into())));
+        d.finish(
+            &k,
+            r.generation,
+            (
+                Err(Error::Transport("offline".into())),
+                ReadTag::anonymous(),
+            ),
+        );
         assert_eq!(
             d.feed(&k).unwrap().state(),
             FeedState::Failed(Failure::Offline)
@@ -783,7 +868,11 @@ mod tests {
         assert_eq!(d.feed(&k).unwrap().state(), FeedState::Ready);
         // A failed second page keeps the first, and its retry reads page 2.
         let r = d.more(&k).unwrap();
-        d.finish(&k, r.generation, Err(Error::Decode("bad".into())));
+        d.finish(
+            &k,
+            r.generation,
+            (Err(Error::Decode("bad".into())), ReadTag::anonymous()),
+        );
         let feed = d.feed(&k).unwrap();
         assert_eq!(
             (feed.state(), feed.failure()),
@@ -793,7 +882,11 @@ mod tests {
 
         let k = key(MediaKind::Manga, Mode::Trending);
         let r = d.open(&k).unwrap();
-        d.finish(&k, r.generation, Err(Error::Unsupported("Discover")));
+        d.finish(
+            &k,
+            r.generation,
+            (Err(Error::Unsupported("Discover")), ReadTag::anonymous()),
+        );
         assert_eq!(
             d.feed(&k).unwrap().state(),
             FeedState::Failed(Failure::Unavailable)
@@ -819,23 +912,23 @@ mod tests {
             skipped: 0,
         };
         // Even an answer that says it was read with adult works included.
-        d.finish(&k, r.generation, Ok((p, AdultContent::Include)));
+        d.finish(&k, r.generation, (Ok(p), open_tag()));
         let feed = d.feed(&k).unwrap();
         let ids: Vec<_> = feed.items().iter().map(|c| c.media.id.0).collect();
         assert_eq!(ids, [1]);
         assert_eq!(feed.hidden(), 2);
 
         // Allowed by the account, they show; read anonymously, they do not.
-        let mut d = Discover::new(AdultContent::Include, Some(now()));
+        let mut d = Discover::new(open_tag(), Some(now()));
         let r = d.open(&k).unwrap();
         let p = page(0..0, 1, false);
         let mut p2 = p.clone();
         p2.items.push(card(2, RKind::Anime, Some(true)));
-        d.finish(&k, r.generation, Ok((p2.clone(), AdultContent::Include)));
+        d.finish(&k, r.generation, (Ok(p2.clone()), open_tag()));
         assert_eq!(d.feed(&k).unwrap().items().len(), 1);
         let k2 = key(MediaKind::Anime, Mode::Top);
         let r = d.open(&k2).unwrap();
-        d.finish(&k2, r.generation, Ok((p2, AdultContent::Exclude)));
+        d.finish(&k2, r.generation, (Ok(p2), ReadTag::anonymous()));
         assert_eq!(d.feed(&k2).unwrap().items(), []);
 
         let genre = |name: &str, adult_only| Genre {
@@ -848,6 +941,64 @@ mod tests {
             shown_genres(&genres, AdultContent::Include),
             ["Drama", "Adult only"]
         );
+    }
+
+    #[test]
+    fn a_page_that_keeps_nothing_reads_the_next_until_there_is_no_more() {
+        let mut d = discover();
+        let k = key(MediaKind::Anime, Mode::Trending);
+        let adult_page = |page_no, has_next| ResultPage {
+            items: vec![card(u64::from(page_no), RKind::Anime, Some(true))],
+            page: page_no,
+            has_next,
+            skipped: 0,
+        };
+        let r = d.open(&k).unwrap();
+        d.finish(&k, r.generation, ok(adult_page(1, true)));
+        assert_eq!(d.feed(&k).unwrap().state(), FeedState::Loading);
+        let r = d.open(&k).expect("the next page is read at once");
+        assert_eq!(r.page.page, 2);
+        d.finish(&k, r.generation, ok(adult_page(2, false)));
+        let feed = d.feed(&k).unwrap();
+        assert_eq!((feed.state(), feed.hidden()), (FeedState::Empty, 2));
+        assert!(d.open(&k).is_none());
+
+        // Bounded by the page cap.
+        let k = key(MediaKind::Anime, Mode::Top);
+        let mut pages = 0;
+        while let Some(r) = d.open(&k) {
+            pages += 1;
+            d.finish(&k, r.generation, ok(adult_page(r.page.page, true)));
+        }
+        assert_eq!(pages, MAX_PAGES);
+        assert_eq!(d.feed(&k).unwrap().state(), FeedState::Empty);
+    }
+
+    #[test]
+    fn an_abandoned_read_is_dropped_and_read_afresh() {
+        let mut d = discover();
+        let k = key(MediaKind::Anime, Mode::Trending);
+        let old = d.open(&k).unwrap();
+        d.abandon(&k);
+        assert!(!d.finish(&k, old.generation, ok(page(0..3, 1, false))));
+        let new = d.open(&k).expect("read again");
+        assert_eq!(new.page.page, 1);
+        assert!(d.finish(&k, new.generation, ok(page(0..3, 1, false))));
+        assert_eq!(d.feed(&k).unwrap().items().len(), 3);
+    }
+
+    #[test]
+    fn a_season_ends_on_the_first_day_of_the_next_one() {
+        // Winter 2027 ends on 2027-03-01T00:00:00Z.
+        assert_eq!(season_ends_at(at(DEC_2026)), Some(at(1_803_859_200)));
+        // Fall 2026 ends on 2026-12-01T00:00:00Z, where Winter 2027 starts.
+        assert_eq!(season_ends_at(at(1_796_083_199)), Some(at(1_796_083_200)));
+        assert_eq!(
+            seasons_at(at(1_796_083_200)).map(|s| s.current),
+            Some(sy(Season::Winter, 2027))
+        );
+        // Summer 2026 (July) ends on 2026-09-01T00:00:00Z.
+        assert_eq!(season_ends_at(at(1_783_000_000)), Some(at(1_788_220_800)));
     }
 
     #[test]

@@ -49,6 +49,8 @@ struct State {
     genres: Vec<Genre>,
     /// Discover lists ignore the adult policy, as a broken adapter would.
     leaky: bool,
+    /// Genre reads still to fail.
+    genre_failures: usize,
 }
 
 /// The fake. Share it behind an [`Arc`].
@@ -154,6 +156,11 @@ impl CatalogFake {
                 adult_only: *adult_only,
             })
             .collect();
+    }
+
+    /// The next `n` genre reads fail as if offline.
+    pub(crate) fn fail_genres(&self, n: usize) {
+        lock(&self.state).genre_failures = n;
     }
 
     /// Discover lists leave adult works in whatever the policy says.
@@ -362,7 +369,11 @@ impl Tracker for CatalogFake {
     }
 
     fn genres(&self) -> Result<Vec<Genre>, Error> {
-        let s = self.call("genres", None, AdultContent::Exclude)?;
+        let mut s = self.call("genres", None, AdultContent::Exclude)?;
+        if s.genre_failures > 0 {
+            s.genre_failures -= 1;
+            return Err(Error::Transport("offline".into()));
+        }
         Ok(s.genres.clone())
     }
 

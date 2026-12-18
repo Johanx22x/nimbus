@@ -247,21 +247,19 @@ impl Catalog {
         result
     }
 
-    /// One page of a Discover list, with the adult content policy it was
-    /// read with, so the caller can hold the answer to it.
+    /// One page of a Discover list, with the tag it was read under, so
+    /// the caller can hold the answer to it.
     ///
-    /// # Errors
-    ///
-    /// The tracker's: [`Error::Invalid`] for filters that do not fit
-    /// together, [`Error::Unsupported`] and the transient ones.
+    /// The result is the tracker's: [`Error::Invalid`] for filters that
+    /// do not fit together, [`Error::Unsupported`] and the transient ones.
     pub fn browse(
         &self,
         kind: MediaKind,
         list: DiscoverList,
         filters: &DiscoverFilters,
         page: PageRequest,
-    ) -> Result<(ResultPage<MediaCard>, AdultContent), Error> {
-        let (result, tag) = self.read(|token, adult| {
+    ) -> (Result<ResultPage<MediaCard>, Error>, ReadTag) {
+        self.read(|token, adult| {
             self.tracker.browse(
                 token,
                 &BrowseQuery {
@@ -272,8 +270,7 @@ impl Catalog {
                     page,
                 },
             )
-        });
-        result.map(|page| (page, tag.adult))
+        })
     }
 
     /// The genres a Discover list can be narrowed by.
@@ -456,34 +453,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn discover_reads_carry_the_policy_and_say_which_one_they_used() {
+    fn discover_reads_carry_the_policy_and_say_which_tag_they_used() {
         let fake = Arc::new(CatalogFake::new());
         fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
         fake.put_work(MediaKind::Anime, 2, "Night Garden", true);
         fake.set_genres(&[("Drama", false)]);
         let page = PageRequest::first(10);
         let filters = DiscoverFilters::default();
+        let browse = |c: &Catalog| {
+            let (got, tag) = c.browse(MediaKind::Anime, DiscoverList::Trending, &filters, page);
+            (got.unwrap().items.len(), tag)
+        };
 
         let open = catalog(&fake, Some(session(Some(true))));
-        let (got, adult) = open
-            .browse(MediaKind::Anime, DiscoverList::Trending, &filters, page)
-            .unwrap();
-        assert_eq!((got.items.len(), adult), (2, AdultContent::Include));
+        assert_eq!(browse(&open), (2, open.tag()));
+        assert_eq!(open.tag().adult, AdultContent::Include);
         let names: Vec<_> = open.genres().unwrap().into_iter().map(|g| g.name).collect();
         assert_eq!(names, ["Drama"]);
 
         let closed = catalog(&fake, None);
-        let (got, adult) = closed
-            .browse(MediaKind::Anime, DiscoverList::Trending, &filters, page)
-            .unwrap();
-        assert_eq!((got.items.len(), adult), (1, AdultContent::Exclude));
+        assert_eq!(browse(&closed), (1, ReadTag::anonymous()));
 
         // A refused token reads again anonymously, and says so.
         fake.fail_next(Error::Unauthorized);
-        let (got, adult) = open
-            .browse(MediaKind::Anime, DiscoverList::Trending, &filters, page)
-            .unwrap();
-        assert_eq!((got.items.len(), adult), (1, AdultContent::Exclude));
+        assert_eq!(browse(&open), (1, ReadTag::anonymous()));
         let last = fake.browses().pop().unwrap();
         assert_eq!(last.adult, AdultContent::Exclude);
     }
