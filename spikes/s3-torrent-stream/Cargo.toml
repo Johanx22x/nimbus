@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Spike S3: can librqbit stream a torrent's video file into an external mpv
+# with fast start, fast seeks and a quality switch? Throwaway code outside
+# the main workspace; findings go to docs/spikes/s3.md.
+
+[package]
+name = "s3-torrent-stream"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Its own workspace, so the main CI never builds it.
+[workspace]
+
+[dependencies]
+# The sha1 backend comes only with a TLS feature; "default-tls" is the one
+# the crate enables by default. The HTTP API client feature is left out.
+librqbit = { version = "=9.1.0", default-features = false, features = ["default-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "process", "io-std"] }
+anyhow = "1"
+bytes = "1"
+serde_json = "1"
+getrandom = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+debug = 1
