@@ -564,10 +564,20 @@ impl Cursor {
         };
     }
 
-    /// Switches to `view`. A month keeps the week's month (its Monday's);
-    /// a week opens on the week with today if the month has it, or else
-    /// on the week with the month's first day.
+    /// Switches to `view`. A month opens on today's month if the week has
+    /// today, else on the month most of the week is in (its Thursday's); a
+    /// week opens on the week with today if the month has it, or else on
+    /// the week with the month's first day.
     pub fn set_view(&mut self, view: View, today: Date) {
+        if view == View::Month && self.view == View::Week {
+            self.anchor = if self.on_today(today) {
+                today
+            } else {
+                week_start(self.anchor)
+                    .checked_add(Span::new().days(3))
+                    .unwrap_or(self.anchor)
+            };
+        }
         if view == View::Week && self.view == View::Month {
             let first = self.anchor.first_of_month();
             self.anchor = week_start(if today.first_of_month() == first {
@@ -1228,6 +1238,41 @@ mod tests {
         assert_eq!(names, [1, 2, 3, 4, 5, 6, 7], "Monday to Sunday");
         let today: Vec<bool> = days.iter().map(|d| d.today).collect();
         assert_eq!(today, [false, false, false, false, true, false, false]);
+        // A week cursor set on any of its days still shows from Monday.
+        let mid = Cursor {
+            view: View::Week,
+            anchor: date(2026, 12, 17),
+        };
+        assert_eq!(mid.days(), (monday, 7));
+        assert!(mid.on_today(date(2026, 12, 20)));
+    }
+
+    #[test]
+    fn a_week_opens_the_month_of_today_or_of_most_of_its_days() {
+        // Today Thursday 3 December: the week starts on 30 November, the
+        // month is still December.
+        let today = date(2026, 12, 3);
+        let mut c = Cursor::new(today);
+        assert_eq!(c.anchor, date(2026, 11, 30));
+        c.set_view(View::Month, today);
+        assert_eq!(c.anchor, today);
+        assert_eq!(c.days().0, date(2026, 11, 30), "December's grid");
+        // Today 1 January 2027: the week starts in December, the month is
+        // January.
+        let today = date(2027, 1, 1);
+        let mut c = Cursor::new(today);
+        c.set_view(View::Month, today);
+        assert_eq!(c.anchor.first_of_month(), date(2027, 1, 1));
+        assert!(c.on_today(today));
+        // A past week browsed to, 27 April to 3 May 2026: mostly April.
+        let mut c = Cursor::new(date(2026, 12, 17));
+        c.anchor = date(2026, 4, 27);
+        c.set_view(View::Month, date(2026, 12, 17));
+        assert_eq!(c.anchor.first_of_month(), date(2026, 4, 1));
+        // 28 September to 4 October 2026: mostly October.
+        let mut c = Cursor::new(date(2026, 9, 28));
+        c.set_view(View::Month, date(2026, 12, 17));
+        assert_eq!(c.anchor.first_of_month(), date(2026, 10, 1));
     }
 
     #[test]
