@@ -20,12 +20,12 @@ use std::{
 use async_channel::Sender;
 use domain::{ids::ChapterId, progress::ChapterProgress, time::Timestamp, tracker::TrackerKey};
 use storage::Store;
-use tracker::{ListOp, PlannedMutation};
+use tracker::{PlannedMutation, UserId};
 
 use super::{
     model::{self, LocalSnapshot, RemoteSnapshot},
     scan,
-    sync::{Engine, ListError, SyncStatus},
+    sync::{Engine, ListEdit, ListError, SyncStatus},
 };
 
 /// Quiet time after a progress change before a pass runs.
@@ -40,9 +40,18 @@ pub enum Command {
     /// The reader recorded progress in a chapter.
     Progress(ChapterId, ChapterProgress),
     /// Show what a list edit would send.
-    PlanList(ListOp, Sender<Result<Vec<PlannedMutation>, ListError>>),
-    /// Make a list edit.
-    ApplyList(ListOp, Sender<Result<(), ListError>>),
+    PlanList(
+        ListEdit,
+        UserId,
+        Sender<Result<Vec<PlannedMutation>, ListError>>,
+    ),
+    /// Make a list edit, if it still comes to the reviewed mutations.
+    ApplyList(
+        ListEdit,
+        UserId,
+        Vec<PlannedMutation>,
+        Sender<Result<(), ListError>>,
+    ),
 }
 
 /// What the workers tell the UI.
@@ -161,13 +170,16 @@ fn handle(
             }
             Err(e) => tracing::warn!("cannot record progress: {e}"),
         },
-        Command::PlanList(op, reply) => {
-            let _ = reply.send_blocking(engine.plan_list(&op, SystemTime::now()));
+        Command::PlanList(edit, owner, reply) => {
+            let _ = reply.send_blocking(engine.plan_list(&edit, owner, SystemTime::now()));
         }
-        Command::ApplyList(op, reply) => {
-            let result = engine.apply_list(&op, SystemTime::now()).map(|remote| {
-                let _ = events.send_blocking(Event::Remote(remote));
-            });
+        Command::ApplyList(edit, owner, reviewed, reply) => {
+            let now = SystemTime::now();
+            let result = engine
+                .apply_list(&edit, owner, &reviewed, now)
+                .map(|remote| {
+                    let _ = events.send_blocking(Event::Remote(remote));
+                });
             let _ = reply.send_blocking(result);
         }
     }
@@ -251,6 +263,8 @@ pub(crate) fn run_scan(
     sync: Option<&mpsc::Sender<Command>>,
 ) {
     let _ = events.send_blocking(Event::Scanning(true));
+    // Sends `Scanning(false)` however the scan ends, a panic included.
+    let _done = ScanEnd(events);
     // What is stored already shows while the scan runs.
     if let Ok(local) = model::load_local(store, tracker) {
         let _ = events.send_blocking(Event::Local(Arc::new(local)));
@@ -268,9 +282,17 @@ pub(crate) fn run_scan(
     if let Ok(local) = model::load_local(store, tracker) {
         let _ = events.send_blocking(Event::Local(Arc::new(local)));
     }
-    let _ = events.send_blocking(Event::Scanning(false));
     if let Some(sync) = sync {
         let _ = sync.send(Command::ScanFinished);
+    }
+}
+
+/// Ends the "scanning" state when dropped.
+struct ScanEnd<'a>(&'a Sender<Event>);
+
+impl Drop for ScanEnd<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send_blocking(Event::Scanning(false));
     }
 }
 
@@ -397,5 +419,16 @@ mod tests {
             _ => None,
         });
         assert_eq!(f.fake.writes().len(), 1);
+    }
+
+    #[test]
+    fn a_scan_that_panics_still_ends_the_scanning_state() {
+        let (tx, rx) = async_channel::unbounded();
+        let result = std::panic::catch_unwind(|| {
+            let _done = ScanEnd(&tx);
+            panic!("a broken file");
+        });
+        assert!(result.is_err());
+        assert!(matches!(rx.try_recv(), Ok(Event::Scanning(false))));
     }
 }

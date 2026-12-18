@@ -26,11 +26,11 @@ use async_channel::Receiver;
 use domain::{ids::ChapterId, progress::ChapterProgress, tracker::TrackerKey};
 use gpui::{Context, EventEmitter, Task};
 use storage::Store;
-use tracker::{ListOp, PlannedMutation, Tracker};
+use tracker::{PlannedMutation, Tracker, UserId};
 
 use model::{LocalSnapshot, RemoteSnapshot};
 use session::TokenSource;
-use sync::{Engine, ListError, SyncStatus};
+use sync::{Engine, ListEdit, ListError, SyncStatus};
 use worker::{Command, Event};
 
 /// What [`Services::start`] needs. The shell builds it from the real
@@ -260,22 +260,32 @@ impl Services {
         }
     }
 
-    /// Asks what `op` would send, without sending it. `None` without a
-    /// tracker.
+    /// Asks what `edit` would send to the lists of `owner` (the
+    /// [`RemoteSnapshot::owner`] the edit was built from), without sending
+    /// it. `None` without a tracker.
     #[must_use]
     pub fn plan_list(
         &self,
-        op: ListOp,
+        edit: ListEdit,
+        owner: UserId,
     ) -> Option<Receiver<Result<Vec<PlannedMutation>, ListError>>> {
         let (tx, rx) = async_channel::bounded(1);
-        self.send(Command::PlanList(op, tx)).then_some(rx)
+        self.send(Command::PlanList(edit, owner, tx)).then_some(rx)
     }
 
-    /// Makes the list edit `op`. `None` without a tracker.
+    /// Makes the list edit `edit` if it still comes to exactly the
+    /// `reviewed` mutations of [`Services::plan_list`]. `None` without a
+    /// tracker.
     #[must_use]
-    pub fn apply_list(&self, op: ListOp) -> Option<Receiver<Result<(), ListError>>> {
+    pub fn apply_list(
+        &self,
+        edit: ListEdit,
+        owner: UserId,
+        reviewed: Vec<PlannedMutation>,
+    ) -> Option<Receiver<Result<(), ListError>>> {
         let (tx, rx) = async_channel::bounded(1);
-        self.send(Command::ApplyList(op, tx)).then_some(rx)
+        self.send(Command::ApplyList(edit, owner, reviewed, tx))
+            .then_some(rx)
     }
 }
 

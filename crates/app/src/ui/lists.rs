@@ -14,7 +14,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use tracker::{
-    Error, ListOp, MAX_LIST_NAME, MediaKind, PlannedMutation, RemoteId, valid_list_name,
+    Error, MAX_LIST_NAME, MediaKind, PlannedMutation, RemoteId, UserId, valid_list_name,
 };
 
 use super::{
@@ -24,7 +24,10 @@ use super::{
 };
 use crate::{
     i18n::Translate,
-    services::{Services, sync::ListError},
+    services::{
+        Services,
+        sync::{ListEdit, ListError},
+    },
     theme::Theme,
 };
 
@@ -69,7 +72,7 @@ enum Step {
     /// Asking for the dry run.
     Checking,
     /// Showing what would be sent.
-    Review(ListOp, Vec<PlannedMutation>),
+    Review(ListEdit, Vec<PlannedMutation>),
     /// Sending it.
     Applying,
     /// It did not happen.
@@ -79,6 +82,8 @@ enum Step {
 /// The dialog.
 pub struct ListDialog {
     services: Entity<Services>,
+    /// The account of the lists the dialog was opened on.
+    owner: Option<UserId>,
     request: OpenListDialog,
     step: Step,
     field: Option<Entity<TextField>>,
@@ -92,6 +97,7 @@ impl EventEmitter<DialogEvent> for ListDialog {}
 pub fn error_text(e: &ListError, cx: &gpui::App) -> SharedString {
     let id = match e {
         ListError::SignedOut => "list-error-signed-out",
+        ListError::Changed => "list-error-changed",
         ListError::Tracker(e) if e.needs_login() => "list-error-expired",
         ListError::Tracker(e) if e.is_transient() => "list-error-offline",
         ListError::Tracker(Error::Conflict(_)) => "list-error-exists",
@@ -137,8 +143,10 @@ impl ListDialog {
             }
             OpenListDialog::AddTo { .. } => (Step::Pick, None),
         };
+        let owner = services.read(cx).remote().owner;
         Self {
             services,
+            owner,
             request,
             step,
             field,
@@ -182,33 +190,28 @@ impl ListDialog {
             cx.notify();
             return;
         }
-        let op = ListOp::CreateList { kind: *kind, name };
-        self.plan(op, cx);
+        let edit = ListEdit::Create { kind: *kind, name };
+        self.plan(edit, cx);
     }
 
     /// Picks `list` to add the work to, then asks for the dry run.
     pub fn pick(&mut self, list: &str, cx: &mut Context<Self>) {
-        let OpenListDialog::AddTo {
-            kind,
-            media,
-            current,
-            ..
-        } = &self.request
-        else {
+        let OpenListDialog::AddTo { kind, media, .. } = &self.request else {
             return;
         };
-        let mut lists = current.clone();
-        lists.push(list.to_owned());
-        let op = ListOp::SetEntryLists {
+        let edit = ListEdit::Add {
             kind: *kind,
             media: *media,
-            lists,
+            list: list.to_owned(),
         };
-        self.plan(op, cx);
+        self.plan(edit, cx);
     }
 
-    fn plan(&mut self, op: ListOp, cx: &mut Context<Self>) {
-        let Some(reply) = self.services.read(cx).plan_list(op.clone()) else {
+    fn plan(&mut self, edit: ListEdit, cx: &mut Context<Self>) {
+        let reply = self
+            .owner
+            .and_then(|owner| self.services.read(cx).plan_list(edit.clone(), owner));
+        let Some(reply) = reply else {
             self.step = Step::Failed(cx.t("list-error-signed-out"));
             cx.notify();
             return;
@@ -218,7 +221,7 @@ impl ListDialog {
             let result = reply.recv().await;
             let _ = this.update(cx, |this, cx| {
                 this.step = match result {
-                    Ok(Ok(planned)) => Step::Review(op, planned),
+                    Ok(Ok(planned)) => Step::Review(edit, planned),
                     Ok(Err(e)) => Step::Failed(error_text(&e, cx)),
                     Err(_) => Step::Failed(cx.t("list-error-signed-out")),
                 };
@@ -230,19 +233,23 @@ impl ListDialog {
 
     /// Sends the reviewed change.
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
-        let Step::Review(op, _) = &self.step else {
+        let (Step::Review(edit, reviewed), Some(owner)) = (&self.step, self.owner) else {
             return;
         };
-        let op = op.clone();
-        let Some(reply) = self.services.read(cx).apply_list(op.clone()) else {
+        let (edit, reviewed) = (edit.clone(), reviewed.clone());
+        let Some(reply) = self
+            .services
+            .read(cx)
+            .apply_list(edit.clone(), owner, reviewed)
+        else {
             return;
         };
         self.step = Step::Applying;
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = reply.recv().await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(Ok(())) => cx.emit(match op {
-                    ListOp::CreateList { kind, name } => DialogEvent::Created { kind, name },
+                Ok(Ok(())) => cx.emit(match edit {
+                    ListEdit::Create { kind, name } => DialogEvent::Created { kind, name },
                     _ => DialogEvent::Close,
                 }),
                 Ok(Err(e)) => {
@@ -501,6 +508,7 @@ mod tests {
         let mut worker = worker.unwrap();
         worker.pump();
         worker.pass();
+        cx.run_until_parked();
         let request = OpenListDialog::AddTo {
             kind: MediaKind::Manga,
             media: RemoteId(10),

@@ -45,6 +45,9 @@ pub struct RemoteSnapshot {
     pub entries: Vec<ListEntry>,
     /// The user's own list names, by kind, in the tracker's order.
     pub custom_lists: BTreeMap<MediaKind, Vec<String>>,
+    /// The account the lists were read for, so a list edit built from
+    /// them goes to that account only.
+    pub owner: Option<tracker::UserId>,
 }
 
 impl RemoteSnapshot {

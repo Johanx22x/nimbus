@@ -607,6 +607,7 @@ pub(crate) mod tests {
                 shelf,
             ],
             custom_lists: [(RKind::Manga, vec!["Weekend reads".into()])].into(),
+            owner: None,
         }
     }
 

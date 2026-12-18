@@ -12,10 +12,11 @@ use domain::{
     progress::ChapterProgress,
     time::Timestamp,
 };
+use std::collections::BTreeSet;
 use storage::Store;
+
 use tracker::{
-    AccessToken, EntryUpdate, Error, ListOp, ListStatus, MediaKind, Progress, RemoteId, UserId,
-    Viewer,
+    AccessToken, EntryUpdate, Error, ListStatus, MediaKind, Progress, RemoteId, UserId, Viewer,
     fake::{self, FakeTracker, FakeWrite},
 };
 
@@ -28,6 +29,9 @@ pub(crate) struct Fixture {
     pub fake: Arc<FakeTracker>,
     pub backups: PathBuf,
 }
+
+/// The fixture's account.
+pub(crate) const OWNER: UserId = UserId(7);
 
 pub(crate) fn token() -> AccessToken {
     AccessToken::parse("fake-session-token-0001").unwrap()
@@ -277,28 +281,28 @@ fn creating_a_list_is_planned_without_writing_then_applied_with_a_backup() {
     let f = fixture();
     let mut e = engine(&f, true);
     e.cycle(now());
-    let op = ListOp::CreateList {
+    let op = ListEdit::Create {
         kind: MediaKind::Manga,
         name: "Lend to a friend".into(),
     };
-    let planned = e.plan_list(&op, now()).unwrap();
+    let planned = e.plan_list(&op, OWNER, now()).unwrap();
     assert_eq!(planned.len(), 1);
     assert!(f.fake.writes().is_empty(), "a dry run writes nothing");
     assert!(!f.backups.exists(), "a dry run makes no backup");
 
-    let remote = e.apply_list(&op, now()).unwrap();
+    let remote = e.apply_list(&op, OWNER, &planned, now()).unwrap();
     assert_eq!(
         remote.custom_lists[&MediaKind::Manga],
         ["Weekend reads", "Lend to a friend"]
     );
     assert!(std::fs::read_dir(&f.backups).unwrap().count() >= 1);
 
-    let dup = ListOp::CreateList {
+    let dup = ListEdit::Create {
         kind: MediaKind::Manga,
         name: "weekend READS".into(),
     };
     assert!(matches!(
-        e.plan_list(&dup, now()),
+        e.plan_list(&dup, OWNER, now()),
         Err(ListError::Tracker(Error::Conflict(_)))
     ));
 }
@@ -307,11 +311,11 @@ fn creating_a_list_is_planned_without_writing_then_applied_with_a_backup() {
 fn list_edits_need_a_session() {
     let f = fixture();
     let mut e = engine(&f, false);
-    let op = ListOp::CreateList {
+    let op = ListEdit::Create {
         kind: MediaKind::Anime,
         name: "Later".into(),
     };
-    assert_eq!(e.plan_list(&op, now()), Err(ListError::SignedOut));
+    assert_eq!(e.plan_list(&op, OWNER, now()), Err(ListError::SignedOut));
 }
 
 #[test]
@@ -330,6 +334,222 @@ fn auto_link_refuses_two_candidates() {
         Kind::Manga,
         "Twin Peaks Road".to_owned(),
     )];
-    assert_eq!(auto_link(&works, &[a.clone(), b]).len(), 0);
-    assert_eq!(auto_link(&works, &[a]).len(), 1);
+    let none = BTreeSet::new();
+    assert_eq!(auto_link(&works, &[a.clone(), b], &none).len(), 0);
+    assert_eq!(auto_link(&works, &[a], &none).len(), 1);
+}
+
+fn update_counts(f: &Fixture) -> Vec<u32> {
+    f.fake
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            FakeWrite::UpdateEntry(u) => u.progress.map(|p| p.count),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn progress_read_before_the_work_was_linked_reaches_the_tracker() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        assert!(!e.record_progress(*c, read(at)).unwrap(), "not linked yet");
+    }
+    e.cycle(now());
+    assert_eq!(update_counts(&f), [3]);
+}
+
+#[test]
+fn progress_stored_without_its_update_is_sent_on_the_next_pass() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    // A crash between storing progress and queueing its update.
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    f.store.set_progress(chapters[1], read(30)).unwrap();
+    e.cycle(now());
+    assert_eq!(update_counts(&f), [2]);
+    // Once on the tracker, nothing is queued again.
+    e.cycle(now());
+    assert_eq!(update_counts(&f), [2]);
+}
+
+/// A token that states it ends at 1 700 000 100 s.
+fn expiring_token() -> AccessToken {
+    AccessToken::parse("eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjE3MDAwMDAxMDB9.c2ln").unwrap()
+}
+
+#[test]
+fn a_kept_session_whose_token_ran_out_is_not_used() {
+    let f = fixture();
+    let mut e = Engine::new(
+        f.store.clone(),
+        f.fake.clone(),
+        Box::new(Fixed(Some(expiring_token()))),
+        f.backups.clone(),
+    );
+    let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    let report = e.cycle(at(1_700_000_100 - 60));
+    assert!(matches!(
+        report.status.session,
+        SessionState::SignedIn { .. }
+    ));
+    let calls = f.fake.calls();
+    let report = e.cycle(at(1_700_000_100 + 1));
+    assert_eq!(report.status.session, SessionState::Expired);
+    assert_eq!(report.status.notice(), Some(Notice::SignInExpired));
+    assert_eq!(f.fake.calls(), calls, "the expired token was not sent");
+}
+
+#[test]
+fn a_change_refused_for_good_fails_alone_and_stops_after_max_attempts() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        13,
+        "Salt Road",
+        ListStatus::Current,
+        0,
+    ));
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    f.fake.refuse_updates(RemoteId(10), Error::NotFound);
+    let atlas = chapters_of(&f.store, "Lantern Atlas");
+    let road = chapters_of(&f.store, "Salt Road");
+    e.record_progress(atlas[1], read(20)).unwrap();
+    e.record_progress(road[0], read(21)).unwrap();
+
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [1], "the other change still went");
+    assert_eq!(report.retry_in, None, "a refusal is not retried on a timer");
+    assert_eq!(report.status.notice(), Some(Notice::Waiting(1)));
+
+    for _ in 1..MAX_ATTEMPTS {
+        e.cycle(now());
+    }
+    let report = e.cycle(now());
+    assert_eq!(report.status.pending, 0);
+    assert_eq!(report.status.refused, 1);
+    assert_eq!(report.status.notice(), Some(Notice::Refused(1)));
+    let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
+    assert_eq!(rows.len(), 1, "a refused change is kept");
+    assert_eq!(rows[0].attempts, MAX_ATTEMPTS, "and no longer sent");
+}
+
+#[test]
+fn auto_link_never_links_two_works_to_one_entry() {
+    let entry = fake::entry(MediaKind::Manga, 1, "Paper Kite", ListStatus::Current, 0);
+    let works = [
+        (WorkId::from_raw(1), Kind::Manga, "Paper Kite".to_owned()),
+        (WorkId::from_raw(2), Kind::Manga, "paper kite".to_owned()),
+    ];
+    let none = BTreeSet::new();
+    assert_eq!(
+        auto_link(&works, std::slice::from_ref(&entry), &none).len(),
+        0
+    );
+    let taken = BTreeSet::from([tracker::sync::WorkKey {
+        kind: MediaKind::Manga,
+        id: RemoteId(1),
+    }]);
+    assert_eq!(
+        auto_link(&works[..1], std::slice::from_ref(&entry), &taken).len(),
+        0
+    );
+    assert_eq!(
+        auto_link(&works[..1], std::slice::from_ref(&entry), &none).len(),
+        1
+    );
+}
+
+#[test]
+fn a_refused_token_is_not_sent_again_until_a_sync_is_asked_for() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    f.fake.fail_next(Error::Unauthorized);
+    assert_eq!(e.cycle(now()).status.session, SessionState::Expired);
+    let calls = f.fake.calls();
+    assert_eq!(e.cycle(now()).status.session, SessionState::Expired);
+    assert_eq!(f.fake.calls(), calls, "the refused token was not sent");
+    e.reset_session();
+    assert!(matches!(
+        e.cycle(now()).status.session,
+        SessionState::SignedIn { .. }
+    ));
+}
+
+#[test]
+fn a_list_edit_for_another_account_is_refused() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let op = ListEdit::Create {
+        kind: MediaKind::Manga,
+        name: "Later".into(),
+    };
+    assert!(matches!(
+        e.plan_list(&op, UserId(8), now()),
+        Err(ListError::Tracker(Error::WrongAccount {
+            expected: 8,
+            token_owner: 7
+        }))
+    ));
+    assert!(!f.backups.exists());
+}
+
+#[test]
+fn confirm_sends_nothing_when_the_lists_changed_since_the_review() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let op = ListEdit::Create {
+        kind: MediaKind::Manga,
+        name: "Later".into(),
+    };
+    let planned = e.plan_list(&op, OWNER, now()).unwrap();
+    // A list is made on the web in the meantime.
+    f.fake
+        .set_custom_lists(MediaKind::Manga, &["Weekend reads", "Gifts"]);
+    assert_eq!(
+        e.apply_list(&op, OWNER, &planned, now()),
+        Err(ListError::Changed)
+    );
+    assert_eq!(f.fake.writes(), Vec::<FakeWrite>::new());
+}
+
+#[test]
+fn adding_to_a_list_keeps_lists_set_elsewhere() {
+    let f = fixture();
+    f.fake
+        .set_custom_lists(MediaKind::Manga, &["Weekend reads", "Gifts"]);
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    // Put in "Gifts" on the web after the last sync.
+    let mut entry = fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        1,
+    );
+    entry.custom_lists = vec!["Gifts".into()];
+    f.fake.put_entry(entry);
+    let op = ListEdit::Add {
+        kind: MediaKind::Manga,
+        media: RemoteId(10),
+        list: "Weekend reads".into(),
+    };
+    let planned = e.plan_list(&op, OWNER, now()).unwrap();
+    e.apply_list(&op, OWNER, &planned, now()).unwrap();
+    assert_eq!(
+        f.fake.writes(),
+        [FakeWrite::SetEntryLists {
+            kind: MediaKind::Manga,
+            media: RemoteId(10),
+            lists: vec!["Gifts".into(), "Weekend reads".into()],
+        }]
+    );
 }
