@@ -19,6 +19,13 @@ The app needs one rule for when those works appear, and it must not
 show them to someone who did not ask for them, for example after a
 sign-out, with a refused token or when a read fails.
 
+## Criteria
+
+1. Nobody sees adult works without having asked for them.
+2. Any failure (offline, signed out, refused token, unreadable setting)
+   errs towards excluding them.
+3. A choice the user already made on the tracker is respected.
+
 ## Decision
 
 - **One rule, in one place.** `adult_content` in
@@ -30,12 +37,17 @@ sign-out, with a refused token or when a read fails.
   excluded. The app has no setting of its own. The maintainer chose this
   policy on 2026-12-18, answering a direct question with "Follow your
   account's setting".
-- **Enforced more than once.** The policy goes into the query (the
-  adapter leaves the variable out only to include adult works). The
-  adapter then filters the answer again, keeping only works the tracker
-  marks as not adult, so a work with no flag is excluded too
-  (`crates/tracker/src/catalog.rs` and the adapter's catalogue module).
-  Discover checks each card once more at draw time
+- **Enforced more than once.** Where the tracker supports it, the query
+  filters: search and the Discover lists send the adult flag, and leave
+  it out only to include adult works. The work page and the airing
+  schedule cannot be filtered at the source. In every case the client
+  filters the answer again, keeping only works the tracker marks as not
+  adult, so a work with no flag is excluded too: an adult work page
+  answers `Error::AdultHidden`, and an airing episode whose work is
+  adult or missing is dropped. All of this is in the adapter's
+  `catalog.rs` (`crates/tracker/src/<adapter>/catalog.rs`; the folder is
+  named after the tracker, see "Naming third parties" in
+  docs/process.md). Discover checks each card once more at draw time
   (`crates/app/src/services/discover.rs`, `allowed`;
   `crates/app/src/ui/discover.rs`, `row_cards`).
 - **Adult-only genres are hidden** from the genre chips while adult works
