@@ -27,12 +27,13 @@ spike has proposed a change that the maintainer has not decided yet.
 | fast_image_resize | MIT OR Apache-2.0 | Downscaling pages | in use (`reader`) |
 | zip | MIT | CBZ and EPUB archives; writing the generated test CBZ | in use (`reader`; app tests and the `reader-view` example) |
 | rbook | Apache-2.0 | EPUB package parsing | in use (`reader`) |
-| quick-xml | MIT | Scanning EPUB page markup for images | in use (`reader`) |
-| thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`) |
+| quick-xml | MIT | Scanning EPUB page markup for images; reading RSS, Atom and Torznab feeds (ADR 0017) | in use (`reader`, `sources`) |
+| thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`, `sources`) |
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
 | oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006 | in use (`tracker`) |
 | futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`) |
 | ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API and cover images | in use (`tracker`, `fetch`) |
+| url | MIT OR Apache-2.0 | Validating feed URL templates and feed links (already in the tree through ureq) | in use (`sources`) |
 | rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`) |
 | aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`) |
 | rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`) |
@@ -41,7 +42,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
 | getrandom | MIT OR Apache-2.0 | Login state from the OS random source | in use (`tracker`) |
-| zeroize | Apache-2.0 OR MIT | Wipes tokens and received login links from memory | in use (`tracker`, app) |
+| zeroize | Apache-2.0 OR MIT | Wipes tokens, received login links and feed API keys from memory | in use (`tracker`, app, `sources`) |
 | directories | MIT OR Apache-2.0 | XDG paths: the database (`storage` crate) and app settings | in use (M1) |
 | toml | MIT OR Apache-2.0 | Config | in use (app settings) |
 | serde | MIT OR Apache-2.0 | Serialisation | in use (`tracker`, app) |
@@ -50,7 +51,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread | in use (app) |
 | rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`) | in use (app, `reader`) |
-| jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI) | in use (app) |
+| jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
 Considered and left out: AVIF page decoding. The image crate decodes
@@ -97,7 +98,7 @@ the About section's licence list leaves them out
 
 | Component | Licence | Use | Status |
 |---|---|---|---|
-| proptest | MIT OR Apache-2.0 | Property tests | in use (`parser`, `reader` tests) |
+| proptest | MIT OR Apache-2.0 | Property tests | in use (`parser`, `reader`, `sources` tests) |
 | tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `reader`, `storage` tests) |
 | fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
 
