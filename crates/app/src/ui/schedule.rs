@@ -888,14 +888,14 @@ impl ScheduleView {
             .into_any_element()
     }
 
-    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&self, state: State, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let message = |id: &'static str, key: &str, cx: &mut Context<Self>| {
             div()
                 .debug_selector(move || id.to_owned())
                 .child(muted(cx.t(key), cx))
         };
-        match self.state(cx) {
+        match state {
             State::Loading => {
                 message("schedule-loading", "schedule-loading", cx).into_any_element()
             }
@@ -972,10 +972,11 @@ impl Render for ScheduleView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let header = self.header(cx);
-        let body = self.body(cx);
+        let state = self.state(cx);
+        let body = self.body(state, cx);
         // A new window or scope fades in; a quiet refresh of the same one
         // does not, nor anything under reduced motion.
-        let animation = (self.state(cx) == State::Ready).then(|| fade(cx)).flatten();
+        let animation = (state == State::Ready).then(|| fade(cx)).flatten();
         self.drawn_fade = animation.as_ref().map(|_| self.fades);
         let body = match animation {
             Some(animation) => div()
