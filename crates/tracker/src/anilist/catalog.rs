@@ -478,7 +478,9 @@ impl Client {
             .filter(|g| seen.insert(g.clone()))
             .take(MAX_GENRES)
             .map(|name| Genre {
-                adult_only: ADULT_ONLY_GENRES.contains(&name.as_str()),
+                adult_only: ADULT_ONLY_GENRES
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(&name)),
                 name,
             })
             .collect())
