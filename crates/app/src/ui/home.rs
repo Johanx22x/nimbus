@@ -64,6 +64,13 @@ pub const FADE: Duration = Duration::from_millis(400);
 /// How many works "Recently added" holds; those past the width scroll.
 const RECENT: usize = 16;
 
+/// How long after a failed read Home asks again: the catalogue's own
+/// back-off ([`CacheTimes::retry_after`]), so the ask finds it ready to
+/// read again. A test keeps the two in step.
+///
+/// [`CacheTimes::retry_after`]: crate::services::airing::CacheTimes::retry_after
+const AIRING_RETRY: Duration = Duration::from_mins(2);
+
 /// The list "Trending now" shows: Discover's trending anime.
 fn trending_key() -> FeedKey {
     FeedKey {
@@ -111,6 +118,8 @@ pub struct HomeView {
     /// "Trending now": the first page of Discover's trending list.
     trending: Discover,
     trending_read: Option<Task<()>>,
+    /// When the last trending read failed, so a retry waits its turn.
+    trending_failed: Option<Instant>,
     carousel: Carousel,
     customizing: bool,
     /// Home is the screen on top.
@@ -199,6 +208,7 @@ impl HomeView {
             index: HashMap::new(),
             trending: Discover::new(tag, seasons_at(SystemTime::now())),
             trending_read: None,
+            trending_failed: None,
             carousel: Carousel {
                 index: 0,
                 previous: None,
@@ -222,8 +232,9 @@ impl HomeView {
             recent_focus: CardFocus::default(),
             recent_shown: None,
         };
+        // Nothing is read for "Trending now" until the app says Home is
+        // seen (`set_visible`): it may start under the first run.
         this.rebuild(cx);
-        this.ensure_trending(cx);
         this
     }
 
@@ -270,7 +281,15 @@ impl HomeView {
             .filter_map(|i| Some((i.remote?, i.clone())))
             .collect();
         // Days and chips change at midnight and as episodes air.
-        self.refresh = home::next_refresh(&airings, now, &tz).map(|wait| {
+        // A failed read is tried again by the cache after its back-off:
+        // build again then, rather than at midnight.
+        let next = home::next_refresh(&airings, now, &tz);
+        let next = if self.week_status == AiringStatus::Failed {
+            Some(next.map_or(AIRING_RETRY, |w| w.min(AIRING_RETRY)))
+        } else {
+            next
+        };
+        self.refresh = next.map(|wait| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |this, cx| {
@@ -416,6 +435,10 @@ impl HomeView {
     /// no unhover event, so the pointer counts as gone.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
+            // Seen from the start: what it reads only once seen.
+            if visible {
+                self.ensure_trending(cx);
+            }
             return;
         }
         self.visible = visible;
@@ -484,7 +507,24 @@ impl HomeView {
         {
             return;
         }
-        if let Some(r) = self.trending.open(&trending_key()) {
+        let key = trending_key();
+        if let Some(r) = self.trending.open(&key) {
+            self.run_trending(r, cx);
+            return;
+        }
+        // Failed before: read again, but not sooner than the back-off.
+        let now = cx.background_executor().now();
+        let due = self
+            .trending_failed
+            .is_none_or(|at| now.saturating_duration_since(at) >= AIRING_RETRY);
+        if due
+            && self
+                .trending
+                .feed(&key)
+                .and_then(discover::Feed::failure)
+                .is_some()
+            && let Some(r) = self.trending.retry(&key)
+        {
             self.run_trending(r, cx);
         }
     }
@@ -517,9 +557,17 @@ impl HomeView {
                     tracing::warn!("a trending read ended without an answer");
                     this.trending.lost(&key, generation)
                 };
-                if done {
+                let failed = this
+                    .trending
+                    .feed(&key)
+                    .and_then(discover::Feed::failure)
+                    .is_some();
+                this.trending_failed = failed.then(|| cx.background_executor().now());
+                if done && !failed {
                     // A first page the policy emptied reads the next.
                     this.ensure_trending(cx);
+                }
+                if done {
                     cx.notify();
                 }
             });
@@ -2115,6 +2163,8 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(|window, cx| HomeView::new(services, images, window, cx));
         cx.simulate_resize(gpui::size(px(w), px(h)));
+        // Seen, as the app says once nothing covers Home.
+        view.update(cx, |v, cx| v.set_visible(true, cx));
         cx.run_until_parked();
         (view, cx)
     }
@@ -2124,6 +2174,34 @@ mod tests {
         let services = cx.new(|_| Services::detached());
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(n))), cx));
         services
+    }
+
+    #[test]
+    fn home_asks_again_when_the_airing_cache_does() {
+        assert_eq!(
+            AIRING_RETRY,
+            crate::services::airing::CacheTimes::default().retry_after
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_trending_read_is_tried_again_after_the_back_off(cx: &mut TestAppContext) {
+        let (services, fake) = trending_fixture(&[(1, false)], false, cx);
+        fake.fail_next(tracker::Error::Transport("offline".into()));
+        let (view, cx) = sized(services, 1600.0, 900.0, cx);
+        assert_eq!(fake.count("browse"), 1);
+        assert!(cx.debug_bounds("home-trending-open").is_none(), "hidden");
+        let show_again = |cx: &mut VisualTestContext| {
+            view.update(cx, |v, cx| v.set_visible(false, cx));
+            view.update(cx, |v, cx| v.set_visible(true, cx));
+            cx.run_until_parked();
+        };
+        show_again(cx);
+        assert_eq!(fake.count("browse"), 1, "too soon");
+        wait(cx, AIRING_RETRY);
+        show_again(cx);
+        assert_eq!(fake.count("browse"), 2, "read again");
+        assert!(cx.debug_bounds("trending-0").is_some());
     }
 
     #[test]
@@ -2154,7 +2232,9 @@ mod tests {
     /// The page at 2560 x 1440: every section in the centred 1500 px box.
     #[gpui::test]
     fn on_a_wide_window_everything_sits_in_the_centred_box(cx: &mut TestAppContext) {
-        let services = with_remote(6, cx);
+        let works: Vec<(u64, bool)> = (100..130).map(|id| (id, false)).collect();
+        let (services, _) = trending_fixture(&works, false, cx);
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(6))), cx));
         let (view, cx) = sized(services, 2560.0, 1440.0, cx);
         view.update(cx, |v, cx| {
             v.recent = v.slides.iter().map(|s| s.item.clone()).collect();
@@ -2172,6 +2252,7 @@ mod tests {
             "spotlight",
             "home-week-row",
             "home-recent-row",
+            "home-trending-row",
             "home-customize",
         ] {
             let b = cx
@@ -2183,6 +2264,10 @@ mod tests {
                 "{part}: {b:?} {column:?}"
             );
         }
+        // The trending row fills the box from edge to edge, no further.
+        let row = cx.debug_bounds("home-trending-row").unwrap();
+        assert!((row.left() - column.left()).abs() < px(1.0), "{row:?}");
+        assert!((row.right() - column.right()).abs() < px(1.0), "{row:?}");
         let spot = cx.debug_bounds("spotlight").unwrap();
         assert!((spot.size.height - px(580.0)).abs() < px(0.5), "{spot:?}");
         assert!((spot.size.width - px(1500.0)).abs() < px(0.5), "{spot:?}");
@@ -2350,6 +2435,16 @@ mod tests {
         );
         assert!(cx.debug_bounds("home-week-failed").is_some());
         assert!(cx.debug_bounds("week-day-0").is_none());
+        // It is read again after the back-off, not at midnight.
+        let before = view.read_with(cx, |v, _| v.rebuilds());
+        wait(cx, AIRING_RETRY.saturating_sub(Duration::from_secs(1)));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.rebuilds()),
+            before,
+            "not before"
+        );
+        wait(cx, Duration::from_secs(2));
+        assert_eq!(view.read_with(cx, |v, _| v.rebuilds()), before + 1);
     }
 
     #[gpui::test]
@@ -2429,6 +2524,21 @@ mod tests {
             let grid = Grid::covers(cb.width, theme.layout.card_min, &theme);
             let column = vcx.debug_bounds("home-column").unwrap();
             let first = vcx.debug_bounds("trending-0").expect("a card");
+            assert!(
+                (first.left() - column.left()).abs() < px(1.0),
+                "{w}: {first:?}"
+            );
+            let last = vcx
+                .debug_bounds(sel(format!("trending-{}", grid.cols - 1)))
+                .unwrap();
+            // Each card's edges snap to whole pixels: up to half a pixel
+            // a card short of the edge, never past it.
+            #[allow(clippy::cast_precision_loss)]
+            let slack = px(0.5) * grid.cols as f32;
+            assert!(
+                last.right() <= column.right() + px(0.5) && column.right() - last.right() <= slack,
+                "{w}: {last:?}"
+            );
             for ix in 0..grid.cols {
                 let b = vcx
                     .debug_bounds(sel(format!("trending-{ix}")))

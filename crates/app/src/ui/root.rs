@@ -1851,8 +1851,9 @@ mod tests {
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
         cx.run_until_parked();
-        // Home reads its "Trending now" row; Discover reads nothing yet.
-        assert_eq!(fake.count("browse"), 1, "not read behind Home");
+        // The one read so far is Home's "Trending now" row: Discover,
+        // behind Home, read nothing.
+        assert_eq!(fake.count("browse"), 1, "only Home's trending row");
         let entry = cx
             .debug_bounds("nav-discover")
             .expect("the sidebar links Discover");
@@ -1861,7 +1862,7 @@ mod tests {
         root.read_with(cx, |r, _| {
             assert_eq!(r.history().current(), Route::Discover);
         });
-        assert_eq!(fake.count("browse"), 2);
+        assert_eq!(fake.count("browse"), 2, "Discover read its list on top");
         assert!(cx.debug_bounds("discover-card-0").is_some());
         cx.simulate_keystrokes("ctrl-1");
         root.update(cx, |r, cx| {
@@ -1870,7 +1871,26 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        assert_eq!(fake.count("browse"), 2, "hidden behind the library");
+        assert_eq!(fake.count("browse"), 2, "no read behind the library");
+    }
+
+    #[gpui::test]
+    fn home_reads_no_trending_under_the_first_run(cx: &mut TestAppContext) {
+        use crate::{
+            services::{catalog::tests as catalogs, fake_catalog},
+            settings::FirstRunStep,
+        };
+        init(cx);
+        cx.update(|cx| Prefs::update(cx, |s| s.first_run = Some(FirstRunStep::Folders)));
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Kite Season", false);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(catalogs::catalog(&fake, None)));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (_root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        assert_eq!(fake.count("browse"), 0, "Home is covered");
     }
 
     #[gpui::test]
