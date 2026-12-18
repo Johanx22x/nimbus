@@ -40,6 +40,17 @@ pub struct Settings {
     pub home: HomeSettings,
     /// What the reader remembers per work.
     pub reading: ReadingMemory,
+    /// The sidebar's state.
+    pub sidebar: SidebarSettings,
+}
+
+/// The sidebar, as the user left it. Saved as `[sidebar]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarSettings {
+    /// Folded to its rail of icons. Expanded by default; a window too
+    /// narrow for the full sidebar shows the rail whatever this says.
+    pub collapsed: bool,
 }
 
 /// How the reader lays a book out. The settings file names modes by
@@ -528,6 +539,25 @@ mod tests {
         fs::write(&path, "language = \"en\"\n").unwrap();
         assert_eq!(SettingsStore::load(path).get().first_run, None);
         assert_eq!(SettingsStore::memory().get().first_run, None);
+    }
+
+    #[test]
+    fn the_sidebar_starts_expanded_and_keeps_its_fold() {
+        assert!(
+            !Settings::default().sidebar.collapsed,
+            "expanded by default"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        // A file from before the setting existed.
+        fs::write(&path, "language = \"en\"\n").unwrap();
+        let mut store = SettingsStore::load(path.clone());
+        assert!(!store.get().sidebar.collapsed);
+        store.update(|s| s.sidebar.collapsed = true);
+        store.save().unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("[sidebar]\ncollapsed = true"), "{saved}");
+        assert!(SettingsStore::load(path).get().sidebar.collapsed);
     }
 
     #[test]
