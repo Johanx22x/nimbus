@@ -731,6 +731,30 @@ fn rows_follow_the_progress_and_the_airing_schedule() {
     assert!(states[8..].iter().all(|s| *s == RowState::NotAired));
     assert_eq!(rows[0].title.as_deref(), Some("Title 1"));
     assert_eq!(rows[2].title, None);
+    // A second cour the tracker titles from 13: numbered as this work is.
+    let cour: Vec<EpisodeInfo> = (13..=24)
+        .map(|n| EpisodeInfo {
+            number: n,
+            title: Some(format!("Part {n}")),
+            airing_at: None,
+        })
+        .collect();
+    let rows = super::rows(&d, Some(&cour), NOW);
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0].title.as_deref(), Some("Part 13"));
+    // Titles both within and past the count: those past it are left out.
+    let mut mixed = cour.clone();
+    mixed[0].number = 1;
+    let rows = super::rows(&d, Some(&mixed), NOW);
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0].title.as_deref(), Some("Part 13"));
+    assert!(rows[1..].iter().all(|r| r.title.is_none()));
+    // A manga without a chapter count lists what was read.
+    let manga = fake.details(2);
+    let mut open_ended = manga.clone();
+    open_ended.card.media.chapters = None;
+    assert_eq!(super::rows(&open_ended, None, NOW).len(), 10);
+    assert_eq!(super::rows_at(&open_ended, None, 14, NOW).len(), 14);
     // Without a count, a list or a schedule, nothing is known.
     let mut bare = d.clone();
     bare.card.media.episodes = None;

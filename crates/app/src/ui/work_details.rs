@@ -1608,17 +1608,18 @@ pub fn rows_at(
     now: u64,
 ) -> Vec<Row> {
     let m = &d.card.media;
-    let known: HashMap<u32, &EpisodeInfo> = episodes
-        .unwrap_or_default()
-        .iter()
-        .map(|e| (e.number, e))
-        .collect();
     let anime = m.kind == RemoteKind::Anime;
+    let (airing, titles) = episode_info(episodes.unwrap_or_default(), m.episodes);
     let next_out = d.card.next_airing.filter(|_| anime).map(|n| n.episode);
     let count = if anime {
         // A long runner's count may be unknown and its schedule cut short:
         // never fewer rows than what was watched or has aired.
-        let listed = known.keys().copied().max().unwrap_or(0);
+        let listed = airing
+            .keys()
+            .chain(titles.keys())
+            .copied()
+            .max()
+            .unwrap_or(0);
         let aired = next_out.map_or(0, |e| e.saturating_sub(1));
         m.episodes.unwrap_or(0).max(listed).max(aired).max(progress)
     } else {
@@ -1626,8 +1627,7 @@ pub fn rows_at(
     };
     (1..=count.min(MAX_ROWS))
         .map(|n| {
-            let info = known.get(&n).copied();
-            let airing_at = info.and_then(|e| e.airing_at);
+            let airing_at = airing.get(&n).copied();
             let not_out = airing_at.is_some_and(|t| t > now) || next_out.is_some_and(|e| n >= e);
             let state = if n <= progress {
                 RowState::Done
@@ -1640,12 +1640,48 @@ pub fn rows_at(
             };
             Row {
                 number: n,
-                title: info.and_then(|e| e.title.clone()),
+                title: titles.get(&n).map(|t| (*t).to_owned()),
                 airing_at,
                 state,
             }
         })
         .collect()
+}
+
+/// The airing times and titles of `episodes`, by number. A title the
+/// tracker numbers past the work's `count` is a later season's numbering
+/// ("Episode 13" of a second cour of 12): when every such title is past
+/// it, they are numbered again from 1; otherwise they are left out.
+fn episode_info(
+    episodes: &[EpisodeInfo],
+    count: Option<u32>,
+) -> (HashMap<u32, u64>, HashMap<u32, &str>) {
+    let airing: HashMap<u32, u64> = episodes
+        .iter()
+        .filter_map(|e| Some((e.number, e.airing_at?)))
+        .collect();
+    let titled = episodes
+        .iter()
+        .filter_map(|e| Some((e.number, e.title.as_deref()?)));
+    let titles = match count {
+        Some(count) if count > 0 => {
+            let past = |n: u32| n > count && !airing.contains_key(&n);
+            let first = titled.clone().map(|(n, _)| n).min();
+            let shift = match first {
+                // Every title past the count: a later season's numbering.
+                Some(first) if past(first) => first - 1,
+                _ => 0,
+            };
+            titled
+                .filter_map(|(n, t)| {
+                    let n = if past(n) { n.checked_sub(shift)? } else { n };
+                    (1..=count).contains(&n).then_some((n, t))
+                })
+                .collect()
+        }
+        _ => titled.collect(),
+    };
+    (airing, titles)
 }
 
 /// The Episodes (or Chapters) tab.
