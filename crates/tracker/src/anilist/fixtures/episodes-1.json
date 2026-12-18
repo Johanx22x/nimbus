@@ -1,20 +1,11 @@
 {
   "data": {
-    "Media": {
-      "streamingEpisodes": [
-        { "title": "Episode 2 - A Boy from the City" },
-        { "title": "Episode 1 - The Pine That Eats Kites" },
-        { "title": "Special Feature" },
-        { "title": "Episode 0 - Before" },
-        null
-      ],
-      "airingSchedule": {
-        "pageInfo": { "hasNextPage": true },
-        "nodes": [
-          { "episode": 1, "airingAt": 1949000000 },
-          { "episode": 2, "airingAt": 1949604800 }
-        ]
-      }
+    "Page": {
+      "pageInfo": { "hasNextPage": true },
+      "airingSchedules": [
+        { "episode": 3, "airingAt": 1950209600 },
+        { "episode": 2, "airingAt": 1949604800 }
+      ]
     }
   }
 }

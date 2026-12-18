@@ -12,7 +12,7 @@
 //! section with nothing to show is left out, and so is a fact without a
 //! value.
 
-use std::{sync::Arc, time::SystemTime};
+use std::{collections::HashMap, sync::Arc, time::SystemTime};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
@@ -1569,18 +1569,25 @@ pub const MAX_ROWS: u32 = 2000;
 pub fn rows(d: &MediaDetails, episodes: Option<&[EpisodeInfo]>, now: u64) -> Vec<Row> {
     let m = &d.card.media;
     let progress = d.list_entry.as_ref().map_or(0, |e| e.progress.count);
-    let known = episodes.unwrap_or_default();
+    let known: HashMap<u32, &EpisodeInfo> = episodes
+        .unwrap_or_default()
+        .iter()
+        .map(|e| (e.number, e))
+        .collect();
     let anime = m.kind == RemoteKind::Anime;
-    let count = if anime {
-        let listed = known.iter().map(|e| e.number).max().unwrap_or(0);
-        m.episodes.unwrap_or(0).max(listed)
-    } else {
-        m.chapters.unwrap_or(0)
-    };
     let next_out = d.card.next_airing.filter(|_| anime).map(|n| n.episode);
+    let count = if anime {
+        // A long runner's count may be unknown and its schedule cut short:
+        // never fewer rows than what was watched or has aired.
+        let listed = known.keys().copied().max().unwrap_or(0);
+        let aired = next_out.map_or(0, |e| e.saturating_sub(1));
+        m.episodes.unwrap_or(0).max(listed).max(aired).max(progress)
+    } else {
+        m.chapters.unwrap_or(0).max(progress)
+    };
     (1..=count.min(MAX_ROWS))
         .map(|n| {
-            let info = known.iter().find(|e| e.number == n);
+            let info = known.get(&n).copied();
             let airing_at = info.and_then(|e| e.airing_at);
             let not_out = airing_at.is_some_and(|t| t > now) || next_out.is_some_and(|e| n >= e);
             let state = if n <= progress {

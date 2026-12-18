@@ -18,6 +18,7 @@ use crate::{
 const FACTS_JSON: &str = include_str!("fixtures/facts.json");
 const CHARACTERS_JSON: &str = include_str!("fixtures/characters.json");
 const STAFF_JSON: &str = include_str!("fixtures/staff.json");
+const EPISODE_TITLES_1: &str = include_str!("fixtures/episode-titles.json");
 const EPISODES_1: &str = include_str!("fixtures/episodes-1.json");
 const EPISODES_2: &str = include_str!("fixtures/episodes-2.json");
 
@@ -328,17 +329,25 @@ fn a_work_without_credits_has_none() {
 #[test]
 fn episodes_merge_titles_and_airing_times_over_pages() {
     let (c, server) = client(vec![
+        Canned::json(200, EPISODE_TITLES_1),
         Canned::json(200, EPISODES_1),
         Canned::json(200, EPISODES_2),
     ]);
     let got = c.episodes(None, RemoteId(5)).unwrap();
-    assert_eq!(server.requests().len(), 2);
-    assert_eq!(sent(&server, 0)["query"], EPISODES);
-    assert_eq!(sent(&server, 1)["variables"]["page"], 2);
+    assert_eq!(server.requests().len(), 3);
+    assert_eq!(sent(&server, 0)["query"], EPISODE_TITLES);
+    assert_eq!(sent(&server, 1)["query"], EPISODES);
+    // The latest first, so a long runner keeps its latest episodes.
+    assert_eq!(
+        sent(&server, 1)["variables"]["sort"],
+        serde_json::json!(["EPISODE_DESC"])
+    );
+    assert_eq!(sent(&server, 2)["variables"]["page"], 2);
     let rows: Vec<(u32, Option<&str>, Option<u64>)> = got
         .iter()
         .map(|e| (e.number, e.title.as_deref(), e.airing_at))
         .collect();
+    // Episode 0, listed and scheduled, and a negative one are dropped.
     assert_eq!(
         rows,
         vec![
@@ -350,16 +359,37 @@ fn episodes_merge_titles_and_airing_times_over_pages() {
 }
 
 #[test]
-fn episode_reads_stop_at_the_page_limit() {
-    let mut endless: Value = serde_json::from_str(EPISODES_1).unwrap();
-    endless["data"]["Media"]["streamingEpisodes"] = Value::Null;
-    let body = endless.to_string();
-    let server = FakeServer::respond_with(move |_| Canned::json(200, &body));
+fn episode_reads_stop_at_the_page_limit_keeping_the_latest() {
+    // A long runner: every page has 50 more, counting down from 1200.
+    let server = FakeServer::respond_with(move |req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        if body["query"] == EPISODE_TITLES {
+            return Canned::json(200, r#"{"data":{"Media":{"streamingEpisodes":null}}}"#);
+        }
+        let page = body["variables"]["page"].as_u64().unwrap();
+        let top = 1200 - (page - 1) * 50;
+        let nodes: Vec<Value> = (0..50)
+            .map(|i| serde_json::json!({ "episode": top - i, "airingAt": 1_900_000_000 + top - i }))
+            .collect();
+        let page = serde_json::json!({
+            "data": { "Page": { "pageInfo": { "hasNextPage": true }, "airingSchedules": nodes } }
+        });
+        Canned::json(200, &page.to_string())
+    });
     let http = Http::new(&server.url(), 30, test_settings(FakeClock::new()));
     let c = Client::with_http(http);
     let got = c.episodes(None, RemoteId(5)).unwrap();
-    assert_eq!(server.requests().len(), MAX_EPISODE_PAGES as usize);
-    assert_eq!(got.len(), 2);
+    assert_eq!(server.requests().len(), MAX_EPISODE_PAGES as usize + 1);
+    assert_eq!(got.len(), 500);
+    assert_eq!(got.first().map(|e| e.number), Some(701));
+    assert_eq!(got.last().map(|e| e.number), Some(1200));
+}
+
+#[test]
+fn an_unknown_anime_has_no_episodes_to_read() {
+    let (c, server) = client(vec![Canned::json(200, r#"{"data":{"Media":null}}"#)]);
+    assert_eq!(c.episodes(None, RemoteId(5)), Err(Error::NotFound));
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]

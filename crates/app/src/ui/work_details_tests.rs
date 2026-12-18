@@ -700,10 +700,66 @@ fn rows_follow_the_progress_and_the_airing_schedule() {
     assert!(states[8..].iter().all(|s| *s == RowState::NotAired));
     assert_eq!(rows[0].title.as_deref(), Some("Title 1"));
     assert_eq!(rows[2].title, None);
-    // Without a count or a list, nothing is known.
+    // Without a count, a list or a schedule, nothing is known.
     let mut bare = d.clone();
     bare.card.media.episodes = None;
+    bare.card.next_airing = None;
+    bare.list_entry = None;
     assert_eq!(super::rows(&bare, None, NOW), Vec::new());
+}
+
+#[gpui::test]
+fn a_long_runner_lists_every_episode_up_to_the_progress_and_the_latest(cx: &mut TestAppContext) {
+    let fake = fake();
+    let schedule = |from: u32, to: u32| {
+        (from..=to)
+            .map(|n| EpisodeInfo {
+                number: n,
+                title: None,
+                airing_at: Some(NOW - 86_400 * u64::from(1300 - n)),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut p = page(MediaKind::Anime);
+    // The tracker's latest 500 episodes; the count is not known.
+    p.episodes = schedule(701, 1200);
+    fake.put_page(1, p);
+    fake.edit_work(1, |d| {
+        d.card.media.episodes = None;
+        d.card.next_airing = Some(NextAiring {
+            episode: 1201,
+            airing_at: NOW + 86_400,
+        });
+        if let Some(e) = d.list_entry.as_mut() {
+            e.progress.count = 1080;
+        }
+    });
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        1600.0,
+        3200.0,
+        key(MediaKind::Anime, 1),
+    );
+    rig.click("work-tab-episodes");
+    assert_eq!(fake.count("episodes"), 1);
+    let Load::Ready(info) = rig.sections().episodes else {
+        panic!("the schedule is read");
+    };
+    let d = fake.details(1);
+    let all = rows(&d, Some(&info), NOW);
+    assert_eq!(all.len(), 1200);
+    assert_eq!(all[1079].state, RowState::Done);
+    assert_eq!(all[1080].state, RowState::Next);
+    assert!(all[1199].airing_at.is_some(), "the latest have their times");
+    assert!(all[0].airing_at.is_none());
+    // A schedule that ends before the progress still lists it all.
+    let short = schedule(1, 500);
+    assert_eq!(rows(&d, Some(&short), NOW).len(), 1200, "aired so far");
+    let mut ahead = d.clone();
+    ahead.card.next_airing = None;
+    assert_eq!(rows(&ahead, Some(&short), NOW).len(), 1080, "the progress");
 }
 
 #[test]

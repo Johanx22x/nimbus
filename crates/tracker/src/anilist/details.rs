@@ -78,27 +78,35 @@ pub const STAFF: &str = concat!(
     "node { id name { full native } image { large medium } } } } } }"
 );
 
-/// One page of an anime's airing times, with the episode titles the
-/// tracker lists. Only the titles are read from those: not their links.
+/// The episode titles the tracker lists for an anime. Only the titles
+/// are read: not their links.
+pub const EPISODE_TITLES: &str = concat!(
+    "query EpisodeTitles($id: Int!) { ",
+    "Media(id: $id, type: ANIME) { streamingEpisodes { title } } }"
+);
+
+/// One page of an anime's airing times, the latest episode first: a long
+/// runner past the page limit still has its latest episodes.
 pub const EPISODES: &str = concat!(
-    "query Episodes($id: Int!, $page: Int!, $perPage: Int!) { ",
-    "Media(id: $id, type: ANIME) { streamingEpisodes { title } ",
-    "airingSchedule(page: $page, perPage: $perPage) { pageInfo { hasNextPage } ",
-    "nodes { episode airingAt } } } }"
+    "query Episodes($id: Int!, $page: Int!, $perPage: Int!, $sort: [AiringSort]) { ",
+    "Page(page: $page, perPage: $perPage) { pageInfo { hasNextPage } ",
+    "airingSchedules(mediaId: $id, sort: $sort) { episode airingAt } } }"
 );
 
 /// Every operation of this file, with its name, for the schema check.
-pub const QUERIES: [(&str, &str); 4] = [
+pub const QUERIES: [(&str, &str); 5] = [
     ("FACTS", FACTS),
     ("CHARACTERS", CHARACTERS),
     ("STAFF", STAFF),
+    ("EPISODE_TITLES", EPISODE_TITLES),
     ("EPISODES", EPISODES),
 ];
 
 /// Recommendations read for a work's page.
 pub const RECOMMENDATIONS: u8 = 12;
 
-/// Most airing pages read for one anime: 500 episodes at 50 a page.
+/// Most airing pages read for one anime: its latest 500 episodes at 50
+/// a page. Older ones are listed without their airing times.
 pub const MAX_EPISODE_PAGES: u32 = 10;
 
 /// Airing times per page.
@@ -110,6 +118,7 @@ pub const MAX_EPISODES: usize = 2000;
 const SORT_RECOMMENDATIONS: &[&str] = &["RATING_DESC", "ID"];
 const SORT_CHARACTERS: &[&str] = &["ROLE", "RELEVANCE", "ID"];
 const SORT_STAFF: &[&str] = &["RELEVANCE", "ID"];
+const SORT_EPISODES: &[&str] = &["EPISODE_DESC"];
 
 /// The video hosts a trailer may be on, with the page that plays an id.
 /// A trailer anywhere else is dropped.
@@ -170,10 +179,11 @@ pub(crate) const CHARACTER_ROLES: [(&str, CharacterRole); 3] = [
 
 /// Every sort value sent, by enum, for the schema check.
 #[cfg(test)]
-pub(crate) const SORTS_USED: [(&str, &[&str]); 3] = [
+pub(crate) const SORTS_USED: [(&str, &[&str]); 4] = [
     ("RecommendationSort", SORT_RECOMMENDATIONS),
     ("CharacterSort", SORT_CHARACTERS),
     ("StaffSort", SORT_STAFF),
+    ("AiringSort", SORT_EPISODES),
 ];
 
 // Wire types.
@@ -316,9 +326,8 @@ struct WireStaffEdge {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WireEpisodes {
+struct WireEpisodeTitles {
     streaming_episodes: Option<Vec<Option<WireStreamingEpisode>>>,
-    airing_schedule: Option<WireSchedule>,
 }
 
 #[derive(Deserialize)]
@@ -330,7 +339,13 @@ struct WireStreamingEpisode {
 #[serde(rename_all = "camelCase")]
 struct WireSchedule {
     page_info: Option<WirePageInfo>,
-    nodes: Option<Vec<Option<WireAiringNode>>>,
+    airing_schedules: Option<Vec<Option<WireAiringNode>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PageData<T> {
+    page: Option<T>,
 }
 
 #[derive(Deserialize)]
@@ -634,39 +649,49 @@ impl Client {
     ) -> Result<Vec<EpisodeInfo>, Error> {
         let mut by_number: std::collections::BTreeMap<u32, EpisodeInfo> =
             std::collections::BTreeMap::new();
+        let titles: MediaData<WireEpisodeTitles> =
+            self.run(EPISODE_TITLES, &json!({ "id": id.0 }), token)?;
+        let listed = titles
+            .media
+            .ok_or(Error::NotFound)?
+            .streaming_episodes
+            .unwrap_or_default();
+        for (n, title) in listed
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.title.as_deref().and_then(listed_title))
+        {
+            by_number
+                .entry(n)
+                .or_insert(EpisodeInfo {
+                    number: n,
+                    title: None,
+                    airing_at: None,
+                })
+                .title
+                .get_or_insert(title);
+        }
         let mut page = 1;
         loop {
-            let d: MediaData<WireEpisodes> = self.run(
+            let d: PageData<WireSchedule> = self.run(
                 EPISODES,
-                &json!({ "id": id.0, "page": page, "perPage": EPISODES_PER_PAGE }),
+                &json!({
+                    "id": id.0,
+                    "page": page,
+                    "perPage": EPISODES_PER_PAGE,
+                    "sort": SORT_EPISODES,
+                }),
                 token,
             )?;
-            let m = d.media.ok_or(Error::NotFound)?;
-            if page == 1 {
-                let listed = m.streaming_episodes.unwrap_or_default();
-                for (n, title) in listed
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.title.as_deref().and_then(listed_title))
-                {
-                    by_number
-                        .entry(n)
-                        .or_insert(EpisodeInfo {
-                            number: n,
-                            title: None,
-                            airing_at: None,
-                        })
-                        .title
-                        .get_or_insert(title);
-                }
-            }
-            let schedule = m.airing_schedule;
+            let schedule = d.page;
             let has_next = schedule
                 .as_ref()
                 .and_then(|s| s.page_info.as_ref())
                 .and_then(|p| p.has_next_page)
                 .unwrap_or(false);
-            let nodes = schedule.and_then(|s| s.nodes).unwrap_or_default();
+            let nodes = schedule
+                .and_then(|s| s.airing_schedules)
+                .unwrap_or_default();
             for node in nodes.into_iter().flatten() {
                 let (Some(Ok(n)), Some(Ok(at))) = (
                     node.episode.map(u32::try_from),
@@ -691,7 +716,9 @@ impl Client {
             }
             page += 1;
         }
-        Ok(by_number.into_values().take(MAX_EPISODES).collect())
+        // The latest ones, if there are more than that.
+        let older = by_number.len().saturating_sub(MAX_EPISODES);
+        Ok(by_number.into_values().skip(older).collect())
     }
 }
 
