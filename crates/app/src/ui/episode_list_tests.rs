@@ -1,20 +1,26 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The Episodes tab's list on the tracker's work page: its tiers, its
-//! scrollbar and its tools, drawn as the root draws the page. Every
-//! title and number is fictional.
+//! The Episodes tab's list on the tracker's work page: its tiers, the
+//! page's scrollbar as the list marks it, and its tools, drawn as the
+//! root draws the page. Every title and number is fictional.
 
 use gpui::{Bounds, Modifiers, MouseButton, TestAppContext, point, px};
 
 use super::*;
 use crate::ui::work_details::tests::{Rig, runner_at};
 
-/// Where the scrollbar's parts were drawn last.
+/// Where the page's scrollbar's parts were drawn last.
 fn geometry(rig: &mut Rig<'_>) -> scrollbar::Geometry {
     rig.view
         .read_with(rig.cx, |v, _| v.nav().bar().borrow().drawn())
         .expect("the scrollbar is drawn")
+}
+
+/// Where the point `f` of the way down the list is on the page's track.
+fn on_track(g: &scrollbar::Geometry, f: f32) -> Pixels {
+    let (a, b) = g.span.expect("the list is marked on the track");
+    g.along(a + (b - a) * f)
 }
 
 /// The page's viewport.
@@ -58,11 +64,19 @@ fn set_offset(rig: &mut Rig<'_>, y: f32) {
     rig.draw();
 }
 
-/// The list's tier, and which of its parts are drawn.
+/// The list's tier, and which of its parts are drawn: the list marked on
+/// the page's scrollbar, the jump field, the menu and the next button.
 fn drawn(rig: &mut Rig<'_>) -> (Option<Tier>, [bool; 4]) {
     let tier = rig.view.read_with(rig.cx, |v, _| v.nav().tier());
-    let parts = ["work-scrollbar", "work-jump", "work-range", "work-next"].map(|p| rig.has(p));
-    (tier, parts)
+    let marked = rig.view.read_with(rig.cx, |v, _| {
+        v.nav()
+            .bar()
+            .borrow()
+            .drawn()
+            .is_some_and(|g| g.span.is_some())
+    });
+    let [jump, range, next] = ["work-jump", "work-range", "work-next"].map(|p| rig.has(p));
+    (tier, [marked, jump, range, next])
 }
 
 /// Checks the list and its tools sit inside the centred content box.
@@ -156,7 +170,8 @@ fn dragging_lands_on_the_first_and_the_last_episode_at_the_ends(cx: &mut TestApp
     let mut rig = runner_at(cx, 565, 1131, (1600.0, 900.0));
     let g = geometry(&mut rig);
     let x = g.track.center().x;
-    let top = g.track.top() - px(4.0);
+    // Where the list begins on the page's track.
+    let top = on_track(&g, 0.0);
     rig.cx
         .simulate_mouse_down(point(x, top), MouseButton::Left, Modifiers::none());
     rig.draw();
@@ -197,7 +212,7 @@ fn dragging_lands_on_the_first_and_the_last_episode_at_the_ends(cx: &mut TestApp
 fn a_click_on_the_track_goes_there(cx: &mut TestAppContext) {
     let mut rig = runner_at(cx, 100, 1131, (1600.0, 900.0));
     let g = geometry(&mut rig);
-    let middle = g.track.top() + g.track.size.height / 2.0;
+    let middle = on_track(&g, 0.5);
     rig.cx
         .simulate_click(point(g.track.center().x, middle), Modifiers::none());
     rig.draw();
@@ -213,7 +228,7 @@ fn the_bubble_names_the_episode_under_the_pointer(cx: &mut TestAppContext) {
     let mut rig = runner_at(cx, 565, 1131, (1600.0, 900.0));
     let before = offset(&mut rig);
     let g = geometry(&mut rig);
-    let y = g.track.top() + g.track.size.height * 0.25;
+    let y = on_track(&g, 0.25);
     rig.cx
         .simulate_mouse_move(point(g.track.center().x, y), None, Modifiers::none());
     rig.draw();
@@ -249,14 +264,15 @@ fn the_bubble_names_the_episode_under_the_pointer(cx: &mut TestAppContext) {
 fn the_track_fills_to_the_last_watched_and_ticks_the_next(cx: &mut TestAppContext) {
     let mut rig = runner_at(cx, 500, 1131, (1600.0, 900.0));
     let g = geometry(&mut rig);
-    let len = g.track.size.height;
-    let at = g.track.top() + len * (500.0 / 1131.0);
+    let at = on_track(&g, 500.0 / 1131.0);
     let filled = g.filled.expect("filled");
     assert!(
         (filled.bottom() - at).abs() < px(0.5),
         "{filled:?} to {at:?}"
     );
-    assert_eq!(filled.top(), g.track.top());
+    // From where the list begins, below the header's part of the track.
+    assert!((filled.top() - on_track(&g, 0.0)).abs() < px(0.5));
+    assert!(filled.top() > g.track.top());
     // The next one, episode 501, starts where the watched end.
     let tick = g.tick.expect("ticked");
     assert!((tick - at).abs() < px(0.5), "{tick:?} at {at:?}");
@@ -493,12 +509,13 @@ fn a_drag_begun_with_the_lists_top_on_screen_stays_under_the_pointer(cx: &mut Te
     set_offset(&mut rig, 0.0);
     let g = geometry(&mut rig);
     let view = page(&mut rig);
+    let list = rig.bounds("work-list").expect("the list");
     assert!(
-        g.track.top() > view.top() + px(100.0),
-        "the list's top is on screen: {g:?}"
+        list.top() > view.top() + px(100.0) && list.top() < view.bottom(),
+        "the list's top is on screen: {list:?}"
     );
     let x = g.track.center().x;
-    let y = g.track.top() + g.track.size.height * 0.3;
+    let y = on_track(&g, 0.3);
     rig.cx
         .simulate_mouse_down(point(x, y), MouseButton::Left, Modifiers::none());
     rig.draw();
@@ -508,14 +525,14 @@ fn a_drag_begun_with_the_lists_top_on_screen_stays_under_the_pointer(cx: &mut Te
         Some(pressed),
         "brought to the middle"
     );
-    // The page scrolled, so the track is not where it was: the drag still
-    // goes by the track it began on.
-    assert_ne!(geometry(&mut rig).track, g.track);
+    // The page scrolled, so the thumb is not where it was: the drag still
+    // goes by the track and the page as they were when it began.
+    assert_ne!(geometry(&mut rig).thumb, g.thumb);
     let grab = rig
         .view
         .read_with(rig.cx, |v, _| v.nav().bar().borrow().grab())
         .expect("held");
-    assert_eq!(grab.geometry.track, g.track);
+    assert_eq!(grab.geometry.thumb, g.thumb);
     // Not moving does not move it.
     for _ in 0..2 {
         rig.cx
@@ -530,7 +547,8 @@ fn a_drag_begun_with_the_lists_top_on_screen_stays_under_the_pointer(cx: &mut Te
         .simulate_mouse_move(point(x, to), MouseButton::Left, Modifiers::none());
     rig.draw();
     let items = rig.view.read_with(rig.cx, |v, _| v.nav().items());
-    let want = row_at(&items, g.fraction(to)).and_then(|r| r.number);
+    let along = g.in_span(g.fraction(to)).expect("over the list");
+    let want = row_at(&items, along).and_then(|r| r.number);
     assert!(want > Some(pressed));
     assert_eq!(hovered_row(&mut rig), want, "the bubble names it");
     assert_eq!(centred_row(&mut rig), want, "and the list shows it");
@@ -632,30 +650,31 @@ fn the_pointer_leaving_the_window_lets_go_of_the_track(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn a_scroll_that_moves_the_track_from_under_a_still_pointer_lets_go(cx: &mut TestAppContext) {
+fn the_bubble_names_rows_only_over_the_lists_part_of_the_track(cx: &mut TestAppContext) {
     let mut rig = runner_at(cx, 565, 1131, (1600.0, 900.0));
     set_offset(&mut rig, 0.0);
-    let list_top = geometry(&mut rig).track.top();
-    let view = page(&mut rig);
-    // Scrolled so the list fills the viewport, the pointer near its top.
-    set_offset(&mut rig, -(list_top - view.top()).as_f32() - 400.0);
     let g = geometry(&mut rig);
-    let at = point(g.track.center().x, view.top() + px(30.0));
-    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    let x = g.track.center().x;
+    // Over the header's part of the track: the bar widens, names nothing.
+    let header = point(x, g.track.top() + px(1.0));
+    assert!(header.y < on_track(&g, 0.0) - px(4.0), "{g:?}");
+    rig.cx.simulate_mouse_move(header, None, Modifiers::none());
+    rig.draw();
+    assert!(!rig.has("scrollbar-bubble"));
+    assert_eq!(hovered_row(&mut rig), None);
+    assert_eq!(geometry(&mut rig).track.size.width, px(scrollbar::WIDE));
+    // Over the list's part, the row there.
+    let over = point(x, on_track(&g, 0.6));
+    rig.cx.simulate_mouse_move(over, None, Modifiers::none());
     rig.draw();
     assert!(rig.has("scrollbar-bubble"));
-    // Back up, the list's top is far below the pointer, which stayed.
-    set_offset(&mut rig, 0.0);
-    assert!(!rig.has("scrollbar-bubble"));
-    assert_eq!(
-        rig.view
-            .read_with(rig.cx, |v, _| v.nav().bar().borrow().hovered()),
-        None
-    );
-    assert_eq!(
-        geometry(&mut rig).track.size.width,
-        px(scrollbar::IDLE_TRACK)
-    );
+    let named = hovered_row(&mut rig).expect("named");
+    // A scroll under the still pointer moves the thumb, not the track:
+    // it names the same row.
+    set_offset(&mut rig, -20_000.0);
+    assert!(rig.has("scrollbar-bubble"));
+    assert_eq!(hovered_row(&mut rig), Some(named));
+    assert_eq!(geometry(&mut rig).track.size.width, px(scrollbar::WIDE));
 }
 
 #[gpui::test]
@@ -674,11 +693,17 @@ fn a_list_that_comes_to_fit_forgets_its_scrollbar(cx: &mut TestAppContext) {
     rig.draw();
     rig.draw();
     assert_eq!(drawn(&mut rig), (Some(Tier::Plain), [false; 4]));
+    // The page may still scroll, but its bar marks no list and names no
+    // row, and the pointer, now far from it, is not over it.
     let bar = rig.view.read_with(rig.cx, |v, _| {
         let b = v.nav().bar().borrow();
-        (b.hovered(), b.drawn(), b.dragging())
+        let unmarked = b
+            .drawn()
+            .is_none_or(|g| g.span.is_none() && g.tick.is_none() && g.filled.is_none());
+        (b.hovered(), unmarked, b.dragging())
     });
-    assert_eq!(bar, (None, None, false));
+    assert_eq!(bar, (None, true, false));
+    assert!(!rig.has("scrollbar-bubble"));
 }
 
 #[gpui::test]
