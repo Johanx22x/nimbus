@@ -79,7 +79,10 @@ impl Store {
         })
     }
 
-    /// Progress over a work's chapters that are present on disk.
+    /// Progress over a work. The chapter counts cover files present on
+    /// disk; `highest_completed`, `last_read` and `updated_at` cover every
+    /// chapter, missing ones included, so deleting chapters already read
+    /// never lowers the progress sent to a tracker.
     ///
     /// # Errors
     ///
@@ -97,21 +100,23 @@ impl Store {
                     id: work.raw(),
                 });
             }
+            // Counts cover files on disk; what was read covers every
+            // chapter, so deleting read files does not lower progress.
             let (total, completed, highest, updated): (i64, i64, Option<i64>, Option<i64>) = tx
                 .query_row(
-                    "SELECT count(*),
-                            coalesce(sum(p.completed), 0),
+                    "SELECT count(*) FILTER (WHERE c.missing_since IS NULL),
+                            count(*) FILTER (WHERE c.missing_since IS NULL AND p.completed = 1),
                             max(CASE WHEN p.completed = 1 THEN c.number END),
                             max(p.updated_at)
                      FROM chapters c LEFT JOIN chapter_progress p ON p.chapter_id = c.id
-                     WHERE c.work_id = ?1 AND c.missing_since IS NULL",
+                     WHERE c.work_id = ?1",
                     [work.raw()],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )?;
             let last_read: Option<i64> = tx
                 .query_row(
                     "SELECT c.id FROM chapters c JOIN chapter_progress p ON p.chapter_id = c.id
-                     WHERE c.work_id = ?1 AND c.missing_since IS NULL
+                     WHERE c.work_id = ?1
                      ORDER BY p.updated_at DESC, c.id DESC LIMIT 1",
                     [work.raw()],
                     |row| row.get(0),

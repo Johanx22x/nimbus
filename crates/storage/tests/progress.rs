@@ -113,12 +113,22 @@ fn work_progress_sums_present_chapters() {
     assert_eq!(p.last_read, Some(ids[2]));
     assert_eq!(p.updated_at, Some(at(300)));
 
-    // A chapter that disappears from disk no longer counts.
+    // A read chapter deleted from disk leaves the counts but not what was
+    // read: progress sent to a tracker must not go down.
     let mut without = scan;
     without.works[0].chapters.remove(2);
     f.store.upsert_library(without, at(2)).unwrap();
     let p = f.store.work_progress(series).unwrap();
     assert_eq!((p.chapters_total, p.chapters_completed), (3, 1));
-    assert_eq!(p.highest_completed, Some("1".parse().unwrap()));
-    assert_eq!(p.last_read, Some(ids[1]));
+    assert_eq!(p.highest_completed, Some("2.5".parse().unwrap()));
+    assert_eq!(p.last_read, Some(ids[2]));
+    assert_eq!(p.updated_at, Some(at(300)));
+
+    // All of them deleted: nothing on disk, progress intact.
+    f.store
+        .upsert_library(library(Path::new("/lib"), vec![]), at(3))
+        .unwrap();
+    let p = f.store.work_progress(series).unwrap();
+    assert_eq!((p.chapters_total, p.chapters_completed), (0, 0));
+    assert_eq!(p.highest_completed, Some("2.5".parse().unwrap()));
 }
