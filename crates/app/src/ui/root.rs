@@ -810,14 +810,10 @@ impl Render for AppRoot {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, _, cx| this.forward(cx)),
             )
+            .map(|d| crate::ui::window_root(d, &theme))
             .relative()
             .size_full()
             .flex()
-            .bg(theme.colors.background)
-            .text_color(theme.colors.text)
-            .font_family(theme.font_family.clone())
-            .text_size(theme.text.base)
-            .line_height(gpui::relative(theme.line.base))
             .child(self.sidebar(cx))
             .child(
                 div()
