@@ -1407,7 +1407,13 @@ impl HomeView {
     ) -> AnyElement {
         let radius = Theme::get(cx).radii.md;
         let (route, status) = discover::target(&self.index, card);
-        let title = card.media.title.preferred().unwrap_or("?").to_owned();
+        let language = self.services.read(cx).title_language();
+        let title = card
+            .media
+            .title
+            .preferred_in(language)
+            .unwrap_or("?")
+            .to_owned();
         let url = discover::cover_of(&self.index, card);
         let source = url
             .as_ref()
