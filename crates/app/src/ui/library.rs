@@ -160,10 +160,11 @@ pub struct LibraryView {
     smooth: SmoothScrollHandle,
     /// The list column's scroll.
     lists_scroll: SmoothScrollHandle,
-    /// What the covers were last prefetched for: the cards, the cache's
-    /// prefetch epoch after asking and its display scale. Asked again
-    /// when any of them changes, so after leaving the screen too.
-    prefetched: Option<(Rc<[usize]>, u64, f32)>,
+    /// What the covers were last prefetched for: a hash of the covers the
+    /// cards show, in order, the cache's prefetch epoch after asking and
+    /// its display scale. Asked again when any of them changes, so after
+    /// leaving the screen too, but not for a list sent again unchanged.
+    prefetched: Option<(u64, u64, f32)>,
     /// How many times the screen was drawn, so tests can tell a cached
     /// frame from a fresh one.
     #[cfg(test)]
@@ -284,8 +285,18 @@ impl LibraryView {
     fn prefetch_covers(&mut self, cx: &mut Context<Self>) {
         let cache = self.images.read(cx);
         let (epoch, scale) = (cache.prefetch_epoch(), cache.scale());
-        if let Some((shown, at, was)) = &self.prefetched
-            && Rc::ptr_eq(shown, &self.shown)
+        let covers = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::hash::DefaultHasher::new();
+            for ix in self.shown.iter() {
+                cover::cover_sources(&self.items[*ix])
+                    .first()
+                    .hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        if let Some((was_covers, at, was)) = &self.prefetched
+            && *was_covers == covers
             && *at == epoch
             && was.to_bits() == scale.to_bits()
         {
@@ -302,7 +313,7 @@ impl LibraryView {
         self.images
             .update(cx, |cache, cx| cache.prefetch(items, cx));
         let epoch = self.images.read(cx).prefetch_epoch();
-        self.prefetched = Some((Rc::clone(&self.shown), epoch, scale));
+        self.prefetched = Some((covers, epoch, scale));
     }
 
     /// The works the grid shows, in order.
@@ -1177,9 +1188,17 @@ pub(crate) mod tests {
             assert!(rgba.r > 0.7 && rgba.g < 0.3, "{rgba:?}");
         });
 
-        // Drawing again asks for nothing more.
+        // Drawing again, or the same list sent again, asks for nothing
+        // more.
         let epoch = images.read_with(cx, |images, _| images.prefetch_epoch());
         view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            images.read_with(cx, |images, _| images.prefetch_epoch()),
+            epoch
+        );
+        let again = services.read_with(cx, |s, _| s.remote().clone());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(again)), cx));
         cx.run_until_parked();
         assert_eq!(
             images.read_with(cx, |images, _| images.prefetch_epoch()),

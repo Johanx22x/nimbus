@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Where a cover comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Art<'a> {
     /// The first page of this book on disk.
     File(&'a Path),
