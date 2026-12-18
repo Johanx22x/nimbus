@@ -22,6 +22,18 @@ library-works = { $count ->
 }
 library-empty = Nothing here yet.
 library-scanning = Looking for new files…
+library-empty-scanning = Looking for files in your folders…
+library-empty-on-disk = No work in this list has files in your folders.
+library-empty-signed-out = Sign in to bring your lists from the tracker.
+card-episodes = { $count ->
+    [one] 1 episode
+   *[other] { $count } episodes
+}
+card-chapters = { $count ->
+    [one] 1 chapter
+   *[other] { $count } chapters
+}
+card-not-started = Not started
 media-anime = Anime
 media-manga = Manga
 kind-anime = ANIME
@@ -406,15 +418,26 @@ spotlight-new-chapters = { $count ->
 }
 spotlight-next-episode = Up next: episode { $number }
 spotlight-next-chapter = Up next: chapter { $number }
-spotlight-continue = Continue
 spotlight-details = Details
+spotlight-play = Play
+spotlight-continue-reading = Continue reading
+home-week-sub = Airing from your lists
+home-week-failed = Airing times could not be loaded. They will be read again shortly.
+home-recent-sub = In your folders
+home-recent-open = Library
+home-trending = Trending now
+home-trending-open = View all
+trending-kind-anime = Anime
+trending-kind-manga = Manga
+home-empty-title = Nothing here yet
+home-section-trending = Trending now
 home-week = This week
 home-week-open = Open schedule
 home-week-nothing = Nothing airs
 home-week-episode = Ep. { $episode } · { $time }
 home-today = Today
 home-recent = Recently added
-home-empty = Nothing here yet. Works in your folders and lists show up here.
+home-empty = Works in your folders and lists show up here.
 home-customize = Customize home
 home-customize-hint = Show, hide and reorder the sections of Home.
 home-customize-done = Done

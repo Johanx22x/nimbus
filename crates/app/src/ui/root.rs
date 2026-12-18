@@ -18,7 +18,7 @@ use super::{
     discover::DiscoverView,
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
-    home::HomeView,
+    home::{HomeView, OpenTrending},
     library::LibraryView,
     lists::{DialogEvent, ListDialog, OpenListDialog},
     login::LoginView,
@@ -45,6 +45,7 @@ use crate::{
     services::{
         Services, convert,
         library::{self as lib, ListSel},
+        trending::Trending,
     },
     shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
     theme::Theme,
@@ -56,6 +57,8 @@ pub struct AppRoot {
     focus: FocusHandle,
     services: Entity<Services>,
     home: Entity<HomeView>,
+    /// The shared trending list, for every screen that shows it.
+    trending: Entity<Trending>,
     schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
     discover: Entity<DiscoverView>,
@@ -103,7 +106,17 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> Self {
         let inbox = cx.new(|_| LinkInbox::default());
-        let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
+        // What is trending, read once and shared by the screens showing it.
+        let trending = cx.new(|cx| Trending::new(services.clone(), cx));
+        let home = cx.new(|cx| {
+            HomeView::with_trending(
+                services.clone(),
+                images.clone(),
+                trending.clone(),
+                window,
+                cx,
+            )
+        });
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
         let schedule = cx.new(|cx| ScheduleView::new(services.clone(), images.clone(), cx));
         let discover = cx.new(|cx| DiscoverView::new(services.clone(), images.clone(), cx));
@@ -152,6 +165,15 @@ impl AppRoot {
         .detach();
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         Self::follow_navigation(&home, cx);
+        // "View all" of Home's "Trending now": Discover on that list. The
+        // Navigate the screen sends next shows it.
+        cx.subscribe(&home, |this, _, _: &OpenTrending, cx| {
+            this.discover.update(cx, |d, cx| {
+                d.set_tab(crate::nav::MediaKind::Anime, cx);
+                d.set_mode(crate::services::discover::Mode::Trending, cx);
+            });
+        })
+        .detach();
         Self::follow_navigation(&library, cx);
         Self::follow_navigation(&schedule, cx);
         Self::follow_navigation(&discover, cx);
@@ -215,6 +237,7 @@ impl AppRoot {
             account,
             settings,
             first_run,
+            trending,
             inbox,
             dialog: None,
             palette: None,
@@ -310,6 +333,13 @@ impl AppRoot {
     #[must_use]
     pub fn settings_view(&self) -> &Entity<SettingsView> {
         &self.settings
+    }
+
+    /// The shared trending list, for the screens that show it: Home now,
+    /// Discover once it is wired to it.
+    #[must_use]
+    pub fn trending(&self) -> &Entity<Trending> {
+        &self.trending
     }
 
     /// The Discover screen, for tests.
@@ -1842,7 +1872,9 @@ mod tests {
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
         cx.run_until_parked();
-        assert_eq!(fake.count("browse"), 0, "not read behind Home");
+        // The reads so far are Home's "Trending now", anime and manga:
+        // Discover, behind Home, read nothing.
+        assert_eq!(fake.count("browse"), 2, "only Home's trending row");
         let entry = cx
             .debug_bounds("nav-discover")
             .expect("the sidebar links Discover");
@@ -1851,7 +1883,8 @@ mod tests {
         root.read_with(cx, |r, _| {
             assert_eq!(r.history().current(), Route::Discover);
         });
-        assert_eq!(fake.count("browse"), 1);
+        // Discover reads its own list until it is wired to the shared one.
+        assert_eq!(fake.count("browse"), 3, "Discover read its list on top");
         assert!(cx.debug_bounds("discover-card-0").is_some());
         cx.simulate_keystrokes("ctrl-1");
         root.update(cx, |r, cx| {
@@ -1860,7 +1893,59 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        assert_eq!(fake.count("browse"), 1, "hidden behind the library");
+        assert_eq!(fake.count("browse"), 3, "no read behind the library");
+    }
+
+    #[gpui::test]
+    fn home_reads_no_trending_under_the_first_run(cx: &mut TestAppContext) {
+        use crate::{
+            services::{catalog::tests as catalogs, fake_catalog},
+            settings::FirstRunStep,
+        };
+        init(cx);
+        cx.update(|cx| Prefs::update(cx, |s| s.first_run = Some(FirstRunStep::Folders)));
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Kite Season", false);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(catalogs::catalog(&fake, None)));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (_root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        assert_eq!(fake.count("browse"), 0, "Home is covered");
+    }
+
+    #[gpui::test]
+    fn view_all_of_trending_opens_discover_on_its_trending_list(cx: &mut TestAppContext) {
+        use crate::services::{catalog::tests as catalogs, discover::Mode, fake_catalog};
+        init(cx);
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Kite Season", false);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(catalogs::catalog(&fake, None)));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        root.update(cx, |r, cx| {
+            r.discover.update(cx, |d, cx| {
+                d.set_tab(crate::nav::MediaKind::Manga, cx);
+                d.set_mode(Mode::Top, cx);
+            });
+        });
+        let link = cx
+            .debug_bounds("home-trending-open")
+            .expect("Home shows trending");
+        cx.simulate_click(link.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |r, cx| {
+            assert_eq!(r.history().current(), Route::Discover);
+            let d = r.discover.read(cx);
+            assert_eq!(
+                (d.tab(), d.mode()),
+                (crate::nav::MediaKind::Anime, Mode::Trending)
+            );
+        });
     }
 
     #[gpui::test]

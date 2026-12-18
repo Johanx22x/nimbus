@@ -28,7 +28,7 @@ use super::{
 use crate::{
     i18n::Translate,
     images::ImageCache,
-    nav::{MediaKind, Route},
+    nav::{MediaKind, Route, WorkKey},
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Changed, Services, convert,
@@ -98,6 +98,51 @@ pub fn progress_line(item: &Item, cx: &gpui::App) -> SharedString {
     }
 }
 
+/// Whether a card shows how far along `item` is: only once something
+/// was watched or read, and not for a planned work.
+#[must_use]
+pub fn started(item: &Item) -> bool {
+    item.progress > 0 && item.status != ListStatus::Planning
+}
+
+/// The line under a card's title: how far along a started work is ("Ep.
+/// 3 of 12"), else what the work holds ("12 episodes"), so an unstarted
+/// work does not read "Ep. 0".
+pub fn card_meta(item: &Item, cx: &gpui::App) -> SharedString {
+    if started(item) {
+        return progress_line(item, cx);
+    }
+    let anime = item.tab == MediaKind::Anime;
+    match item.total.filter(|t| *t > 0) {
+        Some(total) => {
+            let mut args = FluentArgs::new();
+            args.set("count", total);
+            cx.t_args(
+                if anime {
+                    "card-episodes"
+                } else {
+                    "card-chapters"
+                },
+                &args,
+            )
+        }
+        None => cx.t("card-not-started"),
+    }
+}
+
+/// How far along `item` is, 0 to 1, for a card's bar: `None` when the
+/// card shows no bar ([`started`]) or the total is not known.
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // Episode and chapter counts.
+pub fn card_progress(item: &Item) -> Option<f32> {
+    if !started(item) {
+        return None;
+    }
+    item.total
+        .filter(|t| *t > 0)
+        .map(|t| (item.progress as f32 / t as f32).clamp(0.0, 1.0))
+}
+
 /// The library screen.
 pub struct LibraryView {
     services: Entity<Services>,
@@ -113,6 +158,8 @@ pub struct LibraryView {
     /// The cards' focus, for the arrow keys.
     focus: layout::CardFocus,
     smooth: SmoothScrollHandle,
+    /// The list column's scroll.
+    lists_scroll: SmoothScrollHandle,
     /// How many times the screen was drawn, so tests can tell a cached
     /// frame from a fresh one.
     #[cfg(test)]
@@ -150,6 +197,7 @@ impl LibraryView {
             grid,
             focus: layout::CardFocus::default(),
             smooth,
+            lists_scroll: SmoothScrollHandle::new(),
             #[cfg(test)]
             renders: 0,
         };
@@ -158,13 +206,26 @@ impl LibraryView {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let before = self.shown_keys();
         let s = self.services.read(cx);
         self.items = library::items(s.local(), s.remote(), self.tab);
-        self.reselect();
+        self.reselect_from(&before);
     }
 
     fn reselect(&mut self) {
+        self.reselect_from(&[]);
+    }
+
+    /// Selects again; `before` names the cards as they were shown, so
+    /// focus follows its work to the new place.
+    fn reselect_from(&mut self, before: &[WorkKey]) {
         self.shown = library::select_indices(&self.items, &self.list(), self.filter).into();
+        let after = self.shown_keys();
+        self.focus.remap(before, &after);
+    }
+
+    fn shown_keys(&self) -> Vec<WorkKey> {
+        self.shown.iter().map(|ix| self.items[*ix].key).collect()
     }
 
     /// The media tab shown.
@@ -205,8 +266,9 @@ impl LibraryView {
 
     /// Turns on a filter chip.
     pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        let before = self.shown_keys();
         self.filter = filter;
-        self.reselect();
+        self.reselect_from(&before);
         cx.notify();
     }
 
@@ -293,6 +355,7 @@ impl LibraryView {
             })
     }
 
+    #[allow(clippy::too_many_lines)] // The column's layout tree, top to bottom.
     fn lists_panel(&self, stacked: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
@@ -318,7 +381,7 @@ impl LibraryView {
                     status_label(s, self.tab, cx),
                     n,
                     sel,
-                    None,
+                    Some(theme.colors.status.of(s)),
                     stacked,
                     cx,
                 )
@@ -358,11 +421,30 @@ impl LibraryView {
             SessionState::SignedIn { .. }
         );
         div()
+            .id("library-lists")
+            .debug_selector(|| "library-lists".into())
             .flex_none()
             .flex()
             .gap(px(2.0))
-            .when(stacked, |d| d.w_full().flex_row().flex_wrap())
-            .when(!stacked, |d| d.w(theme.layout.lists).flex_col())
+            // Many lists in a short window: the column scrolls on its
+            // own, and the wrapped rows above the grid stop at three
+            // lines and scroll, so the grid keeps its room.
+            .when(stacked, |d| {
+                d.w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .max_h(px(40.0 * 3.0 + 2.0 * 2.0))
+                    .overflow_y_scroll()
+                    .track_scroll(self.lists_scroll.handle())
+            })
+            .when(!stacked, |d| {
+                d.w(theme.layout.lists)
+                    .h_full()
+                    .min_h_0()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(self.lists_scroll.handle())
+            })
             .child(heading(cx.t("lists-status"), true))
             .children(status_rows)
             .when(signed_in || !names.is_empty(), |d| {
@@ -385,7 +467,7 @@ impl LibraryView {
                         .border_color(c.border_strong)
                         .text_color(c.accent)
                         .text_size(theme.text.body)
-                        .hover(move |s| s.bg(c.surface))
+                        .hover(move |s| s.bg(c.surface).border_color(c.accent))
                         .cursor_pointer()
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(OpenListDialog::Create(kind));
@@ -525,7 +607,10 @@ impl LibraryView {
                     } else {
                         theme.spacing.xl
                     })
-                    .child(self.lists_panel(stacked, cx))
+                    .child(smooth_scroll(
+                        &self.lists_scroll,
+                        self.lists_panel(stacked, cx),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -534,36 +619,47 @@ impl LibraryView {
                             .flex_col()
                             .gap(theme.spacing.lg)
                             .child(
+                                // Wraps: in a narrow grid the chips go
+                                // under the list's name.
                                 div()
+                                    .debug_selector(|| "library-list-header".into())
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(theme.spacing.sm)
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w(px(160.0))
                                             .flex()
                                             .items_baseline()
                                             .gap(theme.spacing.sm)
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(px(21.0))
                                                     .font_weight(FontWeight::EXTRA_BOLD)
                                                     .child(list_name),
                                             )
                                             .child(
                                                 div()
+                                                    .flex_none()
                                                     .text_size(px(15.0))
                                                     .text_color(c.text_muted)
                                                     .child(works),
                                             ),
                                     )
-                                    .children(chips),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(theme.spacing.sm)
+                                            .children(chips),
+                                    ),
                             )
                             .child(if count == 0 {
-                                div()
-                                    .pt(theme.spacing.lg)
-                                    .child(muted(cx.t("library-empty"), cx))
-                                    .into_any_element()
+                                self.empty_state(cx)
                             } else {
                                 div()
                                     .flex_1()
@@ -593,6 +689,40 @@ impl LibraryView {
             .into_any_element()
     }
 
+    /// What the grid says when the list is empty: centred in the grid's
+    /// room, with why it may be empty when that is known.
+    fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let s = self.services.read(cx);
+        let signed_in = matches!(s.status().session, SessionState::SignedIn { .. });
+        let hint = if s.scanning() {
+            Some("library-empty-scanning")
+        } else if self.filter == Filter::OnDisk {
+            Some("library-empty-on-disk")
+        } else if !signed_in {
+            Some("library-empty-signed-out")
+        } else {
+            None
+        };
+        div()
+            .debug_selector(|| "library-empty".into())
+            .flex_1()
+            .min_h(px(160.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(theme.spacing.xs)
+            .child(
+                div()
+                    .text_size(theme.text.title)
+                    .font_weight(theme.weights.strong)
+                    .child(cx.t("library-empty")),
+            )
+            .when_some(hint, |d, hint| d.child(muted(cx.t(hint), cx)))
+            .into_any_element()
+    }
+
     fn card(
         &self,
         ix: usize,
@@ -604,11 +734,8 @@ impl LibraryView {
         let radius = Theme::get(cx).radii.md;
         let route = Route::Work(item.key);
         let art = cover::item_cover(item, &self.images, true, radius, cx);
-        #[allow(clippy::cast_precision_loss)]
-        let fraction = item
-            .total
-            .filter(|t| *t > 0)
-            .map(|t| (item.progress as f32 / t as f32).clamp(0.0, 1.0));
+        // A custom list mixes statuses: each card says its own.
+        let status = matches!(self.list(), ListSel::Custom(_)).then_some(item.status);
         CoverCard::new(
             ("card", ix),
             format!("card-{ix}"),
@@ -616,8 +743,9 @@ impl LibraryView {
             art,
             item.title.clone().into(),
         )
-        .meta(progress_line(item, cx))
-        .progress(fraction)
+        .meta(card_meta(item, cx))
+        .progress(card_progress(item))
+        .status(status, item.tab)
         .focus(focus)
         .render(cx)
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
@@ -918,5 +1046,202 @@ pub(crate) mod tests {
             cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
         cx.run_until_parked();
         assert!(recorder.asked(&url("list-cover/1.png")));
+    }
+
+    fn sel(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    /// The library beside the sidebar of a window `w` x `h`, drawn.
+    fn beside_sidebar(
+        snap: RemoteSnapshot,
+        w: f32,
+        h: f32,
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui::Pixels,
+        Entity<LibraryView>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use crate::ui::layout::testing::Beside;
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let theme = Theme::shelf_dark("sans-serif".into());
+        let left = crate::ui::sidebar::width_at(px(w), &theme);
+        let view = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
+        let screen = view.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Beside {
+            left,
+            right: px(0.0),
+            screen: screen.into(),
+        });
+        cx.simulate_resize(gpui::size(px(w), px(h)));
+        cx.run_until_parked();
+        (left, view, cx)
+    }
+
+    fn many(n: u64) -> RemoteSnapshot {
+        RemoteSnapshot {
+            entries: (1..=n)
+                .map(|id| {
+                    fake::entry(
+                        RKind::Anime,
+                        id,
+                        &format!("Work {id}"),
+                        ListStatus::Current,
+                        1,
+                    )
+                })
+                .collect(),
+            ..RemoteSnapshot::default()
+        }
+    }
+
+    #[gpui::test]
+    fn on_a_wide_window_the_library_sits_in_the_centred_box(cx: &mut TestAppContext) {
+        let (left, _view, cx) = beside_sidebar(many(30), 2560.0, 1440.0, cx);
+        let lists = cx.debug_bounds("library-lists").unwrap();
+        let header = cx.debug_bounds("library-list-header").unwrap();
+        let area = (left, px(2560.0));
+        let content_l = lists.left();
+        let content_r = header.right();
+        assert!(
+            (content_r - content_l - px(1500.0)).abs() < px(0.5),
+            "{lists:?} {header:?}"
+        );
+        let (l, r) = (content_l - area.0, area.1 - content_r);
+        assert!((l - r).abs() <= px(1.0), "symmetric margins: {l:?} {r:?}");
+        // The grid stays inside the box too.
+        for ix in 0..8 {
+            if let Some(card) = cx.debug_bounds(sel(format!("card-{ix}"))) {
+                assert!(card.right() <= content_r + px(0.5), "{card:?}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn at_the_minimum_window_nothing_overflows(cx: &mut TestAppContext) {
+        let mut snap = many(12);
+        let names: Vec<String> = (1..=20).map(|n| format!("List number {n}")).collect();
+        snap.custom_lists = [(RKind::Anime, names)].into();
+        let (_, view, cx) = beside_sidebar(snap, 880.0, 600.0, cx);
+        for part in [
+            "library-lists",
+            "library-list-header",
+            "chip-tracker-only",
+            "card-0",
+        ] {
+            let b = cx
+                .debug_bounds(part)
+                .unwrap_or_else(|| panic!("{part} is drawn"));
+            assert!(b.right() <= px(880.0), "{part}: {b:?}");
+        }
+        // Twenty lists do not fit 600 px: the column scrolls instead of
+        // running off the bottom.
+        let lists = cx.debug_bounds("library-lists").unwrap();
+        assert!(lists.bottom() <= px(600.0), "{lists:?}");
+        let max = view.read_with(cx, |v, _| v.lists_scroll.handle().max_offset().y);
+        assert!(max > px(0.0), "the column scrolls");
+    }
+
+    fn progress_snapshot() -> RemoteSnapshot {
+        let mut planned = fake::entry(RKind::Anime, 1, "Planned", ListStatus::Planning, 0);
+        planned.media.episodes = Some(1);
+        let mut zero = fake::entry(RKind::Anime, 2, "Not yet", ListStatus::Current, 0);
+        zero.media.episodes = Some(13);
+        let mut going = fake::entry(RKind::Anime, 3, "Going", ListStatus::Current, 8);
+        going.media.episodes = Some(26);
+        RemoteSnapshot {
+            entries: vec![planned, zero, going],
+            ..RemoteSnapshot::default()
+        }
+    }
+
+    #[gpui::test]
+    fn only_started_works_show_a_progress_bar(cx: &mut TestAppContext) {
+        let (_, view, cx) = beside_sidebar(progress_snapshot(), 1600.0, 900.0, cx);
+        let at = |title: &str, view: &Entity<LibraryView>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |v, _| {
+                v.visible().iter().position(|i| i.title == title).unwrap()
+            })
+        };
+        let zero = at("Not yet", &view, cx);
+        let going = at("Going", &view, cx);
+        assert!(cx.debug_bounds(sel(format!("card-{going}"))).is_some());
+        assert!(
+            cx.debug_bounds(sel(format!("card-{going}-bar"))).is_some(),
+            "8 of 26"
+        );
+        assert!(cx.debug_bounds(sel(format!("card-{zero}"))).is_some());
+        assert!(
+            cx.debug_bounds(sel(format!("card-{zero}-bar"))).is_none(),
+            "0 of 13"
+        );
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Anime, ListSel::Status(ListStatus::Planning), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("card-0").is_some());
+        assert!(cx.debug_bounds("card-0-bar").is_none(), "planned");
+        // And the line under the title says what the work holds.
+        view.read_with(cx, |v, cx| {
+            let lines: Vec<String> = v
+                .visible()
+                .iter()
+                .map(|i| card_meta(i, cx).to_string())
+                .collect();
+            assert_eq!(lines, ["1 episode"]);
+        });
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Anime, ListSel::Status(ListStatus::Current), cx);
+        });
+        view.read_with(cx, |v, cx| {
+            let mut lines: Vec<String> = v
+                .visible()
+                .iter()
+                .map(|i| card_meta(i, cx).to_string())
+                .collect();
+            lines.sort();
+            assert_eq!(lines, ["13 episodes", "Ep. 8 of 26"]);
+        });
+    }
+
+    #[gpui::test]
+    fn cards_in_a_custom_list_show_their_status(cx: &mut TestAppContext) {
+        let (_, view, cx) = beside_sidebar(remote(), 1600.0, 900.0, cx);
+        assert!(cx.debug_bounds("card-0").is_some());
+        assert!(cx.debug_bounds("card-0-status").is_none(), "a status list");
+        view.update(cx, |v, cx| {
+            v.select_list(
+                MediaKind::Manga,
+                ListSel::Custom("Weekend reads".into()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("card-0-status").is_some(), "a custom list");
+    }
+
+    #[gpui::test]
+    fn focus_stays_on_its_work_when_the_cards_change_places(cx: &mut TestAppContext) {
+        let (_, view, cx) = beside_sidebar(many(6), 1600.0, 900.0, cx);
+        let card = cx.debug_bounds("card-2").unwrap();
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        let key = view.read_with(cx, |v, _| v.visible()[2].key);
+        // The first two works leave the list: the focused one moves up.
+        let mut snap = many(6);
+        snap.entries.drain(..2);
+        let services = view.read_with(cx, |v, _| v.services.clone());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        cx.run_until_parked();
+        let (at, now) = cx.update(|window, cx| {
+            let v = view.read(cx);
+            let at = v.focus.focused(window).expect("still focused");
+            (at, v.visible()[at].key)
+        });
+        assert_eq!(now, key, "the same work");
+        assert_eq!(at, 0);
     }
 }

@@ -10,22 +10,32 @@
 //! runs. Slides cross-fade over [`FADE`]. The system's reduce-motion
 //! setting turns off both the autoplay and the fade.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant, SystemTime},
+};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px, relative,
+    Animation, AnimationExt as _, AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Task, Window, div, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use jiff::{
     Timestamp,
     civil::{Date, Weekday},
     tz::TimeZone,
 };
+use tracker::{MediaCard, sync::WorkKey as RemoteKey};
 
-use super::{Navigate, cover, ghost_button, kind_badge, muted, primary_button};
+use super::{
+    ButtonKind, Navigate, action_button, cover,
+    icons::{Icon, icon},
+    kind_badge,
+    layout::{self, CardFocus, ContentBox, Grid, page_row},
+    muted, primary_button,
+};
 use crate::{
     i18n::Translate,
     images::ImageCache,
@@ -33,9 +43,10 @@ use crate::{
     prefs::Prefs,
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
-        Changed, Services,
-        home::{self, Chip, Day, LOOKBACK, Slide},
+        Changed, Services, discover,
+        home::{self, AiringStatus, Chip, Day, LOOKBACK, Slide},
         library::{self, Item},
+        trending::{Trending, TrendingState},
         upstream::Upstream,
     },
     settings::HomeSection,
@@ -46,13 +57,51 @@ use crate::{
 pub const INTERVAL: Duration = Duration::from_secs(7);
 
 /// How long slides cross-fade.
-pub const FADE: Duration = Duration::from_millis(300);
+pub const FADE: Duration = Duration::from_millis(400);
 
-/// How many works "Recently added" shows.
-const RECENT: usize = 8;
+/// How many works "Recently added" holds; those past the width scroll.
+const RECENT: usize = 16;
 
-/// The Spotlight's height.
-const SPOTLIGHT_H: f32 = 360.0;
+/// How long after a failed read Home asks again: the catalogue's own
+/// back-off, so the ask finds it ready to read again.
+const AIRING_RETRY: Duration = crate::services::airing::RETRY_AFTER;
+
+/// The line under a "Trending now" card. The row mixes anime and manga,
+/// so it names the medium, then what the work holds when known ("Anime ·
+/// 12 episodes", "Manga · 40 chapters"), else Discover's line.
+fn trending_meta(card: &MediaCard, cx: &App) -> SharedString {
+    let anime = card.media.kind == tracker::MediaKind::Anime;
+    let count = if anime {
+        card.media.episodes
+    } else {
+        card.media.chapters
+    }
+    .filter(|n| *n > 0);
+    let Some(count) = count else {
+        return super::discover::card_meta(card, cx);
+    };
+    let mut args = FluentArgs::new();
+    args.set("count", count);
+    let what = cx.t_args(
+        if anime {
+            "card-episodes"
+        } else {
+            "card-chapters"
+        },
+        &args,
+    );
+    let kind = cx.t(if anime {
+        "trending-kind-anime"
+    } else {
+        "trending-kind-manga"
+    });
+    format!("{kind} · {what}").into()
+}
+
+/// Asks to open Discover on its trending list: "View all" of "Trending
+/// now". The app shows Discover with that list picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenTrending;
 
 /// The Spotlight's state: which slide shows, how long it has shown, and
 /// the timers that move it on.
@@ -79,7 +128,13 @@ pub struct HomeView {
     images: Entity<ImageCache>,
     slides: Vec<Slide>,
     days: Vec<Day>,
+    /// Whether the week's airing times are known yet.
+    week_status: AiringStatus,
     recent: Vec<Item>,
+    /// The library's works by tracker key, for "Trending now".
+    index: HashMap<RemoteKey, Item>,
+    /// "Trending now", shared with the other screens that show it.
+    trending: Entity<Trending>,
     carousel: Carousel,
     customizing: bool,
     /// Home is the screen on top.
@@ -92,6 +147,11 @@ pub struct HomeView {
     /// The local date of the last rebuild.
     built_on: Option<Date>,
     scroll: SmoothScrollHandle,
+    week_scroll: SmoothScrollHandle,
+    recent_scroll: SmoothScrollHandle,
+    recent_focus: CardFocus,
+    /// The recent card that had focus at the last frame.
+    recent_shown: Option<usize>,
 }
 
 /// Today's local date.
@@ -102,37 +162,62 @@ fn today() -> Option<Date> {
 }
 
 impl EventEmitter<Navigate> for HomeView {}
+impl EventEmitter<OpenTrending> for HomeView {}
 
 fn motion(cx: &App) -> bool {
     !cx.reduce_motion()
 }
 
+fn section_shown(section: HomeSection, cx: &App) -> bool {
+    Prefs::settings(cx).home.layout().contains(&(section, true))
+}
+
 fn spotlight_shown(cx: &App) -> bool {
-    Prefs::settings(cx)
-        .home
-        .layout()
-        .contains(&(HomeSection::Spotlight, true))
+    section_shown(HomeSection::Spotlight, cx)
 }
 
 impl HomeView {
-    /// Home over `services`, drawing art through `images`.
+    /// Home over `services`, drawing art through `images`, with its own
+    /// trending list.
     pub fn new(
         services: Entity<Services>,
         images: Entity<ImageCache>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let trending = gpui::AppContext::new(cx, |cx| Trending::new(services.clone(), cx));
+        Self::with_trending(services, images, trending, window, cx)
+    }
+
+    /// Home over `services`, drawing art through `images`, showing the
+    /// app's shared `trending` list.
+    pub fn with_trending(
+        services: Entity<Services>,
+        images: Entity<ImageCache>,
+        trending: Entity<Trending>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        // A read that ended, or a change of account that dropped the list.
+        cx.observe(&trending, |this, _, cx| {
+            this.ensure_trending(cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&services, |this, _, changed, cx| {
             // New airing times come in as upstream changes.
             if matches!(*changed, Changed::Library | Changed::Upstream) {
                 this.refresh_data(cx);
             }
+            // A session that opened or closed may change the policy.
+            this.ensure_trending(cx);
             cx.notify();
         })
         .detach();
         cx.observe_global::<Prefs>(|this, cx| {
             this.sync_playing(cx);
+            this.ensure_trending(cx);
             cx.notify();
         })
         .detach();
@@ -152,7 +237,10 @@ impl HomeView {
             images,
             slides: Vec::new(),
             days: Vec::new(),
+            week_status: AiringStatus::Ready,
             recent: Vec::new(),
+            index: HashMap::new(),
+            trending,
             carousel: Carousel {
                 index: 0,
                 previous: None,
@@ -171,7 +259,13 @@ impl HomeView {
             rebuilds: 0,
             built_on: None,
             scroll: SmoothScrollHandle::new(),
+            week_scroll: SmoothScrollHandle::new(),
+            recent_scroll: SmoothScrollHandle::new(),
+            recent_focus: CardFocus::default(),
+            recent_shown: None,
         };
+        // Nothing is read for "Trending now" until the app says Home is
+        // seen (`set_visible`): it may start under the first run.
         this.rebuild(cx);
         this
     }
@@ -197,19 +291,37 @@ impl HomeView {
             .collect();
         let now = SystemTime::now();
         let tz = TimeZone::system();
-        let airings = home::week_span(now, &tz).map_or_default(|(_, until)| {
-            Upstream::get(cx).airing.airings(
+        let answer = home::week_span(now, &tz).map_or_default(|(_, until)| {
+            Upstream::get(cx).airing.answer(
                 &home::airing_works(&items),
                 now.checked_sub(LOOKBACK).unwrap_or(now),
                 until,
             )
         });
+        self.week_status = answer.status;
+        let airings = answer.episodes;
         let old = self.slides.get(self.carousel.index).map(|s| s.item.key);
         self.slides = home::spotlight(&items, &airings, now, &tz);
         self.days = home::week(&items, &airings, now, &tz);
+        let before: Vec<_> = self.recent.iter().map(|i| i.key).collect();
         self.recent = home::recently_added(&items, RECENT);
+        let after: Vec<_> = self.recent.iter().map(|i| i.key).collect();
+        self.recent_focus.remap(&before, &after);
+        self.recent_shown = None;
+        self.index = items
+            .iter()
+            .filter_map(|i| Some((i.remote?, i.clone())))
+            .collect();
         // Days and chips change at midnight and as episodes air.
-        self.refresh = home::next_refresh(&airings, now, &tz).map(|wait| {
+        // A failed read is tried again by the cache after its back-off:
+        // build again then, rather than at midnight.
+        let next = home::next_refresh(&airings, now, &tz);
+        let next = if self.week_status == AiringStatus::Failed {
+            Some(next.map_or(AIRING_RETRY, |w| w.min(AIRING_RETRY)))
+        } else {
+            next
+        };
+        self.refresh = next.map(|wait| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |this, cx| {
@@ -355,6 +467,10 @@ impl HomeView {
     /// no unhover event, so the pointer counts as gone.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
+            // Seen from the start: what it reads only once seen.
+            if visible {
+                self.ensure_trending(cx);
+            }
             return;
         }
         self.visible = visible;
@@ -365,6 +481,7 @@ impl HomeView {
         if visible && self.built_on != today() {
             self.rebuild(cx);
         }
+        self.ensure_trending(cx);
         self.schedule(cx);
         cx.notify();
     }
@@ -380,6 +497,27 @@ impl HomeView {
             }
             self.schedule(cx);
         }
+    }
+
+    /// The works "Trending now" can show, before the row's own cut.
+    #[must_use]
+    pub fn trending_cards(&self, cx: &App) -> Vec<MediaCard> {
+        self.trending.read(cx).cards(cx)
+    }
+
+    /// Asks the shared list for "Trending now" if Home shows it. A hidden
+    /// Home, or one with the section off, reads nothing; the list keeps
+    /// what it read and its own retry rules.
+    fn ensure_trending(&mut self, cx: &mut Context<Self>) {
+        if self.visible && section_shown(HomeSection::Trending, cx) {
+            self.trending.update(cx, Trending::want);
+        }
+    }
+
+    /// "View all" of "Trending now": Discover, on its trending list.
+    fn open_trending(cx: &mut Context<Self>) {
+        cx.emit(OpenTrending);
+        cx.emit(Navigate(Route::Discover));
     }
 
     fn set_customizing(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -456,106 +594,284 @@ fn section_ids(s: HomeSection) -> (&'static str, &'static str, &'static str, &'s
             "home-up-recently-added",
             "home-down-recently-added",
         ),
+        HomeSection::Trending => (
+            "home-section-trending",
+            "home-toggle-trending",
+            "home-up-trending",
+            "home-down-trending",
+        ),
     }
 }
 
-fn section_title(text: SharedString, cx: &App) -> impl IntoElement {
-    let theme = Theme::get(cx);
+/// The Spotlight's corner radius, as the prototype's `.spot`.
+const SPOT_RADIUS: Pixels = px(20.0);
+
+/// The Spotlight's height in a window `window_h` tall: 58% of it, from
+/// 380 to 580 px, as the prototype's `clamp(380px, 58vh, 580px)`.
+#[must_use]
+pub fn spotlight_height(window_h: Pixels) -> Pixels {
+    (window_h * 0.58).clamp(px(380.0), px(580.0))
+}
+
+/// A Spotlight narrower than this hides its cover thumbnails for dots:
+/// the text column (560 px and its padding) and the row of thumbnails
+/// would overlap.
+const THUMBS_FROM: Pixels = px(1080.0);
+
+/// A Spotlight narrower than this sets its title smaller and lays one
+/// even shade over the art, as the text then takes most of the width.
+const SPOT_NARROW: Pixels = px(700.0);
+
+/// The shade colour over the Spotlight's art, at `alpha`.
+fn shade(alpha: f32) -> gpui::Rgba {
+    gpui::Rgba {
+        r: 11.0 / 255.0,
+        g: 12.0 / 255.0,
+        b: 14.0 / 255.0,
+        a: alpha,
+    }
+}
+
+/// Narrowest a day of "This week" gets: a 30 px cover beside two lines
+/// of a title still holds about 15 characters a line.
+const DAY_MIN: Pixels = px(160.0);
+/// Space between days.
+const DAY_GAP: Pixels = px(10.0);
+/// Space between shelf cards, as the prototype's `.shelf`.
+const SHELF_GAP: Pixels = px(16.0);
+/// Room above a shelf for a card lifted under the pointer.
+const LIFT_ROOM: Pixels = px(6.0);
+
+/// How the days of "This week" are laid out across `width`: `(width of
+/// a day, whether the row scrolls)`. Seven columns when seven days
+/// of 160 px fit; else as many whole days as fit, and the row scrolls
+/// to the rest, so no day is cut at rest.
+#[must_use]
+pub fn week_columns(width: Pixels) -> (Pixels, bool) {
+    let grid = Grid::fit(width, DAY_MIN, DAY_GAP);
+    if grid.cols >= 7 {
+        (
+            Grid::fit(width, (width - DAY_GAP * 6.0) / 7.0, DAY_GAP).card,
+            false,
+        )
+    } else {
+        (grid.card, true)
+    }
+}
+
+/// A row that scrolls sideways only: the wheel still scrolls the page,
+/// a touchpad or Shift+wheel the row. Its padding keeps room for the
+/// focus ring (and `top` more above, for a lifted card) inside the row,
+/// which clips, while negative margins keep the cards in line with the
+/// section's title.
+fn side_row(
+    id: &'static str,
+    scroll: &SmoothScrollHandle,
+    top: Pixels,
+    gap: Pixels,
+) -> Stateful<Div> {
+    let ring = super::FOCUS_RING;
     div()
-        .text_size(px(21.0))
-        .font_weight(FontWeight::EXTRA_BOLD)
-        .text_color(theme.colors.text)
-        .child(text)
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .flex()
+        .gap(gap)
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
+        .track_scroll(scroll.handle())
+        .pt(top + ring)
+        .px(ring)
+        .pb(ring)
+        .mt(-top - ring)
+        .mx(-ring)
+        .mb(-ring)
 }
 
 impl HomeView {
-    fn banner(&self, slide: &Slide, cx: &mut Context<Self>) -> AnyElement {
-        let item = &slide.item;
-        let radius = Theme::get(cx).radii.xl;
+    /// A section's heading: the title, a muted line, and a link on the
+    /// right, as the prototype's `.sh`.
+    fn section_header(
+        title: SharedString,
+        subtitle: Option<SharedString>,
+        link: Option<(&'static str, SharedString, Route)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
         div()
-            .absolute()
-            .inset_0()
-            .child(cover::item_banner(item, &self.images, radius, cx))
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap(theme.spacing.md)
+            .child(super::section_title(title, cx))
+            .when_some(subtitle, |d, sub| {
+                d.child(
+                    div()
+                        .text_size(theme.text.caption)
+                        .text_color(c.text_muted)
+                        .child(sub),
+                )
+            })
+            .when_some(link, |d, (id, label, route)| {
+                d.child(
+                    super::focusable(
+                        div()
+                            .id(id)
+                            .debug_selector(move || id.to_owned())
+                            .ml_auto()
+                            .rounded(theme.radii.sm)
+                            .text_size(theme.text.caption)
+                            .text_color(c.accent)
+                            .hover(move |s| s.text_color(c.accent_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if route == Route::Discover {
+                                    // TODO: at integration with the Discover
+                                    // rework, map this to its trending sort.
+                                    Self::open_trending(cx);
+                                } else {
+                                    cx.emit(Navigate(route));
+                                }
+                            })),
+                        &theme,
+                    )
+                    .child(label),
+                )
+            })
             .into_any_element()
     }
 
+    fn banner(&self, slide: &Slide, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .inset_0()
+            .child(cover::item_banner(
+                &slide.item,
+                &self.images,
+                SPOT_RADIUS,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// The bar on the current thumbnail or dot that fills as the slide's
+    /// time runs.
+    fn progress_fill(&self, cx: &App) -> AnyElement {
+        let c = Theme::get(cx).colors;
+        let start = self.carousel.elapsed.as_secs_f32() / INTERVAL.as_secs_f32();
+        let left = INTERVAL.saturating_sub(self.carousel.elapsed);
+        let bar = div()
+            .h_full()
+            .rounded(px(2.0))
+            .bg(c.accent)
+            .w(relative(start.min(1.0)));
+        if self.carousel.since.is_some() {
+            bar.with_animation(
+                ("spot-progress", self.carousel.runs),
+                Animation::new(left),
+                move |d, t| d.w(relative(start + (1.0 - start) * t)),
+            )
+            .into_any_element()
+        } else {
+            bar.into_any_element()
+        }
+    }
+
+    /// A cover thumbnail of the row at the Spotlight's bottom right: a
+    /// portrait cover, faded until it is the current one, which rises
+    /// with an accent ring and its progress bar.
     fn thumbnail(&self, ix: usize, slide: &Slide, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let on = ix == self.carousel.index;
-        let art = cover::item_cover(&slide.item, &self.images, false, theme.radii.sm, cx);
-        let start = self.carousel.elapsed.as_secs_f32() / INTERVAL.as_secs_f32();
-        let left = INTERVAL.saturating_sub(self.carousel.elapsed);
-        let bar = on.then(|| {
-            let bar = div().h_full().bg(c.accent).w(relative(start.min(1.0)));
-            if self.carousel.since.is_some() {
-                bar.with_animation(
-                    ("spot-progress", self.carousel.runs),
-                    Animation::new(left),
-                    move |d, t| d.w(relative(start + (1.0 - start) * t)),
-                )
-                .into_any_element()
-            } else {
-                bar.into_any_element()
-            }
-        });
-        div()
-            .id(("spot-thumb", ix))
-            .debug_selector(move || format!("spot-thumb-{ix}"))
-            .flex()
-            .items_center()
-            .gap(theme.spacing.sm)
-            .p(px(5.0))
-            .rounded(theme.radii.md)
-            .when(on, |d| d.bg(c.overlay))
-            .hover(move |s| s.bg(c.overlay))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.go(ix, cx)))
-            .child(
+        let r = px(8.0);
+        let art = cover::item_cover(&slide.item, &self.images, false, r, cx);
+        let ring = vec![gpui::BoxShadow {
+            color: c.accent.into(),
+            offset: gpui::point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(2.0),
+            inset: false,
+        }];
+        let bar = on.then(|| self.progress_fill(cx));
+        super::focusable(
+            div()
+                .id(("spot-thumb", ix))
+                .debug_selector(move || format!("spot-thumb-{ix}"))
+                .relative()
+                .flex_none()
+                .w(px(64.0))
+                .h(px(96.0))
+                .rounded(r)
+                .bg(c.placeholder)
+                .opacity(if on { 1.0 } else { 0.55 })
+                .hover(|s| s.opacity(1.0))
+                .when(on, |d| d.top(px(-6.0)).shadow(ring))
+                .cursor_pointer()
+                .tooltip(super::activity::tooltip(slide.item.title.clone().into()))
+                .on_click(cx.listener(move |this, _, _, cx| this.go(ix, cx))),
+            &theme,
+        )
+        .child(art)
+        .when_some(bar, |d, bar| {
+            d.child(
                 div()
-                    .relative()
-                    .w(px(72.0))
-                    .h(px(42.0))
-                    .flex_none()
-                    .rounded(theme.radii.sm)
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(if on { c.accent } else { c.border_strong })
-                    .child(art)
-                    .when_some(bar, |d, bar| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(3.0))
-                                .bg(gpui::rgba(0x0000_0073))
-                                .child(bar),
-                        )
-                    }),
+                    .absolute()
+                    .left(px(4.0))
+                    .right(px(4.0))
+                    .bottom(px(4.0))
+                    .h(px(3.0))
+                    .rounded(px(2.0))
+                    .bg(gpui::rgba(0xffff_ff40))
+                    .child(bar),
             )
-            .child(
-                div()
-                    .w(px(130.0))
-                    .text_size(theme.text.small)
-                    .font_weight(if on {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if on { c.text } else { c.text_sub })
-                    .truncate()
-                    .child(slide.item.title.clone()),
-            )
-            .into_any_element()
+        })
+        .into_any_element()
+    }
+
+    /// A dot standing in for a thumbnail in a narrow Spotlight; the
+    /// current one is a short pill that fills as the slide's time runs.
+    fn dot(&self, ix: usize, slide: &Slide, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let on = ix == self.carousel.index;
+        let bar = on.then(|| self.progress_fill(cx));
+        super::focusable(
+            div()
+                .id(("spot-thumb", ix))
+                .debug_selector(move || format!("spot-thumb-{ix}"))
+                // A 24 px target around a small mark.
+                .h(px(24.0))
+                .px(px(3.0))
+                .flex()
+                .items_center()
+                .rounded(theme.radii.pill)
+                .cursor_pointer()
+                .tooltip(super::activity::tooltip(slide.item.title.clone().into()))
+                .on_click(cx.listener(move |this, _, _, cx| this.go(ix, cx)))
+                .child(
+                    div()
+                        .h(px(6.0))
+                        .w(px(if on { 24.0 } else { 6.0 }))
+                        .rounded(theme.radii.pill)
+                        .bg(gpui::rgba(if on { 0xffff_ff40 } else { 0xffff_ff8c }))
+                        .children(bar),
+                ),
+            &theme,
+        )
+        .into_any_element()
     }
 
     #[allow(clippy::too_many_lines)] // The carousel's layout tree, top to bottom.
-    fn spotlight(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn spotlight(
+        &self,
+        width: Pixels,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let slide = self.slides.get(self.carousel.index)?.clone();
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
+        let narrow = width < SPOT_NARROW;
         let current = self.banner(&slide, cx);
         let current = match self.carousel.previous {
             Some(_) => div()
@@ -575,135 +891,252 @@ impl HomeView {
             .previous
             .and_then(|p| self.slides.get(p).cloned())
             .map(|p| self.banner(&p, cx));
-        let thumbs: Vec<_> = self
-            .slides
-            .clone()
+        let slides = self.slides.clone();
+        let thumbs = width >= THUMBS_FROM;
+        let picker: Vec<_> = slides
             .iter()
             .enumerate()
-            .map(|(ix, s)| self.thumbnail(ix, s, cx))
+            .map(|(ix, s)| {
+                if thumbs {
+                    self.thumbnail(ix, s, cx)
+                } else {
+                    self.dot(ix, s, cx)
+                }
+            })
             .collect();
+        // Room the picker takes at the bottom right, kept clear of the text.
+        #[allow(clippy::cast_precision_loss)] // A handful of slides.
+        let n = slides.len() as f32;
+        let picker_w = if slides.len() < 2 {
+            px(0.0)
+        } else if thumbs {
+            px(64.0) * n + px(10.0) * (n - 1.0) + px(24.0)
+        } else {
+            px(12.0) * n + px(18.0) + px(24.0)
+        };
         let item = slide.item.clone();
         let details = Route::Work(item.key);
         let play = home::play_target(&item);
+        let body_w = (width - picker_w - px(16.0)).min(px(560.0 + 72.0));
+        let shades: Vec<AnyElement> = if narrow {
+            vec![
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(SPOT_RADIUS)
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(shade(0.96), 0.0),
+                        linear_color_stop(shade(0.6), 1.0),
+                    ))
+                    .into_any_element(),
+            ]
+        } else {
+            // The prototype's two layers, a 90° fade to clear at 75% and a
+            // bottom fade, as three two-stop gradients.
+            vec![
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(relative(0.4))
+                    .rounded_l(SPOT_RADIUS)
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(shade(0.96), 0.0),
+                        linear_color_stop(shade(0.75), 1.0),
+                    ))
+                    .into_any_element(),
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(0.4))
+                    .w(relative(0.35))
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(shade(0.75), 0.0),
+                        linear_color_stop(shade(0.0), 1.0),
+                    ))
+                    .into_any_element(),
+            ]
+        };
+        let bottom = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(relative(0.4))
+            .rounded_b(SPOT_RADIUS)
+            .bg(linear_gradient(
+                0.0,
+                linear_color_stop(shade(0.8), 0.0),
+                linear_color_stop(shade(0.0), 1.0),
+            ));
+        let kind = item.tab;
+        let primary = play.map(|route| {
+            action_button(
+                "spot-play",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.sm)
+                    .child(icon(Icon::Play, 16.0, c.on_accent))
+                    .child(cx.t(if kind == MediaKind::Manga {
+                        "spotlight-continue-reading"
+                    } else {
+                        "spotlight-play"
+                    })),
+                ButtonKind::Primary,
+                cx,
+            )
+            .debug_selector(|| "spot-play".into())
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
+        });
+        // On art, a button needs its own ground: the prototype's dark
+        // glass under the outline, so it reads on any banner.
+        let details = action_button(
+            "spot-details",
+            cx.t("spotlight-details"),
+            ButtonKind::Secondary,
+            cx,
+        )
+        .debug_selector(|| "spot-details".into())
+        .bg(gpui::rgba(0x0d0e_1080))
+        .border_color(gpui::rgba(0xffff_ff24))
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(details))));
         Some(
             div()
                 .id("spotlight")
                 .debug_selector(|| "spotlight".into())
                 .relative()
-                .h(px(SPOTLIGHT_H))
+                .w_full()
+                .h(height)
                 .flex_none()
-                .rounded(theme.radii.xl)
-                .overflow_hidden()
+                .rounded(SPOT_RADIUS)
                 .bg(c.surface)
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.set_hovered(*hovered, cx);
                 }))
                 .children(previous)
                 .child(current)
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    90.0,
-                    linear_color_stop(gpui::rgba(0x1113_16f2), 0.0),
-                    linear_color_stop(gpui::rgba(0x1113_1600), 1.0),
-                )))
+                .children(shades)
+                .child(bottom)
                 .child(
                     div()
+                        .debug_selector(|| "spot-body".into())
                         .absolute()
-                        .inset_0()
+                        .left_0()
+                        .bottom_0()
+                        .w(body_w.max(px(0.0)))
+                        .p(if narrow { px(24.0) } else { px(36.0) })
                         .flex()
+                        .flex_col()
+                        .gap(theme.spacing.md)
+                        .child(div().flex().child(kind_badge(item.tab, cx)))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .p(px(34.0))
-                                .flex()
-                                .flex_col()
-                                .justify_end()
-                                .gap(theme.spacing.md)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(theme.spacing.sm)
-                                        .items_center()
-                                        .child(kind_badge(item.tab, cx))
-                                        .child(
-                                            div()
-                                                .id("spot-chip")
-                                                .debug_selector(|| "spot-chip".into())
-                                                .px(theme.spacing.md)
-                                                .py(px(4.0))
-                                                .rounded(theme.radii.pill)
-                                                .bg(c.overlay)
-                                                .text_size(theme.text.small)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if slide.chip.is_news() {
-                                                    c.accent_hover
-                                                } else {
-                                                    c.text_sub
-                                                })
-                                                .child(chip_text(slide.chip, item.tab, cx)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .max_w(px(560.0))
-                                        .text_size(theme.text.display)
-                                        .font_weight(FontWeight::EXTRA_BOLD)
-                                        .line_clamp(2)
-                                        .child(item.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(theme.spacing.sm)
-                                        .when_some(play, |d, route| {
-                                            d.child(primary_button(
-                                                "spot-play",
-                                                cx.t("spotlight-continue"),
-                                                cx,
-                                                cx.listener(move |_, _, _, cx| {
-                                                    cx.emit(Navigate(route));
-                                                }),
-                                            ))
-                                        })
-                                        .child(ghost_button(
-                                            "spot-details",
-                                            cx.t("spotlight-details"),
-                                            cx,
-                                            cx.listener(move |_, _, _, cx| {
-                                                cx.emit(Navigate(details));
-                                            }),
-                                        )),
-                                ),
+                                .font_family(theme.display_family.clone())
+                                .text_size(if narrow { px(34.0) } else { theme.text.hero })
+                                .font_weight(theme.weights.heavy)
+                                .line_height(relative(theme.line.hero))
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .child(item.title.clone()),
                         )
-                        .when(self.slides.len() > 1, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .p(theme.spacing.lg)
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .gap(px(2.0))
-                                    .children(thumbs),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .id("spot-chip")
+                                .debug_selector(|| "spot-chip".into())
+                                .text_size(theme.text.base)
+                                .line_height(relative(theme.line.base))
+                                .text_color(if slide.chip.is_news() {
+                                    c.accent_hover
+                                } else {
+                                    gpui::rgb(0x00d8_dadc)
+                                })
+                                .truncate()
+                                .child(chip_text(slide.chip, item.tab, cx)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(theme.spacing.sm)
+                                .children(primary)
+                                .child(details),
+                        ),
                 )
+                .when(slides.len() > 1, |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "spot-picker".into())
+                            .absolute()
+                            .right(px(24.0))
+                            .bottom(px(24.0))
+                            .flex()
+                            .items_end()
+                            .gap(if thumbs { px(10.0) } else { px(0.0) })
+                            .children(picker),
+                    )
+                })
                 .into_any_element(),
         )
     }
 
-    fn this_week(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// A placeholder row of a day while the airing times load.
+    fn week_skeleton(d: usize, cx: &App) -> AnyElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let bar = |w: f32| {
+            div()
+                .h(px(10.0))
+                .w(relative(w))
+                .rounded(px(3.0))
+                .bg(c.border_strong)
+        };
+        div()
+            .debug_selector(move || format!("week-skeleton-{d}"))
+            .flex()
+            .gap(px(8.0))
+            .items_center()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(30.0))
+                    .h(px(45.0))
+                    .rounded(px(4.0))
+                    .bg(c.border_strong),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(bar(0.9))
+                    .child(bar(0.55)),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)] // The section's layout tree, top to bottom.
+    fn this_week(&self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let cards: Vec<_> = self
-            .days
+        let (day_w, scrolls) = week_columns(width);
+        let loading = self.week_status == AiringStatus::Loading;
+        let days = self.days.clone();
+        let cards: Vec<_> = days
             .iter()
             .enumerate()
             .map(|(d, day)| {
-                let label: SharedString = if d == 0 {
+                let today = d == 0;
+                let label: SharedString = if today {
                     cx.t("home-today")
                 } else {
-                    format!("{} {}", weekday(day.date.weekday(), cx), day.date.day()).into()
+                    weekday(day.date.weekday(), cx)
                 };
                 let rows: Vec<_> = day
                     .episodes
@@ -714,105 +1147,173 @@ impl HomeView {
                         let mut args = FluentArgs::new();
                         args.set("episode", ep.episode);
                         args.set("time", clock(ep.at));
-                        div()
-                            .id(("week-episode", d * 100 + n))
-                            .debug_selector(move || format!("week-episode-{d}-{n}"))
-                            .p(theme.spacing.sm)
-                            .rounded(theme.radii.sm)
-                            .bg(c.surface_raised)
-                            .hover(move |s| s.bg(c.surface_raised))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
-                            .child(
-                                div()
-                                    .text_size(theme.text.small)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(ep.item.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.text.small)
-                                    .text_color(c.text_muted)
-                                    .child(cx.t_args("home-week-episode", &args)),
-                            )
-                            .into_any_element()
+                        let art = cover::item_cover(&ep.item, &self.images, false, px(4.0), cx);
+                        let hover = if today {
+                            c.border_strong
+                        } else {
+                            c.surface_raised
+                        };
+                        super::focusable(
+                            div()
+                                .id(("week-episode", d * 100 + n))
+                                .debug_selector(move || format!("week-episode-{d}-{n}"))
+                                .flex()
+                                .gap(px(8.0))
+                                .items_center()
+                                .p(px(4.0))
+                                .mx(px(-4.0))
+                                .rounded(px(6.0))
+                                .hover(move |s| s.bg(hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(Navigate(route));
+                                })),
+                            &theme,
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(30.0))
+                                .h(px(45.0))
+                                .rounded(px(4.0))
+                                .bg(c.placeholder)
+                                .child(art),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(theme.text.small)
+                                        .font_weight(theme.weights.bold)
+                                        .line_height(relative(1.25))
+                                        .line_clamp(2)
+                                        .text_ellipsis()
+                                        .child(ep.item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.text.micro)
+                                        .line_height(relative(theme.line.control))
+                                        .text_color(c.text_muted)
+                                        .truncate()
+                                        .child(cx.t_args("home-week-episode", &args)),
+                                ),
+                        )
+                        .into_any_element()
                     })
                     .collect();
                 let empty = rows.is_empty();
+                let head = if today { c.accent } else { c.text_muted };
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(120.0))
-                    .p(theme.spacing.md)
+                    .debug_selector(move || format!("week-day-{d}"))
+                    .w(day_w)
+                    .flex_none()
+                    .min_h(px(150.0))
+                    .p(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(theme.spacing.sm)
-                    .rounded(theme.radii.lg)
-                    .border_1()
-                    .border_color(if d == 0 { c.accent } else { c.border })
-                    .bg(c.surface)
+                    .gap(px(8.0))
+                    .rounded(theme.radii.card)
+                    .bg(if today { c.surface_raised } else { c.surface })
+                    .when(today, |d| d.border_1().border_color(c.accent))
                     .child(
                         div()
+                            .flex()
+                            .justify_between()
                             .text_size(theme.text.small)
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if d == 0 { c.accent } else { c.text_sub })
-                            .child(label),
+                            .font_weight(theme.weights.bold)
+                            .line_height(relative(theme.line.control))
+                            .text_color(head)
+                            .child(label)
+                            .child(day.date.day().to_string()),
                     )
                     .children(rows)
-                    .when(empty, |d| d.child(muted(cx.t("home-week-nothing"), cx)))
+                    .when(empty && loading, |el| el.child(Self::week_skeleton(d, cx)))
+                    .when(empty && !loading, |el| {
+                        el.child(
+                            div()
+                                .text_size(theme.text.small)
+                                .text_color(c.text_muted)
+                                .child(cx.t("home-week-nothing")),
+                        )
+                    })
                     .into_any_element()
             })
             .collect();
+        let body = if self.week_status == AiringStatus::Failed {
+            div()
+                .debug_selector(|| "home-week-failed".into())
+                .child(muted(cx.t("home-week-failed"), cx))
+                .into_any_element()
+        } else if scrolls {
+            smooth_scroll(
+                &self.week_scroll,
+                side_row("home-week-row", &self.week_scroll, px(0.0), DAY_GAP).children(cards),
+            )
+            .into_any_element()
+        } else {
+            div()
+                .debug_selector(|| "home-week-row".into())
+                .flex()
+                .gap(DAY_GAP)
+                .children(cards)
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_col()
-            .gap(theme.spacing.lg)
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .justify_between()
-                    .child(section_title(cx.t("home-week"), cx))
-                    .child(
-                        div()
-                            .id("home-week-open")
-                            .debug_selector(|| "home-week-open".into())
-                            .text_size(theme.text.body)
-                            .text_color(c.accent)
-                            .hover(move |s| s.text_color(c.accent_hover))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(Navigate(Route::Schedule));
-                            }))
-                            .child(cx.t("home-week-open")),
-                    ),
-            )
-            .child(div().flex().gap(theme.spacing.md).children(cards))
+            .gap(px(14.0))
+            .child(Self::section_header(
+                cx.t("home-week"),
+                Some(cx.t("home-week-sub")),
+                Some(("home-week-open", cx.t("home-week-open"), Route::Schedule)),
+                cx,
+            ))
+            .child(body)
             .into_any_element()
     }
 
-    fn recently_added(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn recently_added(
+        &mut self,
+        width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if self.recent.is_empty() {
             return None;
         }
         let theme = Theme::get(cx).clone();
-        let width = theme.layout.card_min;
-        let cards: Vec<_> = self
-            .recent
-            .clone()
+        // As many whole cards as fit; the rest are a scroll away.
+        let card_w = Grid::fit(width, theme.layout.card_min, SHELF_GAP).card;
+        // Focus that came to a card out of view (by Tab) brings it in.
+        let focused = self.recent_focus.focused(window);
+        if let Some(ix) = focused
+            && focused != self.recent_shown
+        {
+            self.recent_scroll.handle().scroll_to_item(ix);
+        }
+        self.recent_shown = focused;
+        let recent = self.recent.clone();
+        let cards: Vec<_> = recent
             .iter()
             .enumerate()
             .map(|(ix, item)| {
                 let route = home::open_target(item);
                 let art = cover::item_cover(item, &self.images, true, theme.radii.md, cx);
+                let focus = self.recent_focus.handle(ix, cx);
                 cover::CoverCard::new(
                     ("recent", ix),
                     format!("recent-{ix}"),
-                    width,
+                    card_w,
                     art,
                     item.title.clone().into(),
                 )
+                .focus(focus)
                 .render(cx)
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
                 .into_any_element()
@@ -822,26 +1323,156 @@ impl HomeView {
             div()
                 .flex()
                 .flex_col()
-                .gap(theme.spacing.lg - px(6.0))
-                .child(section_title(cx.t("home-recent"), cx))
+                .gap(px(14.0))
+                .child(Self::section_header(
+                    cx.t("home-recent"),
+                    Some(cx.t("home-recent-sub")),
+                    Some(("home-recent-open", cx.t("home-recent-open"), Route::Library)),
+                    cx,
+                ))
+                .child(smooth_scroll(
+                    &self.recent_scroll,
+                    side_row("home-recent-row", &self.recent_scroll, LIFT_ROOM, SHELF_GAP)
+                        .children(cards),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// "Trending now": one row of the tracker's trending works, as many
+    /// whole cards as fit. Hidden when there is no tracker, or the read
+    /// failed or found nothing: Home says nothing about a list it cannot
+    /// show.
+    fn trending(&self, width: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::get(cx).clone();
+        let grid = Grid::covers(width, theme.layout.card_min, &theme);
+        let cards: Vec<AnyElement> = match self.trending.read(cx).state(cx) {
+            TrendingState::Loading => (0..grid.cols)
+                .map(|ix| Self::trending_skeleton(ix, grid.card, cx))
+                .collect(),
+            TrendingState::Ready => {
+                let mut shown = self.trending_cards(cx);
+                shown.truncate(grid.cols);
+                shown
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, card)| self.trending_card(ix, card, grid.card, cx))
+                    .collect()
+            }
+            TrendingState::Unavailable | TrendingState::Empty | TrendingState::Failed => {
+                return None;
+            }
+        };
+        if cards.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(Self::section_header(
+                    cx.t("home-trending"),
+                    None,
+                    Some((
+                        "home-trending-open",
+                        cx.t("home-trending-open"),
+                        Route::Discover,
+                    )),
+                    cx,
+                ))
                 .child(
                     div()
-                        .debug_selector(|| "home-recent-row".into())
+                        .debug_selector(|| "home-trending-row".into())
                         .flex()
-                        .gap(theme.layout.grid_gap_x)
-                        // Room for a card lifted under the pointer, and
-                        // for the focus ring around the cards, which
-                        // stay in line with the title.
-                        .pt(px(6.0))
-                        .px(super::FOCUS_RING)
-                        .pb(super::FOCUS_RING)
-                        .mx(-super::FOCUS_RING)
-                        .mb(-super::FOCUS_RING)
-                        .overflow_hidden()
+                        .gap(grid.gap)
+                        .pt(LIFT_ROOM)
+                        .mt(-LIFT_ROOM)
                         .children(cards),
                 )
                 .into_any_element(),
         )
+    }
+
+    fn trending_card(
+        &self,
+        ix: usize,
+        card: &MediaCard,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let radius = Theme::get(cx).radii.md;
+        let (route, status) = discover::target(&self.index, card);
+        let title = card.media.title.preferred().unwrap_or("?").to_owned();
+        let url = discover::cover_of(&self.index, card);
+        let source = url
+            .as_ref()
+            .map_or(cover::Art::Generated, cover::Art::Remote);
+        let art = cover::art(&title, source, &self.images, true, radius, cx);
+        let tab = match card.media.kind {
+            tracker::MediaKind::Anime => MediaKind::Anime,
+            tracker::MediaKind::Manga => MediaKind::Manga,
+        };
+        cover::CoverCard::new(
+            ("trending", ix),
+            format!("trending-{ix}"),
+            width,
+            art,
+            title.into(),
+        )
+        .meta(trending_meta(card, cx))
+        .status(status, tab)
+        .render(cx)
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
+        .into_any_element()
+    }
+
+    fn trending_skeleton(ix: usize, width: Pixels, cx: &App) -> AnyElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let bar = |w: f32| {
+            div()
+                .h(px(12.0))
+                .w(relative(w))
+                .rounded(theme.radii.sm)
+                .bg(c.surface)
+        };
+        div()
+            .debug_selector(move || format!("trending-skeleton-{ix}"))
+            .w(width)
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.sm)
+            .child(
+                div()
+                    .w(width)
+                    .h(width * 1.5)
+                    .rounded(theme.radii.md)
+                    .bg(c.surface),
+            )
+            .child(bar(0.8))
+            .child(bar(0.5))
+            .into_any_element()
+    }
+
+    /// What Home shows with nothing in the folders or the lists.
+    fn empty_state(cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        div()
+            .debug_selector(|| "home-empty".into())
+            .min_h(px(220.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(theme.spacing.sm)
+            .rounded(SPOT_RADIUS)
+            .bg(theme.colors.surface_low)
+            .p(theme.spacing.xl)
+            .child(super::section_title(cx.t("home-empty-title"), cx))
+            .child(muted(cx.t("home-empty"), cx))
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_lines)] // The dialog's layout tree, top to bottom.
@@ -926,7 +1557,8 @@ impl HomeView {
             .child(
                 div()
                     .id("home-customize-dialog")
-                    .w(px(460.0))
+                    .w(px(420.0))
+                    .max_w(relative(0.92))
                     .p(theme.spacing.xl)
                     .flex()
                     .flex_col()
@@ -963,22 +1595,74 @@ impl HomeView {
 
 impl Render for HomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Laid out in the width the screen really has: the window less the
+        // sidebar and any docked reader.
+        let view = cx.entity();
+        div()
+            .relative()
+            .size_full()
+            .child(
+                layout::measured(move |size, window, cx| {
+                    view.update(cx, |this, cx| this.page(size.width, window, cx))
+                })
+                .size_full(),
+            )
+            .when(self.customizing, |d| d.child(Self::customize_dialog(cx)))
+    }
+}
+
+impl HomeView {
+    fn page(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
+        let cb = ContentBox::in_window(area, window, &theme);
+        let width = cb.width;
+        let spot_h = spotlight_height(window.viewport_size().height);
         let layout = Prefs::settings(cx).home.layout();
         let mut sections: Vec<AnyElement> = Vec::new();
+        let empty = self.slides.is_empty() && self.recent.is_empty();
+        if empty {
+            sections.push(Self::empty_state(cx));
+        }
         for (section, shown) in layout {
             if !shown {
                 continue;
             }
             let element = match section {
-                HomeSection::Spotlight => self.spotlight(cx),
-                HomeSection::ThisWeek => Some(self.this_week(cx)),
-                HomeSection::RecentlyAdded => self.recently_added(cx),
+                HomeSection::Spotlight => self.spotlight(width, spot_h, cx),
+                HomeSection::ThisWeek => Some(self.this_week(width, cx)),
+                HomeSection::RecentlyAdded => self.recently_added(width, window, cx),
+                HomeSection::Trending => self.trending(width, cx),
             };
             sections.extend(element);
         }
-        let empty = self.slides.is_empty() && self.recent.is_empty();
+        let customize = super::focusable(
+            div()
+                .id("home-customize")
+                .debug_selector(|| "home-customize".into())
+                .h(px(40.0))
+                .px(theme.spacing.md)
+                .flex()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .rounded(theme.radii.chip)
+                .text_size(theme.text.caption)
+                .text_color(c.text_muted)
+                .hover(move |s| s.text_color(c.text).bg(c.surface))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.set_customizing(true, cx))),
+            &theme,
+        )
+        .child(icon(Icon::Settings, 16.0, c.text_muted))
+        .child(cx.t("home-customize"));
+        let column = div()
+            .debug_selector(|| "home-column".into())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(theme.layout.section_gap)
+            .children(sections)
+            .child(div().pt(px(6.0)).flex().justify_center().child(customize));
         let content = div()
             .id("home")
             .size_full()
@@ -986,32 +1670,10 @@ impl Render for HomeView {
             .track_scroll(self.scroll.handle())
             .flex()
             .flex_col()
-            .gap(px(36.0))
-            .px(theme.spacing.xl + px(16.0))
-            .pt(px(26.0))
-            .pb(px(40.0))
-            .when(empty, |d| d.child(muted(cx.t("home-empty"), cx)))
-            .children(sections)
-            .child(
-                div().flex().justify_center().child(
-                    div()
-                        .id("home-customize")
-                        .debug_selector(|| "home-customize".into())
-                        .px(theme.spacing.md)
-                        .py(theme.spacing.xs)
-                        .text_size(theme.text.small)
-                        .text_color(c.text_muted)
-                        .hover(move |s| s.text_color(c.text))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.set_customizing(true, cx)))
-                        .child(cx.t("home-customize")),
-                ),
-            );
-        div()
-            .relative()
-            .size_full()
-            .child(smooth_scroll(&self.scroll, content))
-            .when(self.customizing, |d| d.child(Self::customize_dialog(cx)))
+            .pt(theme.layout.page_top)
+            .pb(theme.layout.page_bottom)
+            .child(page_row(cb, column));
+        smooth_scroll(&self.scroll, content).into_any_element()
     }
 }
 
@@ -1174,7 +1836,8 @@ mod tests {
             [
                 (HomeSection::ThisWeek, true),
                 (HomeSection::Spotlight, false),
-                (HomeSection::RecentlyAdded, true)
+                (HomeSection::RecentlyAdded, true),
+                (HomeSection::Trending, true)
             ]
         );
         let done = cx.debug_bounds("home-customize-done").unwrap();
@@ -1414,5 +2077,582 @@ mod tests {
         view.update(cx, |v, cx| v.set_visible(false, cx));
         view.update(cx, |v, cx| v.set_visible(true, cx));
         assert_eq!(rebuilds(cx), before + 1, "nothing changed: not built");
+    }
+
+    fn sel(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    /// Home over `services` in a window `w` x `h`, drawn.
+    fn sized(
+        services: Entity<Services>,
+        w: f32,
+        h: f32,
+        cx: &mut TestAppContext,
+    ) -> (Entity<HomeView>, &mut VisualTestContext) {
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| HomeView::new(services, images, window, cx));
+        cx.simulate_resize(gpui::size(px(w), px(h)));
+        // Seen, as the app says once nothing covers Home.
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn with_remote(n: u64, cx: &mut TestAppContext) -> Entity<Services> {
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(n))), cx));
+        services
+    }
+
+    #[test]
+    fn home_asks_again_when_the_airing_cache_does() {
+        assert_eq!(
+            AIRING_RETRY,
+            crate::services::airing::CacheTimes::default().retry_after
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_trending_read_is_tried_again_after_the_back_off(cx: &mut TestAppContext) {
+        let (services, fake) = trending_fixture(&[(1, false)], false, cx);
+        // Both reads fail: anime and manga.
+        fake.fail_next(tracker::Error::Transport("offline".into()));
+        fake.fail_next(tracker::Error::Transport("offline".into()));
+        let (view, cx) = sized(services, 1600.0, 900.0, cx);
+        assert_eq!(fake.count("browse"), 2);
+        assert!(cx.debug_bounds("home-trending-open").is_none(), "hidden");
+        let show_again = |cx: &mut VisualTestContext| {
+            view.update(cx, |v, cx| v.set_visible(false, cx));
+            view.update(cx, |v, cx| v.set_visible(true, cx));
+            cx.run_until_parked();
+        };
+        show_again(cx);
+        assert_eq!(fake.count("browse"), 2, "too soon");
+        wait(cx, crate::services::trending::RETRY);
+        show_again(cx);
+        assert_eq!(fake.count("browse"), 4, "both read again");
+        assert!(cx.debug_bounds("trending-0").is_some());
+    }
+
+    #[test]
+    fn the_spotlight_grows_with_the_window_within_its_bounds() {
+        assert_eq!(spotlight_height(px(600.0)), px(380.0));
+        assert!((spotlight_height(px(800.0)) - px(464.0)).abs() < px(0.01));
+        assert_eq!(spotlight_height(px(1440.0)), px(580.0));
+    }
+
+    #[test]
+    fn the_week_has_seven_columns_only_when_they_fit() {
+        let (day, scrolls) = week_columns(px(1500.0));
+        assert!(!scrolls);
+        assert!((day * 7.0 + DAY_GAP * 6.0 - px(1500.0)).abs() < px(0.01));
+        for w in [400.0, 595.0, 971.0, 1100.0] {
+            let (day, scrolls) = week_columns(px(w));
+            assert!(scrolls, "{w}");
+            assert!(day >= DAY_MIN, "{w}: {day:?}");
+            // Whole days only: n of them fill the width exactly.
+            let n = ((px(w) + DAY_GAP) / (day + DAY_GAP)).round();
+            assert!(
+                (day * n + DAY_GAP * (n - 1.0) - px(w)).abs() < px(0.01),
+                "{w}"
+            );
+        }
+    }
+
+    /// The page at 2560 x 1440: every section in the centred 1500 px box.
+    #[gpui::test]
+    fn on_a_wide_window_everything_sits_in_the_centred_box(cx: &mut TestAppContext) {
+        let works: Vec<(u64, bool)> = (100..130).map(|id| (id, false)).collect();
+        let (services, _) = trending_fixture(&works, false, cx);
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(6))), cx));
+        let (view, cx) = sized(services, 2560.0, 1440.0, cx);
+        view.update(cx, |v, cx| {
+            v.recent = v.slides.iter().map(|s| s.item.clone()).collect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let column = cx.debug_bounds("home-column").expect("the column is drawn");
+        assert!(
+            (column.size.width - px(1500.0)).abs() < px(0.5),
+            "{column:?}"
+        );
+        let (l, r) = (column.left(), px(2560.0) - column.right());
+        assert!((l - r).abs() <= px(1.0), "symmetric margins: {l:?} {r:?}");
+        for part in [
+            "spotlight",
+            "home-week-row",
+            "home-recent-row",
+            "home-trending-row",
+            "home-customize",
+        ] {
+            let b = cx
+                .debug_bounds(part)
+                .unwrap_or_else(|| panic!("{part} is drawn"));
+            assert!(
+                b.left() >= column.left() - crate::ui::FOCUS_RING
+                    && b.right() <= column.right() + crate::ui::FOCUS_RING,
+                "{part}: {b:?} {column:?}"
+            );
+        }
+        // The trending row fills the box from edge to edge, no further.
+        let row = cx.debug_bounds("home-trending-row").unwrap();
+        assert!((row.left() - column.left()).abs() < px(1.0), "{row:?}");
+        assert!((row.right() - column.right()).abs() < px(1.0), "{row:?}");
+        let spot = cx.debug_bounds("spotlight").unwrap();
+        assert!((spot.size.height - px(580.0)).abs() < px(0.5), "{spot:?}");
+        assert!((spot.size.width - px(1500.0)).abs() < px(0.5), "{spot:?}");
+        // Seven days across, none scrolled away.
+        let last = cx.debug_bounds("week-day-6").expect("seven days");
+        assert!(last.right() <= column.right() + px(0.5), "{last:?}");
+        // Covers in a row at the bottom right, clear of the text.
+        let picker = cx.debug_bounds("spot-picker").expect("the thumbnails");
+        let thumb = cx.debug_bounds("spot-thumb-1").unwrap();
+        assert_eq!(thumb.size.width, px(64.0));
+        assert_eq!(thumb.size.height, px(96.0));
+        assert!((spot.right() - picker.right() - px(24.0)).abs() < px(0.5));
+        let body = cx.debug_bounds("spot-body").unwrap();
+        assert!(body.right() <= picker.left(), "{body:?} {picker:?}");
+        // The customize link is centred under the sections.
+        let link = cx.debug_bounds("home-customize").unwrap();
+        assert!((link.center().x - column.center().x).abs() <= px(1.0));
+    }
+
+    /// The page at the minimum window: nothing runs past the right edge.
+    #[gpui::test]
+    fn at_the_minimum_window_nothing_overflows(cx: &mut TestAppContext) {
+        let services = with_remote(6, cx);
+        let (view, cx) = sized(services, 880.0, 600.0, cx);
+        view.update(cx, |v, cx| {
+            v.recent = v.slides.iter().map(|s| s.item.clone()).collect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let column = cx.debug_bounds("home-column").unwrap();
+        assert!(column.right() <= px(880.0), "{column:?}");
+        let (l, r) = (column.left(), px(880.0) - column.right());
+        assert!((l - r).abs() <= px(1.0), "{l:?} {r:?}");
+        for part in [
+            "spotlight",
+            "spot-body",
+            "spot-picker",
+            "home-week-row",
+            "home-recent-row",
+            "home-week-open",
+        ] {
+            let b = cx
+                .debug_bounds(part)
+                .unwrap_or_else(|| panic!("{part} is drawn"));
+            assert!(
+                b.right() <= column.right() + crate::ui::FOCUS_RING,
+                "{part}: {b:?} {column:?}"
+            );
+        }
+        let spot = cx.debug_bounds("spotlight").unwrap();
+        assert!((spot.size.height - px(380.0)).abs() < px(0.5), "{spot:?}");
+        // Dots stand in for the covers, still one per slide.
+        let dot = cx.debug_bounds("spot-thumb-5").expect("a dot per slide");
+        assert!(dot.size.width < px(64.0));
+        // The days that show are whole; the rest are a scroll away.
+        let row = cx.debug_bounds("home-week-row").unwrap();
+        for d in 0..7 {
+            let day = cx.debug_bounds(sel(format!("week-day-{d}"))).unwrap();
+            assert!(
+                day.right() <= row.right() + px(0.5) || day.left() >= row.right() - px(0.5),
+                "day {d} is cut: {day:?} {row:?}"
+            );
+        }
+        // So are the shelf's cards.
+        for ix in 0..6 {
+            let card = cx.debug_bounds(sel(format!("recent-{ix}"))).unwrap();
+            assert!(
+                card.right() <= row.right() + px(0.5) || card.left() >= row.right() - px(0.5),
+                "card {ix} is cut: {card:?}"
+            );
+        }
+    }
+
+    /// A catalogue whose reads wait until the test runs them.
+    fn held_catalog(
+        fake: &Arc<crate::services::fake_catalog::CatalogFake>,
+    ) -> (
+        Arc<crate::services::catalog::Catalog>,
+        Arc<std::sync::Mutex<Vec<crate::services::catalog::Job>>>,
+    ) {
+        let jobs: Arc<std::sync::Mutex<Vec<crate::services::catalog::Job>>> = Arc::default();
+        let held = jobs.clone();
+        let runner: crate::services::catalog::Runner =
+            Arc::new(move |job| held.lock().unwrap().push(job));
+        let catalog = Arc::new(crate::services::catalog::Catalog::new(
+            fake.clone(),
+            crate::services::session::SharedSession::default(),
+            runner,
+            Arc::new(|| {}),
+        ));
+        (catalog, jobs)
+    }
+
+    #[gpui::test]
+    fn the_week_shows_a_skeleton_until_the_airing_times_answer(cx: &mut TestAppContext) {
+        use crate::services::{airing::CatalogAiring, fake_catalog, search::NoSearch};
+        init(cx);
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Show 1", false);
+        let soon = SystemTime::now() + Duration::from_secs(3600);
+        let at = soon
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        fake.put_airing(1, 13, at);
+        let (catalog, jobs) = held_catalog(&fake);
+        cx.update(|cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(CatalogAiring(catalog)),
+                search: Arc::new(NoSearch),
+            });
+        });
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(1))), cx));
+        let (view, cx) = sized(services.clone(), 1600.0, 900.0, cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.week_status),
+            AiringStatus::Loading
+        );
+        assert!(cx.debug_bounds("week-skeleton-0").is_some(), "loading");
+        assert!(
+            cx.debug_bounds("week-episode-0-0").is_none()
+                && cx.debug_bounds("week-episode-1-0").is_none()
+        );
+        // The read ends: the services say so and the week fills in.
+        for job in std::mem::take(&mut *jobs.lock().unwrap()) {
+            job();
+        }
+        services.update(cx, |s, cx| s.apply(Event::Upstream, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.week_status),
+            AiringStatus::Ready
+        );
+        assert!(cx.debug_bounds("week-skeleton-0").is_none());
+        let drawn = (0..7).any(|d| {
+            cx.debug_bounds(sel(format!("week-episode-{d}-0")))
+                .is_some()
+        });
+        assert!(drawn, "the episode is on its day");
+    }
+
+    #[gpui::test]
+    fn a_failed_airing_read_says_so_instead_of_nothing_airs(cx: &mut TestAppContext) {
+        use crate::services::{
+            airing::CatalogAiring, catalog::tests::catalog, fake_catalog, search::NoSearch,
+        };
+        init(cx);
+        let fake = fake_catalog::shared();
+        fake.fail_next(tracker::Error::Decode("bad".into()));
+        cx.update(|cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(CatalogAiring(catalog(&fake, None))),
+                search: Arc::new(NoSearch),
+            });
+        });
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(1))), cx));
+        let (view, cx) = sized(services.clone(), 1600.0, 900.0, cx);
+        services.update(cx, |s, cx| s.apply(Event::Upstream, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.week_status),
+            AiringStatus::Failed
+        );
+        assert!(cx.debug_bounds("home-week-failed").is_some());
+        assert!(cx.debug_bounds("week-day-0").is_none());
+        // It is read again after the back-off, not at midnight.
+        let before = view.read_with(cx, |v, _| v.rebuilds());
+        wait(cx, AIRING_RETRY.saturating_sub(Duration::from_secs(1)));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.rebuilds()),
+            before,
+            "not before"
+        );
+        wait(cx, Duration::from_secs(2));
+        assert_eq!(view.read_with(cx, |v, _| v.rebuilds()), before + 1);
+    }
+
+    #[gpui::test]
+    fn week_entries_show_the_work_cover(cx: &mut TestAppContext) {
+        use crate::{
+            services::home::{Airing, FixedAiring},
+            services::search::NoSearch,
+            ui::cover::testing::{Recorder, url, with_art},
+        };
+        let recorder = Recorder::install(cx);
+        init(cx);
+        cx.update(|cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(FixedAiring(vec![Airing {
+                    work: tracker::sync::WorkKey {
+                        kind: RKind::Anime,
+                        id: tracker::RemoteId(1),
+                    },
+                    episode: 12,
+                    at: SystemTime::now() + Duration::from_secs(60),
+                }])),
+                search: Arc::new(NoSearch),
+            });
+        });
+        let services = cx.new(|_| Services::detached());
+        let snap = RemoteSnapshot {
+            entries: vec![with_art(fake::entry(
+                RKind::Anime,
+                1,
+                "The Apothecary Diaries",
+                ListStatus::Current,
+                11,
+            ))],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        // Hide the Spotlight: the cover is then asked for by the week alone.
+        cx.update(|cx| Prefs::update(cx, |s| s.home.toggle(HomeSection::Spotlight)));
+        let (_view, cx) = sized(services, 1600.0, 900.0, cx);
+        let ep = (0..7)
+            .find_map(|d| cx.debug_bounds(sel(format!("week-episode-{d}-0"))))
+            .expect("the episode is drawn");
+        assert!(ep.size.height >= px(45.0), "room for the cover: {ep:?}");
+        assert!(recorder.asked(&url("list-cover/1.png")));
+    }
+
+    fn trending_fixture(
+        works: &[(u64, bool)],
+        leak: bool,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Services>,
+        Arc<crate::services::fake_catalog::CatalogFake>,
+    ) {
+        use crate::services::{catalog::tests::catalog, fake_catalog};
+        init(cx);
+        let fake = fake_catalog::shared();
+        for (id, adult) in works {
+            fake.put_work(RKind::Anime, *id, &format!("Trend {id}"), *adult);
+        }
+        if leak {
+            fake.leak_adult();
+        }
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(catalog(&fake, None)));
+        (services, fake)
+    }
+
+    #[gpui::test]
+    fn trending_is_one_row_of_whole_cards_at_every_width(cx: &mut TestAppContext) {
+        let works: Vec<(u64, bool)> = (100..130).map(|id| (id, false)).collect();
+        for w in [880.0_f32, 1280.0, 1920.0, 2560.0] {
+            let (services, _) = trending_fixture(&works, false, cx);
+            let (_view, vcx) = sized(services, w, 900.0, cx);
+            let theme = vcx.update(|_, cx| Theme::get(cx).clone());
+            let cb = ContentBox::new(px(w), px(w), &theme);
+            let grid = Grid::covers(cb.width, theme.layout.card_min, &theme);
+            let column = vcx.debug_bounds("home-column").unwrap();
+            let first = vcx.debug_bounds("trending-0").expect("a card");
+            assert!(
+                (first.left() - column.left()).abs() < px(1.0),
+                "{w}: {first:?}"
+            );
+            let last = vcx
+                .debug_bounds(sel(format!("trending-{}", grid.cols - 1)))
+                .unwrap();
+            // Each card's edges snap to whole pixels: up to half a pixel
+            // a card short of the edge, never past it.
+            #[allow(clippy::cast_precision_loss)]
+            let slack = px(0.5) * grid.cols as f32;
+            assert!(
+                last.right() <= column.right() + px(0.5) && column.right() - last.right() <= slack,
+                "{w}: {last:?}"
+            );
+            for ix in 0..grid.cols {
+                let b = vcx
+                    .debug_bounds(sel(format!("trending-{ix}")))
+                    .unwrap_or_else(|| panic!("{w}: card {ix}"));
+                assert!((b.top() - first.top()).abs() < px(0.5), "{w}: one row");
+                assert!(b.right() <= column.right() + px(0.5), "{w}: {b:?}");
+            }
+            assert!(
+                vcx.debug_bounds(sel(format!("trending-{}", grid.cols)))
+                    .is_none(),
+                "{w}: no card past the row"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn trending_never_shows_adult_works_when_they_are_off(cx: &mut TestAppContext) {
+        // The fake leaves adult works in, as a broken adapter would.
+        let (services, _) = trending_fixture(&[(1, true), (2, false), (3, true)], true, cx);
+        let (view, cx) = sized(services, 1600.0, 900.0, cx);
+        let ids: Vec<u64> = view.read_with(cx, |v, cx| {
+            v.trending_cards(cx).iter().map(|c| c.media.id.0).collect()
+        });
+        assert_eq!(ids, [2]);
+        assert!(cx.debug_bounds("trending-0").is_some());
+        assert!(cx.debug_bounds("trending-1").is_none());
+    }
+
+    #[gpui::test]
+    fn trending_loads_with_skeletons_and_hides_when_the_read_fails(cx: &mut TestAppContext) {
+        use crate::services::fake_catalog;
+        init(cx);
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Trend 1", false);
+        let (catalog, jobs) = held_catalog(&fake);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(catalog));
+        let (_view, cx) = sized(services, 1600.0, 900.0, cx);
+        assert!(cx.debug_bounds("trending-skeleton-0").is_some(), "loading");
+        fake.fail_next(tracker::Error::Transport("offline".into()));
+        for job in std::mem::take(&mut *jobs.lock().unwrap()) {
+            job();
+        }
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("trending-skeleton-0").is_none());
+        assert!(cx.debug_bounds("home-trending-open").is_none(), "hidden");
+    }
+
+    #[gpui::test]
+    fn a_hidden_home_does_not_read_trending(cx: &mut TestAppContext) {
+        let (services, fake) = trending_fixture(&[(1, false)], false, cx);
+        cx.update(|cx| Prefs::update(cx, |s| s.home.toggle(HomeSection::Trending)));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| HomeView::new(services, images, window, cx));
+        cx.run_until_parked();
+        assert_eq!(fake.count("browse"), 0, "the section is off");
+        view.update(cx, |v, cx| v.set_visible(false, cx));
+        cx.update(|_, cx| Prefs::update(cx, |s| s.home.toggle(HomeSection::Trending)));
+        cx.run_until_parked();
+        assert_eq!(fake.count("browse"), 0, "on, but Home is hidden");
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            fake.count("browse"),
+            2,
+            "shown and on: anime and manga, once"
+        );
+        assert!(cx.debug_bounds("trending-0").is_some());
+    }
+
+    #[gpui::test]
+    fn trending_mixes_anime_and_manga_and_says_which(cx: &mut TestAppContext) {
+        let (services, fake) = trending_fixture(&[(1, false), (2, false)], false, cx);
+        fake.put_work(RKind::Manga, 10, "Paper Trend", false);
+        let (view, cx) = sized(services, 1600.0, 900.0, cx);
+        let lines: Vec<(u64, String)> = view.read_with(cx, |v, cx| {
+            v.trending_cards(cx)
+                .iter()
+                .map(|c| (c.media.id.0, trending_meta(c, cx).to_string()))
+                .collect()
+        });
+        assert_eq!(
+            lines,
+            [
+                (1, "Anime · 12 episodes".to_owned()),
+                (10, "Manga · 40 chapters".to_owned()),
+                (2, "Anime · 12 episodes".to_owned()),
+            ]
+        );
+        assert!(cx.debug_bounds("trending-2").is_some(), "all three drawn");
+    }
+
+    #[gpui::test]
+    fn a_seen_home_asks_again_when_the_back_off_is_up(cx: &mut TestAppContext) {
+        let (services, fake) = trending_fixture(&[(1, false)], false, cx);
+        fake.fail_next(tracker::Error::Transport("offline".into()));
+        fake.fail_next(tracker::Error::Transport("offline".into()));
+        let (_view, cx) = sized(services, 1600.0, 900.0, cx);
+        assert_eq!(fake.count("browse"), 2);
+        // No event, no navigation: the wait alone.
+        wait(cx, crate::services::trending::RETRY);
+        assert_eq!(fake.count("browse"), 4);
+        assert!(cx.debug_bounds("trending-0").is_some());
+    }
+
+    /// Home drawn as the app draws it: a cached view, which draws again
+    /// only when Home itself notifies.
+    struct CachedHome(Entity<HomeView>);
+
+    impl Render for CachedHome {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let style = gpui::StyleRefinement::default().size_full();
+            div().size_full().child(self.0.clone().cached(style))
+        }
+    }
+
+    #[gpui::test]
+    fn a_cached_home_draws_the_trending_row_when_it_lands(cx: &mut TestAppContext) {
+        let (services, fake) = trending_fixture(&[(1, false)], false, cx);
+        let jobs: Arc<std::sync::Mutex<Vec<crate::services::catalog::Job>>> = Arc::default();
+        let queue = jobs.clone();
+        let catalog = Arc::new(crate::services::catalog::Catalog::new(
+            fake.clone(),
+            crate::services::session::SharedSession::default(),
+            Arc::new(move |job| queue.lock().unwrap().push(job)),
+            Arc::new(|| {}),
+        ));
+        services.update(cx, |s, _| s.set_catalog(catalog));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.new(|cx| HomeView::new(services, images, window, cx));
+            CachedHome(home)
+        });
+        cx.simulate_resize(gpui::size(px(1600.0), px(900.0)));
+        let home = root.read_with(cx, |r, _| r.0.clone());
+        home.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("trending-skeleton-0").is_some(), "loading");
+        for job in std::mem::take(&mut *jobs.lock().unwrap()) {
+            job();
+        }
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("trending-0").is_some(),
+            "the cached view drew again"
+        );
+    }
+
+    #[gpui::test]
+    fn view_all_opens_discover_on_trending(cx: &mut TestAppContext) {
+        let (services, _) = trending_fixture(&[(1, false)], false, cx);
+        let (view, cx) = sized(services, 1600.0, 900.0, cx);
+        let seen = Arc::new(std::sync::Mutex::new((Vec::new(), 0)));
+        let (a, b) = (seen.clone(), seen.clone());
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, Navigate(route), _| {
+                a.lock().unwrap().0.push(*route);
+            })
+            .detach();
+            cx.subscribe(&view, move |_, _: &OpenTrending, _| {
+                b.lock().unwrap().1 += 1;
+            })
+            .detach();
+        });
+        let link = cx.debug_bounds("home-trending-open").expect("the link");
+        cx.simulate_click(link.center(), Modifiers::none());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.0, [Route::Discover]);
+        assert_eq!(seen.1, 1);
+    }
+
+    #[gpui::test]
+    fn trending_cards_of_listed_works_show_their_status(cx: &mut TestAppContext) {
+        let (services, _) = trending_fixture(&[(1, false), (2, false)], false, cx);
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(1))), cx));
+        let (_view, cx) = sized(services, 1600.0, 900.0, cx);
+        assert!(
+            cx.debug_bounds("trending-0-status").is_some(),
+            "in the list"
+        );
+        assert!(cx.debug_bounds("trending-1-status").is_none(), "not listed");
     }
 }

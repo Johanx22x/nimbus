@@ -117,11 +117,18 @@ pub enum HomeSection {
     ThisWeek,
     /// What is new in the library folders.
     RecentlyAdded,
+    /// One row of what is trending on the tracker now.
+    Trending,
 }
 
 impl HomeSection {
     /// Every section, in the default order.
-    pub const ALL: [Self; 3] = [Self::Spotlight, Self::ThisWeek, Self::RecentlyAdded];
+    pub const ALL: [Self; 4] = [
+        Self::Spotlight,
+        Self::ThisWeek,
+        Self::RecentlyAdded,
+        Self::Trending,
+    ];
 
     /// The section's name in the settings file.
     #[must_use]
@@ -130,6 +137,7 @@ impl HomeSection {
             Self::Spotlight => "spotlight",
             Self::ThisWeek => "this_week",
             Self::RecentlyAdded => "recently_added",
+            Self::Trending => "trending",
         }
     }
 
@@ -603,7 +611,8 @@ mod tests {
             [
                 (HomeSection::RecentlyAdded, true),
                 (HomeSection::Spotlight, true),
-                (HomeSection::ThisWeek, true)
+                (HomeSection::ThisWeek, true),
+                (HomeSection::Trending, true)
             ]
         );
         home.toggle(HomeSection::Spotlight);
@@ -614,7 +623,8 @@ mod tests {
             [
                 (HomeSection::RecentlyAdded, true),
                 (HomeSection::ThisWeek, true),
-                (HomeSection::Spotlight, false)
+                (HomeSection::Spotlight, false),
+                (HomeSection::Trending, true)
             ]
         );
         home.toggle(HomeSection::Spotlight);
@@ -645,7 +655,8 @@ mod tests {
             [
                 (HomeSection::Spotlight, true),
                 (HomeSection::ThisWeek, true),
-                (HomeSection::RecentlyAdded, false)
+                (HomeSection::RecentlyAdded, false),
+                (HomeSection::Trending, true)
             ]
         );
     }
