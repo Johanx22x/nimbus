@@ -1765,6 +1765,65 @@ fn signing_out_forgets_the_lists_last_seen() {
     e.cycle(now());
     e.sign_out();
     assert!(engine(&f, true).warm_start().is_none());
+    // Gone from the database, not only hidden: the owner on record
+    // back finds nothing either.
+    f.store
+        .claim_tracker(
+            e.key(),
+            &account_id(UserId(7)),
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    assert_eq!(f.store.remote_lists(e.key()).unwrap(), None);
+}
+
+#[test]
+fn a_start_shows_no_lists_once_a_sign_out_is_noted() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    assert!(engine(&f, true).warm_start().is_some());
+    // Noted as signed out, with the lists still stored (a crash between
+    // the two writes, say): they are not shown.
+    f.store.set_signed_out(e.key(), true).unwrap();
+    assert!(f.store.remote_lists(e.key()).unwrap().is_some());
+    assert!(engine(&f, true).warm_start().is_none());
+    // Nor without an account on record.
+    let g = fixture();
+    assert!(engine(&g, true).warm_start().is_none());
+}
+
+#[test]
+fn the_base_comes_from_the_lists_last_seen_before_the_link() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    // The link mirrors something older than the lists the pass kept.
+    let mut link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    link.status = Some(domain::tracker::ListStatus::Paused);
+    f.store.set_link(link).unwrap();
+    f.store
+        .outbox_enqueue(
+            atlas(&f),
+            e.key(),
+            ProgressUpdate {
+                chapters: 1,
+                volumes: None,
+                status: Some(domain::tracker::ListStatus::Dropped),
+            },
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    let report = e.cycle(now());
+    // Against the lists (Current) only this device changed the status;
+    // against the link (Paused) both would have, and it would ask.
+    assert_eq!(report.status.conflicts, []);
+    assert!(
+        f.fake
+            .entries(MediaKind::Manga)
+            .iter()
+            .any(|x| x.media.id == RemoteId(10) && x.status == ListStatus::Dropped)
+    );
 }
 
 #[test]
