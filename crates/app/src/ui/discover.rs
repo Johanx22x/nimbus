@@ -2121,7 +2121,7 @@ mod tests {
         },
     };
 
-    // 2026-12-18T12:00:00Z: Winter 2027 by the tracker's calendar.
+    // 2026-12-18T12:00:00Z: Fall 2026, by calendar quarter.
     const DEC_2026: u64 = 1_797_595_200;
 
     struct Fixture {
@@ -2526,12 +2526,12 @@ mod tests {
         click(cx, "discover-sort-option-2");
         settle(cx);
         let last = f.fake.browses().pop().unwrap();
-        assert_eq!(last.filters.year, Some(2027));
+        assert_eq!(last.filters.year, Some(2026));
         assert_eq!(last.filters.format, Some(MediaFormat::Movie));
         assert_eq!(last.filters.status, Some(tracker::ReleaseStatus::Releasing));
         assert_eq!(last.filters.sort, Some(DiscoverSort::Score));
         view.read_with(cx, |v, cx| {
-            assert_eq!(v.caption(cx), "Top rated · 2027 · Movie · Airing");
+            assert_eq!(v.caption(cx), "Top rated · 2026 · Movie · Airing");
         });
         assert!(cx.debug_bounds("discover-empty").is_some(), "no movie airs");
         assert!(
@@ -2589,7 +2589,7 @@ mod tests {
             (4, "2026", "Trending now · Fall 2026"),
             (3, "2026", "Trending now · Summer 2026"),
             (2, "2026", "Trending now · Spring 2026"),
-            (1, "2027", "Trending now · Winter 2027"),
+            (1, "2026", "Trending now · Winter 2026"),
         ] {
             // From no year each time: "Any" also drops the season.
             pick(cx, "discover-year", 0);
@@ -2597,16 +2597,16 @@ mod tests {
             pick(cx, "discover-season", ix);
             check(cx, year, caption);
         }
-        // Changing the year keeps the season: options run 2028, 2027,
-        // 2026...
+        // Changing the year keeps the season: options run 2027, 2026,
+        // 2025...
         pick(cx, "discover-year", 3);
-        check(cx, "2026", "Trending now · Winter 2026");
+        check(cx, "2025", "Trending now · Winter 2025");
         // Another season keeps the year picked.
         pick(cx, "discover-season", 4);
-        check(cx, "2026", "Trending now · Fall 2026");
+        check(cx, "2025", "Trending now · Fall 2025");
         // No season keeps the year alone.
         pick(cx, "discover-season", 0);
-        check(cx, "2026", "Trending now · 2026");
+        check(cx, "2025", "Trending now · 2025");
         // A season, then "Any" year: both go.
         pick(cx, "discover-season", 4);
         pick(cx, "discover-year", 0);
@@ -2626,8 +2626,8 @@ mod tests {
         assert!(cx.debug_bounds("discover-season").is_none());
         pick(cx, "discover-year", 2);
         view.read_with(cx, |v, cx| {
-            assert_eq!(v.filters().year, Some(2027));
-            assert_eq!(v.caption(cx), "Trending now · 2027");
+            assert_eq!(v.filters().year, Some(2026));
+            assert_eq!(v.caption(cx), "Trending now · 2026");
         });
         // Back on anime, from memory: the season and its year as left.
         let reads = f.fake.count("browse");
@@ -3291,8 +3291,8 @@ mod tests {
     fn the_seasonal_list_moves_on_when_the_season_ends(cx: &mut TestAppContext) {
         let f = fixture(None, cx);
         anime(&f, 1..=1);
-        // 2027-02-28T23:59:00Z, a minute before Spring 2027.
-        let now = Rc::new(Cell::new(1_803_859_140));
+        // 2027-03-31T23:59:00Z, a minute before Spring 2027.
+        let now = Rc::new(Cell::new(1_806_537_540));
         let clock = now.clone();
         let view = cx.new(|cx| build_at(&f, clock, cx));
         view.update(cx, |v, cx| {
@@ -3301,7 +3301,7 @@ mod tests {
         show(&view, cx);
         let year = |f: &Fixture| f.fake.browses().pop().unwrap().filters.year;
         assert_eq!(year(&f), Some(2026));
-        now.set(1_803_859_200);
+        now.set(1_806_537_600);
         cx.executor().advance_clock(Duration::from_secs(60));
         cx.run_until_parked();
         assert_eq!(year(&f), Some(2027), "this spring, once it began");
