@@ -12,13 +12,15 @@
 use std::path::Path;
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Pixels, Rgba, SharedString, Stateful, Styled,
-    StyledImage as _, div, img, linear_color_stop, linear_gradient, px, relative, rgb,
+    AnyElement, App, Context, Corners, Div, ElementId, Entity, FontWeight, ImageSource,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Rgba, SharedString,
+    Stateful, Styled, StyledImage as _, div, img, linear_color_stop, linear_gradient, px, relative,
+    rgb,
 };
 
 use tracker::{ImageUrl, ListStatus};
 
+use super::art_frame::round;
 use crate::{
     images::{
         ImageCache, ImageInput, ImageState,
@@ -149,12 +151,15 @@ pub fn palette_for(title: &str) -> (Rgba, Rgba) {
 
 /// Generated art for `title`, filling its parent, its corners rounded by
 /// `radius`.
-pub fn generated(title: &str, with_title: bool, radius: Pixels, cx: &App) -> AnyElement {
+pub fn generated(
+    title: &str,
+    with_title: bool,
+    radius: impl Into<Corners<Pixels>>,
+    cx: &App,
+) -> AnyElement {
     let theme = Theme::get(cx);
     let (top, bottom) = palette_for(title);
-    div()
-        .size_full()
-        .rounded(radius)
+    round(div().size_full(), radius.into())
         .flex()
         .flex_col()
         .justify_end()
@@ -184,7 +189,7 @@ pub fn cover<V: 'static>(
     file: Option<&Path>,
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     art(
@@ -202,7 +207,7 @@ pub fn item_cover<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     first_of(
@@ -232,7 +237,7 @@ pub struct Banner {
 pub fn item_banner<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     item_banner_art(item, images, radius, cx).art
@@ -242,7 +247,7 @@ pub fn item_banner<V: 'static>(
 pub fn item_banner_art<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
     banner(
@@ -259,7 +264,7 @@ pub fn item_banner_art<V: 'static>(
 pub fn item_banner_wash<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     banner_with(
@@ -284,7 +289,7 @@ pub fn banner<V: 'static>(
     wide: Option<&ImageUrl>,
     covers: &[Art<'_>],
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
     banner_with(title, wide, covers, true, images, radius, cx)
@@ -298,7 +303,7 @@ pub fn banner_wash<V: 'static>(
     wide: Option<&ImageUrl>,
     covers: &[Art<'_>],
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
     banner_with(title, wide, covers, false, images, radius, cx)
@@ -310,9 +315,10 @@ fn banner_with<V: 'static>(
     covers: &[Art<'_>],
     with_tile: bool,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
+    let radius = radius.into();
     let mut sources: Vec<(Art<'_>, Kind)> = Vec::with_capacity(covers.len() + 1);
     sources.extend(wide.map(|url| (Art::Remote(url), Kind::Banner)));
     sources.extend(covers.iter().map(|art| (*art, Kind::Backdrop)));
@@ -342,7 +348,7 @@ fn backdrop<V: 'static>(
     wash: AnyElement,
     tile: Option<Art<'_>>,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: Corners<Pixels>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let tile = match tile.and_then(|source| state_of(source, Kind::Cover, images, cx)) {
@@ -357,7 +363,7 @@ fn backdrop<V: 'static>(
         .size_full()
         .overflow_hidden()
         .child(div().absolute().inset_0().child(wash))
-        .child(div().absolute().inset_0().rounded(radius).bg(shade))
+        .child(round(div().absolute().inset_0(), radius).bg(shade))
         .when_some(tile, |d, image| {
             d.child(
                 div()
@@ -385,7 +391,7 @@ pub fn art<V: 'static>(
     source: Art<'_>,
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     first_of(title, &[source], images, with_title, radius, cx)
@@ -403,11 +409,11 @@ pub fn first_of<V: 'static>(
     sources: &[Art<'_>],
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let sources: Vec<_> = sources.iter().map(|art| (*art, Kind::Cover)).collect();
-    pick(title, &sources, images, with_title, radius, cx).0
+    pick(title, &sources, images, with_title, radius.into(), cx).0
 }
 
 /// [`first_of`] with a kind per source. Returns the element and which
@@ -417,24 +423,20 @@ fn pick<V: 'static>(
     sources: &[(Art<'_>, Kind)],
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: Corners<Pixels>,
     cx: &mut Context<V>,
 ) -> (AnyElement, Option<usize>) {
     for (i, (source, kind)) in sources.iter().enumerate() {
         match state_of(*source, *kind, images, cx) {
             Some(ImageState::Ready(image)) => {
-                let element = img(ImageSource::Render(image))
-                    .size_full()
-                    .rounded(radius)
+                let element = round(img(ImageSource::Render(image)).size_full(), radius)
                     .object_fit(ObjectFit::Cover)
                     .into_any_element();
                 return (element, Some(i));
             }
             Some(ImageState::Loading) => {
                 let theme = Theme::get(cx);
-                let element = div()
-                    .size_full()
-                    .rounded(radius)
+                let element = round(div().size_full(), radius)
                     .bg(theme.colors.placeholder)
                     .into_any_element();
                 return (element, Some(i));
