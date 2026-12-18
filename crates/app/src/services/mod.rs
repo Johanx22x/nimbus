@@ -10,6 +10,7 @@ pub mod home;
 pub mod library;
 pub mod model;
 pub mod scan;
+pub mod schedule;
 pub mod search;
 pub mod session;
 pub mod sync;
