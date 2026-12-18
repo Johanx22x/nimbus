@@ -24,6 +24,10 @@ closed.
    [docs/third-party.md](docs/third-party.md).
 4. **Sign off every commit** (Developer Certificate of Origin, see below).
 5. **English** for code, comments, commit messages and documentation.
+6. **No other apps or services by name** outside the few places listed
+   in [docs/process.md, "Naming third parties"](docs/process.md#naming-third-parties):
+   a tracker's adapter module, the third-party register, and spike
+   reports and spike code.
 
 ## Developer Certificate of Origin
 
