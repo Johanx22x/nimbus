@@ -257,16 +257,30 @@ pub fn in_list(item: &Item, list: &ListSel) -> bool {
 /// then by title.
 #[must_use]
 pub fn select<'a>(items: &'a [Item], list: &ListSel, filter: Filter) -> Vec<&'a Item> {
-    let mut out: Vec<&Item> = items
+    select_indices(items, list, filter)
+        .into_iter()
+        .map(|ix| &items[ix])
+        .collect()
+}
+
+/// [`select`], as indices into `items`.
+#[must_use]
+pub fn select_indices(items: &[Item], list: &ListSel, filter: Filter) -> Vec<usize> {
+    #[cfg(test)]
+    calls::count(|c| c.select += 1);
+    let mut out: Vec<(usize, String)> = items
         .iter()
-        .filter(|i| in_list(i, list) && filter.keeps(i))
+        .enumerate()
+        .filter(|(_, i)| in_list(i, list) && filter.keeps(i))
+        .map(|(ix, i)| (ix, i.title.to_lowercase()))
         .collect();
-    out.sort_by(|a, b| {
-        b.activity
-            .cmp(&a.activity)
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    out.sort_by(|(a, at), (b, bt)| {
+        items[*b]
+            .activity
+            .cmp(&items[*a].activity)
+            .then_with(|| at.cmp(bt))
     });
-    out
+    out.into_iter().map(|(ix, _)| ix).collect()
 }
 
 /// How many items `list` holds, before filtering.
@@ -278,10 +292,45 @@ pub fn count(items: &[Item], list: &ListSel) -> usize {
 /// The item behind `key`, from both snapshots.
 #[must_use]
 pub fn find(local: &LocalSnapshot, remote: &RemoteSnapshot, key: WorkKey) -> Option<Item> {
+    #[cfg(test)]
+    calls::count(|c| c.find += 1);
     MediaKind::ALL
         .into_iter()
         .flat_map(|tab| items(local, remote, tab))
         .find(|i| i.key == key || matches!(key, WorkKey::Remote(r) if i.remote == Some(r)))
+}
+
+/// How often the costly reads ran on this thread, for the tests that
+/// views do not run them on every frame.
+#[cfg(test)]
+pub(crate) mod calls {
+    use std::cell::Cell;
+
+    /// Calls counted so far.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Calls {
+        /// [`super::select_indices`], and so [`super::select`].
+        pub(crate) select: usize,
+        /// [`super::find`].
+        pub(crate) find: usize,
+    }
+
+    thread_local! {
+        static CALLS: Cell<Calls> = Cell::new(Calls::default());
+    }
+
+    pub(super) fn count(f: impl FnOnce(&mut Calls)) {
+        CALLS.with(|c| {
+            let mut v = c.get();
+            f(&mut v);
+            c.set(v);
+        });
+    }
+
+    /// The calls so far.
+    pub(crate) fn get() -> Calls {
+        CALLS.with(Cell::get)
+    }
 }
 
 #[cfg(test)]
