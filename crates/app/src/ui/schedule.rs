@@ -26,6 +26,7 @@ use crate::{
     i18n::Translate,
     images::ImageCache,
     nav::{MediaKind, Route},
+    scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Changed, Services,
         home::{self, Airing},
@@ -82,6 +83,7 @@ pub struct ScheduleView {
     /// from the instant it was read. The system clock without it.
     test_clock: Option<(SystemTime, Instant)>,
     tz: TimeZone,
+    scroll: SmoothScrollHandle,
 }
 
 impl EventEmitter<Navigate> for ScheduleView {}
@@ -141,6 +143,7 @@ impl ScheduleView {
             ticks: 0,
             test_clock,
             tz,
+            scroll: SmoothScrollHandle::new(),
         }
     }
 
@@ -941,10 +944,11 @@ impl Render for ScheduleView {
                 .into_any_element(),
             None => body,
         };
-        div()
+        let content = div()
             .id("schedule")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(self.scroll.handle())
             .flex()
             .flex_col()
             .gap(theme.spacing.lg)
@@ -952,7 +956,10 @@ impl Render for ScheduleView {
             .pt(px(26.0))
             .pb(px(40.0))
             .child(header)
-            .child(body)
+            .child(body);
+        div()
+            .size_full()
+            .child(smooth_scroll(&self.scroll, content))
     }
 }
 
@@ -1144,6 +1151,23 @@ mod tests {
             self.cx.run_until_parked();
             self.cx.debug_bounds(selector).is_some()
         }
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_the_schedule_smoothly(cx: &mut TestAppContext) {
+        // Forty episodes today: a column taller than the window.
+        let many = (1..=40)
+            .map(|n| listing(1, n, noon() + Duration::from_secs(u64::from(n) * 60), None))
+            .collect();
+        let r = rig(cx, Ok(many));
+        r.cx.run_until_parked();
+        assert_eq!(r.view.read_with(r.cx, ScheduleView::state), State::Ready);
+        let scroll = r.view.read_with(r.cx, |v, _| v.scroll.clone());
+        crate::scroll::testing::assert_wheel_is_eased(
+            r.cx,
+            &scroll,
+            gpui::point(px(600.0), px(400.0)),
+        );
     }
 
     #[gpui::test]
