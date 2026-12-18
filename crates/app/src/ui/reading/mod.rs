@@ -594,11 +594,12 @@ impl Reading {
     /// The reader's element and where it goes: the full reader covers the
     /// window, the docked one is a column beside the screen, and the mini
     /// card floats over the screens, beside the sidebar, so that it never
-    /// covers the sidebar's foot and the activity indicator there. `None`
-    /// without a session.
+    /// covers the sidebar's foot and the activity indicator there;
+    /// `sidebar` is the sidebar's settled width, full or folded to its
+    /// rail. `None` without a session.
     pub fn layer(
         &mut self,
-        window: &gpui::Window,
+        sidebar: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> Option<(Presentation, AnyElement)> {
         let view = self.view()?.clone();
@@ -621,18 +622,15 @@ impl Reading {
                 .child(view)
                 .children(next)
                 .into_any_element(),
-            Presentation::Mini => {
-                let sidebar = super::sidebar::sidebar_width(window, Theme::get(cx));
-                div()
-                    .debug_selector(|| "reader-mini-area".into())
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .right_0()
-                    .left(sidebar)
-                    .child(view)
-                    .into_any_element()
-            }
+            Presentation::Mini => div()
+                .debug_selector(|| "reader-mini-area".into())
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .left(sidebar)
+                .child(view)
+                .into_any_element(),
         };
         Some((presentation, element))
     }

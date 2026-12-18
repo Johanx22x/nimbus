@@ -905,10 +905,46 @@ fn the_mini_card_never_covers_the_sidebar(cx: &mut TestAppContext) {
         .or_else(|| app.cx.debug_bounds("activity-mark"))
         .expect("the activity indicator");
     let sidebar = app.cx.update(|window, cx| {
-        crate::ui::sidebar::sidebar_width(window, crate::theme::Theme::get(cx))
+        let theme = crate::theme::Theme::get(cx).clone();
+        app.root.read(cx).sidebar().read(cx).width(window, &theme)
     });
     assert!(card.left() >= sidebar, "{card:?} over the sidebar");
     assert!(card.left() > chip.right(), "{card:?} covers {chip:?}");
+}
+
+#[gpui::test]
+fn the_mini_card_follows_the_folded_sidebar(cx: &mut TestAppContext) {
+    use crate::reader_view::Corner;
+    use crate::ui::sidebar::NARROW_SIDEBAR;
+    let mut app = app(cx);
+    app.continue_reading();
+    app.present(Presentation::Mini);
+    let view = app.view().unwrap();
+    view.update(app.cx, |v, cx| v.set_corner(Corner::BottomLeft, cx));
+    app.draw();
+    let area = |app: &mut App<'_>| {
+        app.cx
+            .debug_bounds("reader-mini-area")
+            .expect("the mini area")
+    };
+    let full = app
+        .cx
+        .update(|_, cx| crate::theme::Theme::get(cx).layout.sidebar);
+    assert_eq!(area(&mut app).left(), full, "beside the full sidebar");
+    app.keys("ctrl-b");
+    let folded = app
+        .root
+        .read_with(app.cx, |r, cx| r.sidebar().read(cx).is_collapsed());
+    assert!(
+        folded,
+        "ctrl-b did not fold the sidebar under the mini card"
+    );
+    app.draw();
+    assert_eq!(
+        area(&mut app).left(),
+        NARROW_SIDEBAR,
+        "the mini area kept the full sidebar's width once it folded"
+    );
 }
 
 #[gpui::test]
