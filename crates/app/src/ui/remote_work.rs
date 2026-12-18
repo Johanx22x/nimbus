@@ -27,6 +27,7 @@ use super::{Back, cover, kind_badge, muted, primary_button};
 use crate::{
     i18n::Translate,
     images::ImageCache,
+    scroll::{SmoothScrollHandle, smooth_scroll},
     services::{Changed, Services, catalog::ReadTag, convert, covers},
     theme::Theme,
 };
@@ -92,6 +93,7 @@ pub struct RemoteWorkView {
     /// policy or account is not shown under another.
     loaded: Option<ReadTag>,
     load: Option<Task<()>>,
+    scroll: SmoothScrollHandle,
 }
 
 impl EventEmitter<Back> for RemoteWorkView {}
@@ -121,6 +123,7 @@ impl RemoteWorkView {
             state: PageState::Idle,
             loaded: None,
             load: None,
+            scroll: SmoothScrollHandle::new(),
         }
     }
 
@@ -323,11 +326,12 @@ impl RemoteWorkView {
         let banner_art = cover::art(&title, source(banner_url.as_ref()), &self.images, false, cx);
         let cover_art = cover::art(&title, source(cover_url.as_ref()), &self.images, true, cx);
         let side = theme.spacing.xl + px(16.0);
-        div()
+        let content = div()
             .id("remote-work")
             .debug_selector(|| "remote-work".into())
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(self.scroll.handle())
             .flex()
             .flex_col()
             .pb(px(60.0))
@@ -391,7 +395,10 @@ impl RemoteWorkView {
                                 .child(text),
                         ),
                 )
-            })
+            });
+        div()
+            .size_full()
+            .child(smooth_scroll(&self.scroll, content))
             .into_any_element()
     }
 }
@@ -619,6 +626,34 @@ mod tests {
         assert_eq!(
             view.read_with(cx, |v, _| v.state().clone()),
             PageState::Failed(Failure::Unavailable)
+        );
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_the_page_smoothly(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(MediaKind::Manga, 8, "Ember Library", false);
+        let services = cx.new(|_| Services::detached());
+        let c = catalog(&fake, Some(session(None)));
+        services.update(cx, |s, _| s.set_catalog(c));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) = cx.add_window_view(|_, cx| RemoteWorkView::new(services, images, cx));
+        view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+        cx.run_until_parked();
+        // A synopsis longer than the window.
+        view.update(cx, |v, cx| {
+            let PageState::Ready(d) = &mut v.state else {
+                panic!("not shown");
+            };
+            d.synopsis = Some("A long synopsis. ".repeat(600));
+            cx.notify();
+        });
+        let scroll = view.read_with(cx, |v, _| v.scroll.clone());
+        crate::scroll::testing::assert_wheel_is_eased(
+            cx,
+            &scroll,
+            gpui::point(px(400.0), px(300.0)),
         );
     }
 }
