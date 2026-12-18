@@ -118,8 +118,11 @@ pub trait CoverFetch: Send + Sync {
 /// The real downloads: through the fetcher's disk cache.
 pub struct DiskCovers {
     fetcher: fetch::Fetcher,
-    /// Resized copies; `None` if their folder could not be opened.
-    thumbs: Option<ThumbStore>,
+    /// The folder of resized copies, opened on first use: listing and
+    /// pruning it is disk work, done by the first image job off the UI
+    /// thread rather than at startup. `None` inside if it cannot be opened.
+    thumbs_dir: PathBuf,
+    thumbs: std::sync::OnceLock<Option<ThumbStore>>,
     /// Counts the times the cache was emptied, so a download that was
     /// under way during one is not kept.
     generation: AtomicU64,
@@ -135,10 +138,11 @@ enum ReadError {
 }
 
 impl DiskCovers {
-    fn new(fetcher: fetch::Fetcher, thumbs: Option<ThumbStore>) -> Self {
+    fn new(fetcher: fetch::Fetcher, thumbs_dir: PathBuf) -> Self {
         Self {
             fetcher,
-            thumbs,
+            thumbs_dir,
+            thumbs: std::sync::OnceLock::new(),
             generation: AtomicU64::new(0),
         }
     }
@@ -239,7 +243,13 @@ impl CoverFetch for DiskCovers {
     }
 
     fn thumbs(&self) -> Option<&ThumbStore> {
-        self.thumbs.as_ref()
+        self.thumbs
+            .get_or_init(|| {
+                ThumbStore::open(&self.thumbs_dir, thumbs::DEFAULT_BUDGET)
+                    .inspect_err(|e| tracing::warn!("cannot open the thumbnail folder: {e}"))
+                    .ok()
+            })
+            .as_ref()
     }
 
     fn fetch_fresh(&self, url: &ImageUrl, generation: u64) -> Result<Fetched, String> {
@@ -259,7 +269,7 @@ impl CoverFetch for DiskCovers {
     /// it starts is removed, by the prune or by the check after each download.
     fn clear(&self) -> Result<(), String> {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(thumbs) = &self.thumbs {
+        if let Some(thumbs) = self.thumbs() {
             thumbs.clear().map_err(|e| e.to_string())?;
         }
         self.fetcher.prune(0).map(drop).map_err(|e| e.to_string())
@@ -300,16 +310,12 @@ impl Covers {
     #[must_use]
     pub fn open(dir: &Path, hosts: &[&str]) -> Self {
         match fetch::Fetcher::new(dir, fetch::Limits::new(hosts.iter().copied())) {
-            Ok(f) => {
-                // Opened only once the fetcher holds the folder's lock.
-                let thumbs = ThumbStore::open(&dir.join("thumbs"), thumbs::DEFAULT_BUDGET)
-                    .inspect_err(|e| tracing::warn!("cannot open the thumbnail folder: {e}"))
-                    .ok();
-                Self {
-                    fetch: Some(Arc::new(DiskCovers::new(f, thumbs))),
-                    mode: CoverMode::Disk,
-                }
-            }
+            // The thumbnails are used only once the fetcher holds the
+            // folder's lock.
+            Ok(f) => Self {
+                fetch: Some(Arc::new(DiskCovers::new(f, dir.join("thumbs")))),
+                mode: CoverMode::Disk,
+            },
             Err(fetch::Error::CacheInUse) => {
                 tracing::warn!(
                     "another instance holds the cover cache: tracker covers are generated art here"
@@ -461,11 +467,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fetcher =
             fetch::Fetcher::new(dir.path(), fetch::Limits::new(["img.example.test"])).unwrap();
-        let thumbs = ThumbStore::open(&dir.path().join("thumbs"), thumbs::DEFAULT_BUDGET).unwrap();
-        thumbs
+        let thumbs_dir = dir.path().join("thumbs");
+        ThumbStore::open(&thumbs_dir, thumbs::DEFAULT_BUDGET)
+            .unwrap()
             .put("cover", "v1", &image::RgbaImage::new(2, 2))
             .unwrap();
-        let covers = DiskCovers::new(fetcher, Some(thumbs));
+        let covers = DiskCovers::new(fetcher, thumbs_dir);
+        assert!(covers.thumbs.get().is_none(), "not opened until used");
         covers.clear().unwrap();
         assert_eq!(covers.generation.load(Ordering::SeqCst), 1);
         assert_eq!(covers.fetcher.cached_bytes(), 0);

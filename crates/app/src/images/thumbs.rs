@@ -65,16 +65,26 @@ pub struct Thumb {
 
 struct Entry {
     size: u64,
-    used: u64,
+    /// When it was last used: wall-clock seconds, then the order of use
+    /// within this run, so two uses in one second are told apart.
+    used: (u64, u64),
 }
 
 #[derive(Default)]
 struct Index {
     files: HashMap<String, Entry>,
     total: u64,
+    /// Counts uses in this run.
+    uses: u64,
 }
 
 impl Index {
+    /// The use time for a use now.
+    fn use_now(&mut self) -> (u64, u64) {
+        self.uses += 1;
+        (seconds(SystemTime::now()), self.uses)
+    }
+
     fn insert(&mut self, name: String, file: Entry) {
         self.total += file.size;
         if let Some(old) = self.files.insert(name, file) {
@@ -118,7 +128,7 @@ impl ThumbStore {
                 let _ = fs::remove_file(item.path());
             } else if is_name(name) {
                 let meta = item.metadata()?;
-                let used = meta.modified().map_or(0, seconds);
+                let used = (meta.modified().map_or(0, seconds), 0);
                 index.insert(
                     name.to_owned(),
                     Entry {
@@ -156,8 +166,10 @@ impl ThumbStore {
                 if let Ok(file) = fs::File::options().write(true).open(&path) {
                     let _ = file.set_modified(now);
                 }
-                if let Some(file) = self.index().files.get_mut(&name) {
-                    file.used = seconds(now);
+                let mut index = self.index();
+                let used = index.use_now();
+                if let Some(file) = index.files.get_mut(&name) {
+                    file.used = used;
                 }
             }
             Ok(thumb)
@@ -208,13 +220,16 @@ impl ThumbStore {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        self.index().insert(
+        let mut index = self.index();
+        let used = index.use_now();
+        index.insert(
             name.clone(),
             Entry {
                 size: out.len() as u64,
-                used: seconds(SystemTime::now()),
+                used,
             },
         );
+        drop(index);
         self.evict(Some(&name));
         Ok(())
     }
@@ -389,16 +404,16 @@ mod tests {
             probe.used_bytes()
         };
         let store = ThumbStore::open(&dir.path().join("t"), one * 3).unwrap();
-        for (key, age) in [("a", 300), ("b", 200), ("c", 100)] {
+        for key in ["a", "b", "c"] {
             store.put(key, "v", &opaque(16, 16)).unwrap();
-            store.index().files.get_mut(&name(key)).unwrap().used -= age;
         }
-        // `a` is used again, so `b` is now the oldest.
-        store.index().files.get_mut(&name("a")).unwrap().used += 250;
+        // Reading `a` counts as a use, so `b` is now the oldest.
+        assert!(store.get("a").is_some());
         store.put("d", "v", &opaque(16, 16)).unwrap();
         assert!(store.used_bytes() <= one * 3);
-        assert!(store.get("b").is_none(), "the least recently used goes");
-        assert!(store.get("a").is_some() && store.get("d").is_some());
+        let held = |key| store.index().files.contains_key(&name(key));
+        assert!(!held("b"), "the least recently used goes");
+        assert!(held("a") && held("c") && held("d"));
     }
 
     #[test]
