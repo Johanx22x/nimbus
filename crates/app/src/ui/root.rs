@@ -257,6 +257,9 @@ impl AppRoot {
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
         let home = self.history.current() == Route::Home;
         self.home.update(cx, |h, cx| h.set_visible(home, cx));
+        let schedule = self.history.current() == Route::Schedule;
+        self.schedule
+            .update(cx, |s, cx| s.set_visible(schedule, cx));
         match self.history.current() {
             Route::Reader(work) => self.reader.update(cx, |reader, cx| reader.open(work, cx)),
             Route::Work(work) => {

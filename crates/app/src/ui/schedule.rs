@@ -86,6 +86,10 @@ pub struct ScheduleView {
     refresh: Option<Task<()>>,
     /// The session the last request was made under.
     session: SessionState,
+    /// The screen is on top.
+    visible: bool,
+    /// What is shown is out of date: ask again when shown.
+    stale: bool,
     /// The local date the window on screen was laid out for.
     laid_out_on: Date,
     /// How many times the refresh timer fired, for tests.
@@ -118,11 +122,11 @@ impl ScheduleView {
     ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&services, |this, services, changed, cx| match changed {
-            Changed::Library => this.load(false, cx),
+            Changed::Library => this.refresh_data(cx),
             Changed::Status => {
                 let session = services.read(cx).status().session.clone();
                 if session != this.session {
-                    this.load(false, cx);
+                    this.refresh_data(cx);
                 }
                 cx.notify();
             }
@@ -132,7 +136,8 @@ impl ScheduleView {
         let test_clock = fixed_now.map(|t| (t, cx.background_executor().now()));
         let today = home::local_date(fixed_now.unwrap_or_else(SystemTime::now), &tz)
             .unwrap_or_else(|| jiff::civil::date(1970, 1, 1));
-        let mut this = Self {
+        // Nothing is asked until the screen is shown.
+        Self {
             services,
             images,
             cursor: Cursor::new(today),
@@ -142,13 +147,53 @@ impl ScheduleView {
             fetch: None,
             refresh: None,
             session,
+            visible: false,
+            stale: true,
             laid_out_on: today,
             ticks: 0,
             test_clock,
             tz,
-        };
-        this.load(true, cx);
-        this
+        }
+    }
+
+    /// The library or the session changed: ask again, or, while hidden,
+    /// note that the answer is out of date.
+    fn refresh_data(&mut self, cx: &mut Context<Self>) {
+        if self.visible {
+            self.load(false, cx);
+        } else {
+            self.stale = true;
+        }
+    }
+
+    /// The screen came on top or went behind another. A hidden schedule
+    /// asks nothing and runs no timer; shown again, it catches up on what
+    /// changed meanwhile.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if !visible {
+            self.refresh = None;
+            return;
+        }
+        let today = self.today(cx);
+        if today != self.laid_out_on {
+            self.cursor.roll_over(self.laid_out_on, today);
+            self.stale = true;
+        }
+        if self.stale {
+            self.load(self.answer.is_none(), cx);
+        } else {
+            self.arm_refresh(cx);
+        }
+    }
+
+    /// Whether the redraw timer is set, for tests.
+    #[must_use]
+    pub fn refresh_armed(&self) -> bool {
+        self.refresh.is_some()
     }
 
     fn now(&self, cx: &App) -> SystemTime {
@@ -176,6 +221,7 @@ impl ScheduleView {
     /// shown, for a new window or scope; a refresh keeps it until the
     /// answer comes.
     fn load(&mut self, clear: bool, cx: &mut Context<Self>) {
+        self.stale = false;
         self.generation += 1;
         let generation = self.generation;
         self.session = self.services.read(cx).status().session.clone();
@@ -232,6 +278,10 @@ impl ScheduleView {
     /// Sets the timer for the next change on screen: an episode drawn
     /// turning "aired", or midnight.
     fn arm_refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.refresh = None;
+            return;
+        }
         let drawn: &[Airing] = match &self.answer {
             Some(Ok(t)) => &t.drawn,
             _ => &[],
@@ -1020,6 +1070,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, cx| {
             ScheduleView::with_clock(s, images, Some(noon()), TimeZone::UTC, cx)
         });
+        view.update(cx, |v, cx| v.set_visible(true, cx));
         let opened = Arc::new(Mutex::new(Vec::new()));
         let seen = opened.clone();
         cx.update(|_, cx| {
@@ -1201,6 +1252,57 @@ mod tests {
         assert_eq!(ticks(&mut r), 3);
         assert_eq!(r.cursor().anchor, date(2026, 12, 18));
         assert_eq!(r.source.calls.lock().unwrap().len(), calls + 1);
+    }
+
+    #[gpui::test]
+    fn a_hidden_schedule_asks_nothing_and_catches_up_when_shown(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        let calls = |r: &mut Rig<'_>| r.source.calls.lock().unwrap().len();
+        let armed = |r: &mut Rig<'_>| r.view.read_with(r.cx, |v, _| v.refresh_armed());
+        assert_eq!(calls(&mut r), 1);
+        assert!(armed(&mut r));
+        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+        assert!(!armed(&mut r), "no timer while hidden");
+        let services = r.services.clone();
+        services.update(r.cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(RemoteSnapshot::default())), cx);
+        });
+        set_session(&services, signed_in(), r.cx);
+        assert_eq!(calls(&mut r), 1, "changes while hidden ask nothing");
+        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+        r.cx.run_until_parked();
+        assert_eq!(calls(&mut r), 2, "one request on show");
+        assert!(armed(&mut r));
+        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+        r.cx.run_until_parked();
+        assert_eq!(calls(&mut r), 2, "nothing changed: no request");
+        assert!(armed(&mut r), "the timer is set again");
+    }
+
+    #[gpui::test]
+    fn the_root_shows_and_hides_the_schedule(cx: &mut TestAppContext) {
+        use crate::ui::root::AppRoot;
+        init(cx);
+        let source = Arc::new(Switch::default());
+        let global = source.clone();
+        cx.update(|cx| cx.set_global(Schedules(global)));
+        let services = cx.new(|_| Services::detached());
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let s = services.clone();
+        let (root, cx) = cx.add_window_view(|window, cx| AppRoot::new(images, s, window, cx));
+        cx.run_until_parked();
+        assert_eq!(source.calls.lock().unwrap().len(), 0, "Home is on top");
+        root.update(cx, |r, cx| r.navigate(Route::Schedule, cx));
+        cx.run_until_parked();
+        assert_eq!(source.calls.lock().unwrap().len(), 1);
+        root.update(cx, |r, cx| r.navigate(Route::Home, cx));
+        services.update(cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(RemoteSnapshot::default())), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(source.calls.lock().unwrap().len(), 1, "hidden again");
     }
 
     #[gpui::test]
