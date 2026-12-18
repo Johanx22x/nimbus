@@ -147,6 +147,10 @@ settings-pending = { $count ->
     [one] 1 change waiting
    *[other] { $count } changes waiting
 }
+settings-refused = { $count ->
+    [one] 1 change the tracker refused
+   *[other] { $count } changes the tracker refused
+}
 settings-last-error = Last sync error: { $detail }
 settings-sync-now = Sync now
 settings-player-note = There is nothing to set yet. Playback arrives in a later version.
@@ -180,7 +184,7 @@ folders-path-placeholder = ~/Books
 folders-add = Add
 folders-remove = Remove
 folders-remove-confirm = Remove from library
-folders-remove-warning = { $path } leaves the library, with its reading progress and any changes not synced yet. The files stay on disk.
+folders-remove-warning = { $path } is no longer scanned, and its works leave the library. Their reading progress and unsynced changes are kept: add the folder again to bring them back. The files stay on disk.
 folders-error-not-absolute = Type a full path, starting with / or ~/.
 folders-error-not-a-folder = There is no folder there.
 folders-error-already-added = That folder is in the list already.

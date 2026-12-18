@@ -147,6 +147,10 @@ settings-pending = { $count ->
     [one] 1 cambio pendiente
    *[other] { $count } cambios pendientes
 }
+settings-refused = { $count ->
+    [one] 1 cambio que el tracker rechazó
+   *[other] { $count } cambios que el tracker rechazó
+}
 settings-last-error = Último error de sincronización: { $detail }
 settings-sync-now = Sincronizar ahora
 settings-player-note = Aún no hay nada que ajustar. La reproducción llega en una versión posterior.
@@ -180,7 +184,7 @@ folders-path-placeholder = ~/Libros
 folders-add = Añadir
 folders-remove = Quitar
 folders-remove-confirm = Quitar de la biblioteca
-folders-remove-warning = { $path } sale de la biblioteca, con su progreso de lectura y los cambios aún sin sincronizar. Los archivos se quedan en el disco.
+folders-remove-warning = { $path } deja de revisarse y sus obras salen de la biblioteca. Su progreso de lectura y los cambios sin sincronizar se conservan: vuelve a añadir la carpeta para recuperarlos. Los archivos se quedan en el disco.
 folders-error-not-absolute = Escribe una ruta completa, que empiece por / o ~/.
 folders-error-not-a-folder = Ahí no hay ninguna carpeta.
 folders-error-already-added = Esa carpeta ya está en la lista.

@@ -3,7 +3,8 @@
 
 //! The library folder editor: the list, the system folder picker (the
 //! file chooser portal, through GPUI), a typed path for when there is no
-//! picker, removal behind a confirmation, and "Rescan". The settings
+//! picker, removal behind a confirmation (the folder stops being
+//! scanned; what is stored for its works is kept), and "Rescan". The settings
 //! screen and the first run show it.
 
 use std::path::{Path, PathBuf};

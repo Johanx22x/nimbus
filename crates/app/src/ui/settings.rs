@@ -185,6 +185,15 @@ impl SettingsView {
                                 .debug_selector(|| "settings-pending".into())
                                 .child(muted(cx.t_args("settings-pending", &pending), cx)),
                         )
+                        .when(status.refused > 0, |d| {
+                            let mut args = FluentArgs::new();
+                            args.set("count", status.refused);
+                            d.child(
+                                div()
+                                    .debug_selector(|| "settings-refused".into())
+                                    .child(muted(cx.t_args("settings-refused", &args), cx)),
+                            )
+                        })
                         .when_some(status.last_error.clone(), |d, e| {
                             let mut args = FluentArgs::new();
                             args.set("detail", e);

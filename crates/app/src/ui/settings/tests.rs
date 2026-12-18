@@ -160,9 +160,21 @@ fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("settings-pending").is_some());
     assert!(cx.debug_bounds("settings-last-error").is_some());
     assert!(
+        cx.debug_bounds("settings-refused").is_none(),
+        "silent while nothing was refused"
+    );
+    assert!(
         cx.debug_bounds("login-sign-out").is_some(),
         "the account panel is on the section"
     );
     click(cx, "settings-sync-now");
     assert_eq!(worker.pump(), 1, "Sync now asks the worker for a pass");
+
+    services.update(cx, |s, cx| {
+        let mut status = s.status().clone();
+        status.refused = 3;
+        s.apply(Event::Status(status), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-refused").is_some());
 }

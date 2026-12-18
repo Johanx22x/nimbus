@@ -18,7 +18,10 @@ use std::{
 };
 
 use async_channel::Sender;
-use domain::{ids::ChapterId, progress::ChapterProgress, time::Timestamp, tracker::TrackerKey};
+use domain::{
+    ids::ChapterId, library::ScannedLibrary, progress::ChapterProgress, time::Timestamp,
+    tracker::TrackerKey,
+};
 use storage::Store;
 use tracker::{
     AccessToken, PlannedMutation, UserId,
@@ -274,23 +277,30 @@ pub fn spawn_scan(
 /// What a scan does.
 #[derive(Debug, Clone, Default)]
 pub struct Scan {
-    /// Folders to remove from the library first, with everything stored
-    /// for them.
-    pub forget: Vec<PathBuf>,
+    /// Folders no longer in the library: their works are marked missing,
+    /// as a rescan marks vanished files. Their progress, tracker links and
+    /// unsent changes are kept, so adding the folder back restores them.
+    pub retire: Vec<PathBuf>,
     /// Folders to scan.
     pub folders: Vec<PathBuf>,
 }
 
-/// Removes the stored folder at `path`, if there is one.
-fn forget_folder(store: &Store, path: &std::path::Path) {
+/// Marks every work of the stored folder at `path` missing, keeping what
+/// is stored for them. Nothing happens if the folder is not stored.
+fn retire_folder(store: &Store, path: &std::path::Path) {
     let Ok(folders) = store.folders() else {
         return;
     };
-    for folder in folders.iter().filter(|f| f.path == path) {
-        match store.remove_folder(folder.id) {
-            Ok(_) => tracing::info!("removed {} from the library", path.display()),
-            Err(e) => tracing::warn!("cannot remove {} from the library: {e}", path.display()),
-        }
+    if !folders.iter().any(|f| f.path == path) {
+        return;
+    }
+    let empty = ScannedLibrary {
+        folder: path.to_owned(),
+        works: Vec::new(),
+    };
+    match store.upsert_library(empty, Timestamp::from_system_time(SystemTime::now())) {
+        Ok(report) => tracing::info!(?report, "{} left the library", path.display()),
+        Err(e) => tracing::warn!("cannot retire {}: {e}", path.display()),
     }
 }
 
@@ -305,8 +315,8 @@ pub(crate) fn run_scan(
     let _ = events.send_blocking(Event::Scanning(true));
     // Sends `Scanning(false)` however the scan ends, a panic included.
     let _done = ScanEnd(events);
-    for path in &scan.forget {
-        forget_folder(store, path);
+    for path in &scan.retire {
+        retire_folder(store, path);
     }
     let folders = &scan.folders;
     // What is stored already shows while the scan runs.

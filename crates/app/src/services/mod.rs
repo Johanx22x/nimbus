@@ -277,16 +277,18 @@ impl Services {
     /// it after the folder list changes, and for "Rescan".
     pub fn rescan(&self, folders: Vec<PathBuf>) {
         self.scan(worker::Scan {
-            forget: Vec::new(),
+            retire: Vec::new(),
             folders,
         });
     }
 
-    /// Removes the folder `removed` from the library, with the reading
-    /// progress and unsent changes stored for it, then scans `folders`.
+    /// Stops scanning the folder `removed` and scans `folders`. Its works
+    /// are marked missing, so they leave the library, but their reading
+    /// progress, tracker links and unsent changes are kept: adding the
+    /// folder back brings them back.
     pub fn remove_folder(&self, removed: PathBuf, folders: Vec<PathBuf>) {
         self.scan(worker::Scan {
-            forget: vec![removed],
+            retire: vec![removed],
             folders,
         });
     }
@@ -360,9 +362,7 @@ mod tests {
     };
 
     #[gpui::test]
-    fn a_scan_counts_skipped_files_and_a_removed_folder_leaves_the_library(
-        cx: &mut TestAppContext,
-    ) {
+    fn a_scan_counts_skipped_files_and_a_removed_folder_keeps_its_data(cx: &mut TestAppContext) {
         let f = fixtures::fixture();
         let stored = f.store.folders().unwrap()[0].path.clone();
         let config = Config {
@@ -390,21 +390,56 @@ mod tests {
             assert_eq!(s.local().works.len(), 3);
         });
 
-        services.update(cx, |s, _| s.remove_folder(stored.clone(), vec![shelf_path]));
-        cx.run_until_parked();
-        let left: Vec<_> = f
+        // Reading progress and an unsent change in the folder to remove.
+        let work = f
             .store
-            .folders()
+            .works(None)
             .unwrap()
             .into_iter()
-            .map(|f| f.path)
-            .collect();
-        assert!(!left.contains(&stored), "{left:?}");
+            .find(|w| w.title == "Lantern Atlas")
+            .unwrap()
+            .id;
+        let chapter = f.store.chapters(work).unwrap()[0].id;
+        let read = ChapterProgress {
+            page: 7,
+            completed: true,
+            updated_at: Timestamp::from_millis(9),
+        };
+        f.store.set_progress(chapter, read).unwrap();
+        let key = domain::tracker::TrackerKey::new("fake").unwrap();
+        let update = domain::outbox::ProgressUpdate {
+            chapters: 1,
+            volumes: None,
+            status: None,
+        };
+        f.store
+            .outbox_enqueue(work, &key, update, Timestamp::from_millis(9))
+            .unwrap();
+
+        services.update(cx, |s, _| {
+            s.remove_folder(stored.clone(), vec![shelf_path.clone()]);
+        });
+        cx.run_until_parked();
         assert_eq!(
             services.read_with(cx, |s, _| s.local().works.len()),
             1,
-            "only the remaining folder's work is left"
+            "only the remaining folder's work is shown"
         );
+        assert_eq!(
+            f.store.progress(chapter).unwrap(),
+            Some(read),
+            "the progress is kept"
+        );
+        assert_eq!(
+            f.store.outbox_dequeue(&key, 10).unwrap().len(),
+            1,
+            "the unsent change is kept"
+        );
+
+        // A later scan of the other folders leaves it out for good.
+        services.update(cx, |s, _| s.rescan(vec![shelf_path]));
+        cx.run_until_parked();
+        assert_eq!(services.read_with(cx, |s, _| s.local().works.len()), 1);
     }
 
     #[gpui::test]
