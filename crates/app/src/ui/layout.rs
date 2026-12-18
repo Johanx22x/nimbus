@@ -175,8 +175,6 @@ impl Grid {
     }
 }
 
-/// A screen between two fixed panels, as between the sidebar and the
-/// docked reader, for layout tests.
 /// Keyboard focus over a virtual grid of cards, `cols` to a row and one
 /// row per item of a `uniform_list`. A list draws only the rows in view,
 /// so a card's focus handle lives here, by the card's index, and not in
@@ -184,7 +182,8 @@ impl Grid {
 /// yet, and the list scrolls to show it.
 #[derive(Default)]
 pub struct CardFocus {
-    handles: Vec<FocusHandle>,
+    /// By card index; made when a card is first drawn or reached.
+    handles: Vec<Option<FocusHandle>>,
     /// The card that had focus when the grid was last drawn.
     shown: Option<usize>,
 }
@@ -192,16 +191,41 @@ pub struct CardFocus {
 impl CardFocus {
     /// The focus handle of card `ix`, for the card to track.
     pub fn handle(&mut self, ix: usize, cx: &mut App) -> FocusHandle {
-        while self.handles.len() <= ix {
-            self.handles.push(cx.focus_handle().tab_stop(true));
+        if self.handles.len() <= ix {
+            self.handles.resize(ix + 1, None);
         }
-        self.handles[ix].clone()
+        self.handles[ix]
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
     }
 
     /// The card that has focus, if one does.
     #[must_use]
     pub fn focused(&self, window: &Window) -> Option<usize> {
-        self.handles.iter().position(|h| h.is_focused(window))
+        self.handles
+            .iter()
+            .position(|h| h.as_ref().is_some_and(|h| h.is_focused(window)))
+    }
+
+    /// The cards were put in a new order: `before` and `after` name the
+    /// card at each index (a work's key), as they were and are now. Each
+    /// handle moves with its card, so focus stays on the work and not on
+    /// the place it had after a re-sort or a new filter, and the grid
+    /// scrolls to it at the next frame. The handles of cards that left
+    /// are dropped.
+    pub fn remap<K: Eq + std::hash::Hash>(&mut self, before: &[K], after: &[K]) {
+        let mut by_key: std::collections::HashMap<&K, FocusHandle> = before
+            .iter()
+            .zip(std::mem::take(&mut self.handles))
+            .filter_map(|(k, h)| Some((k, h?)))
+            .collect();
+        self.handles = after.iter().map(|k| by_key.remove(k)).collect();
+        while self.handles.last().is_some_and(Option::is_none) {
+            self.handles.pop();
+        }
+        // The focused card may have moved out of view: the next frame
+        // scrolls to it.
+        self.shown = None;
     }
 
     /// Call where the grid is drawn, before the list: when focus came to a
@@ -270,6 +294,8 @@ pub fn grid_step(at: usize, key: &str, cols: usize, len: usize) -> Option<usize>
 pub(crate) mod testing {
     use gpui::{AnyView, Context, IntoElement, ParentElement, Pixels, Render, Styled, Window, div};
 
+    /// A screen between two fixed panels, as between the sidebar and the
+    /// docked reader, for layout tests.
     pub(crate) struct Beside {
         pub(crate) left: Pixels,
         pub(crate) right: Pixels,
