@@ -773,6 +773,65 @@ pub fn synopsis<V: TrackedHost>(
         .into_any_element()
 }
 
+/// The side panel while the work's page loads: grey blocks where the
+/// facts and tags go.
+pub fn side_skeleton(cx: &App) -> AnyElement {
+    div()
+        .debug_selector(|| "work-side".into())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(skeleton(
+            Part::Facts,
+            1,
+            px(remote_work::SIDE_PANEL),
+            px(320.0),
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// A tab's sections while the work's page loads, `width` wide.
+pub fn main_skeleton(width: Pixels, cx: &App) -> AnyElement {
+    let n = cover_cols(width);
+    let w = card_w(width, n, px(COVER_GAP));
+    skeleton(Part::Facts, n, w, w * 1.5, cx)
+}
+
+/// The side panel when the work's page could not be read: why, with
+/// Retry when trying again may help.
+pub fn page_failed<V: TrackedHost>(failure: Failure, cx: &mut Context<V>) -> AnyElement {
+    let theme = Theme::get(cx).clone();
+    let retry = (failure == Failure::Offline).then(|| {
+        action_button(
+            "work-page-retry",
+            cx.t("remote-work-retry"),
+            ButtonKind::Secondary,
+            cx,
+        )
+        .debug_selector(|| "work-page-retry".into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.tracked().load(cx);
+            cx.notify();
+        }))
+    });
+    div()
+        .debug_selector(|| "work-page-failed".into())
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(theme.spacing.md)
+        .p(px(14.0))
+        .rounded(theme.radii.card)
+        .border_1()
+        .border_color(theme.colors.border)
+        .child(muted(cx.t(failure.message()), cx))
+        .children(retry)
+        .into_any_element()
+}
+
 /// Grey blocks where a section's content goes while it loads.
 fn skeleton(part: Part, count: usize, w: Pixels, h: Pixels, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);

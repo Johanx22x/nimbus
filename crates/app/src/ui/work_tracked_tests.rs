@@ -87,13 +87,26 @@ fn rig_with<'a>(
     fake: &Arc<CatalogFake>,
     runner: Runner,
     local: LocalSnapshot,
+    size: (f32, f32),
+    open: WorkKey,
+) -> Rig<'a> {
+    let shared = SharedSession::default();
+    shared.set(Some(session(None)));
+    rig_in(cx, fake, shared, runner, local, size, open)
+}
+
+/// [`rig_with`] under a session the test changes.
+fn rig_in<'a>(
+    cx: &'a mut TestAppContext,
+    fake: &Arc<CatalogFake>,
+    shared: SharedSession,
+    runner: Runner,
+    local: LocalSnapshot,
     (w, h): (f32, f32),
     open: WorkKey,
 ) -> Rig<'a> {
     crate::ui::library::tests::init(cx);
     let services = cx.new(|_| Services::detached());
-    let shared = SharedSession::default();
-    shared.set(Some(session(None)));
     let c = Arc::new(Catalog::new(fake.clone(), shared, runner, Arc::new(|| {})));
     services.update(cx, |s, cx| {
         s.set_catalog(c);
@@ -308,6 +321,11 @@ fn a_linked_manga_on_disk_keeps_its_chapters_under_the_tabs(cx: &mut TestAppCont
     );
     assert!(rig.has("work-tabs") && rig.has("work-side"));
     assert!(rig.has("work-continue"), "the local header stays");
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.tracked.tab()),
+        Tab::Episodes,
+        "a work on disk opens on its chapters"
+    );
     rig.view.update(rig.cx, |v, cx| {
         v.chapters = (1..=3)
             .map(|n| super::tests::row(i64::from(n), None, n, None))
@@ -418,4 +436,71 @@ fn the_header_has_the_trackers_synopsis_with_read_more_when_long(cx: &mut TestAp
     rig.draw();
     assert!(rig.has("remote-work-synopsis-text"));
     assert!(!rig.has("remote-work-read-more"));
+}
+
+#[gpui::test]
+fn the_tabs_show_at_once_and_stay_while_the_page_is_read_again(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let (jobs, runner) = fixtures::held();
+    let shared = SharedSession::default();
+    shared.set(Some(session(None)));
+    let mut rig = rig_in(
+        cx,
+        &fake,
+        shared.clone(),
+        runner,
+        LocalSnapshot::default(),
+        (1600.0, 3200.0),
+        listed(RKind::Anime, 1),
+    );
+    let run = |rig: &mut Rig<'_>| {
+        loop {
+            let queued = std::mem::take(&mut *jobs.lock().unwrap());
+            if queued.is_empty() {
+                break;
+            }
+            for job in queued {
+                job();
+            }
+            rig.draw();
+        }
+    };
+    // Before the tracker answers: the tabs, and grey blocks.
+    assert!(rig.has("work-tabs") && rig.has("work-side"));
+    assert!(rig.has("work-loading-facts") && !rig.has("work-facts"));
+    run(&mut rig);
+    assert!(rig.has("work-facts") && rig.has("work-related"));
+    // Another account: read again, the tabs stay.
+    shared.set(Some(crate::services::catalog::tests::session_of(8, None)));
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    services.update(rig.cx, |s, cx| {
+        s.apply(
+            Event::Status(crate::services::sync::SyncStatus::default()),
+            cx,
+        );
+    });
+    rig.draw();
+    assert_eq!(fake.count("details"), 1, "asked, not yet answered");
+    assert!(rig.has("work-tabs") && rig.has("work-loading-facts"));
+    run(&mut rig);
+    assert_eq!(fake.count("details"), 2);
+    assert!(rig.has("work-facts"));
+}
+
+#[gpui::test]
+fn a_page_the_tracker_hides_says_so_beside_the_list(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    fake.put_work(RKind::Anime, 3, "Velvet Hour", true);
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 1200.0),
+        listed(RKind::Anime, 3),
+    );
+    assert!(rig.has("work-tabs") && rig.has("work-page-failed"));
+    assert!(!rig.has("work-page-retry"), "nothing to try again");
+    rig.click("work-tab-episodes");
+    assert!(rig.has("work-groups"), "the list stays");
 }

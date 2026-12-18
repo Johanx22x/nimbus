@@ -75,6 +75,8 @@ pub struct Tracked {
     visible: bool,
     /// Whether the page shows an anime's airing schedule.
     episodes_wanted: bool,
+    /// The tab a work opens on.
+    first_tab: Tab,
     /// The sections read so far, per work, under [`Self::sections_tag`].
     sections: HashMap<RemoteKey, Sections>,
     /// The works in [`Self::sections`], most recently opened last.
@@ -105,6 +107,7 @@ impl Tracked {
             rows: details::ROWS_STEP,
             visible: true,
             episodes_wanted: true,
+            first_tab: Tab::Overview,
             sections: HashMap::new(),
             recent: VecDeque::new(),
             sections_tag: None,
@@ -184,7 +187,7 @@ impl Tracked {
         let other = self.key != Some(key);
         if other {
             self.stop_reads();
-            self.tab = Tab::Overview;
+            self.tab = self.first_tab;
             self.spoilers = false;
             self.synopsis_open = false;
             self.rows = details::ROWS_STEP;
@@ -267,6 +270,11 @@ impl Tracked {
     /// Episodes tab: not when it lists the episodes on disk.
     pub fn want_episodes(&mut self, wanted: bool) {
         self.episodes_wanted = wanted;
+    }
+
+    /// Sets the tab the next work opened opens on.
+    pub fn set_first_tab(&mut self, tab: Tab) {
+        self.first_tab = tab;
     }
 
     /// Whether its page is on screen.

@@ -484,6 +484,12 @@ impl WorkView {
         // On disk, the Episodes tab is the files: no schedule to read.
         let on_disk = self.item.as_ref().is_some_and(|i| i.local.is_some());
         self.tracked.want_episodes(!on_disk);
+        // A work on disk opens on its own chapters.
+        self.tracked.set_first_tab(if on_disk {
+            Tab::Episodes
+        } else {
+            Tab::Overview
+        });
         match self.item.as_ref().and_then(|i| i.remote) {
             Some(remote) if navigated => {
                 self.tracked.open(remote, cx);
@@ -512,9 +518,15 @@ impl WorkView {
     }
 
     /// Whether the tracker's tabs show: the work has an entry there and
-    /// its page arrived.
+    /// a tracker to read it from. They show while its page loads, with
+    /// grey blocks, so nothing jumps when it arrives or is read again.
     fn tabbed(&self) -> bool {
-        self.item.as_ref().is_some_and(|i| i.remote.is_some()) && self.tracked.details().is_some()
+        self.item.as_ref().is_some_and(|i| i.remote.is_some())
+            && !matches!(
+                self.tracked.state(),
+                remote_work::PageState::Idle
+                    | remote_work::PageState::Failed(remote_work::Failure::Unavailable)
+            )
     }
 
     /// What the back button says.
@@ -1310,9 +1322,9 @@ impl WorkView {
             .child(page_row(cb, work_header::top(header, cover_art, info, cx)));
         let [heading, list] =
             self.chapters_section(&item, list_width, &groups, &shown, opener.as_ref(), cx);
-        let page = match self.tracked.details().filter(|_| tabbed) {
-            Some(d) => {
-                let [tabs, body] = self.tracker_rows(d, &item, cb, [heading, list], cx);
+        let page = match item.remote.filter(|_| tabbed) {
+            Some(remote) => {
+                let [tabs, body] = self.tracker_rows(remote.kind, &item, cb, [heading, list], cx);
                 page.child(tabs).child(body)
             }
             None => page
@@ -1332,7 +1344,7 @@ impl WorkView {
     /// `list`, this page's heading and cards.
     fn tracker_rows(
         &self,
-        d: &tracker::MediaDetails,
+        kind: RemoteKind,
         item: &Item,
         cb: ContentBox,
         list: [AnyElement; 2],
@@ -1341,12 +1353,35 @@ impl WorkView {
         let theme = Theme::get(cx).clone();
         let t = &self.tracked;
         let tab = t.tab();
+        let tabs = details::tabs(tab, kind, cx);
+        let width = details::main_width(cb.width, &theme);
+        let Some(d) = t.details() else {
+            // Loading, or failed: the list stays; the rest waits, or says
+            // why it cannot come.
+            let failed = match t.state() {
+                remote_work::PageState::Failed(why) => Some(*why),
+                _ => None,
+            };
+            let main = match (tab, failed) {
+                (Tab::Episodes, _) => list.into_iter().collect(),
+                (_, Some(_)) => Vec::new(),
+                (_, None) => vec![details::main_skeleton(width, cx)],
+            };
+            let side = match failed {
+                Some(why) => details::page_failed(why, cx),
+                None => details::side_skeleton(cx),
+            };
+            return [
+                page_row(cb, tabs),
+                page_row(cb, remote_work::body(cb.width, main, Some(side), cx)),
+            ];
+        };
         let none = Sections::default();
         let sections = t.sections().unwrap_or(&none);
         let m = Main {
             details: d,
             sections,
-            width: details::main_width(cb.width, &theme),
+            width,
             now: t.now(),
             rows: t.rows(),
             images: &self.images,
@@ -1366,7 +1401,6 @@ impl WorkView {
             }
             Tab::Characters | Tab::Staff => vec![details::credits_tab(&m, tab, cx)],
         };
-        let tabs = details::tabs(tab, d.card.media.kind, cx);
         let side = details::side_panel(d, sections, t.spoilers(), cx);
         [
             page_row(cb, tabs),

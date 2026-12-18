@@ -70,7 +70,7 @@ impl Failure {
         }
     }
 
-    fn message(self) -> &'static str {
+    pub(super) fn message(self) -> &'static str {
         match self {
             Self::Hidden => "remote-work-hidden",
             Self::NotFound => "remote-work-not-found",
