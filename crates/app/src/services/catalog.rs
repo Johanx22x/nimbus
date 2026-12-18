@@ -25,8 +25,9 @@ use std::{
 
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
-    DiscoverFilters, DiscoverList, Error, Genre, MediaCard, MediaDetails, MediaKind, PageRequest,
-    ResultPage, SearchQuery, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
+    CharacterCredit, Credits, DiscoverFilters, DiscoverList, EpisodeInfo, Error, Genre, MediaCard,
+    MediaDetails, MediaKind, PageRequest, ResultPage, SearchQuery, StaffCredit, TimeRange, Tracker,
+    UserId, WorkFacts, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -231,6 +232,37 @@ impl Catalog {
     /// page that must not outlive the policy it was loaded with.
     pub fn details_tagged(&self, key: RemoteKey) -> (Result<MediaDetails, Error>, ReadTag) {
         self.read(|token, adult| self.tracker.media_details(token, key.kind, key.id, adult))
+    }
+
+    /// The facts, tags and links of a work's page, with the tag the read
+    /// was made under.
+    pub fn facts_tagged(&self, key: RemoteKey) -> (Result<WorkFacts, Error>, ReadTag) {
+        self.read(|token, adult| self.tracker.media_facts(token, key.kind, key.id, adult))
+    }
+
+    /// One page of a work's characters, with the tag the read was made
+    /// under.
+    pub fn characters_tagged(
+        &self,
+        key: RemoteKey,
+        page: PageRequest,
+    ) -> (Result<Credits<CharacterCredit>, Error>, ReadTag) {
+        self.read(|token, _| self.tracker.characters(token, key.kind, key.id, page))
+    }
+
+    /// One page of a work's staff, with the tag the read was made under.
+    pub fn staff_tagged(
+        &self,
+        key: RemoteKey,
+        page: PageRequest,
+    ) -> (Result<Credits<StaffCredit>, Error>, ReadTag) {
+        self.read(|token, _| self.tracker.staff(token, key.kind, key.id, page))
+    }
+
+    /// What the tracker knows of an anime's episodes, with the tag the
+    /// read was made under.
+    pub fn episodes_tagged(&self, key: RemoteKey) -> (Result<Vec<EpisodeInfo>, Error>, ReadTag) {
+        self.read(|token, _| self.tracker.episodes(token, key.id))
     }
 
     /// The first page of a text search of one kind.

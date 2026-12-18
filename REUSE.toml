@@ -29,6 +29,7 @@ path = [
     "crates/app/assets/icons/wifi-off.svg",
     "crates/app/assets/icons/panel-right.svg",
     "crates/app/assets/icons/picture-in-picture-2.svg",
+    "crates/app/assets/icons/star.svg",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Lucide Icons and Contributors"
@@ -50,6 +51,7 @@ path = [
     "crates/app/assets/icons/chevron-left.svg",
     "crates/app/assets/icons/chevron-right.svg",
     "crates/app/assets/icons/maximize.svg",
+    "crates/app/assets/icons/clock.svg",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = [

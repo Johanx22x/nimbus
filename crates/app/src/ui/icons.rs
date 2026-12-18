@@ -62,11 +62,15 @@ pub enum Icon {
     Mini,
     /// Back to the full view.
     Maximize,
+    /// A place in a ranking.
+    Star,
+    /// A countdown.
+    Clock,
 }
 
 impl Icon {
     /// Every icon, for the asset table and its tests.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::Home,
         Self::Library,
         Self::Discover,
@@ -90,6 +94,8 @@ impl Icon {
         Self::Dock,
         Self::Mini,
         Self::Maximize,
+        Self::Star,
+        Self::Clock,
     ];
 
     /// The asset path GPUI loads it from.
@@ -119,6 +125,8 @@ impl Icon {
             Self::Dock => "icons/panel-right.svg",
             Self::Mini => "icons/picture-in-picture-2.svg",
             Self::Maximize => "icons/maximize.svg",
+            Self::Star => "icons/star.svg",
+            Self::Clock => "icons/clock.svg",
         }
     }
 
@@ -154,6 +162,8 @@ impl Icon {
             Self::Dock => file!("panel-right"),
             Self::Mini => file!("picture-in-picture-2"),
             Self::Maximize => file!("maximize"),
+            Self::Star => file!("star"),
+            Self::Clock => file!("clock"),
         }
     }
 }

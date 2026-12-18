@@ -16,7 +16,7 @@ use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
     EntryUpdate, Error, Genre, ImageUrl, ListEntry, LoginFlow, Media, MediaCard, MediaDetails,
     MediaKind, ReleaseStatus, RemoteId, ResultPage, SearchQuery, Title, Tracker, UserId, Viewer,
-    fake::FakeTracker, sync::WorkKey as RemoteKey,
+    fake::{FakeTracker, WorkPage}, sync::WorkKey as RemoteKey,
 };
 
 use super::catalog::lock;
@@ -120,6 +120,11 @@ impl CatalogFake {
             kind,
             id: RemoteId(id),
         }
+    }
+
+    /// Sets what the work page's reads answer for the work `id`.
+    pub(crate) fn put_page(&self, id: u64, page: WorkPage) {
+        self.inner.put_work_page(RemoteId(id), page);
     }
 
     /// Adds an episode of the work `id`, airing at `at` (Unix seconds).
@@ -291,6 +296,48 @@ impl Tracker for CatalogFake {
             return Err(Error::AdultHidden);
         }
         Ok(found.clone())
+    }
+
+    fn media_facts(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        adult: AdultContent,
+    ) -> Result<tracker::WorkFacts, Error> {
+        drop(self.call("facts", token, adult)?);
+        self.inner.media_facts(token, kind, id, adult)
+    }
+
+    fn characters(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        page: tracker::PageRequest,
+    ) -> Result<tracker::Credits<tracker::CharacterCredit>, Error> {
+        drop(self.call("characters", token, AdultContent::Exclude)?);
+        self.inner.characters(token, kind, id, page)
+    }
+
+    fn staff(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        page: tracker::PageRequest,
+    ) -> Result<tracker::Credits<tracker::StaffCredit>, Error> {
+        drop(self.call("staff", token, AdultContent::Exclude)?);
+        self.inner.staff(token, kind, id, page)
+    }
+
+    fn episodes(
+        &self,
+        token: Option<&AccessToken>,
+        id: RemoteId,
+    ) -> Result<Vec<tracker::EpisodeInfo>, Error> {
+        drop(self.call("episodes", token, AdultContent::Exclude)?);
+        self.inner.episodes(token, id)
     }
 
     fn search_page(
