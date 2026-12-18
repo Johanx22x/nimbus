@@ -5,12 +5,10 @@
 //! one place. Views read them from the [`Theme`] global and never write a
 //! literal colour or size.
 //!
-//! Colours and the font follow design direction A, "Shelf", on a dark
-//! background (chosen 2026-12-17). Spacing, radii and type sizes are still
-//! placeholders until the mock-ups fix them; views need no change when
-//! they do.
+//! Every token follows design direction A, "Shelf", on a dark background
+//! (chosen 2026-12-17), as the approved prototype draws it.
 
-use gpui::{App, Global, Pixels, Rgba, SharedString, px, rgb};
+use gpui::{App, Global, Pixels, Rgba, SharedString, px, rgb, rgba};
 
 /// Colours by role, not by hue.
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +33,24 @@ pub struct Colors {
     pub on_accent: Rgba,
     /// Placeholder fill for images not loaded yet.
     pub placeholder: Rgba,
+    /// The sidebar, a shade below the background.
+    pub sidebar: Rgba,
+    /// A surface raised above `surface`: the selected list, a hovered row.
+    pub surface_raised: Rgba,
+    /// Text between body and muted: list names, chips.
+    pub text_sub: Rgba,
+    /// The accent under the pointer.
+    pub accent_hover: Rgba,
+    /// Done: a read chapter.
+    pub success: Rgba,
+    /// Dark glass over artwork: badges, the back button.
+    pub overlay: Rgba,
+    /// Behind a dialog.
+    pub backdrop: Rgba,
+    /// The anime kind badge: text and fill.
+    pub anime: (Rgba, Rgba),
+    /// The manga kind badge: text and fill.
+    pub manga: (Rgba, Rgba),
 }
 
 /// The spacing scale, small to large.
@@ -61,6 +77,10 @@ pub struct Radii {
     pub md: Pixels,
     /// Large panels and dialogs.
     pub lg: Pixels,
+    /// List panels and dialogs.
+    pub xl: Pixels,
+    /// Pills: the back button, kind badges.
+    pub pill: Pixels,
 }
 
 /// Type sizes.
@@ -74,6 +94,29 @@ pub struct TypeScale {
     pub title: Pixels,
     /// Screen titles.
     pub headline: Pixels,
+    /// A work's title on its page.
+    pub display: Pixels,
+}
+
+/// Fixed sizes of the layout, from the design.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    /// Sidebar width.
+    pub sidebar: Pixels,
+    /// The library's list column.
+    pub lists: Pixels,
+    /// Narrowest a cover card gets in the grid.
+    pub card_min: Pixels,
+    /// Gap between grid columns.
+    pub grid_gap_x: Pixels,
+    /// Gap between grid rows.
+    pub grid_gap_y: Pixels,
+    /// Height of a control: buttons, inputs.
+    pub control: Pixels,
+    /// The work page's banner.
+    pub banner: Pixels,
+    /// The work page's cover.
+    pub detail_cover: Pixels,
 }
 
 /// UI font families to try, in order. GPUI's `.SystemUIFont` does not
@@ -101,6 +144,8 @@ pub struct Theme {
     pub radii: Radii,
     /// Type sizes.
     pub text: TypeScale,
+    /// Layout sizes.
+    pub layout: Layout,
     /// The UI font family, resolved against the installed fonts.
     pub font_family: SharedString,
 }
@@ -122,9 +167,17 @@ impl Theme {
                 text: rgb(0x00ec_edee),
                 text_muted: rgb(0x009b_a1a6),
                 accent: rgb(0x00f2_a541),
-                // Not in the brief yet: the page colour on the accent.
-                on_accent: rgb(0x0011_1316),
+                on_accent: rgb(0x001a_1206),
                 placeholder: rgb(0x0023_272c),
+                sidebar: rgb(0x000f_1114),
+                surface_raised: rgb(0x001e_2226),
+                text_sub: rgb(0x00c9_cdd1),
+                accent_hover: rgb(0x00f6_c27a),
+                success: rgb(0x005b_c08a),
+                overlay: rgba(0x0d0e_10d1),
+                backdrop: rgba(0x0000_008c),
+                anime: (rgb(0x009c_c9f5), rgb(0x0015_263a)),
+                manga: (rgb(0x00f6_c27a), rgb(0x002e_2615)),
             },
             spacing: Spacing {
                 xs: px(4.0),
@@ -134,15 +187,28 @@ impl Theme {
                 xl: px(24.0),
             },
             radii: Radii {
-                sm: px(4.0),
-                md: px(6.0),
+                sm: px(6.0),
+                md: px(9.0),
                 lg: px(10.0),
+                xl: px(14.0),
+                pill: px(20.0),
             },
             text: TypeScale {
                 small: px(12.0),
                 body: px(14.0),
                 title: px(18.0),
-                headline: px(24.0),
+                headline: px(30.0),
+                display: px(40.0),
+            },
+            layout: Layout {
+                sidebar: px(232.0),
+                lists: px(230.0),
+                card_min: px(150.0),
+                grid_gap_x: px(18.0),
+                grid_gap_y: px(26.0),
+                control: px(44.0),
+                banner: px(280.0),
+                detail_cover: px(210.0),
             },
             font_family,
         }

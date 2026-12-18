@@ -20,6 +20,7 @@ use crate::{
     i18n::Translate,
     images::{DEFAULT_BUDGET, ImageCache},
     prefs::{self, Prefs},
+    services::{self, Services, session::LazyKeyring},
     settings::{Settings, SettingsStore, WindowGeometry},
     theme::{FONT_PREFERENCE, Theme, pick_font},
     ui::root::AppRoot,
@@ -144,6 +145,8 @@ pub fn run() -> ExitCode {
         .detach();
 
         let images = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let config = services_config(Prefs::settings(cx));
+        let services = cx.new(|cx| Services::start(config, cx));
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
@@ -151,7 +154,7 @@ pub fn run() -> ExitCode {
                 Prefs::record(cx, |s| s.window = Some(geometry));
                 true
             });
-            cx.new(|cx| AppRoot::new(images, window, cx))
+            cx.new(|cx| AppRoot::new(images, services, window, cx))
         });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -181,6 +184,33 @@ pub fn run() -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// The real store, tracker adapter and keyring. The tracker is the one
+/// place the app picks an adapter; without a data directory for list
+/// backups there is no tracker, so no list edit can skip its backup.
+fn services_config(settings: &Settings) -> services::Config {
+    let store = match storage::Store::open_default() {
+        Ok(store) => Some(store),
+        Err(err) => {
+            tracing::error!("the library database cannot be opened: {err}");
+            None
+        }
+    };
+    let backup_dir = tracker::backup::default_dir();
+    let tracker = backup_dir.as_ref().map(|_| {
+        let clients = tracker::anilist::ClientIds::from_env();
+        std::sync::Arc::new(tracker::anilist::Client::new(clients))
+            as std::sync::Arc<dyn tracker::Tracker>
+    });
+    services::Config {
+        store,
+        tokens: Box::new(LazyKeyring::new(tracker::anilist::ID)),
+        tracker,
+        folders: settings.library.folders.clone(),
+        backup_dir: backup_dir.unwrap_or_default(),
+        debounce: services::worker::DEBOUNCE,
+    }
 }
 
 /// Saves the window geometry, then quits. Quitting skips the close handler,

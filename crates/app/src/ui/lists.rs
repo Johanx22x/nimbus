@@ -1,0 +1,553 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The list dialog: "New list" and "Add to list". Every change goes
+//! through the tracker crate's list editor, and nothing is sent before
+//! the user has seen the dry run: the exact changes, as the tracker would
+//! receive them, behind a confirm button. The editor then checks the
+//! account and backs the lists up before it writes.
+
+use fluent_bundle::FluentArgs;
+use gpui::{
+    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use tracker::{
+    Error, ListOp, MAX_LIST_NAME, MediaKind, PlannedMutation, RemoteId, valid_list_name,
+};
+
+use super::{
+    ghost_button,
+    input::{FieldEvent, TextField},
+    primary_button,
+};
+use crate::{
+    i18n::Translate,
+    services::{Services, sync::ListError},
+    theme::Theme,
+};
+
+/// Asks the root to open the dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenListDialog {
+    /// Make a new list of this kind.
+    Create(MediaKind),
+    /// Add a work to one of the user's lists.
+    AddTo {
+        /// Anime or manga.
+        kind: MediaKind,
+        /// The work on the tracker.
+        media: RemoteId,
+        /// The lists it is in now.
+        current: Vec<String>,
+        /// The user's lists of this kind.
+        available: Vec<String>,
+    },
+}
+
+/// What the dialog tells the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogEvent {
+    /// Close it; nothing more to do.
+    Close,
+    /// A list was made.
+    Created {
+        /// Its kind.
+        kind: MediaKind,
+        /// Its name.
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    /// Typing a name.
+    Edit,
+    /// Picking a list to add the work to.
+    Pick,
+    /// Asking for the dry run.
+    Checking,
+    /// Showing what would be sent.
+    Review(ListOp, Vec<PlannedMutation>),
+    /// Sending it.
+    Applying,
+    /// It did not happen.
+    Failed(SharedString),
+}
+
+/// The dialog.
+pub struct ListDialog {
+    services: Entity<Services>,
+    request: OpenListDialog,
+    step: Step,
+    field: Option<Entity<TextField>>,
+    hint: Option<SharedString>,
+    task: Option<Task<()>>,
+}
+
+impl EventEmitter<DialogEvent> for ListDialog {}
+
+/// What a list error means to the user.
+pub fn error_text(e: &ListError, cx: &gpui::App) -> SharedString {
+    let id = match e {
+        ListError::SignedOut => "list-error-signed-out",
+        ListError::Tracker(e) if e.needs_login() => "list-error-expired",
+        ListError::Tracker(e) if e.is_transient() => "list-error-offline",
+        ListError::Tracker(Error::Conflict(_)) => "list-error-exists",
+        ListError::Tracker(Error::Invalid(_)) => "list-error-invalid-name",
+        ListError::Tracker(Error::Backup(_)) => "list-error-backup",
+        ListError::Tracker(Error::WrongAccount { .. }) => "list-error-account",
+        ListError::Tracker(Error::UnexpectedChange(_) | Error::NameAltered { .. }) => {
+            "list-error-unexpected"
+        }
+        ListError::Tracker(other) => {
+            let mut args = FluentArgs::new();
+            args.set("detail", other.to_string());
+            return cx.t_args("list-error-other", &args);
+        }
+    };
+    cx.t(id)
+}
+
+impl ListDialog {
+    /// A dialog for `request`.
+    pub fn new(
+        services: Entity<Services>,
+        request: OpenListDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (step, field) = match request {
+            OpenListDialog::Create(_) => {
+                let field =
+                    cx.new(|cx| TextField::new(cx.t("list-name-placeholder"), MAX_LIST_NAME, cx));
+                cx.subscribe(&field, |this, _, event, cx| match event {
+                    FieldEvent::Submit => this.check_name(cx),
+                    FieldEvent::Cancel => cx.emit(DialogEvent::Close),
+                    FieldEvent::Changed => {
+                        this.hint = None;
+                        cx.notify();
+                    }
+                })
+                .detach();
+                let handle = gpui::Focusable::focus_handle(field.read(cx), cx);
+                window.focus(&handle, cx);
+                (Step::Edit, Some(field))
+            }
+            OpenListDialog::AddTo { .. } => (Step::Pick, None),
+        };
+        Self {
+            services,
+            request,
+            step,
+            field,
+            hint: None,
+            task: None,
+        }
+    }
+
+    /// The field, for tests.
+    #[must_use]
+    pub fn field(&self) -> Option<&Entity<TextField>> {
+        self.field.as_ref()
+    }
+
+    /// Whether the dry run is on screen.
+    #[must_use]
+    pub fn reviewing(&self) -> Option<&[PlannedMutation]> {
+        match &self.step {
+            Step::Review(_, m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The failure shown, if any.
+    #[must_use]
+    pub fn failure(&self) -> Option<&SharedString> {
+        match &self.step {
+            Step::Failed(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Checks the typed name, then asks for the dry run.
+    pub fn check_name(&mut self, cx: &mut Context<Self>) {
+        let (OpenListDialog::Create(kind), Some(field)) = (&self.request, &self.field) else {
+            return;
+        };
+        let name = field.read(cx).text().to_owned();
+        if valid_list_name(&name).is_none() {
+            self.hint = Some(cx.t("list-error-invalid-name"));
+            cx.notify();
+            return;
+        }
+        let op = ListOp::CreateList { kind: *kind, name };
+        self.plan(op, cx);
+    }
+
+    /// Picks `list` to add the work to, then asks for the dry run.
+    pub fn pick(&mut self, list: &str, cx: &mut Context<Self>) {
+        let OpenListDialog::AddTo {
+            kind,
+            media,
+            current,
+            ..
+        } = &self.request
+        else {
+            return;
+        };
+        let mut lists = current.clone();
+        lists.push(list.to_owned());
+        let op = ListOp::SetEntryLists {
+            kind: *kind,
+            media: *media,
+            lists,
+        };
+        self.plan(op, cx);
+    }
+
+    fn plan(&mut self, op: ListOp, cx: &mut Context<Self>) {
+        let Some(reply) = self.services.read(cx).plan_list(op.clone()) else {
+            self.step = Step::Failed(cx.t("list-error-signed-out"));
+            cx.notify();
+            return;
+        };
+        self.step = Step::Checking;
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = reply.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                this.step = match result {
+                    Ok(Ok(planned)) => Step::Review(op, planned),
+                    Ok(Err(e)) => Step::Failed(error_text(&e, cx)),
+                    Err(_) => Step::Failed(cx.t("list-error-signed-out")),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Sends the reviewed change.
+    pub fn confirm(&mut self, cx: &mut Context<Self>) {
+        let Step::Review(op, _) = &self.step else {
+            return;
+        };
+        let op = op.clone();
+        let Some(reply) = self.services.read(cx).apply_list(op.clone()) else {
+            return;
+        };
+        self.step = Step::Applying;
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = reply.recv().await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(())) => cx.emit(match op {
+                    ListOp::CreateList { kind, name } => DialogEvent::Created { kind, name },
+                    _ => DialogEvent::Close,
+                }),
+                Ok(Err(e)) => {
+                    this.step = Step::Failed(error_text(&e, cx));
+                    cx.notify();
+                }
+                Err(_) => {
+                    this.step = Step::Failed(cx.t("list-error-signed-out"));
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        self.step = match self.request {
+            OpenListDialog::Create(_) => Step::Edit,
+            OpenListDialog::AddTo { .. } => Step::Pick,
+        };
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_lines)] // One arm per step, each a small tree.
+    fn body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let note = |text: SharedString| {
+            div()
+                .text_size(theme.text.small)
+                .text_color(c.text_muted)
+                .child(text)
+        };
+        match &self.step {
+            Step::Edit => div()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.md)
+                .child(note(cx.t("list-name-note")))
+                .when_some(self.field.clone(), gpui::ParentElement::child)
+                .when_some(self.hint.clone(), |d, h| {
+                    d.child(
+                        div()
+                            .text_size(theme.text.small)
+                            .text_color(c.accent)
+                            .child(h),
+                    )
+                })
+                .into_any_element(),
+            Step::Pick => {
+                let OpenListDialog::AddTo {
+                    current, available, ..
+                } = &self.request
+                else {
+                    return div().into_any_element();
+                };
+                let free: Vec<_> = available
+                    .iter()
+                    .filter(|n| !current.contains(n))
+                    .cloned()
+                    .collect();
+                if free.is_empty() {
+                    return note(cx.t("list-pick-none")).into_any_element();
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(note(cx.t("list-pick-note")))
+                    .children(free.into_iter().enumerate().map(|(i, name)| {
+                        let label = name.clone();
+                        div()
+                            .id(("pick", i))
+                            .min_h(px(40.0))
+                            .px(theme.spacing.md)
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .rounded(px(8.0))
+                            .text_color(c.text_sub)
+                            .hover(move |s| s.bg(c.surface_raised))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick(&name, cx)))
+                            .child(
+                                div()
+                                    .size(px(9.0))
+                                    .rounded(px(3.0))
+                                    .bg(super::library::swatch(i)),
+                            )
+                            .child(label)
+                    }))
+                    .into_any_element()
+            }
+            Step::Checking | Step::Applying => note(cx.t(if matches!(self.step, Step::Checking) {
+                "list-checking"
+            } else {
+                "list-applying"
+            }))
+            .into_any_element(),
+            Step::Review(_, planned) => div()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.md)
+                .child(note(cx.t("list-review-note")))
+                .children(planned.iter().map(|m| {
+                    let vars = serde_json::to_string_pretty(&m.variables).unwrap_or_default();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.spacing.xs)
+                        .p(theme.spacing.md)
+                        .rounded(theme.radii.lg)
+                        .bg(c.background)
+                        .border_1()
+                        .border_color(c.border)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(theme.text.small)
+                                .child(m.operation.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family("monospace")
+                                .text_size(theme.text.small)
+                                .text_color(c.text_sub)
+                                .whitespace_normal()
+                                .child(vars),
+                        )
+                }))
+                .child(note(cx.t("list-review-backup")))
+                .into_any_element(),
+            Step::Failed(msg) => div()
+                .text_size(theme.text.body)
+                .text_color(c.accent)
+                .child(msg.clone())
+                .into_any_element(),
+        }
+    }
+}
+
+impl Render for ListDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let title = cx.t(match self.request {
+            OpenListDialog::Create(_) => "list-new-title",
+            OpenListDialog::AddTo { .. } => "list-add-title",
+        });
+        let body = self.body(cx);
+        let cancel = ghost_button(
+            "dialog-cancel",
+            cx.t("dialog-cancel"),
+            cx,
+            cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close)),
+        );
+        let actions = match &self.step {
+            Step::Edit => Some(
+                primary_button(
+                    "dialog-next",
+                    cx.t("list-check"),
+                    cx,
+                    cx.listener(|this, _, _, cx| this.check_name(cx)),
+                )
+                .into_any_element(),
+            ),
+            Step::Review(..) => Some(
+                div()
+                    .flex()
+                    .gap(theme.spacing.sm)
+                    .child(ghost_button(
+                        "dialog-back",
+                        cx.t("dialog-back"),
+                        cx,
+                        cx.listener(|this, _, _, cx| this.back(cx)),
+                    ))
+                    .child(primary_button(
+                        "dialog-confirm",
+                        cx.t("list-confirm"),
+                        cx,
+                        cx.listener(|this, _, _, cx| this.confirm(cx)),
+                    ))
+                    .into_any_element(),
+            ),
+            Step::Failed(_) => Some(
+                ghost_button(
+                    "dialog-back",
+                    cx.t("dialog-back"),
+                    cx,
+                    cx.listener(|this, _, _, cx| this.back(cx)),
+                )
+                .into_any_element(),
+            ),
+            _ => None,
+        };
+        div()
+            .id("list-dialog")
+            .w(px(460.0))
+            .max_h(px(620.0))
+            .overflow_y_scroll()
+            .p(px(22.0))
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.lg)
+            .rounded(theme.radii.xl)
+            .bg(c.surface)
+            .border_1()
+            .border_color(c.border_strong)
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .text_size(px(17.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(theme.spacing.sm)
+                    .child(cancel)
+                    .children(actions),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+    use tracker::fake::FakeWrite;
+
+    use super::*;
+    use crate::services::{Config, session::Fixed, sync::tests as fixtures};
+
+    #[gpui::test]
+    fn adding_to_a_list_shows_the_new_set_and_sends_it_only_on_confirm(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let f = fixtures::fixture();
+        let fake = f.fake.clone();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: std::time::Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pump();
+        worker.pass();
+        let request = OpenListDialog::AddTo {
+            kind: MediaKind::Manga,
+            media: RemoteId(10),
+            current: Vec::new(),
+            available: vec!["Weekend reads".into()],
+        };
+        let (dialog, cx) =
+            cx.add_window_view(|window, cx| ListDialog::new(services.clone(), request, window, cx));
+        cx.run_until_parked();
+        dialog.update(cx, |d, cx| d.pick("Weekend reads", cx));
+        assert_eq!(worker.pump(), 1);
+        cx.run_until_parked();
+        dialog.read_with(cx, |d, _| {
+            let planned = d.reviewing().expect("the dry run is shown");
+            assert_eq!(planned.len(), 1);
+        });
+        assert_eq!(fake.writes(), Vec::<FakeWrite>::new());
+        dialog.update(cx, ListDialog::confirm);
+        assert_eq!(worker.pump(), 1);
+        cx.run_until_parked();
+        assert_eq!(
+            fake.writes(),
+            [FakeWrite::SetEntryLists {
+                kind: MediaKind::Manga,
+                media: RemoteId(10),
+                lists: vec!["Weekend reads".into()],
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn a_bad_name_is_refused_before_asking_the_tracker(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let (dialog, cx) = cx.add_window_view(|window, cx| {
+            ListDialog::new(
+                services.clone(),
+                OpenListDialog::Create(MediaKind::Anime),
+                window,
+                cx,
+            )
+        });
+        cx.simulate_input(" leading space");
+        cx.simulate_keystrokes("enter");
+        dialog.read_with(cx, |d, _| {
+            assert!(d.hint.is_some());
+            assert!(matches!(d.step, Step::Edit));
+        });
+    }
+}

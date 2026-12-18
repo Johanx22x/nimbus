@@ -36,7 +36,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`) |
 | aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`) |
 | rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`) |
-| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies | in use (`tracker`) |
+| serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming | in use (`tracker`, app) |
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
 | getrandom | MIT OR Apache-2.0 | Login state from the OS random source | in use (`tracker`) |

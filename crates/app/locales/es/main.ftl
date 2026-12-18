@@ -9,7 +9,6 @@ window-title = { -app-name }
 ## Navigation
 
 nav-back = Atrás
-nav-forward = Adelante
 nav-library = Biblioteca
 nav-settings = Ajustes
 nav-account = Cuenta
@@ -17,14 +16,105 @@ nav-account = Cuenta
 ## Library
 
 library-title = Biblioteca
-library-hint = Entradas de muestra hasta que la biblioteca esté hecha.
-library-item = Obra { $number }
+library-works = { $count ->
+    [one] 1 obra
+   *[other] { $count } obras
+}
+library-empty = Aún no hay nada aquí.
+library-scanning = Buscando archivos nuevos…
+media-anime = Anime
+media-manga = Manga
+kind-anime = ANIME
+kind-manga = MANGA
+lists-status = Estado
+lists-mine = Mis listas
+lists-new = ＋ Nueva lista
+status-current-anime = Viendo
+status-current-manga = Leyendo
+status-planning = Pendiente
+status-paused = En pausa
+status-completed = Completado
+status-dropped = Abandonado
+status-repeating-anime = Volviendo a ver
+status-repeating-manga = Releyendo
+filter-all = Todo
+filter-on-disk = En disco
+filter-tracker-only = Solo en el tracker
+progress-chapters = Cap. { $done }
+progress-chapters-of = Cap. { $done } de { $total }
+progress-episodes = Ep. { $done }
+progress-episodes-of = Ep. { $done } de { $total }
+back-to-library-list = Biblioteca · { $list }
+
+## Sync
+
+sync-waiting = { $count ->
+    [one] 1 cambio pendiente de sincronizar
+   *[other] { $count } cambios pendientes de sincronizar
+}
+sync-expired = Vuelve a iniciar sesión para sincronizar
 
 ## Work detail
 
-work-title = Obra { $number }
-work-placeholder = Aquí aparecerán los detalles de la obra.
-work-read = Leer
+work-missing = Esta obra ya no está en la biblioteca.
+work-continue = Continuar · { $line }
+work-status = Estado: { $status }
+work-score = Nota: { $score }
+work-in-lists = En listas
+work-add-to-list = ＋ Añadir a una lista
+work-read = { $done } / { $total } capítulos leídos
+work-watched = { $done } / { $total } episodios vistos
+work-on-disk = { $count ->
+    [one] 1 capítulo en disco
+   *[other] { $count } capítulos en disco
+}
+work-chapters = Capítulos
+work-episodes = Episodios
+work-chapter = Capítulo { $number }
+work-volume = Tomo { $number }
+work-episode = Episodio { $number }
+work-read-of = { $done } de { $total }
+work-page = Página { $page }
+work-nothing-on-disk = No hay capítulos en disco. Añade la carpeta que los contiene en Ajustes.
+work-no-episodes = No hay episodios que mostrar.
+meta-episodes = { $count ->
+    [one] 1 episodio
+   *[other] { $count } episodios
+}
+meta-volumes = { $count ->
+    [one] 1 tomo
+   *[other] { $count } tomos
+}
+meta-chapters = { $count ->
+    [one] 1 capítulo
+   *[other] { $count } capítulos
+}
+
+## Lists
+
+list-new-title = Nueva lista
+list-add-title = Añadir a una lista
+list-name-note = Nombre, también visible en tu tracker
+list-name-placeholder = Para el finde
+list-check = Revisar
+list-checking = Consultando con tu tracker…
+list-review-note = Esto es exactamente lo que se enviará. Todavía no ha cambiado nada.
+list-review-backup = Se hace una copia de tus listas antes del primer cambio.
+list-confirm = Confirmar
+list-applying = Enviando…
+list-pick-note = Elige una lista
+list-pick-none = Esta obra ya está en todas tus listas.
+list-error-signed-out = Inicia sesión para cambiar tus listas.
+list-error-expired = Tu sesión ha caducado. Vuelve a iniciar sesión para cambiar tus listas.
+list-error-offline = No se puede contactar con tu tracker. Inténtalo más tarde.
+list-error-exists = Ya existe una lista con ese nombre.
+list-error-invalid-name = Usa de 1 a 64 caracteres, sin espacios al principio ni al final.
+list-error-backup = No se pudo hacer copia de tus listas, así que no se envió nada.
+list-error-account = El tracker respondió por otra cuenta, así que no se envió nada.
+list-error-unexpected = El tracker cambió algo más. Revisa tus listas allí.
+list-error-other = No ha funcionado: { $detail }
+dialog-cancel = Cancelar
+dialog-back = Atrás
 
 ## Reader
 
