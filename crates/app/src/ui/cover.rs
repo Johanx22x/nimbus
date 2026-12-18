@@ -393,7 +393,6 @@ impl CoverCard {
     }
 
     /// The card.
-    #[allow(clippy::too_many_lines)] // The card's tree, top to bottom.
     pub fn render(self, cx: &App) -> Stateful<Div> {
         let theme = Theme::get(cx);
         let c = theme.colors;
@@ -438,25 +437,13 @@ impl CoverCard {
                         .absolute()
                         .left(inset)
                         .bottom(if self.progress.is_some() {
-                            inset + px(4.0)
+                            BAR_INSET + BAR_HEIGHT + theme.spacing.xs
                         } else {
                             inset
                         }),
                 )
             })
-            .when_some(self.progress, |d, f| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(4.0))
-                        .rounded_b(r)
-                        .bg(c.progress_track)
-                        .child(div().h_full().w(relative(f)).rounded_bl(r).bg(c.accent)),
-                )
-            });
+            .when_some(self.progress, |d, f| d.child(progress_bar(f, theme)));
         let selector = self.selector.clone();
         let card = div()
             .id(self.id)
@@ -502,6 +489,34 @@ impl CoverCard {
 /// Space between a card's title and its meta line: the prototype's 8 px
 /// gap less its -3 px margin.
 const META_GAP: Pixels = px(5.0);
+
+/// The progress bar's height.
+const BAR_HEIGHT: Pixels = px(4.0);
+/// The progress bar's inset from the cover's sides and bottom. GPUI
+/// clamps a corner to half the bar's height and cannot clip to a rounded
+/// cover, so a bar flush with the bottom would poke out of its rounded
+/// corners; inset this far, a pill-shaped bar stays inside them.
+const BAR_INSET: Pixels = px(6.0);
+
+/// A progress bar `fraction` full, along the bottom of a cover.
+fn progress_bar(fraction: f32, theme: &Theme) -> gpui::Div {
+    let c = theme.colors;
+    div()
+        .absolute()
+        .left(BAR_INSET)
+        .right(BAR_INSET)
+        .bottom(BAR_INSET)
+        .h(BAR_HEIGHT)
+        .rounded(theme.radii.pill)
+        .bg(c.progress_track)
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction))
+                .rounded(theme.radii.pill)
+                .bg(c.accent),
+        )
+}
 
 /// The image cache's state for `source`; `None` for generated art, or a
 /// tracker image this instance does not download.
@@ -595,6 +610,32 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    /// Whether the point `(x, y)` from a corner of a box rounded `r` lies
+    /// inside the rounding.
+    fn inside_corner(x: f32, y: f32, radius: f32) -> bool {
+        x >= radius || y >= radius || (radius - x).hypot(radius - y) <= radius
+    }
+
+    #[test]
+    fn a_full_progress_bar_stays_inside_the_rounded_cover() {
+        let corner = crate::theme::Theme::shelf_dark("sans-serif".into())
+            .radii
+            .md
+            .as_f32();
+        let end = super::BAR_HEIGHT.as_f32() / 2.0;
+        // The bar's ends are half circles: check points around the end
+        // nearest the corner.
+        let centre = super::BAR_INSET.as_f32() + end;
+        for step in 0..=16_u8 {
+            let angle = f32::from(step) * std::f32::consts::TAU / 16.0;
+            let (px_x, px_y) = (centre + angle.cos() * end, centre + angle.sin() * end);
+            assert!(
+                inside_corner(px_x, px_y, corner),
+                "({px_x}, {px_y}) is outside a {corner} px corner"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]
