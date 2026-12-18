@@ -406,9 +406,30 @@ pub struct Scan {
     pub folders: Vec<PathBuf>,
 }
 
+/// The path `folder` is stored under: an older settings file may have
+/// listed it through a link, and the stored records must be found again
+/// when it is added back by its resolved path.
+fn stored_as(store: &Store, folder: &Path) -> PathBuf {
+    let Ok(stored) = store.folders() else {
+        return folder.to_owned();
+    };
+    if stored.iter().any(|f| f.path == folder) {
+        return folder.to_owned();
+    }
+    let Ok(resolved) = folder.canonicalize() else {
+        return folder.to_owned();
+    };
+    stored
+        .into_iter()
+        .find(|f| f.path.canonicalize().is_ok_and(|p| p == resolved))
+        .map_or_else(|| folder.to_owned(), |f| f.path)
+}
+
 /// Marks every work of the stored folder at `path` missing, keeping what
 /// is stored for them. Nothing happens if the folder is not stored.
 fn retire_folder(store: &Store, path: &std::path::Path) {
+    let path = stored_as(store, path);
+    let path = path.as_path();
     let Ok(folders) = store.folders() else {
         return;
     };
@@ -468,8 +489,12 @@ pub(crate) fn run_scan_with(
     }
     let mut skipped = 0;
     for root in folders.iter().filter(|p| p.is_absolute()) {
-        let known = known_files(store, root);
-        let scanned = scan::scan_counted(root, &known);
+        let stored = stored_as(store, root);
+        let known = known_files(store, &stored);
+        let scanned = scan::scan_counted(root, &known).map(|(mut lib, n)| {
+            lib.folder = stored;
+            (lib, n)
+        });
         // Removed while it was being read: storing it would bring it back.
         if !(hooks.listed)(root) {
             tracing::info!("{} was removed during its scan", root.display());
@@ -774,5 +799,36 @@ mod tests {
             !titles(&f.store).contains(&"Paper Kite".to_owned()),
             "the removed folder stayed out"
         );
+    }
+
+    #[test]
+    fn a_folder_stored_through_a_link_keeps_its_records_by_its_real_path() {
+        let f = crate::services::sync::tests::fixture();
+        let (_dir, shelf) = library();
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("shelf");
+        std::os::unix::fs::symlink(&shelf, &link).unwrap();
+        let (tx, _rx) = async_channel::unbounded();
+        let scan = |folders: Vec<PathBuf>, retire: Vec<PathBuf>| {
+            run_scan(&f.store, None, &Scan { retire, folders }, &tx, None);
+        };
+        let kite = || {
+            f.store
+                .works(None)
+                .unwrap()
+                .into_iter()
+                .find(|w| w.title == "Paper Kite")
+                .map(|w| w.id)
+        };
+        // An older settings file listed it through the link.
+        scan(vec![link.clone()], Vec::new());
+        let work = kite().expect("scanned");
+        // Removed and added back by its resolved path.
+        let real = shelf.canonicalize().unwrap();
+        scan(Vec::new(), vec![real.clone()]);
+        assert_eq!(kite(), None, "the resolved path retires it");
+        scan(vec![real], Vec::new());
+        assert_eq!(kite(), Some(work), "the same work, with its records");
+        assert_eq!(f.store.folders().unwrap().len(), 2, "no third folder");
     }
 }
