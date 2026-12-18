@@ -596,6 +596,19 @@ fn format_options(cx: &App) -> Vec<SharedString> {
         .collect()
 }
 
+/// What a narrow month cell's count says when pointed at: "4 episodes",
+/// and "· Premiere" when one of them is a first episode.
+fn tally_label(cell: &MonthCell, cx: &App) -> SharedString {
+    let mut args = FluentArgs::new();
+    args.set("count", cell.shown.len() + cell.more);
+    let count = cx.t_args("schedule-episodes", &args);
+    if cell.premiere {
+        format!("{count} · {}", cx.t("schedule-premiere")).into()
+    } else {
+        count
+    }
+}
+
 /// Whether the week is wide enough for seven columns.
 fn seven_columns(width: Pixels) -> bool {
     width + px(0.01) >= COLUMN_MIN * 7.0 + WEEK_GAP * 6.0
@@ -1301,9 +1314,31 @@ impl ScheduleView {
         }
         let theme = Theme::get(cx);
         let c = theme.colors;
+        let label = tally_label(cell, cx);
+        // A premiere anywhere that day, under +N more too, rings the count.
+        let count = div()
+            .flex_none()
+            .px(px(4.0))
+            .rounded(theme.radii.pill)
+            .border_1()
+            .text_size(theme.text.micro)
+            .line_height(relative(theme.line.control))
+            .map(|d| {
+                if cell.premiere {
+                    d.debug_selector(move || format!("schedule-count-premiere-{i}"))
+                        .border_color(c.accent)
+                        .text_color(c.accent)
+                } else {
+                    d.border_color(gpui::transparent_black())
+                        .text_color(c.text_muted)
+                }
+            })
+            .child(total.to_string());
         Some(
             div()
+                .id(("schedule-count", i))
                 .debug_selector(move || format!("schedule-count-{i}"))
+                .tooltip(super::activity::tooltip(label))
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -1312,13 +1347,7 @@ impl ScheduleView {
                     let color = Tag::of(e).map_or(c.text_muted, |t| t.colours(theme).0);
                     div().flex_none().size(px(6.0)).rounded_full().bg(color)
                 }))
-                .child(
-                    div()
-                        .text_size(theme.text.micro)
-                        .line_height(relative(theme.line.control))
-                        .text_color(c.text_muted)
-                        .child(total.to_string()),
-                )
+                .child(count)
                 .into_any_element(),
         )
     }
@@ -2091,15 +2120,40 @@ mod tests {
 
     #[gpui::test]
     fn narrow_month_cells_show_a_tally_and_wide_ones_covers(cx: &mut TestAppContext) {
-        let mut r = rig_beside(cx, Ok(busy_week()), Some(px(232.0)));
+        // Today, the 17th, has four: one more than a cell lists. The
+        // fourth is a premiere, hidden under +1 more.
+        let mut week = busy_week();
+        week.retain(|l| l.airing.episode != 1);
+        week.push(listing(90, 5, noon() + HOUR * 5, Some("Fourth")));
+        week.push(listing(91, 5, noon() + HOUR * 6, Some("Fifth")));
+        week.push(listing(92, 1, noon() + HOUR * 7, Some("Premiere")));
+        let mut r = rig_beside(cx, Ok(week), Some(px(232.0)));
         r.click("schedule-scope-all");
         r.click("schedule-view-month");
         r.cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
         assert!(!r.drawn("schedule-mini-17-0"), "no covers in a narrow cell");
         assert!(r.drawn("schedule-count-17"));
-        assert!(!r.drawn("schedule-more-17"));
+        assert!(!r.drawn("schedule-more-17"), "the count says it all");
+        assert!(
+            r.drawn("schedule-count-premiere-17"),
+            "the premiere under the count still shows"
+        );
+        assert!(r.drawn("schedule-count-18") && !r.drawn("schedule-count-premiere-18"));
+        let labels = r.view.read_with(r.cx, |v, cx| {
+            let Some(Ok(t)) = v.answer.as_ref() else {
+                panic!("an answer");
+            };
+            let Layout::Month(cells) = &t.layout else {
+                panic!("a month");
+            };
+            (tally_label(&cells[17], cx), tally_label(&cells[18], cx))
+        });
+        assert_eq!(labels.0, "5 episodes · Premiere");
+        assert_eq!(labels.1, "2 episodes");
         r.cx.simulate_resize(gpui::size(px(1920.0), px(1080.0)));
         assert!(r.drawn("schedule-mini-17-0"));
+        assert!(r.drawn("schedule-more-17"), "wide, the rest is +N more");
+        assert!(r.drawn("schedule-premiere-mark-17"));
         assert!(!r.drawn("schedule-count-17"));
     }
 

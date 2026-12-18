@@ -832,6 +832,26 @@ mod tests {
             scroll.handle().max_offset().y > px(0.0),
             "the body, not the dialog, scrolls"
         );
+        // A touchpad swipe over the body moves the body, and only it.
+        let before = scroll.handle().offset().y;
+        cx.simulate_event(gpui::ScrollEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-120.0))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            scroll.handle().offset().y < before,
+            "the swipe scrolled the body"
+        );
+        assert_eq!(
+            cx.debug_bounds("dialog-confirm"),
+            Some(confirm),
+            "Confirm stays put while the body scrolls"
+        );
     }
 
     #[gpui::test]
