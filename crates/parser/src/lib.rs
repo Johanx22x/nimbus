@@ -3,4 +3,8 @@
 
 //! Release-name parsing and matching of releases to media.
 //!
-//! Empty until its milestone; see the roadmap in docs/process.md.
+//! [`manga`] reads volume and chapter numbers from manga file and folder
+//! names. Anime release names come in a later milestone; see the roadmap
+//! in docs/process.md.
+
+pub mod manga;
