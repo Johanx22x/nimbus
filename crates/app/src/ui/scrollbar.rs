@@ -119,7 +119,7 @@ impl Geometry {
 
     /// Where the track's `fraction` falls in the [`Overlay`]'s part, as a
     /// fraction of it: `None` outside it, or without one. Within
-    /// [`SLACK`] of its ends it is the end.
+    /// a few pixels of its ends it is the end.
     #[must_use]
     pub fn in_span(&self, fraction: f32) -> Option<f32> {
         let (a, b) = self.span?;
