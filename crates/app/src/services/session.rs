@@ -14,7 +14,7 @@ use std::{
 };
 
 use tracker::{
-    AccessToken, Tracker, Viewer,
+    AccessToken, ImageUrl, Tracker, Viewer,
     secret::{SessionStore, StoreError, StoreStatus, Unavailable},
     token::Expiry,
 };
@@ -112,6 +112,9 @@ pub enum SessionState {
     SignedIn {
         /// The account name.
         name: String,
+        /// The account's profile picture, if it has one, as read with the
+        /// account when the session opened.
+        avatar: Option<ImageUrl>,
     },
     /// A token is kept but the tracker could not be asked yet (offline).
     Unverified,
@@ -408,6 +411,7 @@ mod tests {
                 name: "example-reader".into(),
                 display_adult: Some(true),
                 title_language: None,
+                avatar: None,
             },
         }));
         let at = |s| UNIX_EPOCH + Duration::from_secs(s);

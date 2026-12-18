@@ -166,17 +166,20 @@ fn a_listed_work_gets_the_trackers_tabs_centred_on_a_wide_window(cx: &mut TestAp
     assert_eq!(fake.count("details"), 1);
     let banner = rig.bounds("work-banner").expect("the banner");
     assert!(
-        (banner.size.width - px(1500.0)).abs() < px(1.0),
+        (banner.left() - rig.left).abs() <= px(1.0)
+            && (banner.right() - rig.right).abs() <= px(1.0),
         "{banner:?}"
     );
-    let margins = (banner.left() - rig.left, rig.right - banner.right());
+    let page = rig.bounds("work-top").expect("the header");
+    assert!((page.size.width - px(1500.0)).abs() < px(1.0), "{page:?}");
+    let margins = (page.left() - rig.left, rig.right - page.right());
     assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
     for part in PARTS {
         let b = rig
             .bounds(part)
             .unwrap_or_else(|| panic!("{part} is drawn"));
         assert!(
-            b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
+            b.left() >= page.left() - px(0.5) && b.right() <= page.right() + px(0.5),
             "{part}: {b:?}"
         );
     }
@@ -890,4 +893,27 @@ fn an_offline_listed_page_offers_to_try_again(cx: &mut TestAppContext) {
     assert_eq!(fake.count("details"), 2);
     assert!(!rig.has("work-page-failed") && !rig.has("work-page-retry"));
     assert!(rig.has("work-side") && rig.has("work-characters"));
+}
+
+#[gpui::test]
+fn a_listed_works_related_works_and_recommendations_are_one_row(cx: &mut TestAppContext) {
+    for (w, h) in [(2560.0, 1440.0), (880.0, 600.0)] {
+        let fake = fixtures::fake_with_many();
+        let rig = rig_with(
+            cx,
+            &fake,
+            inline_runner(),
+            LocalSnapshot::default(),
+            (w, h),
+            listed(RKind::Anime, 1),
+        );
+        let rows = rig.view.update(rig.cx, |v, _| {
+            (
+                v.tracked().related_row().clone(),
+                v.tracked().recommended_row().clone(),
+            )
+        });
+        fixtures::one_row_to_the_end(rig.cx, "work-related", &rows.0);
+        fixtures::one_row_to_the_end(rig.cx, "work-recommendations", &rows.1);
+    }
 }

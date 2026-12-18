@@ -6,20 +6,24 @@
 //! the title and its details. Both pages lay it out here, so they cannot
 //! drift apart.
 //!
-//! As the prototype's `.wtop`: everything sits in the centred page box,
-//! the banner too (rounded), the cover rises 150 px into the banner, and
-//! the details take what is left beside it, at least 420 px; with less
-//! room they wrap under the cover, which shrinks to 140 px.
+//! The banner runs edge to edge of the screen, square, from its top; the
+//! rest sits in the centred page box, as the prototype's `.wtop`: the
+//! back button over the banner at the box's left edge, the cover rising
+//! 150 px into the banner, and the details taking what is left beside
+//! it, at least 420 px; with less room they wrap under the cover, which
+//! shrinks to 140 px.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, InteractiveElement, IntoElement, ParentElement,
-    Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, App, ClickEvent, Corners, Div, ElementId, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
 };
 
 use super::{
+    art_frame::ArtFrame,
     focusable,
     icons::{Icon, icon},
+    layout::{ContentBox, page_row},
 };
 use crate::{i18n::Translate as _, theme::Theme};
 
@@ -131,49 +135,43 @@ pub fn short_label(full: &SharedString) -> SharedString {
     }
 }
 
-/// The corner radius of the banner band. The art in it must be drawn
-/// with it too: GPUI clips children to rectangles, so only the image's
-/// own radius rounds its corners.
-// Untested on purpose: GPUI's test bounds do not expose an image's radius.
+/// The corners of the banner's art: none. The band runs edge to edge of
+/// the screen, so it is square.
 #[must_use]
-pub fn banner_radius(theme: &Theme) -> Pixels {
-    theme.radii.xl
+pub fn banner_corners() -> Corners<Pixels> {
+    Corners::default()
 }
 
-/// The banner band: `art` filling a rounded box as wide as the page box,
-/// shaded to the background at its foot, with `back` at its top left.
-/// Draw `art` with [`banner_radius`].
-pub fn banner_band(art: AnyElement, back: impl IntoElement, cx: &App) -> Div {
+/// The banner band: `art` across the whole screen, edge to edge and from
+/// its top, covering the band and shaded into the background at its
+/// foot, with `back` over it at the left edge of the page box `cb`. Draw
+/// `art` with [`banner_corners`].
+pub fn banner_band(art: AnyElement, back: impl IntoElement, cb: ContentBox, cx: &App) -> Div {
     let theme = Theme::get(cx);
     let c = theme.colors;
-    let radius = banner_radius(theme);
+    let scrim = div().bg(linear_gradient(
+        180.0,
+        linear_color_stop(c.banner_shade, 0.0),
+        linear_color_stop(c.background, 1.0),
+    ));
+    let frame = ArtFrame::new(banner_corners())
+        .selector("work-banner")
+        .art(art)
+        .layer("scrim", scrim);
     div()
         .debug_selector(|| "work-banner".into())
         .relative()
         .w_full()
         .h(theme.layout.banner)
         .flex_none()
-        .rounded(radius)
         .overflow_hidden()
         .bg(c.placeholder)
-        .child(div().absolute().inset_0().child(art))
+        .child(frame.render().absolute().inset_0())
         .child(
-            div()
+            page_row(cb, div().flex().child(back))
                 .absolute()
-                .inset_0()
-                .rounded(radius)
-                .bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(c.banner_shade, 0.0),
-                    linear_color_stop(c.background, 1.0),
-                )),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(theme.spacing.lg)
-                .left(theme.spacing.lg)
-                .child(back),
+                .left_0()
+                .top(theme.layout.page_top),
         )
 }
 

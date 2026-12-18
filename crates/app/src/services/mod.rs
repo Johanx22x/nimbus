@@ -1061,6 +1061,7 @@ mod tests {
             name: "example-reader".into(),
             display_adult: adult,
             title_language: None,
+            avatar: None,
         }));
         let clears = Arc::new(Clears::default());
         let fetch: Arc<dyn covers::CoverFetch> = clears.clone();
@@ -1163,6 +1164,7 @@ mod tests {
             name: "example-reader".into(),
             display_adult: Some(true),
             title_language: None,
+            avatar: None,
         }));
         let config = Config {
             store: Some(f.store.clone()),
@@ -1201,6 +1203,7 @@ mod tests {
             name: "example-reader".into(),
             display_adult: None,
             title_language: language,
+            avatar: None,
         };
         let config = Config {
             store: Some(f.store.clone()),

@@ -28,8 +28,9 @@ use tracker::{
 };
 
 use super::{
-    ButtonKind, Navigate, action_button, cover,
-    discover::season_label,
+    ButtonKind, Navigate, action_button, art_frame, cover,
+    cover_row::{self, CoverRow},
+    discover::{DiscoverLink, OpenDiscover, season_label},
     icons::{Icon, icon},
     muted,
     remote_work::{self, Failure},
@@ -39,7 +40,8 @@ use super::{
 use crate::{
     i18n::Translate,
     images::ImageCache,
-    nav::{Route, WorkKey},
+    nav::{MediaKind, Route, WorkKey},
+    services::convert,
     theme::{Theme, with_alpha},
 };
 
@@ -477,6 +479,9 @@ pub struct Fact {
     pub label: SharedString,
     /// The value.
     pub value: SharedString,
+    /// The parts of the value that open Discover, in order, each with its
+    /// text; empty for a plain value. Season and genres only.
+    pub links: Vec<(SharedString, DiscoverLink)>,
 }
 
 /// The facts list: only the rows with a value.
@@ -492,6 +497,7 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
                 key,
                 label: cx.t(label),
                 value: value.into(),
+                links: Vec::new(),
             });
         }
     };
@@ -607,7 +613,53 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
     push("english", "remote-work-fact-english", t.english.clone());
     push("native", "remote-work-fact-native", t.native.clone());
     push("synonyms", "remote-work-fact-synonyms", join(&m.synonyms));
+    for row in &mut rows {
+        row.links = match row.key {
+            "season" => match (d.card.season, d.card.season_year) {
+                (Some(season), Some(year)) => vec![(
+                    row.value.clone(),
+                    DiscoverLink::Season(SeasonYear { season, year }),
+                )],
+                _ => Vec::new(),
+            },
+            "genres" => d
+                .card
+                .genres
+                .iter()
+                .map(|g| (g.clone().into(), DiscoverLink::Genre(g.clone())))
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
     rows
+}
+
+/// A word of the side panel that opens Discover narrowed by `link`: the
+/// same text, in the accent colour and underlined on hover, reachable
+/// with Tab and pressed with Enter. `selector` names it for tests.
+fn discover_link<V: TrackedHost>(
+    selector: String,
+    text: SharedString,
+    tab: MediaKind,
+    link: DiscoverLink,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let theme = Theme::get(cx).clone();
+    let accent = theme.colors.accent;
+    let id = SharedString::from(selector.clone());
+    let el = div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .cursor_pointer()
+        .rounded(px(3.0))
+        .hover(move |s| s.text_color(accent).underline())
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(OpenDiscover {
+                tab,
+                link: link.clone(),
+            });
+        }));
+    super::focusable(el, &theme).child(text).into_any_element()
 }
 
 /// The tags drawn: spoilers only once asked for.
@@ -941,6 +993,7 @@ pub fn side_panel<V: TrackedHost>(
         })
         .collect();
     let rows = facts(d, f, cx);
+    let tab = convert::remote_tab(d.card.media.kind);
     let facts_panel = panel(cx)
         .debug_selector(|| "work-facts".into())
         .flex()
@@ -948,6 +1001,25 @@ pub fn side_panel<V: TrackedHost>(
         .gap(px(12.0))
         .children(rows.into_iter().map(|row| {
             let key = row.key;
+            let value = if row.links.is_empty() {
+                row.value.into_any_element()
+            } else {
+                let last = row.links.len() - 1;
+                let parts: Vec<AnyElement> = row
+                    .links
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (text, link))| {
+                        let el = discover_link(format!("work-fact-{key}-{i}"), text, tab, link, cx);
+                        div()
+                            .flex()
+                            .child(el)
+                            .when(i < last, |d| d.child(div().mr(px(4.0)).child(",")))
+                            .into_any_element()
+                    })
+                    .collect();
+                div().flex().flex_wrap().children(parts).into_any_element()
+            };
             div()
                 .debug_selector(move || format!("work-fact-{key}"))
                 .flex()
@@ -965,11 +1037,11 @@ pub fn side_panel<V: TrackedHost>(
                         .text_size(theme.text.caption)
                         .line_height(gpui::relative(1.45))
                         .text_color(c.text_muted)
-                        .child(row.value),
+                        .child(value),
                 )
         }));
     let tags = match &sections.facts {
-        Load::Ready(f) if !f.tags.is_empty() => Some(tags_panel(&f.tags, spoilers, cx)),
+        Load::Ready(f) if !f.tags.is_empty() => Some(tags_panel(&f.tags, spoilers, tab, cx)),
         Load::Idle | Load::Loading => Some(skeleton(
             Part::Facts,
             1,
@@ -1002,7 +1074,13 @@ fn tag_colors(spoiler: bool, c: &crate::theme::Colors) -> (Rgba, Rgba) {
     }
 }
 
-fn tags_panel<V: TrackedHost>(tags: &[WorkTag], spoilers: bool, cx: &mut Context<V>) -> AnyElement {
+/// The tags, each opening Discover on `tab` narrowed by it.
+fn tags_panel<V: TrackedHost>(
+    tags: &[WorkTag],
+    spoilers: bool,
+    tab: MediaKind,
+    cx: &mut Context<V>,
+) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
     let toggle = tags.iter().any(|t| t.spoiler).then(|| {
@@ -1021,11 +1099,18 @@ fn tags_panel<V: TrackedHost>(tags: &[WorkTag], spoilers: bool, cx: &mut Context
             .on_click(cx.listener(|this, _, _, cx| this.tracked().toggle_spoilers(cx)));
         super::focusable(el, &theme).child(label)
     });
-    let rows = shown_tags(tags, spoilers)
+    let rows: Vec<AnyElement> = shown_tags(tags, spoilers)
         .into_iter()
         .enumerate()
         .map(|(i, t)| {
             let (fg, bar) = tag_colors(t.spoiler, &c);
+            let name = discover_link(
+                format!("work-tag-link-{i}"),
+                t.name.clone().into(),
+                tab,
+                DiscoverLink::Tag(t.name.clone()),
+                cx,
+            );
             let pct = f32::from(t.percent.min(100)) / 100.0;
             let spoiler = t.spoiler;
             div()
@@ -1045,7 +1130,7 @@ fn tags_panel<V: TrackedHost>(tags: &[WorkTag], spoilers: bool, cx: &mut Context
                         .justify_between()
                         .gap(px(8.0))
                         .text_size(theme.text.small)
-                        .child(div().min_w_0().text_color(fg).child(t.name.clone()))
+                        .child(div().min_w_0().text_color(fg).child(name))
                         .child(
                             div()
                                 .flex_none()
@@ -1067,7 +1152,9 @@ fn tags_panel<V: TrackedHost>(tags: &[WorkTag], spoilers: bool, cx: &mut Context
                                 .bg(with_alpha(bar, 0.75)),
                         ),
                 )
-        });
+                .into_any_element()
+        })
+        .collect();
     panel(cx)
         .debug_selector(|| "work-tags".into())
         .flex()
@@ -1133,9 +1220,8 @@ pub fn overview<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> Vec<AnyEle
                     "work-related",
                     cx.t("remote-work-related"),
                     &cards,
-                    m.width,
-                    m.images,
-                    m.language,
+                    m.tracked.related_row(),
+                    m,
                     cx,
                 ));
             }
@@ -1161,9 +1247,8 @@ pub fn overview<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> Vec<AnyEle
                 "work-recommendations",
                 cx.t("remote-work-recommendations"),
                 &cards,
-                m.width,
-                m.images,
-                m.language,
+                m.tracked.recommended_row(),
+                m,
                 cx,
             ));
         }
@@ -1242,21 +1327,22 @@ fn card_meta(card: &MediaCard, cx: &App) -> SharedString {
     parts.join(" · ").into()
 }
 
-/// A grid of small covers that open their work.
+/// One row of small covers that open their work, as wide as Home's
+/// trending cards, scrolling sideways when there are more than fit: it
+/// never wraps into a grid.
 fn cover_section<V: TrackedHost>(
     selector: &'static str,
     title: SharedString,
     cards: &[(&MediaCard, Option<Relation>)],
-    width: Pixels,
-    images: &Entity<ImageCache>,
-    language: TitleLanguage,
+    row: &CoverRow,
+    m: &Main<'_>,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    let (width, images, language) = (m.width, m.images, m.language);
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
-    let cols = cover_cols(width);
-    let gap = px(COVER_GAP);
-    let w = card_w(width, cols, gap);
+    let grid = super::layout::Grid::covers(width, theme.layout.card_min, &theme);
+    let (gap, w) = (grid.gap, grid.card);
     let items: Vec<AnyElement> = cards
         .iter()
         .enumerate()
@@ -1296,9 +1382,11 @@ fn cover_section<V: TrackedHost>(
                     .child(cx.t(relation_label(r)))
             });
             let meta = relation.is_some().then(|| card_meta(card, cx));
+            let focus = row.handle(i, cx);
             let el = div()
                 .id(SharedString::from(format!("{selector}-{i}")))
                 .debug_selector(move || format!("{selector}-{i}"))
+                .track_focus(&focus)
                 .w(w)
                 .flex_none()
                 .flex()
@@ -1338,37 +1426,49 @@ fn cover_section<V: TrackedHost>(
             super::focusable(el, &theme).into_any_element()
         })
         .collect();
-    section(
-        selector,
-        heading_row(title, None, cx),
-        div().flex().flex_wrap().gap(gap).children(items),
-    )
+    let strip = cover_row::cover_row(
+        format!("{selector}-row"),
+        row,
+        items,
+        (w, gap, width),
+        cx.entity_id(),
+        cx,
+    );
+    section(selector, heading_row(title, None, cx), strip)
 }
 
-/// A portrait `w` × `h`, generated art without one.
+/// A portrait `w` × `h`, generated art without one, its corners rounded
+/// as `corners`: those it shares with the card it sits in.
 fn portrait<V: TrackedHost>(
     name: &str,
     image: Option<&tracker::ImageUrl>,
     w: Pixels,
     h: Pixels,
+    corners: gpui::Corners<Pixels>,
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
-) -> AnyElement {
+) -> gpui::Div {
     let art = cover::art(
         name,
         image.map_or(cover::Art::Generated, cover::Art::Remote),
         images,
         false,
-        px(0.0),
+        corners,
         cx,
     );
-    div()
-        .w(w)
-        .h(h)
-        .flex_none()
-        .overflow_hidden()
-        .child(art)
-        .into_any_element()
+    div().w(w).h(h).flex_none().child(art)
+}
+
+/// The corner radius of a portrait flush inside a credit card: the
+/// card's inner edge, inside its hairline border.
+fn portrait_radius(theme: &Theme) -> Pixels {
+    art_frame::inner_radius(theme.radii.lg, art_frame::HAIRLINE)
+}
+
+/// The height a portrait gets in a credit card `card_h` tall: what its
+/// border leaves.
+fn portrait_h(card_h: f32) -> Pixels {
+    px(card_h) - art_frame::HAIRLINE * 2.0
 }
 
 fn character_card<V: TrackedHost>(
@@ -1384,20 +1484,24 @@ fn character_card<V: TrackedHost>(
         &ch.character.name,
         ch.character.image.as_ref(),
         px(56.0),
-        px(CHARACTER_H),
+        portrait_h(CHARACTER_H),
+        art_frame::left(portrait_radius(&theme)),
         images,
         cx,
-    );
+    )
+    .debug_selector(move || format!("work-character-{i}-face"));
     let role = ch.role.map(|r| cx.t(role_label(r)));
     let voice = ch.voice.as_ref().map(|v| {
         let face = portrait(
             &v.actor.name,
             v.actor.image.as_ref(),
             px(56.0),
-            px(CHARACTER_H),
+            portrait_h(CHARACTER_H),
+            art_frame::right(portrait_radius(&theme)),
             images,
             cx,
-        );
+        )
+        .debug_selector(move || format!("work-character-{i}-voice"));
         (v.actor.name.clone(), v.language.clone(), face)
     });
     let text = |top: String, bottom: Option<SharedString>, right: bool| {
@@ -1464,11 +1568,13 @@ fn staff_card<V: TrackedHost>(
     let face = portrait(
         &s.person.name,
         s.person.image.as_ref(),
-        px(ROW_H),
-        px(ROW_H),
+        portrait_h(ROW_H),
+        portrait_h(ROW_H),
+        art_frame::left(portrait_radius(&theme)),
         images,
         cx,
-    );
+    )
+    .debug_selector(move || format!("work-staff-{i}-face"));
     div()
         .debug_selector(move || format!("work-staff-{i}"))
         .w(w)
@@ -1672,36 +1778,25 @@ fn trailer<V: TrackedHost>(
         .preferred_in(main.language)
         .unwrap_or("?")
         .to_owned();
+    // The thumbnail, shaded under the play button, rounded as the card:
+    // the shade's corners are the art's, so neither pokes past the other.
+    let frame = art_frame::ArtFrame::new(theme.radii.card).selector("work-trailer");
     let art = match &t.thumbnail {
         Some(url) => cover::art(
             &title,
             cover::Art::Remote(url),
             images,
             false,
-            theme.radii.card,
+            frame.corners(),
             cx,
         ),
-        None => remote_work::banner_art(&title, d, images, cx),
+        None => remote_work::banner_art(&title, d, images, frame.corners(), cx),
     };
-    let url = t.url.clone();
-    let el = div()
-        .id("work-trailer-open")
-        .debug_selector(|| "work-trailer-open".into())
-        .relative()
-        .w(w)
-        .h(w * (9.0 / 16.0))
-        .flex_none()
-        .rounded(theme.radii.card)
-        .overflow_hidden()
-        .bg(c.placeholder)
-        .cursor_pointer()
-        .on_click(move |_, _, cx| cx.open_url(&url))
-        .child(div().absolute().inset_0().child(art))
-        .child(
+    let frame = frame
+        .art(art)
+        .layer(
+            "shade",
             div()
-                .absolute()
-                .inset_0()
-                .rounded(theme.radii.card)
                 .bg(with_alpha(c.background, 0.35))
                 .flex()
                 .items_center()
@@ -1725,7 +1820,20 @@ fn trailer<V: TrackedHost>(
                 .text_size(theme.text.small)
                 .text_color(c.text_sub)
                 .child(cx.t("remote-work-opens-browser")),
-        );
+        )
+        .render()
+        .size_full();
+    let url = t.url.clone();
+    let el = div()
+        .id("work-trailer-open")
+        .debug_selector(|| "work-trailer-open".into())
+        .w(w)
+        .h(w * (9.0 / 16.0))
+        .flex_none()
+        .rounded(theme.radii.card)
+        .cursor_pointer()
+        .on_click(move |_, _, cx| cx.open_url(&url))
+        .child(frame);
     section(
         "work-trailer",
         heading_row(cx.t("remote-work-trailer"), None, cx),

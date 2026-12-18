@@ -47,6 +47,10 @@ pub struct Viewer {
     /// version does not know. Callers treat `None` as the default order
     /// ([`TitleLanguage::default`]).
     pub title_language: Option<TitleLanguage>,
+    /// The account's profile picture; `None` when it has none, or sent
+    /// one that is missing, malformed or on a host the adapter does not
+    /// allow ([`ImageUrl::parse`]).
+    pub avatar: Option<ImageUrl>,
 }
 
 /// The language a work's title is shown in first. The others follow as

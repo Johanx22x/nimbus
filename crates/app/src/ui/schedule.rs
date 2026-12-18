@@ -24,7 +24,9 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use tracker::MediaFormat;
 
 use super::{
-    Navigate, cover, focusable, ghost_button, headline, hint,
+    Navigate,
+    art_frame::{self, ArtFrame},
+    cover, focusable, ghost_button, headline, hint,
     home::weekday,
     icons::{Icon, icon},
     layout::{self, ContentBox, Grid, page_row},
@@ -526,14 +528,14 @@ fn day_month(date: Date, with_year: bool, cx: &App) -> SharedString {
 fn period(cursor: Cursor, cx: &App) -> SharedString {
     match cursor.view {
         View::Week => {
-            let last = cursor
-                .anchor
+            let (first, _) = cursor.days();
+            let last = first
                 .checked_add(jiff::Span::new().days(6))
-                .unwrap_or(cursor.anchor);
+                .unwrap_or(first);
             // A week across New Year says which year each end is in.
-            let years = cursor.anchor.year() != last.year();
+            let years = first.year() != last.year();
             let mut args = FluentArgs::new();
-            args.set("from", day_month(cursor.anchor, years, cx).to_string());
+            args.set("from", day_month(first, years, cx).to_string());
             args.set("until", day_month(last, years, cx).to_string());
             cx.t_args("schedule-week-range", &args)
         }
@@ -890,15 +892,20 @@ impl ScheduleView {
         let aired = left.is_none();
         let mark = e.mine && self.scope == Scope::Everything;
         let tag = Tag::of(e);
+        // The banner is the card's top: only its top corners are the
+        // card's, and nothing is drawn under it.
+        let frame = ArtFrame::new(art_frame::top(theme.radii.card));
         let art = cover::banner(
             &e.title,
             e.banner.as_ref(),
             &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
             &self.images,
-            theme.radii.card,
+            frame.corners(),
             cx,
         )
         .art;
+        let group = SharedString::from(format!("schedule-entry-{d}-{n}"));
+        let mark_selector = format!("schedule-entry-{d}-{n}-mine");
         let chip = |text: SharedString, bg: gpui::Rgba, fg: gpui::Rgba| {
             div()
                 .absolute()
@@ -929,27 +936,31 @@ impl ScheduleView {
             .flex_none()
             .flex()
             .flex_col()
+            .group(group.clone())
             .rounded(theme.radii.card)
-            .bg(c.surface)
-            .hover(move |s| s.bg(c.surface_raised))
             .when(aired, |d| d.opacity(0.55))
             .cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(width * (9.0 / 16.0))
-                    .child(art)
-                    .child(chip(clock(e.at, &self.tz).into(), c.overlay, c.text).left(px(7.0)))
-                    .when_some(tag, |d, tag| {
+            .child({
+                let frame = frame
+                    .art(art)
+                    .child(chip(clock(e.at, &self.tz).into(), c.overlay, c.text).left(px(7.0)));
+                let frame = match tag {
+                    Some(tag) => {
                         let (bg, fg) = tag.colours(&theme);
-                        d.child(chip(cx.t(tag.label()), bg, fg).right(px(7.0)))
-                    }),
-            )
+                        frame.child(chip(cx.t(tag.label()), bg, fg).right(px(7.0)))
+                    }
+                    None => frame,
+                };
+                frame.render().w_full().h(width * (9.0 / 16.0))
+            })
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
+                    .rounded_b(theme.radii.card)
+                    .bg(c.surface)
+                    .group_hover(group, move |s| s.bg(c.surface_raised))
                     .pt(px(9.0))
                     .px(px(10.0))
                     .pb(px(11.0))
@@ -990,12 +1001,16 @@ impl ScheduleView {
             )
             .when(mark, |d| {
                 d.child(
+                    // Clear of the card's rounded corners: a square bar
+                    // flush with them would stand past them.
                     div()
+                        .debug_selector(move || mark_selector.clone())
                         .absolute()
                         .left_0()
-                        .top_0()
-                        .bottom_0()
+                        .top(theme.radii.card)
+                        .bottom(theme.radii.card)
                         .w(px(3.0))
+                        .rounded_r(px(1.5))
                         .bg(c.accent),
                 )
             });
@@ -1092,7 +1107,9 @@ impl ScheduleView {
                 .enumerate()
                 .map(|(d, day)| {
                     let (cards, tail) = self.day_cards(d, day, col, cx);
+                    let date = day.date;
                     div()
+                        .debug_selector(move || format!("schedule-day-{date}"))
                         .w(col)
                         .flex_none()
                         .flex()
@@ -1117,7 +1134,9 @@ impl ScheduleView {
             .enumerate()
             .map(|(d, day)| {
                 let (cards, tail) = self.day_cards(d, day, grid.card, cx);
+                let date = day.date;
                 div()
+                    .debug_selector(move || format!("schedule-day-{date}"))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -1794,6 +1813,7 @@ mod tests {
     fn signed_in() -> SessionState {
         SessionState::SignedIn {
             name: "example-reader".into(),
+            avatar: None,
         }
     }
 
@@ -1829,6 +1849,16 @@ mod tests {
         answer: Result<Vec<Listing>, ScheduleError>,
         left: Option<gpui::Pixels>,
     ) -> Rig<'_> {
+        rig_at(cx, answer, left, noon())
+    }
+
+    /// [`rig_beside`] with the clock at `now`.
+    fn rig_at(
+        cx: &mut TestAppContext,
+        answer: Result<Vec<Listing>, ScheduleError>,
+        left: Option<gpui::Pixels>,
+        now: SystemTime,
+    ) -> Rig<'_> {
         init(cx);
         let source = Arc::new(Switch::default());
         *source.answer.lock().unwrap() = Some(answer);
@@ -1850,11 +1880,11 @@ mod tests {
         let s = services.clone();
         let (view, cx) = match left {
             None => cx.add_window_view(|_, cx| {
-                ScheduleView::with_clock(s, images, Some(noon()), TimeZone::UTC, cx)
+                ScheduleView::with_clock(s, images, Some(now), TimeZone::UTC, cx)
             }),
             Some(left) => {
-                let view = cx
-                    .new(|cx| ScheduleView::with_clock(s, images, Some(noon()), TimeZone::UTC, cx));
+                let view =
+                    cx.new(|cx| ScheduleView::with_clock(s, images, Some(now), TimeZone::UTC, cx));
                 let screen = view.clone();
                 let (_, cx) = cx.add_window_view(move |_, _| crate::ui::layout::testing::Beside {
                     left,
@@ -1907,8 +1937,10 @@ mod tests {
         }
     }
 
-    /// A busy week: three episodes a day, a premiere and a finale.
+    /// A busy week, Monday 14 to Sunday 20 December: three episodes a
+    /// day, a premiere and a finale.
     fn busy_week() -> Vec<Listing> {
+        let monday = noon() - HOUR * 72;
         (0..7_u32)
             .flat_map(|d| {
                 (0..3_u32).map(move |k| Listing {
@@ -1917,7 +1949,7 @@ mod tests {
                     ..listing(
                         u64::from(10 + d * 3 + k),
                         if k == 0 { 1 } else { 12 },
-                        noon() + HOUR * (24 * d + 1 + k),
+                        monday + HOUR * (24 * d + 1 + k),
                         Some("A rather long title that needs two lines to fit"),
                     )
                 })
@@ -2015,6 +2047,112 @@ mod tests {
         );
     }
 
+    /// The dates of a Monday-to-Sunday week's days, as their selectors.
+    fn week_days(monday: Date) -> Vec<String> {
+        (0..7)
+            .map(|n| {
+                format!(
+                    "schedule-day-{}",
+                    monday.checked_add(jiff::Span::new().days(n)).unwrap()
+                )
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn on_a_friday_the_week_runs_monday_to_sunday_with_today_fifth(cx: &mut TestAppContext) {
+        // Friday 18 December 2026, 12:00 UTC: one episode on Monday, one
+        // today, one on Sunday.
+        let friday = noon() + HOUR * 24;
+        let listings = vec![
+            listing(1, 1, friday - HOUR * 24 * 4, None),
+            listing(1, 2, friday + HOUR * 2, None),
+            listing(1, 3, friday + HOUR * 24 * 2, None),
+        ];
+        let mut r = rig_at(cx, Ok(listings), None, friday);
+        r.cx.simulate_resize(gpui::size(px(2560.0), px(1440.0)));
+        r.cx.run_until_parked();
+        assert_eq!(r.cursor(), Cursor::new(date(2026, 12, 14)));
+        assert_eq!(
+            r.source.calls.lock().unwrap().len(),
+            1,
+            "one read for the whole week"
+        );
+        let names = week_days(date(2026, 12, 14));
+        let columns: Vec<_> = names
+            .iter()
+            .map(|n| bounds(&mut r, n).unwrap_or_else(|| panic!("{n} is drawn")))
+            .collect();
+        assert!(
+            columns.windows(2).all(|w| w[0].right() < w[1].left()),
+            "Monday to Sunday, left to right: {columns:?}"
+        );
+        let today = bounds(&mut r, "schedule-today-column").unwrap();
+        assert!(
+            columns[4].left() <= today.left() && today.right() <= columns[4].right(),
+            "today is the fifth column"
+        );
+        // Monday's episode has aired; today's and Sunday's count down.
+        for d in [0, 4, 6] {
+            let name = format!("schedule-entry-{d}-0");
+            assert!(bounds(&mut r, &name).is_some(), "{name}");
+        }
+        let (counting, expected) = r.view.read_with(r.cx, |v, cx| {
+            let mut drawn = v.drawn_countdowns.borrow().clone();
+            drawn.sort();
+            drawn.dedup();
+            let mut expected: Vec<String> = [friday + HOUR * 2, friday + HOUR * 48]
+                .into_iter()
+                .filter_map(|at| until(at, v.now(cx), cx).map(|s| s.to_string()))
+                .collect();
+            expected.sort();
+            (drawn, expected)
+        });
+        assert_eq!(expected.len(), 2);
+        assert_eq!(counting, expected);
+
+        // Narrow, the days stack in the same order, today fifth.
+        r.cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+        assert!(bounds(&mut r, "schedule-agenda").is_some());
+        let rows: Vec<_> = names.iter().map(|n| bounds(&mut r, n).unwrap()).collect();
+        assert!(
+            rows.windows(2).all(|w| w[0].bottom() <= w[1].top()),
+            "Monday to Sunday, top to bottom: {rows:?}"
+        );
+        let today = bounds(&mut r, "schedule-today-column").unwrap();
+        assert!(rows[4].top() <= today.top() && today.bottom() <= rows[4].bottom());
+
+        // Next goes to the whole next week, previous back past this one.
+        r.click("schedule-next");
+        assert_eq!(r.cursor().anchor, date(2026, 12, 21));
+        assert!(!r.drawn("schedule-today-column"));
+        r.click("schedule-prev");
+        r.click("schedule-prev");
+        assert_eq!(r.cursor().anchor, date(2026, 12, 7));
+        r.click("schedule-today");
+        assert_eq!(r.cursor().anchor, date(2026, 12, 14));
+        assert!(r.drawn("schedule-today-column"));
+    }
+
+    #[gpui::test]
+    fn the_month_grid_starts_on_monday(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.simulate_resize(gpui::size(px(2560.0), px(1440.0)));
+        r.click("schedule-view-month");
+        // December 2026's grid starts on Monday 30 November.
+        let first = bounds(&mut r, "schedule-cell-0").unwrap();
+        let sunday = bounds(&mut r, "schedule-cell-6").unwrap();
+        let next = bounds(&mut r, "schedule-cell-7").unwrap();
+        assert!(first.left() < sunday.left());
+        assert!(
+            (next.left() - first.left()).abs() < px(1.0),
+            "a row is a week"
+        );
+        let (start, _) = r.cursor().days();
+        assert_eq!(start.weekday(), jiff::civil::Weekday::Monday);
+        assert_eq!(start, date(2026, 11, 30));
+    }
+
     #[gpui::test]
     fn the_format_filter_asks_again_for_that_format(cx: &mut TestAppContext) {
         let mut listings = busy_week();
@@ -2096,7 +2234,7 @@ mod tests {
         ));
         let mut r = rig(cx, Ok(day));
         r.click("schedule-scope-all");
-        assert!(!r.drawn("schedule-entry-0-60"), "not among the cards");
+        assert!(!r.drawn("schedule-entry-3-60"), "not among the cards");
         assert!(r.drawn("schedule-premiere-0"));
         assert!(r.view.read_with(r.cx, |v, _| v.clock_armed()));
     }
@@ -2200,14 +2338,14 @@ mod tests {
         assert_eq!(r.cursor(), Cursor::new(date(2026, 12, 17)));
         assert!(r.drawn("schedule-today-column"));
         // My lists: the two Kite Season episodes today, nothing tomorrow.
-        assert!(r.drawn("schedule-entry-0-0"));
-        assert!(r.drawn("schedule-entry-0-1"));
-        assert!(!r.drawn("schedule-entry-1-0"), "not on my lists");
+        assert!(r.drawn("schedule-entry-3-0"));
+        assert!(r.drawn("schedule-entry-3-1"));
+        assert!(!r.drawn("schedule-entry-4-0"), "not on my lists");
         assert_eq!(
             r.source.calls.lock().unwrap().as_slice(),
             [Query::Works(vec![key(1)])]
         );
-        r.click("schedule-entry-0-1");
+        r.click("schedule-entry-3-1");
         assert_eq!(
             r.opened.lock().unwrap().as_slice(),
             [Route::Work(WorkKey::Remote(key(1)))]
@@ -2221,7 +2359,7 @@ mod tests {
         let week = Recorder::install(cx);
         let mut r = rig(cx, Ok(timetable()));
         r.cx.run_until_parked();
-        assert!(r.drawn("schedule-entry-0-0"));
+        assert!(r.drawn("schedule-entry-3-0"));
         assert!(week.asked(&cover), "the week view");
 
         // In the month view, with a fresh downloader and the cover gone
@@ -2252,7 +2390,7 @@ mod tests {
             r.source.calls.lock().unwrap().last(),
             Some(&Query::Everything)
         );
-        r.click("schedule-entry-1-0");
+        r.click("schedule-entry-4-0");
         assert_eq!(
             r.opened.lock().unwrap().as_slice(),
             [Route::Work(WorkKey::Remote(key(7)))]
@@ -2260,17 +2398,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_mark_of_a_work_of_mine_stays_clear_of_the_cards_corners(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.click("schedule-scope-all");
+        let radius = Theme::shelf_dark("sans-serif".into()).radii.card;
+        let mut marks = 0;
+        for d in 0..7 {
+            for n in 0..6 {
+                let Some(bar) = bounds(&mut r, &format!("schedule-entry-{d}-{n}-mine")) else {
+                    continue;
+                };
+                let card = bounds(&mut r, &format!("schedule-entry-{d}-{n}")).expect("its card");
+                assert!(
+                    bar.top() >= card.top() + radius - px(0.01),
+                    "{bar:?} {card:?}"
+                );
+                assert!(
+                    bar.bottom() <= card.bottom() - radius + px(0.01),
+                    "{bar:?} {card:?}"
+                );
+                assert!(bar.size.height > px(0.0));
+                marks += 1;
+            }
+        }
+        assert!(marks > 0, "a work of mine is marked");
+    }
+
+    #[gpui::test]
     fn previous_next_and_today_move_the_window(cx: &mut TestAppContext) {
         let mut r = rig(cx, Ok(timetable()));
         r.click("schedule-next");
-        assert_eq!(r.cursor().anchor, date(2026, 12, 24));
+        assert_eq!(r.cursor().anchor, date(2026, 12, 21));
         assert_eq!(r.state(), State::Empty(Scope::Mine));
         assert!(!r.drawn("schedule-today-column"));
         r.click("schedule-prev");
         r.click("schedule-prev");
-        assert_eq!(r.cursor().anchor, date(2026, 12, 10));
+        assert_eq!(r.cursor().anchor, date(2026, 12, 7));
         r.click("schedule-today");
-        assert_eq!(r.cursor().anchor, date(2026, 12, 17));
+        assert_eq!(r.cursor().anchor, date(2026, 12, 14));
         assert!(r.drawn("schedule-today-column"));
 
         r.click("schedule-view-month");
@@ -2309,12 +2474,13 @@ mod tests {
             [Route::Work(WorkKey::Remote(key(1)))]
         );
         assert_eq!(r.cursor().view, View::Month, "the entry, not the day");
+        // Thursday 3 December opens its week, from Monday 30 November.
         r.click("schedule-cell-3");
         assert_eq!(
             r.cursor(),
             Cursor {
                 view: View::Week,
-                anchor: date(2026, 12, 3)
+                anchor: date(2026, 11, 30)
             }
         );
     }
@@ -2331,9 +2497,9 @@ mod tests {
         let mut r = rig(cx, Ok(crowd));
         r.click("schedule-scope-all");
         assert_eq!(COLUMN_LIMIT, 60, "the selectors below");
-        assert!(r.drawn("schedule-entry-0-59"));
-        assert!(!r.drawn("schedule-entry-0-60"));
-        assert!(r.drawn("schedule-column-more-0"));
+        assert!(r.drawn("schedule-entry-3-59"));
+        assert!(!r.drawn("schedule-entry-3-60"));
+        assert!(r.drawn("schedule-column-more-3"));
     }
 
     #[gpui::test]
@@ -2355,10 +2521,10 @@ mod tests {
         wait(&mut r, HOUR);
         assert_eq!(ticks(&mut r), 2, "the timer was set again");
         let calls = r.source.calls.lock().unwrap().len();
-        // Then midnight: this week starts on the new today.
+        // Then midnight: the same week, laid out again for the new today.
         wait(&mut r, HOUR * 10);
         assert_eq!(ticks(&mut r), 3);
-        assert_eq!(r.cursor().anchor, date(2026, 12, 18));
+        assert_eq!(r.cursor().anchor, date(2026, 12, 14));
         assert_eq!(r.source.calls.lock().unwrap().len(), calls + 1);
     }
 
@@ -2473,7 +2639,7 @@ mod tests {
         *r.source.answer.lock().unwrap() = Some(Ok(timetable()));
         r.click("schedule-retry");
         assert_eq!(r.state(), State::Ready);
-        assert!(r.drawn("schedule-entry-0-0"));
+        assert!(r.drawn("schedule-entry-3-0"));
     }
 
     fn announce_new_data(r: &mut Rig<'_>) {
@@ -2493,7 +2659,7 @@ mod tests {
         r.source.pending.store(false, Ordering::SeqCst);
         announce_new_data(&mut r);
         assert_eq!(r.state(), State::Ready);
-        assert!(r.drawn("schedule-entry-0-0"));
+        assert!(r.drawn("schedule-entry-3-0"));
     }
 
     #[gpui::test]
@@ -2502,7 +2668,7 @@ mod tests {
         r.source.pending.store(true, Ordering::SeqCst);
         r.cx.run_until_parked();
         assert_eq!(r.state(), State::Ready);
-        assert!(r.drawn("schedule-entry-0-0"));
+        assert!(r.drawn("schedule-entry-3-0"));
         assert!(!r.drawn("schedule-loading"));
     }
 
@@ -2515,7 +2681,7 @@ mod tests {
         announce_new_data(&mut r);
         assert_eq!(r.state(), State::Ready);
         assert!(r.drawn("schedule-truncated"));
-        assert!(r.drawn("schedule-entry-0-0"), "what there is still shows");
+        assert!(r.drawn("schedule-entry-3-0"), "what there is still shows");
     }
 
     #[gpui::test]
@@ -2616,7 +2782,7 @@ mod tests {
         assert_eq!(r.opened.lock().unwrap().as_slice(), [Route::Login]);
         r.click("schedule-show-everything");
         assert_eq!(r.state(), State::Ready);
-        assert!(r.drawn("schedule-entry-1-0"));
+        assert!(r.drawn("schedule-entry-4-0"));
 
         // Signing in reloads My lists.
         r.click("schedule-scope-mine");
@@ -2681,18 +2847,28 @@ mod tests {
 
     #[gpui::test]
     fn shown_again_after_midnight_the_new_week_fades_in(cx: &mut TestAppContext) {
-        let mut r = rig(cx, Ok(timetable()));
-        // Everything: the next week still has Paper Moon in it.
+        let mut listings = timetable();
+        // Next Tuesday, so the next week has something to draw.
+        listings.push(listing(7, 2, noon() + HOUR * 24 * 5, Some("Paper Moon")));
+        let mut r = rig(cx, Ok(listings));
         r.click("schedule-scope-all");
         let before = r.view.read_with(r.cx, |v, _| v.drawn_fade()).unwrap();
-        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
-        r.cx.executor().advance_clock(HOUR * 13);
-        r.cx.run_until_parked();
-        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
-        r.cx.run_until_parked();
-        r.view.update(r.cx, |_, cx| cx.notify());
-        r.cx.run_until_parked();
-        assert_eq!(r.cursor().anchor, date(2026, 12, 18));
+        let away = |r: &mut Rig<'_>, d| {
+            r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+            r.cx.executor().advance_clock(d);
+            r.cx.run_until_parked();
+            r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+            r.cx.run_until_parked();
+            r.view.update(r.cx, |_, cx| cx.notify());
+            r.cx.run_until_parked();
+        };
+        // Into Friday: the same week, refreshed in place.
+        away(&mut r, HOUR * 13);
+        assert_eq!(r.cursor().anchor, date(2026, 12, 14));
+        assert_eq!(r.view.read_with(r.cx, |v, _| v.drawn_fade()), Some(before));
+        // Into Monday: the next week, which fades in.
+        away(&mut r, HOUR * 72);
+        assert_eq!(r.cursor().anchor, date(2026, 12, 21));
         assert_eq!(
             r.view.read_with(r.cx, |v, _| v.drawn_fade()),
             Some(before + 1)
@@ -2712,7 +2888,7 @@ mod tests {
         r.cx.run_until_parked();
         assert_eq!(r.view.read_with(r.cx, |v, _| v.drawn_fade()), None);
         assert!(
-            r.drawn("schedule-entry-0-0"),
+            r.drawn("schedule-entry-3-0"),
             "still drawn, without the fade"
         );
     }
@@ -2739,10 +2915,17 @@ mod tests {
             anchor: d,
         };
         cx.update(|cx| {
-            assert_eq!(period(week(date(2026, 12, 17)), cx), "17 Dec – 23 Dec");
+            assert_eq!(period(week(date(2026, 12, 18)), cx), "14 Dec – 20 Dec");
+            assert_eq!(period(week(date(2026, 12, 14)), cx), "14 Dec – 20 Dec");
+            assert_eq!(period(week(date(2026, 12, 20)), cx), "14 Dec – 20 Dec");
+            assert_eq!(
+                period(week(date(2026, 12, 3)), cx),
+                "30 Nov – 6 Dec",
+                "across a month's end"
+            );
             assert_eq!(
                 period(week(date(2026, 12, 29)), cx),
-                "29 Dec 2026 – 4 Jan 2027",
+                "28 Dec 2026 – 3 Jan 2027",
                 "across New Year"
             );
             assert_eq!(period(month(date(2026, 12, 17)), cx), "December 2026");
@@ -2750,7 +2933,7 @@ mod tests {
             assert_eq!(period(month(date(2026, 12, 17)), cx), "diciembre de 2026");
             assert_eq!(
                 period(week(date(2026, 12, 29)), cx),
-                "29 dic 2026 – 4 ene 2027"
+                "28 dic 2026 – 3 ene 2027"
             );
         });
     }
