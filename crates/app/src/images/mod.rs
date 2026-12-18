@@ -18,7 +18,11 @@
 pub mod decode;
 pub mod lru;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use gpui::{Context, RenderImage, SharedString, Task};
 
@@ -56,36 +60,60 @@ pub enum ImageState {
     Failed(DecodeError),
 }
 
+/// Decodes running at once. Each may hold hundreds of megabytes at its
+/// peak (see [`DecodeLimits`]), so the rest wait their turn.
+pub const MAX_DECODES: usize = 2;
+
 /// The cache. Create one per app with `cx.new(|_| ImageCache::new(..))`.
 pub struct ImageCache {
     ready: ByteLru<SharedString, Arc<RenderImage>>,
-    loading: HashMap<SharedString, Task<()>>,
+    /// The latest image larger than the whole budget, such as one tall
+    /// strip page. It cannot live in the LRU, and without this slot it
+    /// would be decoded again on every frame. One at most.
+    oversized: Option<(SharedString, Arc<RenderImage>)>,
+    /// Keys being decoded, with their tasks.
+    decoding: HashMap<SharedString, Task<()>>,
+    /// Keys waiting for a free decode, oldest first.
+    queued: VecDeque<(SharedString, ImageInput)>,
     failed: HashMap<SharedString, DecodeError>,
     limits: DecodeLimits,
 }
 
 impl ImageCache {
-    /// A cache that keeps at most `budget` bytes of decoded pixels.
+    /// A cache that keeps at most `budget` bytes of decoded pixels, plus
+    /// one image larger than that on its own.
     #[must_use]
     pub fn new(budget: usize) -> Self {
         Self {
             ready: ByteLru::new(budget),
-            loading: HashMap::new(),
+            oversized: None,
+            decoding: HashMap::new(),
+            queued: VecDeque::new(),
             failed: HashMap::new(),
             limits: DecodeLimits::default(),
         }
     }
 
-    /// Bytes of decoded pixels held now.
+    /// Bytes of decoded pixels held now, the oversized image included.
     #[must_use]
     pub fn used_bytes(&self) -> usize {
         self.ready.used()
+            + self
+                .oversized
+                .as_ref()
+                .map_or(0, |(_, image)| decode::weight(image))
     }
 
     /// The byte budget.
     #[must_use]
     pub fn budget(&self) -> usize {
         self.ready.budget()
+    }
+
+    /// Decodes running now.
+    #[must_use]
+    pub fn decoding(&self) -> usize {
+        self.decoding.len()
     }
 
     /// The image under `key`, starting a load from `input` if it is
@@ -100,52 +128,88 @@ impl ImageCache {
         if let Some(image) = self.ready.get(&key) {
             return ImageState::Ready(Arc::clone(image));
         }
+        if let Some((_, image)) = self.oversized.as_ref().filter(|(k, _)| *k == key) {
+            return ImageState::Ready(Arc::clone(image));
+        }
         if let Some(err) = self.failed.get(&key) {
             return ImageState::Failed(err.clone());
         }
-        if self.loading.contains_key(&key) {
+        if self.decoding.contains_key(&key) || self.queued.iter().any(|(k, _)| *k == key) {
             return ImageState::Loading;
         }
-        let input = input();
-        let limits = self.limits;
-        let task_key = key.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { load(input, limits) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.loading.remove(&task_key);
-                match result {
-                    Ok(image) => {
-                        let bytes = decode::weight(&image);
-                        let evicted = this.ready.insert(task_key, Arc::new(image), bytes);
-                        for old in evicted {
-                            cx.drop_image(old, None);
-                        }
+        self.queued.push_back((key, input()));
+        self.pump(cx);
+        ImageState::Loading
+    }
+
+    /// Starts queued decodes while fewer than [`MAX_DECODES`] run.
+    fn pump(&mut self, cx: &mut Context<Self>) {
+        while self.decoding.len() < MAX_DECODES {
+            let Some((key, input)) = self.queued.pop_front() else {
+                return;
+            };
+            let limits = self.limits;
+            let task_key = key.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { load(input, limits) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.decoding.remove(&task_key);
+                    this.finish(task_key, result, cx);
+                    this.pump(cx);
+                    cx.notify();
+                });
+            });
+            self.decoding.insert(key, task);
+        }
+    }
+
+    fn finish(
+        &mut self,
+        key: SharedString,
+        result: Result<RenderImage, DecodeError>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(image) => {
+                let bytes = decode::weight(&image);
+                let image = Arc::new(image);
+                if bytes > self.ready.budget() {
+                    if let Some((_, old)) = self.oversized.replace((key, image)) {
+                        cx.drop_image(old, None);
                     }
-                    Err(err) => {
-                        tracing::debug!("image {task_key} did not load: {err}");
-                        if this.failed.len() >= MAX_FAILED {
-                            this.failed.clear();
-                        }
-                        this.failed.insert(task_key, err);
+                } else {
+                    for old in self.ready.insert(key, image, bytes) {
+                        cx.drop_image(old, None);
                     }
                 }
-                cx.notify();
-            });
-        });
-        self.loading.insert(key, task);
-        ImageState::Loading
+            }
+            Err(err) => {
+                tracing::debug!("image {key} did not load: {err}");
+                if self.failed.len() >= MAX_FAILED {
+                    self.failed.clear();
+                }
+                self.failed.insert(key, err);
+            }
+        }
     }
 
     /// Drops `key` from the cache, for example when its file changed.
     pub fn forget(&mut self, key: &SharedString, cx: &mut Context<Self>) {
-        self.loading.remove(key);
+        self.decoding.remove(key);
+        self.queued.retain(|(k, _)| k != key);
         self.failed.remove(key);
         if let Some(image) = self.ready.remove(key) {
             cx.drop_image(image, None);
         }
+        if self.oversized.as_ref().is_some_and(|(k, _)| k == key)
+            && let Some((_, image)) = self.oversized.take()
+        {
+            cx.drop_image(image, None);
+        }
+        self.pump(cx);
     }
 }
 
@@ -229,6 +293,71 @@ mod tests {
                 cache.request("missing", || unreachable!("failures are remembered"), cx),
                 ImageState::Failed(_)
             ));
+        });
+    }
+
+    #[gpui::test]
+    fn an_image_over_the_whole_budget_is_kept_on_its_own(cx: &mut TestAppContext) {
+        // A tall page weighs 16 KiB decoded; the budget is 4 KiB.
+        let cache = cx.new(|_| ImageCache::new(4096));
+        let page: Arc<[u8]> = png(32, 128).into();
+        let input = ImageInput::Bytes(Arc::clone(&page));
+        cache.update(cx, |cache, cx| {
+            cache.request("strip-1", || input, cx);
+        });
+        cx.run_until_parked();
+        cache.update(cx, |cache, cx| {
+            assert!(matches!(
+                cache.request("strip-1", || unreachable!("decoded again"), cx),
+                ImageState::Ready(_)
+            ));
+        });
+
+        // The next one takes its place.
+        let input = ImageInput::Bytes(Arc::clone(&page));
+        cache.update(cx, |cache, cx| {
+            cache.request("strip-2", || input, cx);
+        });
+        cx.run_until_parked();
+        cache.update(cx, |cache, cx| {
+            assert!(matches!(
+                cache.request("strip-2", || unreachable!("decoded again"), cx),
+                ImageState::Ready(_)
+            ));
+            assert_eq!(cache.used_bytes(), 32 * 128 * 4);
+            let input = ImageInput::Bytes(Arc::clone(&page));
+            assert!(matches!(
+                cache.request("strip-1", || input, cx),
+                ImageState::Loading
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn at_most_two_images_decode_at_once(cx: &mut TestAppContext) {
+        let cache = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let bytes: Arc<[u8]> = png(8, 8).into();
+        cache.update(cx, |cache, cx| {
+            for i in 0..6 {
+                let input = ImageInput::Bytes(Arc::clone(&bytes));
+                cache.request(format!("page-{i}"), || input, cx);
+            }
+            assert_eq!(cache.decoding(), MAX_DECODES);
+            // A queued key is not queued twice.
+            assert!(matches!(
+                cache.request("page-5", || unreachable!("already queued"), cx),
+                ImageState::Loading
+            ));
+        });
+        cx.run_until_parked();
+        cache.update(cx, |cache, cx| {
+            assert_eq!(cache.decoding(), 0);
+            for i in 0..6 {
+                assert!(matches!(
+                    cache.request(format!("page-{i}"), || unreachable!("not loaded"), cx),
+                    ImageState::Ready(_)
+                ));
+            }
         });
     }
 }

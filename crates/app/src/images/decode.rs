@@ -78,12 +78,11 @@ pub fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<RenderImage, DecodeE
     if width > limits.max_width || height > limits.max_height {
         return Err(DecodeError::TooLarge);
     }
-    let rgba = u64::from(width) * u64::from(height) * 4;
-    let needed = image::ImageDecoder::total_bytes(&decoder).saturating_add(rgba);
-    if needed > limits.max_alloc {
+    let orientation = image::ImageDecoder::orientation(&mut decoder).map_err(map_error)?;
+    let output = image::ImageDecoder::total_bytes(&decoder);
+    if peak_bytes(output, width, height, orientation) > limits.max_alloc {
         return Err(DecodeError::TooLarge);
     }
-    let orientation = image::ImageDecoder::orientation(&mut decoder).map_err(map_error)?;
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(map_error)?;
     image.apply_orientation(orientation);
     let mut pixels = image.into_rgba8();
@@ -92,6 +91,33 @@ pub fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<RenderImage, DecodeE
         pixel.swap(0, 2);
     }
     Ok(RenderImage::new(vec![Frame::new(pixels)]))
+}
+
+/// An upper bound on the memory [`decode`] needs for an image whose
+/// decoder output is `decoded` bytes: that buffer, a rotated copy when the
+/// orientation turns the image a quarter (the rotation is not done in
+/// place), and the 8-bit RGBA buffer the atlas gets. With 16 bits per
+/// channel the decoder output is twice the RGBA size, and `decoded` says
+/// so.
+fn peak_bytes(
+    decoded: u64,
+    width: u32,
+    height: u32,
+    orientation: image::metadata::Orientation,
+) -> u64 {
+    use image::metadata::Orientation;
+    let rotated = match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => decoded,
+        Orientation::NoTransforms
+        | Orientation::Rotate180
+        | Orientation::FlipHorizontal
+        | Orientation::FlipVertical => 0,
+    };
+    let rgba = u64::from(width) * u64::from(height) * 4;
+    decoded.saturating_add(rotated).saturating_add(rgba)
 }
 
 fn map_error(err: image::ImageError) -> DecodeError {
@@ -152,6 +178,69 @@ pub(crate) mod tests {
         };
         assert_eq!(
             decode(&png(64, 64), tight).err(),
+            Some(DecodeError::TooLarge)
+        );
+    }
+
+    /// A PNG whose EXIF data says to turn it a quarter clockwise.
+    fn turned_png(width: u32, height: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        // Big-endian TIFF header, one IFD entry: Orientation (0x0112),
+        // SHORT, count 1, value 6 (rotate 90 degrees clockwise).
+        let exif = vec![
+            b'M', b'M', 0, 42, 0, 0, 0, 8, // header, IFD at offset 8
+            0, 1, // one entry
+            0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, // the entry
+            0, 0, 0, 0, // no next IFD
+        ];
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba([9, 9, 9, 255]));
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_quarter_turn_counts_its_extra_buffer() {
+        // The EXIF orientation is honoured: 64×32 comes out 32×64.
+        let image = decode(&turned_png(64, 32), DecodeLimits::default()).unwrap();
+        let size = image.size(0);
+        assert_eq!((size.width.0, size.height.0), (32, 64));
+
+        // 64×64 RGBA: 16 KiB decoded plus 16 KiB for the atlas, and 16 KiB
+        // more for the rotated copy.
+        let limits = DecodeLimits {
+            max_alloc: 40_000,
+            ..DecodeLimits::default()
+        };
+        assert!(decode(&png(64, 64), limits).is_ok());
+        assert_eq!(
+            decode(&turned_png(64, 64), limits).err(),
+            Some(DecodeError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn sixteen_bit_images_count_their_wider_samples() {
+        let img = image::ImageBuffer::<image::Rgba<u16>, _>::from_pixel(
+            64,
+            64,
+            image::Rgba([1, 2, 3, u16::MAX]),
+        );
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        // 32 KiB decoded at 16 bits, plus 16 KiB at 8 bits.
+        let fits = |max_alloc| DecodeLimits {
+            max_alloc,
+            ..DecodeLimits::default()
+        };
+        assert!(decode(&bytes, fits(48 * 1024)).is_ok());
+        assert_eq!(
+            decode(&bytes, fits(48 * 1024 - 1)).err(),
             Some(DecodeError::TooLarge)
         );
     }
