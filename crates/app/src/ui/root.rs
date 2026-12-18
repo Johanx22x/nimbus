@@ -93,6 +93,7 @@ impl AppRoot {
         });
         cx.subscribe_in(&first_run, window, |this, _, _: &Finished, window, cx| {
             this.history = History::default();
+            this.sync_screen(cx);
             window.focus(&this.focus, cx);
             cx.notify();
         })
@@ -142,7 +143,7 @@ impl AppRoot {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self {
+        let mut this = Self {
             history: History::default(),
             focus,
             services,
@@ -160,7 +161,10 @@ impl AppRoot {
             palette_return: None,
             focus_root: false,
             notice: None,
-        }
+        };
+        // Home starts hidden behind the first run.
+        this.sync_screen(cx);
+        this
     }
 
     /// The history, for tests and the window title.
@@ -287,7 +291,8 @@ impl AppRoot {
 
     /// Tells the screen now on top what it shows.
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
-        let home = self.history.current() == Route::Home;
+        // The first run covers every screen.
+        let home = self.history.current() == Route::Home && Prefs::settings(cx).first_run.is_none();
         self.home.update(cx, |h, cx| h.set_visible(home, cx));
         match self.history.current() {
             Route::Reader(work) => self.reader.update(cx, |reader, cx| reader.open(work, cx)),
@@ -1677,5 +1682,51 @@ mod tests {
             root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).selected()),
             0
         );
+    }
+
+    #[gpui::test]
+    fn the_first_run_keeps_home_still_and_takes_no_shell_shortcuts(cx: &mut TestAppContext) {
+        use crate::{settings::FirstRunStep, ui::home::INTERVAL};
+        let (root, _, cx) = palette_root_from(Some(FirstRunStep::Done), cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let index = |root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |r, cx| r.home.read(cx).index())
+        };
+        cx.executor().advance_clock(INTERVAL * 3);
+        cx.run_until_parked();
+        assert_eq!(index(&root, cx), 0, "no autoplay behind the first run");
+        cx.simulate_keystrokes("ctrl-k");
+        assert!(
+            root.read_with(cx, |r, _| r.palette().is_none()),
+            "no palette over the first run"
+        );
+        cx.simulate_keystrokes("ctrl-,");
+        assert_eq!(
+            root.read_with(cx, |r, _| r.history().current()),
+            Route::Home
+        );
+
+        let next = cx.debug_bounds("first-run-next").expect("next is drawn");
+        cx.simulate_click(next.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| Prefs::settings(cx).first_run.is_none()));
+        // The pointer leaves the Spotlight that is now under it.
+        let aside = cx.debug_bounds("nav-library").expect("the shell is drawn");
+        cx.simulate_mouse_move(aside.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.executor().advance_clock(INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(index(&root, cx), 1, "Home plays once the first run ends");
+        cx.simulate_keystrokes("ctrl-k");
+        assert!(root.read_with(cx, |r, _| r.palette().is_some()));
+        cx.simulate_keystrokes("ctrl-,");
+        root.read_with(cx, |r, _| {
+            assert!(
+                r.palette().is_none(),
+                "the shortcut closes the palette first"
+            );
+            assert_eq!(r.history().current(), Route::Settings);
+        });
     }
 }
