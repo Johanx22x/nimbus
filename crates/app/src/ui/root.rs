@@ -970,6 +970,7 @@ mod tests {
             refused: 0,
             last_error: None,
             sign_out_pending: false,
+            held: 0,
         })
     }
 
@@ -1007,6 +1008,7 @@ mod tests {
                 refused: 2,
                 last_error: None,
                 sign_out_pending: false,
+                held: 0,
             };
             s.apply(Event::Status(refused), cx);
         });

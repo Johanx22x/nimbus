@@ -62,4 +62,5 @@ mod tracker;
 pub use error::{Error, Result};
 pub use library::ScanReport;
 pub use outbox::Enqueued;
+pub use progress::Queue;
 pub use store::{Options, Store};

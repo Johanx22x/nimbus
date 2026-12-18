@@ -10,8 +10,18 @@ use std::path::Path;
 use common::{Fixture, at, sample};
 use domain::ids::{OutboxId, WorkId};
 use domain::outbox::ProgressUpdate;
-use domain::tracker::{ListStatus, RemoteId, Score, TrackerKey, TrackerLink};
-use storage::Error;
+use domain::tracker::{
+    AccountId, Claim, ListStatus, RemoteId, Score, TrackerKey, TrackerLink, TrackerOwner,
+};
+use storage::{Error, Queue};
+
+fn queue(tracker: &TrackerKey, update: ProgressUpdate) -> Queue {
+    Queue {
+        tracker: tracker.clone(),
+        owner: None,
+        update,
+    }
+}
 
 fn update(chapters: u32) -> ProgressUpdate {
     ProgressUpdate {
@@ -342,7 +352,7 @@ fn progress_and_its_update_are_written_together_or_not_at_all() {
     let chapter = f.store.chapters(a).unwrap()[0].id;
     let (recorded, queued) = f
         .store
-        .set_progress_and_enqueue(chapter, done(20), Some((tracker.clone(), update(1))))
+        .set_progress_and_enqueue(chapter, done(20), Some(queue(&tracker, update(1))))
         .unwrap();
     assert!(recorded);
     assert!(queued.is_some_and(|q| q.applied));
@@ -355,7 +365,7 @@ fn progress_and_its_update_are_written_together_or_not_at_all() {
     // Older progress is not recorded, so nothing is queued with it.
     let (recorded, queued) = f
         .store
-        .set_progress_and_enqueue(chapter, done(10), Some((tracker.clone(), update(5))))
+        .set_progress_and_enqueue(chapter, done(10), Some(queue(&tracker, update(5))))
         .unwrap();
     assert!(!recorded);
     assert_eq!(queued, None);
@@ -370,7 +380,7 @@ fn progress_and_its_update_are_written_together_or_not_at_all() {
     let missing = domain::ids::ChapterId::from_raw(9_999);
     assert!(matches!(
         f.store
-            .set_progress_and_enqueue(missing, done(30), Some((tracker.clone(), update(7)))),
+            .set_progress_and_enqueue(missing, done(30), Some(queue(&tracker, update(7)))),
         Err(Error::NotFound { .. })
     ));
     assert_eq!(
@@ -411,9 +421,148 @@ fn a_failed_enqueue_rolls_the_progress_back() {
     .unwrap();
     assert!(
         f.store
-            .set_progress_and_enqueue(chapter, done(20), Some((tracker.clone(), update(1))))
+            .set_progress_and_enqueue(chapter, done(20), Some(queue(&tracker, update(1))))
             .is_err()
     );
     assert_eq!(f.store.progress(chapter).unwrap(), None, "nothing was kept");
     assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 0);
+}
+
+fn account(id: &str) -> AccountId {
+    AccountId::new(id).unwrap()
+}
+
+fn link_to(work: WorkId, tracker: &TrackerKey) -> TrackerLink {
+    TrackerLink {
+        work,
+        tracker: tracker.clone(),
+        remote_id: RemoteId::new("101").unwrap(),
+        status: Some(ListStatus::Current),
+        score: Some(Score::new(70).unwrap()),
+        remote_progress: Some(50),
+        synced_at: Some(at(40)),
+    }
+}
+
+fn pending(f: &Fixture, tracker: &TrackerKey) -> Vec<u32> {
+    f.store
+        .outbox_dequeue(tracker, 10)
+        .unwrap()
+        .iter()
+        .map(|e| e.update.chapters)
+        .collect()
+}
+
+#[test]
+fn the_first_account_adopts_the_links_and_what_was_queued_before_it() {
+    let (f, a, _, tracker) = setup();
+    f.store.set_link(link_to(a, &tracker)).unwrap();
+    f.store
+        .outbox_enqueue(a, &tracker, update(3), at(10))
+        .unwrap();
+    assert_eq!(f.store.tracker_owner(&tracker).unwrap(), None);
+
+    let claim = f
+        .store
+        .claim_tracker(&tracker, &account("1"), at(20))
+        .unwrap();
+    assert_eq!(claim, Claim::Adopted);
+    assert_eq!(
+        f.store.tracker_owner(&tracker).unwrap(),
+        Some(TrackerOwner {
+            account: account("1"),
+            since: None
+        })
+    );
+    assert_eq!(
+        f.store.link(a, &tracker).unwrap(),
+        Some(link_to(a, &tracker))
+    );
+    assert_eq!(pending(&f, &tracker), [3]);
+    assert_eq!(f.store.outbox_held(&tracker).unwrap(), 0);
+    assert_eq!(
+        f.store
+            .claim_tracker(&tracker, &account("1"), at(30))
+            .unwrap(),
+        Claim::Same
+    );
+}
+
+#[test]
+fn another_account_gets_no_links_and_none_of_the_queued_changes() {
+    let (f, a, b, tracker) = setup();
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(5))
+        .unwrap();
+    f.store.set_link(link_to(a, &tracker)).unwrap();
+    f.store
+        .outbox_enqueue(a, &tracker, update(50), at(10))
+        .unwrap();
+    // The sign-out note survives the switch.
+    f.store.set_signed_out(&tracker, true).unwrap();
+
+    let claim = f
+        .store
+        .claim_tracker(&tracker, &account("2"), at(20))
+        .unwrap();
+    assert_eq!(claim, Claim::Switched { from: account("1") });
+    assert!(f.store.signed_out(&tracker).unwrap());
+    assert_eq!(f.store.link(a, &tracker).unwrap(), None, "links reset");
+    assert_eq!(pending(&f, &tracker), Vec::<u32>::new(), "held");
+    assert_eq!(f.store.outbox_held(&tracker).unwrap(), 1);
+    assert_eq!(
+        f.store.tracker_owner(&tracker).unwrap().unwrap().since,
+        Some(at(20))
+    );
+
+    // The new account's changes queue apart, even for the same work.
+    f.store
+        .outbox_enqueue(a, &tracker, update(2), at(30))
+        .unwrap();
+    f.store
+        .outbox_enqueue(b, &tracker, update(4), at(31))
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), [2, 4]);
+
+    // The first account back: only its own change comes out again.
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(40))
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), [50]);
+    assert_eq!(f.store.outbox_held(&tracker).unwrap(), 2);
+}
+
+#[test]
+fn an_update_worked_out_for_one_account_is_held_after_a_switch() {
+    let (f, a, _, tracker) = setup();
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(5))
+        .unwrap();
+    f.store
+        .claim_tracker(&tracker, &account("2"), at(6))
+        .unwrap();
+    // Worked out while account 1 owned the state, written after the switch.
+    f.store
+        .outbox_enqueue_for(a, &tracker, Some(&account("1")), update(9), at(7))
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), Vec::<u32>::new());
+    assert_eq!(f.store.outbox_held(&tracker).unwrap(), 1);
+    // Worked out before any account signed in, after a switch: nobody's.
+    f.store
+        .outbox_enqueue_for(a, &tracker, None, update(8), at(8))
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), Vec::<u32>::new());
+    assert_eq!(f.store.outbox_held(&tracker).unwrap(), 2);
+}
+
+#[test]
+fn an_update_worked_out_before_any_account_goes_to_the_first_one() {
+    let (f, a, _, tracker) = setup();
+    f.store
+        .claim_tracker(&tracker, &account("1"), at(5))
+        .unwrap();
+    f.store
+        .outbox_enqueue_for(a, &tracker, None, update(9), at(7))
+        .unwrap();
+    assert_eq!(pending(&f, &tracker), [9]);
 }

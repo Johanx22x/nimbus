@@ -52,6 +52,70 @@ impl fmt::Display for TrackerKey {
     }
 }
 
+/// The account on a tracker that local sync state belongs to, as the
+/// tracker writes its id. Opaque: compared, never parsed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AccountId(String);
+
+impl AccountId {
+    /// Longest id accepted.
+    pub const MAX_LEN: usize = 128;
+
+    /// Wraps an account id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError`] if the id is empty or longer than
+    /// [`Self::MAX_LEN`] bytes.
+    pub fn new(id: &str) -> Result<Self, ParseError> {
+        if id.is_empty() || id.len() > Self::MAX_LEN {
+            Err(ParseError::new("account id", id))
+        } else {
+            Ok(Self(id.to_owned()))
+        }
+    }
+
+    /// The id.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Who the sync state of one tracker belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerOwner {
+    /// The account.
+    pub account: AccountId,
+    /// When this account took over from another one. `None` when it was
+    /// the first account on this device: reading done before any account
+    /// signed in is its own. Otherwise only chapters completed from this
+    /// moment on count as its reading.
+    pub since: Option<Timestamp>,
+}
+
+/// What [`TrackerOwner`] a session found, and what changed because of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    /// The account already owned the state.
+    Same,
+    /// No account had owned it: the first one adopts it, with everything
+    /// queued so far.
+    Adopted,
+    /// Another account owned it: its links were removed, and its queued
+    /// changes are held for it.
+    Switched {
+        /// The account before.
+        from: AccountId,
+    },
+}
+
 /// The id of an entry on the tracker, as the tracker writes it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RemoteId(String);
@@ -191,6 +255,13 @@ mod tests {
         for bad in ["", "Example", "a b", "ex_ample", &"a".repeat(33)] {
             assert!(TrackerKey::new(bad).is_err(), "{bad:?} accepted");
         }
+    }
+
+    #[test]
+    fn account_ids_must_be_non_empty_and_bounded() {
+        assert_eq!(AccountId::new("7").unwrap().as_str(), "7");
+        assert!(AccountId::new("").is_err());
+        assert!(AccountId::new(&"9".repeat(129)).is_err());
     }
 
     #[test]
