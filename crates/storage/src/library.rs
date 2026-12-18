@@ -3,6 +3,8 @@
 
 //! Library folders, works, volumes and chapters, and merging a scan into
 //! them.
+//!
+//! The matching rules are in the crate documentation.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -13,8 +15,8 @@ use domain::time::Timestamp;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::codec::{
-    blob_to_path, check_relative, hash_from_blob, number_from_sql, number_to_sql, path_to_blob,
-    size_from_sql, size_to_sql,
+    blob_to_path, hash_from_blob, normalize_folder, normalize_relative, number_from_sql,
+    number_to_sql, path_to_blob, size_from_sql, size_to_sql,
 };
 use crate::error::{Error, Result};
 use crate::store::Store;
@@ -157,27 +159,23 @@ pub(crate) fn query_works(
     raws.into_iter().map(work_from_raw).collect()
 }
 
-fn validate(scan: &ScannedLibrary) -> Result<()> {
-    if !scan.folder.is_absolute() {
-        return Err(Error::Invalid(format!(
-            "library folder {} is not an absolute path",
-            scan.folder.display()
-        )));
-    }
+/// Checks a scan and puts every path in its canonical spelling.
+fn normalize(mut scan: ScannedLibrary) -> Result<ScannedLibrary> {
+    scan.folder = normalize_folder(&scan.folder)?;
     let mut works = HashSet::new();
     let mut chapters = HashSet::new();
-    for work in &scan.works {
-        check_relative(&work.path)?;
-        if !works.insert(&work.path) {
+    for work in &mut scan.works {
+        work.path = normalize_relative(&work.path)?;
+        if !works.insert(work.path.clone()) {
             return Err(Error::Invalid(format!(
                 "work {} appears twice in the scan",
                 work.path.display()
             )));
         }
-        for chapter in &work.chapters {
-            check_relative(&chapter.file.path)?;
+        for chapter in &mut work.chapters {
+            chapter.file.path = normalize_relative(&chapter.file.path)?;
             size_to_sql(chapter.file.size)?;
-            if !chapters.insert(&chapter.file.path) {
+            if !chapters.insert(chapter.file.path.clone()) {
                 return Err(Error::Invalid(format!(
                     "file {} appears twice in the scan",
                     chapter.file.path.display()
@@ -185,16 +183,18 @@ fn validate(scan: &ScannedLibrary) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(scan)
 }
 
-/// Merges a scan into the folder's records, in one transaction.
-///
-/// Matching, in order: a work or chapter at the same path is the same
-/// record; then a chapter whose content hash matches a record that is no
-/// longer at its old path is that record, moved; a new work whose chapters
-/// were matched that way takes over their old work. Anything left over is
-/// new, and records not seen are marked missing.
+/// A work row loaded for the merge.
+struct KnownWork {
+    id: i64,
+    path: PathBuf,
+    missing: bool,
+}
+
+/// Merges a scan into the folder's records, in one transaction, following
+/// the rules in the module documentation.
 #[allow(clippy::too_many_lines)] // One pass over the scan reads best in one place.
 fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<ScanReport> {
     let mut report = ScanReport::default();
@@ -207,24 +207,19 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
     report.folder = Some(FolderId::from_raw(folder));
 
     // Everything the folder holds now.
-    let mut known_works: HashMap<PathBuf, i64> = HashMap::new();
-    let mut work_missing: HashMap<i64, bool> = HashMap::new();
-    {
-        let mut stmt =
-            tx.prepare("SELECT id, path, missing_since FROM works WHERE folder_id = ?1")?;
-        let rows = stmt.query_map([folder], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, path, missing) = row?;
-            known_works.insert(blob_to_path(path), id);
-            work_missing.insert(id, missing.is_some());
-        }
-    }
+    let known_works: Vec<KnownWork> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, path, missing_since FROM works WHERE folder_id = ?1 ORDER BY id",
+        )?;
+        stmt.query_map([folder], |row| {
+            Ok(KnownWork {
+                id: row.get(0)?,
+                path: blob_to_path(row.get(1)?),
+                missing: row.get::<_, Option<i64>>(2)?.is_some(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
     let known: Vec<Known> = {
         let sql = format!(
             "SELECT {CHAPTER_COLUMNS} FROM chapters c JOIN works w ON w.id = c.work_id
@@ -249,86 +244,103 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
             })
             .collect::<rusqlite::Result<_>>()?
     };
-    let by_path: HashMap<&PathBuf, usize> = known
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (&k.path, i))
-        .collect();
 
-    // Pass 1: same path, same chapter.
-    let mut claimed = vec![false; known.len()];
-    let mut matches: Vec<Vec<Option<usize>>> = scan
-        .works
-        .iter()
-        .map(|work| {
-            work.chapters
-                .iter()
-                .map(|c| {
-                    let found = by_path.get(&c.file.path).copied();
-                    if let Some(i) = found {
-                        claimed[i] = true;
-                    }
-                    found
-                })
-                .collect()
-        })
-        .collect();
-
-    // Records not at their old path, by content hash, oldest first.
-    let mut by_hash: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    // Distinctive content: non-empty, held by exactly one record and found
+    // in exactly one scanned file. Only it may identify a record.
+    let mut record_hashes: HashMap<&[u8], Vec<usize>> = HashMap::new();
     for (i, k) in known.iter().enumerate() {
-        if !claimed[i] {
-            by_hash.entry(k.hash.as_slice()).or_default().push(i);
+        record_hashes.entry(k.hash.as_slice()).or_default().push(i);
+    }
+    let mut scanned_hashes: HashMap<&[u8], usize> = HashMap::new();
+    for chapter in scan.works.iter().flat_map(|w| &w.chapters) {
+        *scanned_hashes
+            .entry(chapter.file.hash.as_bytes().as_slice())
+            .or_default() += 1;
+    }
+    let distinctive = |chapter: &domain::library::ScannedChapter| -> Option<usize> {
+        let hash = chapter.file.hash.as_bytes().as_slice();
+        if chapter.file.size == 0 || scanned_hashes.get(hash) != Some(&1) {
+            return None;
+        }
+        match record_hashes.get(hash).map(Vec::as_slice) {
+            Some(&[only]) => Some(only),
+            _ => None,
+        }
+    };
+
+    // A work's files: those present before this scan, or all of them if
+    // the work was already missing.
+    let mut present: HashMap<i64, usize> = HashMap::new();
+    let mut total: HashMap<i64, usize> = HashMap::new();
+    for k in &known {
+        *total.entry(k.work).or_default() += 1;
+        if !k.missing {
+            *present.entry(k.work).or_default() += 1;
+        }
+    }
+    let files_of = |work: i64| match present.get(&work) {
+        Some(&n) if n > 0 => n,
+        _ => total.get(&work).copied().unwrap_or(0),
+    };
+    let counts = |k: &Known| !k.missing || present.get(&k.work).copied().unwrap_or(0) == 0;
+
+    // How many of each old work's files each scanned work holds.
+    let mut shares: HashMap<(usize, i64), usize> = HashMap::new();
+    for (wi, work) in scan.works.iter().enumerate() {
+        for chapter in &work.chapters {
+            if let Some(i) = distinctive(chapter).filter(|&i| counts(&known[i])) {
+                *shares.entry((wi, known[i].work)).or_default() += 1;
+            }
         }
     }
 
-    // Works: same path first, then the old work of their moved chapters.
-    let mut work_ids: Vec<Option<i64>> = scan
-        .works
-        .iter()
-        .map(|w| known_works.get(&w.path).copied())
-        .collect();
-    let mut works_taken: HashSet<i64> = work_ids.iter().flatten().copied().collect();
+    // Rule 2: a scanned work holding most of an old work's files is that
+    // work. Distinctive files are in one scanned work each, so an old work
+    // has at most one such holder.
+    let mut work_ids: Vec<Option<i64>> = vec![None; scan.works.len()];
+    let mut works_taken: HashSet<i64> = HashSet::new();
+    for (wi, work) in scan.works.iter().enumerate() {
+        let best = known_works
+            .iter()
+            .filter_map(|w| {
+                let share = shares.get(&(wi, w.id)).copied().unwrap_or(0);
+                (share * 2 > files_of(w.id)).then_some((share, w.path == work.path, w.id))
+            })
+            .max_by_key(|&(share, same_path, id)| (share, same_path, std::cmp::Reverse(id)));
+        if let Some((_, _, id)) = best {
+            work_ids[wi] = Some(id);
+            works_taken.insert(id);
+        }
+    }
+    // Rule 3: otherwise the old work at the same path, if no other scanned
+    // work took it by content.
     for (wi, work) in scan.works.iter().enumerate() {
         if work_ids[wi].is_some() {
             continue;
         }
-        let mut votes: HashMap<i64, usize> = HashMap::new();
-        for (ci, chapter) in work.chapters.iter().enumerate() {
-            if matches[wi][ci].is_some() {
-                continue;
-            }
-            let candidates = by_hash.get(chapter.file.hash.as_bytes().as_slice());
-            for &i in candidates.into_iter().flatten() {
-                if !works_taken.contains(&known[i].work) {
-                    *votes.entry(known[i].work).or_default() += 1;
-                }
-            }
-        }
-        // Most shared files wins; ties go to the oldest work.
-        let best = votes
-            .into_iter()
-            .max_by_key(|&(id, count)| (count, std::cmp::Reverse(id)))
-            .map(|(id, _)| id);
-        if let Some(id) = best {
-            tx.execute(
-                "UPDATE works SET path = ?2 WHERE id = ?1",
-                params![id, path_to_blob(&work.path)],
-            )?;
-            works_taken.insert(id);
-            work_ids[wi] = Some(id);
-            report.works_moved += 1;
+        let at_path = known_works
+            .iter()
+            .filter(|w| w.path == work.path && !works_taken.contains(&w.id))
+            .min_by_key(|w| (w.missing, w.id));
+        if let Some(w) = at_path {
+            work_ids[wi] = Some(w.id);
+            works_taken.insert(w.id);
         }
     }
 
-    let mut volume_ids: HashMap<(i64, i64), i64> = HashMap::new();
-    let mut seen_works: HashSet<i64> = HashSet::new();
+    // Write the works.
+    let old_path: HashMap<i64, &PathBuf> = known_works.iter().map(|w| (w.id, &w.path)).collect();
+    let mut targets: Vec<i64> = Vec::with_capacity(scan.works.len());
     for (wi, work) in scan.works.iter().enumerate() {
-        let work_id = if let Some(id) = work_ids[wi] {
+        let id = if let Some(id) = work_ids[wi] {
+            if old_path.get(&id).is_some_and(|p| **p != work.path) {
+                report.works_moved += 1;
+            }
             tx.execute(
-                "UPDATE works SET title = ?2, kind = ?3, missing_since = NULL
-                 WHERE id = ?1 AND (title IS NOT ?2 OR kind IS NOT ?3 OR missing_since IS NOT NULL)",
-                params![id, work.title, work.kind.as_str()],
+                "UPDATE works SET path = ?2, title = ?3, kind = ?4, missing_since = NULL
+                 WHERE id = ?1 AND (path IS NOT ?2 OR title IS NOT ?3 OR kind IS NOT ?4
+                                    OR missing_since IS NOT NULL)",
+                params![id, path_to_blob(&work.path), work.title, work.kind.as_str()],
             )?;
             id
         } else {
@@ -345,27 +357,56 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
                 |row| row.get(0),
             )?
         };
-        seen_works.insert(work_id);
+        targets.push(id);
+    }
 
+    // Chapters. Rule 4: distinctive content within the same work, for
+    // every file first, so a path cannot take a record its content claims
+    // elsewhere. Rule 5: then the same path within the same work.
+    let mut claimed = vec![false; known.len()];
+    let mut matches: Vec<Vec<Option<usize>>> = scan
+        .works
+        .iter()
+        .map(|w| vec![None; w.chapters.len()])
+        .collect();
+    for (wi, work) in scan.works.iter().enumerate() {
         for (ci, chapter) in work.chapters.iter().enumerate() {
-            // Pass 2: a moved file, preferring a record of the same work.
-            let mut moved = false;
-            if matches[wi][ci].is_none() {
-                let candidates = by_hash
-                    .get(chapter.file.hash.as_bytes().as_slice())
-                    .map_or(&[][..], Vec::as_slice);
-                let pick = candidates
-                    .iter()
-                    .copied()
-                    .filter(|&i| !claimed[i])
-                    .min_by_key(|&i| known[i].work != work_id);
-                if let Some(i) = pick {
-                    claimed[i] = true;
-                    matches[wi][ci] = Some(i);
-                    moved = true;
-                }
+            if let Some(i) = distinctive(chapter)
+                && known[i].work == targets[wi]
+                && !claimed[i]
+            {
+                claimed[i] = true;
+                matches[wi][ci] = Some(i);
             }
+        }
+    }
+    let mut by_path: HashMap<(i64, &PathBuf), Vec<usize>> = HashMap::new();
+    for (i, k) in known.iter().enumerate() {
+        by_path.entry((k.work, &k.path)).or_default().push(i);
+    }
+    for (wi, work) in scan.works.iter().enumerate() {
+        for (ci, chapter) in work.chapters.iter().enumerate() {
+            if matches[wi][ci].is_some() {
+                continue;
+            }
+            let pick = by_path
+                .get(&(targets[wi], &chapter.file.path))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&i| !claimed[i])
+                .min_by_key(|&i| (known[i].missing, known[i].id));
+            if let Some(i) = pick {
+                claimed[i] = true;
+                matches[wi][ci] = Some(i);
+            }
+        }
+    }
 
+    let mut volume_ids: HashMap<(i64, i64), i64> = HashMap::new();
+    for (wi, work) in scan.works.iter().enumerate() {
+        let work_id = targets[wi];
+        for (ci, chapter) in work.chapters.iter().enumerate() {
             let volume = match chapter.volume {
                 None => None,
                 Some(number) => {
@@ -393,8 +434,7 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
 
             if let Some(i) = matches[wi][ci] {
                 let k = &known[i];
-                let same = k.work == work_id
-                    && k.volume == volume
+                let same = k.volume == volume
                     && k.number == number
                     && k.title == chapter.title
                     && k.path == file.path
@@ -404,13 +444,11 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
                     && !k.missing;
                 if !same {
                     tx.execute(
-                        "UPDATE chapters SET work_id = ?2, volume_id = ?3, number = ?4,
-                                 title = ?5, path = ?6, size = ?7, modified = ?8, hash = ?9,
-                                 missing_since = NULL
-                             WHERE id = ?1",
+                        "UPDATE chapters SET volume_id = ?2, number = ?3, title = ?4, path = ?5,
+                             size = ?6, modified = ?7, hash = ?8, missing_since = NULL
+                         WHERE id = ?1",
                         params![
                             k.id,
-                            work_id,
                             volume,
                             number,
                             chapter.title,
@@ -420,17 +458,17 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
                             hash
                         ],
                     )?;
-                    if moved {
-                        report.chapters_moved += 1;
-                    } else {
+                    if k.path == file.path {
                         report.chapters_changed += 1;
+                    } else {
+                        report.chapters_moved += 1;
                     }
                 }
             } else {
                 tx.execute(
                     "INSERT INTO chapters
-                             (work_id, volume_id, number, title, path, size, modified, hash)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                         (work_id, volume_id, number, title, path, size, modified, hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         work_id,
                         volume,
@@ -447,7 +485,7 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
         }
     }
 
-    // What the scan did not see is missing; its records and progress stay.
+    // Rule 6: what the scan did not see is missing; records and progress stay.
     for (i, k) in known.iter().enumerate() {
         if !claimed[i] && !k.missing {
             tx.execute(
@@ -457,11 +495,11 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
             report.chapters_missing += 1;
         }
     }
-    for (&id, &missing) in &work_missing {
-        if !seen_works.contains(&id) && !missing {
+    for w in &known_works {
+        if !works_taken.contains(&w.id) && !w.missing {
             tx.execute(
                 "UPDATE works SET missing_since = ?2 WHERE id = ?1",
-                params![id, at.as_millis()],
+                params![w.id, at.as_millis()],
             )?;
             report.works_missing += 1;
         }
@@ -478,17 +516,19 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
 impl Store {
     /// Merges the result of scanning one folder, in one transaction.
     ///
-    /// Running it again with the same scan changes nothing. A file that was
-    /// renamed or moved within the folder is recognised by its content
-    /// hash and keeps its id and progress. Records missing from the scan
-    /// get `missing_since = at` instead of being deleted.
+    /// Running it again with the same scan changes nothing. Records are
+    /// matched by the rules in the
+    /// [crate documentation](crate#how-a-scan-is-matched-to-stored-records), and
+    /// records missing from the scan get `missing_since = at` instead of
+    /// being deleted. Paths are normalised first, so `/lib/` and `/lib`
+    /// are the same folder.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] if the folder is not absolute, a path in the scan
-    /// leaves the folder, or a path appears twice.
+    /// [`Error::Invalid`] if the folder is not absolute or contains `..`, a
+    /// path in the scan leaves the folder, or a path appears twice.
     pub fn upsert_library(&self, scan: ScannedLibrary, at: Timestamp) -> Result<ScanReport> {
-        validate(&scan)?;
+        let scan = normalize(scan)?;
         self.write(move |tx| merge(tx, &scan, at))
     }
 

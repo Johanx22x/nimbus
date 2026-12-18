@@ -12,6 +12,35 @@
 //! Records are keyed by the newtype ids in [`domain::ids`]. Folders are
 //! never deleted by a scan: files that disappear are marked missing and
 //! keep their progress, so they come back if the files reappear.
+//!
+//! # How a scan is matched to stored records
+//!
+//! A record's id carries its progress, tracker links and pending outbox
+//! entries, so a wrong match can send progress to the wrong tracker entry.
+//! The rules prefer a new record, which only loses progress, over a wrong
+//! match, which corrupts it.
+//!
+//! 1. **Folder.** Paths are normalised lexically (no `.`, no repeated or
+//!    trailing separators; `..` is rejected). Symbolic links are not
+//!    resolved: storage never reads the file system.
+//! 2. **Work, by content.** A file is *distinctive* when it is not empty,
+//!    exactly one record has its hash, and exactly one scanned file does.
+//!    A scanned work that holds more than half of an old work's files (its
+//!    present files, or all of them if it was already missing), counted by
+//!    distinctive files, is that old work, whatever its path. This is how
+//!    a renamed folder keeps its id.
+//! 3. **Work, by path.** Otherwise a scanned work is the old work at the
+//!    same path, unless rule 2 gave that work to another scanned work. So
+//!    when a folder is renamed and its old name reused for another series,
+//!    the id follows the content and the newcomer gets a new id.
+//! 4. **Chapter, by content.** A distinctive file is the record with its
+//!    hash, if that record belongs to the same work. Chapters never change
+//!    work: a file moved into another series becomes a new record there.
+//! 5. **Chapter, by path.** Otherwise a file is the record of the same work
+//!    at the same path, not already matched by content; a changed file at
+//!    an unchanged path keeps its record.
+//! 6. **Everything else.** Unmatched scanned items are new records;
+//!    unmatched records are marked missing, never deleted.
 
 mod codec;
 mod error;

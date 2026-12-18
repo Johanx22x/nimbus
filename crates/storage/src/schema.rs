@@ -21,9 +21,10 @@ CREATE TABLE works (
     kind          TEXT NOT NULL CHECK (kind IN ('manga', 'anime')),
     title         TEXT NOT NULL,
     path          BLOB NOT NULL,
-    missing_since INTEGER,
-    UNIQUE (folder_id, path)
+    missing_since INTEGER
 ) STRICT;
+-- Not unique: a missing work may keep a path that a present one now uses.
+CREATE INDEX works_folder ON works (folder_id, path);
 
 CREATE TABLE volumes (
     id      INTEGER PRIMARY KEY,
@@ -43,10 +44,10 @@ CREATE TABLE chapters (
     size          INTEGER NOT NULL CHECK (size >= 0),
     modified      INTEGER NOT NULL,
     hash          BLOB NOT NULL CHECK (length(hash) = 32),
-    missing_since INTEGER,
-    UNIQUE (work_id, path)
+    missing_since INTEGER
 ) STRICT;
-CREATE INDEX chapters_hash ON chapters (hash);
+-- Not unique, for the same reason as works.
+CREATE INDEX chapters_work ON chapters (work_id, path);
 CREATE INDEX chapters_volume ON chapters (volume_id);
 
 CREATE TABLE chapter_progress (

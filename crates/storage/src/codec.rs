@@ -35,18 +35,55 @@ pub fn blob_to_path(blob: Vec<u8>) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&blob).into_owned())
 }
 
-/// Checks that a path from a scan stays inside its library folder.
-pub fn check_relative(path: &Path) -> Result<()> {
-    let inside = !path.as_os_str().is_empty()
-        && path.components().all(|c| matches!(c, Component::Normal(_)));
-    if inside {
-        Ok(())
-    } else {
-        Err(Error::Invalid(format!(
-            "{} is not a path inside the library folder",
+/// The canonical spelling of a library folder: absolute, with `.` and
+/// repeated or trailing separators removed, so `/lib`, `/lib/` and
+/// `/lib/./` are one folder. `..` is rejected rather than resolved: with
+/// symbolic links, `/a/../lib` is not always `/lib`, and storage does not
+/// read the file system to find out. Symbolic links are kept as written;
+/// a caller that wants them resolved canonicalises the path first.
+pub fn normalize_folder(path: &Path) -> Result<PathBuf> {
+    let invalid = || {
+        Error::Invalid(format!(
+            "library folder {} must be an absolute path without `..`",
             path.display()
-        )))
+        ))
+    };
+    if !path.is_absolute() {
+        return Err(invalid());
     }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return Err(invalid()),
+        }
+    }
+    Ok(out)
+}
+
+/// The canonical spelling of a path inside a library folder: relative,
+/// without `.`, `..` or trailing separators.
+pub fn normalize_relative(path: &Path) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "{} is not a path inside the library folder",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(Error::Invalid("empty path in the scan".into()));
+    }
+    Ok(out)
 }
 
 pub fn hash_from_blob(blob: &[u8]) -> Result<ContentHash> {
