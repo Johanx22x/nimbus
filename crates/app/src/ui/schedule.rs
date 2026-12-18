@@ -1014,6 +1014,9 @@ mod tests {
     struct Switch {
         answer: Mutex<Option<Result<Vec<Listing>, ScheduleError>>>,
         calls: Mutex<Vec<Query>>,
+        /// Answer with everything, whatever the window, as a broken
+        /// source might.
+        ignore_window: bool,
     }
 
     impl ScheduleSource for Switch {
@@ -1025,6 +1028,7 @@ mod tests {
         ) -> Result<Vec<Listing>, ScheduleError> {
             self.calls.lock().unwrap().push(query.clone());
             match self.answer.lock().unwrap().clone() {
+                Some(Ok(all)) if self.ignore_window => Ok(all),
                 Some(Ok(all)) => FixedSchedule(all).airing(query, from, until),
                 Some(Err(e)) => Err(e),
                 None => Ok(Vec::new()),
@@ -1325,6 +1329,40 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(source.calls.lock().unwrap().len(), 1, "hidden again");
+    }
+
+    #[gpui::test]
+    fn an_answer_outside_the_window_shows_as_empty(cx: &mut TestAppContext) {
+        init(cx);
+        let source = Arc::new(Switch {
+            answer: Mutex::new(Some(Ok(vec![listing(1, 9, noon() + HOUR * 24 * 40, None)]))),
+            ignore_window: true,
+            ..Switch::default()
+        });
+        cx.update(|cx| cx.set_global(Schedules(source)));
+        let services = cx.new(|_| Services::detached());
+        let remote = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Anime,
+                1,
+                "Kite Season",
+                ListStatus::Current,
+                3,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            ScheduleView::with_clock(services, images, Some(noon()), TimeZone::UTC, cx)
+        });
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, ScheduleView::state),
+            State::Empty(Scope::Mine)
+        );
+        assert!(cx.debug_bounds("schedule-empty-mine").is_some());
     }
 
     #[gpui::test]
