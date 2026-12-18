@@ -71,8 +71,9 @@ impl NumberRange {
 pub enum Confidence {
     /// A bare number among other bare numbers: a guess.
     Low,
-    /// A short marker (`v1`, `c5`, `#12`), the only bare number in the
-    /// name, or a number placed by its siblings in a group.
+    /// A short marker (`v1`, `c5`, `#12`), kanji numerals before `巻`
+    /// without `第`, the only bare number in the name, or a number placed
+    /// by its siblings in a group.
     Medium,
     /// A word marker (`Vol.`, `Chapter`), a zero-padded short marker
     /// (`v01`, `c001`), or a Japanese marker (`第1巻`, `12話`).
@@ -196,7 +197,14 @@ pub fn parse_group(series_folder: &str, names: &[&str]) -> Vec<MangaName> {
         .iter()
         .map(|n| Text::new(strip_extension(n)).chars)
         .collect();
-    let common = common_prefix(&normalised);
+    // The prefix must stop before the first marker of every name, or
+    // `Vol. 01`, `Vol. 02` would lose their `Vol.`.
+    let first_marker = normalised
+        .iter()
+        .filter_map(|chars| first_marker(&chars.iter().collect::<String>()))
+        .min()
+        .unwrap_or(usize::MAX);
+    let common = common_prefix(&normalised, first_marker);
 
     let mut results: Vec<MangaName> = normalised
         .iter()
@@ -216,6 +224,9 @@ pub fn parse_group(series_folder: &str, names: &[&str]) -> Vec<MangaName> {
             if strip > 0 {
                 parsed.title = title;
             }
+            // The kind comes from the whole name: once the series is
+            // stripped, `Paper Lantern Extras` would start with its keyword.
+            parsed.kind = kind_of(chars);
             parsed
         })
         .collect();
@@ -527,14 +538,17 @@ fn marker_has_number(text: &Text, i: usize, marker: &str) -> bool {
 }
 
 /// Japanese markers: `第1巻`, `1巻`, `第12話`, `第3章`, `12回`, with ASCII
-/// or kanji numerals.
+/// or kanji numerals. Kanji numerals need `第`, except before `巻`, where
+/// they give medium confidence.
 fn scan_japanese(text: &Text, found: &mut Found) {
     let mut i = 0;
     while i < text.chars.len() {
         let start = i;
         let prefixed = text.open(i) == Some('第');
         let j = if prefixed { i + 1 } else { i };
-        let Some((first, mut after)) = read_number(text, j).or_else(|| read_kanji(text, j)) else {
+        let ascii = read_number(text, j);
+        let kanji = ascii.is_none();
+        let Some((first, mut after)) = ascii.or_else(|| read_kanji(text, j)) else {
             i += 1;
             continue;
         };
@@ -547,22 +561,18 @@ fn scan_japanese(text: &Text, found: &mut Found) {
             range.end = end;
             after = a;
         }
-        let unit = match text.open(after) {
-            Some('巻') => Unit::Volume,
-            Some('話' | '章' | '回') => Unit::Chapter,
+        // Kanji numerals are ordinary words too (もう一回, "once more"), so
+        // without 第 they count only before 巻, and with less confidence.
+        let (unit, confidence) = match (text.open(after), prefixed || !kanji) {
+            (Some('巻'), true) => (Unit::Volume, Confidence::High),
+            (Some('巻'), false) => (Unit::Volume, Confidence::Medium),
+            (Some('話' | '章' | '回'), true) => (Unit::Chapter, Confidence::High),
             _ => {
                 i += 1;
                 continue;
             }
         };
-        found.add(
-            unit,
-            Parsed {
-                range,
-                confidence: Confidence::High,
-            },
-            (start, after + 1),
-        );
+        found.add(unit, Parsed { range, confidence }, (start, after + 1));
         i = after + 1;
     }
 }
@@ -713,6 +723,15 @@ fn clean_title(chars: &[char], masked: &[bool]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// Where the first volume or chapter marker of `name` starts, in chars.
+fn first_marker(name: &str) -> Option<usize> {
+    let text = Text::new(name);
+    let mut found = Found::default();
+    scan_japanese(&text, &mut found);
+    scan_latin(&text, &mut found);
+    found.first
+}
+
 /// Whether `lower` starts with `key` followed by a non-letter or its end.
 fn starts_at_boundary(lower: &str, key: &str) -> bool {
     lower.starts_with(key)
@@ -724,15 +743,16 @@ fn starts_at_boundary(lower: &str, key: &str) -> bool {
 
 /// Length in chars of the prefix all names share, cut back to a separator
 /// so it never ends inside a word or a number, and so every name keeps a
-/// digit after it. Zero for fewer than two names.
-fn common_prefix(names: &[Vec<char>]) -> usize {
+/// digit after it. It is at most `limit` long. Zero for fewer than two
+/// names.
+fn common_prefix(names: &[Vec<char>], limit: usize) -> usize {
     let [first, rest @ ..] = names else {
         return 0;
     };
     if rest.is_empty() {
         return 0;
     }
-    let mut len = first.len();
+    let mut len = first.len().min(limit);
     for name in rest {
         len = len.min(
             first

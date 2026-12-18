@@ -107,9 +107,21 @@ fn japanese_markers() {
     assert_eq!(volume("紙の灯籠 第百五巻"), single(n(105), High));
     assert_eq!(volume("紙の灯籠 第１巻"), single(n(1), High));
     assert_eq!(chapter("紙の灯籠 第1-3話"), range(n(1), n(3), High));
+    assert_eq!(chapter("紙の灯籠 第一話"), single(n(1), High));
+    assert_eq!(volume("紙の灯籠 十二巻"), single(n(12), Medium));
     let both = parse_name("紙の灯籠 第2巻 第15話");
     assert_eq!(both.volume, single(n(2), High));
     assert_eq!(both.chapter, single(n(15), High));
+}
+
+#[test]
+fn kanji_in_ordinary_words_are_not_chapters() {
+    // もう一回 means "once more": 一回 is not chapter 1.
+    let name = parse_name("もう一回 第3巻");
+    assert_eq!(name.chapter, None);
+    assert_eq!(name.volume, single(n(3), High));
+    assert_eq!(name.title.as_deref(), Some("もう一回"));
+    assert_eq!(parse_name("三章の灯").chapter, None);
 }
 
 #[test]
@@ -246,6 +258,37 @@ fn a_group_keeps_duplicates_low() {
     );
     let dupes = parse_group("x", &["A 1 2", "B 1 2"]);
     assert!(dupes.iter().all(|p| p.unmarked.unwrap().confidence == Low));
+}
+
+#[test]
+fn a_group_of_volume_folders_keeps_its_markers() {
+    let parsed = parse_group("Paper Lantern", &["Vol. 01", "Vol. 02"]);
+    assert_eq!(parsed[0].volume, single(n(1), High));
+    assert_eq!(parsed[1].volume, single(n(2), High));
+    assert!(
+        parsed
+            .iter()
+            .all(|p| p.unmarked.is_none() && p.title.is_none())
+    );
+
+    let chapters = parse_group("Elsewhere", &["Ch. 1 Dawn", "Ch. 2 Dusk"]);
+    assert_eq!(chapters[1].chapter, single(n(2), High));
+}
+
+#[test]
+fn a_group_keeps_extras_and_specials() {
+    let names = [
+        "Paper Lantern v01.cbz",
+        "Paper Lantern Extras.cbz",
+        "Paper Lantern Special 01.cbz",
+    ];
+    let parsed = parse_group("Paper Lantern", &names);
+    assert_eq!(parsed[0].kind, Kind::Regular);
+    assert_eq!(parsed[1].kind, Kind::Extra);
+    assert_eq!(parsed[2].kind, Kind::Special);
+    // A series whose title starts with a keyword stays regular.
+    let courier = parse_group("Special Courier", &["Special Courier v01.cbz"]);
+    assert_eq!(courier[0].kind, Kind::Regular);
 }
 
 #[test]
