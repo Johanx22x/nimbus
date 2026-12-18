@@ -2,16 +2,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The settings screen: a section list on the left, the section on the
-//! right. Motion has no setting on purpose (#3): it follows the system's
+//! right, as the prototype draws it. Motion has no setting on purpose (#3): it follows the system's
 //! reduce-motion preference.
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
+    Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    relative,
 };
 
-use super::{button, chip, folders::FoldersView, ghost_button, headline, login::LoginView, muted};
+use super::{
+    focusable,
+    folders::FoldersView,
+    ghost_button, headline, hint,
+    icons::{Icon, icon},
+    layout::{self, ContentBox, page_row},
+    login::LoginView,
+    segmented, state_panel,
+};
 use crate::{
     i18n::Translate,
     licences,
@@ -106,106 +115,136 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The section list: 40 px rows, the one on screen raised. In a
+    /// column beside the section when `beside`, else a wrapping row above
+    /// it.
+    fn nav(&self, beside: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         div()
-            .w(px(200.0))
-            .flex_none()
+            .debug_selector(|| "settings-nav".into())
+            .when(beside, |d| d.w(NAV_WIDTH).flex_none().flex_col())
+            .when(!beside, |d| d.w_full().flex_wrap())
             .flex()
-            .flex_col()
             .gap(px(2.0))
             .children(Section::ALL.map(|section| {
                 let on = section == self.section;
                 let id = section.id();
-                div()
+                let el = div()
                     .id(id)
                     .debug_selector(move || id.to_owned())
-                    .h(theme.layout.control)
+                    .min_h(px(40.0))
                     .px(theme.spacing.md)
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(theme.spacing.sm)
-                    .rounded(px(9.0))
+                    .gap(px(10.0))
+                    .rounded(theme.radii.chip)
+                    .text_size(theme.text.body)
+                    .line_height(relative(theme.line.control))
+                    .whitespace_nowrap()
                     .when(on, |d| {
                         d.bg(c.surface_raised)
                             .text_color(c.text)
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(theme.weights.semibold)
                     })
                     .when(!on, move |d| {
-                        d.text_color(c.text_muted)
-                            .hover(move |s| s.text_color(c.text))
+                        d.text_color(c.text_sub)
+                            .hover(move |s| s.bg(c.surface).text_color(c.text))
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.show(section, cx)))
-                    .child(cx.t(id))
-                    .when(section == Section::Feeds, |d| {
-                        d.child(
-                            div()
-                                .px(px(6.0))
-                                .rounded(theme.radii.sm)
-                                .bg(c.surface)
-                                .text_size(px(11.0))
-                                .text_color(c.text_muted)
-                                .child(cx.t("settings-later")),
-                        )
-                    })
+                    .child(cx.t(id));
+                focusable(el, &theme)
             }))
     }
 
+    /// A section's heading: 21 px, weight 800.
     fn title(text: SharedString, cx: &Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         div()
-            .text_size(theme.text.title)
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(21.0))
+            .font_weight(theme.weights.heavy)
+            .line_height(relative(theme.line.tight))
             .text_color(theme.colors.text)
             .child(text)
     }
 
+    /// A heading inside a section, as the prototype's `h2`.
+    fn subtitle(text: SharedString, cx: &Context<Self>) -> impl IntoElement {
+        div().pt(px(14.0)).child(super::section_title(text, cx))
+    }
+
     fn tracker(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
+        let c = theme.colors;
         let services = self.services.read(cx);
         let has_tracker = services.tracker().is_some();
         let status = services.status().clone();
         let sync = self.services.clone();
         let mut pending = FluentArgs::new();
         pending.set("count", status.pending);
+        let mut rows = vec![
+            row(
+                div()
+                    .debug_selector(|| "settings-pending".into())
+                    .child(cx.t_args("settings-pending", &pending)),
+                Some(cx.t("settings-pending-hint")),
+                None,
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if status.refused > 0 {
+            let mut args = FluentArgs::new();
+            args.set("count", status.refused);
+            rows.push(
+                row(
+                    div()
+                        .debug_selector(|| "settings-refused".into())
+                        .child(cx.t_args("settings-refused", &args)),
+                    Some(cx.t("settings-refused-hint")),
+                    None,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(e) = status.last_error.clone() {
+            let mut args = FluentArgs::new();
+            args.set("detail", e);
+            rows.push(
+                row(
+                    div()
+                        .debug_selector(|| "settings-last-error".into())
+                        .flex()
+                        .items_center()
+                        .gap(theme.spacing.sm)
+                        .text_color(c.error)
+                        .child(icon(Icon::Alert, 16.0, c.error))
+                        .child(cx.t_args("settings-last-error", &args)),
+                    None,
+                    None,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
         div()
             .flex()
             .flex_col()
-            .gap(theme.spacing.lg)
+            .gap(theme.spacing.md)
             .child(Self::title(cx.t("settings-tracker"), cx))
             .child(self.login.clone())
             .when(has_tracker, |d| {
                 d.child(
                     div()
+                        .debug_selector(|| "settings-sync".into())
                         .flex()
                         .flex_col()
-                        .gap(theme.spacing.sm)
-                        .child(Self::title(cx.t("settings-sync"), cx))
-                        .child(
-                            div()
-                                .debug_selector(|| "settings-pending".into())
-                                .child(muted(cx.t_args("settings-pending", &pending), cx)),
-                        )
-                        .when(status.refused > 0, |d| {
-                            let mut args = FluentArgs::new();
-                            args.set("count", status.refused);
-                            d.child(
-                                div()
-                                    .debug_selector(|| "settings-refused".into())
-                                    .child(muted(cx.t_args("settings-refused", &args), cx)),
-                            )
-                        })
-                        .when_some(status.last_error.clone(), |d, e| {
-                            let mut args = FluentArgs::new();
-                            args.set("detail", e);
-                            d.child(
-                                div()
-                                    .debug_selector(|| "settings-last-error".into())
-                                    .child(muted(cx.t_args("settings-last-error", &args), cx)),
-                            )
-                        })
+                        .gap(theme.spacing.md)
+                        .child(Self::subtitle(cx.t("settings-sync"), cx))
+                        .child(panel(rows, cx))
                         .child(div().flex().child(ghost_button(
                             "settings-sync-now",
                             cx.t("settings-sync-now"),
@@ -220,63 +259,59 @@ impl SettingsView {
     fn reader(cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         let reader = Prefs::settings(cx).reader;
-        let mode = |id: &'static str, m: ReadMode, cx: &Context<Self>| {
-            chip(id, cx.t(id), reader.mode == m, cx, move |_, _, cx| {
-                Prefs::update(cx, |s| s.reader.mode = m);
-            })
-            .into_any_element()
-        };
-        let fit = |id: &'static str, f: PageFit, cx: &Context<Self>| {
-            chip(id, cx.t(id), reader.fit == f, cx, move |_, _, cx| {
-                Prefs::update(cx, |s| s.reader.fit = f);
-            })
-            .into_any_element()
-        };
-        let row = |label: SharedString, controls: gpui::Div| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme.spacing.sm)
-                .child(div().text_color(theme.colors.text_sub).child(label))
-                .child(controls.flex().gap(theme.spacing.sm))
-        };
+        let modes = [
+            (ReadMode::Single, "settings-mode-single"),
+            (ReadMode::Spread, "settings-mode-spread"),
+            (ReadMode::Webtoon, "settings-mode-webtoon"),
+        ];
+        let fits = [
+            (PageFit::Page, "settings-fit-page"),
+            (PageFit::Width, "settings-fit-width"),
+            (PageFit::Height, "settings-fit-height"),
+        ];
+        let mode = segmented(
+            &modes.map(|(_, id)| (id, cx.t(id))),
+            modes
+                .iter()
+                .position(|(m, _)| *m == reader.mode)
+                .unwrap_or(0),
+            cx,
+            move |ix, cx| Prefs::update(cx, |s| s.reader.mode = modes[ix].0),
+        );
+        let direction = segmented(
+            &[
+                ("reader-ltr", cx.t("reader-ltr")),
+                ("reader-rtl", cx.t("reader-rtl")),
+            ],
+            usize::from(reader.rtl),
+            cx,
+            |ix, cx| Prefs::update(cx, |s| s.reader.rtl = ix == 1),
+        );
+        let fit = segmented(
+            &fits.map(|(_, id)| (id, cx.t(id))),
+            fits.iter().position(|(f, _)| *f == reader.fit).unwrap_or(0),
+            cx,
+            move |ix, cx| Prefs::update(cx, |s| s.reader.fit = fits[ix].0),
+        );
         div()
             .flex()
             .flex_col()
-            .gap(theme.spacing.lg)
+            .gap(theme.spacing.md)
             .child(Self::title(cx.t("settings-reader"), cx))
-            .child(muted(cx.t("reader-settings-note"), cx))
-            .child(row(
-                cx.t("reader-mode"),
-                div()
-                    .child(mode("settings-mode-single", ReadMode::Single, cx))
-                    .child(mode("settings-mode-spread", ReadMode::Spread, cx))
-                    .child(mode("settings-mode-webtoon", ReadMode::Webtoon, cx)),
-            ))
-            .child(row(
-                cx.t("reader-direction"),
-                div()
-                    .child(chip(
-                        "reader-ltr",
-                        cx.t("reader-ltr"),
-                        !reader.rtl,
+            .child(hint(cx.t("reader-settings-note"), cx))
+            .child(panel(
+                vec![
+                    row(div().child(cx.t("reader-mode")), None, Some(mode), cx).into_any_element(),
+                    row(
+                        div().child(cx.t("reader-direction")),
+                        None,
+                        Some(direction),
                         cx,
-                        |_, _, cx| Prefs::update(cx, |s| s.reader.rtl = false),
-                    ))
-                    .child(chip(
-                        "reader-rtl",
-                        cx.t("reader-rtl"),
-                        reader.rtl,
-                        cx,
-                        |_, _, cx| Prefs::update(cx, |s| s.reader.rtl = true),
-                    )),
-            ))
-            .child(row(
-                cx.t("reader-fit"),
-                div()
-                    .child(fit("settings-fit-page", PageFit::Page, cx))
-                    .child(fit("settings-fit-width", PageFit::Width, cx))
-                    .child(fit("settings-fit-height", PageFit::Height, cx)),
+                    )
+                    .into_any_element(),
+                    row(div().child(cx.t("reader-fit")), None, Some(fit), cx).into_any_element(),
+                ],
+                cx,
             ))
             .into_any_element()
     }
@@ -284,40 +319,41 @@ impl SettingsView {
     fn appearance(cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         let language = Prefs::settings(cx).language.clone();
-        let choice = |code: Option<&'static str>, text: &str, cx: &Context<Self>| {
-            let id = format!("language-{}", code.unwrap_or("system"));
-            div()
-                .debug_selector({
-                    let id = id.clone();
-                    move || id
-                })
-                .child(button(
-                    SharedString::from(id),
-                    cx.t(text),
-                    language.as_deref() == code,
-                    cx,
-                    move |_, _, cx| Prefs::update(cx, |s| s.language = code.map(str::to_owned)),
-                ))
-                .into_any_element()
-        };
+        let choices: [(Option<&'static str>, &'static str, &'static str); 3] = [
+            (None, "language-system", "choice-system"),
+            (Some("en"), "language-en", "language-en"),
+            (Some("es"), "language-es", "language-es"),
+        ];
+        let picked = choices
+            .iter()
+            .position(|(code, _, _)| language.as_deref() == *code)
+            .unwrap_or(0);
+        let control = segmented(
+            &choices.map(|(_, id, label)| (id, cx.t(label))),
+            picked,
+            cx,
+            move |ix, cx| {
+                let code = choices[ix].0;
+                Prefs::update(cx, |s| s.language = code.map(str::to_owned));
+            },
+        );
         div()
             .flex()
             .flex_col()
-            .gap(theme.spacing.lg)
+            .gap(theme.spacing.md)
             .child(Self::title(cx.t("settings-appearance"), cx))
-            .child(
-                div()
-                    .text_color(theme.colors.text_sub)
-                    .child(cx.t("settings-language")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(theme.spacing.sm)
-                    .child(choice(None, "choice-system", cx))
-                    .child(choice(Some("en"), "language-en", cx))
-                    .child(choice(Some("es"), "language-es", cx)),
-            )
+            .child(panel(
+                vec![
+                    row(
+                        div().child(cx.t("settings-language")),
+                        Some(cx.t("settings-language-hint")),
+                        Some(control),
+                        cx,
+                    )
+                    .into_any_element(),
+                ],
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -343,23 +379,38 @@ impl SettingsView {
         let (lines, components) = Self::about_text(cx);
         let [version, licence, no_sources] =
             <[SharedString; 3]>::try_from(lines).unwrap_or_else(|_| unreachable!("three lines"));
-        let rows = components.iter().enumerate().map(|(i, component)| {
-            div()
-                .debug_selector(move || format!("about-licence-{i}"))
-                .flex()
-                .justify_between()
-                .gap(theme.spacing.lg)
-                .py(px(6.0))
-                .border_b_1()
-                .border_color(c.border)
-                .text_size(theme.text.small)
-                .child(div().text_color(c.text).child(component.name.as_str()))
-                .child(
-                    div()
-                        .text_color(c.text_muted)
-                        .child(component.licence.as_str()),
-                )
-        });
+        let rows: Vec<gpui::AnyElement> = components
+            .iter()
+            .enumerate()
+            .map(|(i, component)| {
+                div()
+                    .debug_selector(move || format!("about-licence-{i}"))
+                    .min_h(px(44.0))
+                    .px(px(18.0))
+                    .py(theme.spacing.sm)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme.spacing.lg)
+                    .when(i + 1 < components.len(), |d| {
+                        d.border_b_1().border_color(c.border)
+                    })
+                    .text_size(theme.text.caption)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(c.text)
+                            .child(component.name.as_str()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(c.text_muted)
+                            .child(component.licence.as_str()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
         div()
             .flex()
             .flex_col()
@@ -367,28 +418,38 @@ impl SettingsView {
             .child(Self::title(cx.t("settings-about"), cx))
             .child(
                 div()
-                    .debug_selector(|| "about-version".into())
-                    .text_color(c.text)
-                    .child(version),
+                    .p(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(theme.spacing.sm)
+                    .rounded(theme.radii.xl)
+                    .bg(c.surface)
+                    .child(
+                        div()
+                            .debug_selector(|| "about-version".into())
+                            .font_weight(theme.weights.bold)
+                            .text_color(c.text)
+                            .child(version),
+                    )
+                    .child(hint(licence, cx))
+                    .child(hint(no_sources, cx)),
             )
-            .child(muted(licence, cx))
-            .child(muted(no_sources, cx))
-            .child(
-                div()
-                    .pt(theme.spacing.md)
-                    .child(Self::title(cx.t("about-third-party"), cx)),
-            )
-            .child(muted(cx.t("about-third-party-note"), cx))
+            .child(Self::subtitle(cx.t("about-third-party"), cx))
+            .child(hint(cx.t("about-third-party-note"), cx))
             .child(
                 div()
                     .debug_selector(|| "about-licences".into())
                     .flex()
                     .flex_col()
+                    .rounded(theme.radii.xl)
+                    .bg(c.surface)
                     .children(rows),
             )
             .into_any_element()
     }
 
+    /// A section with nothing to set yet: the prototype's "arrives later"
+    /// panel.
     fn later(title: &str, note: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         div()
@@ -396,52 +457,169 @@ impl SettingsView {
             .flex_col()
             .gap(theme.spacing.md)
             .child(Self::title(cx.t(title), cx))
-            .child(muted(cx.t(note), cx))
+            .child(state_panel(
+                "settings-later",
+                None,
+                cx.t("settings-later-title"),
+                Some(cx.t(note)),
+                cx,
+            ))
             .into_any_element()
     }
-}
 
-impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The screen in an area `area` wide: the section list and the
+    /// section, centred in the content box, the section at most
+    /// [`SECTION_MAX`] wide.
+    fn page(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
+        let cb = ContentBox::in_window(area, window, &theme);
+        let beside = cb.width >= NAV_WIDTH + NAV_GAP + SECTION_MIN;
         let body = match self.section {
             Section::Tracker => self.tracker(cx),
-            Section::Library => {
-                let theme = theme.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.spacing.lg)
-                    .child(Self::title(cx.t("settings-library"), cx))
-                    .child(self.folders.clone())
-                    .into_any_element()
-            }
+            Section::Library => div()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.md)
+                .child(Self::title(cx.t("settings-library"), cx))
+                .child(self.folders.clone())
+                .into_any_element(),
             Section::Reader => Self::reader(cx),
             Section::Player => Self::later("settings-player", "settings-player-note", cx),
             Section::Feeds => Self::later("settings-feeds", "settings-feeds-note", cx),
             Section::Appearance => Self::appearance(cx),
             Section::About => Self::about(cx),
         };
-        let content = div()
+        let section = div()
+            .debug_selector(|| "settings-section".into())
+            .flex_1()
+            .min_w_0()
+            .max_w(SECTION_MAX)
+            .child(body);
+        let heading = div()
+            .pb(theme.spacing.lg)
+            .child(headline(cx.t("settings-title"), cx));
+        let group = if beside {
+            div()
+                .flex()
+                .gap(NAV_GAP)
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .child(heading)
+                        .child(self.nav(true, cx)),
+                )
+                .child(section)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.xl)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(heading)
+                        .child(self.nav(false, cx)),
+                )
+                .child(section)
+        };
+        let content = div().w_full().flex().justify_center().child(
+            div()
+                .debug_selector(|| "settings-content".into())
+                .w_full()
+                .max_w(NAV_WIDTH + NAV_GAP + SECTION_MAX)
+                .child(group),
+        );
+        let scroller = div()
             .id("settings")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(self.scroll.handle())
-            .p(theme.spacing.xl)
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.lg)
-            .child(headline(cx.t("settings-title"), cx))
-            .child(
-                div()
-                    .flex()
-                    .gap(theme.spacing.xl)
-                    .child(self.nav(cx))
-                    .child(div().flex_1().min_w_0().max_w(px(720.0)).child(body)),
-            );
+            .pt(theme.layout.page_top)
+            .pb(theme.layout.page_bottom)
+            .child(page_row(cb, content));
         div()
             .size_full()
-            .child(smooth_scroll(&self.scroll, content))
+            .child(smooth_scroll(&self.scroll, scroller))
+            .into_any_element()
+    }
+}
+
+/// The section list's width beside the section.
+const NAV_WIDTH: Pixels = px(220.0);
+/// The space between the section list and the section.
+const NAV_GAP: Pixels = px(24.0);
+/// The widest a section gets, as the prototype's `.set`.
+const SECTION_MAX: Pixels = px(760.0);
+/// The least room for a section beside the list; under it the list goes
+/// above.
+const SECTION_MIN: Pixels = px(480.0);
+
+/// A settings panel: a surface with rounded corners, its rows divided by
+/// rules.
+fn panel(rows: Vec<gpui::AnyElement>, cx: &gpui::App) -> impl IntoElement {
+    let theme = Theme::get(cx);
+    let c = theme.colors;
+    let last = rows.len().saturating_sub(1);
+    div()
+        .flex()
+        .flex_col()
+        .rounded(theme.radii.xl)
+        .bg(c.surface)
+        .children(rows.into_iter().enumerate().map(move |(i, r)| {
+            div()
+                .when(i < last, |d| d.border_b_1().border_color(c.border))
+                .child(r)
+        }))
+}
+
+/// One setting: its label (weight 550) and an optional hint on the left,
+/// its control on the right; the control goes under the label when the
+/// row is too narrow for both.
+fn row(
+    label: gpui::Div,
+    hint_text: Option<SharedString>,
+    control: Option<gpui::Div>,
+    cx: &gpui::App,
+) -> gpui::Div {
+    let theme = Theme::get(cx);
+    div()
+        .min_h(px(66.0))
+        .px(px(18.0))
+        .py(px(10.0))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x(theme.spacing.lg)
+        .gap_y(theme.spacing.sm)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(200.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    label
+                        .text_size(theme.text.body)
+                        .font_weight(FontWeight(550.0))
+                        .text_color(theme.colors.text),
+                )
+                .when_some(hint_text, |d, h| d.child(hint(h, cx))),
+        )
+        .children(control)
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        layout::measured(move |size, window, cx| {
+            view.update(cx, |this, cx| this.page(size.width, window, cx))
+        })
+        .size_full()
     }
 }
 

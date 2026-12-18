@@ -262,7 +262,6 @@ settings-player = Reproductor
 settings-feeds = Fuentes
 settings-appearance = Apariencia
 settings-about = Acerca de y licencias
-settings-later = Más adelante
 settings-sync = Sincronización
 settings-pending = { $count ->
     [0] Ningún cambio pendiente
@@ -275,6 +274,10 @@ settings-refused = { $count ->
 }
 settings-last-error = Último error de sincronización: { $detail }
 settings-sync-now = Sincronizar ahora
+settings-pending-hint = Los cambios esperan sin conexión y se envían cuando se puede llegar al tracker.
+settings-refused-hint = Se guardan aquí y no se vuelven a enviar.
+settings-language-hint = «Predeterminado del sistema» sigue el idioma de tu ordenador.
+settings-later-title = Llega en una versión posterior
 settings-player-note = Aún no hay nada que ajustar. La reproducción llega en una versión posterior.
 settings-feeds-note = Las fuentes que añadas tú llegan en una versión posterior.
 reader-settings-note = Lo predeterminado para los libros que abras. Cada libro puede cambiarlo.
@@ -321,6 +324,7 @@ folders-skipped = { $count ->
 
 ## First run
 
+app-name = { -app-name }
 first-run-welcome = Te damos la bienvenida a { -app-name }
 first-run-welcome-body = Lee manga y mira anime desde tus propios archivos, con tu tracker de listas al día. Se configura en un minuto.
 first-run-start = Empezar
@@ -355,6 +359,10 @@ login-signed-in = Sesión iniciada como { $name }
 login-memory-only = No hay un llavero del sistema disponible, así que esta sesión dura hasta que cierres la aplicación.
 login-not-saved = No se guardó; puede que al volver a abrir se cargue una sesión anterior.
 login-sign-out = Cerrar sesión
+login-pitch = Conecta tu tracker de listas para mantener sincronizados tu progreso, tus notas y tus listas. Los cambios esperan sin conexión y se envían cuando se puede llegar a él.
+login-not-connected = Sin conectar
+login-waiting-title = Esperando a tu tracker
+login-unverified-title = Sesión iniciada, sin comprobar
 login-error-unavailable = No se puede iniciar sesión: no se pudo abrir la base de datos de la biblioteca o el tracker.
 login-error-no-client = Esta versión no puede iniciar sesión de esta forma.
 login-error-random = No se pudo empezar a iniciar sesión. Inténtalo de nuevo.

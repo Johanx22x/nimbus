@@ -262,7 +262,6 @@ settings-player = Player
 settings-feeds = Feeds
 settings-appearance = Appearance
 settings-about = About and licences
-settings-later = Later
 settings-sync = Sync
 settings-pending = { $count ->
     [0] No changes waiting
@@ -275,6 +274,10 @@ settings-refused = { $count ->
 }
 settings-last-error = Last sync error: { $detail }
 settings-sync-now = Sync now
+settings-pending-hint = Changes wait offline and are sent when the tracker can be reached.
+settings-refused-hint = They are kept here and not sent again.
+settings-language-hint = System default follows your computer's language.
+settings-later-title = Arrives in a later version
 settings-player-note = There is nothing to set yet. Playback arrives in a later version.
 settings-feeds-note = Feeds you add yourself arrive in a later version.
 reader-settings-note = The defaults for books you open. Each book can still change them.
@@ -321,6 +324,7 @@ folders-skipped = { $count ->
 
 ## First run
 
+app-name = { -app-name }
 first-run-welcome = Welcome to { -app-name }
 first-run-welcome-body = Read manga and watch anime from your own files, with your list tracker kept up to date. It takes a minute to set up.
 first-run-start = Get started
@@ -355,6 +359,10 @@ login-signed-in = Signed in as { $name }
 login-memory-only = No system keyring is available, so this sign-in lasts until you close the app.
 login-not-saved = Not saved; an earlier sign-in may load at the next start.
 login-sign-out = Sign out
+login-pitch = Connect your list tracker to keep your progress, scores and lists in sync. Changes wait offline and are sent when it can be reached.
+login-not-connected = Not connected
+login-waiting-title = Waiting for your tracker
+login-unverified-title = Signed in, not checked
 login-error-unavailable = Sign-in is not available: the library database or the tracker could not be opened.
 login-error-no-client = This build cannot sign in this way.
 login-error-random = Sign-in could not start. Try again.
