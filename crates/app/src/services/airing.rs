@@ -34,7 +34,7 @@ use tracker::{AiringEpisode, AiringScope, Error, MediaCard, MediaKind, RemoteId,
 use super::{
     catalog::{AiringFetch, Catalog, ReadTag, lock},
     covers,
-    home::{Airing, AiringSource},
+    home::{Airing, AiringAnswer, AiringSource, AiringStatus},
     schedule::{Listing, Query, Schedule, ScheduleError, ScheduleSource},
 };
 use tracker::sync::WorkKey as RemoteKey;
@@ -558,15 +558,23 @@ pub struct CatalogAiring(pub Arc<Catalog>);
 
 impl AiringSource for CatalogAiring {
     fn airings(&self, works: &[RemoteKey], from: SystemTime, until: SystemTime) -> Vec<Airing> {
-        self.0
-            .airing_view(
-                &ScheduleScope::Works(works.to_vec()),
-                TimeWindow { from, until },
-            )
-            .episodes
-            .into_iter()
-            .map(|e| e.airing)
-            .collect()
+        self.answer(works, from, until).episodes
+    }
+
+    fn answer(&self, works: &[RemoteKey], from: SystemTime, until: SystemTime) -> AiringAnswer {
+        let view = self.0.airing_view(
+            &ScheduleScope::Works(works.to_vec()),
+            TimeWindow { from, until },
+        );
+        let episodes: Vec<Airing> = view.episodes.into_iter().map(|e| e.airing).collect();
+        let status = match view.state {
+            AiringState::Loading => AiringStatus::Loading,
+            // What an earlier read found still holds; with nothing, the
+            // week cannot say that nothing airs.
+            AiringState::Failed(_) if episodes.is_empty() => AiringStatus::Failed,
+            _ => AiringStatus::Ready,
+        };
+        AiringAnswer { episodes, status }
     }
 }
 

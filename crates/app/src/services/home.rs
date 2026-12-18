@@ -35,6 +35,37 @@ pub struct Airing {
 pub trait AiringSource: Send + Sync {
     /// The episodes of `works` that air in `from..until`, in any order.
     fn airings(&self, works: &[RemoteKey], from: SystemTime, until: SystemTime) -> Vec<Airing>;
+
+    /// [`AiringSource::airings`], saying whether the answer can be
+    /// trusted yet: an empty answer while the first read runs is not "no
+    /// episodes". A source that always knows answers [`AiringStatus::Ready`].
+    fn answer(&self, works: &[RemoteKey], from: SystemTime, until: SystemTime) -> AiringAnswer {
+        AiringAnswer {
+            episodes: self.airings(works, from, until),
+            status: AiringStatus::Ready,
+        }
+    }
+}
+
+/// How far an airing answer can be trusted, as Home draws it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AiringStatus {
+    /// The episodes are known (possibly none).
+    #[default]
+    Ready,
+    /// Nothing yet: the first read runs.
+    Loading,
+    /// The read failed and nothing earlier is kept.
+    Failed,
+}
+
+/// What an [`AiringSource`] answered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiringAnswer {
+    /// The episodes, in any order.
+    pub episodes: Vec<Airing>,
+    /// Whether they can be trusted yet.
+    pub status: AiringStatus,
 }
 
 /// No airing times: what the app uses without a tracker.
