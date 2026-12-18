@@ -1660,26 +1660,26 @@ fn episode_info(
         .iter()
         .filter_map(|e| Some((e.number, e.airing_at?)))
         .collect();
-    let titled = episodes
+    let named = episodes
         .iter()
         .filter_map(|e| Some((e.number, e.title.as_deref()?)));
     let titles = match count {
         Some(count) if count > 0 => {
             let past = |n: u32| n > count && !airing.contains_key(&n);
-            let first = titled.clone().map(|(n, _)| n).min();
+            let first = named.clone().map(|(n, _)| n).min();
             let shift = match first {
                 // Every title past the count: a later season's numbering.
                 Some(first) if past(first) => first - 1,
                 _ => 0,
             };
-            titled
+            named
                 .filter_map(|(n, t)| {
                     let n = if past(n) { n.checked_sub(shift)? } else { n };
                     (1..=count).contains(&n).then_some((n, t))
                 })
                 .collect()
         }
-        _ => titled.collect(),
+        _ => named.collect(),
     };
     (airing, titles)
 }
