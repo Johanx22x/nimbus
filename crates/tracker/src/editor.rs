@@ -13,7 +13,8 @@
 //! did.
 
 use std::{
-    collections::HashSet,
+    cell::Cell,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
@@ -92,15 +93,19 @@ pub enum Applied {
 }
 
 /// Backups already made in this process, by tracker, user and folder.
-static BACKED_UP: Mutex<Option<HashSet<(String, u64, PathBuf)>>> = Mutex::new(None);
+/// Tracker id, user and folder.
+type BackupKey = (String, u64, PathBuf);
+
+static BACKED_UP: Mutex<Option<HashMap<BackupKey, PathBuf>>> = Mutex::new(None);
 
 /// Applies [`ListOp`]s for one user, with a backup before the first one in
-/// the process.
+/// the process. Every call first checks that the token is the user's.
 pub struct ListEditor<'a> {
     tracker: &'a dyn Tracker,
     token: &'a AccessToken,
     user: UserId,
     backup_dir: PathBuf,
+    owner_checked: Cell<bool>,
 }
 
 impl<'a> ListEditor<'a> {
@@ -118,7 +123,25 @@ impl<'a> ListEditor<'a> {
             token,
             user,
             backup_dir: backup_dir.to_owned(),
+            owner_checked: Cell::new(false),
         }
+    }
+
+    /// The token must belong to `user`, or the backup and the writes would
+    /// be of another account. Asked once per editor.
+    fn check_owner(&self) -> Result<(), Error> {
+        if self.owner_checked.get() {
+            return Ok(());
+        }
+        let owner = self.tracker.viewer(self.token)?.id;
+        if owner != self.user {
+            return Err(Error::WrongAccount {
+                expected: self.user.0,
+                token_owner: owner.0,
+            });
+        }
+        self.owner_checked.set(true);
+        Ok(())
     }
 
     /// The mutations `op` would send, after the same reads and checks as
@@ -126,40 +149,90 @@ impl<'a> ListEditor<'a> {
     ///
     /// # Errors
     ///
-    /// What `op` would fail with before writing.
+    /// [`Error::WrongAccount`], or what `op` would fail with before
+    /// writing.
     pub fn dry_run(&self, op: &ListOp) -> Result<Vec<PlannedMutation>, Error> {
+        self.check_owner()?;
         self.tracker.dry_run(self.token, self.user, op)
     }
 
-    /// Writes the backup unless this process already wrote one for this
-    /// tracker, user and folder. Returns the file when it wrote one.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Backup`] when reading or writing the backup fails.
-    pub fn ensure_backup(&self) -> Result<Option<PathBuf>, Error> {
-        let key = (
+    fn key(&self) -> BackupKey {
+        (
             self.tracker.id().to_owned(),
             self.user.0,
             self.backup_dir.clone(),
-        );
-        let mut done = BACKED_UP.lock().unwrap_or_else(PoisonError::into_inner);
-        if done.as_ref().is_some_and(|d| d.contains(&key)) {
+        )
+    }
+
+    /// Writes a backup and records it as this session's.
+    fn backup_now(&self) -> Result<PathBuf, Error> {
+        let path = backup::export(self.tracker, self.token, self.user, &self.backup_dir)?;
+        if !path.is_file() {
+            return Err(Error::Backup(format!(
+                "{} is gone after writing",
+                path.display()
+            )));
+        }
+        BACKED_UP
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(self.key(), path.clone());
+        Ok(path)
+    }
+
+    /// Writes the backup unless this process already wrote one for this
+    /// tracker, user and folder that is still there. Returns the file when
+    /// it wrote one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WrongAccount`] when the token is not the user's;
+    /// [`Error::Backup`] when reading or writing the backup fails.
+    pub fn ensure_backup(&self) -> Result<Option<PathBuf>, Error> {
+        self.check_owner()?;
+        if self.session_backup().is_some() {
             return Ok(None);
         }
-        let path = backup::export(self.tracker, self.token, self.user, &self.backup_dir)?;
-        done.get_or_insert_with(HashSet::new).insert(key);
-        Ok(Some(path))
+        self.backup_now().map(Some)
+    }
+
+    /// This session's backup, if it still exists.
+    fn session_backup(&self) -> Option<PathBuf> {
+        let done = BACKED_UP.lock().unwrap_or_else(PoisonError::into_inner);
+        done.as_ref()
+            .and_then(|d| d.get(&self.key()))
+            .filter(|p| p.is_file())
+            .cloned()
+    }
+
+    /// Before a removal: the entry must be in a backup, so it can be
+    /// brought back. One added since the session's backup gets a new one.
+    fn ensure_entry_backed_up(&self, kind: MediaKind, media: RemoteId) -> Result<(), Error> {
+        let has = |p: &Path| {
+            backup::read(p).is_ok_and(|b| {
+                b.kinds
+                    .iter()
+                    .any(|k| k.kind == kind && k.entries.iter().any(|e| e.media_id == media.0))
+            })
+        };
+        if self.session_backup().is_some_and(|p| has(&p)) {
+            return Ok(());
+        }
+        self.backup_now().map(drop)
     }
 
     /// Backs up if needed, then applies `op`.
     ///
     /// # Errors
     ///
-    /// [`Error::Backup`] (and nothing is written), or the errors of the
-    /// matching [`Tracker`] call.
+    /// [`Error::WrongAccount`] or [`Error::Backup`] (and nothing is
+    /// written), or the errors of the matching [`Tracker`] call.
     pub fn apply(&self, op: &ListOp) -> Result<Applied, Error> {
         self.ensure_backup()?;
+        if let ListOp::RemoveEntry { kind, media } = op {
+            self.ensure_entry_backed_up(*kind, *media)?;
+        }
         let (t, token, user) = (self.tracker, self.token, self.user);
         Ok(match op {
             ListOp::CreateList { kind, name } => {

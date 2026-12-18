@@ -172,7 +172,7 @@ fn differences(
                     let want: BTreeSet<String> = want.unwrap_or_default().iter().cloned().collect();
                     as_set(af).unwrap_or_default() == want
                 }
-                "sectionOrder" => {
+                "sectionOrder" if this == kind => {
                     let strip = |v: &Value| -> Vec<Value> {
                         v.as_array().map_or_else(Vec::new, |s| {
                             s.iter()
@@ -242,8 +242,22 @@ fn sorted(l: &[String]) -> Vec<String> {
 }
 
 /// What of an entry a list write must leave as it was.
-fn kept(e: &ListEntry) -> (ListStatus, crate::Progress, Option<crate::Score>, bool) {
-    (e.status, e.progress, e.score, e.hidden_from_status_lists)
+fn kept(
+    e: &ListEntry,
+) -> (
+    ListStatus,
+    crate::Progress,
+    Option<crate::Score>,
+    bool,
+    &crate::EntryDetails,
+) {
+    (
+        e.status,
+        e.progress,
+        e.score,
+        e.hidden_from_status_lists,
+        &e.details,
+    )
 }
 
 /// A saved entry has exactly `lists` and nothing else of `before` changed.
@@ -313,6 +327,19 @@ fn check_entries(name: &str, before: &[ListEntry], after: &[ListEntry]) -> Resul
     }
     let recs = |l: &[ListEntry]| json!(l.iter().map(EntryRecord::from).collect::<Vec<_>>());
     Err(unexpected("DeleteCustomList", d, recs(before), recs(after)))
+}
+
+/// A removal must be undoable from a backup. Every field the tracker
+/// returns for an entry is backed up, but section scores are read as a map
+/// and written as a list in an order that is not documented, so an entry
+/// that has them is not removed.
+pub(super) fn refuse_unrestorable(e: &ListEntry) -> Result<(), Error> {
+    if e.details.has_advanced_scores() {
+        return Err(Error::Unsupported(
+            "removing an entry with section scores: a backup cannot restore them yet",
+        ));
+    }
+    Ok(())
 }
 
 /// A checked create: the state it starts from and the write.
@@ -431,8 +458,16 @@ impl Client {
             return Err(BAD_NAME);
         }
         let before = self.read_options(token)?;
-        if !names(&before, kind).iter().any(|n| n == name) {
+        let now = names(&before, kind);
+        if !now.iter().any(|n| n == name) {
             return Ok(None);
+        }
+        // If the tracker matches names without case, the delete could take
+        // the other list too.
+        if now.iter().any(|n| n != name && same_list_name(n, name)) {
+            return Err(Error::Conflict(
+                "another list has the same name in another case",
+            ));
         }
         let entries = self.list(token, user, kind)?;
         Ok(Some(DeletePlan {
@@ -671,6 +706,7 @@ impl Client {
             Op::RemoveEntry { kind, media } => match self.entry(token, user, *kind, *media)? {
                 None => vec![],
                 Some(e) => {
+                    refuse_unrestorable(&e)?;
                     let id = e
                         .entry_id
                         .ok_or_else(|| Error::Decode("the entry has no id".into()))?;

@@ -34,6 +34,8 @@ enum Quirk {
     DeleteDropsEntries,
     /// Saving an entry's lists resets its progress.
     SaveResetsProgress,
+    /// A new name also shows up in the other kind's section order.
+    OtherKindSectionOrder,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +44,8 @@ struct Work {
     status: &'static str,
     progress: u32,
     lists: Vec<String>,
+    /// Section scores set.
+    advanced: bool,
 }
 
 struct Site {
@@ -82,6 +86,7 @@ impl Site {
             status,
             progress,
             lists: strings(lists),
+            advanced: false,
         };
         Self {
             opts: start_opts(),
@@ -106,6 +111,10 @@ impl Site {
         json!({
             "id": 9000 + w.media, "status": w.status, "progress": w.progress,
             "score": 70, "hiddenFromStatusLists": false, "customLists": map,
+            "repeat": 1, "priority": 0, "private": false, "notes": format!("fictional note {}", w.media),
+            "advancedScores": { "Story": if w.advanced { 80.0 } else { 0.0 } },
+            "startedAt": { "year": 2031, "month": 4, "day": null },
+            "completedAt": { "year": null, "month": null, "day": null },
             "media": {
                 "id": w.media, "type": "MANGA", "isAdult": false,
                 "title": { "romaji": format!("Kyokou {}", w.media), "english": null, "native": null },
@@ -154,6 +163,24 @@ impl Site {
             }
             target.insert(f.clone(), v);
         }
+        if self.quirk == Quirk::OtherKindSectionOrder && key == "mangaList" {
+            let added: Vec<Value> = self.opts["mangaList"]["customLists"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| {
+                    !start_opts()["mangaList"]["customLists"]
+                        .as_array()
+                        .unwrap()
+                        .contains(n)
+                })
+                .cloned()
+                .collect();
+            let order = self.opts["animeList"]["sectionOrder"]
+                .as_array_mut()
+                .unwrap();
+            order.extend(added);
+        }
         if self.quirk == Quirk::TouchOtherKind && key == "mangaList" {
             self.opts["animeList"]["splitCompletedSectionByFormat"] = json!(false);
         }
@@ -194,6 +221,7 @@ impl Site {
                     status: "PLANNING",
                     progress: 0,
                     lists: vec![],
+                    advanced: false,
                 });
             }
             let quirk = self.quirk;
@@ -634,6 +662,98 @@ fn a_dry_run_sends_nothing_and_lists_exactly_what_a_run_sends() {
         }
         assert_eq!(f.mutations(), planned, "{op:?}: the run sent other writes");
     }
+}
+
+#[test]
+fn the_section_order_tolerance_is_only_for_the_changed_kind() {
+    let f = Fixture::new(Quirk::OtherKindSectionOrder);
+    let c = unexpected(
+        f.client
+            .create_custom_list(&token(), MANGA, "Shelf C")
+            .unwrap_err(),
+    );
+    assert_eq!(
+        c.differences,
+        vec![
+            r#"animeList.sectionOrder: ["Watching","Watch Later"] -> ["Watching","Watch Later","Shelf C"]"#
+        ]
+    );
+}
+
+#[test]
+fn delete_refuses_a_name_another_list_has_in_another_case() {
+    let f = Fixture::new(Quirk::None);
+    f.site.lock().unwrap().opts["mangaList"]["customLists"] = json!(["Shelf A", "shelf a"]);
+    let refused = Err(Error::Conflict(
+        "another list has the same name in another case",
+    ));
+    assert_eq!(
+        f.client.delete_custom_list(&token(), ME, MANGA, "Shelf A"),
+        refused
+    );
+    let op = ListOp::DeleteList {
+        kind: MANGA,
+        name: "Shelf A".into(),
+    };
+    assert_eq!(
+        f.client.dry_run(&token(), ME, &op),
+        refused.map(|_: bool| vec![])
+    );
+    assert_eq!(f.mutations(), vec![]);
+}
+
+#[test]
+fn every_entry_detail_is_read_for_backups() {
+    let f = Fixture::new(Quirk::None);
+    let e = f
+        .client
+        .entry(&token(), ME, MANGA, RemoteId(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        e.details,
+        crate::EntryDetails {
+            notes: Some("fictional note 2".into()),
+            started: Some(crate::PartialDate {
+                year: Some(2031),
+                month: Some(4),
+                day: None,
+            }),
+            completed: None,
+            repeat: 1,
+            priority: 0,
+            private: false,
+            advanced_scores: Some(json!({ "Story": 0.0 })),
+        }
+    );
+    assert!(!e.details.has_advanced_scores());
+}
+
+#[test]
+fn an_entry_with_section_scores_is_not_removed() {
+    let f = Fixture::new(Quirk::None);
+    f.site.lock().unwrap().works[1].advanced = true;
+    let refused = Err(Error::Unsupported(
+        "removing an entry with section scores: a backup cannot restore them yet",
+    ));
+    assert_eq!(
+        f.client.remove_entry(&token(), ME, MANGA, RemoteId(2)),
+        refused
+    );
+    let op = ListOp::RemoveEntry {
+        kind: MANGA,
+        media: RemoteId(2),
+    };
+    assert_eq!(
+        f.client.dry_run(&token(), ME, &op),
+        refused.map(|_: bool| vec![])
+    );
+    assert_eq!(f.mutations(), vec![]);
+    // Without them it goes.
+    assert_eq!(
+        f.client.remove_entry(&token(), ME, MANGA, RemoteId(1)),
+        Ok(true)
+    );
 }
 
 /// The owner's manual check of list writes on their own account. Never

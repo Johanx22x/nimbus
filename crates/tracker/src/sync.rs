@@ -347,7 +347,7 @@ pub struct PushReport {
 /// What one push came to.
 enum Sent {
     /// The tracker took an update and returned the entry.
-    Written(ListEntry),
+    Written(Box<ListEntry>),
     /// The fresh entry already had everything: nothing was sent.
     Skipped(Pull),
 }
@@ -363,7 +363,9 @@ fn send(tracker: &dyn Tracker, token: &AccessToken, user: UserId, p: &Push) -> R
     };
     let fresh = tracker.entry(token, user, key.kind, key.id)?;
     match (decide(key, p.local, fresh.as_ref()), fresh) {
-        (Some(update), _) => tracker.update_entry(token, &update).map(Sent::Written),
+        (Some(update), _) => tracker
+            .update_entry(token, &update)
+            .map(|e| Sent::Written(Box::new(e))),
         (None, Some(r)) => {
             // At or above local: take it locally instead.
             let remote_wins = p
@@ -400,7 +402,7 @@ pub fn push(
             Ok(sent) => {
                 report.done.extend(&p.outbox_ids);
                 match sent {
-                    Sent::Written(entry) => report.updated.push(entry),
+                    Sent::Written(entry) => report.updated.push(*entry),
                     Sent::Skipped(pull) => report.pull.push(pull),
                 }
             }
@@ -484,6 +486,7 @@ mod tests {
             updated_at: Some(t(at)),
             custom_lists: vec![],
             hidden_from_status_lists: false,
+            details: crate::EntryDetails::default(),
         }
     }
     fn run(outbox: &[OutboxChange], local: &[LocalEntry], remote: &[ListEntry]) -> Plan {

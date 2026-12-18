@@ -57,6 +57,13 @@ pub enum Error {
     },
     /// The backup before a list write failed, so the write was not made.
     Backup(String),
+    /// The token belongs to another account than the one asked for.
+    WrongAccount {
+        /// The user the caller meant.
+        expected: u64,
+        /// The user the token is for.
+        token_owner: u64,
+    },
 }
 
 /// What a list write changed beyond its intent.
@@ -120,6 +127,13 @@ impl fmt::Display for Error {
                 None => write!(f, "the tracker did not store the list name {sent:?}"),
             },
             Self::Backup(m) => write!(f, "backup failed, nothing was changed: {m}"),
+            Self::WrongAccount {
+                expected,
+                token_owner,
+            } => write!(
+                f,
+                "the login is for user {token_owner}, not {expected}: nothing was changed"
+            ),
         }
     }
 }

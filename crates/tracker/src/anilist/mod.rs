@@ -364,7 +364,34 @@ struct WireEntry {
     /// A map from list name to "is in it" (the documented default shape);
     /// the array shape (`asArray`) is read too.
     custom_lists: Option<Value>,
+    repeat: Option<u32>,
+    priority: Option<u32>,
+    private: Option<bool>,
+    notes: Option<String>,
+    advanced_scores: Option<Value>,
+    started_at: Option<WireFuzzyDate>,
+    completed_at: Option<WireFuzzyDate>,
     media: Option<WireMedia>,
+}
+
+#[derive(Deserialize)]
+struct WireFuzzyDate {
+    year: Option<u16>,
+    month: Option<u8>,
+    day: Option<u8>,
+}
+
+impl WireFuzzyDate {
+    /// `None` when no part is known.
+    fn into_date(self) -> Option<crate::PartialDate> {
+        (self.year.is_some() || self.month.is_some() || self.day.is_some()).then_some(
+            crate::PartialDate {
+                year: self.year,
+                month: self.month,
+                day: self.day,
+            },
+        )
+    }
 }
 
 /// The names of the custom lists an entry is in.
@@ -418,6 +445,15 @@ impl WireEntry {
                 .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s))),
             custom_lists: enabled_lists(self.custom_lists),
             hidden_from_status_lists: self.hidden_from_status_lists.unwrap_or(false),
+            details: crate::EntryDetails {
+                notes: self.notes.filter(|n| !n.is_empty()),
+                started: self.started_at.and_then(WireFuzzyDate::into_date),
+                completed: self.completed_at.and_then(WireFuzzyDate::into_date),
+                repeat: self.repeat.unwrap_or(0),
+                priority: self.priority.unwrap_or(0),
+                private: self.private.unwrap_or(false),
+                advanced_scores: self.advanced_scores.filter(|v| !v.is_null()),
+            },
         }))
     }
 }
@@ -644,6 +680,7 @@ impl Tracker for Client {
         let Some(entry) = self.entry(token, user, kind, media)? else {
             return Ok(false);
         };
+        lists::refuse_unrestorable(&entry)?;
         let id = entry
             .entry_id
             .ok_or_else(|| Error::Decode("the entry has no id".into()))?;

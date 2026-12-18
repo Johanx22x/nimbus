@@ -22,14 +22,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccessToken, EntryUpdate, Error, ListEntry, ListStatus, MediaKind, Progress, RemoteId, Score,
-    Tracker, UserId,
+    AccessToken, EntryDetails, EntryUpdate, Error, ListEntry, ListStatus, MediaKind, Progress,
+    RemoteId, Score, Tracker, UserId,
 };
 
 /// Backups kept per tracker and user.
 pub const KEEP: usize = 5;
 /// The format version written.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// One entry, as saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +50,8 @@ pub struct EntryRecord {
     pub custom_lists: Vec<String>,
     /// Shown only in custom lists.
     pub hidden_from_status_lists: bool,
+    /// Notes, dates, repeats, priority, privacy and section scores.
+    pub details: EntryDetails,
 }
 
 impl From<&ListEntry> for EntryRecord {
@@ -63,6 +65,7 @@ impl From<&ListEntry> for EntryRecord {
             score: e.score.map(Score::points),
             custom_lists: e.custom_lists.clone(),
             hidden_from_status_lists: e.hidden_from_status_lists,
+            details: e.details.clone(),
         }
     }
 }
@@ -176,7 +179,7 @@ pub fn write(dir: &Path, backup: &Backup) -> io::Result<PathBuf> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    prune(dir, &pre)?;
+    prune(dir, &pre, &path)?;
     Ok(path)
 }
 
@@ -211,10 +214,15 @@ fn matching(dir: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn prune(dir: &Path, pre: &str) -> io::Result<()> {
-    let all = matching(dir, pre)?;
-    let extra = all.len().saturating_sub(KEEP);
-    for old in &all[..extra] {
+/// Removes the oldest backups beyond [`KEEP`], never `written`: a clock
+/// that went back could make the newest file sort first.
+fn prune(dir: &Path, pre: &str, written: &Path) -> io::Result<()> {
+    let others: Vec<PathBuf> = matching(dir, pre)?
+        .into_iter()
+        .filter(|p| p != written)
+        .collect();
+    let extra = (others.len() + 1).saturating_sub(KEEP);
+    for old in others.iter().take(extra) {
         fs::remove_file(old)?;
     }
     Ok(())
@@ -256,7 +264,14 @@ pub enum RestoreStep {
         /// Its name.
         name: String,
     },
-    /// An entry's status or progress differs, or the entry is gone.
+    /// An entry that is gone: add it back with everything saved.
+    Recreate {
+        /// Anime or manga.
+        kind: MediaKind,
+        /// The entry as saved, with its score, notes and dates.
+        record: EntryRecord,
+    },
+    /// An entry's status or progress differs.
     Entry(EntryUpdate),
     /// An entry's custom lists differ.
     SetEntryLists {
@@ -264,19 +279,36 @@ pub enum RestoreStep {
         kind: MediaKind,
         /// The work.
         media: RemoteId,
-        /// The lists it had.
+        /// The lists it had, plus any it is in now that are new since
+        /// the backup.
         lists: Vec<String>,
     },
     /// Something the planner does not write back, for the user to see:
-    /// scores, settings, and lists or entries that are new since the
-    /// backup (never deleted automatically).
+    /// scores, details, settings, and lists or entries that are new since
+    /// the backup (never deleted automatically). Also a refusal.
     Note(String),
 }
 
 /// Plans the writes that would bring `current` back to `saved`. Executes
-/// nothing. Lists are created before entries are put in them.
+/// nothing. Lists are created before entries are put in them. A backup
+/// of another tracker, user or format is refused with a single note.
 #[must_use]
 pub fn plan_restore(saved: &Backup, current: &Backup) -> Vec<RestoreStep> {
+    if saved.version != current.version
+        || saved.tracker != current.tracker
+        || saved.user != current.user
+    {
+        return vec![RestoreStep::Note(format!(
+            "refused: the backup is of {} user {} (format {}), the current state of {} \
+             user {} (format {})",
+            saved.tracker,
+            saved.user,
+            saved.version,
+            current.tracker,
+            current.user,
+            current.version
+        ))];
+    }
     let mut lists = Vec::new();
     let mut entries = Vec::new();
     if saved.settings != current.settings {
@@ -303,52 +335,20 @@ pub fn plan_restore(saved: &Backup, current: &Backup) -> Vec<RestoreStep> {
                 });
             }
         }
-        for name in &ck.custom_lists {
-            if !sk.custom_lists.contains(name) {
-                lists.push(RestoreStep::Note(format!(
-                    "{:?} list {name:?} is new since the backup; it is kept",
-                    sk.kind
-                )));
-            }
+        let new_lists: Vec<&String> = ck
+            .custom_lists
+            .iter()
+            .filter(|n| !sk.custom_lists.contains(n))
+            .collect();
+        for name in &new_lists {
+            lists.push(RestoreStep::Note(format!(
+                "{:?} list {name:?} is new since the backup; it is kept",
+                sk.kind
+            )));
         }
         for se in &sk.entries {
             let now = ck.entries.iter().find(|e| e.media_id == se.media_id);
-            let progress = Progress {
-                count: se.progress,
-                volumes: se.volumes,
-            };
-            let differs = now.is_none_or(|c| {
-                c.status != se.status || c.progress != se.progress || c.volumes != se.volumes
-            });
-            if differs {
-                entries.push(RestoreStep::Entry(EntryUpdate {
-                    entry: now.and_then(|c| c.entry_id).map(crate::EntryId),
-                    kind: sk.kind,
-                    media: RemoteId(se.media_id),
-                    status: Some(se.status),
-                    progress: Some(progress),
-                }));
-            }
-            let mut want = se.custom_lists.clone();
-            want.sort();
-            let mut have = now.map_or_else(Vec::new, |c| c.custom_lists.clone());
-            have.sort();
-            if want != have {
-                entries.push(RestoreStep::SetEntryLists {
-                    kind: sk.kind,
-                    media: RemoteId(se.media_id),
-                    lists: se.custom_lists.clone(),
-                });
-            }
-            if now.is_some_and(|c| c.score != se.score) {
-                entries.push(RestoreStep::Note(format!(
-                    "{:?} work {}: score was {:?}, now {:?}; not written back",
-                    sk.kind,
-                    se.media_id,
-                    se.score,
-                    now.and_then(|c| c.score)
-                )));
-            }
+            plan_entry(sk.kind, se, now, &new_lists, &mut entries);
         }
         for ce in &ck.entries {
             if !sk.entries.iter().any(|e| e.media_id == ce.media_id) {
@@ -361,6 +361,79 @@ pub fn plan_restore(saved: &Backup, current: &Backup) -> Vec<RestoreStep> {
     }
     lists.extend(entries);
     lists
+}
+
+/// The steps for one saved entry, against the same work now.
+fn plan_entry(
+    kind: MediaKind,
+    se: &EntryRecord,
+    now: Option<&EntryRecord>,
+    new_lists: &[&String],
+    entries: &mut Vec<RestoreStep>,
+) {
+    let Some(c) = now else {
+        entries.push(RestoreStep::Recreate {
+            kind,
+            record: se.clone(),
+        });
+        entries.push(RestoreStep::Note(format!(
+            "{:?} work {} was removed since the backup; it is added back with score \
+                 {:?}, its notes, dates, repeats and lists{}",
+            kind,
+            se.media_id,
+            se.score,
+            if se.details.has_advanced_scores() {
+                ", but not its section scores, which cannot be written back yet"
+            } else {
+                ""
+            }
+        )));
+        return;
+    };
+    if c.status != se.status || c.progress != se.progress || c.volumes != se.volumes {
+        entries.push(RestoreStep::Entry(EntryUpdate {
+            entry: c.entry_id.map(crate::EntryId),
+            kind,
+            media: RemoteId(se.media_id),
+            status: Some(se.status),
+            progress: Some(Progress {
+                count: se.progress,
+                volumes: se.volumes,
+            }),
+        }));
+    }
+    // Lists made after the backup keep their entries.
+    let mut want = se.custom_lists.clone();
+    want.extend(
+        c.custom_lists
+            .iter()
+            .filter(|l| new_lists.contains(l))
+            .cloned(),
+    );
+    let mut sorted_want = want.clone();
+    sorted_want.sort();
+    let mut have = c.custom_lists.clone();
+    have.sort();
+    if sorted_want != have {
+        entries.push(RestoreStep::SetEntryLists {
+            kind,
+            media: RemoteId(se.media_id),
+            lists: want,
+        });
+    }
+    if c.score != se.score {
+        entries.push(RestoreStep::Note(format!(
+            "{:?} work {}: score was {:?}, now {:?}; not written back",
+            kind, se.media_id, se.score, c.score
+        )));
+    }
+    if c.details != se.details {
+        entries.push(RestoreStep::Note(format!(
+            "{:?} work {}: notes, dates, repeats, priority, privacy or section scores \
+                 differ; not written back",
+            kind, se.media_id
+        )));
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +487,7 @@ mod tests {
             updated_at: None,
             custom_lists: lists.iter().map(|s| (*s).to_owned()).collect(),
             hidden_from_status_lists: false,
+            details: EntryDetails::default(),
         }
     }
 
@@ -508,6 +582,19 @@ mod tests {
             self.writes.lock().unwrap().push(format!("create {name}"));
             Ok(vec!["Shelf A".into(), name.into()])
         }
+        fn remove_entry(
+            &self,
+            _: &AccessToken,
+            _: UserId,
+            _: MediaKind,
+            media: RemoteId,
+        ) -> Result<bool, Error> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("remove {}", media.0));
+            Ok(true)
+        }
         fn list_settings(&self, _: &AccessToken) -> Result<serde_json::Value, Error> {
             Ok(json!({ "scoreFormat": "POINT_100" }))
         }
@@ -547,6 +634,7 @@ mod tests {
                 score: Some(70),
                 custom_lists: vec!["Shelf A".into()],
                 hidden_from_status_lists: false,
+                details: EntryDetails::default(),
             }
         );
         // No temporary file is left behind.
@@ -630,6 +718,7 @@ mod tests {
             score,
             custom_lists: lists.iter().map(|s| (*s).to_owned()).collect(),
             hidden_from_status_lists: false,
+            details: EntryDetails::default(),
         }
     }
 
@@ -694,9 +783,11 @@ mod tests {
             media: RemoteId(1),
             lists: vec!["Shelf A".into(), "Shelf B".into()],
         }));
-        // The removed entry 2 is re-added (no entry id now).
-        assert!(steps.iter().any(|s| matches!(s,
-            RestoreStep::Entry(u) if u.media == RemoteId(2) && u.entry.is_none())));
+        // The removed entry 2 is added back whole.
+        assert!(steps.contains(&RestoreStep::Recreate {
+            kind: MediaKind::Manga,
+            record: record(2, ListStatus::Current, 5, &[], None),
+        }));
         assert!(
             steps
                 .iter()
@@ -709,5 +800,160 @@ mod tests {
         );
         // Same state: nothing to do.
         assert_eq!(plan_restore(&saved, &saved), Vec::<RestoreStep>::new());
+    }
+
+    #[test]
+    fn restore_keeps_entries_in_lists_made_after_the_backup() {
+        let saved = snapshot(
+            &["Shelf A"],
+            vec![record(1, ListStatus::Current, 3, &["Shelf A"], None)],
+        );
+        // Since then: "Later" was made, work 1 put in it and taken out
+        // of "Shelf A".
+        let current = snapshot(
+            &["Shelf A", "Later"],
+            vec![record(1, ListStatus::Current, 3, &["Later"], None)],
+        );
+        let steps = plan_restore(&saved, &current);
+        assert!(steps.contains(&RestoreStep::SetEntryLists {
+            kind: MediaKind::Manga,
+            media: RemoteId(1),
+            lists: vec!["Shelf A".into(), "Later".into()],
+        }));
+        // Only in the new list, nothing else changed: nothing to write.
+        let same = snapshot(
+            &["Shelf A", "Later"],
+            vec![record(
+                1,
+                ListStatus::Current,
+                3,
+                &["Shelf A", "Later"],
+                None,
+            )],
+        );
+        assert!(
+            !plan_restore(&saved, &same)
+                .iter()
+                .any(|s| matches!(s, RestoreStep::SetEntryLists { .. }))
+        );
+    }
+
+    #[test]
+    fn restore_refuses_another_tracker_user_or_format() {
+        let saved = snapshot(&["Shelf A"], vec![]);
+        let empty = snapshot(&[], vec![]);
+        for change in [
+            |b: &mut Backup| b.user = 8,
+            |b: &mut Backup| b.tracker = "other".into(),
+            |b: &mut Backup| b.version = VERSION + 1,
+        ] {
+            let mut current = empty.clone();
+            change(&mut current);
+            let steps = plan_restore(&saved, &current);
+            assert_eq!(steps.len(), 1, "{steps:?}");
+            assert!(matches!(&steps[0], RestoreStep::Note(n) if n.starts_with("refused")));
+        }
+    }
+
+    #[test]
+    fn a_removed_entry_comes_back_with_its_details() {
+        let mut gone = record(1, ListStatus::Completed, 40, &["Shelf A"], Some(85));
+        gone.details = EntryDetails {
+            notes: Some("fictional note".into()),
+            started: Some(crate::PartialDate {
+                year: Some(2031),
+                month: Some(2),
+                day: None,
+            }),
+            completed: None,
+            repeat: 2,
+            priority: 1,
+            private: true,
+            advanced_scores: Some(json!({ "Story": 80.0 })),
+        };
+        let saved = snapshot(&["Shelf A"], vec![gone.clone()]);
+        let current = snapshot(&["Shelf A"], vec![]);
+        let steps = plan_restore(&saved, &current);
+        assert_eq!(
+            steps[0],
+            RestoreStep::Recreate {
+                kind: MediaKind::Manga,
+                record: gone,
+            }
+        );
+        let RestoreStep::Note(n) = &steps[1] else {
+            panic!("{steps:?}")
+        };
+        assert!(
+            n.contains("Some(85)") && n.contains("section scores"),
+            "{n}"
+        );
+    }
+
+    #[test]
+    fn pruning_never_removes_the_backup_just_written() {
+        let dir = TempDir::new("clock");
+        fs::create_dir_all(&dir.0).unwrap();
+        // Five backups stamped in the future: the clock went back since.
+        for i in 0..KEEP {
+            let name = format!("fixed-7-{:024}.json", u128::MAX / 2 + i as u128);
+            fs::write(dir.0.join(name), "{}").unwrap();
+        }
+        let path = export(&Fixed::default(), &token(), UserId(7), &dir.0).unwrap();
+        assert!(path.exists(), "the new backup was pruned");
+        assert_eq!(list(&dir.0, "fixed", UserId(7)).unwrap().len(), KEEP);
+    }
+
+    #[test]
+    fn the_editor_refuses_a_token_of_another_account() {
+        let dir = TempDir::new("owner");
+        let t = Fixed::default();
+        let tok = token();
+        // The token is user 7's (see Fixed::viewer).
+        let ed = ListEditor::new(&t, &tok, UserId(8), &dir.0);
+        let op = ListOp::CreateList {
+            kind: MediaKind::Manga,
+            name: "Shelf B".into(),
+        };
+        let wrong = Err(Error::WrongAccount {
+            expected: 8,
+            token_owner: 7,
+        });
+        assert_eq!(ed.ensure_backup().map(drop), wrong);
+        assert_eq!(ed.apply(&op).map(drop), wrong);
+        assert_eq!(ed.dry_run(&op).map(drop), wrong);
+        assert!(!dir.0.exists(), "a backup of the wrong account was written");
+        assert!(t.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_removal_is_always_covered_by_a_backup() {
+        let dir = TempDir::new("remove");
+        let t = Fixed::default();
+        let tok = token();
+        let ed = ListEditor::new(&t, &tok, UserId(7), &dir.0);
+        let count = || list(&dir.0, "fixed", UserId(7)).unwrap().len();
+        let remove = |media| ListOp::RemoveEntry {
+            kind: MediaKind::Manga,
+            media: RemoteId(media),
+        };
+        ed.apply(&remove(1)).unwrap();
+        assert_eq!(count(), 1);
+        // Work 1 is in that backup: no new one.
+        ed.apply(&remove(1)).unwrap();
+        assert_eq!(count(), 1);
+        // Work 99 is not (added since): a fresh backup first.
+        ed.apply(&remove(99)).unwrap();
+        assert_eq!(count(), 2);
+        // The session's backup went away: the next write makes a new one.
+        for p in list(&dir.0, "fixed", UserId(7)).unwrap() {
+            fs::remove_file(p).unwrap();
+        }
+        ed.apply(&ListOp::CreateList {
+            kind: MediaKind::Manga,
+            name: "Shelf B".into(),
+        })
+        .unwrap();
+        assert_eq!(count(), 1);
     }
 }

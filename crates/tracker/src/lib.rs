@@ -33,8 +33,9 @@ pub mod token;
 pub use editor::{ListOp, PlannedMutation};
 pub use error::{Error, UnexpectedChange};
 pub use model::{
-    Capabilities, EntryId, EntryUpdate, ListEntry, ListStatus, MAX_LIST_NAME, Media, MediaKind,
-    Progress, RemoteId, Score, Title, UserId, Viewer, same_list_name, valid_list_name,
+    Capabilities, EntryDetails, EntryId, EntryUpdate, ListEntry, ListStatus, MAX_LIST_NAME, Media,
+    MediaKind, PartialDate, Progress, RemoteId, Score, Title, UserId, Viewer, same_list_name,
+    valid_list_name,
 };
 pub use token::AccessToken;
 
@@ -143,7 +144,9 @@ pub trait Tracker: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] without [`Capabilities::remove_entries`].
+    /// [`Error::Unsupported`] without [`Capabilities::remove_entries`],
+    /// or when the entry holds something a backup cannot restore (the
+    /// adapter says what).
     fn remove_entry(
         &self,
         _token: &AccessToken,
@@ -217,8 +220,10 @@ pub trait Tracker: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::UnexpectedChange`] when the delete changed anything but
-    /// that list and the entries' membership of it.
+    /// - [`Error::Conflict`] when another list has the same name in
+    ///   another case.
+    /// - [`Error::UnexpectedChange`] when the delete changed anything but
+    ///   that list and the entries' membership of it.
     fn delete_custom_list(
         &self,
         _token: &AccessToken,

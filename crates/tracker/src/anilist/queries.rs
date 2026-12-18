@@ -18,7 +18,8 @@ macro_rules! entry_fields {
     () => {
         concat!(
             "id status progress progressVolumes score(format: POINT_100) updatedAt ",
-            "hiddenFromStatusLists customLists media { ",
+            "hiddenFromStatusLists customLists repeat priority private notes advancedScores ",
+            "startedAt { year month day } completedAt { year month day } media { ",
             media_fields!(),
             " }"
         )

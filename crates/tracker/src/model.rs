@@ -140,6 +140,51 @@ impl Score {
     }
 }
 
+/// A date the tracker may know only in part.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PartialDate {
+    /// The year.
+    pub year: Option<u16>,
+    /// The month, 1 to 12.
+    pub month: Option<u8>,
+    /// The day of the month.
+    pub day: Option<u8>,
+}
+
+/// The rest of what the user set on an entry, kept so a backup can bring
+/// a removed entry back whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EntryDetails {
+    /// The user's notes.
+    pub notes: Option<String>,
+    /// When the user started.
+    pub started: Option<PartialDate>,
+    /// When the user finished.
+    pub completed: Option<PartialDate>,
+    /// Rewatches or rereads.
+    pub repeat: u32,
+    /// The user's priority.
+    pub priority: u32,
+    /// Hidden from other users.
+    pub private: bool,
+    /// Per-section scores, in the tracker's own shape. Whether they can be
+    /// written back is unverified, see [`EntryDetails::has_advanced_scores`].
+    pub advanced_scores: Option<serde_json::Value>,
+}
+
+impl EntryDetails {
+    /// Whether any per-section score is set (not zero).
+    #[must_use]
+    pub fn has_advanced_scores(&self) -> bool {
+        let set = |v: &serde_json::Value| v.as_f64().is_some_and(|x| x != 0.0);
+        match &self.advanced_scores {
+            Some(serde_json::Value::Object(m)) => m.values().any(set),
+            Some(serde_json::Value::Array(a)) => a.iter().any(set),
+            _ => false,
+        }
+    }
+}
+
 /// One work in the user's list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListEntry {
@@ -159,6 +204,8 @@ pub struct ListEntry {
     pub custom_lists: Vec<String>,
     /// Shown only in the user's own lists, not in the status lists.
     pub hidden_from_status_lists: bool,
+    /// Notes, dates, repeats, priority, privacy and section scores.
+    pub details: EntryDetails,
 }
 
 /// A change to one entry of the user's list. Fields left `None` are not
