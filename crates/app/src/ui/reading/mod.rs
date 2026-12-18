@@ -77,10 +77,12 @@ pub enum ReadingEvent {
 ///
 /// A chapter asked for opens where it was left, or from the start once
 /// read. Otherwise reading resumes in the chapter touched last, or, when
-/// that one was finished, in the first chapter after it not read yet: a
-/// chapter read again does not send Continue back to its neighbour. A
-/// work never opened here starts at the first chapter the tracker does not
-/// count as read ([`read_on_tracker`]).
+/// that one was finished, in the first chapter after it read neither here
+/// nor on the tracker ([`read_on_tracker`]): a chapter read again does not
+/// send Continue back to its neighbour. A work never opened here starts at
+/// its first chapter when the tracker counts none, and otherwise at the
+/// first chapter numbered past the tracker's count, so a prologue or an
+/// unnumbered extra does not hold it back.
 #[must_use]
 pub fn resume(
     rows: &[ChapterRow],
@@ -103,18 +105,20 @@ pub fn resume(
     match latest {
         Some((i, p)) if !p.completed => Some((i, start_of(&rows[i]))),
         Some((i, _)) => {
-            let unread = rows
-                .iter()
-                .enumerate()
-                .skip(i + 1)
-                .find(|(_, r)| !r.progress.is_some_and(|p| p.completed));
+            let unread = rows.iter().enumerate().skip(i + 1).find(|(_, r)| {
+                !r.progress.is_some_and(|p| p.completed)
+                    && !read_on_tracker(r.chapter.number, tracker_progress)
+            });
             Some(unread.map_or((rows.len() - 1, 0), |(j, r)| (j, start_of(r))))
         }
+        None if tracker_progress == 0 => (!rows.is_empty()).then_some((0, 0)),
         None => {
-            let unread = rows
-                .iter()
-                .position(|r| !read_on_tracker(r.chapter.number, tracker_progress));
-            Some((unread.unwrap_or(rows.len().checked_sub(1)?), 0))
+            let next = rows.iter().position(|r| {
+                r.chapter
+                    .number
+                    .is_some_and(|n| n.floor() > tracker_progress)
+            });
+            Some((next.unwrap_or(rows.len().checked_sub(1)?), 0))
         }
     }
 }

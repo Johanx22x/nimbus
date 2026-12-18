@@ -113,16 +113,41 @@ fn reading_resumes_where_it_was_left() {
 }
 
 #[test]
-fn chapter_zero_is_never_read_on_the_tracker() {
+fn a_new_work_starts_after_the_tracker_count_and_at_the_prologue_without_one() {
     let rows = [
         row(1, Some(0), None),
         row(2, Some(1), None),
         row(3, Some(2), None),
+        row(4, Some(3), None),
+    ];
+    assert_eq!(resume(&rows, 0, None), Some((0, 0)), "the prologue first");
+    assert_eq!(resume(&rows, 2, None), Some((3, 0)), "chapter 3 is next");
+    let extras = [
+        row(1, Some(0), None),
+        row(2, None, None),
+        row(3, Some(1), None),
+        row(4, Some(2), None),
     ];
     assert_eq!(
-        resume(&rows, 1, None),
-        Some((0, 0)),
-        "chapter 0 comes first"
+        resume(&extras, 1, None),
+        Some((3, 0)),
+        "neither the prologue nor an unnumbered extra"
+    );
+}
+
+#[test]
+fn continue_after_the_latest_chapter_skips_what_the_tracker_counts() {
+    let rows = [
+        row(1, Some(1), Some((4, true, 9))),
+        row(2, Some(2), None),
+        row(3, Some(3), None),
+        row(4, Some(4), None),
+    ];
+    assert_eq!(resume(&rows, 3, None), Some((3, 0)), "past chapter 3");
+    assert_eq!(
+        resume(&rows, 9, None),
+        Some((3, 0)),
+        "all counted: the last"
     );
 }
 

@@ -828,11 +828,14 @@ impl Engine {
 
     /// Records progress in a chapter and, when a linked work's progress
     /// rose, queues the update for the tracker. Returns whether an update
-    /// was queued, so the caller can schedule a pass.
+    /// was queued. Tests only: the app writes through the free
+    /// [`record_progress`] off the worker, then sends
+    /// [`super::Command::ProgressSaved`].
     ///
     /// # Errors
     ///
     /// Database errors.
+    #[cfg(test)]
     pub fn record_progress(
         &self,
         chapter: ChapterId,
@@ -947,8 +950,7 @@ impl Engine {
 /// the tracker `key` names rose in progress, queues the update for it.
 /// Returns whether an update was queued. A chapter stored as completed
 /// stays completed. The reader's writes run it on a background thread
-/// ([`super::Services::record_progress`]); the sync worker runs it through
-/// [`Engine::record_progress`].
+/// ([`super::Services::record_progress`]).
 ///
 /// # Errors
 ///

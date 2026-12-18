@@ -653,6 +653,30 @@ fn opening_on_or_past_the_last_page_finishes_the_chapter(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn a_book_that_names_its_direction_keeps_it_over_the_default(cx: &mut TestAppContext) {
+    let mut rtl = FakeBook::new(3);
+    rtl.direction = Some(Direction::RightToLeft);
+    let rig = open(cx, rtl, 0, Mode::Single);
+    rig.reader.update(rig.cx, |v, cx| {
+        v.set_default_direction(Direction::LeftToRight, cx);
+    });
+    assert_eq!(
+        rig.reader.read_with(rig.cx, |v, _| v.direction()),
+        Direction::RightToLeft
+    );
+
+    let rig = open(cx, FakeBook::new(3), 0, Mode::Single);
+    rig.reader.update(rig.cx, |v, cx| {
+        v.set_default_direction(Direction::LeftToRight, cx);
+    });
+    assert_eq!(
+        rig.reader.read_with(rig.cx, |v, _| v.direction()),
+        Direction::LeftToRight,
+        "a book that names none takes the default"
+    );
+}
+
+#[gpui::test]
 fn a_book_without_pages_opens_and_closes(cx: &mut TestAppContext) {
     for mode in [Mode::Single, Mode::Spread, Mode::Webtoon] {
         let mut rig = open(cx, FakeBook::new(0), 3, mode);
