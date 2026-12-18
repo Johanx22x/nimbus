@@ -822,8 +822,8 @@ impl Render for WorkView {
                 .child(super::muted(cx.t("work-missing"), cx))
                 .into_any_element();
         };
-        let banner_art = cover::item_banner(&item, &self.images, cx);
-        let cover_art = cover::item_cover(&item, &self.images, true, cx);
+        let banner_art = cover::item_banner(&item, &self.images, px(0.0), cx);
+        let cover_art = cover::item_cover(&item, &self.images, true, theme.radii.md, cx);
         let side = theme.spacing.xl + px(16.0);
 
         // A manga's chapters on disk open in the reader.

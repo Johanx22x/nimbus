@@ -322,7 +322,14 @@ impl RemoteWorkView {
         let title = d.card.media.title.preferred().unwrap_or("?").to_owned();
         let cover_url = covers::best(&d.card.cover);
         let banner_art = banner_art(&title, d, &self.images, cx);
-        let cover_art = cover::art(&title, source(cover_url.as_ref()), &self.images, true, cx);
+        let cover_art = cover::art(
+            &title,
+            source(cover_url.as_ref()),
+            &self.images,
+            true,
+            theme.radii.md,
+            cx,
+        );
         let side = theme.spacing.xl + px(16.0);
         let content = div()
             .id("remote-work")
@@ -417,7 +424,7 @@ fn banner_art<V: 'static>(
         .chain(cover_url.as_ref())
         .map(cover::Art::Remote)
         .collect();
-    cover::first_of(title, &sources, images, false, cx)
+    cover::first_of(title, &sources, images, false, px(0.0), cx)
 }
 
 fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {

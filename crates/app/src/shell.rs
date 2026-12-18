@@ -366,6 +366,10 @@ fn window_options(settings: &Settings, cx: &App) -> WindowOptions {
             ..Default::default()
         }),
         app_id: Some(product::APP_ID.to_owned()),
+        window_min_size: Some(size(
+            px(crate::ui::layout::MIN_WINDOW.0),
+            px(crate::ui::layout::MIN_WINDOW.1),
+        )),
         inactive_frame_interval: settings.inactive_frame_interval(defaults.inactive_frame_interval),
         ..defaults
     }

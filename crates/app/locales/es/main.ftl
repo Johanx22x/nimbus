@@ -425,7 +425,6 @@ discover-sub-upcoming-season = Llega en { $season }, las más esperadas primero
 discover-sub-upcoming = Aún sin estrenar, las más esperadas primero
 discover-sub-top = Las mejor valoradas de todos los tiempos
 discover-genre-all = Todos los géneros
-discover-in-list = En tu lista
 discover-empty = El tracker no tiene nada para esta lista.
 discover-hidden = Algunas obras están ocultas por los ajustes de contenido de tu cuenta.
 discover-offline = No se pudo conectar con el tracker.

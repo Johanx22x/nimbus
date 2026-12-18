@@ -11,6 +11,7 @@ pub mod first_run;
 pub mod folders;
 pub mod home;
 pub mod input;
+pub mod layout;
 pub mod library;
 pub mod lists;
 pub mod login;

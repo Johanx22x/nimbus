@@ -11,13 +11,20 @@ use std::{collections::HashMap, rc::Rc};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle,
-    Window, div, prelude::FluentBuilder as _, px, rgb, uniform_list,
+    AnyElement, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, rgb, uniform_list,
 };
 use tracker::ListStatus;
 
-use super::{Navigate, chip, cover, headline, lists::OpenListDialog, media_switch, muted};
+use super::{
+    Navigate, chip,
+    cover::{self, CoverCard},
+    headline,
+    layout::{self, ContentBox, Grid},
+    lists::OpenListDialog,
+    media_switch, muted,
+};
 use crate::{
     i18n::Translate,
     images::ImageCache,
@@ -370,34 +377,34 @@ impl LibraryView {
                 )
             })
     }
-
-    /// Grid geometry for a window this wide: columns and card width.
-    fn grid_geometry(window: &Window, theme: &Theme) -> (usize, Pixels) {
-        let l = theme.layout;
-        let side = theme.spacing.xl * 2.0 + px(16.0) * 2.0;
-        let avail =
-            (window.viewport_size().width - l.sidebar - l.lists - side - px(24.0)).max(l.card_min);
-        let cols = ((avail + l.grid_gap_x) / (l.card_min + l.grid_gap_x))
-            .floor()
-            .max(1.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let n = cols as usize;
-        let card = (avail - l.grid_gap_x * (cols - 1.0)) / cols;
-        (n, card)
-    }
 }
 
 impl Render for LibraryView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Laid out in the width the screen really has: the window less the
+        // sidebar and any docked reader.
+        let view = cx.entity();
+        layout::measured(move |size, window, cx| {
+            view.update(cx, |this, cx| this.page(size.width, window, cx))
+        })
+    }
+}
+
+impl LibraryView {
     #[allow(clippy::too_many_lines)] // The screen's layout tree, top to bottom.
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn page(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let (cols, card) = Self::grid_geometry(window, &theme);
-        let cover_h = card * 1.5;
-        let row_h = cover_h + px(92.0);
+        let cb = ContentBox::in_window(area, window, &theme);
+        let grid_w = cb.width - theme.layout.lists - theme.spacing.xl;
+        let grid = Grid::covers(grid_w, theme.layout.card_min, &theme);
+        let (cols, card) = (grid.cols, grid.card);
+        // Each row keeps the gap above its cards, so a card lifted under
+        // the pointer has room and the first row is not cut.
+        let row_h = CoverCard::height(card, true, &theme) + theme.layout.grid_gap_y;
         let shown = Rc::clone(&self.shown);
         let count = shown.len();
-        let rows = count.div_ceil(cols);
+        let rows = grid.rows(count);
 
         let list_name = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
@@ -438,10 +445,11 @@ impl Render for LibraryView {
                             .enumerate()
                             .skip(row * cols)
                             .take(cols)
-                            .map(|(ix, at)| this.card(ix, &this.items[*at], card, cover_h, cx))
+                            .map(|(ix, at)| this.card(ix, &this.items[*at], card, cx))
                             .collect();
                         div()
                             .h(row_h)
+                            .pt(LIFT_ROOM)
                             .flex()
                             .gap(theme.layout.grid_gap_x)
                             .children(cards)
@@ -453,12 +461,12 @@ impl Render for LibraryView {
         .size_full();
 
         let tab_pick = cx.entity().downgrade();
-        div()
-            .size_full()
+        let page = div()
+            .w(cb.width)
+            .h_full()
             .flex()
             .flex_col()
-            .px(theme.spacing.xl + px(16.0))
-            .pt(px(26.0))
+            .pt(theme.layout.page_top)
             .child(
                 div()
                     .flex()
@@ -527,76 +535,42 @@ impl Render for LibraryView {
                                     .into_any_element()
                             }),
                     ),
-            )
+            );
+        div()
+            .size_full()
+            .px(cb.pad)
+            .flex()
+            .justify_center()
+            .child(page)
+            .into_any_element()
     }
-}
 
-impl LibraryView {
-    fn card(
-        &self,
-        ix: usize,
-        item: &Item,
-        width: Pixels,
-        cover_h: Pixels,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
+    fn card(&self, ix: usize, item: &Item, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let radius = Theme::get(cx).radii.md;
         let route = Route::Work(item.key);
-        let art = cover::item_cover(item, &self.images, true, cx);
+        let art = cover::item_cover(item, &self.images, true, radius, cx);
         #[allow(clippy::cast_precision_loss)]
         let fraction = item
             .total
             .filter(|t| *t > 0)
             .map(|t| (item.progress as f32 / t as f32).clamp(0.0, 1.0));
-        let meta = progress_line(item, cx);
-        div()
-            .id(("card", ix))
-            .debug_selector(|| format!("card-{ix}"))
-            .w(width)
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.sm)
-            .cursor_pointer()
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
-            .child(
-                div()
-                    .relative()
-                    .w(width)
-                    .h(cover_h)
-                    .rounded(theme.radii.md)
-                    .overflow_hidden()
-                    .bg(c.placeholder)
-                    .child(art)
-                    .when_some(fraction, |d, f| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(4.0))
-                                .bg(gpui::rgba(0x0000_0073))
-                                .child(div().h_full().w(gpui::relative(f)).bg(c.accent)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(theme.text.body)
-                    .font_weight(FontWeight::MEDIUM)
-                    .line_clamp(2)
-                    .child(item.title.clone()),
-            )
-            .child(
-                div()
-                    .text_size(theme.text.small)
-                    .text_color(c.text_muted)
-                    .child(meta),
-            )
-            .into_any_element()
+        CoverCard::new(
+            ("card", ix),
+            format!("card-{ix}"),
+            width,
+            art,
+            item.title.clone().into(),
+        )
+        .meta(progress_line(item, cx))
+        .progress(fraction)
+        .render(cx)
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
+        .into_any_element()
     }
 }
+
+/// Room above a row of cards for a card lifted under the pointer.
+const LIFT_ROOM: Pixels = px(6.0);
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -471,10 +471,11 @@ fn section_title(text: SharedString, cx: &App) -> impl IntoElement {
 impl HomeView {
     fn banner(&self, slide: &Slide, cx: &mut Context<Self>) -> AnyElement {
         let item = &slide.item;
+        let radius = Theme::get(cx).radii.xl;
         div()
             .absolute()
             .inset_0()
-            .child(cover::item_banner(item, &self.images, cx))
+            .child(cover::item_banner(item, &self.images, radius, cx))
             .into_any_element()
     }
 
@@ -482,7 +483,7 @@ impl HomeView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let on = ix == self.carousel.index;
-        let art = cover::item_cover(&slide.item, &self.images, false, cx);
+        let art = cover::item_cover(&slide.item, &self.images, false, theme.radii.sm, cx);
         let start = self.carousel.elapsed.as_secs_f32() / INTERVAL.as_secs_f32();
         let left = INTERVAL.saturating_sub(self.carousel.elapsed);
         let bar = on.then(|| {
@@ -796,7 +797,6 @@ impl HomeView {
             return None;
         }
         let theme = Theme::get(cx).clone();
-        let c = theme.colors;
         let width = theme.layout.card_min;
         let cards: Vec<_> = self
             .recent
@@ -805,46 +805,31 @@ impl HomeView {
             .enumerate()
             .map(|(ix, item)| {
                 let route = home::open_target(item);
-                let art = cover::item_cover(item, &self.images, true, cx);
-                div()
-                    .id(("recent", ix))
-                    .debug_selector(move || format!("recent-{ix}"))
-                    .w(width)
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.spacing.sm)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
-                    .child(
-                        div()
-                            .w(width)
-                            .h(width * 1.5)
-                            .rounded(theme.radii.md)
-                            .overflow_hidden()
-                            .bg(c.placeholder)
-                            .child(art),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.text.body)
-                            .font_weight(FontWeight::MEDIUM)
-                            .line_clamp(2)
-                            .child(item.title.clone()),
-                    )
-                    .into_any_element()
+                let art = cover::item_cover(item, &self.images, true, theme.radii.md, cx);
+                cover::CoverCard::new(
+                    ("recent", ix),
+                    format!("recent-{ix}"),
+                    width,
+                    art,
+                    item.title.clone().into(),
+                )
+                .render(cx)
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
+                .into_any_element()
             })
             .collect();
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap(theme.spacing.lg)
+                .gap(theme.spacing.lg - px(6.0))
                 .child(section_title(cx.t("home-recent"), cx))
                 .child(
                     div()
                         .flex()
                         .gap(theme.layout.grid_gap_x)
+                        // Room for a card lifted under the pointer.
+                        .pt(px(6.0))
                         .overflow_hidden()
                         .children(cards),
                 )

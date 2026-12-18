@@ -168,6 +168,11 @@ impl AppRoot {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // A control that had focus can leave the screen (a cover card that
+        // opened its work); the root takes focus back, so the window's keys
+        // keep working.
+        cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx))
+            .detach();
         let mut this = Self {
             history: History::default(),
             focus,

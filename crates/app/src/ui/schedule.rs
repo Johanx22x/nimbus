@@ -621,6 +621,7 @@ impl ScheduleView {
             &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
             &self.images,
             false,
+            theme.radii.sm,
             cx,
         );
         div()
@@ -764,6 +765,7 @@ impl ScheduleView {
             &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
             &self.images,
             false,
+            px(3.0),
             cx,
         );
         div()
