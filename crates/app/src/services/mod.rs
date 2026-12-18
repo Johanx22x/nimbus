@@ -305,6 +305,8 @@ impl Services {
                 self.skipped = n;
                 Changed::Status
             }
+            // The lists already went with the event before it.
+            Event::Ended(_) => Changed::Library,
         };
         cx.emit(changed);
         cx.notify();
@@ -754,6 +756,92 @@ mod tests {
             ),
             "{writes:?}"
         );
+    }
+
+    /// What any screen could show of the tracker's lists: entries, list
+    /// names, and the status and progress links mirror.
+    fn shown_of_the_lists(s: &Services) -> (usize, usize, Vec<String>) {
+        let items: Vec<_> = crate::nav::MediaKind::ALL
+            .into_iter()
+            .flat_map(|tab| library::items(s.local(), s.remote(), tab))
+            .collect();
+        let entries = items.iter().filter(|i| i.entry.is_some()).count();
+        let mirrored: Vec<_> = s
+            .local()
+            .works
+            .iter()
+            .filter_map(|w| w.link.as_ref())
+            .filter(|l| l.status.is_some() || l.remote_progress.is_some())
+            .map(|l| l.remote_id.to_string())
+            .collect();
+        (entries, s.remote().custom_lists.len(), mirrored)
+    }
+
+    #[gpui::test]
+    fn after_a_sign_out_no_screen_shows_the_lists(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(
+            services.read_with(cx, |s, _| shown_of_the_lists(s)),
+            (3, 2, vec!["10".to_owned()]),
+            "signed in, the lists show"
+        );
+
+        let reply = services.read_with(cx, |s, _| s.sign_out()).unwrap();
+        worker.pump();
+        cx.run_until_parked();
+        assert!(reply.try_recv().is_ok());
+        assert_eq!(
+            services.read_with(cx, |s, _| shown_of_the_lists(s)),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(services.read_with(cx, |s, _| s.remote().owner), None);
+    }
+
+    #[gpui::test]
+    fn a_refused_token_takes_the_lists_off_the_screens(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(services.read_with(cx, |s, _| s.remote().entries.len()), 3);
+        f.fake.fail_next(tracker::Error::Unauthorized);
+        worker.pass();
+        cx.run_until_parked();
+        services.read_with(cx, |s, _| {
+            assert_eq!(s.status().session, SessionState::Expired);
+            assert_eq!(s.remote(), &RemoteSnapshot::default());
+        });
     }
 
     #[gpui::test]

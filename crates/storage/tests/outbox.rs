@@ -566,3 +566,28 @@ fn an_update_worked_out_before_any_account_goes_to_the_first_one() {
         .unwrap();
     assert_eq!(pending(&f, &tracker), [9]);
 }
+
+#[test]
+fn a_trackers_link_state_is_forgotten_and_its_links_and_queue_stay() {
+    let (f, a, b, tracker) = setup();
+    let other = TrackerKey::new("other").unwrap();
+    f.store.set_link(link_to(a, &tracker)).unwrap();
+    f.store.set_link(link_to(b, &tracker)).unwrap();
+    f.store.set_link(link_to(a, &other)).unwrap();
+    f.store
+        .outbox_enqueue(a, &tracker, update(3), at(10))
+        .unwrap();
+    assert_eq!(f.store.clear_link_state(&tracker).unwrap(), 2);
+    assert_eq!(
+        f.store.link(a, &tracker).unwrap(),
+        Some(TrackerLink {
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+            ..link_to(a, &tracker)
+        })
+    );
+    assert_eq!(f.store.link(a, &other).unwrap(), Some(link_to(a, &other)));
+    assert_eq!(pending(&f, &tracker), [3]);
+}

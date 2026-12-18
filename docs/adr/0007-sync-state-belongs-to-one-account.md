@@ -83,8 +83,10 @@ Then:
   is held for the first one.
 - **It fails closed.** If the owner cannot be read or written, no session
   opens.
-- When the account changes, the screens drop the lists they show and the
-  cover addresses the old session found.
+- When a session ends (sign-out, a refused token, another account), the
+  screens drop the lists they show. A sign-out also clears the status,
+  score and progress the links mirror; the links stay, so the same
+  account signing in again finds its works matched.
 
 ## Consequences
 

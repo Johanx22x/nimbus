@@ -252,6 +252,26 @@ impl Store {
         })
     }
 
+    /// Forgets the remote state every link to `tracker` mirrors (status,
+    /// score, progress, sync time), as when its account signs out. The
+    /// links stay, so the works stay matched to their entries. Returns
+    /// how many links there were.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn clear_link_state(&self, tracker: &TrackerKey) -> Result<usize> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            Ok(tx.execute(
+                "UPDATE tracker_links
+                 SET status = NULL, score = NULL, remote_progress = NULL, synced_at = NULL
+                 WHERE tracker = ?1",
+                [tracker.as_str()],
+            )?)
+        })
+    }
+
     /// Every link of a work, by tracker.
     ///
     /// # Errors

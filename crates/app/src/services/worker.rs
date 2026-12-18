@@ -25,7 +25,7 @@ use tracker::{AccessToken, PlannedMutation, UserId};
 use super::{
     model::{self, LocalSnapshot, RemoteSnapshot},
     scan,
-    sync::{Engine, ListEdit, ListError, SyncStatus},
+    sync::{Ended, Engine, ListEdit, ListError, SyncStatus},
 };
 
 /// Quiet time after a progress change before a pass runs.
@@ -76,6 +76,9 @@ pub enum Event {
     Upstream(Vec<(tracker::sync::WorkKey, tracker::ImageUrl)>),
     /// A scan finished; this many entries in the folders were skipped.
     Skipped(usize),
+    /// A session ended. An [`Event::Remote`] with empty lists comes
+    /// before it.
+    Ended(Ended),
 }
 
 /// When the next pass is due, if one is.
@@ -199,10 +202,26 @@ fn handle(
         }
         Command::SignOut(reply) => {
             let removed = engine.sign_out();
+            send_ended(engine, events);
             let _ = events.send_blocking(Event::Status(engine.current_status()));
             let _ = reply.send_blocking(removed);
         }
     }
+    // A list edit can find the token refused.
+    send_ended(engine, events);
+}
+
+/// Tells the screens a session ended, if one did: its lists go first,
+/// and the library again, since its links may be gone.
+fn send_ended(engine: &mut Engine, events: &Sender<Event>) {
+    let Some(ended) = engine.take_ended() else {
+        return;
+    };
+    let _ = events.send_blocking(Event::Remote(Arc::new(RemoteSnapshot::default())));
+    if ended.account_gone {
+        send_local(engine, events);
+    }
+    let _ = events.send_blocking(Event::Ended(ended));
 }
 
 fn send_local(engine: &Engine, events: &Sender<Event>) {
@@ -216,6 +235,9 @@ fn send_local(engine: &Engine, events: &Sender<Event>) {
 
 fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule) {
     let report = engine.cycle(SystemTime::now());
+    // Before the new lists: an account that took over must not see the
+    // last one's lists, even for a moment, nor have them cleared later.
+    send_ended(engine, events);
     if let Some(remote) = report.remote {
         let _ = events.send_blocking(Event::Remote(remote));
     }

@@ -547,6 +547,12 @@ impl Engine {
         self.set_session(None);
         self.state = SessionState::SignedOut;
         self.end(true);
+        // What the links mirror is the account's list: it goes with the
+        // account. The links themselves stay, so signing in again finds
+        // its works matched; the next pass mirrors the list again.
+        if let Err(e) = self.store.clear_link_state(&self.key) {
+            tracing::warn!("cannot forget the signed-out account's list state: {e}");
+        }
         match removed {
             Ok(()) => {
                 self.note_sign_out(false);
