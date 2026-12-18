@@ -849,6 +849,7 @@ fn opening_a_chapter_the_last_account_finished_reads_nothing_for_the_next(cx: &m
         name: "second-reader".into(),
         display_adult: None,
         title_language: None,
+        avatar: None,
     });
     app.fake.put_entry(tracker::fake::entry(
         tracker::MediaKind::Manga,

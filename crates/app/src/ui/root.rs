@@ -173,7 +173,9 @@ impl AppRoot {
         .detach();
         let reading = cx.new(|cx| Reading::new(services.clone(), images.clone(), cx));
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
-        let login = cx.new(|cx| LoginView::new(account.clone(), services.clone(), cx));
+        let login = cx.new(|cx| {
+            LoginView::new(account.clone(), services.clone(), cx).with_images(images.clone(), cx)
+        });
         let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
         let settings =
             cx.new(|cx| SettingsView::new(services.clone(), login.clone(), folders.clone(), cx));
@@ -980,6 +982,7 @@ mod tests {
     fn signed_in() -> SessionState {
         SessionState::SignedIn {
             name: "example-reader".into(),
+            avatar: None,
         }
     }
 

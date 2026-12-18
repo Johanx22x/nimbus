@@ -1518,6 +1518,7 @@ mod tests {
     fn the_state_follows_the_account_and_the_answer() {
         let signed_in = SessionState::SignedIn {
             name: "reader".into(),
+            avatar: None,
         };
         let out = SessionState::SignedOut;
         let table = |entries: Vec<Entry>| {

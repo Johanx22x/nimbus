@@ -36,6 +36,7 @@ fn signed_in(pending: usize) -> SyncStatus {
     SyncStatus {
         session: SessionState::SignedIn {
             name: "example-reader".into(),
+            avatar: None,
         },
         pending,
         ..SyncStatus::default()

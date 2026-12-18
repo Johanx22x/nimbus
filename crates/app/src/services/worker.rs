@@ -766,6 +766,7 @@ mod tests {
             name: "second-reader".into(),
             display_adult: None,
             title_language: None,
+            avatar: None,
         });
         fixtures::sign_in(&f, &mut engine);
         run_pass(&mut engine, &tx, &mut schedule);
@@ -799,6 +800,7 @@ mod tests {
             name: "second-reader".into(),
             display_adult: None,
             title_language: None,
+            avatar: None,
         };
         f.fake.switch_account(viewer.clone());
         let (reply, answer) = async_channel::bounded(1);

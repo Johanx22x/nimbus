@@ -539,6 +539,7 @@ mod tests {
                 name: "Fictional".into(),
                 display_adult: None,
                 title_language: None,
+                avatar: None,
             })
         }
         fn list(

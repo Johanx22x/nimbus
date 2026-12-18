@@ -165,6 +165,7 @@ fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
             Event::Status(SyncStatus {
                 session: SessionState::SignedIn {
                     name: "example-reader".into(),
+                    avatar: None,
                 },
                 pending: 2,
                 refused: 0,

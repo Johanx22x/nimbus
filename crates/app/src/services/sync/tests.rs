@@ -94,6 +94,7 @@ pub(crate) fn fixture() -> Fixture {
         name: "example-reader".into(),
         display_adult: None,
         title_language: None,
+        avatar: None,
     }));
     fake.put_entry(fake::entry(
         MediaKind::Manga,
@@ -183,6 +184,37 @@ fn now() -> SystemTime {
     SystemTime::now()
 }
 
+/// The account's picture is read with the account, when the session
+/// opens (at start, after signing in again), and not on every pass.
+#[test]
+fn the_session_carries_the_accounts_picture_as_last_read() {
+    let f = fixture();
+    let picture = |path: &str| {
+        let host = "img.example.test";
+        tracker::ImageUrl::parse(&format!("https://{host}/{path}"), &[host])
+    };
+    let avatar = |e: &mut Engine| match e.cycle(now()).status.session {
+        SessionState::SignedIn { avatar, .. } => avatar,
+        other => panic!("not signed in: {other:?}"),
+    };
+    let mut e = engine(&f, true);
+    assert_eq!(avatar(&mut e), None, "an account without one");
+    let mut me = f.fake.viewer(&token()).unwrap();
+    me.avatar = picture("avatar/a.png");
+    f.fake.switch_account(me.clone());
+    assert_eq!(avatar(&mut e), None, "an open session is not read again");
+    let mut e = engine(&f, true);
+    assert_eq!(avatar(&mut e), picture("avatar/a.png"), "read at start");
+    me.avatar = picture("avatar/b.png");
+    f.fake.switch_account(me.clone());
+    let mut e = engine(&f, true);
+    assert_eq!(avatar(&mut e), picture("avatar/b.png"), "a new one");
+    me.avatar = None;
+    f.fake.switch_account(me);
+    let mut e = engine(&f, true);
+    assert_eq!(avatar(&mut e), None, "taken away");
+}
+
 #[test]
 fn a_pass_links_by_title_within_the_kind_and_mirrors_the_entry() {
     let f = fixture();
@@ -193,7 +225,8 @@ fn a_pass_links_by_title_within_the_kind_and_mirrors_the_entry() {
     assert_eq!(
         report.status.session,
         SessionState::SignedIn {
-            name: "example-reader".into()
+            name: "example-reader".into(),
+            avatar: None,
         }
     );
     let remote = report.remote.unwrap();
@@ -531,6 +564,7 @@ fn given_up_changes_never_crowd_out_new_ones() {
         name: "example-reader".into(),
         display_adult: None,
         title_language: None,
+        avatar: None,
     }));
     for n in 1..=22 {
         fake.put_entry(fake::entry(
@@ -879,6 +913,7 @@ fn viewer(id: UserId, name: &str) -> Viewer {
         name: name.into(),
         display_adult: None,
         title_language: None,
+        avatar: None,
     }
 }
 
@@ -945,7 +980,8 @@ fn another_account_gets_nothing_of_the_last_ones() {
     assert_eq!(
         report.status.session,
         SessionState::SignedIn {
-            name: "second-reader".into()
+            name: "second-reader".into(),
+            avatar: None,
         }
     );
     assert_eq!(f.fake.writes().len(), before, "nothing was written to it");
