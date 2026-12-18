@@ -243,3 +243,19 @@ fn the_innermost_view_that_can_move_takes_the_notch(cx: &mut TestAppContext) {
     assert_eq!(y(&inner), -inner_max);
     assert_eq!(y(&outer), -line);
 }
+
+#[gpui::test]
+fn shift_wheel_scrolls_a_vertical_view(cx: &mut TestAppContext) {
+    // GPUI reports Shift+wheel as horizontal lines; a vertical-only
+    // container moves down with it.
+    let mut rig = Rig::new(cx, ScrollMotion::default());
+    let line = rig.line_height();
+    rig.wheel(ScrollDelta::Lines(point(-1.0, 0.0)));
+    rig.tick();
+    let first = rig.offset();
+    assert!(first < 0.0 && first > -line, "first frame at {first}");
+    for _ in 0..60 {
+        rig.tick();
+    }
+    assert_eq!(rig.offset(), -line);
+}
