@@ -3509,16 +3509,17 @@ mod tests {
         });
         settle(cx);
         let sent = |f: &Fixture| f.fake.browses().pop().unwrap().filters.sort;
-        assert_eq!(sent(&f), Some(DiscoverSort::Title(TitleOrder::Romaji)));
-        view.update(cx, |v, cx| v.set_title_order(TitleOrder::English, cx));
-        settle(cx);
+        // Signed out, the cards show the default language's title first.
         assert_eq!(sent(&f), Some(DiscoverSort::Title(TitleOrder::English)));
+        view.update(cx, |v, cx| v.set_title_order(TitleOrder::Romaji, cx));
+        settle(cx);
+        assert_eq!(sent(&f), Some(DiscoverSort::Title(TitleOrder::Romaji)));
         let reads = f.fake.count("browse");
         // Another order is not sent in titles at all: nothing to read.
         view.update(cx, |v, cx| v.set_title_order(TitleOrder::Native, cx));
         view.update(cx, |v, cx| v.set_sort(DiscoverSort::Score, cx));
         settle(cx);
-        view.update(cx, |v, cx| v.set_title_order(TitleOrder::Romaji, cx));
+        view.update(cx, |v, cx| v.set_title_order(TitleOrder::English, cx));
         settle(cx);
         assert_eq!(f.fake.count("browse"), reads + 1, "only the score list");
     }
