@@ -758,6 +758,34 @@ impl Catalog {
         })
     }
 
+    /// The works of `studio` a run collected to the end, kept on disk for
+    /// the session now, fresh or not; never a request. What a Discover
+    /// list of the studio is narrowed to, whatever its other filters.
+    #[must_use]
+    pub fn peek_studio_works(&self, studio: StudioId) -> Option<Kept<Vec<RemoteId>>> {
+        self.peek(&studio_works_key(studio))
+    }
+
+    /// Keeps the works of `studio` collected to the end, for
+    /// [`kept::ttl::STUDIO_MEDIA`], so the next run need not read its
+    /// pages again (a large studio takes a hundred). Blocking.
+    pub fn keep_studio_works(&self, studio: StudioId, ids: &[RemoteId]) {
+        let now = self.now_secs();
+        let tag = self.tag();
+        let owner = kept::owner_of(tag);
+        self.disk.put(
+            &studio_works_key(studio).stored(tag),
+            &ids,
+            kept::PutMeta {
+                now,
+                fresh_until: now + kept::ttl::STUDIO_MEDIA.as_secs(),
+                version: None,
+                owner: owner.as_deref(),
+                generation: self.disk.generation(),
+            },
+        );
+    }
+
     /// The genres a Discover list can be narrowed by.
     ///
     /// # Errors
@@ -1012,6 +1040,11 @@ fn ids_digest(ids: &[RemoteId]) -> String {
             let _ = write!(s, "{b:02x}");
             s
         })
+}
+
+/// The key of a studio's works collected to the end.
+fn studio_works_key(studio: StudioId) -> CacheKey {
+    CacheKey::new(ReadKind::StudioMedia).var("studio", &studio)
 }
 
 fn airing_key(scope: &AiringScope, range: TimeRange) -> CacheKey {

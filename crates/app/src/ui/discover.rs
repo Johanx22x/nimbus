@@ -1246,6 +1246,20 @@ impl DiscoverView {
             return;
         }
         let key = self.key();
+        // A studio whose works the last run collected starts with them,
+        // with no page read; a fresh copy only, so a week on they are
+        // collected again.
+        if let Some(studio) = &key.filters.studio
+            && self.lists.studio(studio.id).is_none()
+            && let Some(kept) = self
+                .services
+                .read(cx)
+                .catalog()
+                .and_then(|c| c.peek_studio_works(studio.id))
+                .filter(|k| k.fresh)
+        {
+            self.lists.seed_studio(studio.id, kept.value);
+        }
         // A genre or tag picked before its list came is not vouched for:
         // sent, it could be one the account does not allow; left out, the
         // list would look narrowed and not be. The list waits for it.
@@ -1382,6 +1396,15 @@ impl DiscoverView {
                     this.studio_read = None;
                 }
                 if this.lists.finish_studio(r.studio, r.generation, answer) {
+                    // Collected to the end: kept for the next run.
+                    if let Some(works) = this.lists.studio(r.studio)
+                        && works.complete()
+                        && let Some(catalog) = this.services.read(cx).catalog().cloned()
+                    {
+                        let ids = works.ids().to_vec();
+                        let writer = Arc::clone(&catalog);
+                        catalog.run(Box::new(move || writer.keep_studio_works(r.studio, &ids)));
+                    }
                     this.arm_studio_resume(r.studio, cx);
                     this.ensure(cx);
                     cx.notify();

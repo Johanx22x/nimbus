@@ -97,7 +97,14 @@ An airing time ends the freshness of every answer that names it as next
 minute after it; the screens are woken then. A search is never served
 from the cache; when its results show a work whose kept page has a
 different card, that page is made stale. A text search in Discover is a search too:
-never read from the disk nor written to it. When the lists arrive, the
+never read from the disk nor written to it; nor is a list narrowed by
+the user's own lists, which says what is in them and changes with them.
+A list narrowed to a studio's works carries up to 2,000 ids: they go
+into its key as a digest of the set. The works of a studio, collected
+page by page (up to 120 pages for a large one), are kept once collected
+to the end, for 7 days, whatever the other filters were: the next run
+narrows by them at once, with no page read; one collected only in part
+is not kept. When the lists arrive, the
 kept pages of their works that went stale are checked fifty to a
 request by the tracker's `updatedAt`; unchanged ones are fresh again
 without a read, and at most ten changed ones are read again on each

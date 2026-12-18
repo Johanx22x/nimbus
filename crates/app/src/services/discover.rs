@@ -1191,6 +1191,25 @@ impl Discover {
         true
     }
 
+    /// Takes the works of `studio` as a run before collected them to the
+    /// end: complete, nothing more to read. Returns false, changing
+    /// nothing, when some are collected or being read already.
+    pub fn seed_studio(&mut self, studio: StudioId, ids: Vec<RemoteId>) -> bool {
+        if self.studios.contains_key(&studio) {
+            return false;
+        }
+        let mut works = StudioWorks::default();
+        for id in ids {
+            if works.ids.len() < MAX_STUDIO_WORKS && works.seen.insert(id) {
+                works.ids.push(id);
+            }
+        }
+        works.next = None;
+        self.studios.insert(studio, works);
+        self.go_on(studio);
+        true
+    }
+
     /// Lets the collection of `studio`'s works that failed go on: the
     /// next [`Discover::studio_request`] reads the page that failed.
     /// Returns whether it had failed.
