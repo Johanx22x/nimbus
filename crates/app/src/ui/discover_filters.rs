@@ -406,8 +406,12 @@ pub enum ChipLook {
     Out,
     /// The studio.
     Studio,
-    /// Picked but not applied: dimmed, with a tooltip saying why.
+    /// Picked but not applied, as the account's content settings leave
+    /// it out: dimmed, with a tooltip saying so.
     NotApplied,
+    /// Picked but not applied, as the genres and tags could not be read
+    /// to vouch for it: dimmed, with a tooltip saying so.
+    NotRead,
 }
 
 /// What removing a chip takes away.
@@ -465,6 +469,19 @@ pub struct ChipsPlan {
     /// Widths of the items drawn, in order: the chips shown, then the
     /// folding chip if any, then Clear all.
     pub items: Vec<Pixels>,
+}
+
+impl Chip {
+    /// Why it is not applied, as the id of the tooltip that says so:
+    /// `None` for a chip that is.
+    #[must_use]
+    pub fn not_applied(&self) -> Option<&'static str> {
+        match self.look {
+            ChipLook::NotApplied => Some("discover-chip-not-applied"),
+            ChipLook::NotRead => Some("discover-chip-not-read"),
+            _ => None,
+        }
+    }
 }
 
 impl ChipsPlan {
@@ -767,8 +784,10 @@ impl DiscoverView {
                 .map_or_else(|| n.clone(), |t| t.label.clone())
                 .into()
         };
+        let unread = self.names_failed();
         let look = |state: NameState, picked: ChipLook| match state {
             NameState::Refused => ChipLook::NotApplied,
+            NameState::Waiting if unread => ChipLook::NotRead,
             _ => picked,
         };
         for (names, out_names, label, state, action) in [
@@ -1843,7 +1862,7 @@ impl DiscoverView {
             ChipLook::In => (c.accent_hover, tint(c.accent, 0.45), tint(c.accent, 0.1)),
             ChipLook::Out => (c.error, tint(c.error, 0.45), tint(c.error, 0.1)),
             ChipLook::Studio => (c.anime.0, tint(c.anime.0, 0.45), tint(c.anime.0, 0.1)),
-            ChipLook::NotApplied => (c.text_muted, c.border, c.surface_low),
+            ChipLook::NotApplied | ChipLook::NotRead => (c.text_muted, c.border, c.surface_low),
         };
         let selector = format!("discover-chip-{ix}");
         let action = chip.action.clone();
@@ -1893,10 +1912,8 @@ impl DiscoverView {
                     })
                     .child(chip.label.clone()),
             )
-            .when(chip.look == ChipLook::NotApplied, |d| {
-                d.tooltip(crate::ui::activity::tooltip(
-                    cx.t("discover-chip-not-applied"),
-                ))
+            .when_some(chip.not_applied(), |d, why| {
+                d.tooltip(crate::ui::activity::tooltip(cx.t(why)))
             })
             .child(remove);
         el.into_any_element()

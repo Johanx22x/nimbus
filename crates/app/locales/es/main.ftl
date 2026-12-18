@@ -744,6 +744,7 @@ discover-chips-collapsed = { $count ->
 }
 discover-chips-fewer = Menos
 discover-chip-not-applied = Sin aplicar: no está disponible con los ajustes de contenido de tu cuenta.
+discover-chip-not-read = Sin aplicar: no se pudieron leer los géneros y las etiquetas. Inténtalo más tarde.
 discover-chip-format = Formato: { $value }
 discover-chip-status = Estado: { $value }
 discover-chip-country = País: { $value }

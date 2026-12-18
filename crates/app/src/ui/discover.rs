@@ -732,44 +732,19 @@ impl DiscoverView {
     }
 
     /// Drops every list, and the read under way, if the read tag or the
-    /// season changed; genres and tags no longer offered are unpicked.
-    /// Returns whether anything was dropped: the caller reads again.
+    /// season changed. Genres and tags no longer offered stay picked, as
+    /// chips not applied. Returns whether anything was dropped: the
+    /// caller reads again.
     fn sync_policy(&mut self, cx: &mut Context<Self>) -> bool {
         let tag = Self::tag_of(&self.services, cx);
         if !self.lists.reset_if_changed(tag, seasons_at((self.now)())) {
             return false;
         }
         self.read = None;
-        self.keep_names(cx);
         self.arm_season_timer(cx);
         self.sync_controls(cx);
         cx.notify();
         true
-    }
-
-    /// Unpicks the genres and tags not offered any more; returns whether
-    /// any was. A list of names not read yet checks nothing: the request
-    /// leaves out what it cannot vouch for.
-    fn keep_names(&mut self, cx: &App) -> bool {
-        let adult = Self::tag_of(&self.services, cx).adult;
-        let genres: Option<HashSet<String>> = self
-            .genres
-            .ready()
-            .map(|all| discover::shown_genres(all, adult).into_iter().collect());
-        let tags: Option<HashSet<String>> = self.tags.ready().map(|all| {
-            discover::shown_tags(all, adult)
-                .into_iter()
-                .map(|t| t.name)
-                .collect()
-        });
-        let mut dropped = false;
-        for f in self.filters.values_mut() {
-            dropped |= f.retain_names(
-                |g| genres.as_ref().is_none_or(|ok| ok.contains(g)),
-                |t| tags.as_ref().is_none_or(|ok| ok.contains(t)),
-            );
-        }
-        dropped
     }
 
     /// While the screen shows, wakes it when the season ends, so a season
@@ -1265,7 +1240,11 @@ impl DiscoverView {
             return;
         }
         let key = self.key();
-        if self.read.is_none()
+        // A genre or tag picked before its list came is not vouched for:
+        // sent, it could be one the account does not allow; left out, the
+        // list would look narrowed and not be. The list waits for it.
+        if !self.waits_for_names()
+            && self.read.is_none()
             && !self.start_from_trending(&key, cx)
             && let Some(r) = self.lists.open(&key)
         {
@@ -1283,6 +1262,20 @@ impl DiscoverView {
         if self.tags == Vocab::Unread {
             self.read_vocab(Which::Tags, cx);
         }
+    }
+
+    /// Whether the list shown waits for the genres or tags to vouch for
+    /// a name picked: not once they failed to come, when the name shows
+    /// as not applied.
+    pub(crate) fn waits_for_names(&self) -> bool {
+        self.genres != Vocab::Failed
+            && self.tags != Vocab::Failed
+            && self.lists.waits_for_names(&self.filters())
+    }
+
+    /// Whether the genres or the tags could not be read.
+    pub(crate) fn names_failed(&self) -> bool {
+        self.genres == Vocab::Failed || self.tags == Vocab::Failed
     }
 
     /// Reads the next page of the list shown, if it has one.
@@ -1463,7 +1456,6 @@ impl DiscoverView {
                     }
                 }
                 // A name not sent until now makes the list shown another.
-                self.keep_names(cx);
                 self.sync_controls(cx);
                 if self.key() != before {
                     self.shown_changed(cx);
@@ -1476,6 +1468,8 @@ impl DiscoverView {
                     Which::Genres => self.genres = Vocab::Failed,
                     Which::Tags => self.tags = Vocab::Failed,
                 }
+                // A list that waited for the names is read without them.
+                self.ensure(cx);
                 let failures = self.vocab_failures.entry(name).or_default();
                 let wait = VOCABULARY_RETRY
                     .saturating_mul(1 << (*failures).min(6))
@@ -3345,7 +3339,8 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_genre_no_longer_offered_is_unpicked(cx: &mut TestAppContext) {
+    fn a_genre_no_longer_offered_stays_picked_as_not_applied(cx: &mut TestAppContext) {
+        use filters::ChipLook;
         let f = fixture(Some(session(Some(true))), cx);
         anime(&f, 1..=1);
         f.fake.set_genres(&[("Drama", false), ("Adult only", true)]);
@@ -3369,15 +3364,44 @@ mod tests {
             "the account allows it"
         );
         assert_eq!(last.filters.tags, ["Adult tag"]);
+        let looks = |view: &Entity<DiscoverView>, cx: &mut TestAppContext| {
+            view.read_with(cx, |v, cx| {
+                v.chips(cx)
+                    .into_iter()
+                    .map(|c| (c.label.to_string(), c.look, c.not_applied()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(
+            looks(&view, cx)
+                .iter()
+                .all(|(_, l, why)| *l == ChipLook::In && why.is_none()),
+            "{:?}",
+            looks(&view, cx)
+        );
         f.shared.set(None);
         status_changed(&f, cx);
+        // Still picked, never silently dropped: shown as not applied, with
+        // the reason, while the list leaves them out.
         view.read_with(cx, |v, _| {
-            assert_eq!(v.filters().genres, ["Drama"]);
-            assert_eq!(v.filters().tags, Vec::<String>::new());
+            assert_eq!(v.filters().genres, ["Adult only", "Drama"]);
+            assert_eq!(v.filters().tags, ["Adult tag"]);
         });
+        let refused = Some("discover-chip-not-applied");
+        assert_eq!(
+            looks(&view, cx),
+            [
+                ("Adult only".to_owned(), ChipLook::NotApplied, refused),
+                ("Drama".to_owned(), ChipLook::In, None),
+                ("Adult tag".to_owned(), ChipLook::NotApplied, refused),
+            ]
+        );
         let last = f.fake.browses().pop().unwrap();
         assert_eq!(last.filters.genres, ["Drama"]);
         assert_eq!(last.filters.tags, Vec::<String>::new());
+        // The tooltip says why, in every language.
+        let why = cx.update(|cx| cx.t("discover-chip-not-applied").to_string());
+        assert!(why.contains("content settings"), "{why}");
     }
 
     #[gpui::test]
@@ -3809,13 +3833,53 @@ mod tests {
         });
         show(&view, cx);
         settle(cx);
-        // The tags arrived: the list shown is the narrowed one.
-        let last = f.fake.browses().pop().unwrap();
-        assert_eq!(last.filters.tags, ["Time Skip"]);
+        // The list waited for the tags: it was never read without the tag,
+        // looking narrowed when it was not.
+        let sent: Vec<_> = f
+            .fake
+            .browses()
+            .into_iter()
+            .map(|b| b.filters.tags)
+            .collect();
+        assert_eq!(sent, [["Time Skip".to_owned()]]);
         assert_eq!(ids(&view, cx), [2]);
         view.read_with(cx, |v, cx| {
             assert_eq!(v.caption(cx), "Trending now · Time Skip");
         });
+    }
+
+    #[gpui::test]
+    fn a_name_waits_for_its_list_and_shows_not_applied_if_it_fails(cx: &mut TestAppContext) {
+        use filters::ChipLook;
+        let f = fixture(None, cx);
+        anime(&f, 1..=3);
+        f.fake.set_genres(&[("Drama", false)]);
+        f.fake.fail_genres(1);
+        let view = headless(&f, cx);
+        view.update(cx, |v, cx| {
+            v.update_filters(|f| f.toggle_genre("Drama"), cx);
+        });
+        view.read_with(cx, |v, _| assert!(v.waits_for_names()));
+        show(&view, cx);
+        settle(cx);
+        // The genres could not be read: rather than wait for ever, the list
+        // is read without the genre, and its chip says it is not applied.
+        view.read_with(cx, |v, cx| {
+            assert!(!v.waits_for_names());
+            let chips = v.chips(cx);
+            assert_eq!(chips[0].look, ChipLook::NotRead);
+            assert_eq!(chips[0].not_applied(), Some("discover-chip-not-read"));
+            assert_eq!(v.filters().genres, ["Drama"], "still picked");
+        });
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(last.filters.genres, Vec::<String>::new());
+        // Once they come, the list is read with it.
+        cx.executor().advance_clock(VOCABULARY_RETRY);
+        cx.run_until_parked();
+        settle(cx);
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(last.filters.genres, ["Drama"]);
+        view.read_with(cx, |v, cx| assert_eq!(v.chips(cx)[0].look, ChipLook::In));
     }
 
     #[gpui::test]

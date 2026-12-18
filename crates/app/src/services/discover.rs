@@ -344,23 +344,6 @@ impl Filters {
     pub fn reset_advanced(&mut self) {
         self.advanced = Advanced::default();
     }
-
-    /// Keeps only the genres and tags `keep` allows; returns whether any
-    /// was dropped.
-    pub fn retain_names(
-        &mut self,
-        keep_genre: impl Fn(&str) -> bool,
-        keep_tag: impl Fn(&str) -> bool,
-    ) -> bool {
-        let count =
-            |f: &Self| f.genres.len() + f.tags.len() + f.genres_out.len() + f.tags_out.len();
-        let before = count(self);
-        self.genres.retain(|g| keep_genre(g));
-        self.tags.retain(|t| keep_tag(t));
-        self.genres_out.retain(|g| keep_genre(g));
-        self.tags_out.retain(|t| keep_tag(t));
-        before != count(self)
-    }
 }
 
 /// The formats, in the order they are kept and offered.
@@ -1736,11 +1719,6 @@ mod tests {
             f.toggle_tag(&format!("T{n:02}"));
         }
         assert_eq!(f.tags.len(), MAX_NAMES, "capped");
-        assert!(f.retain_names(|g| g == "Drama", |_| false));
-        assert_eq!(
-            (f.genres.as_slice(), f.tags.len()),
-            (&["Drama".to_owned()][..], 0)
-        );
     }
 
     #[test]

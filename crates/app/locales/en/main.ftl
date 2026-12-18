@@ -742,6 +742,7 @@ discover-chips-collapsed = { $count ->
 }
 discover-chips-fewer = Fewer
 discover-chip-not-applied = Not applied: not available with your account's content settings.
+discover-chip-not-read = Not applied: the genres and tags could not be read. Try again later.
 discover-chip-format = Format: { $value }
 discover-chip-status = Status: { $value }
 discover-chip-country = Country: { $value }
