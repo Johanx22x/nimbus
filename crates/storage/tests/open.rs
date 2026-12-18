@@ -37,7 +37,7 @@ fn migrates_an_empty_database_to_the_latest_schema() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     let mode: String = conn
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .unwrap();
@@ -59,6 +59,7 @@ fn migrates_an_empty_database_to_the_latest_schema() {
             "outbox",
             "sqlite_sequence",
             "tracker_links",
+            "tracker_state",
             "volumes",
             "works",
             "works_fts"
@@ -78,6 +79,24 @@ fn data_survives_reopening() {
     let store = Store::open(&path).unwrap();
     assert_eq!(store.works(None).unwrap().len(), 2);
     assert_eq!(store.search("example", 5).unwrap().len(), 1);
+    drop(dir);
+}
+
+#[test]
+fn a_sign_out_note_survives_reopening_and_is_per_tracker() {
+    let f = Fixture::new();
+    let one = domain::tracker::TrackerKey::new("one").unwrap();
+    let two = domain::tracker::TrackerKey::new("two").unwrap();
+    assert!(!f.store.signed_out(&one).unwrap(), "no record means no");
+    f.store.set_signed_out(&one, true).unwrap();
+    let path = f.db_path();
+    let Fixture { store, dir } = f;
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert!(store.signed_out(&one).unwrap());
+    assert!(!store.signed_out(&two).unwrap());
+    store.set_signed_out(&one, false).unwrap();
+    assert!(!store.signed_out(&one).unwrap());
     drop(dir);
 }
 
@@ -186,7 +205,7 @@ fn a_database_from_a_newer_version_is_refused() {
             err,
             Error::TooNew {
                 found: 99,
-                supported: 1,
+                supported: 2,
                 ..
             }
         ),

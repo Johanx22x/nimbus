@@ -683,7 +683,9 @@ fn the_mode_is_remembered_per_work(cx: &mut TestAppContext) {
     app.draw();
     app.keys("escape");
     let work = app.work;
-    let stored = app.cx.update(|_, cx| Prefs::settings(cx).reader.mode(work));
+    let stored = app
+        .cx
+        .update(|_, cx| Prefs::settings(cx).reading.mode(work));
     assert_eq!(stored, ReadingMode::Webtoon);
     app.continue_reading();
     let view = app.view().unwrap();

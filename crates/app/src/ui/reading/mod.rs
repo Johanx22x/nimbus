@@ -415,7 +415,7 @@ impl Reading {
         });
         self.end_quietly(cx);
         let row = &open.rows[open.index];
-        let mode = mode_of(Prefs::settings(cx).reader.mode(open.work));
+        let mode = mode_of(Prefs::settings(cx).reading.mode(open.work));
         let book = Book {
             source: Arc::from(open.source),
             chapter: row.chapter.id,
@@ -489,7 +489,7 @@ impl Reading {
         s.mode = mode;
         let work = s.work;
         Prefs::record(cx, |settings| {
-            settings.reader.set_mode(work, stored_mode(mode));
+            settings.reading.set_mode(work, stored_mode(mode));
         });
     }
 

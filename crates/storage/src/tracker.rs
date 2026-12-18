@@ -79,6 +79,44 @@ pub(crate) fn require_work(tx: &Transaction<'_>, work: WorkId) -> Result<()> {
 }
 
 impl Store {
+    /// Whether `tracker` has a sign-out whose token the secret store may
+    /// still hold. No record means no.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn signed_out(&self, tracker: &TrackerKey) -> Result<bool> {
+        let key = tracker.as_str().to_owned();
+        self.read(move |tx| {
+            let flag: Option<i64> = tx
+                .query_row(
+                    "SELECT signed_out FROM tracker_state WHERE tracker = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(flag == Some(1))
+        })
+    }
+
+    /// Notes, or clears, a sign-out of `tracker` whose token the secret
+    /// store may still hold.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn set_signed_out(&self, tracker: &TrackerKey, signed_out: bool) -> Result<()> {
+        let key = tracker.as_str().to_owned();
+        self.write(move |tx| {
+            tx.execute(
+                "INSERT INTO tracker_state (tracker, signed_out) VALUES (?1, ?2)
+                 ON CONFLICT (tracker) DO UPDATE SET signed_out = excluded.signed_out",
+                params![key, i64::from(signed_out)],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Creates or replaces the link between `link.work` and `link.tracker`.
     /// A work has at most one link per tracker.
     ///

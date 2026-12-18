@@ -31,10 +31,15 @@ pub struct Settings {
     pub window: Option<WindowGeometry>,
     /// The library folders.
     pub library: LibrarySettings,
+    /// Reader defaults.
+    pub reader: ReaderSettings,
+    /// The first-run step to show, while the first run is not finished.
+    /// `None` once it is, and for files from before it existed.
+    pub first_run: Option<FirstRunStep>,
     /// Which Home sections show, in which order.
     pub home: HomeSettings,
-    /// What the reader remembers.
-    pub reader: ReaderSettings,
+    /// What the reader remembers per work.
+    pub reading: ReadingMemory,
 }
 
 /// How the reader lays a book out. The settings file names modes by
@@ -73,17 +78,17 @@ impl ReadingMode {
 }
 
 /// The reader's memory: the layout mode last used for each work, by the
-/// work's library id. Works not listed, or listed with a mode this version
+/// work's library id. Saved as `[reading.modes]`. Works not listed, or listed with a mode this version
 /// does not know, open in [`ReadingMode::default`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ReaderSettings {
+pub struct ReadingMemory {
     /// Mode names by work id, both as strings: TOML keys are strings, and
     /// a name from a newer version must not break the file.
     pub modes: std::collections::BTreeMap<String, String>,
 }
 
-impl ReaderSettings {
+impl ReadingMemory {
     /// The mode `work` was last read in.
     #[must_use]
     pub fn mode(&self, work: domain::ids::WorkId) -> ReadingMode {
@@ -205,8 +210,86 @@ impl HomeSettings {
     }
 }
 
-/// The library folders, scanned at start. The settings screen (phase 2)
-/// edits them; relative paths are ignored.
+/// The steps of the first run, in order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirstRunStep {
+    /// What the app is.
+    #[default]
+    Welcome,
+    /// Add library folders.
+    Folders,
+    /// Connect the tracker, or skip it.
+    Tracker,
+    /// Ready.
+    Done,
+}
+
+impl FirstRunStep {
+    /// The step after this one; `None` after the last.
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        match self {
+            Self::Welcome => Some(Self::Folders),
+            Self::Folders => Some(Self::Tracker),
+            Self::Tracker => Some(Self::Done),
+            Self::Done => None,
+        }
+    }
+
+    /// The step before this one; `None` before the first.
+    #[must_use]
+    pub fn previous(self) -> Option<Self> {
+        match self {
+            Self::Welcome => None,
+            Self::Folders => Some(Self::Welcome),
+            Self::Tracker => Some(Self::Folders),
+            Self::Done => Some(Self::Tracker),
+        }
+    }
+}
+
+/// How the reader lays pages out by default. Saved now; the reader view
+/// reads them when it lands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReaderSettings {
+    /// Page layout.
+    pub mode: ReadMode,
+    /// Right to left page order.
+    pub rtl: bool,
+    /// How a page fits the view.
+    pub fit: PageFit,
+}
+
+/// Page layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadMode {
+    /// One page at a time.
+    #[default]
+    Single,
+    /// Two pages side by side.
+    Spread,
+    /// One long vertical strip.
+    Webtoon,
+}
+
+/// How a page fits the view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageFit {
+    /// The whole page is visible.
+    #[default]
+    Page,
+    /// The page fills the width.
+    Width,
+    /// The page fills the height.
+    Height,
+}
+
+/// The library folders, scanned at start. The settings screen and the
+/// first run edit them; relative paths are ignored.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LibrarySettings {
@@ -302,7 +385,8 @@ impl SettingsStore {
         }
     }
 
-    /// Reads the file at `path`. A missing file gives the defaults.
+    /// Reads the file at `path`. A missing file gives the defaults, and
+    /// starts the first run.
     #[must_use]
     pub fn load(path: PathBuf) -> Self {
         let (settings, writable) = match fs::read_to_string(&path) {
@@ -316,7 +400,13 @@ impl SettingsStore {
                     (Settings::default(), false)
                 }
             },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (Settings::default(), true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (
+                Settings {
+                    first_run: Some(FirstRunStep::Welcome),
+                    ..Settings::default()
+                },
+                true,
+            ),
             Err(err) => {
                 tracing::warn!("cannot read {}: {err}", path.display());
                 (Settings::default(), false)
@@ -374,10 +464,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub").join("settings.toml");
         let mut store = SettingsStore::load(path.clone());
-        assert_eq!(store.get(), &Settings::default());
+        assert_eq!(
+            store.get(),
+            &Settings {
+                first_run: Some(FirstRunStep::Welcome),
+                ..Settings::default()
+            }
+        );
         store.update(|s| {
             s.language = Some("es".into());
             s.library.folders = vec![PathBuf::from("/srv/books")];
+            s.reader = ReaderSettings {
+                mode: ReadMode::Webtoon,
+                rtl: true,
+                fit: PageFit::Width,
+            };
             s.window = Some(WindowGeometry {
                 x: 10.0,
                 y: 20.0,
@@ -388,6 +489,49 @@ mod tests {
         });
         store.save().unwrap();
         assert_eq!(SettingsStore::load(path).get(), store.get());
+    }
+
+    #[test]
+    fn only_a_missing_file_starts_the_first_run_and_its_step_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut store = SettingsStore::load(path.clone());
+        assert_eq!(store.get().first_run, Some(FirstRunStep::Welcome));
+        store.update(|s| s.first_run = Some(FirstRunStep::Tracker));
+        store.save().unwrap();
+        assert_eq!(
+            SettingsStore::load(path.clone()).get().first_run,
+            Some(FirstRunStep::Tracker),
+            "a restart resumes at the saved step"
+        );
+        store.update(|s| s.first_run = None);
+        store.save().unwrap();
+        assert_eq!(SettingsStore::load(path.clone()).get().first_run, None);
+
+        // A file from before the first run existed: the app is set up.
+        fs::write(&path, "language = \"en\"\n").unwrap();
+        assert_eq!(SettingsStore::load(path).get().first_run, None);
+        assert_eq!(SettingsStore::memory().get().first_run, None);
+    }
+
+    #[test]
+    fn first_run_steps_go_in_order() {
+        let mut step = FirstRunStep::default();
+        let mut seen = vec![step];
+        while let Some(next) = step.next() {
+            assert_eq!(next.previous(), Some(step));
+            seen.push(next);
+            step = next;
+        }
+        assert_eq!(
+            seen,
+            [
+                FirstRunStep::Welcome,
+                FirstRunStep::Folders,
+                FirstRunStep::Tracker,
+                FirstRunStep::Done
+            ]
+        );
     }
 
     #[test]
@@ -402,6 +546,25 @@ mod tests {
         let store = SettingsStore::load(path);
         assert_eq!(store.get().performance.inactive_frame_interval_ms, Some(5));
         assert_eq!(store.get().language, None);
+    }
+
+    #[test]
+    fn a_stray_tracker_section_parses_and_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "language = \"es\"\n\n[tracker]\nsigned_out = true\n").unwrap();
+        let store = SettingsStore::load(path.clone());
+        assert_eq!(
+            store.get().language.as_deref(),
+            Some("es"),
+            "the rest of the file is read, not replaced by defaults"
+        );
+        store.save().unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("signed_out"),
+            "and not written back: {saved}"
+        );
     }
 
     #[test]
@@ -513,17 +676,17 @@ mod tests {
     fn reading_modes_are_remembered_per_work_through_the_file() {
         use domain::ids::WorkId;
         let (one, two) = (WorkId::from_raw(1), WorkId::from_raw(2));
-        let mut reader = ReaderSettings::default();
+        let mut reader = ReadingMemory::default();
         reader.set_mode(one, ReadingMode::Webtoon);
         reader.set_mode(two, ReadingMode::Spread);
         reader.set_mode(two, ReadingMode::Single);
         let text = toml::to_string(&reader).unwrap();
         assert!(text.contains("1 = \"webtoon\""), "{text}");
-        let back: ReaderSettings = toml::from_str(&text).unwrap();
+        let back: ReadingMemory = toml::from_str(&text).unwrap();
         assert_eq!(back.mode(one), ReadingMode::Webtoon);
         assert_eq!(back.mode(two), ReadingMode::Single);
         assert_eq!(back.modes.len(), 1, "the default is not stored");
-        let unknown: ReaderSettings = toml::from_str("[modes]\n3 = \"sideways\"\n").unwrap();
+        let unknown: ReadingMemory = toml::from_str("[modes]\n3 = \"sideways\"\n").unwrap();
         assert_eq!(unknown.mode(WorkId::from_raw(3)), ReadingMode::Single);
     }
 }
