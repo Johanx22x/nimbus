@@ -141,6 +141,20 @@ impl std::error::Error for LoginError {}
 ///
 /// [`LoginError`] for anything but the exact expected shape.
 pub fn parse_redirect(uri: &str, target: RedirectTarget) -> Result<Redirect, LoginError> {
+    parse_fields(uri, target)?.into_redirect()
+}
+
+/// The fragment's parameters, before they are judged.
+struct Fields {
+    token: Option<Zeroizing<String>>,
+    state: Option<String>,
+    token_type: Option<String>,
+    expires_in: Option<String>,
+    error: Option<String>,
+}
+
+/// Checks the URI's shape and reads the fragment's parameters.
+fn parse_fields(uri: &str, target: RedirectTarget) -> Result<Fields, LoginError> {
     if uri.len() > MAX_URI_LEN {
         return Err(LoginError::TooLong);
     }
@@ -192,31 +206,49 @@ pub fn parse_redirect(uri: &str, target: RedirectTarget) -> Result<Redirect, Log
         }
         *slot = Some(value.into_owned());
     }
-
-    if let Some(code) = error {
-        // Only show a short, printable code.
-        let code: String = code
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .take(64)
-            .collect();
-        return Err(LoginError::Denied(code));
-    }
-    let raw = token.ok_or(LoginError::MissingToken)?;
-    let access_token = AccessToken::parse(&raw).map_err(LoginError::BadToken)?;
-    if let Some(t) = token_type
-        && !t.eq_ignore_ascii_case("bearer")
-    {
-        return Err(LoginError::WrongTokenType);
-    }
-    let expires_in = expires_in
-        .map(|s| s.parse::<u64>().map_err(|_| LoginError::BadExpiresIn))
-        .transpose()?;
-    Ok(Redirect {
-        access_token,
+    Ok(Fields {
+        token,
         state,
+        token_type,
         expires_in,
+        error,
     })
+}
+
+impl Fields {
+    fn into_redirect(self) -> Result<Redirect, LoginError> {
+        let Self {
+            token,
+            state,
+            token_type,
+            expires_in,
+            error,
+        } = self;
+        if let Some(code) = error {
+            // Only show a short, printable code.
+            let code: String = code
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(64)
+                .collect();
+            return Err(LoginError::Denied(code));
+        }
+        let raw = token.ok_or(LoginError::MissingToken)?;
+        let access_token = AccessToken::parse(&raw).map_err(LoginError::BadToken)?;
+        if let Some(t) = token_type
+            && !t.eq_ignore_ascii_case("bearer")
+        {
+            return Err(LoginError::WrongTokenType);
+        }
+        let expires_in = expires_in
+            .map(|s| s.parse::<u64>().map_err(|_| LoginError::BadExpiresIn))
+            .transpose()?;
+        Ok(Redirect {
+            access_token,
+            state,
+            expires_in,
+        })
+    }
 }
 
 /// A login this process started: a random state and a deadline. Single
@@ -298,14 +330,27 @@ impl PendingLogin {
         now: Instant,
     ) -> Result<Redirect, LoginError> {
         self.check_open(now)?;
-        let redirect = parse_redirect(uri, target)?;
-        match &redirect.state {
+        let fields = parse_fields(uri, target)?;
+        // The state is judged before anything the redirect says, so a
+        // forged `#error=...` cannot cancel the real login.
+        match &fields.state {
             Some(s) if constant_time_eq(s.as_bytes(), self.state.as_bytes()) => {}
             Some(_) => return Err(LoginError::StateMismatch),
             None => return Err(LoginError::MissingState),
         }
-        self.used = true;
-        Ok(redirect)
+        match fields.into_redirect() {
+            Ok(r) => {
+                self.used = true;
+                Ok(r)
+            }
+            // A refusal that carries our state is the tracker's answer:
+            // the login is over.
+            Err(e @ LoginError::Denied(_)) => {
+                self.used = true;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Accepts what the user pasted in the login dialog: either the token
@@ -473,6 +518,30 @@ mod tests {
         assert_eq!(
             p.finish(&good, T, now).unwrap_err(),
             LoginError::NoLoginPending
+        );
+        assert!(!p.is_open(now));
+    }
+
+    #[test]
+    fn a_forged_error_cannot_cancel_a_login() {
+        let now = Instant::now();
+        let mut p = PendingLogin::with_state("good", now);
+        for forged in [
+            "teno://auth#error=access_denied",
+            "teno://auth#error=access_denied&state=bad",
+        ] {
+            let e = p.finish(forged, T, now).unwrap_err();
+            assert!(
+                matches!(e, LoginError::MissingState | LoginError::StateMismatch),
+                "{e:?}"
+            );
+            assert!(p.is_open(now));
+        }
+        // The real denial, with our state, ends it.
+        assert_eq!(
+            p.finish("teno://auth#error=access_denied&state=good", T, now)
+                .unwrap_err(),
+            LoginError::Denied("access_denied".into())
         );
         assert!(!p.is_open(now));
     }

@@ -159,11 +159,22 @@ impl SessionStore {
         if self.status == StoreStatus::Persistent {
             return &self.status;
         }
+        if self.backend.is_some() {
+            if let Some(t) = self.memory.clone() {
+                self.save(&t);
+            } else if let Some(b) = &self.backend {
+                match b.load(&self.key) {
+                    Ok(_) => self.status = StoreStatus::Persistent,
+                    Err(why) => self.fall_back(why),
+                }
+            }
+            return &self.status;
+        }
         match Oo7::connect() {
             Ok(b) => {
                 self.backend = Some(b);
                 self.status = StoreStatus::Persistent;
-                if let Some(t) = self.memory.take() {
+                if let Some(t) = self.memory.clone() {
                     self.save(&t);
                 }
             }
@@ -172,18 +183,27 @@ impl SessionStore {
         &self.status
     }
 
+    /// Records a failed store operation. The backend is kept: a dismissed
+    /// unlock prompt or a passing failure must not turn later saves into
+    /// memory-only ones, or the old item would outlive a new login.
     fn fall_back(&mut self, why: Unavailable) {
-        self.backend = None;
         self.status = StoreStatus::MemoryOnly(why);
     }
 
     /// Keeps the token, replacing any earlier one: in the secret store if
     /// it works, else in memory. Returns where it went.
+    ///
+    /// When this returns [`StoreStatus::MemoryOnly`] with a store present,
+    /// an older token may still be stored. The token kept in memory wins
+    /// over it for this session, and replaces it at the next successful
+    /// [`load`](Self::load) or [`retry`](Self::retry); the UI should say
+    /// that the new session was not saved.
     pub fn save(&mut self, token: &AccessToken) -> &StoreStatus {
         if let Some(b) = &self.backend {
             match b.save(&self.key, token.expose()) {
                 Ok(()) => {
                     self.memory = None;
+                    self.status = StoreStatus::Persistent;
                     return &self.status;
                 }
                 Err(why) => self.fall_back(why),
@@ -202,6 +222,14 @@ impl SessionStore {
     /// [`StoreStatus::MemoryOnly`] and the token in memory, if any, is
     /// returned.
     pub fn load(&mut self) -> Result<Option<AccessToken>, StoreError> {
+        // A token saved in memory this session is newer than anything in
+        // the store: write it there if the store works again.
+        if let Some(t) = self.memory.clone() {
+            if self.backend.is_some() {
+                self.save(&t);
+            }
+            return Ok(Some(t));
+        }
         if let Some(b) = &self.backend {
             match b.load(&self.key) {
                 Ok(None) => return Ok(None),
@@ -450,6 +478,48 @@ mod tests {
         );
         assert!(fake.stored().is_empty(), "nothing may reach the store");
         assert_eq!(s.load().unwrap().unwrap().expose(), TOK);
+    }
+
+    #[test]
+    fn a_dismissed_prompt_at_load_does_not_strand_the_old_token() {
+        let fake = Fake::default();
+        let mut s = store(&fake);
+        fake.save(
+            &ItemKey::session("faketracker"),
+            "FICTIONAL-old-account-token",
+        )
+        .unwrap();
+        // The user dismisses the unlock prompt at start.
+        *fake.down.lock().unwrap() = Some(Unavailable::Locked);
+        assert!(s.load().unwrap().is_none());
+        assert_eq!(s.status(), &StoreStatus::MemoryOnly(Unavailable::Locked));
+        // The next login saves through the store again, replacing the old
+        // account's token.
+        *fake.down.lock().unwrap() = None;
+        assert_eq!(s.save(&tok()), &StoreStatus::Persistent);
+        assert_eq!(fake.stored(), vec![TOK.to_owned()]);
+    }
+
+    #[test]
+    fn a_token_kept_in_memory_wins_and_is_written_later() {
+        let fake = Fake::default();
+        let mut s = store(&fake);
+        fake.save(
+            &ItemKey::session("faketracker"),
+            "FICTIONAL-old-account-token",
+        )
+        .unwrap();
+        *fake.down.lock().unwrap() = Some(Unavailable::Locked);
+        assert_eq!(
+            s.save(&tok()),
+            &StoreStatus::MemoryOnly(Unavailable::Locked)
+        );
+        // Still locked: the new token is what load returns, not the old one.
+        assert_eq!(s.load().unwrap().unwrap().expose(), TOK);
+        *fake.down.lock().unwrap() = None;
+        assert_eq!(s.load().unwrap().unwrap().expose(), TOK);
+        assert_eq!(s.status(), &StoreStatus::Persistent);
+        assert_eq!(fake.stored(), vec![TOK.to_owned()]);
     }
 
     #[test]

@@ -82,6 +82,15 @@ impl Limiter {
         }
     }
 
+    /// How long the server's last block still lasts, without taking a
+    /// token. `None` when nothing blocks.
+    #[must_use]
+    pub fn blocked_for(&self, now: Instant) -> Option<Duration> {
+        self.blocked_until
+            .filter(|until| *until > now)
+            .map(|until| until - now)
+    }
+
     /// Feeds back what the server said.
     pub fn observe(&mut self, o: Observed, now: Instant, wall: SystemTime) {
         if let Some(limit) = o.limit.filter(|l| *l > 0) {
@@ -190,6 +199,25 @@ mod tests {
             wall,
         );
         assert_eq!(l.wait_time(t0), DEFAULT_BACKOFF);
+    }
+
+    #[test]
+    fn blocked_for_reports_without_consuming() {
+        let t0 = Instant::now();
+        let mut l = Limiter::new(30, t0);
+        assert_eq!(l.blocked_for(t0), None);
+        l.observe(
+            Observed {
+                too_many: true,
+                retry_after: Some(20),
+                ..Observed::default()
+            },
+            t0,
+            SystemTime::now(),
+        );
+        assert_eq!(l.blocked_for(t0), Some(Duration::from_secs(20)));
+        assert_eq!(l.blocked_for(t0), Some(Duration::from_secs(20)));
+        assert_eq!(l.blocked_for(t0 + Duration::from_secs(20)), None);
     }
 
     #[test]

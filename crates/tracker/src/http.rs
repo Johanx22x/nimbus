@@ -21,6 +21,7 @@ use std::{
 };
 
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::{
     error::Error,
@@ -162,7 +163,8 @@ impl Http {
                 .post(&self.endpoint)
                 .header("Accept", "application/json");
             if let Some(t) = token {
-                req = req.header("Authorization", format!("Bearer {}", t.expose()));
+                let bearer = Zeroizing::new(format!("Bearer {}", t.expose()));
+                req = req.header("Authorization", bearer.as_str());
             }
             let mut resp = req
                 .send_json(body)
@@ -184,7 +186,13 @@ impl Http {
                 .map_err(|e| e.to_string());
             return Ok(Response { status, body });
         }
-        Err(Error::RateLimited { retry_in: None })
+        // Still limited: report the wait the server asked for last.
+        let retry_in = self
+            .limiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .blocked_for(self.clock.now());
+        Err(Error::RateLimited { retry_in })
     }
 }
 
@@ -324,7 +332,12 @@ pub(crate) mod tests {
         ]);
         let http = Http::new(&server.url(), 30, test_settings(FakeClock::new()));
         let e = http.post_json(&json!({}), None).err().unwrap();
-        assert_eq!(e, Error::RateLimited { retry_in: None });
+        assert_eq!(
+            e,
+            Error::RateLimited {
+                retry_in: Some(Duration::from_secs(1))
+            }
+        );
         assert_eq!(server.requests().len(), 3);
     }
 

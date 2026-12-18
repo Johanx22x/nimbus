@@ -94,7 +94,10 @@ impl AccessToken {
         let Some(exp) = self.claims().and_then(|c| c.exp) else {
             return Expiry::Unknown;
         };
-        let at = UNIX_EPOCH + Duration::from_secs(exp);
+        // A huge `exp` would overflow `SystemTime` and panic.
+        let Some(at) = UNIX_EPOCH.checked_add(Duration::from_secs(exp)) else {
+            return Expiry::Unknown;
+        };
         match at.duration_since(now) {
             Err(_) | Ok(Duration::ZERO) => Expiry::Expired { at },
             Ok(left) if left <= RENEW_WARNING => Expiry::EndsSoon { at, left },
@@ -236,5 +239,9 @@ mod tests {
         assert_eq!(t.expiry(exp), Expiry::Expired { at: exp });
         assert_eq!(t.expiry(exp + day), Expiry::Expired { at: exp });
         assert_eq!(jwt(r#"{"sub":"1"}"#).expiry(exp), Expiry::Unknown);
+        // Integers too large for a time are unknown, not a panic.
+        let huge = jwt(&format!(r#"{{"exp":{}}}"#, u64::MAX));
+        assert_eq!(huge.claims().unwrap().exp, Some(u64::MAX));
+        assert_eq!(huge.expiry(exp), Expiry::Unknown);
     }
 }
