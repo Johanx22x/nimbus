@@ -3,16 +3,25 @@
 
 //! The page of a work that is not in the user's lists, such as a search
 //! hit: read-only, from the tracker's catalogue. Banner, cover, title,
-//! format, year, counts, release status, genres and the synopsis (plain
-//! text, as the tracker crate leaves it), with the same back button as
-//! the work page. The header is the work page's ([`work_header`]); under
-//! it, the sections go in a main column, with room for a side panel.
+//! format, season, counts, release status, the other titles and the
+//! synopsis (plain text, as the tracker crate leaves it, cut short until
+//! "Read more"), with the same back button as the work page. The header
+//! is the work page's ([`work_header`]); under it come the tabs, the
+//! side panel and each tab's sections ([`work_details`](super::work_details)).
+//!
+//! The sections are read only after the work's page arrived and only
+//! while the page is shown; each is kept per work in memory, under the
+//! session it was read with, so coming back to a work or a tab draws at
+//! once.
 //!
 //! There is no "Add to list" here yet: the list editor only changes the
 //! lists of works that already have an entry, and adding one is a write
 //! this page should not make without its own review step.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
@@ -25,16 +34,21 @@ use tracker::{
 };
 
 use super::{
-    Back, cover, kind_badge,
+    Back, BadgeOn, Navigate, cover, kind_badge,
     layout::{self, ContentBox, page_row},
-    muted, primary_button,
+    muted, primary_button, status_badge,
+    work_details::{self as details, Load, Main, Part, Sections, Tab},
     work_header::{self, Header},
 };
 use crate::{
     i18n::Translate,
     images::ImageCache,
     scroll::{SmoothScrollHandle, smooth_scroll},
-    services::{Changed, Services, catalog::ReadTag, convert, covers},
+    services::{
+        Changed, Services,
+        catalog::{Catalog, ReadTag},
+        convert, covers,
+    },
     theme::Theme,
 };
 
@@ -54,7 +68,7 @@ pub enum Failure {
 }
 
 impl Failure {
-    fn of(e: &Error) -> Self {
+    pub(super) fn of(e: &Error) -> Self {
         match e {
             Error::AdultHidden => Self::Hidden,
             Error::NotFound => Self::NotFound,
@@ -100,9 +114,33 @@ pub struct RemoteWorkView {
     loaded: Option<ReadTag>,
     load: Option<Task<()>>,
     scroll: SmoothScrollHandle,
+    /// The tab under the header.
+    tab: Tab,
+    /// Whether spoiler tags are shown.
+    spoilers: bool,
+    /// Whether the whole synopsis is shown.
+    synopsis_open: bool,
+    /// Episode or chapter rows drawn.
+    rows: usize,
+    /// Whether the page is on screen: sections are read only then.
+    visible: bool,
+    /// The sections read so far, per work, under [`Self::sections_tag`].
+    sections: HashMap<RemoteKey, Sections>,
+    /// The works in [`Self::sections`], most recently opened last.
+    recent: VecDeque<RemoteKey>,
+    /// The session the kept sections were read under.
+    sections_tag: Option<ReadTag>,
+    /// The section reads under way, for the open work.
+    reads: Vec<Task<()>>,
+    /// Now, for tests; the clock otherwise.
+    now: Option<u64>,
 }
 
+/// Most works whose sections are kept.
+const KEPT_WORKS: usize = 16;
+
 impl EventEmitter<Back> for RemoteWorkView {}
+impl EventEmitter<Navigate> for RemoteWorkView {}
 
 impl RemoteWorkView {
     /// A page with nothing open.
@@ -130,8 +168,282 @@ impl RemoteWorkView {
             loaded: None,
             load: None,
             scroll: SmoothScrollHandle::new(),
+            tab: Tab::Overview,
+            spoilers: false,
+            synopsis_open: false,
+            rows: details::ROWS_STEP,
+            visible: true,
+            sections: HashMap::new(),
+            recent: VecDeque::new(),
+            sections_tag: None,
+            reads: Vec::new(),
+            now: None,
         }
     }
+
+    /// The image cache the page draws with.
+    pub(super) fn images(&self) -> &Entity<ImageCache> {
+        &self.images
+    }
+
+    /// Tells the page whether it is on screen. Hidden, it stops its
+    /// section reads; shown again, it reads what it still lacks.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            self.ensure_sections(cx);
+        } else {
+            self.stop_reads();
+        }
+    }
+
+    /// Drops the section reads under way; they are asked for again next
+    /// time.
+    fn stop_reads(&mut self) {
+        self.reads.clear();
+        for s in self.sections.values_mut() {
+            s.forget_pending();
+        }
+    }
+
+    /// The tab shown.
+    #[must_use]
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// The sections of the open work, as read so far.
+    #[must_use]
+    pub fn sections(&self) -> Option<&Sections> {
+        self.sections.get(self.key.as_ref()?)
+    }
+
+    /// Shows `tab`, reading what it needs.
+    pub fn pick_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.rows = details::ROWS_STEP;
+            self.ensure_sections(cx);
+            cx.notify();
+        }
+    }
+
+    /// Shows or hides the spoiler tags.
+    pub fn toggle_spoilers(&mut self, cx: &mut Context<Self>) {
+        self.spoilers = !self.spoilers;
+        cx.notify();
+    }
+
+    /// Shows the whole synopsis, or cuts it short again.
+    pub fn toggle_synopsis(&mut self, cx: &mut Context<Self>) {
+        self.synopsis_open = !self.synopsis_open;
+        cx.notify();
+    }
+
+    /// Draws more episode or chapter rows.
+    pub fn more_rows(&mut self, cx: &mut Context<Self>) {
+        self.rows = self.rows.saturating_add(details::ROWS_STEP);
+        cx.notify();
+    }
+
+    /// Reads a failed section again.
+    pub fn retry(&mut self, part: Part, cx: &mut Context<Self>) {
+        let Some(s) = self.key.and_then(|k| self.sections.get_mut(&k)) else {
+            return;
+        };
+        match part {
+            Part::Facts => s.facts = Load::Idle,
+            Part::Episodes => s.episodes = Load::Idle,
+            Part::Characters => s.characters.state = Load::Idle,
+            Part::Staff => s.staff.state = Load::Idle,
+        }
+        match part {
+            // A later page that failed: read it again.
+            Part::Characters if !s.characters.items.is_empty() => self.more(part, cx),
+            Part::Staff if !s.staff.items.is_empty() => self.more(part, cx),
+            _ => self.ensure_sections(cx),
+        }
+        cx.notify();
+    }
+
+    /// Reads the next page of the characters or the staff.
+    pub fn more(&mut self, part: Part, cx: &mut Context<Self>) {
+        let Some(key) = self.key else { return };
+        let Some(s) = self.sections.get(&key) else {
+            return;
+        };
+        let list_page = |next: Option<u32>, empty: bool, loading: bool| {
+            (!loading)
+                .then(|| next.or(empty.then_some(1)))
+                .flatten()
+        };
+        let page = match part {
+            Part::Characters => list_page(
+                s.characters.next,
+                s.characters.items.is_empty(),
+                s.characters.state == Load::Loading,
+            ),
+            Part::Staff => list_page(
+                s.staff.next,
+                s.staff.items.is_empty(),
+                s.staff.state == Load::Loading,
+            ),
+            Part::Facts | Part::Episodes => None,
+        };
+        if let Some(page) = page {
+            self.read_credits(key, part, page, cx);
+            cx.notify();
+        }
+    }
+
+    /// Now, in seconds since the Unix epoch.
+    fn now(&self) -> u64 {
+        self.now.unwrap_or_else(details::unix_now)
+    }
+
+    /// Sets the clock the page reads, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_now(&mut self, now: u64) {
+        self.now = Some(now);
+    }
+
+    /// The work's page arrived under `tag`: keeps the sections read
+    /// under it, forgets those of another session, and reads the rest.
+    fn details_ready(&mut self, tag: ReadTag, cx: &mut Context<Self>) {
+        if self.sections_tag != Some(tag) {
+            self.sections.clear();
+            self.recent.clear();
+            self.reads.clear();
+            self.sections_tag = Some(tag);
+        }
+        self.ensure_sections(cx);
+    }
+
+    /// Starts the reads the open work's page lacks for what it shows.
+    fn ensure_sections(&mut self, cx: &mut Context<Self>) {
+        let PageState::Ready(d) = &self.state else {
+            return;
+        };
+        let Some(key) = self.key else { return };
+        if !self.visible || self.sections_tag.is_none() {
+            return;
+        }
+        let anime = d.card.media.kind == RemoteKind::Anime;
+        if !self.sections.contains_key(&key) {
+            if self.recent.len() >= KEPT_WORKS
+                && let Some(old) = self.recent.pop_front()
+            {
+                self.sections.remove(&old);
+            }
+            self.sections.insert(key, Sections::default());
+        }
+        self.recent.retain(|k| *k != key);
+        self.recent.push_back(key);
+        let Some(s) = self.sections.get(&key) else {
+            return;
+        };
+        let facts = s.facts == Load::Idle;
+        let characters = s.characters.state == Load::Idle && s.characters.items.is_empty();
+        let staff = s.staff.state == Load::Idle && s.staff.items.is_empty();
+        let episodes = anime && self.tab == Tab::Episodes && s.episodes == Load::Idle;
+        if facts {
+            self.read_part(
+                key,
+                move |c: &Catalog| c.facts_tagged(key),
+                |s| s.facts = Load::Loading,
+                |s, r| s.facts = r.map_or_else(Load::Failed, |f| Load::Ready(Arc::new(f))),
+                cx,
+            );
+        }
+        if characters {
+            self.read_credits(key, Part::Characters, 1, cx);
+        }
+        if staff {
+            self.read_credits(key, Part::Staff, 1, cx);
+        }
+        if episodes {
+            self.read_part(
+                key,
+                move |c: &Catalog| c.episodes_tagged(key),
+                |s| s.episodes = Load::Loading,
+                |s, r| s.episodes = r.map_or_else(Load::Failed, |e| Load::Ready(Arc::new(e))),
+                cx,
+            );
+        }
+    }
+
+    fn read_credits(&mut self, key: RemoteKey, part: Part, page: u32, cx: &mut Context<Self>) {
+        let at = tracker::PageRequest {
+            page,
+            per_page: details::CREDITS_PER_PAGE,
+        };
+        if part == Part::Staff {
+            self.read_part(
+                key,
+                move |c: &Catalog| c.staff_tagged(key, at),
+                |s| s.staff.state = Load::Loading,
+                |s, r| fill(&mut s.staff, r),
+                cx,
+            );
+        } else {
+            self.read_part(
+                key,
+                move |c: &Catalog| c.characters_tagged(key, at),
+                |s| s.characters.state = Load::Loading,
+                |s, r| fill(&mut s.characters, r),
+                cx,
+            );
+        }
+    }
+
+    /// Runs `read` on the catalogue's runner and hands its answer to
+    /// `apply`, if it was read under the session the kept sections were.
+    fn read_part<T: Send + 'static>(
+        &mut self,
+        key: RemoteKey,
+        read: impl FnOnce(&Catalog) -> (Result<T, Error>, ReadTag) + Send + 'static,
+        mark: impl FnOnce(&mut Sections),
+        apply: impl FnOnce(&mut Sections, Result<T, Failure>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(catalog) = self.services.read(cx).catalog().cloned() else {
+            return;
+        };
+        let Some(s) = self.sections.get_mut(&key) else {
+            return;
+        };
+        mark(s);
+        let (tx, rx) = async_channel::bounded(1);
+        let reader = Arc::clone(&catalog);
+        catalog.run(Box::new(move || {
+            let _ = tx.send_blocking(read(&reader));
+        }));
+        self.reads.push(cx.spawn(async move |this, cx| {
+            let got = rx.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                let result = match got {
+                    Ok((r, tag)) if Some(tag) == this.sections_tag => r.map_err(|e| {
+                        tracing::info!("cannot read a section of the work's page: {e}");
+                        Failure::of(&e)
+                    }),
+                    // Read under another session: not this page's to show.
+                    Ok(_) => Err(Failure::Other),
+                    Err(_) => {
+                        tracing::warn!("a work page section read did not finish");
+                        Err(Failure::Other)
+                    }
+                };
+                if let Some(s) = this.sections.get_mut(&key) {
+                    apply(s, result);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
 
     /// Whether the page was read under another session than the one now.
     fn stale(&self, cx: &gpui::App) -> bool {
@@ -144,9 +456,18 @@ impl RemoteWorkView {
     pub fn open(&mut self, key: RemoteKey, back_label: SharedString, cx: &mut Context<Self>) {
         self.back_label = back_label;
         let loaded = matches!(self.state, PageState::Ready(_) | PageState::Loading);
+        if self.key != Some(key) {
+            self.stop_reads();
+            self.tab = Tab::Overview;
+            self.spoilers = false;
+            self.synopsis_open = false;
+            self.rows = details::ROWS_STEP;
+        }
         if self.key != Some(key) || !loaded || self.stale(cx) {
             self.key = Some(key);
             self.load(cx);
+        } else {
+            self.ensure_sections(cx);
         }
         cx.notify();
     }
@@ -198,6 +519,9 @@ impl RemoteWorkView {
                         PageState::Failed(Failure::of(&e))
                     }
                 };
+                if matches!(this.state, PageState::Ready(_)) {
+                    this.details_ready(tag, cx);
+                }
                 cx.notify();
             });
         }));
@@ -215,10 +539,14 @@ impl RemoteWorkView {
         .into_any_element()
     }
 
-    /// The line under the title: format-free counts, year and status.
+    /// The line under the title: format, counts, season (or year) and
+    /// status.
     fn meta(d: &MediaDetails, cx: &gpui::App) -> SharedString {
         let m = &d.card.media;
         let mut parts: Vec<String> = Vec::new();
+        if let Some(f) = d.card.format {
+            parts.push(cx.t(details::format_label(f)).to_string());
+        }
         let count = |id: &str, n: u32| {
             let mut args = FluentArgs::new();
             args.set("count", n);
@@ -231,7 +559,12 @@ impl RemoteWorkView {
                 parts.extend(m.chapters.map(|n| count("meta-chapters", n)));
             }
         }
-        parts.extend(m.start_year.map(|y| y.to_string()));
+        match (d.card.season, d.card.season_year) {
+            (Some(season), Some(year)) => parts.push(
+                super::discover::season_label(tracker::SeasonYear { season, year }, cx).to_string(),
+            ),
+            _ => parts.extend(m.start_year.map(|y| y.to_string())),
+        }
         if let Some(status) = d.card.status {
             parts.push(cx.t(release_label(status)).to_string());
         }
@@ -255,6 +588,7 @@ impl RemoteWorkView {
             banner,
             cover,
             info,
+            tabs,
         } = top;
         let theme = Theme::get(cx).clone();
         let header = Header::at(cb.width, &theme);
@@ -272,6 +606,7 @@ impl RemoteWorkView {
             .pb(theme.layout.page_bottom)
             .child(page_row(cb, work_header::banner_band(banner, back, cx)))
             .child(page_row(cb, work_header::top(header, cover, info, cx)))
+            .children(tabs.map(|tabs| page_row(cb, tabs)))
             .child(page_row(cb, body));
         div()
             .size_full()
@@ -331,13 +666,48 @@ impl RemoteWorkView {
             .into_any_element()
     }
 
-    /// The header's details: kind and counts, the title, whether it is in
-    /// the lists, and the genres.
-    fn info(d: &MediaDetails, title: String, header: Header, cx: &App) -> AnyElement {
-        let theme = Theme::get(cx);
+    /// The header's details: kind, format, counts and season; the title
+    /// and the other titles; the list status; and the synopsis.
+    fn info(&self, d: &MediaDetails, title: String, header: Header, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let tab = convert::remote_tab(d.card.media.kind);
-        let genres = d.card.genres.clone();
+        let others = other_titles(&d.card.media.title, &title);
+        let status = match &d.list_entry {
+            Some(e) => {
+                let total = match d.card.media.kind {
+                    RemoteKind::Anime => d.card.media.episodes,
+                    RemoteKind::Manga => d.card.media.chapters,
+                };
+                let mut args = FluentArgs::new();
+                args.set("count", e.progress.count);
+                let progress = match total {
+                    Some(total) => {
+                        args.set("total", total);
+                        cx.t_args("remote-work-progress-of", &args)
+                    }
+                    None => cx.t_args("remote-work-progress", &args),
+                };
+                status_badge(e.status, tab, BadgeOn::Surface, cx)
+                    .debug_selector(|| "remote-work-status".into())
+                    .child(format!("· {progress}"))
+                    .into_any_element()
+            }
+            None => div()
+                .debug_selector(|| "remote-work-not-listed".into())
+                .h(px(24.0))
+                .px(theme.spacing.sm)
+                .flex()
+                .items_center()
+                .rounded(theme.radii.pill)
+                .border_1()
+                .border_color(c.border_strong)
+                .text_size(theme.text.small)
+                .font_weight(theme.weights.bold)
+                .text_color(c.text_sub)
+                .child(cx.t("remote-work-not-in-lists"))
+                .into_any_element(),
+        };
         div()
             .flex()
             .flex_col()
@@ -351,70 +721,72 @@ impl RemoteWorkView {
                 work_header::title(title.into(), header.title, cx)
                     .debug_selector(|| "remote-work-title".into()),
             )
-            .child(
-                div().flex().child(
+            .when(!others.is_empty(), |el| {
+                el.child(
                     div()
-                        .debug_selector(|| "remote-work-not-listed".into())
-                        .h(px(24.0))
-                        .px(theme.spacing.sm)
-                        .flex()
-                        .items_center()
-                        .rounded(theme.radii.pill)
-                        .border_1()
-                        .border_color(c.border_strong)
-                        .text_size(theme.text.small)
-                        .font_weight(theme.weights.bold)
-                        .text_color(c.text_sub)
-                        .child(cx.t("remote-work-not-in-lists")),
-                ),
-            )
-            .when(!genres.is_empty(), |el| {
-                el.child(div().flex().flex_wrap().gap(theme.spacing.sm).children(
-                    genres.into_iter().map(|g| {
-                        div()
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
-                            .rounded(theme.radii.chip)
-                            .bg(c.surface_raised)
-                            .text_size(theme.text.small)
-                            .child(g)
-                    }),
-                ))
+                        .debug_selector(|| "remote-work-other-titles".into())
+                        .text_size(theme.text.caption)
+                        .text_color(c.text_muted)
+                        .child(others),
+                )
             })
+            .child(div().flex().child(status))
+            .children(self.synopsis(d, cx))
             .into_any_element()
     }
 
-    /// The synopsis section, when the tracker has one.
-    fn synopsis(d: &MediaDetails, cx: &App) -> Option<AnyElement> {
-        let theme = Theme::get(cx);
+    /// The synopsis, when the tracker has one: three lines until "Read
+    /// more".
+    fn synopsis(&self, d: &MediaDetails, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::get(cx).clone();
         let text = d.synopsis.clone()?;
+        let long = text.chars().count() > SYNOPSIS_SHORT;
+        let open = self.synopsis_open;
+        let toggle = long.then(|| {
+            let c = theme.colors;
+            let label = cx.t(if open {
+                "remote-work-read-less"
+            } else {
+                "remote-work-read-more"
+            });
+            let el = div()
+                .id("remote-work-read-more")
+                .debug_selector(|| "remote-work-read-more".into())
+                .flex_none()
+                .text_size(theme.text.caption)
+                .font_weight(theme.weights.semibold)
+                .text_color(c.accent_hover)
+                .cursor_pointer()
+                .hover(move |s| s.text_color(c.text))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_synopsis(cx)));
+            super::focusable(el, &theme).child(label)
+        });
         Some(
             div()
                 .debug_selector(|| "remote-work-synopsis".into())
+                .mt(px(6.0))
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
-                .child(work_header::section_heading(
-                    cx.t("remote-work-synopsis"),
-                    cx,
-                ))
+                .items_start()
+                .gap(px(4.0))
                 .child(
                     div()
                         .debug_selector(|| "remote-work-synopsis-text".into())
+                        .w_full()
                         .max_w(px(SYNOPSIS_MAX))
                         .text_size(theme.text.body)
                         .line_height(gpui::relative(theme.line.base))
                         .text_color(theme.colors.text_sub)
+                        .when(long && !open, |d| d.line_clamp(SYNOPSIS_LINES).text_ellipsis())
                         .child(text),
                 )
+                .children(toggle)
                 .into_any_element(),
         )
     }
 
     /// The page for `d` in `cb`.
-    fn ready(&self, cb: ContentBox, d: &MediaDetails, cx: &mut Context<Self>) -> AnyElement {
+    fn ready(&mut self, cb: ContentBox, d: &MediaDetails, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let header = Header::at(cb.width, &theme);
         let title = d.card.media.title.preferred().unwrap_or("?").to_owned();
@@ -428,22 +800,38 @@ impl RemoteWorkView {
             theme.radii.md,
             cx,
         );
-        let info = Self::info(d, title, header, cx);
-        // Each section is its own function; more join them here.
-        let main: Vec<AnyElement> = [Self::synopsis(d, cx)].into_iter().flatten().collect();
+        let info = self.info(d, title, header, cx);
+        let tabs = details::tabs(self.tab, d.card.media.kind, cx);
+        let sections = self
+            .key
+            .and_then(|k| self.sections.get(&k).cloned())
+            .unwrap_or_default();
+        let m = Main {
+            details: d,
+            sections: &sections,
+            width: details::main_width(cb.width, &theme),
+            now: self.now(),
+            rows: self.rows,
+        };
+        let main: Vec<AnyElement> = match self.tab {
+            Tab::Overview => details::overview(&m, cx),
+            Tab::Episodes => vec![details::episodes_tab(&m, cx)],
+            tab @ (Tab::Characters | Tab::Staff) => vec![details::credits_tab(&m, tab, cx)],
+        };
+        let side = details::side_panel(d, &sections, self.spoilers, cx);
         self.frame(
             cb,
             Top {
                 banner,
                 cover: cover_art,
                 info,
+                tabs: Some(tabs),
             },
             main,
-            None,
+            Some(side),
             cx,
         )
     }
-
     /// The page laid out in `area`, the width the screen really has.
     fn page(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
@@ -463,6 +851,7 @@ impl RemoteWorkView {
                         banner: div().into_any_element(),
                         cover,
                         info,
+                        tabs: None,
                     },
                     Vec::new(),
                     None,
@@ -482,6 +871,7 @@ impl RemoteWorkView {
                         banner: div().into_any_element(),
                         cover,
                         info,
+                        tabs: None,
                     },
                     Vec::new(),
                     None,
@@ -497,16 +887,52 @@ struct Top {
     banner: AnyElement,
     cover: AnyElement,
     info: AnyElement,
+    /// The tabs row, once the work is shown.
+    tabs: Option<AnyElement>,
 }
 
 /// The side panel's width, when the page has one beside its sections.
-const SIDE_PANEL: f32 = 260.0;
+pub(super) const SIDE_PANEL: f32 = 260.0;
 
 /// The narrowest page box that keeps the side panel beside the sections.
-const SIDE_BESIDE_FROM: f32 = 900.0;
+pub(super) const SIDE_BESIDE_FROM: f32 = 900.0;
 
 /// Widest a synopsis runs (`max-width: 680px`).
 const SYNOPSIS_MAX: f32 = 680.0;
+
+/// Lines of the synopsis shown until "Read more".
+const SYNOPSIS_LINES: usize = 3;
+
+/// A synopsis longer than this many characters is cut short at first.
+const SYNOPSIS_SHORT: usize = 240;
+
+/// The titles that are not `shown`, native first: "凧の季節 · Tako no
+/// Kisetsu".
+fn other_titles(t: &tracker::Title, shown: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for s in [t.native.as_deref(), t.romaji.as_deref(), t.english.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if s != shown && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out.join(" · ")
+}
+
+/// Adds a page of credits to `list`, or notes why it failed.
+fn fill<T>(list: &mut details::Paged<T>, r: Result<tracker::Credits<T>, Failure>) {
+    match r {
+        Ok(c) => {
+            list.items.extend(c.page.items);
+            list.total = c.total.or(list.total);
+            list.next = c.page.has_next.then(|| c.page.page.saturating_add(1));
+            list.state = Load::Ready(());
+        }
+        Err(f) => list.state = Load::Failed(f),
+    }
+}
 
 /// The page's body in a page box `width` wide: `main`'s sections in a
 /// column, and `side`, when there is one, as a panel on their left, as
@@ -546,7 +972,7 @@ fn body(width: Pixels, main: Vec<AnyElement>, side: Option<AnyElement>, cx: &App
 /// The banner of a work's page, filling its parent: the tracker's banner,
 /// else its cover as a blurred backdrop when there is no banner or it
 /// does not load, else generated art. See [`cover::banner_wash`].
-fn banner_art<V: 'static>(
+pub(super) fn banner_art<V: 'static>(
     title: &str,
     d: &MediaDetails,
     images: &Entity<ImageCache>,
@@ -565,7 +991,7 @@ fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {
 }
 
 /// The label of a release status.
-fn release_label(status: ReleaseStatus) -> &'static str {
+pub(super) fn release_label(status: ReleaseStatus) -> &'static str {
     match status {
         ReleaseStatus::Finished => "release-finished",
         ReleaseStatus::Releasing => "release-releasing",
@@ -791,6 +1217,7 @@ mod tests {
                 panic!("not shown");
             };
             d.synopsis = Some("A long synopsis. ".repeat(600));
+            v.synopsis_open = true;
             cx.notify();
         });
         let scroll = view.read_with(cx, |v, _| v.scroll.clone());

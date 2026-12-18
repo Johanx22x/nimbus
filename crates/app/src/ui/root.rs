@@ -110,6 +110,7 @@ impl AppRoot {
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
+        Self::follow_navigation(&remote_work, cx);
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
         let activity = cx.new(|cx| ActivityIndicator::new(services.clone(), images.clone(), cx));
         Self::follow_navigation(&activity, cx);
@@ -411,8 +412,9 @@ impl AppRoot {
         }
     }
 
-    /// Tells Home, the Schedule and Discover whether they are seen: on
-    /// top, with neither the first run nor the full reader over them.
+    /// Tells Home, the Schedule, Discover and the tracker's work page
+    /// whether they are seen: on top, with neither the first run nor the
+    /// full reader over them.
     fn sync_seen(&mut self, cx: &mut Context<Self>) {
         let uncovered = Prefs::settings(cx).first_run.is_none() && !self.reader_full(cx);
         let home = self.history.current() == Route::Home && uncovered;
@@ -423,6 +425,12 @@ impl AppRoot {
         let discover = self.history.current() == Route::Discover && uncovered;
         self.discover
             .update(cx, |d, cx| d.set_visible(discover, cx));
+        let remote = match self.history.current() {
+            Route::Work(key) => self.remote_only(key, cx).is_some(),
+            _ => false,
+        } && uncovered;
+        self.remote_work
+            .update(cx, |w, cx| w.set_visible(remote, cx));
     }
 
     /// Tells the screen now on top what it shows.

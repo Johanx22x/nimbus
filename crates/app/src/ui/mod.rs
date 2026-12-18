@@ -26,6 +26,7 @@ pub mod select;
 pub mod settings;
 pub mod sidebar;
 pub mod work;
+pub mod work_details;
 pub mod work_header;
 
 use gpui::{
