@@ -1364,3 +1364,38 @@ fn a_page_that_still_names_an_aired_episode_is_read_again_a_few_times(cx: &mut T
     step(&mut rig, 6 * 3600);
     assert_eq!(fake.count("details"), 6);
 }
+
+#[gpui::test]
+fn a_section_kept_for_another_session_is_not_drawn_on_this_page(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    // The account's episodes, kept by the last run.
+    let k = key(MediaKind::Anime, 1);
+    kept_catalog(&fake, dir.path(), inline_runner(), &clock)
+        .episodes_tagged(k)
+        .0
+        .unwrap();
+    // This run opens the page signed out.
+    let shared = SharedSession::default();
+    let disk = crate::services::catalog_cache::DiskCache::new(
+        storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+    );
+    let at_now = Arc::clone(&clock);
+    let (jobs, runner) = held();
+    let c = Arc::new(
+        Catalog::new(fake.clone(), shared.clone(), runner, Arc::new(|| {}))
+            .keeping_in(disk)
+            .with_clock(Arc::new(move || *at_now.lock().unwrap())),
+    );
+    let mut rig = rig_over(cx, c, None, (1600.0, 3200.0), k);
+    while run_held(&jobs, &mut rig) > 0 {}
+    // The account signs in; before the page reads itself again, its
+    // episodes are asked for.
+    shared.set(Some(session(None)));
+    rig.click("work-tab-episodes");
+    assert!(
+        !matches!(rig.sections().episodes, Load::Ready(_)),
+        "the account's kept episodes are not this page's"
+    );
+}
