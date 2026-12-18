@@ -1,0 +1,584 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Airing times from the tracker, cached in memory.
+//!
+//! [`Catalog::airing_view`] answers at once from the cache, so screens may
+//! call it on the UI thread on every rebuild. When the cache has nothing
+//! fresh for a request, the same call starts one background fetch for it
+//! (never two for the same request), and the catalogue's notify callback
+//! fires when that fetch ends; [`super::Services`] turns it into
+//! [`super::Changed::Upstream`], and the screen asks again.
+//!
+//! - Data stays fresh for [`CacheTimes::fresh_for`]; after that it is
+//!   still served, marked [`AiringState::Refreshing`], while a new fetch
+//!   runs.
+//! - A failed fetch is not tried again for [`CacheTimes::retry_after`];
+//!   an adapter without an airing schedule is never asked again.
+//! - A fetch reads a little more than asked (from the start of the hour
+//!   to a day past the end), so a window that moves on with the clock is
+//!   still covered on the next rebuild.
+//! - A request for some works is covered by a fetch for more of them.
+//!
+//! Home reads it through [`AiringSource`] ([`CatalogAiring`]); the
+//! Schedule reads [`super::Services::airing`].
+
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use tracker::{AiringEpisode, AiringScope, Error, MediaCard, MediaKind, RemoteId, TimeRange};
+
+use super::{
+    catalog::{Catalog, Update, lock},
+    home::{Airing, AiringSource},
+};
+use tracker::sync::WorkKey as RemoteKey;
+
+/// Whose episodes a schedule shows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ScheduleScope {
+    /// Only these works (the anime among them; manga never air). An empty
+    /// list shows nothing and asks the tracker nothing.
+    Works(Vec<RemoteKey>),
+    /// Everything that airs, the user's lists or not: the Schedule's
+    /// "Everything".
+    Everything,
+}
+
+/// A span of time: from `from` included to `until` excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TimeWindow {
+    /// First moment included.
+    pub from: SystemTime,
+    /// First moment after the window.
+    pub until: SystemTime,
+}
+
+/// One episode on a schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledEpisode {
+    /// The work, its episode number and when it airs.
+    pub airing: Airing,
+    /// What the work's card shows (titles, cover, format, counts): what
+    /// a work outside the user's lists is drawn from. `None` when the
+    /// tracker sent no work with the episode.
+    pub card: Option<Arc<MediaCard>>,
+}
+
+/// How far the answer can be trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiringState {
+    /// Fresh data.
+    Ready,
+    /// Nothing yet: the first fetch runs. Show a loading state.
+    Loading,
+    /// Older data, while a new fetch runs.
+    Refreshing,
+    /// The last fetch failed, with why, in words for the log. The
+    /// episodes are what an earlier fetch found, if any. Tried again
+    /// after [`CacheTimes::retry_after`].
+    Failed(String),
+    /// No tracker, or one without an airing schedule.
+    Unavailable,
+}
+
+/// The answer to [`Catalog::airing_view`] and
+/// [`super::Services::airing`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiringView {
+    /// The episodes airing in the window, earliest first.
+    pub episodes: Vec<ScheduledEpisode>,
+    /// Whether they are complete and current.
+    pub state: AiringState,
+}
+
+impl AiringView {
+    /// Nothing, because nothing can be asked.
+    #[must_use]
+    pub fn unavailable() -> Self {
+        Self {
+            episodes: Vec::new(),
+            state: AiringState::Unavailable,
+        }
+    }
+}
+
+/// How long the cache keeps and waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheTimes {
+    /// How long fetched data counts as fresh.
+    pub fresh_for: Duration,
+    /// How long after a failure the same request is tried again.
+    pub retry_after: Duration,
+}
+
+impl Default for CacheTimes {
+    fn default() -> Self {
+        Self {
+            fresh_for: Duration::from_hours(1),
+            retry_after: Duration::from_mins(2),
+        }
+    }
+}
+
+/// Slots the cache keeps at most; the oldest go first.
+const MAX_SLOTS: usize = 8;
+
+/// Whose episodes a fetch was for, as the cache compares them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Key {
+    All,
+    Media(BTreeSet<RemoteId>),
+}
+
+impl Key {
+    fn of(scope: &ScheduleScope) -> Self {
+        match scope {
+            ScheduleScope::Everything => Self::All,
+            ScheduleScope::Works(works) => Self::Media(
+                works
+                    .iter()
+                    .filter(|w| w.kind == MediaKind::Anime)
+                    .map(|w| w.id)
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Whether a fetch for `self` holds everything a request for `other`
+    /// needs.
+    fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::All, Self::All) => true,
+            (Self::Media(have), Self::Media(want)) => want.is_subset(have),
+            _ => false,
+        }
+    }
+
+    fn scope(&self) -> AiringScope {
+        match self {
+            Self::All => AiringScope::All,
+            Self::Media(ids) => AiringScope::Media(ids.iter().copied().collect()),
+        }
+    }
+}
+
+fn covers(have: TimeRange, want: TimeRange) -> bool {
+    have.start <= want.start && have.end >= want.end
+}
+
+/// What one fetch found.
+enum Found {
+    Episodes(Arc<Vec<AiringEpisode>>),
+    Failed(String),
+    /// The adapter has no airing schedule: never asked again.
+    Unsupported,
+}
+
+struct Slot {
+    key: Key,
+    range: TimeRange,
+    at: Instant,
+    found: Found,
+}
+
+/// The cache. Lives in the [`Catalog`].
+pub struct AiringCache {
+    times: CacheTimes,
+    slots: Vec<Slot>,
+    pending: Vec<(Key, TimeRange)>,
+}
+
+impl AiringCache {
+    pub(super) fn new(times: CacheTimes) -> Self {
+        Self {
+            times,
+            slots: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    fn store(&mut self, key: Key, range: TimeRange, found: Found) {
+        self.pending.retain(|(k, r)| !(*k == key && *r == range));
+        // New data for the same request replaces what it had; a failure
+        // replaces only an older failure, so the data stays on show.
+        let data = matches!(found, Found::Episodes(_));
+        self.slots.retain(|s| {
+            !(s.key == key && s.range == range && (data || matches!(s.found, Found::Failed(_))))
+        });
+        self.slots.push(Slot {
+            key,
+            range,
+            at: Instant::now(),
+            found,
+        });
+        if self.slots.len() > MAX_SLOTS {
+            self.slots.remove(0);
+        }
+    }
+}
+
+fn secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The window in whole seconds, rounding the end up.
+fn range_of(window: TimeWindow) -> TimeRange {
+    let end = window
+        .until
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() + u64::from(d.subsec_nanos() > 0));
+    TimeRange {
+        start: secs(window.from),
+        end,
+    }
+}
+
+/// What a fetch for `want` reads: from the start of its hour to a day
+/// past the end of its last day (UTC).
+fn padded(want: TimeRange) -> TimeRange {
+    const HOUR: u64 = 3600;
+    const DAY: u64 = 86_400;
+    TimeRange {
+        start: want.start - want.start % HOUR,
+        end: want
+            .end
+            .div_ceil(DAY)
+            .saturating_mul(DAY)
+            .saturating_add(DAY),
+    }
+}
+
+fn scheduled(e: &AiringEpisode) -> ScheduledEpisode {
+    let kind = e.card.as_ref().map_or(MediaKind::Anime, |c| c.media.kind);
+    ScheduledEpisode {
+        airing: Airing {
+            work: RemoteKey {
+                kind,
+                id: e.media_id,
+            },
+            episode: e.episode,
+            at: UNIX_EPOCH + Duration::from_secs(e.airing_at),
+        },
+        card: e.card.clone().map(Arc::new),
+    }
+}
+
+fn pick(episodes: &[AiringEpisode], key: &Key, want: TimeRange) -> Vec<ScheduledEpisode> {
+    let mut out: Vec<ScheduledEpisode> = episodes
+        .iter()
+        .filter(|e| e.airing_at >= want.start && e.airing_at < want.end)
+        .filter(|e| match key {
+            Key::All => true,
+            Key::Media(ids) => ids.contains(&e.media_id),
+        })
+        .map(scheduled)
+        .collect();
+    out.sort_by_key(|e| (e.airing.at, e.airing.work.id));
+    out
+}
+
+impl Catalog {
+    /// The episodes of `scope` airing in `window`, from the cache, and a
+    /// background fetch started if the cache has nothing fresh for it.
+    /// Never blocks on the network: call it from the UI thread as often
+    /// as needed.
+    pub fn airing_view(self: &Arc<Self>, scope: &ScheduleScope, window: TimeWindow) -> AiringView {
+        let key = Key::of(scope);
+        let want = range_of(window);
+        if matches!(&key, Key::Media(ids) if ids.is_empty()) || want.start >= want.end {
+            return AiringView {
+                episodes: Vec::new(),
+                state: AiringState::Ready,
+            };
+        }
+        let mut cache = lock(&self.airing);
+        let times = cache.times;
+        let now = Instant::now();
+        let covering = |s: &&Slot| s.key.covers(&key) && covers(s.range, want);
+        // The newest data that covers the request, and the newest failure.
+        let data = cache
+            .slots
+            .iter()
+            .filter(covering)
+            .filter_map(|s| match &s.found {
+                Found::Episodes(e) => Some((s.at, e.clone())),
+                _ => None,
+            })
+            .max_by_key(|(at, _)| *at);
+        if cache
+            .slots
+            .iter()
+            .any(|s| matches!(s.found, Found::Unsupported))
+        {
+            return AiringView::unavailable();
+        }
+        let failure = cache
+            .slots
+            .iter()
+            .filter(covering)
+            .filter_map(|s| match &s.found {
+                Found::Failed(why) => Some((s.at, why.clone())),
+                _ => None,
+            })
+            .max_by_key(|(at, _)| *at)
+            .filter(|(at, _)| data.as_ref().is_none_or(|(d, _)| at > d));
+        let fresh = data
+            .as_ref()
+            .is_some_and(|(at, _)| now.duration_since(*at) < times.fresh_for);
+        let waiting = failure
+            .as_ref()
+            .is_some_and(|(at, _)| now.duration_since(*at) < times.retry_after);
+        let pending = cache
+            .pending
+            .iter()
+            .any(|(k, r)| k.covers(&key) && covers(*r, want));
+        let mut fetching = pending;
+        if !fresh && !waiting && !pending {
+            let range = padded(want);
+            cache.pending.push((key.clone(), range));
+            fetching = true;
+            drop(cache);
+            let this = Arc::clone(self);
+            let fetch_key = key.clone();
+            (self.runner)(Box::new(move || this.fetch_airing(fetch_key, range)));
+        } else {
+            drop(cache);
+        }
+        let episodes = data
+            .as_ref()
+            .map_or_else(Vec::new, |(_, e)| pick(e, &key, want));
+        let state = match (&data, fresh, &failure, fetching) {
+            (Some(_), true, _, _) => AiringState::Ready,
+            (_, _, Some((_, why)), false) => AiringState::Failed(why.clone()),
+            // Stale, refreshing now or as soon as it may: still the best
+            // there is.
+            (Some(_), false, _, _) => AiringState::Refreshing,
+            (None, _, _, _) => AiringState::Loading,
+        };
+        AiringView { episodes, state }
+    }
+
+    /// One fetch, run on the runner.
+    fn fetch_airing(&self, key: Key, range: TimeRange) {
+        let found = match self.airing_episodes(&key.scope(), range) {
+            Ok(episodes) => Found::Episodes(Arc::new(episodes)),
+            Err(Error::Unsupported(_)) => Found::Unsupported,
+            Err(e) => {
+                tracing::info!("cannot read the airing schedule: {e}");
+                Found::Failed(e.to_string())
+            }
+        };
+        let covers = match &found {
+            Found::Episodes(e) => Self::covers_of(e),
+            _ => Vec::new(),
+        };
+        lock(&self.airing).store(key, range, found);
+        (self.notify)(Update { covers });
+    }
+}
+
+/// Home's [`AiringSource`] over the catalogue's cache.
+pub struct CatalogAiring(pub Arc<Catalog>);
+
+impl AiringSource for CatalogAiring {
+    fn airings(&self, works: &[RemoteKey], from: SystemTime, until: SystemTime) -> Vec<Airing> {
+        self.0
+            .airing_view(
+                &ScheduleScope::Works(works.to_vec()),
+                TimeWindow { from, until },
+            )
+            .episodes
+            .into_iter()
+            .map(|e| e.airing)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::services::{
+        catalog::{Job, Runner, inline_runner},
+        fake_catalog::{self, CatalogFake},
+        session::SharedSession,
+    };
+
+    const T0: u64 = 1_900_000_000;
+
+    fn at(s: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(s)
+    }
+
+    fn window(from: u64, until: u64) -> TimeWindow {
+        TimeWindow {
+            from: at(from),
+            until: at(until),
+        }
+    }
+
+    fn catalog(fake: &Arc<CatalogFake>, runner: Runner, times: CacheTimes) -> Arc<Catalog> {
+        Arc::new(Catalog::with_times(
+            fake.clone(),
+            SharedSession::default(),
+            runner,
+            Arc::new(|_| {}),
+            times,
+        ))
+    }
+
+    fn fixture() -> (Arc<CatalogFake>, RemoteKey, RemoteKey) {
+        let fake = fake_catalog::shared();
+        let mine = fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
+        let other = fake.put_work(MediaKind::Anime, 2, "Quiet Station", false);
+        fake.put_work(MediaKind::Anime, 3, "Hidden Garden", true);
+        fake.put_airing(1, 4, T0 + 100);
+        fake.put_airing(2, 9, T0 + 200);
+        fake.put_airing(3, 1, T0 + 300);
+        fake.put_airing(1, 5, T0 + 7 * 86_400 + 100);
+        (fake, mine, other)
+    }
+
+    #[test]
+    fn the_cache_answers_again_without_asking_the_tracker() {
+        let (fake, mine, _) = fixture();
+        let c = catalog(&fake, inline_runner(), CacheTimes::default());
+        let scope = ScheduleScope::Works(vec![mine]);
+        let first = c.airing_view(&scope, window(T0, T0 + 86_400));
+        // Inline, the fetch ran during the call, after the lookup.
+        assert_eq!(first.state, AiringState::Loading);
+        assert_eq!(fake.count("airing"), 1);
+        // Home rebuilds with a later `now`: still covered.
+        for shift in [0, 30, 90] {
+            let v = c.airing_view(&scope, window(T0 + shift, T0 + 86_400));
+            assert_eq!(v.state, AiringState::Ready);
+            assert_eq!(v.episodes.len(), 1);
+            assert_eq!(v.episodes[0].airing.episode, 4);
+        }
+        // Fewer works than were fetched: covered too.
+        let none = c.airing_view(&ScheduleScope::Works(vec![]), window(T0, T0 + 10));
+        assert_eq!(none.state, AiringState::Ready);
+        assert_eq!(fake.count("airing"), 1, "one fetch for all of them");
+    }
+
+    #[test]
+    fn everything_includes_works_outside_the_lists_but_not_adult_ones() {
+        let (fake, _, other) = fixture();
+        let c = catalog(&fake, inline_runner(), CacheTimes::default());
+        c.airing_view(&ScheduleScope::Everything, window(T0, T0 + 86_400));
+        let v = c.airing_view(&ScheduleScope::Everything, window(T0, T0 + 86_400));
+        let works: Vec<_> = v.episodes.iter().map(|e| e.airing.work).collect();
+        assert_eq!(works.len(), 2, "the adult work is left out by default");
+        assert!(works.contains(&other));
+        assert!(v.episodes.iter().all(|e| e.card.is_some()));
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|c| c.adult == tracker::AdultContent::Exclude)
+        );
+    }
+
+    #[test]
+    fn one_fetch_runs_per_request_and_the_view_says_loading_meanwhile() {
+        let (fake, mine, _) = fixture();
+        let queue: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let q = queue.clone();
+        let runner: Runner = Arc::new(move |job| lock(&q).push(job));
+        let c = catalog(&fake, runner, CacheTimes::default());
+        let scope = ScheduleScope::Works(vec![mine]);
+        for _ in 0..3 {
+            let v = c.airing_view(&scope, window(T0, T0 + 86_400));
+            assert_eq!(v.state, AiringState::Loading);
+            assert_eq!(v.episodes, []);
+        }
+        let jobs = std::mem::take(&mut *lock(&queue));
+        assert_eq!(jobs.len(), 1);
+        for job in jobs {
+            job();
+        }
+        let v = c.airing_view(&scope, window(T0, T0 + 86_400));
+        assert_eq!(v.state, AiringState::Ready);
+        assert_eq!(v.episodes.len(), 1);
+    }
+
+    #[test]
+    fn stale_data_is_served_while_it_refreshes_and_failures_wait() {
+        let (fake, mine, _) = fixture();
+        let times = CacheTimes {
+            fresh_for: Duration::ZERO,
+            retry_after: Duration::from_hours(1),
+        };
+        let c = catalog(&fake, inline_runner(), times);
+        let scope = ScheduleScope::Works(vec![mine]);
+        c.airing_view(&scope, window(T0, T0 + 86_400));
+        fake.fail_next(Error::Transport("offline".into()));
+        let v = c.airing_view(&scope, window(T0, T0 + 86_400));
+        assert_eq!(v.state, AiringState::Refreshing, "stale, refetched");
+        assert_eq!(v.episodes.len(), 1, "the old data still shows");
+        assert_eq!(fake.count("airing"), 2);
+        // The refetch failed: no new try until `retry_after`.
+        let v = c.airing_view(&scope, window(T0, T0 + 86_400));
+        assert!(matches!(v.state, AiringState::Failed(_)), "{:?}", v.state);
+        assert_eq!(v.episodes.len(), 1);
+        assert_eq!(fake.count("airing"), 2);
+    }
+
+    #[test]
+    fn an_adapter_without_a_schedule_is_asked_once() {
+        let (fake, mine, _) = fixture();
+        fake.fail_next(Error::Unsupported("the airing schedule"));
+        let c = catalog(&fake, inline_runner(), CacheTimes::default());
+        let scope = ScheduleScope::Works(vec![mine]);
+        c.airing_view(&scope, window(T0, T0 + 86_400));
+        let v = c.airing_view(&scope, window(T0, T0 + 86_400));
+        assert_eq!(v, AiringView::unavailable());
+        assert_eq!(fake.count("airing"), 1);
+    }
+
+    #[test]
+    fn many_pages_are_read_and_merged() {
+        let fake = fake_catalog::shared();
+        fake.put_work(MediaKind::Anime, 1, "Long Run", false);
+        for ep in 0..120 {
+            fake.put_airing(1, ep + 1, T0 + u64::from(ep) * 60);
+        }
+        let c = catalog(&fake, inline_runner(), CacheTimes::default());
+        c.airing_view(&ScheduleScope::Everything, window(T0, T0 + 86_400));
+        let v = c.airing_view(&ScheduleScope::Everything, window(T0, T0 + 86_400));
+        assert_eq!(v.episodes.len(), 120);
+        assert_eq!(fake.count("airing"), 3);
+        assert!(
+            v.episodes
+                .windows(2)
+                .all(|w| w[0].airing.at <= w[1].airing.at)
+        );
+    }
+
+    #[test]
+    fn home_reads_the_same_cache_through_its_source() {
+        let (fake, mine, _) = fixture();
+        let c = catalog(&fake, inline_runner(), CacheTimes::default());
+        let source = CatalogAiring(c);
+        source.airings(&[mine], at(T0), at(T0 + 86_400));
+        let got = source.airings(&[mine], at(T0), at(T0 + 86_400));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].work, mine);
+        assert_eq!(fake.count("airing"), 1);
+    }
+
+    #[test]
+    fn the_padding_covers_the_hour_before_and_a_day_after() {
+        let p = padded(TimeRange {
+            start: T0 + 10,
+            end: T0 + 20,
+        });
+        assert!(p.start <= T0 + 10 && p.start.is_multiple_of(3600));
+        assert!(p.end >= T0 + 20 + 86_400);
+        assert_eq!(p.end % 86_400, 0);
+    }
+}

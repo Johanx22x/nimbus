@@ -7,7 +7,10 @@
 //! app that is [`Keyring`], the tracker crate's secret store (ADR 0006),
 //! which never reads or writes a file. Tests hand in a token directly.
 
-use std::time::SystemTime;
+use std::{
+    sync::{Arc, PoisonError, RwLock},
+    time::SystemTime,
+};
 
 use tracker::{
     AccessToken, Tracker, Viewer,
@@ -147,5 +150,29 @@ impl TokenSource for LazyKeyring {
 
     fn persistent(&self) -> bool {
         self.open.as_ref().is_none_or(Keyring::persistent)
+    }
+}
+
+/// The sync worker's current session, shared read-only with the
+/// catalogue reads (search, airing, work pages) so they go out with the
+/// same token, or with none while there is no session. Kept in memory
+/// only, like the session itself.
+#[derive(Clone, Default)]
+pub struct SharedSession(Arc<RwLock<Option<Session>>>);
+
+impl SharedSession {
+    /// Replaces the session, or clears it with `None`.
+    pub fn set(&self, session: Option<Session>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = session;
+    }
+
+    /// The session, unless its token has expired by `now`.
+    #[must_use]
+    pub fn get(&self, now: SystemTime) -> Option<Session> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .filter(|s| !matches!(s.token.expiry(now), Expiry::Expired { .. }))
     }
 }

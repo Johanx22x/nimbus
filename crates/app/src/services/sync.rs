@@ -50,7 +50,7 @@ use tracker::{
 use super::{
     convert,
     model::RemoteSnapshot,
-    session::{self, Opened, Session, SessionState, TokenSource},
+    session::{self, Opened, Session, SessionState, SharedSession, TokenSource},
 };
 
 /// Outbox rows read per pass.
@@ -179,6 +179,8 @@ pub struct Engine {
     refused: Option<TokenDigest>,
     backup_dir: PathBuf,
     remote: RemoteSnapshot,
+    /// Where the session is published for the catalogue reads.
+    shared: SharedSession,
 }
 
 /// The tracker key storage uses for a tracker.
@@ -292,7 +294,21 @@ impl Engine {
             refused: None,
             backup_dir,
             remote: RemoteSnapshot::default(),
+            shared: SharedSession::default(),
         }
+    }
+
+    /// Publishes the session to `shared` from now on; see
+    /// [`Engine::publish_session`].
+    pub fn share_session(&mut self, shared: SharedSession) {
+        self.shared = shared;
+        self.publish_session();
+    }
+
+    /// Writes the session as it is now to the shared handle. The worker
+    /// calls it after every pass and command.
+    pub fn publish_session(&self) {
+        self.shared.set(self.session.clone());
     }
 
     /// The storage key of the tracker.

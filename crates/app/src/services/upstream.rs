@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The data Home and the palette read from outside the library: airing
-//! times and tracker search, as one GPUI global. Until the real sources
-//! land, an app without the global gets empty ones; tests set fakes.
+//! times and tracker search, as one GPUI global. [`super::Services::start`]
+//! sets the real ones, over the tracker's catalogue, when there is a
+//! tracker; an app without the global gets empty ones, and tests set
+//! fakes.
 
 use std::sync::Arc;
 

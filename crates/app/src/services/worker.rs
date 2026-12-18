@@ -65,6 +65,8 @@ pub enum Event {
     Status(SyncStatus),
     /// A scan started (`true`) or ended.
     Scanning(bool),
+    /// A catalogue read finished, with the covers it found.
+    Upstream(Vec<(tracker::sync::WorkKey, tracker::ImageUrl)>),
 }
 
 /// When the next pass is due, if one is.
@@ -154,6 +156,17 @@ fn handle(
     schedule: &mut Schedule,
     debounce: Duration,
 ) {
+    handle_command(engine, command, events, schedule, debounce);
+    engine.publish_session();
+}
+
+fn handle_command(
+    engine: &mut Engine,
+    command: Command,
+    events: &Sender<Event>,
+    schedule: &mut Schedule,
+    debounce: Duration,
+) {
     let now = Instant::now();
     match command {
         Command::SyncNow => {
@@ -196,6 +209,7 @@ fn send_local(engine: &Engine, events: &Sender<Event>) {
 
 fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule) {
     let report = engine.cycle(SystemTime::now());
+    engine.publish_session();
     if let Some(remote) = report.remote {
         let _ = events.send_blocking(Event::Remote(remote));
     }

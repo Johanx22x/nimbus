@@ -200,6 +200,7 @@ dependencies = [
  "async-channel",
  "directories",
  "domain",
+ "fetch",
  "fluent-bundle",
  "fluent-syntax",
  "gpui",
