@@ -6,12 +6,20 @@
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement, MouseButton,
-    NavigationDirection, ParentElement, Render, SharedString, Styled, Window, div,
-    prelude::FluentBuilder as _,
+    AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, NavigationDirection, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder as _, px,
 };
 
-use super::{Navigate, button, library::LibraryView, login::LoginView, reader::ReaderView};
+use super::{
+    Back, Navigate, button,
+    library::LibraryView,
+    lists::{DialogEvent, ListDialog, OpenListDialog},
+    login::LoginView,
+    reader::ReaderView,
+    work::WorkView,
+};
 use crate::{
     desktop::{
         instance::InstanceEvent,
@@ -21,6 +29,7 @@ use crate::{
     images::ImageCache,
     links::{LinkEvent, LinkInbox},
     nav::{History, Route},
+    services::{Services, convert, library::ListSel, sync::Notice},
     shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
     theme::Theme,
 };
@@ -29,23 +38,55 @@ use crate::{
 pub struct AppRoot {
     history: History,
     focus: FocusHandle,
+    services: Entity<Services>,
     library: Entity<LibraryView>,
+    work: Entity<WorkView>,
     reader: Entity<ReaderView>,
     login: Entity<LoginView>,
     inbox: Entity<LinkInbox>,
+    dialog: Option<Entity<ListDialog>>,
     notice: Option<UriError>,
 }
 
 impl AppRoot {
     /// Builds the screens and focuses the root, so shortcuts work at once.
-    pub fn new(images: Entity<ImageCache>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        images: Entity<ImageCache>,
+        services: Entity<Services>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let inbox = cx.new(|_| LinkInbox::default());
-        let library = cx.new(|cx| LibraryView::new(images, cx));
+        let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
+        let work = cx.new(|cx| WorkView::new(services.clone(), images, cx));
         let reader = cx.new(|_| ReaderView::new());
         let login = cx.new(|cx| LoginView::new(inbox.clone(), cx));
+        cx.observe(&services, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&library, |this, _, Navigate(route), cx| {
             this.navigate(*route, cx);
         })
+        .detach();
+        cx.subscribe_in(
+            &library,
+            window,
+            |this, _, request: &OpenListDialog, window, cx| {
+                this.open_dialog(request.clone(), window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(&work, |this, _, Navigate(route), cx| {
+            this.navigate(*route, cx);
+        })
+        .detach();
+        cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
+            .detach();
+        cx.subscribe_in(
+            &work,
+            window,
+            |this, _, request: &OpenListDialog, window, cx| {
+                this.open_dialog(request.clone(), window, cx);
+            },
+        )
         .detach();
         cx.subscribe(&inbox, |this, _, event: &LinkEvent, cx| match *event {
             LinkEvent::Arrived(UriTarget::Auth) => this.navigate(Route::Login, cx),
@@ -60,10 +101,13 @@ impl AppRoot {
         Self {
             history: History::default(),
             focus,
+            services,
             library,
+            work,
             reader,
             login,
             inbox,
+            dialog: None,
             notice: None,
         }
     }
@@ -74,33 +118,89 @@ impl AppRoot {
         &self.history
     }
 
+    /// The open dialog, for tests.
+    #[must_use]
+    pub fn dialog(&self) -> Option<&Entity<ListDialog>> {
+        self.dialog.as_ref()
+    }
+
+    /// The work page, for tests.
+    #[must_use]
+    pub fn work_view(&self) -> &Entity<WorkView> {
+        &self.work
+    }
+
+    fn open_dialog(
+        &mut self,
+        request: OpenListDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let services = self.services.clone();
+        let dialog = cx.new(|cx| ListDialog::new(services, request, window, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &DialogEvent, window, cx| {
+                if let DialogEvent::Created { kind, name } = event {
+                    let tab = convert::remote_tab(*kind);
+                    let list = ListSel::Custom(name.clone());
+                    this.library
+                        .update(cx, |l, cx| l.select_list(tab, list, cx));
+                }
+                this.dialog = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            },
+        )
+        .detach();
+        self.dialog = Some(dialog);
+        cx.notify();
+    }
+
+    /// What the work page's back button says: the screen behind it.
+    fn back_label(&self, cx: &mut Context<Self>) -> SharedString {
+        match self.history.previous() {
+            Some(Route::Library) | None => self.library.read(cx).back_label(cx),
+            Some(Route::Settings) => cx.t("nav-settings"),
+            Some(Route::Login) => cx.t("nav-account"),
+            Some(Route::Work(_) | Route::Reader(_)) => cx.t("nav-back"),
+        }
+    }
+
+    /// Tells the screen now on top what it shows.
+    fn sync_screen(&mut self, cx: &mut Context<Self>) {
+        match self.history.current() {
+            Route::Reader(work) => self.reader.update(cx, |reader, cx| reader.open(work, cx)),
+            Route::Work(work) => {
+                let label = self.back_label(cx);
+                self.work.update(cx, |w, cx| w.open(work, label, cx));
+            }
+            _ => {}
+        }
+    }
+
     /// Shows `route`.
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
-        if let Route::Reader(work) = route {
-            self.reader.update(cx, |reader, cx| reader.open(work, cx));
-        }
         if self.history.navigate(route) {
+            self.sync_screen(cx);
             cx.notify();
+        } else if let Route::Reader(_) = route {
+            self.sync_screen(cx);
         }
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
         if self.history.back() {
-            self.sync_reader(cx);
+            self.sync_screen(cx);
             cx.notify();
         }
     }
 
     fn forward(&mut self, cx: &mut Context<Self>) {
         if self.history.forward() {
-            self.sync_reader(cx);
+            self.sync_screen(cx);
             cx.notify();
-        }
-    }
-
-    fn sync_reader(&self, cx: &mut Context<Self>) {
-        if let Route::Reader(work) = self.history.current() {
-            self.reader.update(cx, |reader, cx| reader.open(work, cx));
         }
     }
 
@@ -133,40 +233,85 @@ impl AppRoot {
         }
     }
 
-    fn nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
-        let back_label = cx.t("nav-back");
-        let forward_label = cx.t("nav-forward");
-        let library = cx.t("nav-library");
-        let settings = cx.t("nav-settings");
-        let account = cx.t("nav-account");
+        let c = theme.colors;
+        let notice = self.services.read(cx).status().notice();
         div()
+            .w(theme.layout.sidebar)
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .px(px(14.0))
+            .py(px(22.0))
+            .border_r_1()
+            .border_color(c.border)
+            .bg(c.sidebar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(theme.spacing.md)
+                    .pt(theme.spacing.xs)
+                    .pb(px(22.0))
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .child(div().size(px(26.0)).rounded(px(8.0)).bg(linear_gradient(
+                        135.0,
+                        linear_color_stop(c.accent_hover, 0.0),
+                        linear_color_stop(gpui::rgb(0x00e0_862b), 1.0),
+                    )))
+                    .child(domain::product::NAME),
+            )
+            .child(self.nav_entry("nav-library", cx.t("nav-library"), Route::Library, cx))
+            .child(self.nav_entry("nav-settings", cx.t("nav-settings"), Route::Settings, cx))
+            .child(self.nav_entry("nav-account", cx.t("nav-account"), Route::Login, cx))
+            .child(div().flex_1())
+            .when_some(notice, |d, notice| d.child(Self::sync_line(notice, cx)))
+    }
+
+    /// The one quiet line the sidebar shows when sync needs attention.
+    fn sync_line(notice: Notice, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let (text, route) = match notice {
+            Notice::Waiting(n) => {
+                let mut args = FluentArgs::new();
+                args.set("count", n);
+                (cx.t_args("sync-waiting", &args), Route::Settings)
+            }
+            Notice::Refused(n) => {
+                let mut args = FluentArgs::new();
+                args.set("count", n);
+                (cx.t_args("sync-refused", &args), Route::Settings)
+            }
+            Notice::SignInExpired => (cx.t("sync-expired"), Route::Login),
+        };
+        div()
+            .id("sync-notice")
+            .debug_selector(|| "sync-notice".into())
+            .min_h(px(40.0))
+            .px(theme.spacing.md)
             .flex()
             .items_center()
             .gap(theme.spacing.sm)
-            .px(theme.spacing.lg)
-            .py(theme.spacing.sm)
-            .border_b_1()
-            .border_color(theme.colors.border)
-            .bg(theme.colors.surface)
-            .child(button(
-                "nav-back",
-                back_label,
-                false,
-                cx,
-                cx.listener(|this, _, _, cx| this.back(cx)),
-            ))
-            .child(button(
-                "nav-forward",
-                forward_label,
-                false,
-                cx,
-                cx.listener(|this, _, _, cx| this.forward(cx)),
-            ))
-            .child(div().w(theme.spacing.lg))
-            .child(self.nav_entry("nav-library", library, Route::Library, cx))
-            .child(self.nav_entry("nav-settings", settings, Route::Settings, cx))
-            .child(self.nav_entry("nav-account", account, Route::Login, cx))
+            .rounded(px(8.0))
+            .text_size(theme.text.small)
+            .text_color(c.text_muted)
+            .cursor_pointer()
+            .hover(move |s| s.bg(c.surface))
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate(route, cx)))
+            .child(
+                div()
+                    .size(px(6.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(c.text_muted),
+            )
+            .child(text)
     }
 
     fn nav_entry(
@@ -176,13 +321,41 @@ impl AppRoot {
         route: Route,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        button(
-            id,
-            label,
-            self.history.current() == route,
-            cx,
-            cx.listener(move |this, _, _, cx| this.navigate(route, cx)),
-        )
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let current = match self.history.current() {
+            Route::Work(_) | Route::Reader(_) => Route::Library,
+            r => r,
+        };
+        let on = current == route;
+        div()
+            .id(id)
+            .debug_selector(|| id.to_owned())
+            .h(theme.layout.control)
+            .px(theme.spacing.md)
+            .flex()
+            .items_center()
+            .gap(theme.spacing.md)
+            .rounded(px(9.0))
+            .text_size(theme.text.body)
+            .when(on, |d| {
+                d.bg(c.surface_raised)
+                    .text_color(c.text)
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!on, move |d| {
+                d.text_color(c.text_muted)
+                    .hover(move |s| s.text_color(c.text))
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate(route, cx)))
+            .child(
+                div()
+                    .size(px(8.0))
+                    .rounded_full()
+                    .when(on, |d| d.bg(c.accent)),
+            )
+            .child(label)
     }
 
     fn notice_bar(err: UriError, cx: &mut Context<Self>) -> impl IntoElement {
@@ -223,13 +396,7 @@ impl Render for AppRoot {
         let theme = Theme::get(cx).clone();
         let screen = match self.history.current() {
             Route::Library => self.library.clone().into_any_element(),
-            Route::Work(work) => {
-                let this = cx.entity().downgrade();
-                super::work::render(work, cx, move |route, cx| {
-                    let _ = this.update(cx, |this, cx| this.navigate(route, cx));
-                })
-                .into_any_element()
-            }
+            Route::Work(_) => self.work.clone().into_any_element(),
             Route::Reader(_) => self.reader.clone().into_any_element(),
             Route::Settings => super::settings::render(cx).into_any_element(),
             Route::Login => self.login.clone().into_any_element(),
@@ -255,18 +422,39 @@ impl Render for AppRoot {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, _, cx| this.forward(cx)),
             )
+            .relative()
             .size_full()
             .flex()
-            .flex_col()
             .bg(theme.colors.background)
             .text_color(theme.colors.text)
             .font_family(theme.font_family.clone())
             .text_size(theme.text.body)
-            .child(self.nav_bar(cx))
-            .when_some(self.notice, |this, err| {
-                this.child(Self::notice_bar(err, cx))
+            .child(self.sidebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .when_some(self.notice, |this, err| {
+                        this.child(Self::notice_bar(err, cx))
+                    })
+                    .child(div().flex_1().min_h_0().child(screen)),
+            )
+            .when_some(self.dialog.clone(), |d, dialog| {
+                d.child(
+                    div()
+                        .id("dialog-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.colors.backdrop)
+                        .occlude()
+                        .child(dialog),
+                )
             })
-            .child(div().flex_1().min_h_0().child(screen))
     }
 }
 
@@ -289,11 +477,32 @@ fn raise(window: &Window, activation_token: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use domain::product;
     use gpui::TestAppContext;
+    use tracker::{
+        ListStatus, MediaKind as RKind,
+        fake::{self, FakeWrite},
+    };
 
     use super::*;
-    use crate::{i18n::I18n, prefs::Prefs, settings::SettingsStore, theme::Theme};
+    use crate::{
+        i18n::I18n,
+        prefs::Prefs,
+        services::{
+            model::RemoteSnapshot,
+            session::{Fixed, SessionState},
+            sync::SyncStatus,
+            worker::Event,
+        },
+        settings::SettingsStore,
+        theme::Theme,
+    };
+
+    fn services(cx: &mut gpui::App) -> Entity<Services> {
+        cx.new(|_| Services::detached())
+    }
 
     fn init(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -308,7 +517,8 @@ mod tests {
     fn a_login_link_opens_the_login_screen_and_waits_there(cx: &mut TestAppContext) {
         init(cx);
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
-        let (root, cx) = cx.add_window_view(|window, cx| AppRoot::new(images, window, cx));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services(cx), window, cx));
         let uri = AppUri::parse(&format!("{}://auth#x", product::URI_SCHEME)).unwrap();
         cx.update(|window, cx| {
             root.update(cx, |root, cx| {
@@ -335,7 +545,8 @@ mod tests {
     fn keyboard_shortcuts_navigate(cx: &mut TestAppContext) {
         init(cx);
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
-        let (root, cx) = cx.add_window_view(|window, cx| AppRoot::new(images, window, cx));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services(cx), window, cx));
         cx.run_until_parked();
         cx.simulate_keystrokes("ctrl-,");
         root.read_with(cx, |root, _| {
@@ -349,5 +560,241 @@ mod tests {
         root.read_with(cx, |root, _| {
             assert_eq!(root.history().current(), Route::Settings);
         });
+    }
+
+    fn status(session: SessionState, pending: usize) -> Event {
+        Event::Status(SyncStatus {
+            session,
+            pending,
+            refused: 0,
+            last_error: None,
+        })
+    }
+
+    fn signed_in() -> SessionState {
+        SessionState::SignedIn {
+            name: "example-reader".into(),
+        }
+    }
+
+    #[gpui::test]
+    fn the_sync_line_is_silent_while_healthy(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let services = cx.new(|_| Services::detached());
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        services.update(cx, |s, cx| s.apply(status(signed_in(), 0), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sync-notice").is_none());
+
+        services.update(cx, |s, cx| s.apply(status(signed_in(), 3), cx));
+        cx.run_until_parked();
+        let line = cx
+            .debug_bounds("sync-notice")
+            .expect("waiting changes show");
+        cx.simulate_click(line.center(), gpui::Modifiers::none());
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.history().current(), Route::Settings);
+        });
+
+        services.update(cx, |s, cx| {
+            let refused = SyncStatus {
+                session: signed_in(),
+                pending: 0,
+                refused: 2,
+                last_error: None,
+            };
+            s.apply(Event::Status(refused), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("sync-notice").is_some(),
+            "refused changes show"
+        );
+
+        services.update(cx, |s, cx| s.apply(status(SessionState::Expired, 3), cx));
+        cx.run_until_parked();
+        let line = cx
+            .debug_bounds("sync-notice")
+            .expect("an expired sign-in shows");
+        cx.simulate_click(line.center(), gpui::Modifiers::none());
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.history().current(), Route::Login);
+        });
+    }
+
+    fn remote() -> RemoteSnapshot {
+        RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Anime,
+                1,
+                "Kite Season",
+                ListStatus::Current,
+                3,
+            )],
+            custom_lists: std::collections::BTreeMap::default(),
+            owner: None,
+        }
+    }
+
+    #[gpui::test]
+    fn the_work_page_says_where_back_goes_and_every_back_returns(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        cx.run_until_parked();
+        let open = |cx: &mut gpui::VisualTestContext| {
+            let card = cx.debug_bounds("card-0").expect("the card is drawn");
+            cx.simulate_click(card.center(), gpui::Modifiers::none());
+            root.read_with(cx, |root, _| {
+                assert!(matches!(root.history().current(), Route::Work(_)));
+            });
+        };
+
+        open(cx);
+        root.read_with(cx, |root, cx| {
+            assert_eq!(root.work_view().read(cx).back_label(), "Library · Watching");
+        });
+        let back = cx
+            .debug_bounds("work-back")
+            .expect("the back button is drawn");
+        cx.simulate_click(back.center(), gpui::Modifiers::none());
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.history().current(), Route::Library);
+        });
+
+        open(cx);
+        cx.simulate_keystrokes("alt-left");
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.history().current(), Route::Library);
+        });
+
+        open(cx);
+        let at = cx.debug_bounds("work-back").unwrap().center();
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Navigate(NavigationDirection::Back),
+            position: at,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.history().current(), Route::Library);
+        });
+    }
+
+    #[gpui::test]
+    fn a_new_list_is_created_only_after_its_dry_run_is_confirmed(cx: &mut TestAppContext) {
+        init(cx);
+        let f = crate::services::sync::tests::fixture();
+        let fake = f.fake.clone();
+        let tracker: Arc<dyn tracker::Tracker> = fake.clone();
+        let config = crate::services::Config {
+            store: Some(f.store.clone()),
+            tracker: Some(tracker),
+            tokens: Box::new(Fixed(Some(crate::services::sync::tests::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: std::time::Duration::from_millis(50),
+        };
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.expect("a tracker is configured");
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        // The startup scan asks for a pass; run it.
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        assert!(services.read_with(cx, |s, _| matches!(
+            s.status().session,
+            SessionState::SignedIn { .. }
+        )));
+
+        let new = cx
+            .debug_bounds("list-new")
+            .expect("signed in, so lists can be made");
+        cx.simulate_click(new.center(), gpui::Modifiers::none());
+        assert!(root.read_with(cx, |root, _| root.dialog().is_some()));
+        cx.simulate_input("Rainy days");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(worker.pump(), 1, "the dry run is asked for");
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |root, cx| {
+            root.dialog()
+                .is_some_and(|d| d.read(cx).reviewing().is_some())
+        }));
+        assert!(fake.writes().is_empty(), "the dry run sends nothing");
+        assert!(!f.backups.exists(), "and backs nothing up");
+
+        let confirm = cx.debug_bounds("dialog-confirm").expect("confirm is drawn");
+        cx.simulate_click(confirm.center(), gpui::Modifiers::none());
+        assert!(
+            fake.writes().is_empty(),
+            "nothing is sent before the worker runs it"
+        );
+        assert_eq!(worker.pump(), 1);
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |root, _| root.dialog().is_none()));
+        assert_eq!(
+            fake.writes(),
+            [FakeWrite::CreateList {
+                kind: RKind::Anime,
+                name: "Rainy days".into()
+            }]
+        );
+        assert!(f.backups.exists(), "the lists were backed up first");
+        root.read_with(cx, |root, cx| {
+            assert_eq!(
+                root.library.read(cx).list(),
+                ListSel::Custom("Rainy days".into())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn cancel_closes_the_dialog_without_sending(cx: &mut TestAppContext) {
+        init(cx);
+        let f = crate::services::sync::tests::fixture();
+        let fake = f.fake.clone();
+        let config = crate::services::Config {
+            store: Some(f.store.clone()),
+            tracker: Some(fake.clone()),
+            tokens: Box::new(Fixed(Some(crate::services::sync::tests::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: std::time::Duration::ZERO,
+        };
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        let new = cx.debug_bounds("list-new").unwrap();
+        cx.simulate_click(new.center(), gpui::Modifiers::none());
+        cx.simulate_input("Rainy days");
+        cx.simulate_keystrokes("escape");
+        assert!(root.read_with(cx, |root, _| root.dialog().is_none()));
+        assert_eq!(worker.pump(), 0, "nothing was asked of the tracker");
+        cx.run_until_parked();
+        assert_eq!(fake.writes(), Vec::<FakeWrite>::new());
+        assert!(!f.backups.exists());
     }
 }

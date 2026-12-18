@@ -23,6 +23,7 @@ pub mod links;
 pub mod nav;
 pub mod prefs;
 pub mod scroll;
+pub mod services;
 pub mod settings;
 pub mod shell;
 pub mod theme;

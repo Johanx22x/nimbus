@@ -4,12 +4,15 @@
 //! Reading progress.
 
 use domain::ids::{ChapterId, WorkId};
+use domain::outbox::ProgressUpdate;
 use domain::progress::{ChapterProgress, WorkProgress};
 use domain::time::Timestamp;
+use domain::tracker::TrackerKey;
 use rusqlite::{OptionalExtension, params};
 
 use crate::codec::{number_from_sql, to_u32};
 use crate::error::{Error, Result};
+use crate::outbox::{Enqueued, enqueue_in};
 use crate::store::Store;
 
 impl Store {
@@ -20,36 +23,44 @@ impl Store {
     ///
     /// [`Error::NotFound`] if the chapter does not exist.
     pub fn set_progress(&self, chapter: ChapterId, progress: ChapterProgress) -> Result<bool> {
+        self.write(move |tx| set_progress_in(tx, chapter, progress))
+    }
+
+    /// Records progress in a chapter and, in the same transaction, queues
+    /// `update` for `tracker` on the chapter's work, so a crash can never
+    /// keep one without the other. The update is only queued when the
+    /// progress was recorded. Returns whether it was, and what the
+    /// enqueue did.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the chapter does not exist.
+    pub fn set_progress_and_enqueue(
+        &self,
+        chapter: ChapterId,
+        progress: ChapterProgress,
+        queue: Option<(TrackerKey, ProgressUpdate)>,
+    ) -> Result<(bool, Option<Enqueued>)> {
         self.write(move |tx| {
-            let exists: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM chapters WHERE id = ?1",
-                    [chapter.raw()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_none() {
-                return Err(Error::NotFound {
-                    what: "chapter",
-                    id: chapter.raw(),
-                });
+            if !set_progress_in(tx, chapter, progress)? {
+                return Ok((false, None));
             }
-            let changed = tx.execute(
-                "INSERT INTO chapter_progress (chapter_id, page, completed, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (chapter_id) DO UPDATE SET
-                     page = excluded.page,
-                     completed = excluded.completed,
-                     updated_at = excluded.updated_at
-                 WHERE excluded.updated_at >= chapter_progress.updated_at",
-                params![
-                    chapter.raw(),
-                    progress.page,
-                    progress.completed,
-                    progress.updated_at.as_millis()
-                ],
+            let Some((tracker, update)) = queue else {
+                return Ok((true, None));
+            };
+            let work: i64 = tx.query_row(
+                "SELECT work_id FROM chapters WHERE id = ?1",
+                [chapter.raw()],
+                |r| r.get(0),
             )?;
-            Ok(changed > 0)
+            let queued = enqueue_in(
+                tx,
+                WorkId::from_raw(work),
+                &tracker,
+                update,
+                progress.updated_at,
+            )?;
+            Ok((true, Some(queued)))
         })
     }
 
@@ -132,4 +143,41 @@ impl Store {
             })
         })
     }
+}
+
+/// [`Store::set_progress`] inside a write transaction.
+fn set_progress_in(
+    tx: &rusqlite::Transaction<'_>,
+    chapter: ChapterId,
+    progress: ChapterProgress,
+) -> Result<bool> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM chapters WHERE id = ?1",
+            [chapter.raw()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(Error::NotFound {
+            what: "chapter",
+            id: chapter.raw(),
+        });
+    }
+    let changed = tx.execute(
+        "INSERT INTO chapter_progress (chapter_id, page, completed, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (chapter_id) DO UPDATE SET
+             page = excluded.page,
+             completed = excluded.completed,
+             updated_at = excluded.updated_at
+         WHERE excluded.updated_at >= chapter_progress.updated_at",
+        params![
+            chapter.raw(),
+            progress.page,
+            progress.completed,
+            progress.updated_at.as_millis()
+        ],
+    )?;
+    Ok(changed > 0)
 }

@@ -1,0 +1,488 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! An in-memory [`Tracker`] for other crates' tests, behind the
+//! `test-support` feature. It never touches the network, so tests that
+//! sync or edit lists can never reach a real account.
+//!
+//! It keeps one user's lists, applies writes the way a tracker would, and
+//! records every write in [`FakeTracker::writes`]. Failures are scripted:
+//! [`FakeTracker::fail_next`] fails the next call, and
+//! [`FakeTracker::set_offline`] fails every call with a transport error.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::SystemTime,
+};
+
+use serde_json::json;
+
+use crate::{
+    AccessToken, Capabilities, EntryDetails, EntryId, EntryUpdate, Error, ListEntry, ListOp,
+    ListStatus, LoginFlow, Media, MediaKind, PlannedMutation, Progress, RemoteId, Title, Tracker,
+    UserId, Viewer, same_list_name, valid_list_name,
+};
+
+/// A write the fake accepted, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeWrite {
+    /// [`Tracker::update_entry`].
+    UpdateEntry(EntryUpdate),
+    /// [`Tracker::create_custom_list`].
+    CreateList {
+        /// Anime or manga.
+        kind: MediaKind,
+        /// The name.
+        name: String,
+    },
+    /// [`Tracker::set_entry_lists`].
+    SetEntryLists {
+        /// Anime or manga.
+        kind: MediaKind,
+        /// The work.
+        media: RemoteId,
+        /// The lists it is in now.
+        lists: Vec<String>,
+    },
+}
+
+#[derive(Default)]
+struct State {
+    lists: BTreeMap<MediaKind, Vec<ListEntry>>,
+    custom: BTreeMap<MediaKind, Vec<String>>,
+    failures: VecDeque<Error>,
+    refused: BTreeMap<RemoteId, Error>,
+    offline: bool,
+    writes: Vec<FakeWrite>,
+    calls: usize,
+    next_entry: u64,
+}
+
+/// The fake. Cheap to share behind an `Arc`.
+pub struct FakeTracker {
+    viewer: Viewer,
+    state: Mutex<State>,
+}
+
+impl FakeTracker {
+    /// A tracker whose only account is `viewer`, with empty lists. Every
+    /// token is taken as that account's.
+    #[must_use]
+    pub fn new(viewer: Viewer) -> Self {
+        Self {
+            viewer,
+            state: Mutex::new(State {
+                next_entry: 1,
+                ..State::default()
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts a call and returns the scripted failure, if any.
+    fn call(&self) -> Result<MutexGuard<'_, State>, Error> {
+        let mut s = self.lock();
+        s.calls += 1;
+        if s.offline {
+            return Err(Error::Transport("offline".into()));
+        }
+        match s.failures.pop_front() {
+            Some(e) => Err(e),
+            None => Ok(s),
+        }
+    }
+
+    /// Puts `entry` in the user's list, replacing one for the same work.
+    pub fn put_entry(&self, entry: ListEntry) {
+        let mut s = self.lock();
+        let list = s.lists.entry(entry.media.kind).or_default();
+        list.retain(|e| e.media.id != entry.media.id);
+        list.push(entry);
+    }
+
+    /// Sets the user's custom list names of one kind.
+    pub fn set_custom_lists(&self, kind: MediaKind, names: &[&str]) {
+        self.lock()
+            .custom
+            .insert(kind, names.iter().map(|n| (*n).to_owned()).collect());
+    }
+
+    /// Makes the next call fail with `error`. Several queue up in order.
+    pub fn fail_next(&self, error: Error) {
+        self.lock().failures.push_back(error);
+    }
+
+    /// Every update of `media` fails with `error`, until cleared with
+    /// [`clear_refusals`](Self::clear_refusals). Other calls go through.
+    pub fn refuse_updates(&self, media: RemoteId, error: Error) {
+        self.lock().refused.insert(media, error);
+    }
+
+    /// Ends every [`refuse_updates`](Self::refuse_updates).
+    pub fn clear_refusals(&self) {
+        self.lock().refused.clear();
+    }
+
+    /// While on, every call fails with [`Error::Transport`].
+    pub fn set_offline(&self, offline: bool) {
+        self.lock().offline = offline;
+    }
+
+    /// Every write accepted so far.
+    #[must_use]
+    pub fn writes(&self) -> Vec<FakeWrite> {
+        self.lock().writes.clone()
+    }
+
+    /// Calls made so far, failed ones included.
+    #[must_use]
+    pub fn calls(&self) -> usize {
+        self.lock().calls
+    }
+
+    /// The user's list of one kind as the fake holds it.
+    #[must_use]
+    pub fn entries(&self, kind: MediaKind) -> Vec<ListEntry> {
+        self.lock().lists.get(&kind).cloned().unwrap_or_default()
+    }
+}
+
+/// A list entry with fictional media, for fixtures.
+#[must_use]
+pub fn entry(kind: MediaKind, id: u64, title: &str, status: ListStatus, count: u32) -> ListEntry {
+    ListEntry {
+        entry_id: Some(EntryId(id + 100_000)),
+        media: Media {
+            id: RemoteId(id),
+            kind,
+            title: Title {
+                romaji: Some(title.to_owned()),
+                ..Title::default()
+            },
+            synonyms: Vec::new(),
+            episodes: (kind == MediaKind::Anime).then_some(12),
+            chapters: None,
+            volumes: None,
+            start_year: Some(2020),
+            is_adult: false,
+        },
+        status,
+        progress: Progress { count, volumes: 0 },
+        score: None,
+        updated_at: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+        custom_lists: Vec::new(),
+        hidden_from_status_lists: false,
+        details: EntryDetails::default(),
+    }
+}
+
+fn find(s: &mut State, kind: MediaKind, media: RemoteId) -> Option<&mut ListEntry> {
+    s.lists
+        .get_mut(&kind)
+        .and_then(|l| l.iter_mut().find(|e| e.media.id == media))
+}
+
+fn check_new_name(s: &State, kind: MediaKind, name: &str) -> Result<(), Error> {
+    valid_list_name(name).ok_or(Error::Invalid("list name"))?;
+    let names = s.custom.get(&kind).map_or(&[][..], Vec::as_slice);
+    if names.iter().any(|n| same_list_name(n, name)) {
+        return Err(Error::Conflict("a list with that name exists"));
+    }
+    Ok(())
+}
+
+fn check_lists(s: &State, kind: MediaKind, lists: &[String]) -> Result<(), Error> {
+    let names = s.custom.get(&kind).map_or(&[][..], Vec::as_slice);
+    for l in lists {
+        valid_list_name(l).ok_or(Error::Invalid("list name"))?;
+        if !names.iter().any(|n| n == l) {
+            return Err(Error::NotFound);
+        }
+    }
+    Ok(())
+}
+
+impl Tracker for FakeTracker {
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Fake tracker"
+    }
+
+    fn authorize_url(&self, _flow: LoginFlow, _state: &str) -> Option<String> {
+        None
+    }
+
+    fn viewer(&self, _token: &AccessToken) -> Result<Viewer, Error> {
+        drop(self.call()?);
+        Ok(self.viewer.clone())
+    }
+
+    fn list(
+        &self,
+        _token: &AccessToken,
+        user: UserId,
+        kind: MediaKind,
+    ) -> Result<Vec<ListEntry>, Error> {
+        let s = self.call()?;
+        if user != self.viewer.id {
+            return Err(Error::NotFound);
+        }
+        Ok(s.lists.get(&kind).cloned().unwrap_or_default())
+    }
+
+    fn media(
+        &self,
+        _token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+    ) -> Result<Media, Error> {
+        let s = self.call()?;
+        s.lists
+            .get(&kind)
+            .and_then(|l| l.iter().find(|e| e.media.id == id))
+            .map(|e| e.media.clone())
+            .ok_or(Error::NotFound)
+    }
+
+    fn search(
+        &self,
+        _token: Option<&AccessToken>,
+        kind: MediaKind,
+        title: &str,
+    ) -> Result<Vec<Media>, Error> {
+        let s = self.call()?;
+        let want = title.to_lowercase();
+        Ok(s.lists
+            .get(&kind)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                e.media
+                    .title
+                    .preferred()
+                    .is_some_and(|t| t.to_lowercase().contains(&want))
+            })
+            .map(|e| e.media.clone())
+            .collect())
+    }
+
+    fn update_entry(&self, _token: &AccessToken, update: &EntryUpdate) -> Result<ListEntry, Error> {
+        let mut s = self.call()?;
+        if let Some(e) = s.refused.get(&update.media) {
+            return Err(e.clone());
+        }
+        s.writes.push(FakeWrite::UpdateEntry(update.clone()));
+        let now = SystemTime::now();
+        if find(&mut s, update.kind, update.media).is_none() {
+            let id = s.next_entry;
+            s.next_entry += 1;
+            let mut new = entry(
+                update.kind,
+                update.media.0,
+                "Untitled",
+                ListStatus::Planning,
+                0,
+            );
+            new.entry_id = Some(EntryId(id));
+            s.lists.entry(update.kind).or_default().push(new);
+        }
+        let e = find(&mut s, update.kind, update.media).ok_or(Error::NotFound)?;
+        if let Some(status) = update.status {
+            e.status = status;
+        }
+        if let Some(p) = update.progress {
+            e.progress = p;
+        }
+        e.updated_at = Some(now);
+        Ok(e.clone())
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            custom_lists: true,
+            remove_entries: false,
+        }
+    }
+
+    fn entry(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        kind: MediaKind,
+        media: RemoteId,
+    ) -> Result<Option<ListEntry>, Error> {
+        let mut s = self.call()?;
+        Ok(find(&mut s, kind, media).cloned())
+    }
+
+    fn custom_lists(&self, _token: &AccessToken, kind: MediaKind) -> Result<Vec<String>, Error> {
+        let s = self.call()?;
+        Ok(s.custom.get(&kind).cloned().unwrap_or_default())
+    }
+
+    fn create_custom_list(
+        &self,
+        _token: &AccessToken,
+        kind: MediaKind,
+        name: &str,
+    ) -> Result<Vec<String>, Error> {
+        let mut s = self.call()?;
+        check_new_name(&s, kind, name)?;
+        s.writes.push(FakeWrite::CreateList {
+            kind,
+            name: name.to_owned(),
+        });
+        let names = s.custom.entry(kind).or_default();
+        names.push(name.to_owned());
+        Ok(names.clone())
+    }
+
+    fn set_entry_lists(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        kind: MediaKind,
+        media: RemoteId,
+        lists: &[String],
+    ) -> Result<ListEntry, Error> {
+        let mut s = self.call()?;
+        check_lists(&s, kind, lists)?;
+        s.writes.push(FakeWrite::SetEntryLists {
+            kind,
+            media,
+            lists: lists.to_vec(),
+        });
+        let e = find(&mut s, kind, media).ok_or(Error::NotFound)?;
+        e.custom_lists = lists.to_vec();
+        e.updated_at = Some(SystemTime::now());
+        Ok(e.clone())
+    }
+
+    fn list_settings(&self, _token: &AccessToken) -> Result<serde_json::Value, Error> {
+        let s = self.call()?;
+        Ok(
+            json!({ "custom_lists": s.custom.iter().map(|(k, v)| (format!("{k:?}"), v)).collect::<BTreeMap<_, _>>() }),
+        )
+    }
+
+    fn dry_run(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        op: &ListOp,
+    ) -> Result<Vec<PlannedMutation>, Error> {
+        let s = self.call()?;
+        let (operation, variables) = match op {
+            ListOp::CreateList { kind, name } => {
+                check_new_name(&s, *kind, name)?;
+                let mut names = s.custom.get(kind).cloned().unwrap_or_default();
+                names.push(name.clone());
+                ("CreateList", json!({ "kind": kind, "lists": names }))
+            }
+            ListOp::SetEntryLists { kind, media, lists } => {
+                check_lists(&s, *kind, lists)?;
+                (
+                    "SetEntryLists",
+                    json!({ "kind": kind, "media": media.0, "lists": lists }),
+                )
+            }
+            _ => return Err(Error::Unsupported("this operation in the fake")),
+        };
+        Ok(vec![PlannedMutation {
+            operation: operation.to_owned(),
+            document: format!("fake {operation}"),
+            variables,
+        }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token() -> AccessToken {
+        AccessToken::parse("fake-token-0123456789").unwrap()
+    }
+
+    #[test]
+    fn writes_apply_and_are_recorded_and_failures_are_scripted() {
+        let viewer = Viewer {
+            id: UserId(7),
+            name: "example-reader".into(),
+        };
+        let fake = FakeTracker::new(viewer);
+        fake.put_entry(entry(
+            MediaKind::Manga,
+            1,
+            "Lantern Atlas",
+            ListStatus::Current,
+            3,
+        ));
+        fake.set_custom_lists(MediaKind::Manga, &["Shelf A"]);
+
+        let update = EntryUpdate {
+            entry: None,
+            kind: MediaKind::Manga,
+            media: RemoteId(1),
+            status: None,
+            progress: Some(Progress {
+                count: 5,
+                volumes: 0,
+            }),
+        };
+        let e = fake.update_entry(&token(), &update).unwrap();
+        assert_eq!(e.progress.count, 5);
+        assert_eq!(fake.writes(), [FakeWrite::UpdateEntry(update)]);
+
+        let t = token();
+        assert!(matches!(
+            fake.create_custom_list(&t, MediaKind::Manga, "shelf a"),
+            Err(Error::Conflict(_))
+        ));
+        fake.fail_next(Error::Unauthorized);
+        assert_eq!(fake.viewer(&t), Err(Error::Unauthorized));
+        assert!(fake.viewer(&t).is_ok());
+        fake.set_offline(true);
+        assert!(
+            fake.list(&t, UserId(7), MediaKind::Manga)
+                .unwrap_err()
+                .is_transient()
+        );
+    }
+
+    #[test]
+    fn refused_media_fail_every_update_and_nothing_else() {
+        let fake = FakeTracker::new(Viewer {
+            id: UserId(7),
+            name: "example-reader".into(),
+        });
+        let update = |id| EntryUpdate {
+            entry: None,
+            kind: MediaKind::Manga,
+            media: RemoteId(id),
+            status: None,
+            progress: Some(Progress {
+                count: 1,
+                volumes: 0,
+            }),
+        };
+        fake.refuse_updates(RemoteId(1), Error::NotFound);
+        for _ in 0..2 {
+            assert_eq!(
+                fake.update_entry(&token(), &update(1)),
+                Err(Error::NotFound)
+            );
+        }
+        assert!(fake.update_entry(&token(), &update(2)).is_ok());
+        fake.clear_refusals();
+        assert!(fake.update_entry(&token(), &update(1)).is_ok());
+        assert_eq!(fake.writes().len(), 2);
+    }
+}

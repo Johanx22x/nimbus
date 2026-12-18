@@ -20,6 +20,7 @@ use crate::{
     i18n::Translate,
     images::{DEFAULT_BUDGET, ImageCache},
     prefs::{self, Prefs},
+    services::{self, Services, session::LazyKeyring},
     settings::{Settings, SettingsStore, WindowGeometry},
     theme::{FONT_PREFERENCE, Theme, pick_font},
     ui::root::AppRoot,
@@ -144,6 +145,8 @@ pub fn run() -> ExitCode {
         .detach();
 
         let images = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let config = services_config(Prefs::settings(cx));
+        let services = cx.new(|cx| Services::start(config, cx));
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
@@ -151,7 +154,7 @@ pub fn run() -> ExitCode {
                 Prefs::record(cx, |s| s.window = Some(geometry));
                 true
             });
-            cx.new(|cx| AppRoot::new(images, window, cx))
+            cx.new(|cx| AppRoot::new(images, services, window, cx))
         });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -181,6 +184,29 @@ pub fn run() -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// The real store, tracker adapter and keyring. The tracker is the one
+/// place the app picks an adapter; without a data directory for list
+/// backups there is no tracker, so no list edit can skip its backup.
+fn services_config(settings: &Settings) -> services::Config {
+    let store = match storage::Store::open_default() {
+        Ok(store) => Some(store),
+        Err(err) => {
+            tracing::error!("the library database cannot be opened: {err}");
+            None
+        }
+    };
+    let backup_dir = tracker::backup::default_dir();
+    let tracker = backup_dir.as_ref().map(|_| tracker::default_client());
+    services::Config {
+        store,
+        tokens: Box::new(LazyKeyring::new(tracker::DEFAULT_ID)),
+        tracker,
+        folders: settings.library.folders.clone(),
+        backup_dir: backup_dir.unwrap_or_default(),
+        debounce: services::worker::DEBOUNCE,
+    }
 }
 
 /// Saves the window geometry, then quits. Quitting skips the close handler,
@@ -296,6 +322,29 @@ fn geometry(bounds: WindowBounds) -> WindowGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app picks its adapter through the tracker crate's neutral
+    /// constructor; no source file names an adapter module.
+    #[test]
+    fn the_app_names_no_tracker_adapter() {
+        let adapter = format!("tracker::{}", tracker::DEFAULT_ID);
+        let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(
+                        !text.contains(&adapter),
+                        "{} names an adapter",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn arguments_become_links_and_the_service_flag_is_ignored() {
