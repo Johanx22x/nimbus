@@ -21,7 +21,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | GPUI Kit | Apache-2.0 | UI components | planned (S1); evaluated for the app shell and not adopted yet: its styled components would pre-empt the M1 design, and it brings its own i18n and many dependencies |
 | librqbit | Apache-2.0 | BitTorrent engine | planned (S3) |
 | anitomy-ng | MPL-2.0 | Release-name parsing | planned (M2) |
-| rusqlite, libsqlite3-sys (bundled SQLite) | MIT; SQLite is public domain | Storage (`storage` crate) | in use (M1) |
+| rusqlite, libsqlite3-sys (bundled SQLite) | MIT; SQLite is public domain | Storage (`storage` crate); app tests open a second connection to break the database on purpose | in use (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
 | image | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) | in use (`reader`, app) |
 | fast_image_resize | MIT OR Apache-2.0 | Downscaling pages | in use (`reader`) |
@@ -51,6 +51,9 @@ spike has proposed a change that the maintainer has not decided yet.
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread | in use (app) |
 | rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`) | in use (app, `reader`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI) | in use (app) |
+| proptest | MIT OR Apache-2.0 | Property tests (dev-dependency) | in use (`parser`, `reader` tests) |
+| tempfile | MIT OR Apache-2.0 | Temporary folders and files in tests (dev-dependency) | in use (app, `fetch`, `reader`, `storage` tests) |
+| fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files in tests, to check every locale has the same message ids (dev-dependency) | in use (app tests) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
 Considered and left out: AVIF page decoding. The image crate decodes
@@ -60,7 +63,8 @@ library. AVIF pages fail with a typed `DecodeError::UnsupportedFormat`
 until a milestone takes it up.
 
 The licences above were read from each project's published metadata on
-2026-12-17; `cargo deny` re-checks the exact versions once they are added.
+2026-12-17 (proptest 1.12.0, tempfile 3.27.0 and fluent-syntax 0.12.0 on
+2026-12-18, from their `Cargo.toml`); `cargo deny` re-checks the exact versions once they are added.
 
 ## External programs
 
