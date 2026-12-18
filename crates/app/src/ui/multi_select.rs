@@ -11,8 +11,8 @@
 //!
 //! A cycling select ([`MultiSelect::cycling`]) takes each option through
 //! three states, one per press: picked in (the accent, a tick), picked
-//! out (red, a dash, struck through) and back to none. A legend says so
-//! above the rows.
+//! out (red, a dash, struck through) and back to none. A legend above
+//! the rows names the two colours.
 //!
 //! The menu stays open while options are toggled. From the keyboard:
 //! Enter, Space or Down on the trigger open it with the filter focused;
@@ -99,11 +99,8 @@ pub struct Labels {
     pub no_match: SharedString,
     /// Before an option picked out, on the trigger: "not".
     pub excluded: SharedString,
-    /// The legend of a cycling select: the first press, the second, the
-    /// third.
-    pub legend: Option<[SharedString; 3]>,
-    /// A note under the rows.
-    pub note: Option<SharedString>,
+    /// The legend of a cycling select: the word for in, then for out.
+    pub legend: Option<[SharedString; 2]>,
 }
 
 /// What the select reports.
@@ -526,6 +523,7 @@ impl MultiSelect {
         let filter_selector = format!("{id}-filter");
         let clear_selector = format!("{id}-clear");
         let menu_selector = format!("{id}-menu");
+        let legend_selector = format!("{id}-legend");
         let rows = uniform_list(
             "multi-select-rows",
             self.rows.len(),
@@ -563,20 +561,9 @@ impl MultiSelect {
                 )
             })
             .when_some(self.labels.legend.clone().filter(|_| self.cycle), |d, l| {
-                d.child(legend(&l, &theme))
+                d.child(legend(&l, legend_selector, &theme))
             })
             .child(rows)
-            .when_some(self.labels.note.clone(), |d, note| {
-                d.child(
-                    div()
-                        .px(px(10.0))
-                        .pb(theme.spacing.xs)
-                        .text_size(theme.text.small)
-                        .line_height(relative(theme.line.card))
-                        .text_color(c.text_muted)
-                        .child(note),
-                )
-            })
             .when(self.rows.is_empty(), |d| {
                 d.child(
                     div()
@@ -644,20 +631,20 @@ fn check_box(mark: Mark, theme: &Theme) -> impl IntoElement {
         .when_some(fill, |d, (f, i)| d.bg(f).child(icon(i, 12.0, c.on_accent)))
 }
 
-/// The legend of a cycling select: a swatch for in, one for out, and
-/// what the third press does.
-fn legend(words: &[SharedString; 3], theme: &Theme) -> impl IntoElement {
+/// The legend of a cycling select: a swatch for in, one for out.
+fn legend(words: &[SharedString; 2], selector: String, theme: &Theme) -> impl IntoElement {
     let c = theme.colors;
     let swatch = |color: gpui::Rgba| div().size(px(12.0)).flex_none().rounded(px(3.0)).bg(color);
-    let item = |sw: Option<gpui::Rgba>, text: SharedString| {
+    let item = |sw: gpui::Rgba, text: SharedString| {
         div()
             .flex()
             .items_center()
             .gap(px(6.0))
-            .children(sw.map(swatch))
+            .child(swatch(sw))
             .child(text)
     };
     div()
+        .debug_selector(move || selector)
         .px(px(10.0))
         .flex()
         .flex_wrap()
@@ -665,9 +652,8 @@ fn legend(words: &[SharedString; 3], theme: &Theme) -> impl IntoElement {
         .text_size(theme.text.small)
         .line_height(relative(theme.line.card))
         .text_color(c.text_muted)
-        .child(item(Some(c.accent), words[0].clone()))
-        .child(item(Some(c.error), words[1].clone()))
-        .child(item(None, words[2].clone()))
+        .child(item(c.accent, words[0].clone()))
+        .child(item(c.error, words[1].clone()))
 }
 
 impl Render for MultiSelect {
@@ -806,6 +792,29 @@ mod tests {
             .detach();
         });
         (select, seen, cx)
+    }
+
+    #[gpui::test]
+    fn a_cycling_menu_names_its_two_colours_on_one_line(cx: &mut TestAppContext) {
+        let (select, _, cx) = picker(cx);
+        select.update(cx, |s, cx| {
+            s.cycle = true;
+            s.labels.legend = Some(["Include".into(), "Exclude".into()]);
+            cx.notify();
+        });
+        let trigger = cx.debug_bounds("genres").expect("the trigger");
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        let legend = cx.debug_bounds("genres-legend").expect("the legend");
+        let line = cx.update(|_, cx| {
+            let t = Theme::get(cx);
+            t.text.small * t.line.card
+        });
+        assert!(
+            legend.size.height <= line + px(0.5),
+            "{legend:?} over {line:?}"
+        );
+        let drama = cx.debug_bounds("genres-option-0-1").expect("Drama");
+        assert!(legend.bottom() <= drama.top(), "above the rows");
     }
 
     #[gpui::test]

@@ -504,8 +504,6 @@ pub struct PanelPlan {
     pub country_rows: Vec<Range<usize>>,
     /// Rows of the source chips.
     pub source_rows: Vec<Range<usize>>,
-    /// Lines of the note.
-    pub note_lines: usize,
     /// Its height, border included.
     pub height: Pixels,
 }
@@ -560,42 +558,6 @@ fn option_width(label: &str, window: &Window, theme: &Theme) -> Pixels {
     ) + px(24.0)
 }
 
-/// Lines `text` takes at `width` in the panel note's type.
-fn note_lines(text: &str, width: Pixels, window: &Window, theme: &Theme) -> usize {
-    let run = gpui::TextRun {
-        len: text.len(),
-        font: gpui::font(theme.font_family.clone()),
-        color: gpui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_text(
-            SharedString::from(text.to_owned()),
-            theme.text.caption,
-            &[run],
-            Some(width.max(px(1.0))),
-            None,
-        )
-        .map_or(1, |lines| {
-            lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum()
-        })
-}
-
-fn note_line_h(theme: &Theme) -> Pixels {
-    theme.text.caption * theme.line.base
-}
-
-/// The note's width inside the panel: the foot less its icon and Reset.
-/// `reset` is Reset's text width; the icon and Reset sit beside the
-/// note, a medium gap apart.
-fn note_width(inner: Pixels, reset: Pixels, theme: &Theme) -> Pixels {
-    let reset = reset + RESET_PAD_X * 2.0 + px(2.0);
-    (inner - px(15.0) - reset - theme.spacing.md * 2.0).max(px(1.0))
-}
-
 impl PanelPlan {
     /// The panel across `width` on `tab`.
     #[must_use]
@@ -625,17 +587,6 @@ impl PanelPlan {
             .map(|s| cx.t(super::super::work_details::source_label(*s)))
             .collect();
         let source_rows = flow(&widths(source_labels), span2, OPTION_GAP);
-        let reset = text_width(
-            &cx.t("discover-reset-advanced"),
-            theme.text.caption,
-            theme.weights.semibold,
-            window,
-            theme,
-        );
-        let note = cx.t("discover-advanced-note");
-        let note_lines = note_lines(&note, note_width(inner, reset, theme), window, theme);
-        #[allow(clippy::cast_precision_loss)] // A few lines.
-        let foot = (note_line_h(theme) * note_lines as f32).max(RESET_H);
         let country = chip_cell_h(country_rows.len());
         let source = chip_cell_h(source_rows.len());
         let grid = if wide {
@@ -647,13 +598,12 @@ impl PanelPlan {
         } else {
             country + source + RANGE_CELL_H * 4.0 + PRESENCE_CELL_H + PANEL_GAP_NARROW * 6.0
         };
-        let height = px(2.0) + PANEL_PAD_Y * 2.0 + grid + px(20.0) + px(1.0) + FOOT_TOP + foot;
+        let height = px(2.0) + PANEL_PAD_Y * 2.0 + grid + px(20.0) + px(1.0) + FOOT_TOP + RESET_H;
         Self {
             wide,
             cell,
             country_rows,
             source_rows,
-            note_lines,
             height,
         }
     }
@@ -1779,8 +1729,6 @@ impl DiscoverView {
                 .gap(PANEL_GAP_NARROW)
                 .children([country, source, years, a, b, rank, presence])
         };
-        #[allow(clippy::cast_precision_loss)] // A few lines.
-        let note_h = note_line_h(&theme) * plan.note_lines as f32;
         let reset = action_reset(cx);
         div()
             .debug_selector(|| "discover-advanced".into())
@@ -1802,25 +1750,7 @@ impl DiscoverView {
                     .border_t_1()
                     .border_color(c.border)
                     .flex()
-                    .items_center()
-                    .gap(theme.spacing.md)
-                    .child(icon(Icon::Info, 15.0, c.text_muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(note_h)
-                            .text_size(theme.text.caption)
-                            .line_height(relative(theme.line.base))
-                            .text_color(c.text_muted)
-                            // Its own height, as the text wraps: what the
-                            // planned one is checked against.
-                            .child(
-                                div()
-                                    .debug_selector(|| "discover-advanced-note".into())
-                                    .child(cx.t("discover-advanced-note")),
-                            ),
-                    )
+                    .justify_end()
                     .child(reset),
             )
             .into_any_element()

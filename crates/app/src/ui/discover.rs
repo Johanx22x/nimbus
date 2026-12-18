@@ -593,9 +593,7 @@ impl DiscoverView {
             legend: Some([
                 cx.t("discover-names-legend-in"),
                 cx.t("discover-names-legend-out"),
-                cx.t("discover-names-legend-clear"),
             ]),
-            note: Some(cx.t("discover-names-tag-note")),
         };
         let names =
             cx.new(|cx| MultiSelect::new("discover-names", Vec::new(), labels, cx).cycling());
