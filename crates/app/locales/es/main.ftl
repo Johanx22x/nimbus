@@ -57,6 +57,7 @@ reader-error-damaged = Los datos de la página están dañados.
 reader-error-unreadable = No se pudo leer el archivo.
 reader-error-hint = Las demás páginas se pueden seguir leyendo.
 reader-retry = Reintentar
+reader-empty = Este libro no tiene páginas.
 reader-skipped = { $count ->
     [one] Se omitió un archivo de esta carpeta.
    *[other] Se omitieron { $count } archivos de esta carpeta.

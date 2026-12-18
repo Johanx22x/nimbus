@@ -46,6 +46,20 @@ impl FakeBook {
             skipped: 0,
         }
     }
+
+    /// `count` pages, all `width`×`height`.
+    fn sized(count: usize, width: u32, height: u32) -> Self {
+        let page = cbz::page_png(0, width, height);
+        let mut book = Self::new(0);
+        book.pages = (0..count)
+            .map(|i| Page {
+                name: format!("{i:05}.png").into(),
+                size: None,
+            })
+            .collect();
+        book.data = vec![Some(page); count];
+        book
+    }
 }
 
 impl PageSource for FakeBook {
@@ -124,21 +138,20 @@ fn open_book(cx: &mut TestAppContext, book: Book, start: usize, mode: Mode) -> R
     });
     let images = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
     let cache = images.clone();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&events);
+    // As a host does: subscribe in the update that creates the reader.
     let (host, cx) = cx.add_window_view(move |window, cx| {
         let reader = cx.new(|cx| ReaderView::new(book, start, mode, cache, cx));
+        cx.subscribe(&reader, move |_, _, event: &ReaderEvent, _| {
+            sink.borrow_mut().push(*event);
+        })
+        .detach();
         let focus = reader.read(cx).focus.clone();
         window.focus(&focus, cx);
         Host { reader }
     });
     let reader = host.read_with(cx, |host, _| host.reader.clone());
-    let events = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&events);
-    cx.update(|_, cx| {
-        cx.subscribe(&reader, move |_, event: &ReaderEvent, _| {
-            sink.borrow_mut().push(*event);
-        })
-        .detach();
-    });
     let mut rig = Rig {
         cx,
         reader,
@@ -286,8 +299,12 @@ fn spreads_step_by_two_after_the_cover(cx: &mut TestAppContext) {
     assert_eq!(visible, 1..3, "the cover is alone, then pages pair up");
 
     rig.update(|reader, cx| reader.set_mode(Mode::Webtoon, cx));
-    rig.keys("pagedown");
-    assert_eq!(rig.page(), 2, "the strip steps one page at a time");
+    rig.keys("left");
+    assert_eq!(
+        rig.page(),
+        2,
+        "the arrows step the strip one page at a time"
+    );
     rig.update(|reader, cx| reader.set_mode(Mode::Single, cx));
     assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.mode()), Mode::Single);
 }
@@ -386,24 +403,27 @@ fn the_wheel_turns_pages_in_paged_modes(cx: &mut TestAppContext) {
     assert_eq!(rig.page(), 0);
 }
 
-#[gpui::test]
-fn the_wheel_scrolls_the_strip_in_webtoon_mode(cx: &mut TestAppContext) {
+fn no_wheel_easing(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.set_global(ScrollMotion {
             wheel: false,
             ..ScrollMotion::default()
         });
     });
+}
+
+#[gpui::test]
+fn the_wheel_scrolls_the_strip_in_webtoon_mode(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
     let mut rig = open(cx, FakeBook::new(6), 0, Mode::Webtoon);
     let (width, _) = rig.viewport();
     // Pages are 32×48, shown as wide as the window.
     let page_height = width * 1.5;
     rig.wheel(ScrollDelta::Pixels(point(px(0.0), px(-200.0))));
     assert_eq!(rig.page(), 0, "a short scroll turned the page");
-    let offset = rig
-        .reader
-        .read_with(rig.cx, |r, _| r.strip.handle().offset().y);
-    assert_eq!(offset, px(-200.0));
+    let anchor = rig.reader.read_with(rig.cx, |r, _| r.anchor());
+    assert_eq!(anchor.page, 0);
+    assert!((anchor.fraction * page_height - 200.0).abs() < 0.5);
     rig.wheel(ScrollDelta::Pixels(point(px(0.0), px(-page_height))));
     assert_eq!(rig.page(), 1, "the page under the top edge is current");
 }
@@ -445,6 +465,38 @@ fn reduced_motion_turns_the_animations_off(cx: &mut TestAppContext) {
         assert!(turn_animation(cx).is_none());
         assert!(snap_animation(cx).is_none());
     });
+}
+
+/// Where the current view's pages are drawn, from the left.
+fn pages_x(rig: &mut Rig<'_>) -> f32 {
+    rig.cx
+        .debug_bounds("reader-pages")
+        .expect("the pages are drawn")
+        .origin
+        .x
+        .as_f32()
+}
+
+#[gpui::test]
+fn a_page_turn_slides_in_unless_motion_is_reduced(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.cx.executor().advance_clock(TURN_DURATION * 2);
+    rig.draw();
+    let rest = pages_x(&mut rig);
+    rig.keys("pagedown");
+    let moving = pages_x(&mut rig);
+    // Right to left: the next page comes in from the left.
+    assert!(moving < rest - TURN_SLIDE / 2.0, "{moving} vs {rest}");
+    rig.cx.executor().advance_clock(TURN_DURATION * 2);
+    rig.draw();
+    assert!((pages_x(&mut rig) - rest).abs() < 0.5);
+
+    rig.cx.update(|_, cx| cx.set_reduce_motion(true));
+    rig.keys("pagedown");
+    assert!(
+        (pages_x(&mut rig) - rest).abs() < 0.5,
+        "the page slid with reduced motion"
+    );
 }
 
 #[gpui::test]
@@ -502,9 +554,17 @@ fn the_mini_card_snaps_to_the_nearest_corner(cx: &mut TestAppContext) {
     rig.mouse_move(w / 2.0 - 200.0, h / 2.0 - 100.0);
     rig.mouse_up(w / 2.0 - 200.0, h / 2.0 - 100.0);
     assert_eq!(corner(&mut rig), Corner::TopLeft);
-    // It eases into the corner, unless motion is reduced.
+    // It eases into the corner: still near the drop at first, then there.
+    let card_at = |rig: &mut Rig<'_>| {
+        let bounds = rig.cx.debug_bounds("mini-card").expect("the card is drawn");
+        (bounds.origin.x.as_f32(), bounds.origin.y.as_f32())
+    };
+    let top_left = corner_origin(Corner::TopLeft, render::MINI_CARD, area);
+    assert!(card_at(&mut rig).0 > top_left.0 + 100.0, "no easing");
     rig.cx.executor().advance_clock(SNAP_DURATION * 2);
     rig.draw();
+    let (cx_, cy_) = card_at(&mut rig);
+    assert!((cx_ - top_left.0).abs() < 0.5 && (cy_ - top_left.1).abs() < 0.5);
 
     rig.mouse_down(CORNER_MARGIN + 100.0, CORNER_MARGIN + 200.0);
     rig.mouse_move(w - 50.0, 40.0);
@@ -513,6 +573,24 @@ fn the_mini_card_snaps_to_the_nearest_corner(cx: &mut TestAppContext) {
 
     rig.update(|reader, cx| reader.set_presentation(Presentation::Full, cx));
     assert_eq!(rig.count(ReaderEvent::Expand), 1);
+}
+
+#[gpui::test]
+fn with_reduced_motion_the_card_lands_in_its_corner_at_once(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|reader, cx| reader.set_presentation(Presentation::Mini, cx));
+    let (w, h) = rig.viewport();
+    let area = Extent::new(w, h);
+    let (x, y) = corner_origin(Corner::BottomRight, render::MINI_CARD, area);
+    let grab = (x + render::MINI_CARD.w / 2.0, y + render::MINI_CARD.h / 2.0);
+    rig.mouse_down(grab.0, grab.1);
+    rig.mouse_move(w / 2.0 - 200.0, h / 2.0 - 100.0);
+    rig.mouse_up(w / 2.0 - 200.0, h / 2.0 - 100.0);
+    let bounds = rig.cx.debug_bounds("mini-card").unwrap();
+    let top_left = corner_origin(Corner::TopLeft, render::MINI_CARD, area);
+    assert!((bounds.origin.x.as_f32() - top_left.0).abs() < 0.5);
+    assert!((bounds.origin.y.as_f32() - top_left.1).abs() < 0.5);
 }
 
 #[gpui::test]
@@ -538,9 +616,287 @@ fn the_generated_cbz_opens_with_the_reader_crate(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn skipped_files_are_reported(cx: &mut TestAppContext) {
+fn the_bottom_bar_says_how_many_files_were_skipped(cx: &mut TestAppContext) {
     let mut source = FakeBook::new(3);
     source.skipped = 2;
     let rig = open(cx, source, 0, Mode::Single);
     assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.skipped()), 2);
+    assert!(rig.cx.debug_bounds("reader-skipped").is_some());
+
+    let rig = open(cx, FakeBook::new(3), 0, Mode::Single);
+    assert!(rig.cx.debug_bounds("reader-skipped").is_none());
+}
+
+const FINISHED: ReaderEvent = ReaderEvent::ChapterFinished { chapter: CHAPTER };
+
+#[gpui::test]
+fn a_one_page_book_is_finished_on_opening(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(1), 0, Mode::Single);
+    assert_eq!(rig.count(FINISHED), 1);
+    rig.keys("end pagedown");
+    rig.cx.executor().advance_clock(PROGRESS_DEBOUNCE * 2);
+    rig.draw();
+    rig.keys("escape");
+    assert_eq!(rig.count(FINISHED), 1);
+}
+
+#[gpui::test]
+fn opening_on_or_past_the_last_page_finishes_the_chapter(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(6), 99, Mode::Spread);
+    assert_eq!(rig.page(), 5, "past the end opens the last view");
+    assert_eq!(rig.count(FINISHED), 1);
+    rig.keys("end");
+    assert_eq!(rig.count(FINISHED), 1);
+
+    let rig = open(cx, FakeBook::new(6), 5, Mode::Single);
+    assert_eq!(rig.count(FINISHED), 1);
+    let rig = open(cx, FakeBook::new(6), 2, Mode::Single);
+    assert_eq!(rig.count(FINISHED), 0, "finished without reaching the end");
+}
+
+#[gpui::test]
+fn a_book_without_pages_opens_and_closes(cx: &mut TestAppContext) {
+    for mode in [Mode::Single, Mode::Spread, Mode::Webtoon] {
+        let mut rig = open(cx, FakeBook::new(0), 3, mode);
+        rig.keys("end home pagedown pageup left right");
+        rig.wheel(ScrollDelta::Lines(point(0.0, -3.0)));
+        rig.update(|r, cx| r.set_presentation(Presentation::Docked, cx));
+        rig.keys("end pagedown");
+        rig.update(|r, cx| r.set_presentation(Presentation::Mini, cx));
+        rig.update(|r, cx| r.set_presentation(Presentation::Full, cx));
+        rig.update(|r, cx| r.set_mode(Mode::Webtoon, cx));
+        rig.keys("escape");
+        assert_eq!(rig.count(FINISHED), 0, "{mode:?}");
+        assert!(rig.progress().is_empty(), "{mode:?}");
+        assert_eq!(rig.count(ReaderEvent::Close), 1, "{mode:?}");
+    }
+}
+
+/// Draws `frames` more frames and lists the page after each.
+fn settle(rig: &mut Rig<'_>, frames: usize) -> Vec<usize> {
+    (0..frames)
+        .map(|_| {
+            rig.draw();
+            rig.page()
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_strip_opens_where_it_was_asked_and_stays(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, FakeBook::sized(40, 32, 480), 30, Mode::Webtoon);
+    assert!(settle(&mut rig, 20).iter().all(|p| *p == 30));
+    rig.cx.executor().advance_clock(PROGRESS_DEBOUNCE * 2);
+    rig.draw();
+    assert!(rig.progress().is_empty(), "opening reported progress");
+    assert_eq!(rig.count(FINISHED), 0);
+    // Page 30's top is at the top of the window.
+    let anchor = rig.reader.read_with(rig.cx, |r, _| r.anchor());
+    assert_eq!(anchor, Anchor::top_of(30));
+}
+
+#[gpui::test]
+fn switching_to_the_strip_keeps_the_page(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    for (w, h) in [(32, 64), (32, 480), (1000, 1414)] {
+        let mut rig = open(cx, FakeBook::sized(40, w, h), 30, Mode::Single);
+        rig.update(|r, cx| r.set_mode(Mode::Webtoon, cx));
+        assert!(
+            settle(&mut rig, 20).iter().all(|p| *p == 30),
+            "{w}×{h} pages drifted"
+        );
+        rig.cx.executor().advance_clock(PROGRESS_DEBOUNCE * 2);
+        rig.draw();
+        assert!(rig.progress().is_empty(), "{w}×{h}: {:?}", rig.progress());
+    }
+}
+
+#[gpui::test]
+fn the_strip_keeps_its_page_through_dock_and_resize(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, FakeBook::sized(40, 1000, 1414), 30, Mode::Webtoon);
+    rig.update(|r, cx| r.set_presentation(Presentation::Docked, cx));
+    assert_eq!(rig.page(), 30);
+    rig.update(|r, cx| r.set_presentation(Presentation::Full, cx));
+    assert!(settle(&mut rig, 5).iter().all(|p| *p == 30));
+
+    let (w, h) = rig.viewport();
+    rig.cx.simulate_resize(gpui::size(px(w / 2.0), px(h)));
+    assert!(settle(&mut rig, 5).iter().all(|p| *p == 30));
+    assert_eq!(rig.count(FINISHED), 0, "a resize finished the chapter");
+}
+
+#[gpui::test]
+fn a_short_strip_finishes_once(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, FakeBook::sized(3, 480, 200), 0, Mode::Webtoon);
+    rig.wheel(ScrollDelta::Pixels(point(px(0.0), px(-2000.0))));
+    rig.keys("end");
+    assert_eq!(rig.page(), 2);
+    assert_eq!(rig.count(FINISHED), 1);
+}
+
+#[gpui::test]
+fn page_keys_move_the_strip_by_a_screen(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, FakeBook::sized(10, 32, 480), 0, Mode::Webtoon);
+    let (_, h) = rig.viewport();
+    let strip = |rig: &mut Rig<'_>| {
+        rig.reader.read_with(rig.cx, |r, _| {
+            let strip = r.strip_layout();
+            strip.offset_of(r.anchor(), r.stage.h)
+        })
+    };
+    rig.keys("pagedown");
+    assert!((strip(&mut rig) - h * STRIP_PAGE).abs() < 1.0);
+    assert_eq!(rig.page(), 0, "a tall page is still current");
+    rig.keys("pagedown pageup");
+    assert!((strip(&mut rig) - h * STRIP_PAGE).abs() < 1.0);
+    // The arrows still step whole pages.
+    rig.keys("left");
+    assert_eq!(rig.page(), 1);
+}
+
+#[gpui::test]
+fn the_strip_draws_only_what_is_near_the_screen(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, FakeBook::sized(10_000, 32, 48), 5_000, Mode::Webtoon);
+    let drawn = rig.reader.read_with(rig.cx, |r, _| r.stats.1);
+    assert!(drawn > 0 && drawn < 8, "{drawn} pages drawn");
+    assert_eq!(rig.page(), 5_000);
+}
+
+#[gpui::test]
+fn unrelated_images_do_not_redraw_the_reader(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    let notified = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&notified);
+    let reader = rig.reader.clone();
+    rig.cx.update(|_, cx| {
+        cx.observe(&reader, move |_, _| count.set(count.get() + 1))
+            .detach();
+    });
+    let images = rig.images.clone();
+    rig.cx.update(|_, cx| {
+        images.update(cx, |cache, cx| {
+            for i in 0..8 {
+                let bytes: Arc<[u8]> = cbz::page_png(i, 8, 8).into();
+                cache.request(format!("someone-else-{i}"), || ImageInput::Bytes(bytes), cx);
+            }
+        });
+    });
+    rig.draw();
+    assert_eq!(notified.get(), 0, "another key redrew the reader");
+    // One of its own pages arriving does.
+    rig.keys("pagedown pagedown pagedown");
+    assert!(notified.get() > 0);
+}
+
+#[gpui::test]
+fn the_page_scroll_stays_within_a_smaller_page(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::sized(3, 32, 480), 0, Mode::Single);
+    rig.update(|r, cx| r.set_fit(Fit::Width, cx));
+    for _ in 0..40 {
+        rig.wheel(ScrollDelta::Pixels(point(px(0.0), px(-2000.0))));
+    }
+    let scrolled = rig.reader.read_with(rig.cx, |r, _| r.page_scroll);
+    assert!(scrolled > 0.0);
+    let (w, h) = rig.viewport();
+    rig.cx.simulate_resize(gpui::size(px(w / 4.0), px(h)));
+    rig.draw();
+    let (scroll, overflow) = rig
+        .reader
+        .read_with(rig.cx, |r, _| (r.page_scroll, r.page_overflow()));
+    assert!(scroll <= overflow + 0.5, "{scroll} past {overflow}");
+    assert!(scroll < scrolled);
+}
+
+#[gpui::test]
+fn a_page_wider_than_the_screen_pans(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::sized(2, 8000, 100), 0, Mode::Single);
+    rig.update(|r, cx| r.set_fit(Fit::Original, cx));
+    let pan = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.pan_x);
+    rig.wheel(ScrollDelta::Pixels(point(px(-300.0), px(0.0))));
+    assert!((pan(&mut rig) - 300.0).abs() < 0.5);
+    let (w, h) = rig.viewport();
+    let (x, y) = (w / 2.0, h / 2.0);
+    rig.mouse_down(x, y);
+    rig.mouse_move(x - 100.0, y);
+    rig.mouse_up(x - 100.0, y);
+    assert!((pan(&mut rig) - 400.0).abs() < 0.5);
+    rig.wheel(ScrollDelta::Pixels(point(px(-100_000.0), px(0.0))));
+    assert!(
+        (pan(&mut rig) - (8000.0 - w)).abs() < 0.5,
+        "panned past the edge"
+    );
+    assert_eq!(rig.page(), 0, "a sideways wheel turned the page");
+}
+
+#[gpui::test]
+fn the_dock_leaves_room_in_a_narrow_window(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|r, cx| r.set_presentation(Presentation::Docked, cx));
+    let (_, h) = rig.viewport();
+    rig.cx.simulate_resize(gpui::size(px(600.0), px(h)));
+    rig.draw();
+    let bounds = rig.cx.debug_bounds("reader-dock").unwrap();
+    assert!((bounds.size.width.as_f32() - (600.0 - MAIN_MIN)).abs() < 0.5);
+    // Dragging wider still stops there.
+    let edge = bounds.origin.x.as_f32();
+    rig.mouse_down(edge, 300.0);
+    rig.mouse_move(10.0, 300.0);
+    rig.mouse_up(10.0, 300.0);
+    let bounds = rig.cx.debug_bounds("reader-dock").unwrap();
+    assert!(bounds.size.width.as_f32() <= 600.0 - MAIN_MIN + 0.5);
+}
+
+#[gpui::test]
+fn progress_not_yet_reported_can_be_read(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(6), 0, Mode::Single);
+    rig.keys("pagedown");
+    let pending = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.pending_progress());
+    assert_eq!(pending(&mut rig), Some(1));
+    rig.cx.executor().advance_clock(PROGRESS_DEBOUNCE * 2);
+    rig.draw();
+    assert_eq!(pending(&mut rig), None);
+    assert_eq!(rig.progress(), [1]);
+}
+
+#[gpui::test]
+fn wide_pages_stand_alone_in_a_spread(cx: &mut TestAppContext) {
+    let mut source = FakeBook::new(7);
+    source.data[3] = Some(cbz::page_png(3, 96, 48));
+    let mut rig = open(cx, source, 0, Mode::Spread);
+    rig.keys("pagedown");
+    assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.visible()), 1..3);
+    rig.keys("pagedown");
+    assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.visible()), 3..4);
+    rig.keys("pagedown");
+    assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.visible()), 4..6);
+}
+
+#[gpui::test]
+fn pages_over_the_texture_limit_are_cut_or_refused(cx: &mut TestAppContext) {
+    let mut source = FakeBook::sized(3, 32, 480);
+    source.data[2] = Some(cbz::page_png(2, 200, 48));
+    let mut rig = open(cx, source, 0, Mode::Single);
+    rig.update(|r, _| r.set_texture_limit(100));
+    rig.state(0);
+    match rig.state(0) {
+        PageState::Ready(image) => {
+            let heights: Vec<_> = image.tiles.iter().map(|t| t.size(0).height.0).collect();
+            assert_eq!(heights, [100, 100, 100, 100, 80]);
+        }
+        other => panic!("not cut: {other:?}"),
+    }
+    rig.keys("end");
+    assert_eq!(rig.state(2).error(), Some(PageError::TooLarge));
+}
+
+#[test]
+fn the_fixture_draws_short_wide_pages() {
+    for (w, h) in [(1400, 60), (60, 4), (1, 1)] {
+        assert!(cbz::page_png(5, w, h).len() > 8, "{w}×{h}");
+    }
 }

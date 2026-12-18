@@ -57,6 +57,7 @@ reader-error-damaged = The page data is damaged.
 reader-error-unreadable = The file could not be read.
 reader-error-hint = The other pages can still be read.
 reader-retry = Try again
+reader-empty = This book has no pages.
 reader-skipped = { $count ->
     [one] One file in this folder was skipped.
    *[other] { $count } files in this folder were skipped.

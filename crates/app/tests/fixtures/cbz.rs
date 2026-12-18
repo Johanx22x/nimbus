@@ -26,8 +26,9 @@ pub fn page_png(index: usize, width: u32, height: u32) -> Vec<u8> {
     let gutter = (width / 48).max(1);
     let line = (width / 240).max(1);
     let tick = (width / 60).max(1);
-    let split = margin + (height - 2 * margin) * (3 + seed % 4) / 9;
-    let column = margin + (width - 2 * margin) * (2 + seed % 3) / 6;
+    // Saturating: a short, wide page may have less height than margins.
+    let split = margin + height.saturating_sub(2 * margin) * (3 + seed % 4) / 9;
+    let column = margin + width.saturating_sub(2 * margin) * (2 + seed % 3) / 6;
     let image = RgbaImage::from_fn(width, height, |x, y| {
         let inside = x >= margin && x + margin < width && y >= margin && y + margin < height;
         if !inside {

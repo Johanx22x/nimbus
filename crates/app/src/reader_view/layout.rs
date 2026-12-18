@@ -45,32 +45,73 @@ pub enum Presentation {
 }
 
 /// The pages shown together when `page` is the current one, in reading
-/// order. Spreads pair pages after the cover: `[0]`, `[1, 2]`, `[3, 4]`…
+/// order. Spreads pair pages after the cover: `[0]`, `[1, 2]`, `[3, 4]`…,
+/// except that a page `wide` says is a double page stands alone, and the
+/// pairing after it moves on by one.
 #[must_use]
-pub fn view_at(mode: Mode, page: usize, count: usize) -> Range<usize> {
-    let page = page.min(count.saturating_sub(1));
+pub fn view_at(
+    mode: Mode,
+    page: usize,
+    count: usize,
+    wide: &dyn Fn(usize) -> bool,
+) -> Range<usize> {
+    if count == 0 {
+        return 0..0;
+    }
+    let page = page.min(count - 1);
     match mode {
-        Mode::Single | Mode::Webtoon => page..(page + 1).min(count),
-        Mode::Spread if page == 0 => 0..1.min(count),
+        Mode::Single | Mode::Webtoon => page..page + 1,
         Mode::Spread => {
-            let start = page - (page - 1) % 2;
-            start..(start + 2).min(count)
+            if page == 0 {
+                return 0..1;
+            }
+            let mut start = 1;
+            loop {
+                let alone = wide(start) || start + 1 >= count || wide(start + 1);
+                let end = if alone { start + 1 } else { start + 2 };
+                if page < end {
+                    return start..end;
+                }
+                start = end;
+            }
         }
     }
 }
 
 /// The first page of the next view, if there is one.
 #[must_use]
-pub fn next_view(mode: Mode, page: usize, count: usize) -> Option<usize> {
-    let view = view_at(mode, page, count);
+pub fn next_view(
+    mode: Mode,
+    page: usize,
+    count: usize,
+    wide: &dyn Fn(usize) -> bool,
+) -> Option<usize> {
+    let view = view_at(mode, page, count, wide);
     (view.end < count).then_some(view.end)
 }
 
 /// The first page of the previous view, if there is one.
 #[must_use]
-pub fn previous_view(mode: Mode, page: usize, count: usize) -> Option<usize> {
-    let view = view_at(mode, page, count);
-    (view.start > 0).then(|| view_at(mode, view.start - 1, count).start)
+pub fn previous_view(
+    mode: Mode,
+    page: usize,
+    count: usize,
+    wide: &dyn Fn(usize) -> bool,
+) -> Option<usize> {
+    let view = view_at(mode, page, count, wide);
+    (view.start > 0).then(|| view_at(mode, view.start - 1, count, wide).start)
+}
+
+/// At most this many segments in the scrub bar; longer books share them.
+pub const SCRUB_SEGMENTS: usize = 120;
+
+/// The pages each scrub-bar segment stands for, in order.
+#[must_use]
+pub fn scrub_segments(count: usize) -> Vec<Range<usize>> {
+    let segments = count.min(SCRUB_SEGMENTS);
+    (0..segments)
+        .map(|s| s * count / segments..(s + 1) * count / segments)
+        .collect()
 }
 
 /// A width and height in logical pixels.
@@ -176,10 +217,15 @@ pub const DOCK_MAX: f32 = 520.0;
 /// The docked reader's width before it is resized.
 pub const DOCK_DEFAULT: f32 = 420.0;
 
-/// A dock width kept within [`DOCK_MIN`] and [`DOCK_MAX`].
+/// The narrowest the rest of the app gets beside the dock.
+pub const MAIN_MIN: f32 = 320.0;
+
+/// A dock width kept within [`DOCK_MIN`] and [`DOCK_MAX`], and narrow
+/// enough to leave [`MAIN_MIN`] of a `window` that wide to the app.
 #[must_use]
-pub fn clamp_dock(width: f32) -> f32 {
-    width.clamp(DOCK_MIN, DOCK_MAX)
+pub fn clamp_dock(width: f32, window: f32) -> f32 {
+    let room = (window - MAIN_MIN).max(0.0);
+    width.clamp(DOCK_MIN.min(room), DOCK_MAX.min(room))
 }
 
 /// Touchpad travel that turns one page, in logical pixels.
@@ -223,27 +269,60 @@ impl WheelTurns {
 mod tests {
     use super::*;
 
+    const NARROW: &dyn Fn(usize) -> bool = &|_| false;
+
     #[test]
     fn spreads_keep_the_cover_alone() {
         let views: Vec<_> = [0, 1, 2, 3, 4, 5, 6]
             .iter()
-            .map(|p| view_at(Mode::Spread, *p, 6))
+            .map(|p| view_at(Mode::Spread, *p, 6, NARROW))
             .collect();
         assert_eq!(views, [0..1, 1..3, 1..3, 3..5, 3..5, 5..6, 5..6]);
-        assert_eq!(view_at(Mode::Single, 4, 6), 4..5);
-        assert_eq!(view_at(Mode::Webtoon, 9, 6), 5..6);
+        assert_eq!(view_at(Mode::Single, 4, 6, NARROW), 4..5);
+        assert_eq!(view_at(Mode::Webtoon, 9, 6, NARROW), 5..6);
+    }
+
+    #[test]
+    fn a_wide_page_stands_alone_in_a_spread() {
+        let wide = |p: usize| p == 3;
+        let views: Vec<_> = (0..7).map(|p| view_at(Mode::Spread, p, 7, &wide)).collect();
+        assert_eq!(views, [0..1, 1..3, 1..3, 3..4, 4..6, 4..6, 6..7]);
+        // A wide page right after a single one leaves that one alone too.
+        let wide = |p: usize| p == 2;
+        assert_eq!(view_at(Mode::Spread, 1, 5, &wide), 1..2);
+        assert_eq!(view_at(Mode::Spread, 3, 5, &wide), 3..5);
+    }
+
+    #[test]
+    fn empty_books_have_empty_views() {
+        for mode in [Mode::Single, Mode::Spread, Mode::Webtoon] {
+            assert_eq!(view_at(mode, 3, 0, NARROW), 0..0);
+            assert_eq!(next_view(mode, 0, 0, NARROW), None);
+            assert_eq!(previous_view(mode, 0, 0, NARROW), None);
+        }
     }
 
     #[test]
     fn views_step_by_what_they_show() {
-        assert_eq!(next_view(Mode::Spread, 0, 6), Some(1));
-        assert_eq!(next_view(Mode::Spread, 2, 6), Some(3));
-        assert_eq!(next_view(Mode::Spread, 5, 6), None);
-        assert_eq!(previous_view(Mode::Spread, 4, 6), Some(1));
-        assert_eq!(previous_view(Mode::Spread, 1, 6), Some(0));
-        assert_eq!(previous_view(Mode::Spread, 0, 6), None);
-        assert_eq!(next_view(Mode::Single, 4, 6), Some(5));
-        assert_eq!(previous_view(Mode::Single, 4, 6), Some(3));
+        assert_eq!(next_view(Mode::Spread, 0, 6, NARROW), Some(1));
+        assert_eq!(next_view(Mode::Spread, 2, 6, NARROW), Some(3));
+        assert_eq!(next_view(Mode::Spread, 5, 6, NARROW), None);
+        assert_eq!(previous_view(Mode::Spread, 4, 6, NARROW), Some(1));
+        assert_eq!(previous_view(Mode::Spread, 1, 6, NARROW), Some(0));
+        assert_eq!(previous_view(Mode::Spread, 0, 6, NARROW), None);
+        assert_eq!(next_view(Mode::Single, 4, 6, NARROW), Some(5));
+        assert_eq!(previous_view(Mode::Single, 4, 6, NARROW), Some(3));
+    }
+
+    #[test]
+    fn long_books_share_scrub_segments() {
+        assert_eq!(scrub_segments(3), [0..1, 1..2, 2..3]);
+        let long = scrub_segments(10_000);
+        assert_eq!(long.len(), SCRUB_SEGMENTS);
+        assert_eq!(long.first().map(|r| r.start), Some(0));
+        assert_eq!(long.last().map(|r| r.end), Some(10_000));
+        assert!(long.windows(2).all(|w| w[0].end == w[1].start));
+        assert_eq!(scrub_segments(0).len(), 0);
     }
 
     #[test]
@@ -295,10 +374,14 @@ mod tests {
     }
 
     #[test]
-    fn the_dock_stays_within_its_range() {
-        assert_eq!(clamp_dock(100.0), DOCK_MIN);
-        assert_eq!(clamp_dock(900.0), DOCK_MAX);
-        assert_eq!(clamp_dock(400.0), 400.0);
+    fn the_dock_stays_within_its_range_and_the_window() {
+        assert_eq!(clamp_dock(100.0, 1920.0), DOCK_MIN);
+        assert_eq!(clamp_dock(900.0, 1920.0), DOCK_MAX);
+        assert_eq!(clamp_dock(400.0, 1920.0), 400.0);
+        // A narrow window keeps room for the app beside the dock.
+        assert_eq!(clamp_dock(500.0, 800.0), 480.0);
+        assert_eq!(clamp_dock(400.0, 600.0), 280.0);
+        assert_eq!(clamp_dock(400.0, 100.0), 0.0);
     }
 
     #[test]

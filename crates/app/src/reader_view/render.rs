@@ -14,12 +14,11 @@ use reader::Direction;
 
 use super::{
     CloseReader, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, Mode, NextPage, PageError,
-    PageState, Presentation, PreviousPage, ReaderView, TURN_SLIDE, TurnLeft, TurnRight, contain,
-    page_box, snap_animation, turn_animation,
+    PageImage, PageState, Presentation, PreviousPage, ReaderView, TURN_SLIDE, TurnLeft, TurnRight,
+    clamp_dock, contain, page_box, scrub_segments, snap_animation, turn_animation,
 };
 use crate::{
     i18n::Translate,
-    scroll::smooth_scroll,
     theme::{Colors, Theme},
 };
 
@@ -29,29 +28,34 @@ pub const MINI_CARD: Extent = Extent::new(240.0, 384.0);
 /// Height of the docked and mini readers' header and footer rows.
 const ROW: f32 = 40.0;
 
-/// Pages around the current one the strip draws; the rest are blank boxes
-/// of the right size.
-const STRIP_AHEAD: usize = 5;
-const STRIP_BEHIND: usize = 2;
-
 /// `color` at `alpha` opacity: bars over the page are translucent.
 fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
 }
 
 impl Render for ReaderView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.stats.0 += 1;
+        }
+        let viewport = window.viewport_size();
+        self.window_width = viewport.width.as_f32();
         let body = match self.presentation {
-            Presentation::Full => self.render_full(cx),
+            Presentation::Full => self.render_full(window, cx),
             Presentation::Docked => self.render_docked(cx),
-            Presentation::Mini => self.render_mini(cx),
+            Presentation::Mini => self.render_mini(window, cx),
         };
-        let tracking = self.resizing.is_some() || self.drag.is_some();
+        self.load_missing(cx);
+        let tracking = self.resizing.is_some() || self.drag.is_some() || self.pan.is_some();
         let view = cx.entity();
+        let dock = clamp_dock(self.dock_width, self.window_width);
         div()
             .size_full()
             .when(self.presentation == Presentation::Docked, |this| {
-                this.w(px(self.dock_width)).flex_none()
+                this.w(px(dock))
+                    .flex_none()
+                    .debug_selector(|| "reader-dock".into())
             })
             .when(self.presentation == Presentation::Mini, |this| {
                 this.absolute().inset_0()
@@ -114,6 +118,9 @@ fn measure_stage(view: Entity<ReaderView>) -> impl IntoElement {
     measure(view, |this, _, size, _| {
         let changed = this.stage != size;
         this.stage = size;
+        if changed {
+            this.clamp_scroll();
+        }
         changed
     })
 }
@@ -219,7 +226,9 @@ impl ReaderView {
             .h(px(size.h));
         match state {
             PageState::Ready(image) => frame
-                .child(img(ImageSource::Render(image)).w(px(size.w)).h(px(size.h)))
+                .flex()
+                .flex_col()
+                .children(tiles(image, size))
                 .into_any_element(),
             PageState::Loading => frame
                 .bg(theme.colors.placeholder)
@@ -306,7 +315,7 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let view = self.visible();
-        let states: Vec<_> = view.clone().map(|i| (i, self.page_state(i, cx))).collect();
+        let states: Vec<_> = view.clone().map(|i| (i, self.drawn(i, cx))).collect();
         let mut pages: Vec<AnyElement> = states
             .into_iter()
             .map(|(i, state)| {
@@ -317,11 +326,13 @@ impl ReaderView {
         if self.rtl() {
             pages.reverse();
         }
+        let base = -self.pan_x;
         let content = div()
             .relative()
             .flex()
             .flex_none()
             .top(px(-self.page_scroll))
+            .debug_selector(|| "reader-pages".into())
             .children(pages);
         let (direction, serial) = self.turn;
         let reading = if self.rtl() { -1.0 } else { 1.0 };
@@ -329,66 +340,59 @@ impl ReaderView {
         match turn_animation(cx) {
             Some(animation) => content
                 .with_animation(("turn", serial), animation, move |this, t| {
-                    this.left(px(from * (1.0 - t))).opacity(0.4 + 0.6 * t)
+                    this.left(px(base + from * (1.0 - t)))
+                        .opacity(0.4 + 0.6 * t)
                 })
                 .into_any_element(),
-            None => content.into_any_element(),
+            None => content.left(px(base)).into_any_element(),
         }
     }
 
-    /// The vertical strip of every page.
-    fn strip(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.count();
-        let near = self.page.saturating_sub(STRIP_BEHIND)..(self.page + STRIP_AHEAD).min(count);
-        let fit = if self.fit == Fit::Original {
-            Fit::Original
+    /// The vertical strip: only the pages in and near the viewport are
+    /// drawn, each where the strip's layout puts it.
+    fn strip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let strip = self.strip_layout();
+        let view = self.stage.h;
+        let now = cx.background_executor().now();
+        let lag = self.lag_at(now);
+        if lag == 0.0 {
+            self.lag = None;
         } else {
-            Fit::Width
-        };
+            window.request_animation_frame();
+        }
+        let shown = strip.offset_of(self.anchor, view) + lag;
+        // Half a screen above and below is drawn too, for the wheel.
+        let visible = strip.visible((shown - view / 2.0).max(0.0), view * 2.0);
+        self.strip_visible = visible.clone();
+        #[cfg(test)]
+        {
+            self.stats.1 = visible.len();
+        }
+        let fit = self.strip_fit();
         let stage = self.stage;
-        let states: Vec<_> = near.clone().map(|i| (i, self.page_state(i, cx))).collect();
-        let placeholder = Theme::get(cx).colors.placeholder;
-        let mut drawn = states.into_iter();
-        let mut pages = Vec::with_capacity(count);
-        for i in 0..count {
+        let pan = self.pan_x;
+        let mut pages = Vec::with_capacity(visible.len());
+        for i in visible {
+            let page = self.drawn(i, cx);
             let size = page_box(fit, stage, 1, self.size_of(i));
-            if near.contains(&i)
-                && let Some((_, state)) = drawn.next()
-            {
-                pages.push(Self::page_element(i, state, size, false, cx));
+            let left = if size.w > stage.w {
+                -pan
             } else {
-                pages.push(
-                    div()
-                        .flex_none()
-                        .w(px(size.w))
-                        .h(px(size.h))
-                        .bg(placeholder)
-                        .into_any_element(),
-                );
-            }
+                (stage.w - size.w) / 2.0
+            };
+            pages.push(
+                div()
+                    .absolute()
+                    .top(px(strip.top(i) - shown))
+                    .left(px(left))
+                    .child(Self::page_element(i, page, size, false, cx)),
+            );
         }
-        if self.strip_jump {
-            self.strip.handle().scroll_to_top_of_item(self.page);
-        }
-        let view = cx.entity();
-        let strip = div()
-            .id("reader-strip")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(self.strip.handle())
-            .flex()
-            .flex_col()
-            .items_center()
-            .children(pages);
         div()
             .size_full()
             .relative()
-            .child(smooth_scroll(&self.strip, strip))
-            .child(measure(view, |this, _, _, cx| {
-                // Runs after layout, when the strip knows where it is.
-                this.sync_strip(cx);
-                false
-            }))
+            .overflow_hidden()
+            .children(pages)
             .into_any_element()
     }
 
@@ -399,8 +403,8 @@ impl ReaderView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &TurnLeft, _, cx| this.turn_towards(true, cx)))
             .on_action(cx.listener(|this, _: &TurnRight, _, cx| this.turn_towards(false, cx)))
-            .on_action(cx.listener(|this, _: &NextPage, _, cx| this.next(cx)))
-            .on_action(cx.listener(|this, _: &PreviousPage, _, cx| this.previous(cx)))
+            .on_action(cx.listener(|this, _: &NextPage, _, cx| this.page_key(true, cx)))
+            .on_action(cx.listener(|this, _: &PreviousPage, _, cx| this.page_key(false, cx)))
             .on_action(cx.listener(|this, _: &FirstPage, _, cx| this.go_to(0, cx)))
             .on_action(cx.listener(|this, _: &LastPage, _, cx| {
                 let last = this.count().saturating_sub(1);
@@ -409,21 +413,37 @@ impl ReaderView {
             .on_action(cx.listener(|this, _: &CloseReader, _, cx| this.close(cx)))
     }
 
-    /// Wheel input on a paged stage.
-    fn paged_wheel(element: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+    /// Wheel input on the stage.
+    fn wheeled(element: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         element.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-            let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
-            this.wheel(delta, !event.delta.precise(), cx);
+            let delta = event.delta.pixel_delta(window.line_height());
+            this.wheel(
+                delta.x.as_f32(),
+                delta.y.as_f32(),
+                !event.delta.precise(),
+                cx,
+            );
         }))
     }
 
-    fn render_full(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_full(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let view = cx.entity();
-        let paged = self.mode != Mode::Webtoon;
-        let stage = if paged {
+        let stage = if self.count() == 0 {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.colors.text_muted)
+                .child(cx.t("reader-empty"))
+                .into_any_element()
+        } else if self.mode == Mode::Webtoon {
+            self.strip(window, cx)
+        } else {
             let fit = self.fit;
-            let overflows = self.page_overflow() > 0.0;
+            let tall = self.page_overflow() > 0.0;
+            let wide = self.overflow_x() > 0.0;
             let content = self.paged_content(
                 move |this, columns, image| page_box(fit, this.stage, columns, image),
                 false,
@@ -433,13 +453,12 @@ impl ReaderView {
                 .size_full()
                 .overflow_hidden()
                 .flex()
-                .justify_center()
-                .when(overflows, gpui::Styled::items_start)
-                .when(!overflows, gpui::Styled::items_center)
+                .when(wide, gpui::Styled::justify_start)
+                .when(!wide, gpui::Styled::justify_center)
+                .when(tall, gpui::Styled::items_start)
+                .when(!tall, gpui::Styled::items_center)
                 .child(content)
                 .into_any_element()
-        } else {
-            self.strip(cx)
         };
         let root = div()
             .id("reader-full")
@@ -449,6 +468,13 @@ impl ReaderView {
             .bg(theme.colors.background)
             .font_family(theme.font_family.clone())
             .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| this.show_controls(cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.start_pan(event.position.x.as_f32(), event.position.y.as_f32());
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .absolute()
@@ -460,11 +486,7 @@ impl ReaderView {
                 this.child(self.top_bar(cx)).child(self.bottom_bar(cx))
             });
         let root = self.keyed(div().size_full().child(root), cx);
-        if paged {
-            Self::paged_wheel(root, cx).into_any_element()
-        } else {
-            root.into_any_element()
-        }
+        Self::wheeled(root, cx).into_any_element()
     }
 
     fn bar_hover(cx: &mut Context<Self>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
@@ -577,18 +599,21 @@ impl ReaderView {
         let theme = Theme::get(cx).clone();
         let colors = theme.colors;
         let view = self.visible();
-        let segments = (0..self.count())
-            .map(|i| {
-                let shown = i < view.end;
-                let current = view.contains(&i);
+        let segments = scrub_segments(self.count())
+            .into_iter()
+            .enumerate()
+            .map(|(n, pages)| {
+                let shown = pages.start < view.end;
+                let current = pages.start < view.end && view.start < pages.end;
+                let first = pages.start;
                 div()
-                    .id(("scrub", i))
+                    .id(("scrub", n))
                     .flex_1()
                     .h(px(20.0))
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.go_to(i, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.go_to(first, cx)))
                     .child(
                         div()
                             .w_full()
@@ -648,6 +673,7 @@ impl ReaderView {
                 args.set("count", skipped);
                 this.child(
                     div()
+                        .debug_selector(|| "reader-skipped".into())
                         .text_size(theme.text.small)
                         .text_color(colors.text_muted)
                         .child(cx.t_args("reader-skipped", &args)),
@@ -794,7 +820,7 @@ impl ReaderView {
             .child(header)
             .child(stage)
             .child(footer);
-        Self::paged_wheel(self.keyed(panel, cx), cx)
+        Self::wheeled(self.keyed(panel, cx), cx)
     }
 
     fn render_docked(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -830,19 +856,22 @@ impl ReaderView {
             .into_any_element()
     }
 
-    fn render_mini(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let view = cx.entity();
         let area = if self.mini_area.1.w > 0.0 {
             self.mini_area.1
         } else {
-            // Before the first layout: a guess that the next frame fixes.
-            Extent::new(1280.0, 800.0)
+            // Before the first layout: the window, which the next frame
+            // corrects if the area is smaller.
+            let size = window.viewport_size();
+            Extent::new(size.width.as_f32(), size.height.as_f32())
         };
         let target = self.card_origin(area);
         let panel = self.compact(true, cx);
         let card = div()
             .id("mini-card")
+            .debug_selector(|| "mini-card".into())
             .absolute()
             .w(px(MINI_CARD.w))
             .h(px(MINI_CARD.h))
@@ -882,4 +911,25 @@ impl ReaderView {
             .child(placed)
             .into_any_element()
     }
+}
+
+/// The tiles of `image` stacked to fill `size`.
+fn tiles(image: PageImage, size: Extent) -> Vec<AnyElement> {
+    let scale = if image.size.h > 0.0 {
+        size.h / image.size.h
+    } else {
+        0.0
+    };
+    image
+        .tiles
+        .into_iter()
+        .map(|tile| {
+            let h = super::pages::size_of(&tile).h * scale;
+            img(ImageSource::Render(tile))
+                .w(px(size.w))
+                .h(px(h))
+                .flex_none()
+                .into_any_element()
+        })
+        .collect()
 }
