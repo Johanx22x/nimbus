@@ -169,8 +169,12 @@ pub fn card_meta(card: &MediaCard, cx: &App) -> SharedString {
     parts.join(" · ").into()
 }
 
-fn title_of(card: &MediaCard) -> String {
-    card.media.title.preferred().unwrap_or("?").to_owned()
+fn title_of(card: &MediaCard, language: tracker::TitleLanguage) -> String {
+    card.media
+        .title
+        .preferred_in(language)
+        .unwrap_or("?")
+        .to_owned()
 }
 
 impl DiscoverView {
@@ -676,7 +680,7 @@ impl DiscoverView {
     ) -> AnyElement {
         let radius = Theme::get(cx).radii.md;
         let (route, status) = discover::target(&self.index, card);
-        let title = title_of(card);
+        let title = title_of(card, self.services.read(cx).title_language());
         let url = discover::cover_of(&self.index, card);
         let source = url
             .as_ref()

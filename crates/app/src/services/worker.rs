@@ -784,6 +784,68 @@ mod tests {
         assert_eq!(order, ["cleared", "ended", "new lists"]);
     }
 
+    /// The lists carry their account's title language, and another
+    /// account, or none, never shows in the last one's.
+    #[test]
+    fn the_title_language_is_the_accounts_and_goes_with_its_lists() {
+        use tracker::TitleLanguage;
+
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let viewer = |id, language| tracker::Viewer {
+            id: tracker::UserId(id),
+            name: "example-reader".into(),
+            display_adult: None,
+            title_language: language,
+        };
+        f.fake
+            .switch_account(viewer(fixtures::OWNER.0, Some(TitleLanguage::Native)));
+        let mut engine = fixtures::engine(&f, true);
+        let (tx, rx) = async_channel::unbounded();
+        let mut schedule = Schedule::default();
+        let languages = |rx: &async_channel::Receiver<Event>| {
+            let mut out = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                if let Event::Remote(r) = e {
+                    out.push((r.owner.map(|o| o.0), r.title_language));
+                }
+            }
+            out
+        };
+        run_pass(&mut engine, &tx, &mut schedule);
+        assert_eq!(
+            languages(&rx),
+            [(Some(fixtures::OWNER.0), Some(TitleLanguage::Native))]
+        );
+
+        // Another account that does not say: the default order, from the
+        // moment the old lists are cleared.
+        f.fake.switch_account(viewer(8, None));
+        fixtures::sign_in(&f, &mut engine);
+        run_pass(&mut engine, &tx, &mut schedule);
+        assert_eq!(languages(&rx), [(None, None), (Some(8), None)]);
+
+        f.fake
+            .switch_account(viewer(9, Some(TitleLanguage::Romaji)));
+        fixtures::sign_in(&f, &mut engine);
+        run_pass(&mut engine, &tx, &mut schedule);
+        assert_eq!(
+            languages(&rx).last(),
+            Some(&(Some(9), Some(TitleLanguage::Romaji)))
+        );
+
+        // Signed out: the default again.
+        let (reply, _answer) = async_channel::bounded(1);
+        handle(
+            &mut engine,
+            Command::SignOut(reply),
+            &tx,
+            &mut schedule,
+            Duration::ZERO,
+        );
+        assert_eq!(languages(&rx), [(None, None)]);
+    }
+
     #[test]
     fn a_sign_in_as_another_account_ends_the_old_session_before_its_status() {
         use crate::services::sync::tests as fixtures;

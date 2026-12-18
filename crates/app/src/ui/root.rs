@@ -929,6 +929,7 @@ mod tests {
             )],
             custom_lists: std::collections::BTreeMap::default(),
             owner: None,
+            title_language: None,
         }
     }
 

@@ -25,6 +25,8 @@ pub mod schedule;
 pub mod select;
 pub mod settings;
 pub mod sidebar;
+#[cfg(test)]
+mod title_language_tests;
 pub mod work;
 
 use gpui::{

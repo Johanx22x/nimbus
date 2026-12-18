@@ -26,7 +26,7 @@ use std::{
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
     DiscoverFilters, DiscoverList, Error, Genre, MediaCard, MediaDetails, MediaKind, PageRequest,
-    ResultPage, SearchQuery, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
+    ResultPage, SearchQuery, TimeRange, TitleLanguage, Tracker, UserId, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -74,6 +74,17 @@ pub fn adult_content(session: Option<&Session>) -> AdultContent {
         Some(s) if s.viewer.display_adult == Some(true) => AdultContent::Include,
         _ => AdultContent::Exclude,
     }
+}
+
+/// The language titles are shown in first: the one place this is
+/// decided. The account's own setting when there is a session and the
+/// tracker said; otherwise the default order ([`TitleLanguage::default`]).
+/// There is no setting in the app.
+#[must_use]
+pub fn title_language(session: Option<&Session>) -> TitleLanguage {
+    session
+        .and_then(|s| s.viewer.title_language)
+        .unwrap_or_default()
 }
 
 /// What a read was made under: the adult policy it carried and whose
@@ -188,6 +199,13 @@ impl Catalog {
     #[must_use]
     pub fn adult(&self) -> AdultContent {
         self.tag().adult
+    }
+
+    /// The title language for the session as it is now
+    /// ([`title_language`]).
+    #[must_use]
+    pub fn title_language(&self) -> TitleLanguage {
+        title_language(self.session.get(SystemTime::now()).as_ref())
     }
 
     /// The tag a read made now would carry.
@@ -498,6 +516,27 @@ pub(crate) mod tests {
         assert_eq!(browse(&open), (1, ReadTag::anonymous()));
         let last = fake.browses().pop().unwrap();
         assert_eq!(last.adult, AdultContent::Exclude);
+    }
+
+    #[test]
+    fn the_title_language_is_the_accounts_or_the_default() {
+        assert_eq!(title_language(None), TitleLanguage::English);
+        let mut s = session(None);
+        assert_eq!(title_language(Some(&s)), TitleLanguage::English);
+        s.viewer.title_language = Some(TitleLanguage::Native);
+        assert_eq!(title_language(Some(&s)), TitleLanguage::Native);
+        let shared = SharedSession::default();
+        let catalog = Catalog::new(
+            Arc::new(FakeTracker::new(s.viewer.clone())),
+            shared.clone(),
+            inline_runner(),
+            Arc::new(|| {}),
+        );
+        assert_eq!(catalog.title_language(), TitleLanguage::English);
+        shared.set(Some(s));
+        assert_eq!(catalog.title_language(), TitleLanguage::Native);
+        shared.set(None);
+        assert_eq!(catalog.title_language(), TitleLanguage::English);
     }
 
     /// The worker publishes what the viewer said, and nothing when the

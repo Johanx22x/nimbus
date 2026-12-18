@@ -375,6 +375,23 @@ impl Services {
         &self.local
     }
 
+    /// The language the signed-in account shows titles in, from its own
+    /// settings; the default order when signed out or when the account
+    /// did not say. It changes only with the lists ([`Changed::Library`]),
+    /// so a screen that redraws on new lists redraws on a new language.
+    #[must_use]
+    pub fn title_language(&self) -> tracker::TitleLanguage {
+        self.remote.title_language.unwrap_or_default()
+    }
+
+    /// The title language the signed-in account's own settings name, for
+    /// showing where the order comes from; `None` when signed out or when
+    /// the account did not say.
+    #[must_use]
+    pub fn account_title_language(&self) -> Option<tracker::TitleLanguage> {
+        self.remote.title_language
+    }
+
     /// The user's lists.
     #[must_use]
     pub fn remote(&self) -> &RemoteSnapshot {

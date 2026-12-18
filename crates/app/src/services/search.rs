@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tracker::{Media, sync::WorkKey as RemoteKey};
+use tracker::{Media, TitleLanguage, sync::WorkKey as RemoteKey};
 
 use super::{catalog::ReadTag, library::Item, sync::normalise};
 
@@ -26,15 +26,21 @@ pub struct RemoteHit {
 }
 
 impl RemoteHit {
-    /// A hit for `media`.
+    /// A hit for `media`, titled in the default order.
     #[must_use]
     pub fn from_media(media: &Media) -> Self {
+        Self::from_media_in(media, TitleLanguage::default())
+    }
+
+    /// A hit for `media`, titled in `language` first.
+    #[must_use]
+    pub fn from_media_in(media: &Media, language: TitleLanguage) -> Self {
         Self {
             key: RemoteKey {
                 kind: media.kind,
                 id: media.id,
             },
-            title: media.title.preferred().unwrap_or("?").to_owned(),
+            title: media.title.preferred_in(language).unwrap_or("?").to_owned(),
             year: media.start_year,
         }
     }
