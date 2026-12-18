@@ -9,13 +9,17 @@
 //! A tracker image goes through the lanes of the image cache
 //! ([`super::Lane`]):
 //!
-//! 1. [`Lane::Art`]: the resized copy on disk ([`super::thumbs`]) if it
-//!    matches the downloaded original, else the original if it is on
-//!    disk, resized now. Either is shown at once. No network.
-//! 2. [`Lane::Fetch`]: the download, or the revalidation of a copy that
+//! 1. [`Lane::Thumb`]: the resized copy on disk ([`super::thumbs`]) if
+//!    it was made from the downloaded original, which only the cover
+//!    cache's index is asked about ([`CoverFetch::version`]). Shown at
+//!    once. No network, and the original is not read.
+//! 2. [`Lane::Art`]: else the original, if it is on disk, resized now and
+//!    shown at once. No network.
+//! 3. [`Lane::Fetch`]: the download, or the revalidation of a copy that
 //!    is a week old ([`fetch::Limits::revalidate_after`]) while that copy
-//!    is on screen. An unchanged image stops here.
-//! 3. [`Lane::Art`]: decoding and resizing what came, and keeping the
+//!    is on screen. An unchanged image stops here. A cover never
+//!    downloaded comes here straight from step 1.
+//! 4. [`Lane::Art`]: decoding and resizing what came, and keeping the
 //!    resized copy on disk.
 //!
 //! The decoded pixels go to GPUI as they are ([`super::decode::from_rgba`]),
@@ -29,7 +33,10 @@ use super::{
     Job, Lane, Step,
     decode::{self, DecodeError, DecodeLimits},
 };
-use crate::{images::thumbs::ThumbStore, services::covers::CoverFetch};
+use crate::{
+    images::thumbs::{self, Thumb, ThumbStore},
+    services::covers::CoverFetch,
+};
 
 /// The largest slot a cover is drawn in, in logical pixels: the work
 /// page's cover, with room for the widest grid card.
@@ -215,7 +222,7 @@ pub fn remote_job(
         fetch,
         generation,
     });
-    Job::new(Lane::Art, move || from_disk(remote))
+    Job::new(Lane::Thumb, move || Ok(from_thumb(remote)))
 }
 
 /// Logs how long one stage of loading `key` took since `since`, at the
@@ -229,37 +236,64 @@ fn stage(key: &str, stage: &'static str, since: Instant) {
     );
 }
 
-/// Step 1: what is on disk, without any request.
-fn from_disk(r: Arc<Remote>) -> Result<Step, DecodeError> {
+/// Decodes `thumb`, read from `thumbs` under `key`. A damaged one is
+/// deleted; one of the first format gets its colour written in.
+fn show_thumb(
+    thumbs: &ThumbStore,
+    key: &str,
+    thumb: &Thumb,
+) -> Result<gpui::RenderImage, DecodeError> {
     let at = Instant::now();
-    let peek = r.fetch.cached(&r.url, r.generation);
-    stage(&r.key, "peek", at);
-    let at = Instant::now();
-    let thumb = r.fetch.thumbs().and_then(|thumbs| thumbs.get(&r.key));
-    stage(&r.key, "thumb_read", at);
-    if let Some(thumbs) = r.fetch.thumbs()
-        && let Some(thumb) = thumb
-    {
-        // Without the original to compare with (it is downloading, or was
-        // pruned), the copy is shown and the download decides.
-        let current = peek.as_ref().is_none_or(|p| p.version == thumb.version);
-        if current {
-            let at = Instant::now();
-            let decoded = decode::decode(&thumb.bytes, thumb_limits());
-            stage(&r.key, "thumb_decode", at);
-            match decoded {
-                Ok(image) => {
-                    let fresh = peek.as_ref().is_some_and(|p| !p.stale);
-                    return Ok(if fresh {
-                        Step::Done(image)
-                    } else {
-                        Step::Show(image, download(r, Some(thumb.version)))
-                    });
-                }
-                Err(_) => thumbs.remove(&r.key),
+    let decoded = decode::decode(&thumb.bytes, thumb_limits());
+    stage(key, "thumb_decode", at);
+    match &decoded {
+        Ok(image) if thumb.tone.is_none() => {
+            let pixels = image.as_bytes(0).unwrap_or_default();
+            if let Err(e) = thumbs.retone(key, thumb, thumbs::tone(pixels, true)) {
+                tracing::debug!("cannot write a thumbnail's colour: {e}");
             }
         }
+        Ok(_) => {}
+        Err(_) => thumbs.remove(key),
     }
+    decoded
+}
+
+/// Step 1: the resized copy on disk, if it is current. Asks only the
+/// cover cache's index about the original.
+fn from_thumb(r: Arc<Remote>) -> Step {
+    let at = Instant::now();
+    let current = r.fetch.version(&r.url, r.generation);
+    stage(&r.key, "version", at);
+    if let Some(thumbs) = r.fetch.thumbs() {
+        let at = Instant::now();
+        let thumb = thumbs.get(&r.key);
+        stage(&r.key, "thumb_read", at);
+        // Without the original to compare with (it is downloading, or was
+        // pruned), the copy is shown and the download decides.
+        if let Some(thumb) = thumb
+            && current.as_ref().is_none_or(|c| c.version == thumb.version)
+            && let Ok(image) = show_thumb(thumbs, &r.key, &thumb)
+        {
+            return if current.is_some_and(|c| !c.stale) {
+                Step::Done(image)
+            } else {
+                Step::Show(image, download(r, Some(thumb.version)))
+            };
+        }
+    }
+    Step::Then(if current.is_some() {
+        Job::new(Lane::Art, move || from_original(r))
+    } else {
+        download(r, None)
+    })
+}
+
+/// Step 2: the original on disk, resized now, without any request.
+fn from_original(r: Arc<Remote>) -> Result<Step, DecodeError> {
+    let at = Instant::now();
+    let peek = r.fetch.cached(&r.url, r.generation);
+    stage(&r.key, "original_check", at);
     if let Some(p) = peek
         && let Ok(bytes) = super::read_capped(&p.path, fetch::DEFAULT_MAX_BODY)
     {
@@ -319,7 +353,8 @@ pub type ReadFile = fn(&Path) -> Result<Vec<u8>, String>;
 /// The job for the image `read` gets out of the file at `path`, drawn
 /// within `target` under the cache key `key`. When `fetch` keeps resized
 /// copies, the result is kept there too, made again when the file
-/// changes. Runs in [`Lane::Art`] only: it never needs the network.
+/// changes. Its resized copy is read in [`Lane::Thumb`], the file itself
+/// in [`Lane::Art`]: it never needs the network.
 #[must_use]
 pub fn file_job(
     path: std::path::PathBuf,
@@ -329,30 +364,47 @@ pub fn file_job(
     read: ReadFile,
 ) -> Job {
     let generation = fetch.as_ref().map_or(0, |f| f.generation());
-    Job::new(Lane::Art, move || {
+    Job::new(Lane::Thumb, move || {
         let version = file_version(&path);
         let thumbs = fetch.as_ref().and_then(|f| f.thumbs());
         if let (Some(thumbs), Some(version)) = (thumbs, &version)
             && let Some(thumb) = thumbs.get(&key)
             && thumb.version == *version
+            && let Ok(image) = show_thumb(thumbs, &key, &thumb)
         {
-            match decode::decode(&thumb.bytes, thumb_limits()) {
-                Ok(image) => return Ok(Step::Done(image)),
-                Err(_) => thumbs.remove(&key),
-            }
+            return Ok(Step::Done(image));
         }
-        let bytes = read(&path).map_err(DecodeError::Invalid)?;
-        let pixels = shrink(&bytes, target)?;
-        if let (Some(fetch), Some(version)) = (&fetch, &version) {
-            keep(thumbs, &**fetch, generation, &key, &pixels, version);
-        }
-        Ok(Step::Done(decode::from_rgba(pixels)))
+        Ok(Step::Then(Job::new(Lane::Art, move || {
+            from_file(&path, &key, target, fetch.as_deref(), generation, read)
+        })))
     })
+}
+
+/// The second step of [`file_job`]: the file read and resized, and the
+/// resized copy kept.
+fn from_file(
+    path: &Path,
+    key: &str,
+    target: reader::TargetSize,
+    fetch: Option<&dyn CoverFetch>,
+    generation: u64,
+    read: ReadFile,
+) -> Result<Step, DecodeError> {
+    let version = file_version(path);
+    let bytes = read(path).map_err(DecodeError::Invalid)?;
+    let at = Instant::now();
+    let pixels = shrink(&bytes, target)?;
+    stage(key, "original_resize", at);
+    if let (Some(fetch), Some(version)) = (fetch, &version) {
+        keep(fetch.thumbs(), fetch, generation, key, &pixels, version);
+    }
+    Ok(Step::Done(decode::from_rgba(pixels)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::covers::Version;
 
     #[test]
     fn covers_follow_the_display_scale_and_banners_keep_their_width() {
@@ -442,6 +494,10 @@ mod tests {
         peek: std::sync::Mutex<Option<crate::services::covers::Peeked>>,
         fresh: std::sync::Mutex<crate::services::covers::Fetched>,
         fetches: std::sync::atomic::AtomicUsize,
+        /// Looks that read the original, as against the index only.
+        reads: std::sync::atomic::AtomicUsize,
+        /// Whether it answers versions from its index, as the app's does.
+        index: bool,
     }
 
     impl CoverFetch for Disk {
@@ -450,7 +506,22 @@ mod tests {
         }
 
         fn cached(&self, _: &ImageUrl, _: u64) -> Option<crate::services::covers::Peeked> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.peek.lock().unwrap().clone()
+        }
+
+        fn version(&self, url: &ImageUrl, generation: u64) -> Option<Version> {
+            if !self.index {
+                let found = self.cached(url, generation)?;
+                return Some(Version {
+                    version: found.version,
+                    stale: found.stale,
+                });
+            }
+            self.peek.lock().unwrap().clone().map(|p| Version {
+                version: p.version,
+                stale: p.stale,
+            })
         }
 
         fn fetch_fresh(
@@ -469,6 +540,24 @@ mod tests {
     }
 
     impl Disk {
+        fn new(dir: &Path, index: bool) -> Self {
+            Self {
+                thumbs: ThumbStore::open(&dir.join("thumbs"), u64::MAX).unwrap(),
+                peek: std::sync::Mutex::new(None),
+                fresh: std::sync::Mutex::new(crate::services::covers::Fetched {
+                    bytes: png(480, 720),
+                    version: Some("v1".into()),
+                }),
+                fetches: std::sync::atomic::AtomicUsize::new(0),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+                index,
+            }
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         fn fetches(&self) -> usize {
             self.fetches.load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -528,15 +617,7 @@ mod tests {
     fn a_cover_is_shown_from_disk_and_revalidated_behind_it(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
         let dir = tempfile::tempdir().unwrap();
-        let disk = Arc::new(Disk {
-            thumbs: ThumbStore::open(&dir.path().join("thumbs"), u64::MAX).unwrap(),
-            peek: std::sync::Mutex::new(None),
-            fresh: std::sync::Mutex::new(crate::services::covers::Fetched {
-                bytes: png(480, 720),
-                version: Some("v1".into()),
-            }),
-            fetches: std::sync::atomic::AtomicUsize::new(0),
-        });
+        let disk = Arc::new(Disk::new(dir.path(), false));
         let fresh_cache = |cx: &mut gpui::TestAppContext| {
             cx.new(|_| super::super::ImageCache::new(64 * 1024 * 1024))
         };
@@ -594,6 +675,81 @@ mod tests {
         assert_eq!(size, Some((120, 180)), "not the outdated copy");
         assert_eq!(disk.thumbs.get(&key).unwrap().version, "v4");
         assert_eq!(disk.fetches(), 3);
+    }
+
+    #[gpui::test]
+    fn a_current_thumbnail_is_shown_without_reading_its_original(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(Disk::new(dir.path(), true));
+        let fresh_cache = |cx: &mut gpui::TestAppContext| {
+            cx.new(|_| super::super::ImageCache::new(64 * 1024 * 1024))
+        };
+        // Downloaded once and resized; the original is fresh on disk.
+        let (_, size) = load(&disk, &fresh_cache(cx), cx);
+        assert_eq!(size, Some((240, 360)));
+        disk.holds(&dir.path().join("never-read"), "v1", false);
+        let reads = disk.reads();
+
+        // Next launch: the index says the copy is current, and the
+        // original is not even looked at.
+        let (_, size) = load(&disk, &fresh_cache(cx), cx);
+        assert_eq!(size, Some((240, 360)));
+        assert_eq!(disk.reads(), reads, "only the index was asked");
+        assert_eq!(disk.fetches(), 1);
+
+        // The original changed: the copy is out of date, so the original
+        // is read and resized, still with no request.
+        let newer = dir.path().join("newer.png");
+        std::fs::write(&newer, png(120, 180)).unwrap();
+        disk.holds(&newer, "v2", false);
+        let (_, size) = load(&disk, &fresh_cache(cx), cx);
+        assert_eq!(size, Some((120, 180)));
+        assert_eq!(disk.reads(), reads + 1);
+        assert_eq!(disk.fetches(), 1);
+    }
+
+    #[test]
+    fn a_cover_never_downloaded_goes_straight_to_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk: Arc<dyn CoverFetch> = Arc::new(Disk::new(dir.path(), true));
+        let url =
+            ImageUrl::parse("https://img.example.test/c/2.png", &["img.example.test"]).unwrap();
+        let target = Kind::Cover.target(1.0);
+        let job = remote_job(url, key(Kind::Cover, target, "url:c2"), target, disk, 0);
+        assert_eq!(job.lane(), Lane::Thumb);
+        let Ok(Step::Then(next)) = (job.run)() else {
+            panic!("nothing on disk to show");
+        };
+        assert_eq!(next.lane(), Lane::Fetch, "no decode slot on the way");
+    }
+
+    #[gpui::test]
+    fn a_thumbnail_of_the_first_format_gets_its_colour_once_shown(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(Disk::new(dir.path(), true));
+        let key = key(Kind::Cover, Kind::Cover.target(1.0), "url:c1");
+        // A grey cover, kept in the first format: no colour.
+        let grey = image::RgbaImage::from_pixel(24, 36, image::Rgba([90, 90, 90, 255]));
+        disk.thumbs.put(&key, "v1", &grey).unwrap();
+        let thumb = disk.thumbs.get(&key).unwrap();
+        let mut old = crate::images::thumbs::MAGIC_V1.to_vec();
+        old.push(2);
+        old.extend_from_slice(b"v1");
+        old.extend_from_slice(&thumb.bytes);
+        let path = dir.path().join("thumbs").join(thumbs::file_name(&key));
+        std::fs::write(&path, old).unwrap();
+        let disk = Arc::new(Disk::new(dir.path(), true));
+        disk.holds(&dir.path().join("never-read"), "v1", false);
+        assert_eq!(disk.thumbs.tone(&key), None);
+
+        let cache = cx.new(|_| super::super::ImageCache::new(64 * 1024 * 1024));
+        let (_, size) = load(&disk, &cache, cx);
+        assert_eq!(size, Some((24, 36)));
+        let tone = disk.thumbs.tone(&key).expect("written once decoded");
+        assert!(tone.iter().all(|c| c.abs_diff(90) <= 2), "{tone:?}");
+        assert_eq!(disk.fetches(), 0);
     }
 
     /// Counts up on every look at its generation: the cache is emptied

@@ -9,6 +9,10 @@ use std::{
     hash::Hash,
 };
 
+/// Where the order starts: uses count up from here, cold entries down,
+/// and neither runs out.
+const MIDDLE: u64 = 1 << 63;
+
 struct Slot<V> {
     value: V,
     bytes: usize,
@@ -20,7 +24,11 @@ struct Slot<V> {
 pub struct ByteLru<K, V> {
     budget: usize,
     used: usize,
+    /// The next use's place in the order: counts up from the middle.
     tick: u64,
+    /// The next cold entry's place: counts down from the middle, so it
+    /// goes before every other.
+    cold: u64,
     slots: HashMap<K, Slot<V>>,
     order: BTreeMap<u64, K>,
 }
@@ -32,7 +40,8 @@ impl<K: Hash + Eq + Clone, V> ByteLru<K, V> {
         Self {
             budget,
             used: 0,
-            tick: 0,
+            tick: MIDDLE,
+            cold: MIDDLE,
             slots: HashMap::new(),
             order: BTreeMap::new(),
         }
@@ -85,6 +94,18 @@ impl<K: Hash + Eq + Clone, V> ByteLru<K, V> {
     /// value larger than the whole budget is not kept and comes straight
     /// back.
     pub fn insert(&mut self, key: K, value: V, bytes: usize) -> Vec<V> {
+        self.put(key, value, bytes, false)
+    }
+
+    /// [`ByteLru::insert`], but `key` becomes the least recently used, to
+    /// be evicted before every other entry: for a value kept in case it is
+    /// wanted, not because it was. A later [`ByteLru::get`] makes it the
+    /// most recently used like any other.
+    pub fn insert_cold(&mut self, key: K, value: V, bytes: usize) -> Vec<V> {
+        self.put(key, value, bytes, true)
+    }
+
+    fn put(&mut self, key: K, value: V, bytes: usize, cold: bool) -> Vec<V> {
         let mut out = Vec::new();
         if let Some(old) = self.remove(&key) {
             out.push(old);
@@ -102,16 +123,15 @@ impl<K: Hash + Eq + Clone, V> ByteLru<K, V> {
                 out.push(slot.value);
             }
         }
-        self.tick += 1;
-        self.order.insert(self.tick, key.clone());
-        self.slots.insert(
-            key,
-            Slot {
-                value,
-                bytes,
-                tick: self.tick,
-            },
-        );
+        let tick = if cold {
+            self.cold -= 1;
+            self.cold
+        } else {
+            self.tick += 1;
+            self.tick
+        };
+        self.order.insert(tick, key.clone());
+        self.slots.insert(key, Slot { value, bytes, tick });
         self.used += bytes;
         out
     }
@@ -158,6 +178,27 @@ mod tests {
         assert_eq!(lru.get(&"a"), Some(&1));
         assert_eq!(lru.insert("d", 4, 10), [2], "b was the least recently used");
         assert!(lru.contains(&"a") && lru.contains(&"c") && lru.contains(&"d"));
+    }
+
+    #[test]
+    fn a_cold_entry_goes_before_every_other() {
+        let mut lru = ByteLru::new(40);
+        lru.insert("seen-1", 1, 10);
+        lru.insert("seen-2", 2, 10);
+        lru.insert_cold("near", 3, 10);
+        lru.insert_cold("far", 4, 10);
+        // The latest cold one is the coldest, then the earlier one, and
+        // only then what was used.
+        assert_eq!(lru.insert("new-1", 5, 10), [4]);
+        assert_eq!(lru.insert("new-2", 6, 10), [3]);
+        assert_eq!(lru.insert("new-3", 7, 10), [1]);
+
+        // Used once, a cold entry is like any other.
+        let mut lru = ByteLru::new(20);
+        lru.insert("seen", 1, 10);
+        lru.insert_cold("wanted", 2, 10);
+        assert_eq!(lru.get(&"wanted"), Some(&2));
+        assert_eq!(lru.insert("new", 3, 10), [1]);
     }
 
     #[test]

@@ -130,6 +130,7 @@ fn slots(lane: Lane) -> usize {
     match lane {
         Lane::Page => lanes.pages,
         Lane::Fetch => lanes.fetches,
+        Lane::Thumb => lanes.artwork,
         Lane::Art => lanes.art,
     }
 }
@@ -239,7 +240,7 @@ fn bench_warm_start_grid() {
         "warm start, {build} build, {COVERS} covers of 480x720 ({} KiB each on disk), \
          {} slots:",
         thumb_bytes / 1024,
-        slots(Lane::Art)
+        slots(art::remote_job(url(0), key(0), Kind::Cover.target(2.0), warm.clone(), 0).lane)
     );
     println!("  thumbnail folder open: {}", ms(open));
     println!(
