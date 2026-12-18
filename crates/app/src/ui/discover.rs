@@ -46,7 +46,6 @@ use crate::{
     services::{
         Changed, Services,
         catalog::ReadTag,
-        covers,
         discover::{
             self, Discover, Failure, Feed, FeedKey, FeedState, MAX_ITEMS, Mode, Request, seasons_at,
         },
@@ -680,7 +679,7 @@ impl DiscoverView {
         let c = theme.colors;
         let (route, mine) = discover::target(&self.index, card);
         let title = title_of(card);
-        let url = covers::best(&card.cover);
+        let url = discover::cover_of(&self.index, card);
         let source = url
             .as_ref()
             .map_or(cover::Art::Generated, cover::Art::Remote);
@@ -1423,6 +1422,37 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(f.fake.count("browse"), 2);
         assert_eq!(ids(&view, cx).len(), 60);
+    }
+
+    #[gpui::test]
+    fn a_card_without_a_cover_shows_its_list_cover(cx: &mut TestAppContext) {
+        use crate::ui::cover::testing::{Recorder, url, with_art};
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        f.fake
+            .edit_card(1, |c| c.cover = tracker::CoverImages::default());
+        let listed = |id| {
+            with_art(fake::entry(
+                RemoteKind::Anime,
+                id,
+                &format!("Show {id}"),
+                ListStatus::Current,
+                1,
+            ))
+        };
+        let remote = RemoteSnapshot {
+            entries: vec![listed(1), listed(2)],
+            ..RemoteSnapshot::default()
+        };
+        f.services
+            .update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let recorder = Recorder::install(cx);
+        let (view, cx) = windowed(&f, cx);
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        assert!(recorder.asked(&url("list-cover/1.png")), "no card cover");
+        assert!(recorder.asked(&url("cover/2.png")), "the card's own first");
+        assert!(!recorder.asked(&url("list-cover/2.png")));
     }
 
     #[gpui::test]
