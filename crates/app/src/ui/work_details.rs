@@ -696,7 +696,8 @@ fn skeleton(part: Part, count: usize, w: Pixels, h: Pixels, cx: &App) -> AnyElem
 }
 
 /// A section's failure: what happened and a way to try again.
-fn failed<V: TrackedHost>(part: Part, failure: Failure, cx: &mut Context<V>) -> AnyElement {
+/// A section that could not be read, with Retry unless it is hidden.
+pub fn failed<V: TrackedHost>(part: Part, failure: Failure, cx: &mut Context<V>) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let id: &'static str = match part {
         Part::Facts => "work-retry-facts",
@@ -1573,6 +1574,18 @@ pub struct Row {
     pub state: RowState,
 }
 
+/// "Airs 3 Jun" for a row not out yet whose time is known.
+#[must_use]
+pub fn airs_note(r: &Row, cx: &App) -> Option<SharedString> {
+    if r.state != RowState::NotAired {
+        return None;
+    }
+    let day = day_label(r.airing_at?, cx)?;
+    let mut args = FluentArgs::new();
+    args.set("date", day);
+    Some(cx.t_args("remote-work-airs-on", &args))
+}
+
 /// Most rows the Episodes tab holds.
 pub const MAX_ROWS: u32 = 2000;
 
@@ -1582,8 +1595,19 @@ pub const MAX_ROWS: u32 = 2000;
 /// count is known. Empty when nothing is known.
 #[must_use]
 pub fn rows(d: &MediaDetails, episodes: Option<&[EpisodeInfo]>, now: u64) -> Vec<Row> {
-    let m = &d.card.media;
     let progress = d.list_entry.as_ref().map_or(0, |e| e.progress.count);
+    rows_at(d, episodes, progress, now)
+}
+
+/// [`rows`] against `progress`, as the lists have it now.
+#[must_use]
+pub fn rows_at(
+    d: &MediaDetails,
+    episodes: Option<&[EpisodeInfo]>,
+    progress: u32,
+    now: u64,
+) -> Vec<Row> {
+    let m = &d.card.media;
     let known: HashMap<u32, &EpisodeInfo> = episodes
         .unwrap_or_default()
         .iter()
@@ -1847,4 +1871,4 @@ pub fn unix_now() -> u64 {
 
 #[cfg(test)]
 #[path = "work_details_tests.rs"]
-mod tests;
+pub(crate) mod tests;

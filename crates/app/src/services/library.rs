@@ -334,7 +334,7 @@ pub(crate) mod calls {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use domain::{
         ids::{FolderId, WorkId},
         library::{MediaKind as Kind, Work},
@@ -345,7 +345,13 @@ mod tests {
 
     use super::*;
 
-    fn work(id: i64, title: &str, total: u32, done: u32, link: Option<u64>) -> LocalWork {
+    pub(crate) fn work(
+        id: i64,
+        title: &str,
+        total: u32,
+        done: u32,
+        link: Option<u64>,
+    ) -> LocalWork {
         LocalWork {
             work: Work {
                 id: WorkId::from_raw(id),

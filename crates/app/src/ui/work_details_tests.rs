@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// 2031-06-01, the tests' "now".
-const NOW: u64 = 1_937_779_200;
+pub(crate) const NOW: u64 = 1_937_779_200;
 
 fn person(id: u64, name: &str) -> Person {
     Person {
@@ -51,7 +51,7 @@ fn card_of(id: u64, kind: MediaKind, title: &str, adult: bool) -> tracker::Media
     fake.details(id).card
 }
 
-fn page(kind: MediaKind) -> WorkPage {
+pub(crate) fn page(kind: MediaKind) -> WorkPage {
     let tag = |name: &str, percent, spoiler| WorkTag {
         name: name.into(),
         percent,
@@ -118,7 +118,7 @@ fn page(kind: MediaKind) -> WorkPage {
 }
 
 /// A fake with an airing anime (id 1) and a manga (id 2), both full.
-fn fake() -> Arc<CatalogFake> {
+pub(crate) fn fake() -> Arc<CatalogFake> {
     let fake = fake_catalog::shared();
     fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
     fake.put_work(MediaKind::Manga, 2, "Ember Library", false);
@@ -158,7 +158,7 @@ fn fake() -> Arc<CatalogFake> {
     fake
 }
 
-fn key(kind: MediaKind, id: u64) -> RemoteKey {
+pub(crate) fn key(kind: MediaKind, id: u64) -> RemoteKey {
     RemoteKey {
         kind,
         id: RemoteId(id),
@@ -166,9 +166,9 @@ fn key(kind: MediaKind, id: u64) -> RemoteKey {
 }
 
 /// The screen as the root draws it: a cached view beside a sidebar.
-struct Host {
-    left: Pixels,
-    screen: AnyView,
+pub(crate) struct Host {
+    pub(crate) left: Pixels,
+    pub(crate) screen: AnyView,
 }
 
 impl Render for Host {
@@ -574,7 +574,7 @@ fn sections_are_read_only_while_the_page_is_shown(cx: &mut TestAppContext) {
 }
 
 /// A runner that holds its jobs until the test runs them.
-fn held() -> (Arc<Mutex<Vec<Job>>>, Runner) {
+pub(crate) fn held() -> (Arc<Mutex<Vec<Job>>>, Runner) {
     let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
     let q = jobs.clone();
     (jobs, Arc::new(move |job| q.lock().unwrap().push(job)))

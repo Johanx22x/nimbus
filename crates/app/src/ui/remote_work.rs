@@ -651,7 +651,12 @@ fn other_titles(t: &tracker::Title, shown: &str) -> String {
 /// column, and `side`, when there is one, as a panel on their left, as
 /// the prototype's facts panel; below [`SIDE_BESIDE_FROM`] it goes under
 /// them, so the sections come first.
-fn body(width: Pixels, main: Vec<AnyElement>, side: Option<AnyElement>, cx: &App) -> gpui::Div {
+pub(super) fn body(
+    width: Pixels,
+    main: Vec<AnyElement>,
+    side: Option<AnyElement>,
+    cx: &App,
+) -> gpui::Div {
     let theme = Theme::get(cx);
     let beside = width >= px(SIDE_BESIDE_FROM);
     let gap = theme.layout.section_gap;

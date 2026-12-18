@@ -425,12 +425,16 @@ impl AppRoot {
         let discover = self.history.current() == Route::Discover && uncovered;
         self.discover
             .update(cx, |d, cx| d.set_visible(discover, cx));
-        let remote = match self.history.current() {
-            Route::Work(key) => self.remote_only(key, cx).is_some(),
-            _ => false,
-        } && uncovered;
+        let (remote, work) = match self.history.current() {
+            Route::Work(key) => {
+                let remote = self.remote_only(key, cx).is_some();
+                (remote && uncovered, !remote && uncovered)
+            }
+            _ => (false, false),
+        };
         self.remote_work
             .update(cx, |w, cx| w.set_visible(remote, cx));
+        self.work.update(cx, |w, cx| w.set_visible(work, cx));
     }
 
     /// Tells the screen now on top what it shows.
@@ -938,6 +942,29 @@ mod tests {
             custom_lists: std::collections::BTreeMap::default(),
             owner: None,
         }
+    }
+
+    #[gpui::test]
+    fn the_work_page_reads_the_trackers_sections_only_while_shown(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |root, cx| root.work_view().read(cx).tracked_visible())
+        };
+        cx.simulate_keystrokes("ctrl-1");
+        let card = cx.debug_bounds("card-0").expect("the card is drawn");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        assert!(shown(cx));
+        cx.simulate_keystrokes("ctrl-1");
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.history().current(), Route::Library);
+        });
+        assert!(!shown(cx), "hidden behind another screen");
     }
 
     #[gpui::test]
