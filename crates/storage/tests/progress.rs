@@ -41,6 +41,37 @@ fn progress_is_stored_and_older_writes_are_ignored() {
 }
 
 #[test]
+fn reading_keeps_a_completed_chapter_completed_and_the_plain_write_does_not() {
+    let f = Fixture::new();
+    f.store
+        .upsert_library(sample(Path::new("/lib")), at(1))
+        .unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let ch1 = f.store.chapters(series).unwrap()[0].id;
+
+    f.store.set_progress(ch1, read(9, true, 100)).unwrap();
+    let (written, _) = f
+        .store
+        .record_reading_progress(ch1, read(2, false, 200), None)
+        .unwrap();
+    assert!(written);
+    assert_eq!(
+        f.store.progress(ch1).unwrap(),
+        Some(read(2, true, 200)),
+        "the page moves, the chapter stays read"
+    );
+    // A chapter never read is stored as it comes.
+    let ch2 = f.store.chapters(series).unwrap()[1].id;
+    f.store
+        .record_reading_progress(ch2, read(1, false, 200), None)
+        .unwrap();
+    assert!(!f.store.progress(ch2).unwrap().unwrap().completed);
+    // Marking unread on purpose still works through the plain write.
+    f.store.set_progress(ch1, read(0, false, 300)).unwrap();
+    assert!(!f.store.progress(ch1).unwrap().unwrap().completed);
+}
+
+#[test]
 fn unknown_records_are_reported() {
     let f = Fixture::new();
     let err = f
