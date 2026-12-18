@@ -144,19 +144,23 @@ pub fn escape_hidden(s: &str) -> String {
 /// " (3)" and so on for a label already shown. Only for display: the
 /// names as read are what goes back to the tracker.
 pub fn list_labels(names: &[String], cx: &gpui::App) -> Vec<SharedString> {
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // Every label given out so far, numbered ones included, so a number
+    // never repeats a label another list already has.
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     names
         .iter()
         .map(|name| {
-            let mut label = tracker::text::list_label(name);
-            if tracker::text::looks_blank(&label) {
-                label = cx.t("list-untitled").to_string();
+            let mut base = tracker::text::list_label(name);
+            if tracker::text::looks_blank(&base) {
+                base = cx.t("list-untitled").to_string();
             }
-            let n = seen.entry(label.clone()).or_insert(0);
-            *n += 1;
-            if *n > 1 {
-                label = format!("{label} ({n})");
+            let mut label = base.clone();
+            let mut n = 1;
+            while used.contains(&label) {
+                n += 1;
+                label = format!("{base} ({n})");
             }
+            used.insert(label.clone());
             label.into()
         })
         .collect()
@@ -665,6 +669,12 @@ mod tests {
                 "Other"
             ]
         );
+        // A number never gives a label another list already has.
+        let taken: Vec<String> = ["Shelf", "Sh\u{200b}elf", "Shelf (2)", "Shelf"]
+            .map(str::to_owned)
+            .into();
+        let labels = cx.update(|cx| list_labels(&taken, cx));
+        assert_eq!(labels, ["Shelf", "Shelf (2)", "Shelf (2) (2)", "Shelf (3)"]);
         let one = cx.update(|cx| list_label_in(&names, "\u{3164}", cx));
         assert_eq!(one, "Untitled list");
         let missing = cx.update(|cx| list_label_in(&names, "\u{202e}New", cx));
