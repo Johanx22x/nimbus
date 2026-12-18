@@ -47,7 +47,9 @@ use crate::{
 };
 
 /// The schema the code writes. A file of any other version is emptied.
-pub const SCHEMA_VERSION: i64 = 1;
+/// Bumped when the table changes, and when the app changes how it makes
+/// keys or values (2: keys from canonical JSON, no longer `Debug` text).
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The size limit by default: 64 MiB.
 pub const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;

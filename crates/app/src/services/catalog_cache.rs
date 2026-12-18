@@ -18,7 +18,6 @@
 
 use std::{
     collections::BTreeMap,
-    fmt::Debug,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -200,13 +199,52 @@ pub fn airing_fresh_until(episodes: &[AiringEpisode], now: u64, capped: bool) ->
 }
 
 /// The variables of one read, in a canonical order: by name, whatever
-/// order they were given in. A value is written as its `Debug` form, so
-/// every field of a query struct, including fields added later, is part
-/// of the key.
+/// order they were given in. A value is written as JSON with every
+/// object's keys sorted ([`canonical_json`]), so every field of a query
+/// struct, including fields added later, is part of the key, and the
+/// key does not depend on how the standard library formats anything.
+/// A change to how a variable serialises changes its keys: only a miss,
+/// never a mix, and the schema version is bumped with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheKey {
     kind: ReadKind,
-    vars: BTreeMap<&'static str, String>,
+    vars: BTreeMap<&'static str, serde_json::Value>,
+}
+
+/// The version of the key format, written into every key.
+pub const KEY_FORMAT: u32 = 2;
+
+/// `value` as JSON text with the keys of every object in byte order and
+/// no spaces: one text for one value.
+#[must_use]
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let inner: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), canonical_json(v)))
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        scalar => scalar.to_string(),
+    }
+}
+
+fn json(value: &impl Serialize) -> serde_json::Value {
+    // Plain data with string keys always serialises; a value that does
+    // not becomes null, which still keeps reads of different kinds and
+    // other variables apart.
+    serde_json::to_value(value).unwrap_or_else(|e| {
+        tracing::warn!("a catalogue read's variables do not serialise: {e}");
+        serde_json::Value::Null
+    })
 }
 
 impl CacheKey {
@@ -221,15 +259,15 @@ impl CacheKey {
 
     /// Adds the variable `name`.
     #[must_use]
-    pub fn var(mut self, name: &'static str, value: &impl Debug) -> Self {
-        self.vars.insert(name, format!("{value:?}"));
+    pub fn var(mut self, name: &'static str, value: &impl Serialize) -> Self {
+        self.vars.insert(name, json(value));
         self
     }
 
     /// Adds the variable `name`, a set: its order and repeats do not
     /// matter.
     #[must_use]
-    pub fn set<T: Debug + Ord>(
+    pub fn set<T: Serialize + Ord>(
         mut self,
         name: &'static str,
         values: impl IntoIterator<Item = T>,
@@ -237,7 +275,7 @@ impl CacheKey {
         let mut all: Vec<T> = values.into_iter().collect();
         all.sort();
         all.dedup();
-        self.vars.insert(name, format!("{all:?}"));
+        self.vars.insert(name, json(&all));
         self
     }
 
@@ -250,21 +288,22 @@ impl CacheKey {
     /// The text the key is made from, for `tag`'s session.
     #[must_use]
     pub fn canonical(&self, tag: ReadTag) -> String {
-        let viewer = tag
-            .viewer
-            .map_or_else(|| "anonymous".to_owned(), |v| v.0.to_string());
         let adult = match tag.adult {
             tracker::AdultContent::Include => "include",
             tracker::AdultContent::Exclude => "exclude",
         };
-        let mut text = format!("{}|viewer={viewer}|adult={adult}", self.kind.name());
-        for (name, value) in &self.vars {
-            text.push('|');
-            text.push_str(name);
-            text.push('=');
-            text.push_str(value);
-        }
-        text
+        let vars: serde_json::Map<String, serde_json::Value> = self
+            .vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect();
+        canonical_json(&serde_json::json!({
+            "format": KEY_FORMAT,
+            "kind": self.kind.name(),
+            "viewer": tag.viewer.map(|v| v.0),
+            "adult": adult,
+            "vars": vars,
+        }))
     }
 
     /// The key it is kept under for `tag`'s session: its kind, then a
@@ -580,5 +619,42 @@ mod tests {
         assert_eq!(fresh_until(1000, hour, Some(99_000)), 4600);
         // Read after the time, the tracker still naming it: soon again.
         assert_eq!(fresh_until(1000, hour, Some(900)), 1300);
+    }
+
+    #[test]
+    fn key_strings_are_stable() {
+        // Golden: these must not change without a new KEY_FORMAT and a
+        // schema version bump, or every kept answer is silently lost.
+        let key = CacheKey::new(ReadKind::DiscoverList)
+            .var("page", &tracker::PageRequest::first(20))
+            .var("kind", &Some(tracker::MediaKind::Anime))
+            .set("genres", ["Drama", "Comedy"]);
+        let t = tag(Some(7), AdultContent::Exclude);
+        assert_eq!(
+            key.canonical(t),
+            concat!(
+                r#"{"adult":"exclude","format":2,"kind":"discover_list","#,
+                r#""vars":{"genres":["Comedy","Drama"],"kind":"anime","#,
+                r#""page":{"page":1,"per_page":20}},"viewer":7}"#
+            )
+        );
+        assert_eq!(key.stored(t), GOLDEN_STORED);
+        let anonymous = CacheKey::new(ReadKind::Genres).canonical(tag(None, AdultContent::Include));
+        assert_eq!(
+            anonymous,
+            r#"{"adult":"include","format":2,"kind":"genres","vars":{},"viewer":null}"#
+        );
+    }
+
+    const GOLDEN_STORED: &str =
+        "discover_list:64b015dd8fe340f6d10b0a1c1a5f3a7c1a17516602f76fce37bc74928d61150c";
+
+    #[test]
+    fn canonical_json_sorts_nested_keys() {
+        let a = serde_json::json!({"b": {"y": 1, "x": [ {"q": 1, "p": 2} ]}, "a": null});
+        assert_eq!(
+            canonical_json(&a),
+            r#"{"a":null,"b":{"x":[{"p":2,"q":1}],"y":1}}"#
+        );
     }
 }

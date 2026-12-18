@@ -204,7 +204,7 @@ pub enum AdultContent {
 }
 
 /// Which page of results to read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct PageRequest {
     /// 1 for the first page.
     pub page: u32,
@@ -272,7 +272,7 @@ pub struct SearchQuery {
 }
 
 /// The ready-made lists on Discover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum DiscoverList {
     /// Most active now.
     Trending,
@@ -289,7 +289,7 @@ pub enum DiscoverList {
 }
 
 /// The order of a Discover list, set apart from the list itself.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum DiscoverSort {
     /// Most active now.
     #[default]
@@ -308,7 +308,7 @@ pub enum DiscoverSort {
 
 /// Which of a work's titles an A to Z order follows. The tracker sorts
 /// by one of them; pick the one the cards show.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum TitleOrder {
     /// The romanised title.
     #[default]
@@ -320,7 +320,7 @@ pub enum TitleOrder {
 }
 
 /// Narrows a Discover list. Fields left `None` or empty do not filter.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct DiscoverFilters {
     /// The order; `None` keeps the list's own.
     pub sort: Option<DiscoverSort>,
@@ -393,7 +393,7 @@ pub struct Tag {
 
 /// A span of time: from `start` included to `end` excluded, in seconds
 /// since the Unix epoch (UTC).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct TimeRange {
     /// First second included.
     pub start: u64,

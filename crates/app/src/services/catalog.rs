@@ -885,7 +885,7 @@ fn credits_key(kind: ReadKind, key: RemoteKey, page: PageRequest) -> CacheKey {
     part_key(kind, key).var("page", &page)
 }
 
-fn browse_key(
+pub(super) fn browse_key(
     kind: Option<MediaKind>,
     list: DiscoverList,
     filters: &DiscoverFilters,

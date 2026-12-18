@@ -522,3 +522,58 @@ fn the_screens_are_woken_a_minute_after_each_episode_shown_airs() {
     c.airing_view(&mine, day());
     assert_eq!(*lock(&asked), [T0 + 3600 + 60, T0 + 13 * 3600 + 60]);
 }
+
+#[test]
+fn different_filter_sets_never_share_a_key() {
+    use tracker::{
+        DiscoverSort, MediaFormat, ReleaseStatus as Status, Season, SeasonYear, TitleOrder,
+    };
+    let base = DiscoverFilters::default();
+    let with = |f: fn(&mut DiscoverFilters)| {
+        let mut x = base.clone();
+        f(&mut x);
+        x
+    };
+    let sets = [
+        base.clone(),
+        with(|f| f.genres = vec!["Drama".into()]),
+        with(|f| f.genres = vec!["Comedy".into()]),
+        with(|f| f.genres = vec!["Drama".into(), "Comedy".into()]),
+        with(|f| f.tags = vec!["Drama".into()]),
+        with(|f| f.search = Some("Drama".into())),
+        with(|f| f.search = Some(String::new())),
+        with(|f| f.sort = Some(DiscoverSort::Score)),
+        with(|f| f.sort = Some(DiscoverSort::Title(TitleOrder::Native))),
+        with(|f| f.sort = Some(DiscoverSort::Title(TitleOrder::English))),
+        with(|f| f.format = Some(MediaFormat::Tv)),
+        with(|f| f.status = Some(Status::Releasing)),
+        with(|f| f.year = Some(2031)),
+        with(|f| f.season = Some(Season::Spring)),
+        with(|f| {
+            f.year = Some(2031);
+            f.season = Some(Season::Spring);
+        }),
+    ];
+    let tag = super::catalog::ReadTag::anonymous();
+    let page = PageRequest::first(20);
+    let mut keys = std::collections::BTreeSet::new();
+    let mut n = 0;
+    for filters in &sets {
+        for kind in [None, Some(MediaKind::Anime), Some(MediaKind::Manga)] {
+            for list in [
+                DiscoverList::Browse,
+                DiscoverList::Upcoming,
+                DiscoverList::PopularInSeason(SeasonYear {
+                    season: Season::Fall,
+                    year: 2031,
+                }),
+            ] {
+                for p in [page, page.next()] {
+                    keys.insert(super::catalog::browse_key(kind, list, filters, p).stored(tag));
+                    n += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(keys.len(), n, "every read its own key");
+}
