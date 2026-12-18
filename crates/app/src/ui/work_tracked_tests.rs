@@ -502,6 +502,7 @@ fn a_page_the_tracker_hides_says_so_beside_the_list(cx: &mut TestAppContext) {
     assert!(rig.has("work-tabs") && rig.has("work-page-failed"));
     assert!(!rig.has("work-page-retry"), "nothing to try again");
     rig.click("work-tab-episodes");
+    assert!(rig.has("work-groups"), "the list stays");
 }
 
 #[gpui::test]
@@ -679,6 +680,57 @@ fn the_next_chapter_stays_put_when_the_synopsis_arrives(cx: &mut TestAppContext)
     assert_eq!(
         rig.bounds("work-chapter-201").map(|b| b.top()),
         Some(next.top())
+    );
+}
+
+#[gpui::test]
+fn a_list_scrolled_while_the_page_loads_is_left_where_it_was(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let local = LocalSnapshot {
+        works: vec![crate::services::library::tests::work(
+            6,
+            "Ember Library",
+            300,
+            0,
+            Some(2),
+        )],
+    };
+    let (jobs, runner) = fixtures::held();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        runner,
+        local,
+        (1600.0, 900.0),
+        WorkKey::Local(WorkId::from_raw(6)),
+    );
+    let mut snapshot = lists();
+    snapshot.entries[1].progress.count = 200;
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    services.update(rig.cx, |s, cx| {
+        s.apply(Event::Remote(Arc::new(snapshot)), cx);
+    });
+    rig.view.update(rig.cx, |v, cx| {
+        v.chapters = (1..=300)
+            .map(|n| super::tests::row(i64::from(n), None, n, None))
+            .collect();
+        v.groups = None;
+        cx.notify();
+    });
+    rig.draw();
+    rig.draw();
+    // Scrolled down a little while the tracker's page is out.
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll.clone());
+    scroll.handle().set_offset(gpui::point(px(0.0), px(-300.0)));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    drain(&jobs, &mut rig);
+    rig.draw();
+    assert!(rig.has("remote-work-synopsis"), "the page came");
+    assert_eq!(
+        scroll.handle().offset().y,
+        px(-300.0),
+        "not moved to the next"
     );
 }
 

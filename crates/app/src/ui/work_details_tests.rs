@@ -765,6 +765,22 @@ fn rows_follow_the_progress_and_the_airing_schedule() {
     let rows = super::rows(&d, Some(&gap), NOW);
     assert_eq!(rows.len(), 12);
     assert!(rows.iter().all(|r| r.title.is_none()), "{rows:?}");
+    // A third cour, titled 25 to 36 with none missing: numbered 1 to 12.
+    let third: Vec<EpisodeInfo> = cour
+        .iter()
+        .map(|e| EpisodeInfo {
+            number: e.number + 12,
+            title: Some(format!("Part {}", e.number + 12)),
+            airing_at: None,
+        })
+        .collect();
+    let rows = super::rows(&d, Some(&third), NOW);
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0].title.as_deref(), Some("Part 25"));
+    assert_eq!(rows[11].title.as_deref(), Some("Part 36"));
+    // With one missing, the offset is not known.
+    let rows = super::rows(&d, Some(&third[1..]), NOW);
+    assert!(rows.iter().all(|r| r.title.is_none()), "{rows:?}");
     // A schedule that goes on from 13 to 24: its titles keep its numbers.
     let mut continued = cour.clone();
     for e in &mut continued {
@@ -996,17 +1012,67 @@ fn showing_earlier_rows_keeps_the_row_on_screen_where_it_was(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn the_last_earlier_rows_hand_focus_to_the_first_row(cx: &mut TestAppContext) {
+fn the_first_frame_after_showing_earlier_rows_is_already_in_place(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 1080);
+    scroll_to_earlier(&mut rig);
+    let before = top_row(&mut rig, 1071..=1100);
+    let button = rig.bounds("work-earlier-rows").expect("Show earlier");
+    rig.cx
+        .simulate_click(button.center(), gpui::Modifiers::none());
+    rig.draw();
+    // No frame had to move the rows back: the first one drawn after the
+    // click already had them in place.
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.rows_corrected()), 0.0);
+    let id: &'static str = Box::leak(format!("work-row-{}", before.0).into_boxed_str());
+    assert_eq!(rig.bounds(id).map(|b| b.top()), Some(before.1));
+}
+
+#[gpui::test]
+fn a_wheel_scroll_right_after_showing_earlier_rows_is_kept(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 1080);
+    scroll_to_earlier(&mut rig);
+    let before = top_row(&mut rig, 1071..=1100);
+    rig.view.update(rig.cx, RemoteWorkView::show_earlier);
+    // Scrolled 200 px down before the next frame.
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll_handle());
+    let o = scroll.offset();
+    scroll.set_offset(gpui::point(o.x, o.y - px(200.0)));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert!(rig.has("work-row-971"), "the rows above were added");
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.rows_corrected()), 0.0);
+    let id: &'static str = Box::leak(format!("work-row-{}", before.0).into_boxed_str());
+    assert_eq!(rig.bounds(id).map(|b| b.top()), Some(before.1 - px(200.0)));
+}
+
+#[gpui::test]
+fn the_last_earlier_rows_hand_focus_to_the_first_row_in_view(cx: &mut TestAppContext) {
     // From 141: one click shows 41.., the next reaches episode 1.
     let mut rig = runner_at(cx, 150);
     scroll_to_earlier(&mut rig);
     rig.click("work-earlier-rows");
     rig.draw();
-    let first = rig.view.read_with(rig.cx, |v, _| v.first_row());
-    assert!(!rig.cx.update(|window, _| first.is_focused(window)));
+    let (focus, _) = rig.view.read_with(rig.cx, |v, _| v.row_focus());
+    assert!(!rig.cx.update(|window, _| focus.is_focused(window)));
     scroll_to_earlier(&mut rig);
+    let (number, y) = top_row(&mut rig, 41..=200);
     rig.click("work-earlier-rows");
     rig.draw();
     assert!(!rig.has("work-earlier-rows"), "nothing is left above");
-    assert!(rig.cx.update(|window, _| first.is_focused(window)));
+    // The row that was first in view holds focus, where it was: the
+    // view did not move to episode 1.
+    let (focus, at) = rig.view.read_with(rig.cx, |v, _| v.row_focus());
+    assert_eq!(at, Some(number as usize - 1), "episode {number}");
+    let (focused, drawn) = rig
+        .cx
+        .update(|window, _| (focus.is_focused(window), focus.is_rendered(window)));
+    assert!(focused && drawn, "focused {focused}, drawn {drawn}");
+    let id: &'static str = Box::leak(format!("work-row-{number}").into_boxed_str());
+    let row = rig.bounds(id).expect("the focused row");
+    let page = rig.bounds("remote-work").expect("the page");
+    assert_eq!(row.top(), y, "the view stayed");
+    assert!(
+        row.top() >= page.top() && row.bottom() <= page.bottom(),
+        "{row:?} in {page:?}"
+    );
 }

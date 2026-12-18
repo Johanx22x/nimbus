@@ -1210,7 +1210,12 @@ impl WorkView {
                 gpui::canvas(
                     move |bounds, _, cx| {
                         let offset = handle.offset().y.as_f32();
-                        measured.set(Some((bounds.top().as_f32(), offset)));
+                        // Scrolled while the header settles: they went
+                        // where they wanted, so the list is not moved.
+                        let last = measured.replace(Some((bounds.top().as_f32(), offset)));
+                        if settling && last.is_some_and(|(_, o)| (o - offset).abs() > 0.5) {
+                            reveal.set(false);
+                        }
                         if let Some(y) = next {
                             details::reveal_row(&handle, &reveal, (bounds.top(), y), view, cx);
                         }
