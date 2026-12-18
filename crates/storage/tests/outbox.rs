@@ -41,11 +41,13 @@ fn entries_come_out_in_the_order_they_went_in() {
     let first = f
         .store
         .outbox_enqueue(a, &tracker, update(1), at(10))
-        .unwrap();
+        .unwrap()
+        .id;
     let second = f
         .store
         .outbox_enqueue(b, &tracker, update(4), at(11))
-        .unwrap();
+        .unwrap()
+        .id;
     let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
     let order: Vec<_> = pending
         .iter()
@@ -75,7 +77,8 @@ fn a_newer_update_replaces_the_pending_one_and_moves_to_the_back() {
     let stale = f
         .store
         .outbox_enqueue(a, &tracker, update(1), at(10))
-        .unwrap();
+        .unwrap()
+        .id;
     f.store
         .outbox_enqueue(b, &tracker, update(4), at(11))
         .unwrap();
@@ -95,7 +98,8 @@ fn a_newer_update_replaces_the_pending_one_and_moves_to_the_back() {
             },
             at(12),
         )
-        .unwrap();
+        .unwrap()
+        .id;
     assert!(fresh > stale);
     // The ack of the stale send must not drop the fresh update.
     assert!(!f.store.outbox_ack(stale).unwrap());
@@ -115,14 +119,16 @@ fn ids_are_never_reused() {
     let first = f
         .store
         .outbox_enqueue(a, &tracker, update(1), at(10))
-        .unwrap();
+        .unwrap()
+        .id;
     assert!(f.store.outbox_ack(first).unwrap());
     // The table is empty again; a reused id would let a late ack of
     // `first` remove this entry.
     let next = f
         .store
         .outbox_enqueue(b, &tracker, update(1), at(11))
-        .unwrap();
+        .unwrap()
+        .id;
     assert!(next > first);
     assert!(!f.store.outbox_ack(first).unwrap());
     assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 1);
@@ -158,7 +164,8 @@ fn failures_are_counted_and_the_entry_stays() {
     let id = f
         .store
         .outbox_enqueue(a, &tracker, update(1), at(10))
-        .unwrap();
+        .unwrap()
+        .id;
     assert!(f.store.outbox_fail(id, "offline").unwrap());
     assert!(f.store.outbox_fail(id, &"x".repeat(5000)).unwrap());
     let entry = &f.store.outbox_dequeue(&tracker, 10).unwrap()[0];
@@ -225,4 +232,98 @@ fn links_are_set_replaced_found_and_removed() {
         })
         .unwrap_err();
     assert!(matches!(err, Error::NotFound { .. }), "{err}");
+}
+
+#[test]
+fn none_keeps_the_pending_status_and_volumes() {
+    let (f, a, _, tracker) = setup();
+    let completed = ProgressUpdate {
+        chapters: 10,
+        volumes: Some(2),
+        status: Some(ListStatus::Completed),
+    };
+    f.store
+        .outbox_enqueue(a, &tracker, completed, at(10))
+        .unwrap();
+    let later = f
+        .store
+        .outbox_enqueue(a, &tracker, update(10), at(20))
+        .unwrap();
+    assert!(!later.applied, "an update that changes nothing is skipped");
+    let more = f
+        .store
+        .outbox_enqueue(a, &tracker, update(11), at(30))
+        .unwrap();
+    assert!(more.applied);
+
+    let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, more.id);
+    assert_eq!(
+        pending[0].update,
+        ProgressUpdate {
+            chapters: 11,
+            volumes: Some(2),
+            status: Some(ListStatus::Completed),
+        }
+    );
+}
+
+#[test]
+fn a_late_update_cannot_lower_or_overwrite_a_newer_one() {
+    let (f, a, _, tracker) = setup();
+    let newer = ProgressUpdate {
+        chapters: 12,
+        volumes: None,
+        status: Some(ListStatus::Current),
+    };
+    let first = f.store.outbox_enqueue(a, &tracker, newer, at(100)).unwrap();
+    let late = ProgressUpdate {
+        chapters: 11,
+        volumes: None,
+        status: Some(ListStatus::Paused),
+    };
+    let skipped = f.store.outbox_enqueue(a, &tracker, late, at(90)).unwrap();
+    assert_eq!(
+        skipped,
+        storage::Enqueued {
+            id: first.id,
+            applied: false
+        }
+    );
+    let pending = &f.store.outbox_dequeue(&tracker, 10).unwrap()[0];
+    assert_eq!(pending.update, newer);
+    assert_eq!(pending.enqueued_at, at(100));
+
+    // A late update still fills what the pending one lacks.
+    let late_volumes = ProgressUpdate {
+        chapters: 11,
+        volumes: Some(3),
+        status: None,
+    };
+    assert!(
+        f.store
+            .outbox_enqueue(a, &tracker, late_volumes, at(95))
+            .unwrap()
+            .applied
+    );
+    let pending = &f.store.outbox_dequeue(&tracker, 10).unwrap()[0];
+    assert_eq!(pending.update.chapters, 12);
+    assert_eq!(pending.update.volumes, Some(3));
+    assert_eq!(pending.update.status, Some(ListStatus::Current));
+    assert_eq!(pending.enqueued_at, at(100));
+
+    // Even a newer update does not lower progress in the outbox.
+    assert!(
+        !f.store
+            .outbox_enqueue(a, &tracker, update(5), at(200))
+            .unwrap()
+            .applied
+    );
+    assert_eq!(
+        f.store.outbox_dequeue(&tracker, 10).unwrap()[0]
+            .update
+            .chapters,
+        12
+    );
 }

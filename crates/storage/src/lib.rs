@@ -54,4 +54,5 @@ mod tracker;
 
 pub use error::{Error, Result};
 pub use library::ScanReport;
+pub use outbox::Enqueued;
 pub use store::{Options, Store};
