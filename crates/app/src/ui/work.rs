@@ -98,6 +98,14 @@ pub struct Group {
     pub rows: Vec<Row>,
 }
 
+/// Whether the tracker's count, `tracker_progress`, covers a chapter
+/// numbered `number`. Chapter 0 and unnumbered ones are never covered:
+/// the count says how many were read from chapter 1.
+#[must_use]
+pub fn read_on_tracker(number: Option<domain::library::Number>, tracker_progress: u32) -> bool {
+    number.is_some_and(|n| n.floor() > 0 && n.floor() <= tracker_progress)
+}
+
 /// Groups chapters by volume. A chapter counts as read when it was read
 /// to the end here, or its number is within `tracker_progress`.
 pub fn chapter_groups(rows: &[ChapterRow], tracker_progress: u32, cx: &gpui::App) -> Vec<Group> {
@@ -109,8 +117,8 @@ pub fn chapter_groups(rows: &[ChapterRow], tracker_progress: u32, cx: &gpui::App
     let mut groups: BTreeMap<Option<u32>, Vec<Row>> = BTreeMap::new();
     for r in rows {
         let number = r.chapter.number;
-        let done = r.progress.is_some_and(|p| p.completed)
-            || number.is_some_and(|n| n.floor() > 0 && n.floor() <= tracker_progress);
+        let done =
+            r.progress.is_some_and(|p| p.completed) || read_on_tracker(number, tracker_progress);
         let state = if Some(r.chapter.id) == current {
             RowState::Current
         } else if done {

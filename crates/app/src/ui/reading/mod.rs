@@ -38,7 +38,7 @@ use gpui::{
 };
 use reader::PageSource;
 
-use super::work::chapter_label;
+use super::work::{chapter_label, read_on_tracker};
 use crate::{
     i18n::Translate,
     images::ImageCache,
@@ -76,9 +76,11 @@ pub enum ReadingEvent {
 /// Where reading a work resumes: the index into `rows` and the page.
 ///
 /// A chapter asked for opens where it was left, or from the start once
-/// read. Otherwise reading resumes in the chapter touched last, or the one
-/// after it when that one was finished; a work never opened here starts at
-/// the first chapter past `tracker_progress`.
+/// read. Otherwise reading resumes in the chapter touched last, or, when
+/// that one was finished, in the first chapter after it not read yet: a
+/// chapter read again does not send Continue back to its neighbour. A
+/// work never opened here starts at the first chapter the tracker does not
+/// count as read ([`read_on_tracker`]).
 #[must_use]
 pub fn resume(
     rows: &[ChapterRow],
@@ -100,16 +102,18 @@ pub fn resume(
         .max_by_key(|(i, p)| (p.updated_at, *i));
     match latest {
         Some((i, p)) if !p.completed => Some((i, start_of(&rows[i]))),
-        Some((i, _)) => match rows.get(i + 1) {
-            Some(next) => Some((i + 1, start_of(next))),
-            None => Some((i, 0)),
-        },
+        Some((i, _)) => {
+            let unread = rows
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, r)| !r.progress.is_some_and(|p| p.completed));
+            Some(unread.map_or((rows.len() - 1, 0), |(j, r)| (j, start_of(r))))
+        }
         None => {
-            let unread = rows.iter().position(|r| {
-                r.chapter
-                    .number
-                    .is_none_or(|n| n.floor() > tracker_progress)
-            });
+            let unread = rows
+                .iter()
+                .position(|r| !read_on_tracker(r.chapter.number, tracker_progress));
             Some((unread.unwrap_or(rows.len().checked_sub(1)?), 0))
         }
     }

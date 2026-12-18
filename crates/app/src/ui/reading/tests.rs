@@ -113,6 +113,39 @@ fn reading_resumes_where_it_was_left() {
 }
 
 #[test]
+fn chapter_zero_is_never_read_on_the_tracker() {
+    let rows = [
+        row(1, Some(0), None),
+        row(2, Some(1), None),
+        row(3, Some(2), None),
+    ];
+    assert_eq!(
+        resume(&rows, 1, None),
+        Some((0, 0)),
+        "chapter 0 comes first"
+    );
+}
+
+#[test]
+fn reading_an_earlier_chapter_again_keeps_continue_at_the_furthest() {
+    let rows = [
+        row(1, Some(1), Some((4, true, 9))),
+        row(2, Some(2), Some((4, true, 2))),
+        row(3, Some(3), None),
+    ];
+    assert_eq!(resume(&rows, 0, None), Some((2, 0)), "past chapter 2");
+    let all = [
+        row(1, Some(1), Some((4, true, 9))),
+        row(2, Some(2), Some((4, true, 2))),
+    ];
+    assert_eq!(
+        resume(&all, 0, None),
+        Some((1, 0)),
+        "all read: the last one"
+    );
+}
+
+#[test]
 fn modes_convert_both_ways() {
     for mode in [Mode::Single, Mode::Spread, Mode::Webtoon] {
         assert_eq!(mode_of(stored_mode(mode)), mode);
