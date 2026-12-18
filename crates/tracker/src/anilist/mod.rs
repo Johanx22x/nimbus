@@ -692,11 +692,21 @@ impl Tracker for Client {
         kind: MediaKind,
         from: &str,
         to: &str,
+        resume: bool,
     ) -> Result<Vec<String>, Error> {
         let to = valid_list_name(to).ok_or(Error::Invalid("not a valid list name"))?;
         let from = from.trim();
         if from == to {
             return self.custom_lists(token, kind);
+        }
+        let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        // Add-then-delete would be unsafe for a change of case: if the
+        // tracker compares names without case, deleting `from` could
+        // delete the new list too.
+        if same(from, to) {
+            return Err(Error::Invalid(
+                "a rename that only changes case is not supported",
+            ));
         }
         // Not a rewrite of the name set: whether the tracker carries the
         // entries over to a renamed name is not documented. Instead: add
@@ -706,6 +716,12 @@ impl Tracker for Client {
         let names = self.custom_lists(token, kind)?;
         let has_from = names.iter().any(|n| n == from);
         let has_to = names.iter().any(|n| n == to);
+        let name_in_use = names.iter().any(|n| n != from && same(n, to));
+        // Only an exact `to` can be the target of a resume; anything else
+        // that matches it in some case is another list.
+        if name_in_use && !(resume && has_to) {
+            return Err(Error::Conflict("a list with that name already exists"));
+        }
         if !has_from && !has_to {
             return Err(Error::NotFound);
         }

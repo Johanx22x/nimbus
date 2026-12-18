@@ -552,7 +552,7 @@ fn rename_moves_entries_then_deletes_the_old_list() {
         ),
     ]);
     let names = c
-        .rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New")
+        .rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New", false)
         .unwrap();
     assert_eq!(names, vec!["Other", "Made On Site", "New"]);
     let reqs: Vec<Value> = (0..6).map(|i| sent(&server, i)).collect();
@@ -584,12 +584,12 @@ fn rename_resumes_and_refuses_unknown_lists() {
         Canned::json(200, &names_json("Viewer", &[], &["New"])),
         Canned::json(200, &names_json("Viewer", &[], &["Other"])),
     ]);
-    c.rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New")
+    c.rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New", true)
         .unwrap();
     let queries_sent: Vec<Value> = (0..4).map(|i| sent(&server, i)["query"].clone()).collect();
     assert!(!queries_sent.contains(&json!(queries::SET_CUSTOM_LISTS)));
     assert_eq!(
-        c.rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New"),
+        c.rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New", true),
         Err(Error::NotFound)
     );
     assert_eq!(server.requests().len(), 5);
@@ -716,4 +716,33 @@ fn both_custom_list_shapes_are_read() {
         vec!["B".to_owned()]
     );
     assert_eq!(enabled_lists(Some(Value::Null)), Vec::<String>::new());
+}
+
+#[test]
+fn rename_onto_an_existing_list_is_a_conflict_not_a_merge() {
+    let (c, server) = client(vec![
+        Canned::json(200, &names_json("Viewer", &[], &["Old", "New"])),
+        Canned::json(200, &names_json("Viewer", &[], &["Old", "new"])),
+        Canned::json(200, &names_json("Viewer", &[], &["Old", "NEW"])),
+    ]);
+    let rename =
+        |resume| c.rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New", resume);
+    let conflict = Err(Error::Conflict("a list with that name already exists"));
+    // Exact name, not resuming.
+    assert_eq!(rename(false), conflict);
+    // Same name in another case, with or without resume.
+    assert_eq!(rename(false), conflict);
+    assert_eq!(rename(true), conflict);
+    // Only the fresh reads went out: no write, no move, no delete.
+    let sent_queries: Vec<Value> = (0..3).map(|i| sent(&server, i)["query"].clone()).collect();
+    assert_eq!(sent_queries, vec![json!(queries::CUSTOM_LISTS); 3]);
+
+    // A change of case only is refused before any request.
+    assert_eq!(
+        c.rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "OLD", false),
+        Err(Error::Invalid(
+            "a rename that only changes case is not supported"
+        ))
+    );
+    assert_eq!(server.requests().len(), 3);
 }

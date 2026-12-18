@@ -42,6 +42,9 @@ pub enum Error {
     /// The adapter does not support this call; see
     /// [`crate::Capabilities`].
     Unsupported(&'static str),
+    /// The change would collide with something that exists, e.g. a list
+    /// with that name.
+    Conflict(&'static str),
 }
 
 impl Error {
@@ -80,6 +83,7 @@ impl fmt::Display for Error {
             Self::Decode(m) => write!(f, "unexpected response from the tracker: {m}"),
             Self::Invalid(m) => write!(f, "request refused: {m}"),
             Self::Unsupported(what) => write!(f, "this tracker does not support {what}"),
+            Self::Conflict(m) => write!(f, "conflict: {m}"),
         }
     }
 }

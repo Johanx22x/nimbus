@@ -176,13 +176,24 @@ pub trait Tracker: Send + Sync {
     }
 
     /// Renames a custom list, keeping its entries. May take one request
-    /// per entry; when it stops on an error, calling it again resumes.
-    /// Returns the names as the tracker now has them.
+    /// per entry. Returns the names as the tracker now has them.
+    ///
+    /// Names are compared without regard to case, because the tracker's
+    /// case rules are not known: `to` may not match any other list in any
+    /// case, and a rename that changes only the case is refused.
+    ///
+    /// A rename that stopped on an error leaves both lists; call again
+    /// with `resume` set to finish it. Without `resume`, an existing `to`
+    /// is a collision, never a merge.
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] when neither name exists; [`Error::Invalid`]
-    /// when `to` is not a valid name.
+    /// - [`Error::Conflict`] when a list named `to` (in any case) already
+    ///   exists and `resume` is not set, or when resuming finds only a
+    ///   list whose name differs from `to` in case.
+    /// - [`Error::Invalid`] when `to` is not a valid name, or the rename
+    ///   only changes case.
+    /// - [`Error::NotFound`] when neither name exists.
     fn rename_custom_list(
         &self,
         _token: &AccessToken,
@@ -190,6 +201,7 @@ pub trait Tracker: Send + Sync {
         _kind: MediaKind,
         _from: &str,
         _to: &str,
+        _resume: bool,
     ) -> Result<Vec<String>, Error> {
         Err(Error::Unsupported("custom lists"))
     }
