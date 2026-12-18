@@ -925,6 +925,7 @@ mod tests {
             .iter()
             .map(|(n, a)| Genre {
                 name: (*n).into(),
+                label: (*n).into(),
                 adult_only: *a,
             })
             .collect();
@@ -1041,6 +1042,7 @@ mod tests {
         d.set_vocabulary(
             Some(&[Genre {
                 name: "Drama".into(),
+                label: "Drama".into(),
                 adult_only: false,
             }]),
             None,
@@ -1359,6 +1361,7 @@ mod tests {
 
         let genre = |name: &str, adult_only| Genre {
             name: name.into(),
+            label: name.into(),
             adult_only,
         };
         let genres = [genre("Drama", false), genre("Adult only", true)];

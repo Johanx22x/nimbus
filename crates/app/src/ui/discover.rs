@@ -966,20 +966,23 @@ impl DiscoverView {
     /// The groups of the Genres and tags control.
     fn name_groups(&self, f: &Filters, cx: &App) -> Vec<multi_select::Group> {
         let chosen = |names: &[String]| names.iter().cloned().map(SharedString::from).collect();
-        // A tag is handed back by its name as the tracker sent it, and
-        // shows its cleaned label.
-        let tags = self.tags.ready().map_or_else(Vec::new, |all| {
-            discover::shown_tags(all, Self::tag_of(&self.services, cx).adult)
+        // A genre or tag is handed back by its name as the tracker sent
+        // it, and shows its cleaned label.
+        let adult = Self::tag_of(&self.services, cx).adult;
+        let genres: Vec<&Genre> = self.genres.ready().map_or_else(Vec::new, |all| {
+            all.iter()
+                .filter(|g| adult == AdultContent::Include || !g.adult_only)
+                .collect()
         });
+        let tags = self
+            .tags
+            .ready()
+            .map_or_else(Vec::new, |all| discover::shown_tags(all, adult));
         vec![
             multi_select::Group {
                 title: cx.t("discover-names-genres"),
-                options: self
-                    .genre_names(cx)
-                    .into_iter()
-                    .map(SharedString::from)
-                    .collect(),
-                labels: Vec::new(),
+                labels: genres.iter().map(|g| g.label.clone().into()).collect(),
+                options: genres.iter().map(|g| g.name.clone().into()).collect(),
                 chosen: chosen(&f.genres),
             },
             multi_select::Group {
@@ -1237,7 +1240,24 @@ impl DiscoverView {
             args.set("text", text.clone());
             parts.push(cx.t_args("discover-caption-search", &args));
         }
-        let names: Vec<&str> = f.genres.iter().chain(&f.tags).map(String::as_str).collect();
+        // Said by their labels; the names are what is sent.
+        let genres = self.genres.ready().unwrap_or_default();
+        let tags = self.tags.ready().unwrap_or_default();
+        let names: Vec<&str> = f
+            .genres
+            .iter()
+            .map(|n| {
+                genres
+                    .iter()
+                    .find(|g| g.name == *n)
+                    .map_or(n.as_str(), |g| &g.label)
+            })
+            .chain(f.tags.iter().map(|n| {
+                tags.iter()
+                    .find(|t| t.name == *n)
+                    .map_or(n.as_str(), |t| &t.label)
+            }))
+            .collect();
         if !names.is_empty() {
             parts.push(names.join(", ").into());
         }
@@ -3294,5 +3314,28 @@ mod tests {
         view.update(cx, |v, cx| v.set_title_order(TitleOrder::Romaji, cx));
         settle(cx);
         assert_eq!(f.fake.count("browse"), reads + 1, "only the score list");
+    }
+
+    #[gpui::test]
+    fn names_are_shown_by_their_labels_and_sent_by_their_names(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=3);
+        f.fake.set_tags(&[("Time\u{200b}Skip", false)]);
+        f.fake.label_tag("Time\u{200b}Skip", "Time Skip");
+        f.fake.tag_work(2, &["Time\u{200b}Skip"]);
+        let view = headless(&f, cx);
+        show(&view, cx);
+        view.update(cx, |v, cx| {
+            v.update_filters(|f| f.toggle_tag("Time\u{200b}Skip"), cx);
+        });
+        settle(cx);
+        let last = f.fake.browses().pop().unwrap();
+        assert_eq!(last.filters.tags, ["Time\u{200b}Skip"], "sent as received");
+        assert_eq!(ids(&view, cx), [2]);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.caption(cx), "Trending now · Time Skip");
+            let menu = v.controls.names.read(cx);
+            assert_eq!(menu.label(), Some("Time Skip".into()));
+        });
     }
 }

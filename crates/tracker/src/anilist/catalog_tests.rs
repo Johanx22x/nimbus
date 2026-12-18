@@ -564,6 +564,7 @@ fn tags_are_read_once_each_and_unknown_flags_count_as_adult() {
         { "name": "No Flag", "category": null, "isAdult": null },
         { "name": "Bad\u{7}Name", "category": "Theme", "isAdult": false },
         { "name": "Odd\u{200b}Name", "category": "Theme", "isAdult": false },
+        { "name": "\u{200b}", "category": "Theme", "isAdult": false },
         { "name": null, "category": "Theme", "isAdult": false },
         null
     ] } })
@@ -896,6 +897,8 @@ fn genres_keep_valid_names_once_and_flag_the_adult_only_one() {
         json!("x".repeat(65)),
         json!("y".repeat(64)),
         json!("   "),
+        json!("Odd\u{200b}Genre"),
+        json!("\u{200b}"),
     ];
     list.extend((0..200).map(|n| json!(format!("Genre {n}"))));
     let body = json!({ "data": { "GenreCollection": list } }).to_string();
@@ -905,8 +908,12 @@ fn genres_keep_valid_names_once_and_flag_the_adult_only_one() {
     let y = "y".repeat(64);
     assert_eq!(
         names(&genres[..5]),
-        ["Drama", "Hentai", "HENTAI", y.as_str(), "Genre 0"]
+        ["Drama", "Hentai", "HENTAI", y.as_str(), "Odd\u{200b}Genre"]
     );
+    // Sent back exactly as it came; only the label is cleaned, and a
+    // name with nothing to show is not offered.
+    assert_eq!(genres[4].label, "OddGenre");
+    assert_eq!(genres[5].name, "Genre 0");
     let adult: Vec<_> = genres.iter().filter(|g| g.adult_only).collect();
     let adult: Vec<_> = adult.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(adult, ["Hentai", "HENTAI"], "matched in any case");
@@ -1270,7 +1277,11 @@ fn titles_and_genres_lose_invisible_characters() {
     assert_eq!(card.media.title.native, None);
     assert_eq!(card.genres, ["Drama", "Mys tery"]);
     assert_eq!(card.media.synonyms, ["Other Name"]);
-    assert_eq!(names(&c.genres().unwrap()), ["Romance"]);
+    // A genre is sent back as it came and shown by its cleaned label;
+    // one with nothing to show is left out.
+    let genres = c.genres().unwrap();
+    assert_eq!(names(&genres), ["Ro\u{202e}mance"]);
+    assert_eq!(genres[0].label, "Romance");
 }
 
 #[test]

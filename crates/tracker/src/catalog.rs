@@ -355,8 +355,12 @@ pub struct BrowseQuery {
 /// A genre a Discover list can be narrowed by.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Genre {
-    /// Its name, as [`DiscoverFilters::genres`] takes it.
+    /// Its name exactly as the tracker sent it, which is what
+    /// [`DiscoverFilters::genres`] takes.
     pub name: String,
+    /// The name made safe to show: one line, free of invisible
+    /// characters.
+    pub label: String,
     /// Every work in it is adult: a filter for it shows nothing while
     /// adult works are excluded.
     pub adult_only: bool,

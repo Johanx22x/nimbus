@@ -157,6 +157,7 @@ impl CatalogFake {
             .iter()
             .map(|(name, adult_only)| Genre {
                 name: (*name).to_owned(),
+                label: (*name).to_owned(),
                 adult_only: *adult_only,
             })
             .collect();
@@ -173,6 +174,13 @@ impl CatalogFake {
                 adult: *adult,
             })
             .collect();
+    }
+
+    /// Gives the tag `name` the label `label` to show.
+    pub(crate) fn label_tag(&self, name: &str, label: &str) {
+        for t in lock(&self.state).tags.iter_mut().filter(|t| t.name == name) {
+            label.clone_into(&mut t.label);
+        }
     }
 
     /// Gives the work `id` these tags, for the tag filter.

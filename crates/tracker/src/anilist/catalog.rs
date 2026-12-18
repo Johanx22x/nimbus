@@ -584,19 +584,21 @@ impl Client {
             .unwrap_or_default()
             .into_iter()
             .flatten()
-            // A name that is not one the tracker could filter by as sent
-            // is left out, not changed: a filter needs the exact name.
-            .filter(|g| !g.chars().any(char::is_control))
-            .map(|g| label(&g, MAX_GENRE_CHARS + 1))
-            .filter(|g| !g.is_empty() && g.chars().count() <= MAX_GENRE_LEN)
-            .filter(|g| seen.insert(g.clone()))
-            .take(MAX_GENRES)
-            .map(|name| Genre {
-                adult_only: ADULT_ONLY_GENRES
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(&name)),
-                name,
+            // The name goes back exactly as it came, so one that could not
+            // be sent is left out, and so is one with nothing to show.
+            .filter(|g| filter_name(g))
+            .filter_map(|name| {
+                let shown = label(&name, MAX_GENRE_CHARS);
+                (!shown.is_empty()).then(|| Genre {
+                    adult_only: ADULT_ONLY_GENRES
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&name)),
+                    label: shown,
+                    name,
+                })
             })
+            .filter(|g| seen.insert(g.name.clone()))
+            .take(MAX_GENRES)
             .collect())
     }
 
@@ -628,16 +630,16 @@ impl Client {
                     return None;
                 }
                 let shown = label(&name, MAX_GENRE_CHARS);
+                if shown.is_empty() {
+                    // Nothing to show: not offered.
+                    return None;
+                }
                 let category = t
                     .category
                     .map(|c| label(&c, MAX_GENRE_CHARS))
                     .filter(|c| !c.is_empty());
                 Some(Tag {
-                    label: if shown.is_empty() {
-                        name.clone()
-                    } else {
-                        shown
-                    },
+                    label: shown,
                     name,
                     category,
                     // Unknown is adult: it stays out while adult works do.
