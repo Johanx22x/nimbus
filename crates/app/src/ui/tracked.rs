@@ -13,8 +13,9 @@
 //! reads: nothing writes to the tracker.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -71,6 +72,10 @@ pub struct Tracked {
     synopsis_fit: RefCell<Option<(Pixels, String, bool)>>,
     /// Episode or chapter rows drawn.
     rows: usize,
+    /// Rows drawn above the window around the next episode.
+    earlier: usize,
+    /// Whether to bring the next episode into view on the next frame.
+    reveal: Rc<Cell<bool>>,
     /// Whether the page is on screen: sections are read only then.
     visible: bool,
     /// Whether the page shows an anime's airing schedule.
@@ -105,6 +110,8 @@ impl Tracked {
             synopsis_open: false,
             synopsis_fit: RefCell::new(None),
             rows: details::ROWS_STEP,
+            earlier: 0,
+            reveal: Rc::default(),
             visible: true,
             episodes_wanted: true,
             first_tab: Tab::Overview,
@@ -155,6 +162,19 @@ impl Tracked {
         self.rows
     }
 
+    /// Rows drawn above the window around the next episode.
+    #[must_use]
+    pub fn earlier(&self) -> usize {
+        self.earlier
+    }
+
+    /// Whether to bring the next episode into view on the next frame;
+    /// the list clears it once it has.
+    #[must_use]
+    pub fn reveal(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.reveal)
+    }
+
     /// The sections of the open work, as read so far.
     #[must_use]
     pub fn sections(&self) -> Option<&Sections> {
@@ -191,6 +211,8 @@ impl Tracked {
             self.spoilers = false;
             self.synopsis_open = false;
             self.rows = details::ROWS_STEP;
+            self.earlier = 0;
+            self.reveal.set(self.tab == Tab::Episodes);
         }
         if other || self.stale(cx) || self.state == PageState::Idle || self.may_retry() {
             self.key = Some(key);
@@ -297,6 +319,8 @@ impl Tracked {
         if self.tab != tab {
             self.tab = tab;
             self.rows = details::ROWS_STEP;
+            self.earlier = 0;
+            self.reveal.set(tab == Tab::Episodes);
             self.ensure_sections(cx);
             cx.notify();
         }
@@ -345,6 +369,12 @@ impl Tracked {
         let long = details::synopsis_lines(text, width, window, theme) > details::SYNOPSIS_LINES;
         *self.synopsis_fit.borrow_mut() = Some((width, text.to_owned(), long));
         long
+    }
+
+    /// Draws more episode or chapter rows above those drawn.
+    pub fn earlier_rows<V: TrackedHost>(&mut self, cx: &mut Context<V>) {
+        self.earlier = self.earlier.saturating_add(details::ROWS_STEP);
+        cx.notify();
     }
 
     /// Draws more episode or chapter rows.

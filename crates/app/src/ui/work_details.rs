@@ -12,7 +12,7 @@
 //! section with nothing to show is left out, and so is a fact without a
 //! value.
 
-use std::{collections::HashMap, sync::Arc, time::SystemTime};
+use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::SystemTime};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
@@ -1103,6 +1103,12 @@ pub struct Main<'a> {
     pub rows: usize,
     /// The images the page draws with.
     pub images: &'a Entity<ImageCache>,
+    /// Rows shown above the window around the next episode.
+    pub earlier: usize,
+    /// The page's scroll, to bring the next episode into view.
+    pub scroll: &'a gpui::ScrollHandle,
+    /// Whether to bring it into view on the next frame.
+    pub reveal: Rc<Cell<bool>>,
 }
 
 /// The overview: the countdown, related works, characters, staff, the
@@ -1884,24 +1890,39 @@ pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyEle
         },
         &args,
     );
-    let shown = all.len().min(m.rows.max(ROWS_STEP));
-    let row_els: Vec<AnyElement> = all[..shown]
+    let (from, to, anchor) = row_window(&all, m.earlier, m.rows.max(ROWS_STEP));
+    let row_els: Vec<AnyElement> = all[from..to]
         .iter()
         .map(|r| episode_row(r, kind, cx))
         .collect();
-    let show_more = (shown < all.len()).then(|| {
-        div()
-            .child(
-                action_button(
-                    "work-more-rows",
-                    cx.t("remote-work-show-more"),
-                    ButtonKind::Secondary,
-                    cx,
-                )
-                .debug_selector(|| "work-more-rows".into())
-                .on_click(cx.listener(|this, _, _, cx| this.tracked().more_rows(cx))),
-            )
-            .into_any_element()
+    let show_earlier = (from > 0).then(|| {
+        rows_button(
+            "work-earlier-rows",
+            "remote-work-show-earlier",
+            cx,
+            |t, cx| {
+                t.earlier_rows(cx);
+            },
+        )
+    });
+    // The next episode, brought into view when the tab opens.
+    #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+    let row_y = (anchor - from) as f32 * (ROW_H + ROW_GAP);
+    let handle = m.scroll.clone();
+    let reveal = Rc::clone(&m.reveal);
+    let view = cx.entity_id();
+    let measure = gpui::canvas(
+        move |bounds, _, cx| reveal_row(&handle, &reveal, (bounds.top(), row_y), view, cx),
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_0();
+    let show_more = (to < all.len()).then(|| {
+        rows_button("work-more-rows", "remote-work-show-more", cx, |t, cx| {
+            t.more_rows(cx);
+        })
     });
     let summary = div()
         .flex_none()
@@ -1916,10 +1937,82 @@ pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyEle
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .children(row_els)
+            .gap(px(ROW_GAP))
+            .children(show_earlier)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(ROW_GAP))
+                    .child(measure)
+                    .children(row_els),
+            )
             .children(show_more),
     )
+}
+
+/// "Show earlier" or "Show more" around the rows.
+fn rows_button<V: TrackedHost>(
+    id: &'static str,
+    label: &'static str,
+    cx: &mut Context<V>,
+    on_click: impl Fn(&mut Tracked, &mut Context<V>) + 'static,
+) -> AnyElement {
+    div()
+        .child(
+            action_button(id, cx.t(label), ButtonKind::Secondary, cx)
+                .debug_selector(move || id.into())
+                .on_click(cx.listener(move |this, _, _, cx| on_click(this.tracked(), cx))),
+        )
+        .into_any_element()
+}
+
+/// Space between episode rows.
+const ROW_GAP: f32 = 10.0;
+
+/// Rows shown before the next one when the tab opens.
+pub const ROWS_BEFORE: usize = 10;
+
+/// The rows of `all` to draw: from a little before the next one to
+/// watch or read, `earlier` more above, and `shown` from there; and that
+/// next one. Returns `(from, to, next)`.
+#[must_use]
+pub fn row_window(all: &[Row], earlier: usize, shown: usize) -> (usize, usize, usize) {
+    let next = all
+        .iter()
+        .position(|r| r.state != RowState::Done)
+        .unwrap_or(all.len().saturating_sub(1));
+    let top = next.saturating_sub(ROWS_BEFORE);
+    let from = top.saturating_sub(earlier);
+    let to = all.len().min(top + shown);
+    (from, to, next)
+}
+
+/// Scrolls `handle`, once `pending` asks for it, so that a row `row_y`
+/// below `top` (where the list was painted) sits a third of the way
+/// down the viewport.
+/// `view` is drawn again with the new offset.
+pub fn reveal_row(
+    handle: &gpui::ScrollHandle,
+    pending: &Cell<bool>,
+    (top, row_y): (Pixels, f32),
+    view_id: gpui::EntityId,
+    cx: &mut App,
+) {
+    let view = handle.bounds();
+    if !pending.get() || view.size.height <= px(0.0) {
+        return;
+    }
+    pending.set(false);
+    let offset = handle.offset();
+    let row = top.as_f32() + row_y;
+    let want = view.top().as_f32() + view.size.height.as_f32() / 3.0;
+    let y = (offset.y.as_f32() - (row - want)).min(0.0);
+    handle.set_offset(gpui::point(offset.x, px(y)));
+    // A cached view draws its last frame again unless it is notified.
+    cx.notify(view_id);
 }
 
 #[allow(clippy::too_many_lines)] // One row, drawn top to bottom.

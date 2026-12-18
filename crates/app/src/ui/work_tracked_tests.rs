@@ -537,3 +537,46 @@ fn under_the_tabs_the_rows_drawn_follow_the_list_itself(cx: &mut TestAppContext)
         super::tests::assert_span(&rig.view, rig.cx);
     }
 }
+
+#[gpui::test]
+fn a_long_list_opens_around_the_next_episode_from_the_lists(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    let mut p = fixtures::page(RKind::Anime);
+    p.episodes = (1..=400)
+        .map(|n| tracker::EpisodeInfo {
+            number: n,
+            title: None,
+            airing_at: Some(NOW - 86_400 * u64::from(500 - n)),
+        })
+        .collect();
+    fake.put_page(1, p);
+    fake.edit_work(1, |d| {
+        d.card.media.episodes = None;
+        d.card.next_airing = None;
+    });
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 900.0),
+        listed(RKind::Anime, 1),
+    );
+    // The lists say 300 watched; the tracker's page, read before, said 7.
+    let mut snapshot = lists();
+    snapshot.entries[0].progress.count = 300;
+    snapshot.entries[0].media.episodes = None;
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    services.update(rig.cx, |s, cx| {
+        s.apply(Event::Remote(Arc::new(snapshot)), cx);
+    });
+    rig.click("work-tab-episodes");
+    rig.draw();
+    rig.draw();
+    let groups = rig.groups();
+    assert_eq!(groups[24].rows[11].state, RowState::Done, "episode 300");
+    assert_eq!(groups[25].rows[0].state, RowState::Current, "episode 301");
+    let drawn = rig.view.read_with(rig.cx, |v, _| v.drawn.clone());
+    assert!(drawn[0].is_empty(), "the first episodes are far above");
+    assert!(!drawn[25].is_empty(), "the next one is in view");
+}

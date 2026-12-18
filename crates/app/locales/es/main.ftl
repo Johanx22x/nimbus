@@ -182,6 +182,7 @@ remote-work-tab-characters = Personajes
 remote-work-tab-staff = Equipo
 remote-work-section-failed = No se pudo cargar esta parte.
 remote-work-show-more = Mostrar más
+remote-work-show-earlier = Mostrar anteriores
 remote-work-view-all = Ver los { $count }
 remote-work-tags = Etiquetas
 remote-work-show-spoilers = Mostrar spoilers

@@ -171,6 +171,12 @@ impl RemoteWorkView {
         self.tracked.more(part, cx);
     }
 
+    /// The page's scroll, for tests.
+    #[cfg(test)]
+    pub(crate) fn scroll_handle(&self) -> gpui::ScrollHandle {
+        self.scroll.handle().clone()
+    }
+
     /// Sets the clock the page reads, for tests.
     #[cfg(test)]
     pub(crate) fn set_now(&mut self, now: u64) {
@@ -442,6 +448,9 @@ impl RemoteWorkView {
             now: t.now(),
             rows: t.rows(),
             images: &self.images,
+            earlier: t.earlier(),
+            scroll: self.scroll.handle(),
+            reveal: t.reveal(),
         };
         let main: Vec<AnyElement> = match t.tab() {
             Tab::Overview => details::overview(&m, cx),

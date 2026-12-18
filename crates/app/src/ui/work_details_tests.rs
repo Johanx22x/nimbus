@@ -823,3 +823,79 @@ fn cover_grids_keep_six_columns_until_they_get_narrow() {
     assert_eq!(cover_cols(px(500.0)), 4);
     assert_eq!(cover_cols(px(100.0)), 2);
 }
+
+#[test]
+fn the_rows_shown_start_a_little_before_the_next_one() {
+    let row = |number: u32, state| Row {
+        number,
+        title: None,
+        airing_at: None,
+        state,
+    };
+    let all: Vec<Row> = (1..=500)
+        .map(|n| {
+            row(
+                n,
+                if n <= 300 {
+                    RowState::Done
+                } else {
+                    RowState::Open
+                },
+            )
+        })
+        .collect();
+    assert_eq!(row_window(&all, 0, 100), (290, 390, 300));
+    assert_eq!(row_window(&all, 100, 100), (190, 390, 300));
+    // Near the start, as before: from the first.
+    assert_eq!(row_window(&all[..5], 0, 100), (0, 5, 4));
+    let fresh: Vec<Row> = (1..=500).map(|n| row(n, RowState::Open)).collect();
+    assert_eq!(row_window(&fresh, 0, 100), (0, 100, 0));
+}
+
+#[gpui::test]
+fn a_long_runner_opens_around_the_next_episode(cx: &mut TestAppContext) {
+    let fake = fake();
+    let mut p = page(MediaKind::Anime);
+    p.episodes = (1..=1200)
+        .map(|n| EpisodeInfo {
+            number: n,
+            title: None,
+            airing_at: Some(NOW - 86_400 * u64::from(1300 - n)),
+        })
+        .collect();
+    fake.put_page(1, p);
+    fake.edit_work(1, |d| {
+        d.card.media.episodes = None;
+        d.card.next_airing = None;
+        if let Some(e) = d.list_entry.as_mut() {
+            e.progress.count = 1080;
+        }
+    });
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        1600.0,
+        900.0,
+        key(MediaKind::Anime, 1),
+    );
+    rig.click("work-tab-episodes");
+    rig.draw();
+    assert!(rig.has("work-row-1071") && rig.has("work-row-1081"));
+    assert!(!rig.has("work-row-1070") && !rig.has("work-row-1"));
+    let page = rig.bounds("remote-work").expect("the page");
+    let next = rig.bounds("work-row-1081").expect("the next episode");
+    assert!(
+        next.top() >= page.top() && next.bottom() <= page.bottom(),
+        "{next:?} in {page:?}"
+    );
+    // Back up to the button above them.
+    let scroll = rig.view.read_with(rig.cx, |v, _| v.scroll_handle());
+    let button = rig.bounds("work-earlier-rows").expect("Show earlier");
+    let y = scroll.offset().y + (page.top() + px(100.0) - button.top());
+    scroll.set_offset(gpui::point(px(0.0), y.min(px(0.0))));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    rig.click("work-earlier-rows");
+    assert!(rig.has("work-row-971") && !rig.has("work-row-970"));
+}

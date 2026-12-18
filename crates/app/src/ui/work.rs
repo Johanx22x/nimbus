@@ -352,6 +352,32 @@ pub fn tracker_groups(rows: &[details::Row], kind: MediaKind, cx: &gpui::App) ->
     chunked(rows, range, cx)
 }
 
+/// How far down the grid of `groups`, `cols` to a line with `gap` between
+/// lines, the next row to watch or read starts: the current one, else the
+/// first not done. `None` when there is none.
+#[must_use]
+pub fn next_row_y(groups: &[Group], cols: usize, gap: f32) -> Option<f32> {
+    let at = |want: &dyn Fn(&Row) -> bool| {
+        groups
+            .iter()
+            .enumerate()
+            .find_map(|(g, group)| group.rows.iter().position(want).map(|j| (g, j)))
+    };
+    let (g, j) =
+        at(&|r| r.state == RowState::Current).or_else(|| at(&|r| r.state != RowState::Done))?;
+    let cols = cols.max(1);
+    let mut top = 0.0;
+    for line in groups.chunks(cols).take(g / cols) {
+        let tallest = line.iter().map(|g| g.rows.len()).max().unwrap_or(0);
+        #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+        let height = ROW_H * (tallest as f32 + 1.0);
+        top += height + gap;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+    let row = ROW_H * (j as f32 + 1.0);
+    Some(top + row)
+}
+
 /// The space `rows` rows take, drawn as nothing.
 fn spacer(rows: usize) -> gpui::Div {
     #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
@@ -1156,6 +1182,9 @@ impl WorkView {
         let grid = Grid::fit(width, px(GROUP_MIN), px(GROUP_GAP));
         let measured = Rc::clone(&self.list_top);
         let handle = self.scroll.handle().clone();
+        let reveal = self.tracked.reveal();
+        let next = next_row_y(groups, grid.cols, GROUP_GAP);
+        let view = cx.entity_id();
         let body = div()
             .debug_selector(|| "work-groups".into())
             .relative()
@@ -1164,9 +1193,12 @@ impl WorkView {
             .gap(px(GROUP_GAP))
             .child(
                 gpui::canvas(
-                    move |bounds, _, _| {
+                    move |bounds, _, cx| {
                         let offset = handle.offset().y.as_f32();
                         measured.set(Some((bounds.top().as_f32(), offset)));
+                        if let Some(y) = next {
+                            details::reveal_row(&handle, &reveal, (bounds.top(), y), view, cx);
+                        }
                     },
                     |_, (), _, _| {},
                 )
@@ -1413,6 +1445,9 @@ impl WorkView {
             now: t.now(),
             rows: t.rows(),
             images: &self.images,
+            earlier: t.earlier(),
+            scroll: self.scroll.handle(),
+            reveal: t.reveal(),
         };
         let main: Vec<AnyElement> = match tab {
             Tab::Overview => details::overview(&m, cx),

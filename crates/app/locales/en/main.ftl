@@ -182,6 +182,7 @@ remote-work-tab-characters = Characters
 remote-work-tab-staff = Staff
 remote-work-section-failed = This part could not be loaded.
 remote-work-show-more = Show more
+remote-work-show-earlier = Show earlier
 remote-work-view-all = View all { $count }
 remote-work-tags = Tags
 remote-work-show-spoilers = Show spoilers
