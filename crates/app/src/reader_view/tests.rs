@@ -1106,3 +1106,55 @@ fn a_wide_page_found_late_repairs_the_spreads(cx: &mut TestAppContext) {
     rig.keys("pagedown pagedown");
     assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.visible()), 4..6);
 }
+
+/// Draws one frame and splits the pages on screen into those drawn as an
+/// image and those still a placeholder.
+fn on_screen(rig: &mut Rig<'_>) -> (Vec<usize>, Vec<usize>) {
+    rig.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let pages = rig.reader.read_with(rig.cx, |r, _| {
+        let strip = r.strip_layout();
+        strip.visible(strip.offset_of(r.anchor(), r.stage.h), r.stage.h)
+    });
+    pages.partition(|i| {
+        let name: &'static str = Box::leak(format!("reader-tile-{i}-0").into_boxed_str());
+        rig.cx.debug_bounds(name).is_some()
+    })
+}
+
+#[gpui::test]
+fn page_down_finds_its_pages_already_decoded(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    // Short pages: a screen holds several of them.
+    let mut rig = open(cx, FakeBook::sized(40, 480, 100), 0, Mode::Webtoon);
+    rig.draw();
+    for n in 0..4 {
+        let reader = rig.reader.clone();
+        rig.cx
+            .update(|_, cx| reader.update(cx, |r, cx| r.page_key(true, cx)));
+        let (_, loading) = on_screen(&mut rig);
+        assert!(
+            loading.is_empty(),
+            "PageDown {n}: pages {loading:?} still loading"
+        );
+        rig.draw();
+    }
+}
+
+#[gpui::test]
+fn narrowing_the_window_does_not_finish_the_chapter(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, FakeBook::sized(40, 1000, 1414), 30, Mode::Webtoon);
+    let (_, h) = rig.viewport();
+    for w in [400.0, 120.0, 60.0] {
+        rig.cx.simulate_resize(gpui::size(px(w), px(h)));
+        rig.draw();
+        assert_eq!(rig.count(FINISHED), 0, "finished at {w} px wide");
+    }
+    assert_eq!(rig.page(), 30);
+    // Input still finishes it once the end is on screen.
+    rig.wheel(ScrollDelta::Pixels(point(px(0.0), px(-50.0))));
+    assert_eq!(rig.count(FINISHED), 1);
+}

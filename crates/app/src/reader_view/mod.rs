@@ -200,6 +200,9 @@ struct Pan {
 }
 
 /// The reader.
+// The flags are independent: bars shown, pointer on a bar, chapter
+// finished, prefetch queued.
+#[allow(clippy::struct_excessive_bools)]
 pub struct ReaderView {
     book: Book,
     images: Entity<ImageCache>,
@@ -255,6 +258,10 @@ pub struct ReaderView {
     strip_visible: Range<usize>,
     /// The stage's last laid-out size.
     stage: Extent,
+    /// The stage's first measured size.
+    first_stage: Option<Extent>,
+    /// A deferred prefetch is pending.
+    prefetch_queued: bool,
     /// The window's width at the last frame.
     window_width: f32,
     /// Device pixels per logical pixel at the last frame.
@@ -335,6 +342,8 @@ impl ReaderView {
             lag: None,
             strip_visible: 0..0,
             stage: Extent::default(),
+            first_stage: None,
+            prefetch_queued: false,
             window_width: 0.0,
             device_scale: 1.0,
             dock_width: DOCK_DEFAULT,
@@ -525,6 +534,7 @@ impl ReaderView {
             self.lag = None;
         }
         if page == self.page {
+            self.prefetch(cx);
             cx.notify();
             return;
         }
@@ -623,8 +633,11 @@ impl ReaderView {
 
     /// Runs [`Self::check_finished`] after the current update: layout
     /// changes found while rendering call this.
+    /// Only while the stage keeps its first measured size: after a resize,
+    /// only input finishes the chapter, so that narrowing the window until
+    /// the whole strip fits does not.
     fn check_finished_later(&self, cx: &mut Context<Self>) {
-        if self.finished || self.paging() != Mode::Webtoon {
+        if self.finished || self.paging() != Mode::Webtoon || self.first_stage != Some(self.stage) {
             return;
         }
         let entity = cx.weak_entity();
@@ -677,7 +690,23 @@ impl ReaderView {
         }
         let view = self.visible();
         let wide = |i| self.wide(i);
-        let (behind, ahead) = if self.paging() == Mode::Webtoon {
+        let strip = self.strip_layout();
+        let (behind, ahead) = if self.paging() == Mode::Webtoon && !strip.is_empty() {
+            // Measured in screens, not pages: two screens either way, so
+            // that a screen's jump finds its pages decoded.
+            let screen = self.stage.h;
+            let offset = strip.offset_of(self.anchor, screen);
+            let near = strip.visible((offset - 2.0 * screen).max(0.0), 5.0 * screen);
+            // What the next frame draws, held from now on so that it is
+            // taken from the cache before that frame.
+            let drawn = strip.visible((offset - screen / 2.0).max(0.0), 2.0 * screen);
+            self.strip_visible = if self.strip_visible.is_empty() {
+                drawn
+            } else {
+                self.strip_visible.start.min(drawn.start)..self.strip_visible.end.max(drawn.end)
+            };
+            (near.start, near.end)
+        } else if self.paging() == Mode::Webtoon {
             (view.start.saturating_sub(1), (view.end + 3).min(count))
         } else {
             let paging = self.paging();
@@ -692,7 +721,7 @@ impl ReaderView {
         for index in wanted.into_iter().rev() {
             self.ensure(index, cx);
         }
-        let keep = self.keep();
+        let keep = self.keep(behind..ahead);
         self.slots
             .retain(|index, slot| keep.contains(index) || matches!(slot, Slot::Failed(_)));
         self.waiting.retain(|i| keep.contains(i));
@@ -707,6 +736,34 @@ impl ReaderView {
             view.start.min(self.strip_visible.start)..view.end.max(self.strip_visible.end)
         } else {
             view
+        }
+    }
+
+    /// Runs [`Self::prefetch`] after the current update, once however
+    /// often it is asked for: page sizes found while rendering ask.
+    fn prefetch_later(&mut self, cx: &mut Context<Self>) {
+        if self.prefetch_queued {
+            return;
+        }
+        self.prefetch_queued = true;
+        let entity = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = entity.update(cx, |this, cx| {
+                this.prefetch_queued = false;
+                this.prefetch(cx);
+            });
+        });
+    }
+
+    /// Records a stage measurement. The first one checks whether the
+    /// chapter is already finished; later ones, resizes, do not.
+    fn stage_measured(&mut self, size: Extent, cx: &mut Context<Self>) {
+        self.stage = size;
+        self.clamp_scroll();
+        self.prefetch(cx);
+        if self.first_stage.is_none() && size.w > 0.0 && size.h > 0.0 {
+            self.first_stage = Some(size);
+            self.check_finished(cx);
         }
     }
 
@@ -729,15 +786,18 @@ impl ReaderView {
         }
     }
 
-    /// The pages kept read: around the current view and what the strip
-    /// shows.
-    fn keep(&self) -> Range<usize> {
+    /// The pages kept read: around the current view, what the strip
+    /// shows, and `wanted`.
+    fn keep(&self, wanted: Range<usize>) -> Range<usize> {
         let view = self.visible();
         let start = self
             .page
             .saturating_sub(KEEP_BEHIND)
-            .min(self.strip_visible.start);
-        let end = (view.end + KEEP_AHEAD).max(self.strip_visible.end);
+            .min(self.strip_visible.start)
+            .min(wanted.start);
+        let end = (view.end + KEEP_AHEAD)
+            .max(self.strip_visible.end)
+            .max(wanted.end);
         start..end
     }
 
@@ -927,6 +987,10 @@ impl ReaderView {
         if self.sizes.insert(index, size) != Some(size) {
             self.clamp_scroll();
             self.check_finished_later(cx);
+            if self.paging() == Mode::Webtoon {
+                // The strip's screens hold more or fewer pages now.
+                self.prefetch_later(cx);
+            }
             cx.notify();
         }
     }
@@ -1075,6 +1139,8 @@ impl ReaderView {
         let new = (old + by).clamp(0.0, strip.max_offset(view));
         #[allow(clippy::float_cmp)]
         if new == old {
+            // Input at the end: a strip resized to fit is finished now.
+            self.check_finished(cx);
             return;
         }
         self.anchor = strip.anchor_at(new);
@@ -1085,6 +1151,7 @@ impl ReaderView {
             self.anchor.page
         };
         if page == self.page {
+            self.prefetch(cx);
             cx.notify();
         } else {
             self.page = page;

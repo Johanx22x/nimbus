@@ -118,10 +118,8 @@ fn measure(
 fn measure_stage(view: Entity<ReaderView>) -> impl IntoElement {
     measure(view, |this, _, size, cx| {
         let changed = this.stage != size;
-        this.stage = size;
         if changed {
-            this.clamp_scroll();
-            this.check_finished(cx);
+            this.stage_measured(size, cx);
         }
         changed
     })
