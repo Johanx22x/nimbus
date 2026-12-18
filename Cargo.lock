@@ -542,6 +542,7 @@ version = "0.0.0"
 dependencies = [
  "fast_image_resize",
  "image",
+ "libc",
  "proptest",
  "quick-xml",
  "rbook",

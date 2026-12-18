@@ -23,6 +23,10 @@ thiserror = "2.0.21"
 # refused with a typed error.
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+# O_NOFOLLOW and O_NONBLOCK for folder pages; already in the tree through zip.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
 proptest = "1.12.0"
 tempfile = "3"

@@ -47,6 +47,13 @@ pub trait PageSource: Send + Sync {
         None
     }
 
+    /// Files that looked like pages but were left out, such as symbolic
+    /// links or names that are not UTF-8 in a folder. Zero for archives,
+    /// which refuse such entries instead.
+    fn skipped(&self) -> usize {
+        0
+    }
+
     /// The number of pages.
     fn len(&self) -> usize {
         self.pages().len()

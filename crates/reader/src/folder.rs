@@ -3,8 +3,8 @@
 
 //! A folder of page images.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::natural::natural_cmp;
@@ -14,12 +14,14 @@ use crate::{BookLimits, Page, PageSource, ReaderError};
 /// A folder whose image files are the pages, in natural order.
 ///
 /// Only the folder's own files count: subfolders, hidden files, archives
-/// and other files are ignored. A symbolic link among the entries, or a
-/// name that is not UTF-8, refuses the folder. The folder path itself may
-/// be a link: it is the user's choice.
+/// and other files are ignored. Symbolic links and names that are not
+/// UTF-8 are never read either; those that look like pages are counted in
+/// [`PageSource::skipped`], so the UI can say some pages were left out.
+/// The folder path itself may be a link: it is the user's choice.
 pub struct FolderSource {
     files: Vec<PathBuf>,
     pages: Vec<Page>,
+    skipped: usize,
     limits: BookLimits,
 }
 
@@ -28,12 +30,12 @@ impl FolderSource {
     ///
     /// # Errors
     ///
-    /// I/O errors, [`ReaderError::TooManyEntries`], [`ReaderError::Symlink`],
-    /// [`ReaderError::NonUtf8Name`], [`ReaderError::EntryTooLarge`] or
-    /// [`ReaderError::NoPages`].
+    /// I/O errors, [`ReaderError::TooManyEntries`],
+    /// [`ReaderError::EntryTooLarge`] or [`ReaderError::NoPages`].
     pub fn open(path: &Path, limits: BookLimits) -> Result<Self, ReaderError> {
         let mut found: Vec<(String, PathBuf, u64)> = Vec::new();
         let mut count: u64 = 0;
+        let mut skipped = 0;
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             count += 1;
@@ -44,18 +46,15 @@ impl FolderSource {
                 });
             }
             let raw = entry.file_name();
-            let Some(name) = raw.to_str() else {
-                return Err(ReaderError::NonUtf8Name {
-                    name: raw.to_string_lossy().into_owned(),
-                });
-            };
             // `file_type` does not follow links, unlike `metadata`.
             let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                return Err(ReaderError::Symlink {
-                    name: name.to_owned(),
-                });
-            }
+            let Some(name) = raw.to_str().filter(|_| !kind.is_symlink()) else {
+                let lossy = raw.to_string_lossy();
+                if !is_hidden(&lossy) && is_image_name(&lossy) {
+                    skipped += 1;
+                }
+                continue;
+            };
             if !kind.is_file() || is_hidden(name) || !is_image_name(name) {
                 continue;
             }
@@ -84,6 +83,7 @@ impl FolderSource {
         Ok(Self {
             files,
             pages,
+            skipped,
             limits,
         })
     }
@@ -93,6 +93,7 @@ impl std::fmt::Debug for FolderSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FolderSource")
             .field("pages", &self.pages.len())
+            .field("skipped", &self.skipped)
             .finish_non_exhaustive()
     }
 }
@@ -102,20 +103,32 @@ impl PageSource for FolderSource {
         &self.pages
     }
 
+    fn skipped(&self) -> usize {
+        self.skipped
+    }
+
     fn read_page(&self, index: usize) -> Result<Vec<u8>, ReaderError> {
         check_index(index, self.pages.len())?;
         let path = &self.files[index];
-        // Re-check at read time: the file may have been swapped for a link
-        // or grown since the folder was listed.
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(ReaderError::Symlink {
-                name: self.pages[index].name.clone(),
-            });
+        // The file may have been swapped since the folder was listed.
+        let file = open_page(path).map_err(|e| {
+            if is_loop(&e) {
+                ReaderError::Symlink {
+                    name: self.pages[index].name.clone(),
+                }
+            } else {
+                ReaderError::Io(e)
+            }
+        })?;
+        if !file.metadata()?.is_file() {
+            return Err(ReaderError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{:?} is no longer a regular file", self.pages[index].name),
+            )));
         }
         let limit = self.limits.max_entry_size;
         let mut bytes = Vec::new();
-        File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+        file.take(limit + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit {
             return Err(ReaderError::EntryTooLarge {
                 name: self.pages[index].name.clone(),
@@ -124,5 +137,37 @@ impl PageSource for FolderSource {
             });
         }
         Ok(bytes)
+    }
+}
+
+/// Opens a page without following a link and without blocking on a FIFO
+/// or a device, so a file swapped after listing cannot hang the reader.
+#[cfg(unix)]
+fn open_page(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Elsewhere, a check just before opening is the best std offers.
+#[cfg(not(unix))]
+fn open_page(path: &Path) -> io::Result<File> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::other("symbolic link"));
+    }
+    OpenOptions::new().read(true).open(path)
+}
+
+/// Whether opening failed because the path is a link.
+fn is_loop(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        error.kind() == io::ErrorKind::Other
     }
 }

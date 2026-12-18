@@ -34,18 +34,19 @@ fn folder_pages_come_in_natural_order() {
 }
 
 #[test]
-fn symlinks_in_a_folder_are_refused() {
+fn symlinks_in_a_folder_are_skipped_and_counted() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     write(outside.path(), "secret.png", &png(1, 1));
     write(dir.path(), "1.png", &png(1, 1));
     std::os::unix::fs::symlink(outside.path().join("secret.png"), dir.path().join("2.png"))
         .unwrap();
-    let err = FolderSource::open(dir.path(), BookLimits::default()).expect_err("link followed");
-    assert!(
-        matches!(err, ReaderError::Symlink { ref name } if name == "2.png"),
-        "{err:?}"
-    );
+    // A link that does not look like a page is not counted.
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("elsewhere")).unwrap();
+    let source = FolderSource::open(dir.path(), BookLimits::default()).unwrap();
+    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["1.png"]);
+    assert_eq!(source.skipped(), 1);
 }
 
 #[test]
@@ -62,17 +63,40 @@ fn a_page_swapped_for_a_link_after_listing_is_refused() {
 }
 
 #[test]
-fn non_utf8_names_are_refused() {
+fn non_utf8_names_are_skipped_and_counted() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "1.png", &png(1, 1));
     let bad = OsStr::from_bytes(b"p\xff.png");
     fs::write(dir.path().join(bad), png(1, 1)).unwrap();
-    assert!(matches!(
-        FolderSource::open(dir.path(), BookLimits::default()),
-        Err(ReaderError::NonUtf8Name { .. })
-    ));
+    let source = FolderSource::open(dir.path(), BookLimits::default()).unwrap();
+    assert_eq!(source.len(), 1);
+    assert_eq!(source.skipped(), 1);
+}
+
+#[test]
+fn a_page_swapped_for_a_fifo_fails_instead_of_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "1.png", &png(1, 1));
+    let source = FolderSource::open(dir.path(), BookLimits::default()).unwrap();
+    let page = dir.path().join("1.png");
+    fs::remove_file(&page).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&page)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    // A blocking open of a FIFO with no writer never returns, so run the
+    // read on its own thread and give up on it after a while.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(source.read_page(0).map(|b| b.len()));
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("reading a FIFO hung");
+    assert!(matches!(result, Err(ReaderError::Io(_))), "{result:?}");
 }
 
 #[test]
