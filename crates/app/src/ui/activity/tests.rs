@@ -106,11 +106,11 @@ fn each_state_has_its_words(cx: &mut TestAppContext) {
             count: 2,
             progress: 0.62,
             rate: 4_100_000,
-            left: None,
+            left: Some(Duration::from_mins(7)),
         });
         assert_eq!(
             (downloading.title.as_ref(), downloading.sub.as_ref()),
-            ("Downloading 2", "4.1 MB/s")
+            ("Downloading 2", "4.1 MB/s · 7 min left")
         );
         let offline = w(Activity::Offline { pending: 3 });
         assert_eq!(
@@ -469,5 +469,213 @@ fn the_account_lives_in_settings(cx: &mut TestAppContext) {
     assert!(
         (pill - bounds(cx, "nav-settings").top()).abs() < px(0.5),
         "signing in shows under Settings"
+    );
+}
+
+/// Services over a tracker with nobody signed in, run on the test thread.
+fn signed_out(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Services>,
+    Inline,
+    std::sync::Arc<crate::services::fake_catalog::CatalogFake>,
+    fixtures::Fixture,
+) {
+    let f = fixtures::fixture();
+    let fake = crate::services::fake_catalog::shared();
+    let config = Config {
+        store: Some(f.store.clone()),
+        tracker: Some(fake.clone()),
+        tokens: Box::new(Fixed(None)),
+        folders: Vec::new(),
+        backup_dir: f.backups.clone(),
+        debounce: Duration::ZERO,
+    };
+    let mut worker: Option<Inline> = None;
+    let services = cx.new(|cx| {
+        let (s, w) = Services::start_inline(config, cx);
+        worker = w;
+        s
+    });
+    let mut worker = worker.unwrap();
+    worker.pump();
+    worker.pass();
+    (services, worker, fake, f)
+}
+
+#[gpui::test]
+fn signed_out_the_card_offers_the_sign_in(cx: &mut TestAppContext) {
+    init(cx);
+    let (services, _worker, _fake, _f) = signed_out(cx);
+    let (root, cx) = root(&services, cx);
+    let activity = indicator(&root, cx);
+    assert!(matches!(
+        activity.read_with(cx, ActivityIndicator::activity),
+        Activity::Idle {
+            signed_in: false,
+            ..
+        }
+    ));
+    click(cx, "activity-chip");
+    assert!(cx.debug_bounds("activity-see-changes").is_none());
+    click(cx, "activity-action");
+    root.read_with(cx, |r, _| {
+        assert_eq!(r.history().current(), Route::Login);
+    });
+}
+
+#[gpui::test]
+fn signed_out_offline_is_checked_with_a_read_and_never_kept_stale(cx: &mut TestAppContext) {
+    use crate::services::activity::Network;
+    init(cx);
+    let (services, mut worker, fake, _f) = signed_out(cx);
+    let (root, cx) = root(&services, cx);
+    let activity = indicator(&root, cx);
+    // A screen's read finds the tracker unreachable.
+    fake.fail_next(tracker::Error::Transport("offline".into()));
+    services.read_with(cx, |s, _| s.probe_network());
+    cx.run_until_parked();
+    assert_eq!(
+        activity.read_with(cx, ActivityIndicator::activity),
+        Activity::Offline { pending: 0 }
+    );
+
+    // The connection is back: "Try again" reads once, and asks no pass,
+    // which would ask the tracker nothing while signed out.
+    click(cx, "activity-chip");
+    click(cx, "activity-action");
+    assert_eq!(worker.pump(), 0, "no sync pass");
+    assert_eq!(services.read_with(cx, |s, _| s.network()), Network::Online);
+    assert!(matches!(
+        activity.read_with(cx, ActivityIndicator::activity),
+        Activity::Idle { .. }
+    ));
+
+    // Offline again, then a pass that asked nothing: offline is no
+    // longer known.
+    fake.fail_next(tracker::Error::Transport("offline".into()));
+    services.read_with(cx, |s, _| s.probe_network());
+    cx.run_until_parked();
+    assert_eq!(services.read_with(cx, |s, _| s.network()), Network::Offline);
+    worker.pass();
+    cx.run_until_parked();
+    assert_eq!(services.read_with(cx, |s, _| s.network()), Network::Unknown);
+}
+
+#[gpui::test]
+fn an_ended_session_takes_its_last_sync_along(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let at = SystemTime::now();
+    services.update(cx, |s, cx| {
+        s.apply(Event::Status(signed_in(0)), cx);
+        s.apply(
+            Event::Pass(Pass::Ended {
+                at,
+                ok: true,
+                reach: Reach::Answered,
+                retry_in: Some(Duration::from_mins(1)),
+            }),
+            cx,
+        );
+        s.apply(
+            Event::Ended(crate::services::sync::Ended {
+                account_gone: true,
+                adult: false,
+            }),
+            cx,
+        );
+    });
+    services.read_with(cx, |s, _| {
+        assert_eq!(s.sync_activity().last_ok, None, "not the next account's");
+        assert_eq!(s.sync_activity().retry_at, None);
+    });
+}
+
+#[gpui::test]
+fn see_changes_opens_the_sync_settings(cx: &mut TestAppContext) {
+    use crate::ui::settings::Section;
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (root, cx) = root(&services, cx);
+    let settings = root.read_with(cx, |r, _| r.settings_view().clone());
+    settings.update(cx, |s, cx| s.show(Section::Reader, cx));
+    services.update(cx, |s, cx| s.apply(Event::Status(signed_in(2)), cx));
+    cx.run_until_parked();
+    click(cx, "activity-chip");
+    click(cx, "activity-see-changes");
+    root.read_with(cx, |r, _| {
+        assert_eq!(r.history().current(), Route::Settings);
+    });
+    assert_eq!(settings.read_with(cx, |s, _| s.section()), Section::Tracker);
+    let activity = indicator(&root, cx);
+    assert!(!activity.read_with(cx, |a, _| a.is_open()));
+
+    services.update(cx, |s, cx| s.apply(Event::Status(signed_in(0)), cx));
+    cx.run_until_parked();
+    click(cx, "activity-chip");
+    assert!(
+        cx.debug_bounds("activity-see-changes").is_none(),
+        "only while changes wait"
+    );
+}
+
+#[gpui::test]
+fn the_keyboard_reaches_opens_and_closes_the_popover(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (root, cx) = root(&services, cx);
+    let activity = indicator(&root, cx);
+    cx.simulate_keystrokes("tab");
+    let focused = cx.update(|window, cx| {
+        let handle = activity.read(cx).focus_handle().clone();
+        handle.is_focused(window)
+    });
+    assert!(focused, "Tab reaches the chip");
+    cx.simulate_keystrokes("enter");
+    assert!(activity.read_with(cx, |a, _| a.is_open()));
+    cx.simulate_keystrokes("escape");
+    assert!(
+        !activity.read_with(cx, |a, _| a.is_open()),
+        "Escape closes it"
+    );
+    cx.simulate_keystrokes("space");
+    assert!(activity.read_with(cx, |a, _| a.is_open()), "Space opens it");
+
+    // A click focuses the chip too, so Escape closes what it opened.
+    cx.simulate_keystrokes("escape");
+    click(cx, "activity-chip");
+    assert!(activity.read_with(cx, |a, _| a.is_open()));
+    cx.simulate_keystrokes("escape");
+    assert!(!activity.read_with(cx, |a, _| a.is_open()));
+}
+
+#[gpui::test]
+fn a_long_downloads_list_scrolls_in_a_short_window(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (root, cx) = root(&services, cx);
+    cx.simulate_resize(size(px(1000.0), px(420.0)));
+    let downloads = (0..12)
+        .map(|i| Download {
+            id: i,
+            name: format!("Episode {i}"),
+            progress: 0.5,
+            rate: 1_000_000,
+            peers: 4,
+            paused: false,
+            eta: None,
+        })
+        .collect();
+    services.update(cx, |s, cx| s.apply(Event::Downloads(downloads), cx));
+    cx.run_until_parked();
+    let _ = root;
+    click(cx, "activity-chip");
+    let popover = bounds(cx, "activity-popover");
+    assert!(popover.top() >= px(0.0), "it fits the window: {popover:?}");
+    let body = bounds(cx, "activity-body");
+    assert!(
+        body.bottom() <= popover.bottom(),
+        "the body scrolls inside it"
     );
 }

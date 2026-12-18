@@ -16,10 +16,11 @@ use std::time::{Duration, SystemTime};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyView, App, AppContext as _, BoxShadow, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, Rgba, SharedString,
-    StatefulInteractiveElement, Styled, Task, TimedTransformation, Transformation, Window,
-    deferred, div, hsla, point, prelude::FluentBuilder as _, px, radians, relative, rgb, svg,
+    AnyView, App, AppContext as _, BoxShadow, Context, Entity, EventEmitter, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Rgba,
+    SharedString, StatefulInteractiveElement, Styled, Task, TimedTransformation, Transformation,
+    Window, deferred, div, hsla, point, prelude::FluentBuilder as _, px, radians, relative, rgb,
+    svg,
 };
 
 use super::{
@@ -30,6 +31,7 @@ use crate::{
     i18n::Translate,
     images::ImageCache,
     nav::Route,
+    scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Services,
         activity::{Activity, Download, Network, Problem},
@@ -58,11 +60,13 @@ const TICK: Duration = Duration::from_secs(30);
 /// One turn of the syncing spinner.
 const SPIN: Duration = Duration::from_millis(900);
 
-/// What the indicator asks of the download engine.
+/// What the indicator asks of the root and the download engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityEvent {
     /// Pause or resume the download with this id.
     ToggleDownload(u64),
+    /// Show the waiting and refused changes: the settings' sync section.
+    SeeChanges,
 }
 
 /// The indicator. The root view owns one and tells it the sidebar's
@@ -75,6 +79,10 @@ pub struct ActivityIndicator {
     /// The pointer is over the chip: a press there toggles the popover,
     /// so the popover's "pressed outside" must not close it first.
     chip_hovered: bool,
+    /// The chip's focus: a tab stop, opened with Enter or Space.
+    focus: FocusHandle,
+    /// The popover's body, which scrolls in a short window.
+    scroll: SmoothScrollHandle,
     _tick: Task<()>,
 }
 
@@ -106,6 +114,7 @@ enum Action {
     SignIn,
     SignInAgain,
     OpenSettings,
+    SeeChanges,
 }
 
 impl Action {
@@ -116,6 +125,7 @@ impl Action {
             Self::SignIn => "activity-sign-in",
             Self::SignInAgain => "activity-sign-in-again",
             Self::OpenSettings => "activity-open-settings",
+            Self::SeeChanges => "activity-see-changes",
         }
     }
 }
@@ -126,6 +136,16 @@ struct Card {
     tag_color: Rgba,
     line: SharedString,
     action: Option<Action>,
+    /// "See changes", when changes wait.
+    see_changes: bool,
+}
+
+/// Whether `session` has an account whose changes go out.
+fn signed_in(session: &SessionState) -> bool {
+    matches!(
+        session,
+        SessionState::SignedIn { .. } | SessionState::Unverified
+    )
 }
 
 fn count(n: usize) -> FluentArgs<'static> {
@@ -172,8 +192,22 @@ pub fn words(activity: &Activity, has_tracker: bool, now: SystemTime, cx: &App) 
             cx.t_args("activity-later", &count(pending)),
         ),
         Activity::Downloading {
-            count: n, rate: r, ..
-        } => (cx.t_args("activity-downloading", &count(n)), rate(r).into()),
+            count: n,
+            rate: r,
+            left,
+            ..
+        } => {
+            let sub = match left {
+                Some(left) => {
+                    let mut args = FluentArgs::new();
+                    args.set("rate", rate(r));
+                    args.set("minutes", left.as_secs().div_ceil(60).max(1));
+                    cx.t_args("activity-download-left", &args)
+                }
+                None => rate(r).into(),
+            };
+            (cx.t_args("activity-downloading", &count(n)), sub)
+        }
         Activity::Syncing { pending: 0, .. } => {
             (cx.t("activity-syncing"), cx.t("activity-reading-lists"))
         }
@@ -238,8 +272,8 @@ fn ring(r: f32, width: f32, done: Option<f32>) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The spinner's moving arc: a quarter of the ring, from the top.
-const ARC: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M12 4a8 8 0 0 1 8 8" stroke="black" stroke-width="2.4" stroke-linecap="round"/></svg>"#;
+/// The spinner's moving arc: half the ring, from the top.
+const ARC: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M12 4a8 8 0 0 1 0 16" stroke="black" stroke-width="2.4" stroke-linecap="round"/></svg>"#;
 
 /// A tooltip with one line of text.
 pub struct TextTip(pub SharedString);
@@ -294,6 +328,8 @@ impl ActivityIndicator {
             open: false,
             narrow: false,
             chip_hovered: false,
+            focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            scroll: SmoothScrollHandle::new(),
             _tick: tick,
         }
     }
@@ -301,6 +337,12 @@ impl ActivityIndicator {
     /// Draws the 68 px sidebar's mark (`true`) or the full chip.
     pub fn set_narrow(&mut self, narrow: bool) {
         self.narrow = narrow;
+    }
+
+    /// The chip's focus handle.
+    #[must_use]
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
     }
 
     /// Whether the popover is open.
@@ -331,7 +373,21 @@ impl ActivityIndicator {
 
     fn act(&mut self, action: Action, cx: &mut Context<Self>) {
         match action {
-            Action::SyncNow | Action::TryAgain => self.services.read(cx).sync_now(),
+            Action::SyncNow => self.services.read(cx).sync_now(),
+            Action::TryAgain => {
+                let services = self.services.read(cx);
+                // Signed out, a pass asks the tracker nothing: one small
+                // read checks the connection instead.
+                if signed_in(&services.status().session) {
+                    services.sync_now();
+                } else {
+                    services.probe_network();
+                }
+            }
+            Action::SeeChanges => {
+                self.open = false;
+                cx.emit(ActivityEvent::SeeChanges);
+            }
             Action::SignIn | Action::SignInAgain => {
                 self.open = false;
                 cx.emit(Navigate(Route::Login));
@@ -406,6 +462,27 @@ impl ActivityIndicator {
         }
     }
 
+    /// The narrow mark's count.
+    fn badge(n: usize, theme: &Theme) -> impl IntoElement {
+        div()
+            .debug_selector(|| "activity-badge".into())
+            .absolute()
+            .top(px(-4.0))
+            .right(px(-6.0))
+            .min_w(px(16.0))
+            .h(px(16.0))
+            .px(px(4.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.colors.accent)
+            .text_color(theme.colors.on_accent)
+            .text_size(px(10.0))
+            .font_weight(FontWeight::BOLD)
+            .child(n.min(99).to_string())
+    }
+
     fn chip(
         &self,
         activity: &Activity,
@@ -430,8 +507,22 @@ impl ActivityIndicator {
             .bg(bg)
             .rounded(theme.radii.lg)
             .cursor_pointer()
+            .track_focus(&self.focus)
+            .focus_visible(move |s| s.border_color(theme.colors.accent))
             .on_hover(cx.listener(|this, hovered: &bool, _, _| this.chip_hovered = *hovered))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)));
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                match e.keystroke.key.as_str() {
+                    "enter" | "space" => this.toggle(cx),
+                    "escape" if this.open => this.close(cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .on_click(cx.listener(|this, _, window, cx| {
+                // Focus follows, so Escape closes what a click opened.
+                window.focus(&this.focus, cx);
+                this.toggle(cx);
+            }));
         if self.narrow {
             let badge = activity.badge();
             return base
@@ -446,27 +537,7 @@ impl ActivityIndicator {
                 })
                 .tooltip(tooltip(words.tooltip()))
                 .child(Self::mark(activity, &theme))
-                .when_some(badge, |d, n| {
-                    d.child(
-                        div()
-                            .debug_selector(|| "activity-badge".into())
-                            .absolute()
-                            .top(px(-4.0))
-                            .right(px(-6.0))
-                            .min_w(px(16.0))
-                            .h(px(16.0))
-                            .px(px(4.0))
-                            .rounded(px(8.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(theme.colors.accent)
-                            .text_color(theme.colors.on_accent)
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(n.min(99).to_string()),
-                    )
-                });
+                .when_some(badge, |d, n| d.child(Self::badge(n, &theme)));
         }
         base.w_full()
             .min_h(px(48.0))
@@ -532,18 +603,21 @@ impl ActivityIndicator {
                 tag_color: rgb(ERROR),
                 line: cx.t_args("activity-line-expired", &count(pending)),
                 action: Some(Action::SignInAgain),
+                see_changes: false,
             },
             Activity::Error(Problem::Refused(n)) => Card {
                 tag: cx.t("activity-tag-failed"),
                 tag_color: rgb(ERROR),
                 line: cx.t_args("activity-line-refused", &count(n)),
                 action: Some(Action::OpenSettings),
+                see_changes: false,
             },
             Activity::Offline { .. } => Card {
                 tag: cx.t_args("activity-tag-waiting", &count(pending)),
                 tag_color: c.accent_hover,
                 line: cx.t("activity-line-offline"),
                 action: Some(Action::TryAgain),
+                see_changes: pending > 0,
             },
             Activity::Syncing { running: true, .. } => Card {
                 tag: if pending > 0 {
@@ -558,6 +632,7 @@ impl ActivityIndicator {
                     cx.t("activity-line-reading")
                 },
                 action: Some(Action::SyncNow),
+                see_changes: pending > 0,
             },
             Activity::Syncing { running: false, .. } => Card {
                 tag: cx.t_args("activity-tag-waiting", &count(pending)),
@@ -571,24 +646,11 @@ impl ActivityIndicator {
                     None => cx.t_args("activity-line-waiting", &count(pending)),
                 }),
                 action: Some(Action::SyncNow),
+                see_changes: pending > 0,
             },
             Activity::Downloading { .. } | Activity::Idle { .. } => {
-                let signed_in = matches!(
-                    status.session,
-                    SessionState::SignedIn { .. } | SessionState::Unverified
-                );
-                if !signed_in {
-                    let has_tracker = services.tracker().is_some();
-                    return Card {
-                        tag: cx.t("activity-tag-signed-out"),
-                        tag_color: c.text_muted,
-                        line: cx.t(if has_tracker {
-                            "activity-line-signed-out"
-                        } else {
-                            "activity-line-no-tracker"
-                        }),
-                        action: has_tracker.then_some(Action::SignIn),
-                    };
+                if !signed_in(&status.session) {
+                    return Self::signed_out_card(services.tracker().is_some(), cx);
                 }
                 let line = sync.last_ok.map_or_else(
                     || cx.t("activity-line-not-yet"),
@@ -603,8 +665,24 @@ impl ActivityIndicator {
                     tag_color: c.success,
                     line,
                     action: Some(Action::SyncNow),
+                    see_changes: false,
                 }
             }
+        }
+    }
+
+    /// The card while nobody is signed in.
+    fn signed_out_card(has_tracker: bool, cx: &App) -> Card {
+        Card {
+            tag: cx.t("activity-tag-signed-out"),
+            tag_color: Theme::get(cx).colors.text_muted,
+            line: cx.t(if has_tracker {
+                "activity-line-signed-out"
+            } else {
+                "activity-line-no-tracker"
+            }),
+            action: has_tracker.then_some(Action::SignIn),
+            see_changes: false,
         }
     }
 
@@ -707,6 +785,7 @@ impl ActivityIndicator {
         &self,
         activity: &Activity,
         now: SystemTime,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
@@ -729,6 +808,9 @@ impl ActivityIndicator {
             cx.t("activity-covers-loaded")
         };
         let bottom = if self.narrow { 48.0 } else { 52.0 };
+        // The chip sits 14 px above the window's bottom edge; keep 16 px
+        // free above the popover.
+        let max_h = (window.viewport_size().height - px(bottom + 14.0 + 16.0)).max(px(160.0));
         deferred(
             div()
                 .id("activity-popover")
@@ -737,6 +819,8 @@ impl ActivityIndicator {
                 .left_0()
                 .bottom(px(bottom))
                 .w(px(POPOVER_WIDTH))
+                .max_h(max_h)
+                .overflow_hidden()
                 .p(px(6.0))
                 .flex()
                 .flex_col()
@@ -760,38 +844,63 @@ impl ActivityIndicator {
                     }
                 }))
                 .child(Self::header(net, net_color, &theme, cx))
-                .child(Self::card_element(card, &theme, cx))
-                .child(
+                .child(smooth_scroll(
+                    &self.scroll,
                     div()
-                        .px(theme.spacing.md)
-                        .pt(theme.spacing.md)
-                        .pb(theme.spacing.xs)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c.text_muted)
-                        .child(cx.t("activity-downloads")),
-                )
-                .when(downloads.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .debug_selector(|| "activity-no-downloads".into())
-                            .px(theme.spacing.md)
-                            .pt(theme.spacing.xs)
-                            .pb(px(10.0))
-                            .text_size(px(12.5))
-                            .text_color(c.text_muted)
-                            .child(cx.t("activity-nothing-downloading")),
-                    )
-                })
-                .children(
-                    downloads
-                        .iter()
-                        .map(|d| Self::download_row(d, &theme, cx).into_any_element())
-                        .collect::<Vec<_>>(),
-                )
+                        .id("activity-body")
+                        .debug_selector(|| "activity-body".into())
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(self.scroll.handle())
+                        .flex()
+                        .flex_col()
+                        .child(Self::card_element(card, &theme, cx))
+                        .child(Self::downloads(&downloads, &theme, cx)),
+                ))
                 .child(Self::footer(covers, &theme, cx)),
         )
         .with_priority(1)
+    }
+
+    /// The downloads section: its heading and a row each.
+    fn downloads(
+        downloads: &[Download],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let c = theme.colors;
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(theme.spacing.md)
+                    .pt(theme.spacing.md)
+                    .pb(theme.spacing.xs)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text_muted)
+                    .child(cx.t("activity-downloads")),
+            )
+            .when(downloads.is_empty(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "activity-no-downloads".into())
+                        .px(theme.spacing.md)
+                        .pt(theme.spacing.xs)
+                        .pb(px(10.0))
+                        .text_size(px(12.5))
+                        .text_color(c.text_muted)
+                        .child(cx.t("activity-nothing-downloading")),
+                )
+            })
+            .children(
+                downloads
+                    .iter()
+                    .map(|d| Self::download_row(d, theme, cx).into_any_element())
+                    .collect::<Vec<_>>(),
+            )
     }
 
     /// The popover's title and the connection.
@@ -890,33 +999,56 @@ impl ActivityIndicator {
             )
             .when_some(card.action, |d, action| {
                 d.child(
-                    div().flex().gap(theme.spacing.sm).child(
-                        div()
-                            .id("activity-action")
-                            .debug_selector(|| "activity-action".into())
-                            .h(px(32.0))
-                            .px(theme.spacing.md)
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(c.border_strong)
-                            .bg(c.surface_raised)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.text)
-                            .hover(move |s| s.bg(c.border_strong))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| this.act(action, cx)))
-                            .child(cx.t(action.label())),
-                    ),
+                    div()
+                        .flex()
+                        .gap(theme.spacing.sm)
+                        .child(
+                            div()
+                                .id("activity-action")
+                                .debug_selector(|| "activity-action".into())
+                                .h(px(32.0))
+                                .px(theme.spacing.md)
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(c.border_strong)
+                                .bg(c.surface_raised)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text)
+                                .hover(move |s| s.bg(c.border_strong))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| this.act(action, cx)))
+                                .child(cx.t(action.label())),
+                        )
+                        .when(card.see_changes, |d| {
+                            d.child(
+                                div()
+                                    .id("activity-see-changes")
+                                    .debug_selector(|| "activity-see-changes".into())
+                                    .h(px(32.0))
+                                    .px(theme.spacing.md)
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(8.0))
+                                    .text_size(px(12.5))
+                                    .text_color(c.text_sub)
+                                    .hover(move |s| s.bg(c.surface_raised).text_color(c.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.act(Action::SeeChanges, cx);
+                                    }))
+                                    .child(cx.t(Action::SeeChanges.label())),
+                            )
+                        }),
                 )
             })
     }
 }
 
 impl Render for ActivityIndicator {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let activity = self.activity(cx);
         let now = SystemTime::now();
         let has_tracker = self.services.read(cx).tracker().is_some();
@@ -928,7 +1060,7 @@ impl Render for ActivityIndicator {
             .flex()
             .when(self.narrow, Styled::justify_center)
             .child(self.chip(&activity, &words, cx))
-            .when(open, |d| d.child(self.popover(&activity, now, cx)))
+            .when(open, |d| d.child(self.popover(&activity, now, window, cx)))
     }
 }
 

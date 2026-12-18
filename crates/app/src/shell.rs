@@ -45,6 +45,10 @@ actions!(
         ShowAccount,
         /// Quit the app.
         Quit,
+        /// Move focus to the next control that takes it.
+        FocusNext,
+        /// Move focus to the previous control that takes it.
+        FocusPrev,
     ]
 );
 
@@ -61,6 +65,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-,", ShowSettings, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("escape", CloseReading, None),
+        KeyBinding::new("tab", FocusNext, None),
+        KeyBinding::new("shift-tab", FocusPrev, None),
     ];
     bindings.extend(crate::reader_view::key_bindings());
     bindings

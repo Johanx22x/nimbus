@@ -22,6 +22,7 @@ pub mod remote_work;
 pub mod root;
 pub mod schedule;
 pub mod settings;
+pub mod sidebar;
 pub mod work;
 
 use gpui::{
