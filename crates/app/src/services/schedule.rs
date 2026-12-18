@@ -43,7 +43,7 @@ use std::{
 };
 
 use jiff::{Span, civil::Date, tz::TimeZone};
-use tracker::{ListStatus, sync::WorkKey as RemoteKey};
+use tracker::{ListStatus, MediaFormat, sync::WorkKey as RemoteKey};
 
 use super::{
     home::{self, Airing, AiringSource},
@@ -125,6 +125,14 @@ pub struct Listing {
     /// The work's cover, if the source sent one: already checked against
     /// the image hosts and the adult setting like the rest of the listing.
     pub cover: Option<tracker::ImageUrl>,
+    /// The work's wide banner, if the source sent one, checked like the
+    /// cover.
+    pub banner: Option<tracker::ImageUrl>,
+    /// How many episodes the work has, if known: "Episode 11 of 12", and
+    /// which episode is the finale.
+    pub episodes: Option<u32>,
+    /// How the work is released (TV, film, ...), if known.
+    pub format: Option<MediaFormat>,
 }
 
 /// What a source answered for one window.
@@ -204,6 +212,9 @@ impl ScheduleSource for FromAiring {
                     airing,
                     title: None,
                     cover: None,
+                    banner: None,
+                    episodes: None,
+                    format: None,
                 })
                 .collect(),
             Query::Everything => Vec::new(),
@@ -257,6 +268,12 @@ pub struct Entry {
     pub at: SystemTime,
     /// The work is on the user's lists.
     pub mine: bool,
+    /// The work's wide banner, for the week's episode cards.
+    pub banner: Option<tracker::ImageUrl>,
+    /// How many episodes the work has, if known.
+    pub episodes: Option<u32>,
+    /// How the work is released, if known.
+    pub format: Option<MediaFormat>,
 }
 
 impl Entry {
@@ -264,6 +281,18 @@ impl Entry {
     #[must_use]
     pub fn aired(&self, now: SystemTime) -> bool {
         self.at <= now
+    }
+
+    /// The work's first episode.
+    #[must_use]
+    pub fn premiere(&self) -> bool {
+        self.episode == 1
+    }
+
+    /// The work's last episode, when its episode count is known.
+    #[must_use]
+    pub fn finale(&self) -> bool {
+        self.episodes.is_some_and(|n| n > 0 && n == self.episode)
     }
 
     /// The episode as an [`Airing`].
@@ -341,6 +370,13 @@ pub fn entries(
                 episode: l.airing.episode,
                 at: l.airing.at,
                 mine,
+                // The list's banner first, as for the cover.
+                banner: item
+                    .and_then(Item::list_banner)
+                    .or(l.banner.as_ref())
+                    .cloned(),
+                episodes: l.episodes,
+                format: l.format,
             })
         })
         .collect();
@@ -592,7 +628,13 @@ pub struct Timetable {
     /// The source could not read all of the window
     /// ([`Schedule::truncated`]).
     pub truncated: bool,
+    /// The week's first episodes, earliest first, at most
+    /// [`PREMIERE_LIMIT`]; none in the month view.
+    pub premieres: Vec<Entry>,
 }
+
+/// How many premieres the week lists under its columns.
+pub const PREMIERE_LIMIT: usize = 24;
 
 /// Lays out what the source answered for `cursor`'s window. All of it, so
 /// it runs off the UI thread with the answer.
@@ -605,10 +647,37 @@ pub fn build(
     today: Date,
     tz: &TimeZone,
 ) -> Timetable {
+    build_for(items, scope, None, answer, cursor, today, tz)
+}
+
+/// [`build`] with only the works released as `format`, when one is
+/// given: a work whose format is not known is left out then.
+#[must_use]
+pub fn build_for(
+    items: &[Item],
+    scope: Scope,
+    format: Option<MediaFormat>,
+    answer: &Schedule,
+    cursor: Cursor,
+    today: Date,
+    tz: &TimeZone,
+) -> Timetable {
     let Some((from, until)) = cursor.window(tz) else {
         return Timetable::empty();
     };
-    let all = entries(items, scope, &answer.listings, from, until);
+    let mut all = entries(items, scope, &answer.listings, from, until);
+    if let Some(format) = format {
+        all.retain(|e| e.format == Some(format));
+    }
+    let premieres = match cursor.view {
+        View::Week => all
+            .iter()
+            .filter(|e| e.premiere())
+            .take(PREMIERE_LIMIT)
+            .cloned()
+            .collect(),
+        View::Month => Vec::new(),
+    };
     let layout = match cursor.view {
         View::Week => Layout::Week(week(cursor.anchor, today, &all, tz)),
         View::Month => Layout::Month(month(cursor.anchor, today, &all, tz)),
@@ -631,6 +700,7 @@ pub fn build(
         drawn,
         pending: answer.pending,
         truncated: answer.truncated,
+        premieres,
     }
 }
 
@@ -644,6 +714,7 @@ impl Timetable {
             drawn: Vec::new(),
             pending: false,
             truncated: false,
+            premieres: Vec::new(),
         }
     }
 }
@@ -741,6 +812,9 @@ mod tests {
             },
             title: title.map(Into::into),
             cover: None,
+            banner: None,
+            episodes: None,
+            format: None,
         }
     }
 
@@ -754,6 +828,9 @@ mod tests {
             episode: 1,
             at,
             mine: true,
+            banner: None,
+            episodes: None,
+            format: None,
         }
     }
 
@@ -1012,6 +1089,81 @@ mod tests {
         );
         assert!(matches!(&t.layout, Layout::Month(cells) if cells.len() == 35));
         assert_eq!(t.drawn.len(), 1);
+    }
+
+    #[test]
+    fn a_format_keeps_its_works_and_the_week_lists_its_premieres() {
+        let listings: Vec<Listing> = [
+            (1, 1, Some(MediaFormat::Tv), Some(12)),
+            (2, 12, Some(MediaFormat::Tv), Some(12)),
+            (3, 1, Some(MediaFormat::Movie), Some(1)),
+            (4, 1, None, None),
+        ]
+        .into_iter()
+        .map(|(id, episode, format, episodes)| Listing {
+            format,
+            episodes,
+            ..listing(
+                id,
+                episode,
+                at(18 + u32::try_from(id).unwrap()),
+                Some("Show"),
+            )
+        })
+        .collect();
+        let mut cursor = Cursor::new(date(2026, 12, 17));
+        let answer = Schedule::ready(listings);
+        let all = build(
+            &[],
+            Scope::Everything,
+            &answer,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        assert_eq!(all.count, 4);
+        assert_eq!(ids(&all.premieres), [1, 3, 4]);
+        let tv = build_for(
+            &[],
+            Scope::Everything,
+            Some(MediaFormat::Tv),
+            &answer,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        assert_eq!(tv.count, 2, "an unknown format is not TV");
+        assert_eq!(ids(&tv.premieres), [1]);
+        let Layout::Week(days) = &tv.layout else {
+            panic!("a week");
+        };
+        let shown: Vec<&Entry> = days.iter().flat_map(|d| &d.entries).collect();
+        assert!(shown[0].premiere() && !shown[0].finale());
+        assert!(shown[1].finale() && !shown[1].premiere());
+        let movie = build_for(
+            &[],
+            Scope::Everything,
+            Some(MediaFormat::Movie),
+            &answer,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        let Layout::Week(days) = &movie.layout else {
+            panic!("a week");
+        };
+        let one = days.iter().flat_map(|d| &d.entries).next().unwrap();
+        assert!(one.premiere() && one.finale(), "a film is both");
+        cursor.set_view(View::Month, cursor.anchor);
+        let month = build(
+            &[],
+            Scope::Everything,
+            &answer,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        assert!(month.premieres.is_empty(), "the month lists none");
     }
 
     #[test]

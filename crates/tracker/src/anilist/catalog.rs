@@ -155,7 +155,17 @@ struct WireAiring {
     airing_at: i64,
     episode: i64,
     media_id: u64,
-    media: Option<WireCard>,
+    media: Option<WireAiringMedia>,
+}
+
+/// The work an episode belongs to: its card, and its banner for the
+/// schedule's episode cards.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireAiringMedia {
+    #[serde(flatten)]
+    card: WireCard,
+    banner_image: Option<String>,
 }
 
 /// The image at `raw`, if it passes [`ImageUrl::parse`] for
@@ -547,7 +557,13 @@ impl Client {
         let has_next = p.has_next();
         let (items, skipped) = decode_items(p.airing_schedules, |v| {
             let a: WireAiring = from_value(v)?;
-            let card = a.media.map(|m| m.into_card(MediaKind::Anime)).transpose()?;
+            let (card, banner) = match a.media {
+                Some(m) => (
+                    Some(m.card.into_card(MediaKind::Anime)?),
+                    image(m.banner_image.as_deref()),
+                ),
+                None => (None, None),
+            };
             // The schedule cannot be filtered at the source: without a
             // work that says it is not adult, the episode is left out.
             if q.adult == AdultContent::Exclude
@@ -560,6 +576,7 @@ impl Client {
                 episode: u32_field(a.episode, "episode")?,
                 airing_at: non_negative(a.airing_at, "airing time")?,
                 card,
+                banner,
             }))
         });
         Ok(ResultPage {

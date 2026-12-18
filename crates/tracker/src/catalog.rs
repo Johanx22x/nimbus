@@ -382,6 +382,9 @@ pub struct AiringEpisode {
     pub airing_at: u64,
     /// What the work's card shows; `None` if the tracker sent no work.
     pub card: Option<MediaCard>,
+    /// The work's wide banner, if the tracker has one: what the
+    /// schedule's episode cards show.
+    pub banner: Option<ImageUrl>,
 }
 
 impl AiringEpisode {
@@ -487,6 +490,7 @@ mod tests {
             episode,
             airing_at: 0,
             card: Some(card(episodes)),
+            banner: None,
         };
         assert!(ep(1, Some(12)).is_premiere());
         assert!(!ep(1, Some(12)).is_finale());

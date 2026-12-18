@@ -135,6 +135,7 @@ impl CatalogFake {
             episode,
             airing_at: at,
             card,
+            banner: None,
         });
     }
 

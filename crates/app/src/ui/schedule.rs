@@ -1059,6 +1059,9 @@ mod tests {
             },
             title: title.map(Into::into),
             cover: None,
+            banner: None,
+            episodes: None,
+            format: None,
         }
     }
 
