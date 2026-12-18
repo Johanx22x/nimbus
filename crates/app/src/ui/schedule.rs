@@ -140,7 +140,7 @@ impl ScheduleView {
         Self::with_clock(services, images, None, TimeZone::system(), cx)
     }
 
-    fn with_clock(
+    pub(crate) fn with_clock(
         services: Entity<Services>,
         images: Entity<ImageCache>,
         fixed_now: Option<SystemTime>,
@@ -958,6 +958,10 @@ impl ScheduleView {
                     .gap(px(3.0))
                     .child(
                         div()
+                            .debug_selector({
+                                let title = e.title.clone();
+                                move || format!("schedule-title:{title}")
+                            })
                             .text_size(theme.text.caption)
                             .line_height(relative(theme.line.card))
                             .font_weight(theme.weights.semibold)

@@ -538,6 +538,7 @@ mod tests {
                 id: UserId(7),
                 name: "Fictional".into(),
                 display_adult: None,
+                title_language: None,
             })
         }
         fn list(

@@ -29,7 +29,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     AccessToken, Capabilities, EntryId, EntryUpdate, Error, ImageUrl, ListEntry, ListStatus,
-    LoginFlow, Media, MediaKind, Progress, RemoteId, Score, Title, Tracker, UserId, Viewer,
+    LoginFlow, Media, MediaKind, Progress, RemoteId, Score, Title, TitleLanguage, Tracker, UserId,
+    Viewer,
     error::clean,
     http::{self, Http},
     text::{MAX_LABELS, MAX_NAME_CHARS, MAX_TITLE_CHARS, label},
@@ -295,6 +296,34 @@ struct WireViewer {
 #[serde(rename_all = "camelCase")]
 struct WireUserOptions {
     display_adult_content: Option<bool>,
+    /// Kept as any JSON value, so a value added later, or one of another
+    /// type, reads as unknown rather than failing the whole viewer read
+    /// (and with it the sign-in).
+    title_language: Option<Value>,
+}
+
+/// The account's title language enum, by name. The stylised variants
+/// mean the same language with the creator's own styling, which the
+/// tracker sends only when each title field is asked for with
+/// `stylised: true`; the title selection does not ask for it, so they are
+/// shown as the plain language. Showing the styled forms would mean a
+/// second set of title fields in every media selection.
+pub(crate) const TITLE_LANGUAGES: [(&str, TitleLanguage); 6] = [
+    ("ROMAJI", TitleLanguage::Romaji),
+    ("ENGLISH", TitleLanguage::English),
+    ("NATIVE", TitleLanguage::Native),
+    ("ROMAJI_STYLISED", TitleLanguage::Romaji),
+    ("ENGLISH_STYLISED", TitleLanguage::English),
+    ("NATIVE_STYLISED", TitleLanguage::Native),
+];
+
+/// The language `name` means; `None` for a value this adapter does not
+/// know.
+fn parse_title_language(name: &str) -> Option<TitleLanguage> {
+    TITLE_LANGUAGES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, l)| *l)
 }
 
 #[derive(Deserialize)]
@@ -552,7 +581,13 @@ impl Tracker for Client {
         Ok(Viewer {
             id: UserId(v.id),
             name: label(&v.name, MAX_NAME_CHARS),
-            display_adult: v.options.and_then(|o| o.display_adult_content),
+            display_adult: v.options.as_ref().and_then(|o| o.display_adult_content),
+            title_language: v
+                .options
+                .and_then(|o| o.title_language)
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(parse_title_language),
         })
     }
 

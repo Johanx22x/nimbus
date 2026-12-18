@@ -999,6 +999,7 @@ mod tests {
             )],
             custom_lists: std::collections::BTreeMap::default(),
             owner: None,
+            title_language: None,
         }
     }
 
@@ -1965,6 +1966,7 @@ mod tests {
             },
             title: "Kingdom of Old".into(),
             year: None,
+            titles: tracker::Title::default(),
         }];
         palette.update(cx, |p, cx| p.apply_hits(old, stale, cx));
         assert!(

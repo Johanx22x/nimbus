@@ -1037,6 +1037,10 @@ impl HomeView {
                         .child(div().flex().child(kind_badge(item.tab, cx)))
                         .child(
                             div()
+                                .debug_selector({
+                                    let title = item.title.clone();
+                                    move || format!("spot-title:{title}")
+                                })
                                 .font_family(theme.display_family.clone())
                                 .text_size(if narrow { px(34.0) } else { theme.text.hero })
                                 .font_weight(theme.weights.heavy)

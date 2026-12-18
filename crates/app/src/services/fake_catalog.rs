@@ -74,6 +74,7 @@ impl CatalogFake {
                 id: UserId(7),
                 name: "example-reader".into(),
                 display_adult: None,
+                title_language: None,
             }),
             state: Mutex::new(State::default()),
         }

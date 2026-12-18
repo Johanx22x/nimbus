@@ -901,10 +901,16 @@ impl WorkView {
                 Self::meta(item, cx),
                 cx,
             ))
-            .child(
-                work_header::title(item.title.clone().into(), header.title, cx)
-                    .debug_selector(|| "work-title".into()),
-            )
+            .child({
+                // The title as drawn, for the title-language tests.
+                let title = item.title.clone();
+                div()
+                    .debug_selector(move || format!("work-title:{title}"))
+                    .child(
+                        work_header::title(item.title.clone().into(), header.title, cx)
+                            .debug_selector(|| "work-title".into()),
+                    )
+            })
             .child(
                 div()
                     .flex()

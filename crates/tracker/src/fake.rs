@@ -63,6 +63,7 @@ struct State {
     failures: VecDeque<Error>,
     refused: BTreeMap<RemoteId, Error>,
     offline: bool,
+    list_failure: Option<Error>,
     writes: Vec<FakeWrite>,
     calls: usize,
     next_entry: u64,
@@ -156,6 +157,12 @@ impl FakeTracker {
     /// Ends every [`refuse_updates`](Self::refuse_updates).
     pub fn clear_refusals(&self) {
         self.lock().refused.clear();
+    }
+
+    /// While set, every list read fails with `error`; other calls go
+    /// through, as when a session opens but its lists cannot be read.
+    pub fn fail_lists(&self, error: Option<Error>) {
+        self.lock().list_failure = error;
     }
 
     /// While on, every call fails with [`Error::Transport`].
@@ -272,6 +279,9 @@ impl Tracker for FakeTracker {
         kind: MediaKind,
     ) -> Result<Vec<ListEntry>, Error> {
         let s = self.call()?;
+        if let Some(e) = &s.list_failure {
+            return Err(e.clone());
+        }
         if user != self.current().id {
             return Err(Error::NotFound);
         }
@@ -458,6 +468,7 @@ mod tests {
             id: UserId(7),
             name: "example-reader".into(),
             display_adult: None,
+            title_language: None,
         });
         let url = fake.authorize_url(LoginFlow::Pin, "s123").unwrap();
         assert!(url.starts_with("https://tracker.invalid/"), "{url}");
@@ -473,6 +484,7 @@ mod tests {
             id: UserId(7),
             name: "example-reader".into(),
             display_adult: None,
+            title_language: None,
         };
         let fake = FakeTracker::new(viewer);
         fake.put_entry(entry(
@@ -520,6 +532,7 @@ mod tests {
             id: UserId(7),
             name: "example-reader".into(),
             display_adult: None,
+            title_language: None,
         });
         let update = |id| EntryUpdate {
             entry: None,

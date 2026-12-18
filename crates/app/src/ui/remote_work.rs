@@ -119,6 +119,10 @@ impl RemoteWorkView {
                 this.load(cx);
                 cx.notify();
             }
+            // New lists may come with another title language.
+            if *changed == Changed::Library {
+                cx.notify();
+            }
         })
         .detach();
         Self {
@@ -347,10 +351,16 @@ impl RemoteWorkView {
                 Self::meta(d, cx),
                 cx,
             ))
-            .child(
-                work_header::title(title.into(), header.title, cx)
-                    .debug_selector(|| "remote-work-title".into()),
-            )
+            .child({
+                // The title as drawn, for the title-language tests.
+                let shown = title.clone();
+                div()
+                    .debug_selector(move || format!("remote-work-title:{shown}"))
+                    .child(
+                        work_header::title(title.into(), header.title, cx)
+                            .debug_selector(|| "remote-work-title".into()),
+                    )
+            })
             .child(
                 div().flex().child(
                     div()
@@ -417,7 +427,14 @@ impl RemoteWorkView {
     fn ready(&self, cb: ContentBox, d: &MediaDetails, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let header = Header::at(cb.width, &theme);
-        let title = d.card.media.title.preferred().unwrap_or("?").to_owned();
+        let language = self.services.read(cx).title_language();
+        let title = d
+            .card
+            .media
+            .title
+            .preferred_in(language)
+            .unwrap_or("?")
+            .to_owned();
         let cover_url = covers::best(&d.card.cover);
         let banner = banner_art(&title, d, &self.images, cx);
         let cover_art = cover::art(

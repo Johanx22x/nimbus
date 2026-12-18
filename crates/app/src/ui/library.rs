@@ -797,6 +797,7 @@ pub(crate) mod tests {
             ],
             custom_lists: [(RKind::Manga, vec!["Weekend reads".into()])].into(),
             owner: None,
+            title_language: None,
         }
     }
 
@@ -859,6 +860,7 @@ pub(crate) mod tests {
                 .collect(),
             custom_lists: std::collections::BTreeMap::default(),
             owner: None,
+            title_language: None,
         };
         let services = cx.new(|_| Services::detached());
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));

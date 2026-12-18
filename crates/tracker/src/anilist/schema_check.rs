@@ -232,6 +232,15 @@ impl Schema {
         })
     }
 
+    /// The type of `field` on `ty`, without list or non-null wrappers;
+    /// `None` when there is no such field.
+    pub(super) fn field_type(&self, ty: &str, field: &str) -> Option<&str> {
+        self.types
+            .get(ty)
+            .and_then(|t| t.fields.get(field))
+            .map(|f| f.ty.base())
+    }
+
     /// The fields of an input type.
     pub(super) fn input_field_names(&self, ty: &str) -> BTreeSet<String> {
         self.types
@@ -291,12 +300,17 @@ pub(super) fn round_trip_drift(schema: &Schema) -> Vec<String> {
     out
 }
 
-/// Where the enums the catalogue reads differ from the adapter's tables:
-/// the sets of formats, release statuses and seasons must be equal (a new
-/// value would otherwise read as unknown), and every sort value sent must
-/// exist.
+/// Where the enums the catalogue and the viewer read differ from the
+/// adapter's tables: the sets of formats, release statuses, seasons and
+/// title languages must be equal (a new value would otherwise read as
+/// unknown), every sort value sent must exist, and the account's title
+/// language must still be that enum: it is decoded leniently, so a change
+/// of its type would otherwise read as unknown without a word.
 pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
-    use super::catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS};
+    use super::{
+        TITLE_LANGUAGES,
+        catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS},
+    };
     fn names<T>(t: &[(&str, T)]) -> BTreeSet<String> {
         t.iter().map(|(n, _)| (*n).to_owned()).collect()
     }
@@ -305,11 +319,16 @@ pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
         ("MediaFormat", names(&FORMATS)),
         ("MediaStatus", names(&RELEASE_STATUSES)),
         ("MediaSeason", names(&SEASONS)),
+        ("UserTitleLanguage", names(&TITLE_LANGUAGES)),
     ] {
         let have = schema.enum_values(ty);
         if have != ours {
             out.push(format!("{ty} is now {have:?}"));
         }
+    }
+    let language = schema.field_type("UserOptions", "titleLanguage");
+    if language != Some("UserTitleLanguage") {
+        out.push(format!("UserOptions.titleLanguage is now {language:?}"));
     }
     let sorts = [
         ("MediaSort", MEDIA_SORTS_USED.concat()),
@@ -900,8 +919,14 @@ mod tests {
     }
 
     fn enums_schema(drop: &str) -> Schema {
-        use super::super::catalog::{
-            AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS,
+        enums_schema_with(drop, named("ENUM", "UserTitleLanguage"))
+    }
+
+    /// [`enums_schema`] with `UserOptions.titleLanguage` of type `language`.
+    fn enums_schema_with(drop: &str, language: Value) -> Schema {
+        use super::super::{
+            TITLE_LANGUAGES,
+            catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS},
         };
         let values = |names: Vec<&str>| -> Vec<Value> {
             names
@@ -916,9 +941,12 @@ mod tests {
             "mutationType": null,
             "types": [
                 { "name": "Query", "kind": "OBJECT", "enumValues": null, "fields": [] },
+                { "name": "UserOptions", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("titleLanguage", language, json!([]))] },
                 enum_type("MediaFormat", values(firsts(&FORMATS))),
                 enum_type("MediaStatus", values(firsts(&RELEASE_STATUSES))),
                 enum_type("MediaSeason", values(firsts(&SEASONS))),
+                enum_type("UserTitleLanguage", values(firsts(&TITLE_LANGUAGES))),
                 enum_type("MediaSort", values(MEDIA_SORTS_USED.concat())),
                 enum_type("AiringSort", values(AIRING_SORTS_USED.to_vec())),
             ]
@@ -945,6 +973,29 @@ mod tests {
         );
         assert!(catalogue_enum_drift(&enums_schema("HIATUS"))[0].starts_with("MediaStatus"));
         assert!(catalogue_enum_drift(&enums_schema("FALL"))[0].starts_with("MediaSeason"));
+        assert!(
+            catalogue_enum_drift(&enums_schema("NATIVE_STYLISED"))[0]
+                .starts_with("UserTitleLanguage")
+        );
+        // A non-null wrapper is the same type; a scalar or a missing field
+        // is drift.
+        assert_eq!(
+            catalogue_enum_drift(&enums_schema_with(
+                "",
+                non_null(named("ENUM", "UserTitleLanguage"))
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            catalogue_enum_drift(&enums_schema_with("", named("SCALAR", "String"))),
+            vec![r#"UserOptions.titleLanguage is now Some("String")"#]
+        );
+        let mut no_field = enums_schema("");
+        no_field.types.remove("UserOptions");
+        assert_eq!(
+            catalogue_enum_drift(&no_field),
+            vec!["UserOptions.titleLanguage is now None"]
+        );
     }
 
     #[test]

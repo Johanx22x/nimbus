@@ -530,6 +530,7 @@ impl ScheduleSource for CatalogSchedule {
             Query::Everything => ScheduleScope::Everything,
         };
         let view = self.0.airing_view(&scope, TimeWindow { from, until });
+        let language = self.0.title_language();
         let listings = view
             .episodes
             .into_iter()
@@ -537,7 +538,7 @@ impl ScheduleSource for CatalogSchedule {
                 title: e
                     .card
                     .as_ref()
-                    .and_then(|c| c.media.title.preferred())
+                    .and_then(|c| c.media.title.preferred_in(language))
                     .map(str::to_owned),
                 cover: e.card.as_ref().and_then(|c| covers::best(&c.cover)),
                 banner: e.banner,

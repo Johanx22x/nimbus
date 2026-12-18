@@ -81,6 +81,7 @@ fn viewer_is_read_and_sends_the_query() {
             id: UserId(42),
             name: "FictionalUser".into(),
             display_adult: None,
+            title_language: None,
         }
     );
     assert_eq!(sent(&server, 0)["query"], queries::VIEWER);
@@ -132,6 +133,42 @@ fn the_viewer_carries_the_accounts_adult_option_when_it_says() {
     assert_eq!(read(&c), Some(false));
     assert_eq!(read(&c), None);
     assert_eq!(read(&c), None);
+}
+
+#[test]
+fn the_viewer_carries_the_accounts_title_language() {
+    use crate::TitleLanguage::{English, Native, Romaji};
+    let cases: [(&str, Option<crate::TitleLanguage>); 12] = [
+        (r#""ROMAJI""#, Some(Romaji)),
+        (r#""ENGLISH""#, Some(English)),
+        (r#""NATIVE""#, Some(Native)),
+        // Styled titles need other field arguments: the plain language.
+        (r#""ROMAJI_STYLISED""#, Some(Romaji)),
+        (r#""ENGLISH_STYLISED""#, Some(English)),
+        (r#""NATIVE_STYLISED""#, Some(Native)),
+        // A value added later, or one of another type, reads as unknown
+        // and the rest of the viewer still reads.
+        (r#""KLINGON""#, None),
+        (r#""romaji""#, None),
+        ("null", None),
+        ("7", None),
+        ("[\"NATIVE\"]", None),
+        ("{\"name\":\"NATIVE\"}", None),
+    ];
+    for (value, want) in cases {
+        let body = format!(
+            r#"{{"data":{{"Viewer":{{"id":1,"name":"A","options":{{"displayAdultContent":true,"titleLanguage":{value}}}}}}}}}"#
+        );
+        let (c, _server) = client(vec![Canned::json(200, &body)]);
+        let v = c.viewer(&token()).unwrap();
+        assert_eq!(v.title_language, want, "{value}");
+        assert_eq!(v.display_adult, Some(true), "{value}");
+    }
+    let (c, _server) = client(vec![Canned::json(
+        200,
+        r#"{"data":{"Viewer":{"id":1,"name":"A","options":{}}}}"#,
+    )]);
+    assert_eq!(c.viewer(&token()).unwrap().title_language, None);
 }
 
 #[test]

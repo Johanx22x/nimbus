@@ -49,8 +49,8 @@ pub use error::{Error, UnexpectedChange};
 pub use image::{CoverImages, ImageUrl, Rgb};
 pub use model::{
     Capabilities, EntryDetails, EntryId, EntryUpdate, ListEntry, ListStatus, MAX_LIST_NAME, Media,
-    MediaKind, PartialDate, Progress, RemoteId, Score, Title, UserId, Viewer, same_list_name,
-    valid_list_name,
+    MediaKind, PartialDate, Progress, RemoteId, Score, Title, TitleForm, TitleLanguage, UserId,
+    Viewer, same_list_name, valid_list_name,
 };
 pub use token::AccessToken;
 

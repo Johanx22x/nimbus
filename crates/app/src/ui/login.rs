@@ -13,7 +13,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative,
 };
 use tracker::{
-    LoginFlow,
+    LoginFlow, TitleLanguage,
     login::MAX_URI_LEN,
     secret::{StoreStatus, Unavailable},
 };
@@ -27,6 +27,7 @@ use super::{
 use crate::{
     account::{Account, Phase, problem_text},
     i18n::Translate,
+    prefs::Prefs,
     services::{Services, session::SessionState},
     theme::Theme,
 };
@@ -57,6 +58,8 @@ impl LoginView {
         })
         .detach();
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
+        // The first run ending changes what the panel shows.
+        cx.observe_global::<Prefs>(|_, cx| cx.notify()).detach();
         let field =
             cx.new(|cx| TextField::new(cx.t("login-paste-placeholder"), MAX_URI_LEN, cx).masked());
         cx.subscribe(&field, |this, _, event, cx| match event {
@@ -195,17 +198,38 @@ impl LoginView {
         let account = self.account.clone();
         let mut args = FluentArgs::new();
         args.set("name", name.to_owned());
+        // Read-only: the app follows the account's own setting. Not on
+        // the first-run step, where the panel only connects.
+        let titles = self
+            .services
+            .read(cx)
+            .account_title_language()
+            .filter(|_| Prefs::settings(cx).first_run.is_none())
+            .map(|language| {
+                let mut args = FluentArgs::new();
+                args.set("language", cx.t(title_language_label(language)).to_string());
+                cx.t_args("login-title-language", &args)
+            });
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(theme.spacing.lg)
-            .child(div().flex_1().min_w(px(220.0)).child(header(
-                avatar(name, cx),
-                cx.t_args("login-signed-in", &args),
-                note.map(|note| cx.t(note)),
-                cx,
-            )))
+            .child(
+                div().flex_1().min_w(px(220.0)).child(header_lines(
+                    avatar(name, cx),
+                    cx.t_args("login-signed-in", &args),
+                    titles
+                        .map(|titles| {
+                            hint(titles, cx)
+                                .debug_selector(|| "login-title-language".into())
+                                .into_any_element()
+                        })
+                        .into_iter()
+                        .chain(note.map(|note| note_line(cx.t(note), cx))),
+                    cx,
+                )),
+            )
             .child(ghost_button(
                 "login-sign-out",
                 cx.t("login-sign-out"),
@@ -409,6 +433,24 @@ fn header(
     detail: Option<SharedString>,
     cx: &gpui::App,
 ) -> impl IntoElement {
+    header_lines(lead, title, detail.map(|text| note_line(text, cx)), cx)
+}
+
+/// What to say about where the token is kept, as a line of the card's
+/// head.
+fn note_line(text: SharedString, cx: &gpui::App) -> gpui::AnyElement {
+    hint(text, cx)
+        .debug_selector(|| "login-store-note".into())
+        .into_any_element()
+}
+
+/// [`header`] with any muted `lines` under the bold one.
+fn header_lines(
+    lead: gpui::AnyElement,
+    title: SharedString,
+    lines: impl IntoIterator<Item = gpui::AnyElement>,
+    cx: &gpui::App,
+) -> impl IntoElement {
     let theme = Theme::get(cx);
     div()
         .flex()
@@ -430,9 +472,7 @@ fn header(
                         .text_color(theme.colors.text)
                         .child(title),
                 )
-                .when_some(detail, |d, text| {
-                    d.child(hint(text, cx).debug_selector(|| "login-store-note".into()))
-                }),
+                .children(lines),
         )
 }
 
@@ -468,6 +508,15 @@ pub fn screen(login: &Entity<LoginView>, cx: &gpui::App) -> gpui::AnyElement {
                 ),
         )
         .into_any_element()
+}
+
+/// The message id naming `language`.
+fn title_language_label(language: TitleLanguage) -> &'static str {
+    match language {
+        TitleLanguage::English => "title-language-english",
+        TitleLanguage::Romaji => "title-language-romaji",
+        TitleLanguage::Native => "title-language-native",
+    }
 }
 
 /// What to say about where a new token went: nothing when it is in the

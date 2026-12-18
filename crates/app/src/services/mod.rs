@@ -153,6 +153,9 @@ pub struct Services {
     downloads: Vec<Download>,
     /// Set while a connection check runs, so only one runs at a time.
     probing: Arc<AtomicBool>,
+    /// The session the sync worker opened, shared with the catalogue: the
+    /// one source of the account's title language.
+    session: SharedSession,
 }
 
 impl EventEmitter<Changed> for Services {}
@@ -194,6 +197,7 @@ impl Services {
             connectivity: Arc::default(),
             downloads: Vec::new(),
             probing: Arc::default(),
+            session: SharedSession::default(),
         }
     }
 
@@ -265,6 +269,7 @@ impl Services {
             }
         }));
         let shared = SharedSession::default();
+        this.session = shared.clone();
         let wake = events.clone();
         this.connectivity.on_change(Arc::new(move || {
             let _ = wake.send_blocking(Event::Network);
@@ -306,6 +311,8 @@ impl Services {
                 Changed::Library
             }
             Event::Remote(remote) => {
+                // Stamped with the session's title language below,
+                // before any screen reads it.
                 self.remote = remote;
                 Changed::Library
             }
@@ -346,8 +353,40 @@ impl Services {
                 Changed::Status
             }
         };
+        // The session may have opened, closed or changed account with any
+        // event; titles follow it, and every screen that redraws on new
+        // lists redraws on a new language.
+        let relabelled = self.stamp_title_language();
         cx.emit(changed);
+        if relabelled && changed != Changed::Library {
+            cx.emit(Changed::Library);
+        }
         cx.notify();
+    }
+
+    /// Brings the lists' title language in line with the session's, and
+    /// says whether it changed.
+    fn stamp_title_language(&mut self) -> bool {
+        let language = self.session_title_language();
+        if self.remote.title_language == language {
+            return false;
+        }
+        Arc::make_mut(&mut self.remote).title_language = language;
+        true
+    }
+
+    /// The title language the session's account names, if any.
+    fn session_title_language(&self) -> Option<tracker::TitleLanguage> {
+        self.session
+            .get(std::time::SystemTime::now())
+            .and_then(|s| s.viewer.title_language)
+    }
+
+    /// Uses `session` as the one the worker opened, for screen tests that
+    /// feed the services by hand.
+    #[cfg(test)]
+    pub(crate) fn share_session(&mut self, session: SharedSession) {
+        self.session = session;
     }
 
     /// A session ended; its lists, and the covers they pointed to, are
@@ -374,6 +413,25 @@ impl Services {
     #[must_use]
     pub fn local(&self) -> &LocalSnapshot {
         &self.local
+    }
+
+    /// The language the signed-in account shows titles in, from its own
+    /// settings ([`catalog::title_language`]); the default order when
+    /// signed out or when the account did not say. Read from the session,
+    /// so it holds as soon as a session opens, whether or not its lists
+    /// could be read; a change comes as [`Changed::Library`], so a screen
+    /// that redraws on new lists redraws on a new language.
+    #[must_use]
+    pub fn title_language(&self) -> tracker::TitleLanguage {
+        self.remote.title_language.unwrap_or_default()
+    }
+
+    /// The title language the signed-in account's own settings name, for
+    /// showing where the order comes from; `None` when signed out or when
+    /// the account did not say.
+    #[must_use]
+    pub fn account_title_language(&self) -> Option<tracker::TitleLanguage> {
+        self.remote.title_language
     }
 
     /// The user's lists.
@@ -679,7 +737,7 @@ mod tests {
 
     use domain::{progress::ChapterProgress, time::Timestamp};
     use gpui::{AppContext as _, TestAppContext};
-    use tracker::{EntryUpdate, Progress, fake::FakeWrite};
+    use tracker::{EntryUpdate, Progress, TitleLanguage, fake::FakeWrite};
 
     use super::*;
     use crate::services::{
@@ -1002,6 +1060,7 @@ mod tests {
             id: fixtures::OWNER,
             name: "example-reader".into(),
             display_adult: adult,
+            title_language: None,
         }));
         let clears = Arc::new(Clears::default());
         let fetch: Arc<dyn covers::CoverFetch> = clears.clone();
@@ -1103,6 +1162,7 @@ mod tests {
             id: fixtures::OWNER,
             name: "example-reader".into(),
             display_adult: Some(true),
+            title_language: None,
         }));
         let config = Config {
             store: Some(f.store.clone()),
@@ -1127,6 +1187,82 @@ mod tests {
         );
         worker.unwrap().pass();
         assert_eq!(adult(cx), Some(tracker::AdultContent::Include));
+    }
+
+    /// The title language is the session's: known as soon as a session
+    /// opens, even when its lists cannot be read, and never another
+    /// account's.
+    #[gpui::test]
+    fn the_title_language_follows_the_session_not_the_list_read(cx: &mut TestAppContext) {
+        use tracker::TitleLanguage::{Native, Romaji};
+        let f = fixtures::fixture();
+        let viewer = |id: UserId, language| tracker::Viewer {
+            id,
+            name: "example-reader".into(),
+            display_adult: None,
+            title_language: language,
+        };
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(None)),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        let shown = |cx: &mut TestAppContext| {
+            services.read_with(cx, |s, _| (s.title_language(), s.account_title_language()))
+        };
+        assert_eq!(shown(cx), (TitleLanguage::English, None), "signed out");
+        let sign_in = |v: tracker::Viewer, worker: &mut worker::Inline, cx: &mut TestAppContext| {
+            f.fake.switch_account(v.clone());
+            let reply = services
+                .read_with(cx, |s, _| s.sign_in(fixtures::token(), v))
+                .unwrap();
+            worker.pump();
+            cx.run_until_parked();
+            assert!(matches!(reply.try_recv(), Ok(Ok(_))));
+        };
+
+        // The session opens but its lists cannot be read: the language
+        // holds all the same.
+        f.fake
+            .fail_lists(Some(tracker::Error::Transport("offline".into())));
+        sign_in(viewer(fixtures::OWNER, Some(Native)), &mut worker, cx);
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(services.read_with(cx, |s, _| s.remote().owner), None);
+        assert!(matches!(
+            services.read_with(cx, |s, _| s.status().session.clone()),
+            SessionState::SignedIn { .. }
+        ));
+        assert_eq!(shown(cx), (Native, Some(Native)));
+        f.fake.fail_lists(None);
+        let catalog = services.read_with(cx, |s, _| s.catalog().unwrap().title_language());
+        assert_eq!(catalog, Native, "the catalogue reads the same session");
+
+        // Another account that does not say: the default, not the last one's.
+        sign_in(viewer(UserId(8), None), &mut worker, cx);
+        assert_eq!(shown(cx), (TitleLanguage::English, None));
+        sign_in(viewer(UserId(9), Some(Romaji)), &mut worker, cx);
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(shown(cx), (Romaji, Some(Romaji)));
+
+        let reply = services.read_with(cx, |s, _| s.sign_out()).unwrap();
+        worker.pump();
+        cx.run_until_parked();
+        assert!(reply.try_recv().is_ok());
+        assert_eq!(shown(cx), (TitleLanguage::English, None), "signed out");
     }
 
     #[gpui::test]

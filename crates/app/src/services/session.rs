@@ -407,6 +407,7 @@ mod tests {
                 id: UserId(7),
                 name: "example-reader".into(),
                 display_adult: Some(true),
+                title_language: None,
             },
         }));
         let at = |s| UNIX_EPOCH + Duration::from_secs(s);
