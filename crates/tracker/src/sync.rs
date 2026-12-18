@@ -739,6 +739,7 @@ mod tests {
                 id: UserId(1),
                 name: "Fictional".into(),
                 display_adult: None,
+                title_language: None,
             })
         }
         fn list(&self, _: &AccessToken, _: UserId, _: MediaKind) -> Result<Vec<ListEntry>, Error> {

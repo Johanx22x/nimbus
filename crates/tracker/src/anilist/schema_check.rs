@@ -291,12 +291,15 @@ pub(super) fn round_trip_drift(schema: &Schema) -> Vec<String> {
     out
 }
 
-/// Where the enums the catalogue reads differ from the adapter's tables:
-/// the sets of formats, release statuses and seasons must be equal (a new
-/// value would otherwise read as unknown), and every sort value sent must
-/// exist.
+/// Where the enums the catalogue and the viewer read differ from the
+/// adapter's tables: the sets of formats, release statuses, seasons and
+/// title languages must be equal (a new value would otherwise read as
+/// unknown), and every sort value sent must exist.
 pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
-    use super::catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS};
+    use super::{
+        TITLE_LANGUAGES,
+        catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS},
+    };
     fn names<T>(t: &[(&str, T)]) -> BTreeSet<String> {
         t.iter().map(|(n, _)| (*n).to_owned()).collect()
     }
@@ -305,6 +308,7 @@ pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
         ("MediaFormat", names(&FORMATS)),
         ("MediaStatus", names(&RELEASE_STATUSES)),
         ("MediaSeason", names(&SEASONS)),
+        ("UserTitleLanguage", names(&TITLE_LANGUAGES)),
     ] {
         let have = schema.enum_values(ty);
         if have != ours {
@@ -900,8 +904,9 @@ mod tests {
     }
 
     fn enums_schema(drop: &str) -> Schema {
-        use super::super::catalog::{
-            AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS,
+        use super::super::{
+            TITLE_LANGUAGES,
+            catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS},
         };
         let values = |names: Vec<&str>| -> Vec<Value> {
             names
@@ -919,6 +924,7 @@ mod tests {
                 enum_type("MediaFormat", values(firsts(&FORMATS))),
                 enum_type("MediaStatus", values(firsts(&RELEASE_STATUSES))),
                 enum_type("MediaSeason", values(firsts(&SEASONS))),
+                enum_type("UserTitleLanguage", values(firsts(&TITLE_LANGUAGES))),
                 enum_type("MediaSort", values(MEDIA_SORTS_USED.concat())),
                 enum_type("AiringSort", values(AIRING_SORTS_USED.to_vec())),
             ]
@@ -945,6 +951,10 @@ mod tests {
         );
         assert!(catalogue_enum_drift(&enums_schema("HIATUS"))[0].starts_with("MediaStatus"));
         assert!(catalogue_enum_drift(&enums_schema("FALL"))[0].starts_with("MediaSeason"));
+        assert!(
+            catalogue_enum_drift(&enums_schema("NATIVE_STYLISED"))[0]
+                .starts_with("UserTitleLanguage")
+        );
     }
 
     #[test]

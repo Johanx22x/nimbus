@@ -458,6 +458,7 @@ mod tests {
             id: UserId(7),
             name: "example-reader".into(),
             display_adult: None,
+            title_language: None,
         });
         let url = fake.authorize_url(LoginFlow::Pin, "s123").unwrap();
         assert!(url.starts_with("https://tracker.invalid/"), "{url}");
@@ -473,6 +474,7 @@ mod tests {
             id: UserId(7),
             name: "example-reader".into(),
             display_adult: None,
+            title_language: None,
         };
         let fake = FakeTracker::new(viewer);
         fake.put_entry(entry(
@@ -520,6 +522,7 @@ mod tests {
             id: UserId(7),
             name: "example-reader".into(),
             display_adult: None,
+            title_language: None,
         });
         let update = |id| EntryUpdate {
             entry: None,

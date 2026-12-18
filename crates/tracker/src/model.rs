@@ -42,6 +42,49 @@ pub struct Viewer {
     /// Whether the account's own settings ask to see adult works; `None`
     /// when the tracker did not say. Callers must treat `None` as no.
     pub display_adult: Option<bool>,
+    /// The language the account's own settings ask titles to be shown
+    /// in; `None` when the tracker did not say or sent a value this
+    /// version does not know. Callers treat `None` as the default order
+    /// ([`TitleLanguage::default`]).
+    pub title_language: Option<TitleLanguage>,
+}
+
+/// The language a work's title is shown in first. The others follow as
+/// fallbacks, so a work with no title in this language still shows one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TitleLanguage {
+    /// English first, then romaji, then native: the order used when the
+    /// account does not say.
+    #[default]
+    English,
+    /// Romanised original first, then English, then native.
+    Romaji,
+    /// Original script first, then romaji, then English.
+    Native,
+}
+
+impl TitleLanguage {
+    /// The title forms in the order they are tried.
+    #[must_use]
+    pub fn order(self) -> [TitleForm; 3] {
+        use TitleForm::{English, Native, Romaji};
+        match self {
+            Self::English => [English, Romaji, Native],
+            Self::Romaji => [Romaji, English, Native],
+            Self::Native => [Native, Romaji, English],
+        }
+    }
+}
+
+/// One of the forms a [`Title`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TitleForm {
+    /// [`Title::romaji`].
+    Romaji,
+    /// [`Title::english`].
+    English,
+    /// [`Title::native`].
+    Native,
 }
 
 /// A work's title in the forms trackers commonly hold.
@@ -56,13 +99,50 @@ pub struct Title {
 }
 
 impl Title {
-    /// The first title that is set, in the order English, romaji, native.
+    /// The first title that is set, in the default order ([`TitleLanguage::default`]:
+    /// English, romaji, native).
     #[must_use]
     pub fn preferred(&self) -> Option<&str> {
-        self.english
-            .as_deref()
-            .or(self.romaji.as_deref())
-            .or(self.native.as_deref())
+        self.preferred_in(TitleLanguage::default())
+    }
+
+    /// The title in `form`, if set.
+    #[must_use]
+    pub fn get(&self, form: TitleForm) -> Option<&str> {
+        match form {
+            TitleForm::Romaji => self.romaji.as_deref(),
+            TitleForm::English => self.english.as_deref(),
+            TitleForm::Native => self.native.as_deref(),
+        }
+    }
+
+    /// Every title that is set, `language` first and the others after it
+    /// as [`TitleLanguage::order`] says; a title equal to an earlier one
+    /// is left out.
+    pub fn ordered(&self, language: TitleLanguage) -> impl Iterator<Item = &str> {
+        let mut seen: Vec<&str> = Vec::with_capacity(3);
+        language
+            .order()
+            .into_iter()
+            .filter_map(|f| self.get(f))
+            .filter(move |t| {
+                let new = !seen.contains(t);
+                seen.push(t);
+                new
+            })
+    }
+
+    /// The title to show for an account that prefers `language`: the
+    /// first of [`Title::ordered`].
+    #[must_use]
+    pub fn preferred_in(&self, language: TitleLanguage) -> Option<&str> {
+        self.ordered(language).next()
+    }
+
+    /// The titles other than [`Title::preferred_in`], in the same order:
+    /// for a line of alternative titles.
+    pub fn others_in(&self, language: TitleLanguage) -> impl Iterator<Item = &str> {
+        self.ordered(language).skip(1)
     }
 }
 
@@ -277,6 +357,77 @@ pub fn same_list_name(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn title(english: Option<&str>, romaji: Option<&str>, native: Option<&str>) -> Title {
+        Title {
+            romaji: romaji.map(Into::into),
+            english: english.map(Into::into),
+            native: native.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn titles_follow_the_preferred_language_then_the_others() {
+        let t = title(
+            Some("Lantern Atlas"),
+            Some("Rantan Atorasu"),
+            Some("ランタン"),
+        );
+        let order = |l| t.ordered(l).collect::<Vec<_>>();
+        assert_eq!(
+            order(TitleLanguage::English),
+            ["Lantern Atlas", "Rantan Atorasu", "ランタン"]
+        );
+        assert_eq!(
+            order(TitleLanguage::Romaji),
+            ["Rantan Atorasu", "Lantern Atlas", "ランタン"]
+        );
+        assert_eq!(
+            order(TitleLanguage::Native),
+            ["ランタン", "Rantan Atorasu", "Lantern Atlas"]
+        );
+        assert_eq!(t.preferred_in(TitleLanguage::Native), Some("ランタン"));
+        assert_eq!(
+            t.others_in(TitleLanguage::Romaji).collect::<Vec<_>>(),
+            ["Lantern Atlas", "ランタン"]
+        );
+        // The default is the order used before accounts could choose.
+        assert_eq!(TitleLanguage::default(), TitleLanguage::English);
+        assert_eq!(t.preferred(), Some("Lantern Atlas"));
+    }
+
+    #[test]
+    fn a_missing_preferred_title_falls_back_in_order() {
+        let no_english = title(None, Some("Rantan Atorasu"), Some("ランタン"));
+        assert_eq!(
+            no_english.preferred_in(TitleLanguage::English),
+            Some("Rantan Atorasu")
+        );
+        let only_english = title(Some("Lantern Atlas"), None, None);
+        for l in [
+            TitleLanguage::English,
+            TitleLanguage::Romaji,
+            TitleLanguage::Native,
+        ] {
+            assert_eq!(only_english.preferred_in(l), Some("Lantern Atlas"));
+            assert_eq!(only_english.others_in(l).count(), 0);
+        }
+        let no_native = title(Some("Lantern Atlas"), Some("Rantan Atorasu"), None);
+        assert_eq!(
+            no_native.preferred_in(TitleLanguage::Native),
+            Some("Rantan Atorasu")
+        );
+        assert_eq!(Title::default().preferred_in(TitleLanguage::Native), None);
+    }
+
+    #[test]
+    fn a_title_equal_to_an_earlier_one_is_not_repeated() {
+        let t = title(Some("Lantern"), Some("Lantern"), Some("ランタン"));
+        assert_eq!(
+            t.others_in(TitleLanguage::Romaji).collect::<Vec<_>>(),
+            ["ランタン"]
+        );
+    }
 
     #[test]
     fn list_names_are_taken_as_typed_or_refused() {

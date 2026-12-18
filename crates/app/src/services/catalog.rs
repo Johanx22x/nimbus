@@ -379,6 +379,7 @@ pub(crate) mod tests {
                 id: UserId(id),
                 name: "example-reader".into(),
                 display_adult,
+                title_language: None,
             },
         }
     }
@@ -509,6 +510,7 @@ pub(crate) mod tests {
                 id: UserId(7),
                 name: "example-reader".into(),
                 display_adult: viewer.as_ref().ok().copied().flatten(),
+                title_language: None,
             }));
             if let Err(e) = viewer {
                 fake.fail_next(e);

@@ -1001,6 +1001,7 @@ mod tests {
             id: fixtures::OWNER,
             name: "example-reader".into(),
             display_adult: adult,
+            title_language: None,
         }));
         let clears = Arc::new(Clears::default());
         let fetch: Arc<dyn covers::CoverFetch> = clears.clone();
@@ -1102,6 +1103,7 @@ mod tests {
             id: fixtures::OWNER,
             name: "example-reader".into(),
             display_adult: Some(true),
+            title_language: None,
         }));
         let config = Config {
             store: Some(f.store.clone()),
