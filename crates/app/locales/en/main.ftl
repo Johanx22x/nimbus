@@ -140,10 +140,8 @@ activity-download-meta = { $rate } · { $peers ->
 }
 activity-pause = Pause
 activity-resume = Resume
-activity-covers-loading = Covers loading { $count }
-activity-covers-loaded = Covers all loaded
-activity-covers-cached = Covers from cache
-activity-library-local = Library on this device
+activity-loading-covers = Loading covers
+activity-covers-left = { $count } left
 
 ## Work detail
 
@@ -415,6 +413,9 @@ nav-home = Home
 nav-schedule = Schedule
 nav-search = Search
 nav-search-keys = Ctrl K
+sidebar-collapse = Collapse sidebar
+sidebar-expand = Expand sidebar
+sidebar-toggle-keys = Ctrl B
 spotlight-airs-today = Episode { $episode } airs today at { $time }
 spotlight-behind = { $count ->
     [one] You are one episode behind

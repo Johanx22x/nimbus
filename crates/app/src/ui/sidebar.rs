@@ -2,36 +2,54 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The sidebar: brand, search, the screens and the activity indicator.
-//! Under [`NARROW_BELOW`] it is 68 px of icons.
+//!
+//! The user folds it to a 68 px rail of icons with the button beside the
+//! brand or Ctrl B ([`ToggleSidebar`]), and the choice is kept in the
+//! settings. Under [`NARROW_BELOW`] it is the rail whatever the choice.
 //!
 //! It is its own view so that hovering an entry redraws only the
 //! sidebar; the root caches the screen beside it.
 
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
-    Transformation, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _,
-    px, size,
+    Animation, AnimationExt as _, App, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Transformation, Window, div, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px, size,
 };
 
 use super::{
     Navigate,
     activity::{self, ActivityIndicator},
+    focusable,
     icons::{Icon, icon},
 };
-use crate::{i18n::Translate, nav::Route, theme::Theme};
+use crate::{
+    i18n::Translate,
+    nav::Route,
+    prefs::Prefs,
+    theme::{self, Theme},
+};
+
+gpui::actions!(
+    sidebar,
+    [
+        /// Fold the sidebar to its rail of icons, or open it again.
+        ToggleSidebar,
+    ]
+);
 
 /// Below this window width the sidebar keeps only its icons, as the
-/// prototype's does under 820 px.
+/// prototype's does under 820 px. The window's minimum is wider today, so
+/// only the user's choice folds it; the rule stays for smaller minimums.
 pub const NARROW_BELOW: Pixels = px(820.0);
 /// The sidebar's width when it keeps only its icons.
 pub const NARROW_SIDEBAR: Pixels = px(68.0);
 const NAV_ENTRY: Pixels = px(44.0);
 const NAV_GAP: Pixels = px(2.0);
-/// The prototype's `--t`.
-const NAV_SLIDE: Duration = Duration::from_millis(180);
+/// An entry, the search button and the toggle in the rail.
+const RAIL_ITEM: Pixels = px(44.0);
 /// The prototype's icon hover.
 const HOVER_GROW: Duration = Duration::from_millis(240);
 
@@ -61,21 +79,16 @@ const NAV: [(&str, &str, Icon, Route); 5] = [
     ),
 ];
 
-/// Whether the window is narrow enough for the icon-only sidebar.
+/// Whether the window is too narrow for the full sidebar, whatever the
+/// user chose.
 #[must_use]
 pub fn is_narrow(window: &Window) -> bool {
     window.viewport_size().width < NARROW_BELOW
 }
 
-/// The sidebar's width in this window, for screens that lay out what is
-/// left of it.
-#[must_use]
-pub fn sidebar_width(window: &Window, theme: &Theme) -> Pixels {
-    width_at(window.viewport_size().width, theme)
-}
-
-/// The sidebar's width in a window `window` wide: the theme's, or the
-/// icons alone under [`NARROW_BELOW`].
+/// The full sidebar's width in a window `window` wide: the theme's, or
+/// the icons alone under [`NARROW_BELOW`]. The widest the sidebar can be
+/// there, for room that must hold whatever the user chose.
 #[must_use]
 pub fn width_at(window: Pixels, theme: &Theme) -> Pixels {
     if window < NARROW_BELOW {
@@ -85,55 +98,22 @@ pub fn width_at(window: Pixels, theme: &Theme) -> Pixels {
     }
 }
 
-/// A CSS `cubic-bezier(x1, y1, x2, y2)` at `t`, solved for x by Newton's
-/// method with a bisection fallback.
-fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    let at = |a: f32, b: f32, s: f32| {
-        let u = 1.0 - s;
-        3.0 * u * u * s * a + 3.0 * u * s * s * b + s * s * s
-    };
-    let slope = |a: f32, b: f32, s: f32| {
-        let u = 1.0 - s;
-        3.0 * u * u * a + 6.0 * u * s * (b - a) + 3.0 * s * s * (1.0 - b)
-    };
-    let mut s = t;
-    for _ in 0..8 {
-        let dx = at(x1, x2, s) - t;
-        let d = slope(x1, x2, s);
-        if dx.abs() < 1e-5 || d.abs() < 1e-6 {
-            break;
-        }
-        s = (s - dx / d).clamp(0.0, 1.0);
-    }
-    if (at(x1, x2, s) - t).abs() > 1e-3 {
-        let (mut lo, mut hi) = (0.0, 1.0);
-        for _ in 0..30 {
-            s = f32::midpoint(lo, hi);
-            if at(x1, x2, s) < t {
-                lo = s;
-            } else {
-                hi = s;
-            }
-        }
-    }
-    at(y1, y2, s)
-}
-
-/// The prototype's `--t` easing: `cubic-bezier(.2, .7, .2, 1)`.
-fn ease_t(t: f32) -> f32 {
-    cubic_bezier(0.2, 0.7, 0.2, 1.0, t)
-}
-
-/// The prototype's `--spring`, `cubic-bezier(.22, 1.25, .36, 1)`: a
-/// small overshoot.
-fn ease_out_back(t: f32) -> f32 {
-    cubic_bezier(0.22, 1.25, 0.36, 1.0, t)
-}
-
 /// The hovered icon's scale at `t` of its growth.
 fn grow(t: f32) -> f32 {
     1.0 + 0.12 * t
+}
+
+/// How long the sidebar waits after a fold before it saves the choice:
+/// past the slide, so the write and the redraw of what follows the
+/// settings stay out of its frames, and quick folds save once.
+pub const SAVE_AFTER: Duration = Duration::from_millis(500);
+
+/// The last fold or unfold: the width it slides from, and how many there
+/// were, which keys the animation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Slide {
+    from: Pixels,
+    moves: usize,
 }
 
 /// The highlight pill: the entry it slides from, the one it ends on, and
@@ -157,6 +137,22 @@ pub struct Sidebar {
     pill: Pill,
     /// The entry under the pointer.
     nav_hover: Option<Route>,
+    /// Folded to the rail, as the user chose.
+    collapsed: bool,
+    /// The last fold or unfold, `None` before the first.
+    slide: Option<Slide>,
+    /// The fold button's focus. Its own handle, so focus stays on it when
+    /// it moves from beside the brand to under the logo.
+    toggle_focus: FocusHandle,
+    /// The pointer is over the fold button: its icon brightens.
+    toggle_hovered: bool,
+    /// Saves the choice once the folding stops ([`SAVE_AFTER`]); `None`
+    /// once saved.
+    save: Option<gpui::Task<()>>,
+    /// The width GPUI last drew, mid-slide included: a fold during a
+    /// slide starts from it. The animation times itself on the executor's
+    /// clock, so this is read from what it drew, not worked out again.
+    drawn: Rc<Cell<Pixels>>,
     /// How many times the sidebar was drawn, for tests.
     #[cfg(test)]
     pub(crate) renders: usize,
@@ -166,14 +162,28 @@ impl EventEmitter<Navigate> for Sidebar {}
 impl EventEmitter<OpenPalette> for Sidebar {}
 
 impl Sidebar {
-    /// A sidebar around `activity`, on Home.
+    /// A sidebar around `activity`, on Home, folded as the settings say.
     #[must_use]
-    pub fn new(activity: Entity<ActivityIndicator>) -> Self {
+    pub fn new(activity: Entity<ActivityIndicator>, cx: &mut Context<Self>) -> Self {
+        // A fold saved late must not be lost: on quit, or when the window
+        // closes and drops the sidebar, it is saved at once.
+        cx.on_app_quit(|this, cx| {
+            this.save_now(cx);
+            async {}
+        })
+        .detach();
+        cx.on_release(Self::save_now).detach();
         Self {
             route: Route::Home,
             activity,
             pill: Pill::default(),
             nav_hover: None,
+            collapsed: Prefs::settings(cx).sidebar.collapsed,
+            slide: None,
+            toggle_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            toggle_hovered: false,
+            save: None,
+            drawn: Rc::new(Cell::new(px(0.0))),
             #[cfg(test)]
             renders: 0,
         }
@@ -185,80 +195,255 @@ impl Sidebar {
         self.route = route;
     }
 
-    /// The whole sidebar.
+    /// Whether the user folded the sidebar.
+    #[must_use]
+    pub fn is_collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    /// Whether the sidebar is the rail of icons in `window`: folded, or
+    /// in a window too narrow for more.
+    #[must_use]
+    pub fn is_rail(&self, window: &Window) -> bool {
+        self.collapsed || is_narrow(window)
+    }
+
+    /// The sidebar's width in `window` once it has settled.
+    #[must_use]
+    pub fn width(&self, window: &Window, theme: &Theme) -> Pixels {
+        if self.is_rail(window) {
+            NARROW_SIDEBAR
+        } else {
+            theme.layout.sidebar
+        }
+    }
+
+    /// Folds the sidebar to its rail or opens it again, and remembers the
+    /// choice. A window too narrow for the full sidebar keeps the rail, so
+    /// there it does nothing.
+    pub fn toggle(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if is_narrow(window) {
+            return;
+        }
+        let from = if self.slide.is_some() {
+            // Where the edge is now, mid-slide or settled.
+            self.drawn.get()
+        } else {
+            self.width(window, Theme::get(cx))
+        };
+        self.collapsed = !self.collapsed;
+        self.slide = Some(Slide {
+            from,
+            moves: self.slide.map_or(0, |s| s.moves) + 1,
+        });
+        // The button moves away from under the pointer.
+        self.toggle_hovered = false;
+        // Saving changes the settings global, and what observes it (Home)
+        // redraws: wait until the folding stops, then save once.
+        self.save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_AFTER).await;
+            let _ = this.update(cx, |this, cx| this.save_now(cx));
+        }));
+        cx.notify();
+    }
+
+    /// Saves a fold that waits to be saved.
+    fn save_now(&mut self, cx: &mut App) {
+        if self.save.take().is_some() {
+            let collapsed = self.collapsed;
+            Prefs::record(cx, |s| s.sidebar.collapsed = collapsed);
+        }
+    }
+
+    /// The whole sidebar. Its width slides on its own track, under
+    /// content drawn at the width it ends at: folding shows the rail at
+    /// once while the edge closes in, unfolding uncovers the full sidebar
+    /// as the edge opens. Nothing wraps on the way; the edge clips.
     fn draw(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let narrow = is_narrow(window);
-        self.activity.update(cx, |a, _| a.set_narrow(narrow));
+        let rail = self.is_rail(window);
+        let forced = is_narrow(window);
+        self.activity.update(cx, |a, _| a.set_narrow(rail));
+        let width = self.width(window, &theme);
         let pill = self.pill_element(cx);
         let entries: Vec<_> = NAV
             .iter()
             .map(|&(id, label, icon, route)| {
-                self.nav_entry(id, cx.t(label), icon, route, narrow, cx)
+                self.nav_entry(id, cx.t(label), icon, route, rail, cx)
                     .into_any_element()
             })
             .collect();
-        div()
-            .id("sidebar")
-            .debug_selector(|| "sidebar".into())
-            .w(sidebar_width(window, &theme))
-            .flex_none()
-            .h_full()
+        // The right border comes on top of the track.
+        let border = px(1.0);
+        let track = div().h_full().w(width - border);
+        // With reduced motion GPUI draws where it ends.
+        let track = match self.slide {
+            Some(Slide { from, moves }) => {
+                let drawn = Rc::clone(&self.drawn);
+                track
+                    .with_animation(
+                        ("sidebar-slide", moves),
+                        Animation::new(theme.motion.fast).with_easing(theme::ease_out),
+                        move |d, t| {
+                            let w = from + (width - from) * t;
+                            drawn.set(w);
+                            d.w(w - border)
+                        },
+                    )
+                    .into_any_element()
+            }
+            None => track.into_any_element(),
+        };
+        let content = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(width - border)
             .flex()
             .flex_col()
-            .px(if narrow { px(10.0) } else { px(14.0) })
-            .pt(if narrow { px(18.0) } else { px(22.0) })
+            .when(rail, Styled::items_center)
+            .px(if rail { px(10.0) } else { px(14.0) })
+            .pt(px(22.0))
             .pb(px(14.0))
-            .border_r_1()
-            .border_color(c.border)
-            .bg(c.sidebar)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .when(narrow, Styled::justify_center)
-                    .gap(px(10.0))
-                    .when(!narrow, |d| d.px(theme.spacing.md))
-                    .pt(theme.spacing.xs)
-                    .pb(px(22.0))
-                    .text_size(px(20.0))
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .child(div().size(px(26.0)).rounded(px(8.0)).bg(linear_gradient(
-                        135.0,
-                        linear_color_stop(c.accent_hover, 0.0),
-                        linear_color_stop(gpui::rgb(0x00e0_862b), 1.0),
-                    )))
-                    .when(!narrow, |d| d.child(domain::product::NAME)),
-            )
-            .child(Self::search_button(narrow, cx))
+            .child(self.brand(rail, cx))
+            .when(rail && !forced, |d| d.child(self.toggle_button(true, cx)))
+            .child(Self::search_button(rail, cx))
             .child(
                 div()
                     .relative()
                     .flex()
                     .flex_col()
                     .gap(NAV_GAP)
+                    .map(|d| if rail { d.w(RAIL_ITEM) } else { d.w_full() })
                     .child(pill)
                     .children(entries),
             )
             .child(div().flex_1().min_h(theme.spacing.md))
-            .child(self.activity.clone())
+            .child(self.activity.clone());
+        div()
+            .id("sidebar")
+            .debug_selector(|| "sidebar".into())
+            .relative()
+            .flex_none()
+            .h_full()
+            .flex()
+            .overflow_hidden()
+            .border_r_1()
+            .border_color(c.border)
+            .bg(c.sidebar)
+            .child(track)
+            .child(content)
+            .into_any_element()
+    }
+
+    /// The logo and the name; in the full sidebar the fold button sits
+    /// at the right.
+    fn brand(&self, rail: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let c = Theme::get(cx).colors;
+        div()
+            .h(px(40.0))
+            .mb(px(18.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .when(!rail, |d| d.w_full().pl(px(12.0)).pr(px(6.0)))
+            .text_size(px(20.0))
+            .font_weight(FontWeight::EXTRA_BOLD)
+            .child(
+                div()
+                    .size(px(26.0))
+                    .flex_none()
+                    .rounded(px(8.0))
+                    .bg(linear_gradient(
+                        135.0,
+                        linear_color_stop(c.accent_hover, 0.0),
+                        linear_color_stop(gpui::rgb(0x00e0_862b), 1.0),
+                    )),
+            )
+            .when(!rail, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .child(domain::product::NAME),
+                )
+                .child(self.toggle_button(false, cx))
+            })
+            .into_any_element()
+    }
+
+    /// The fold button: a quiet icon, grey until hovered. Beside the brand
+    /// it folds the sidebar; in the rail, under the logo, it opens it.
+    fn toggle_button(&self, rail: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let (glyph, label) = if rail {
+            (Icon::SidebarExpand, cx.t("sidebar-expand"))
+        } else {
+            (Icon::SidebarCollapse, cx.t("sidebar-collapse"))
+        };
+        let keys = cx.t("sidebar-toggle-keys");
+        let ring = super::focus_ring(theme);
+        div()
+            .id("sidebar-toggle")
+            .debug_selector(|| "sidebar-toggle".into())
+            .track_focus(&self.toggle_focus)
+            .focus_visible(move |s| s.shadow(ring))
+            .map(|d| {
+                if rail {
+                    d.w(RAIL_ITEM)
+                        .h(px(36.0))
+                        .mb(px(10.0))
+                        .rounded(theme.radii.md)
+                } else {
+                    d.size(px(32.0)).rounded(px(8.0))
+                }
+            })
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |s| s.bg(c.surface_raised))
+            .cursor_pointer()
+            .aria_label(label.clone())
+            .aria_keyshortcuts(keys.clone())
+            .tooltip(activity::tooltip(format!("{label} · {keys}").into()))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if this.toggle_hovered != *over {
+                    this.toggle_hovered = *over;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)))
+            .child(icon(
+                glyph,
+                18.0,
+                if self.toggle_hovered {
+                    c.text
+                } else {
+                    c.text_muted
+                },
+            ))
             .into_any_element()
     }
 
     /// "Search", with its shortcut: opens the palette.
-    fn search_button(narrow: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn search_button(rail: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        div()
+        let name = cx.t("nav-search");
+        let keys = cx.t("nav-search-keys");
+        let button = div()
             .id("nav-search")
             .debug_selector(|| "nav-search".into())
             .h(px(40.0))
             .mb(px(14.0))
-            .px(theme.spacing.md)
             .flex()
+            .flex_none()
             .items_center()
-            .when(narrow, Styled::justify_center)
             .gap(px(10.0))
             .rounded(theme.radii.md)
             .border_1()
@@ -268,25 +453,32 @@ impl Sidebar {
             .text_color(c.text_muted)
             .hover(move |s| s.border_color(c.border_strong).text_color(c.text_sub))
             .cursor_pointer()
+            .aria_label(name.clone())
+            .aria_keyshortcuts(keys.clone())
             .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenPalette)))
             .child(icon(Icon::Search, 15.0, c.text_muted))
-            .when(narrow, |d| {
-                d.tooltip(activity::tooltip(
-                    format!("{} · {}", cx.t("nav-search"), cx.t("nav-search-keys")).into(),
-                ))
-            })
-            .when(!narrow, |d| {
-                d.child(div().flex_1().child(cx.t("nav-search"))).child(
-                    div()
-                        .px(px(5.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(c.border_strong)
-                        .text_size(px(11.0))
-                        .child(cx.t("nav-search-keys")),
-                )
-            })
-            .into_any_element()
+            .map(|d| {
+                if rail {
+                    d.w(RAIL_ITEM)
+                        .justify_center()
+                        .tooltip(activity::tooltip(format!("{name} · {keys}").into()))
+                } else {
+                    d.w_full()
+                        .px(theme.spacing.md)
+                        .child(div().flex_1().whitespace_nowrap().child(name))
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(c.border_strong)
+                                .text_size(px(11.0))
+                                .whitespace_nowrap()
+                                .child(keys),
+                        )
+                }
+            });
+        focusable(button, &theme).into_any_element()
     }
 
     /// Where the highlight pill sits: the entry of the current screen.
@@ -320,18 +512,19 @@ impl Sidebar {
             let i = i as f32;
             step * i
         };
+        let theme = Theme::get(cx);
         div()
             .debug_selector(|| "nav-pill".into())
             .absolute()
             .left_0()
             .right_0()
             .h(NAV_ENTRY)
-            .rounded(Theme::get(cx).radii.md)
-            .bg(Theme::get(cx).colors.surface_raised)
+            .rounded(theme.radii.md)
+            .bg(theme.colors.surface_raised)
             .top(top(to))
             .with_animation(
                 ("nav-pill", moves),
-                Animation::new(NAV_SLIDE).with_easing(ease_t),
+                Animation::new(theme.motion.fast).with_easing(theme::ease_out),
                 move |d, t| d.top(top(from) + (top(to) - top(from)) * t),
             )
             .into_any_element()
@@ -343,7 +536,7 @@ impl Sidebar {
         label: SharedString,
         glyph: Icon,
         route: Route,
-        narrow: bool,
+        rail: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -367,21 +560,19 @@ impl Sidebar {
             glyph
                 .with_animation(
                     (id, 1_usize),
-                    Animation::new(HOVER_GROW).with_easing(ease_out_back),
+                    Animation::new(HOVER_GROW).with_easing(theme::spring),
                     |s, t| s.with_transformation(Transformation::scale(size(grow(t), grow(t)))),
                 )
                 .into_any_element()
         } else {
             glyph.into_any_element()
         };
-        div()
+        let entry = div()
             .id(id)
             .debug_selector(|| id.to_owned())
             .h(NAV_ENTRY)
-            .px(theme.spacing.md)
             .flex()
             .items_center()
-            .when(narrow, Styled::justify_center)
             .gap(theme.spacing.md)
             .rounded(theme.radii.md)
             .text_size(theme.text.body)
@@ -393,6 +584,7 @@ impl Sidebar {
                     .hover(move |s| s.text_color(c.text))
             })
             .cursor_pointer()
+            .aria_label(label.clone())
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 let next = if *over {
                     Some(route)
@@ -407,9 +599,16 @@ impl Sidebar {
                 }
             }))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
-            .when(narrow, |d| d.tooltip(activity::tooltip(label.clone())))
             .child(glyph)
-            .when(!narrow, |d| d.child(label))
+            .map(|d| {
+                if rail {
+                    d.justify_center().tooltip(activity::tooltip(label))
+                } else {
+                    d.px(theme.spacing.md)
+                        .child(div().whitespace_nowrap().child(label))
+                }
+            });
+        focusable(entry, theme)
     }
 }
 
@@ -422,3 +621,6 @@ impl Render for Sidebar {
         self.draw(window, cx)
     }
 }
+
+#[cfg(test)]
+mod tests;

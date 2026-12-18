@@ -62,11 +62,15 @@ pub enum Icon {
     Mini,
     /// Back to the full view.
     Maximize,
+    /// Collapse the sidebar to its rail.
+    SidebarCollapse,
+    /// Expand the sidebar from its rail.
+    SidebarExpand,
 }
 
 impl Icon {
     /// Every icon, for the asset table and its tests.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::Home,
         Self::Library,
         Self::Discover,
@@ -90,6 +94,8 @@ impl Icon {
         Self::Dock,
         Self::Mini,
         Self::Maximize,
+        Self::SidebarCollapse,
+        Self::SidebarExpand,
     ];
 
     /// The asset path GPUI loads it from.
@@ -119,6 +125,8 @@ impl Icon {
             Self::Dock => "icons/panel-right.svg",
             Self::Mini => "icons/picture-in-picture-2.svg",
             Self::Maximize => "icons/maximize.svg",
+            Self::SidebarCollapse => "icons/panel-left-close.svg",
+            Self::SidebarExpand => "icons/panel-left-open.svg",
         }
     }
 
@@ -154,6 +162,8 @@ impl Icon {
             Self::Dock => file!("panel-right"),
             Self::Mini => file!("picture-in-picture-2"),
             Self::Maximize => file!("maximize"),
+            Self::SidebarCollapse => file!("panel-left-close"),
+            Self::SidebarExpand => file!("panel-left-open"),
         }
     }
 }

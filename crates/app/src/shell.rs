@@ -27,7 +27,7 @@ use crate::{
     },
     settings::{Settings, SettingsStore, WindowGeometry},
     theme::Theme,
-    ui::{palette::TogglePalette, reading::CloseReading, root::AppRoot},
+    ui::{palette::TogglePalette, reading::CloseReading, root::AppRoot, sidebar::ToggleSidebar},
 };
 
 actions!(
@@ -58,6 +58,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-1", ShowLibrary, None),
         KeyBinding::new("ctrl-k", TogglePalette, None),
+        // Text fields have no use for it: they move by word with ctrl and
+        // the arrows, not with ctrl-b.
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-,", ShowSettings, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("escape", CloseReading, None),

@@ -953,3 +953,19 @@ fn the_mini_card_is_never_placed_before_its_area_is_measured(cx: &mut TestAppCon
         .expect("drawn once measured");
     assert!(card.right() <= width, "{card:?}");
 }
+
+#[gpui::test]
+fn ctrl_b_leaves_the_sidebar_under_the_full_reader(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    assert_eq!(app.presentation(), Some(Presentation::Full));
+    let folded = |app: &mut App<'_>| {
+        app.root
+            .read_with(app.cx, |r, cx| r.sidebar().read(cx).is_collapsed())
+    };
+    app.keys("ctrl-b");
+    assert!(!folded(&mut app), "the reader covers the sidebar");
+    app.present(Presentation::Docked);
+    app.keys("ctrl-b");
+    assert!(folded(&mut app), "docked, the sidebar shows and folds");
+}

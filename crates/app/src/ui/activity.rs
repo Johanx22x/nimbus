@@ -8,7 +8,7 @@
 //! ([`services::activity::summarize`](crate::services::activity::summarize)):
 //! a failure the user must act on, offline, downloading, then syncing.
 //! A click opens the "Activity" popover above it, with the tracker sync
-//! card, the downloads and whether covers are loading. In the narrow
+//! card, the downloads and, while covers load, how many are left. In the narrow
 //! sidebar only the 44 px mark shows, with a count badge, and the words
 //! move to a tooltip.
 
@@ -45,6 +45,18 @@ const POPOVER_WIDTH: f32 = 340.0;
 const TICK: Duration = Duration::from_secs(30);
 /// One turn of the syncing spinner.
 const SPIN: Duration = Duration::from_millis(900);
+/// How long the covers row stays, full, after the last cover loaded.
+const COVERS_GRACE: Duration = Duration::from_millis(400);
+
+/// The popover's covers row: covers left, and how much of the batch is
+/// done, from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoversRow {
+    /// Covers and banners still loading.
+    pub left: usize,
+    /// The share of the batch done since the cache was last idle.
+    pub done: f32,
+}
 
 /// What the indicator asks of the root and the download engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +81,12 @@ pub struct ActivityIndicator {
     focus: FocusHandle,
     /// The popover's body, which scrolls in a short window.
     scroll: SmoothScrollHandle,
+    /// The cache's [`ImageCache::artwork_finished`] when it was last
+    /// idle: what ended since then is the batch the covers row shows.
+    covers_base: usize,
+    /// A batch just ended: the row stays full a moment, so a pause
+    /// between two bursts of covers does not make it flicker.
+    covers_grace: Option<Task<()>>,
     _tick: Task<()>,
 }
 
@@ -294,6 +312,7 @@ impl ActivityIndicator {
     ) -> Self {
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         cx.observe(&images, |this, _, cx| {
+            this.follow_covers(cx);
             if this.open {
                 cx.notify();
             }
@@ -316,8 +335,55 @@ impl ActivityIndicator {
             chip_hovered: false,
             focus: cx.focus_handle().tab_stop(true).tab_index(0),
             scroll: SmoothScrollHandle::new(),
+            covers_base: 0,
+            covers_grace: None,
             _tick: tick,
         }
+    }
+
+    /// Follows the cache's covers: a batch starts once nothing was
+    /// loading, and when it ends the row lingers for [`COVERS_GRACE`].
+    /// Called on every notification of the cache: it notifies whenever a
+    /// job ends, the only way the count reaches zero. Requests that start
+    /// nothing do not notify, but [`Self::covers_row`] reads the count
+    /// itself, and their batch is measured from the last idle all the
+    /// same.
+    fn follow_covers(&mut self, cx: &mut Context<Self>) {
+        let images = self.images.read(cx);
+        let (left, finished) = (images.artwork_loading(), images.artwork_finished());
+        if left > 0 {
+            self.covers_grace = None;
+            return;
+        }
+        if finished > self.covers_base {
+            self.covers_base = finished;
+            self.covers_grace = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COVERS_GRACE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.covers_grace = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    /// The covers row now, or `None` when nothing loads. The bar is the
+    /// covers done since the cache was last idle over those and the ones
+    /// left, so it starts empty and only new requests take it back.
+    #[must_use]
+    pub fn covers_row(&self, cx: &App) -> Option<CoversRow> {
+        let images = self.images.read(cx);
+        let left = images.artwork_loading();
+        if left == 0 {
+            return self
+                .covers_grace
+                .is_some()
+                .then_some(CoversRow { left: 0, done: 1.0 });
+        }
+        let done = images.artwork_finished().saturating_sub(self.covers_base);
+        #[allow(clippy::cast_precision_loss)] // A few hundred at most.
+        let share = done as f32 / (done + left) as f32;
+        Some(CoversRow { left, done: share })
     }
 
     /// Draws the 68 px sidebar's mark (`true`) or the full chip.
@@ -787,18 +853,11 @@ impl ActivityIndicator {
         let services = self.services.read(cx);
         let network = services.network();
         let downloads = services.downloads().to_vec();
-        let loading = self.images.read(cx).in_flight();
+        let covers = self.covers_row(cx);
         let (net, net_color) = match network {
             Network::Online => (Some(cx.t("activity-online")), c.success),
             Network::Offline => (Some(cx.t("activity-no-connection")), c.accent_hover),
             Network::Unknown => (None, c.text_muted),
-        };
-        let covers = if loading > 0 {
-            cx.t_args("activity-covers-loading", &count(loading))
-        } else if network == Network::Offline {
-            cx.t("activity-covers-cached")
-        } else {
-            cx.t("activity-covers-loaded")
         };
         let bottom = if self.narrow { 48.0 } else { 52.0 };
         // The chip sits 14 px above the window's bottom edge; keep 16 px
@@ -851,7 +910,7 @@ impl ActivityIndicator {
                         .child(Self::card_element(card, &theme, cx))
                         .child(Self::downloads(&downloads, &theme, cx)),
                 ))
-                .child(Self::footer(covers, &theme, cx)),
+                .when_some(covers, |d, row| d.child(Self::covers(row, &theme, cx))),
         )
         .with_priority(1)
     }
@@ -927,29 +986,58 @@ impl ActivityIndicator {
             })
     }
 
-    /// The popover's last line: covers, and where the library lives.
-    fn footer(covers: SharedString, theme: &Theme, cx: &App) -> impl IntoElement {
+    /// The popover's last row while covers load, like a download: how
+    /// many are left, and a bar of how far the batch has come. It goes
+    /// away a moment after nothing is loading.
+    fn covers(row: CoversRow, theme: &Theme, cx: &App) -> impl IntoElement {
         let c = theme.colors;
+        let CoversRow { left, done } = row;
         div()
+            .debug_selector(|| "activity-covers".into())
             .mx(px(6.0))
-            .mt(px(6.0))
-            .mb(theme.spacing.xs)
+            .mt(px(2.0))
+            .mb(px(6.0))
             .px(px(6.0))
             .pt(px(10.0))
             .pb(theme.spacing.xs)
             .border_t_1()
             .border_color(c.border)
             .flex()
-            .justify_between()
-            .gap(theme.spacing.sm)
-            .text_size(px(11.5))
-            .text_color(c.text_muted)
+            .flex_col()
+            .gap(px(6.0))
             .child(
                 div()
-                    .debug_selector(|| "activity-covers".into())
-                    .child(covers),
+                    .flex()
+                    .justify_between()
+                    .gap(theme.spacing.sm)
+                    .text_size(px(12.0))
+                    .child(
+                        div()
+                            .text_color(c.text_sub)
+                            .child(cx.t("activity-loading-covers")),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "activity-covers-left".into())
+                            .text_color(c.text_muted)
+                            .child(cx.t_args("activity-covers-left", &count(left))),
+                    ),
             )
-            .child(cx.t("activity-library-local"))
+            .child(
+                div()
+                    .h(px(4.0))
+                    .rounded(px(2.0))
+                    .bg(c.border_strong)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .debug_selector(|| "activity-covers-bar".into())
+                            .h_full()
+                            .rounded(px(2.0))
+                            .w(relative(done.clamp(0.0, 1.0)))
+                            .bg(c.download),
+                    ),
+            )
     }
 
     fn card_element(card: Card, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {

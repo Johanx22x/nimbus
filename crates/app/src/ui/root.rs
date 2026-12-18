@@ -27,7 +27,7 @@ use super::{
     remote_work::RemoteWorkView,
     schedule::ScheduleView,
     settings::SettingsView,
-    sidebar::{OpenPalette, Sidebar},
+    sidebar::{OpenPalette, Sidebar, ToggleSidebar},
     work::WorkView,
 };
 use crate::{
@@ -137,7 +137,7 @@ impl AppRoot {
             }
         })
         .detach();
-        let sidebar = cx.new(|_| Sidebar::new(activity.clone()));
+        let sidebar = cx.new(|cx| Sidebar::new(activity.clone(), cx));
         Self::follow_navigation(&sidebar, cx);
         cx.subscribe_in(&sidebar, window, |this, _, _: &OpenPalette, window, cx| {
             this.toggle_palette(window, cx);
@@ -312,6 +312,29 @@ impl AppRoot {
     #[must_use]
     pub fn reading(&self) -> &Entity<Reading> {
         &self.reading
+    }
+
+    /// The sidebar, for tests.
+    #[cfg(test)]
+    pub(crate) fn sidebar(&self) -> &Entity<Sidebar> {
+        &self.sidebar
+    }
+
+    /// Opens a list dialog as a screen would ask, for tests.
+    #[cfg(test)]
+    pub(crate) fn open_list_dialog(
+        &mut self,
+        request: OpenListDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dialog(request, window, cx);
+    }
+
+    /// The library screen, for tests.
+    #[cfg(test)]
+    pub(crate) fn library_view(&self) -> &Entity<LibraryView> {
+        &self.library
     }
 
     /// Home, for tests.
@@ -529,6 +552,16 @@ impl AppRoot {
         }
     }
 
+    /// Ctrl B: folds or opens the sidebar, unless the palette, a dialog
+    /// or the full reader covers it; then the key goes on.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() && self.dialog.is_none() && !self.reader_full(cx) {
+            self.sidebar.update(cx, |s, cx| s.toggle(window, cx));
+        } else {
+            cx.propagate();
+        }
+    }
+
     fn back(&mut self, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
         if self.reader_full(cx) {
@@ -719,6 +752,9 @@ impl Render for AppRoot {
             .on_action(cx.listener(|this, _: &CloseReading, window, cx| {
                 this.close_reading(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.toggle_sidebar(window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, _, cx| this.back(cx)),
@@ -734,6 +770,7 @@ impl Render for AppRoot {
             .child(self.sidebar.clone())
             .child(
                 div()
+                    .debug_selector(|| "screen".into())
                     .flex_1()
                     .min_w_0()
                     .flex()

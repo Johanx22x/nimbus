@@ -275,6 +275,9 @@ impl Activity {
     }
 }
 
+/// The lanes covers and banners load in.
+const ARTWORK_LANES: [Lane; 2] = [Lane::Fetch, Lane::Art];
+
 /// Images larger than the whole budget kept at once: two pages of a long
 /// strip can be on screen together. At the decode limits each can weigh
 /// up to 256 MiB, so this stays small.
@@ -344,6 +347,8 @@ pub struct ImageCache {
     scale: f32,
     /// A notification for started work is on its way.
     notifying: bool,
+    /// Artwork jobs ended so far; see [`ImageCache::artwork_finished`].
+    artwork_finished: usize,
 }
 
 impl ImageCache {
@@ -376,6 +381,7 @@ impl ImageCache {
             download_threads: false,
             scale: DEFAULT_SCALE,
             notifying: false,
+            artwork_finished: 0,
         }
     }
 
@@ -440,6 +446,32 @@ impl ImageCache {
     #[must_use]
     pub fn in_flight(&self) -> usize {
         self.activity().total()
+    }
+
+    /// Covers and banners still loading: requests of the download and
+    /// artwork lanes, running or waiting. Revalidations of images already
+    /// shown, and the reader's pages, are not counted. Cheap.
+    #[must_use]
+    pub fn artwork_loading(&self) -> usize {
+        let waiting = ARTWORK_LANES
+            .iter()
+            .map(|l| self.queued[l.index()].len())
+            .sum::<usize>();
+        let running = self
+            .running
+            .values()
+            .filter(|r| !r.revalidation && ARTWORK_LANES.contains(&r.lane))
+            .count();
+        waiting + running
+    }
+
+    /// How many of the jobs [`ImageCache::artwork_loading`] counts have
+    /// ended since the cache was made, whatever their result. It only
+    /// grows: the difference between two readings is the work done
+    /// between them.
+    #[must_use]
+    pub fn artwork_finished(&self) -> usize {
+        self.artwork_finished
     }
 
     /// The display scale artwork is sized for.
@@ -592,6 +624,9 @@ impl ImageCache {
             return;
         };
         self.busy[job.lane.index()] -= 1;
+        if !job.revalidation && ARTWORK_LANES.contains(&job.lane) {
+            self.artwork_finished += 1;
+        }
         // A slot is free: deferred requests may ask again.
         self.deferred.clear();
         if self.current.get(&job.key) == Some(&id) {
@@ -1145,6 +1180,50 @@ mod tests {
                 panic!("not ready");
             };
             assert_eq!(image.size(0).width.0, 20, "the revalidation ran");
+        });
+    }
+
+    /// Covers loading count; a cover's revalidation and a reader page do
+    /// not.
+    #[gpui::test]
+    fn artwork_loading_counts_covers_only(cx: &mut TestAppContext) {
+        // One download slot, on a thread of its own.
+        let cache = threaded(cx, 1);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        cache.update(cx, |cache, cx| {
+            let job = Job::new(Lane::Art, move || {
+                let revalidate = Job::new(Lane::Fetch, move || {
+                    let _ = wait.recv();
+                    Ok(Step::Done(decoded(20, 30)))
+                });
+                Ok(Step::Show(decoded(10, 15), revalidate))
+            });
+            cache.request("cover", || ImageInput::Job(job), cx);
+            assert_eq!(cache.artwork_loading(), 1);
+        });
+        // The cover is shown and its revalidation holds the download slot.
+        wait_for(&cache, cx, |c| {
+            c.holds(&"cover".into()) && c.running_in(Lane::Fetch) == 1
+        });
+        cache.update(cx, |cache, cx| {
+            assert_eq!(cache.artwork_finished(), 1);
+            assert_eq!(cache.in_flight(), 1, "the revalidation runs");
+            assert_eq!(cache.artwork_loading(), 0, "but it is not a cover loading");
+            cache.request("banner", || quick(Lane::Fetch), cx);
+            assert_eq!(cache.artwork_loading(), 1, "the banner waits");
+            let bytes: Arc<[u8]> = png(8, 8).into();
+            cache.request("page-1", || ImageInput::Bytes(bytes), cx);
+            assert_eq!(cache.in_flight(), 3);
+            assert_eq!(cache.artwork_loading(), 1, "a page is not a cover");
+        });
+        go.send(()).unwrap();
+        wait_for(&cache, cx, |c| c.in_flight() == 0);
+        cache.read_with(cx, |cache, _| {
+            assert_eq!(
+                cache.artwork_finished(),
+                2,
+                "the cover and the banner; not the revalidation"
+            );
         });
     }
 

@@ -23,6 +23,8 @@ path = [
     "crates/app/assets/icons/wifi-off.svg",
     "crates/app/assets/icons/panel-right.svg",
     "crates/app/assets/icons/picture-in-picture-2.svg",
+    "crates/app/assets/icons/panel-left-close.svg",
+    "crates/app/assets/icons/panel-left-open.svg",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Lucide Icons and Contributors"

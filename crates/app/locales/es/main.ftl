@@ -140,10 +140,11 @@ activity-download-meta = { $rate } · { $peers ->
 }
 activity-pause = Pausar
 activity-resume = Reanudar
-activity-covers-loading = Cargando { $count } portadas
-activity-covers-loaded = Todas las portadas cargadas
-activity-covers-cached = Portadas desde la caché
-activity-library-local = Biblioteca en este dispositivo
+activity-loading-covers = Cargando portadas
+activity-covers-left = { $count ->
+    [one] Falta { $count }
+   *[other] Faltan { $count }
+}
 
 ## Work detail
 
@@ -415,6 +416,9 @@ nav-home = Inicio
 nav-schedule = Calendario
 nav-search = Buscar
 nav-search-keys = Ctrl K
+sidebar-collapse = Contraer la barra lateral
+sidebar-expand = Expandir la barra lateral
+sidebar-toggle-keys = Ctrl B
 spotlight-airs-today = El episodio { $episode } se emite hoy a las { $time }
 spotlight-behind = { $count ->
     [one] Vas un episodio por detrás
