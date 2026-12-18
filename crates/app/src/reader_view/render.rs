@@ -170,7 +170,7 @@ fn button(
         base.bg(colors.accent).text_color(colors.on_accent)
     } else {
         base.text_color(colors.text_muted)
-            .hover(move |style| style.bg(colors.surface_hover).text_color(colors.text))
+            .hover(move |style| style.bg(colors.surface_raised).text_color(colors.text))
     }
 }
 

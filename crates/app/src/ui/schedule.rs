@@ -621,6 +621,7 @@ impl ScheduleView {
             &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
             &self.images,
             false,
+            theme.radii.sm,
             cx,
         );
         div()
@@ -631,7 +632,7 @@ impl ScheduleView {
             .p(theme.spacing.sm)
             .rounded(theme.radii.md)
             .bg(c.surface_raised)
-            .hover(move |s| s.bg(c.surface_hover))
+            .hover(move |s| s.bg(c.surface_raised))
             .when(aired, |d| d.opacity(0.55))
             .when(mark, |d| d.border_l_2().border_color(c.accent))
             .cursor_pointer()
@@ -764,6 +765,7 @@ impl ScheduleView {
             &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
             &self.images,
             false,
+            px(3.0),
             cx,
         );
         div()
@@ -774,7 +776,7 @@ impl ScheduleView {
             .gap(px(6.0))
             .min_w_0()
             .rounded(theme.radii.sm)
-            .hover(move |s| s.bg(c.surface_hover))
+            .hover(move |s| s.bg(c.surface_raised))
             .text_size(px(11.0))
             .text_color(if e.mine { c.text } else { c.text_sub })
             .cursor_pointer()

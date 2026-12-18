@@ -98,6 +98,8 @@ const COMMANDS: [(Route, &str); 6] = [
 pub struct Palette {
     field: Entity<TextField>,
     focus: FocusHandle,
+    /// Tracked by the palette's box: Tab stays inside it.
+    trap: FocusHandle,
     /// The library, indexed once and again only when it changes.
     index: LibraryIndex,
     library: Vec<usize>,
@@ -158,9 +160,12 @@ impl Palette {
                 window.focus(&this.focus, cx);
             }
         });
+        let modal = cx.focus_handle();
+        super::hold_focus(&modal, cx);
         let mut this = Self {
             field,
             focus,
+            trap: modal,
             index: index_of(services.read(cx)),
             library: Vec::new(),
             tracker: Vec::new(),
@@ -547,8 +552,7 @@ impl Render for Palette {
                     .into_any_element(),
             );
         }
-        div()
-            .id("palette")
+        super::focus_trap(div().id("palette"), &self.trap)
             .debug_selector(|| "palette".into())
             .key_context("palette")
             .capture_key_down(cx.listener(Self::key_down))
@@ -648,6 +652,31 @@ mod tests {
         let area = bounds(cx, "palette-results");
         let row = bounds(cx, selector);
         row.top() >= area.top() && row.bottom() <= area.bottom()
+    }
+
+    #[gpui::test]
+    fn tab_never_leaves_the_palette(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        cx.update(|cx| cx.bind_keys(crate::ui::focus_key_bindings()));
+        let services = cx.new(|_| Services::detached());
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            let modal = cx.new(|cx| Palette::new(&services, window, cx));
+            crate::ui::testing::Host {
+                focus,
+                modal: modal.into(),
+            }
+        });
+        cx.run_until_parked();
+        let palette = host.read_with(cx, |h, _| h.modal.clone().downcast::<Palette>().unwrap());
+        let trap = palette.read_with(cx, |p, _| p.trap.clone());
+        for keys in ["tab", "tab", "shift-tab", "shift-tab", "shift-tab"] {
+            cx.simulate_keystrokes(keys);
+            assert!(
+                cx.update(|window, cx| trap.contains_focused(window, cx)),
+                "{keys} left the palette"
+            );
+        }
     }
 
     #[gpui::test]

@@ -12,18 +12,19 @@
 use std::path::Path;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, ImageSource, IntoElement, ObjectFit,
-    ParentElement, Rgba, Styled, StyledImage as _, div, img, linear_color_stop, linear_gradient,
-    rgb,
+    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, ImageSource, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Pixels, Rgba, SharedString, Stateful, Styled,
+    StyledImage as _, div, img, linear_color_stop, linear_gradient, px, relative, rgb,
 };
 
-use tracker::ImageUrl;
+use tracker::{ImageUrl, ListStatus};
 
 use crate::{
     images::{
         ImageCache, ImageInput, ImageState,
         art::{self, Kind},
     },
+    nav::MediaKind,
     services::{covers::Covers, library::Item},
     theme::Theme,
 };
@@ -146,12 +147,14 @@ pub fn palette_for(title: &str) -> (Rgba, Rgba) {
     (rgb(a), rgb(b))
 }
 
-/// Generated art for `title`, filling its parent.
-pub fn generated(title: &str, with_title: bool, cx: &App) -> AnyElement {
+/// Generated art for `title`, filling its parent, its corners rounded by
+/// `radius`.
+pub fn generated(title: &str, with_title: bool, radius: Pixels, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let (top, bottom) = palette_for(title);
     div()
         .size_full()
+        .rounded(radius)
         .flex()
         .flex_col()
         .justify_end()
@@ -181,6 +184,7 @@ pub fn cover<V: 'static>(
     file: Option<&Path>,
     images: &Entity<ImageCache>,
     with_title: bool,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
     art(
@@ -188,6 +192,7 @@ pub fn cover<V: 'static>(
         file.map_or(Art::Generated, Art::File),
         images,
         with_title,
+        radius,
         cx,
     )
 }
@@ -197,9 +202,17 @@ pub fn item_cover<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
     with_title: bool,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    first_of(&item.title, &cover_sources(item), images, with_title, cx)
+    first_of(
+        &item.title,
+        &cover_sources(item),
+        images,
+        with_title,
+        radius,
+        cx,
+    )
 }
 
 /// What a banner slot shows; see [`banner`].
@@ -214,20 +227,22 @@ pub struct Banner {
     pub from_cover: bool,
 }
 
-/// The banner of `item`, filling its parent, without its title; see
-/// [`banner_sources`].
+/// The banner of `item`, filling its parent, without its title, its
+/// corners rounded by `radius`; see [`banner_sources`].
 pub fn item_banner<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    item_banner_art(item, images, cx).art
+    item_banner_art(item, images, radius, cx).art
 }
 
 /// [`item_banner`], saying whether the cover stands in for the banner.
 pub fn item_banner_art<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> Banner {
     banner(
@@ -235,6 +250,7 @@ pub fn item_banner_art<V: 'static>(
         item.list_banner(),
         &cover_sources(item),
         images,
+        radius,
         cx,
     )
 }
@@ -243,6 +259,7 @@ pub fn item_banner_art<V: 'static>(
 pub fn item_banner_wash<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
     banner_with(
@@ -251,6 +268,7 @@ pub fn item_banner_wash<V: 'static>(
         &cover_sources(item),
         false,
         images,
+        radius,
         cx,
     )
     .art
@@ -260,14 +278,16 @@ pub fn item_banner_wash<V: 'static>(
 /// ([`Kind::Banner`]); when there is none or it does not load, the first
 /// of `covers` that loads as a blurred backdrop ([`Kind::Backdrop`]) with
 /// the sharp cover as a tile on it; else generated art without its title.
+/// `radius` rounds the slot's corners.
 pub fn banner<V: 'static>(
     title: &str,
     wide: Option<&ImageUrl>,
     covers: &[Art<'_>],
     images: &Entity<ImageCache>,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> Banner {
-    banner_with(title, wide, covers, true, images, cx)
+    banner_with(title, wide, covers, true, images, radius, cx)
 }
 
 /// [`banner`] whose backdrop is the darkened wash alone, without the
@@ -278,9 +298,10 @@ pub fn banner_wash<V: 'static>(
     wide: Option<&ImageUrl>,
     covers: &[Art<'_>],
     images: &Entity<ImageCache>,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> Banner {
-    banner_with(title, wide, covers, false, images, cx)
+    banner_with(title, wide, covers, false, images, radius, cx)
 }
 
 fn banner_with<V: 'static>(
@@ -289,15 +310,16 @@ fn banner_with<V: 'static>(
     covers: &[Art<'_>],
     with_tile: bool,
     images: &Entity<ImageCache>,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> Banner {
     let mut sources: Vec<(Art<'_>, Kind)> = Vec::with_capacity(covers.len() + 1);
     sources.extend(wide.map(|url| (Art::Remote(url), Kind::Banner)));
     sources.extend(covers.iter().map(|art| (*art, Kind::Backdrop)));
-    let (art, shown) = pick(title, &sources, images, false, cx);
+    let (art, shown) = pick(title, &sources, images, false, radius, cx);
     match shown.map(|i| sources[i]) {
         Some((source, Kind::Backdrop)) => Banner {
-            art: backdrop(art, with_tile.then_some(source), images, cx),
+            art: backdrop(art, with_tile.then_some(source), images, radius, cx),
             from_cover: true,
         },
         _ => Banner {
@@ -314,11 +336,13 @@ const BACKDROP_SHADE: f32 = 0.6;
 /// A cover standing in for a banner: `wash`, the cover decoded tiny and
 /// so blurred when stretched over the band, darkened with the window
 /// background, and, given a `tile` source, the sharp cover from it as a
-/// rounded tile in the middle once it has loaded.
+/// rounded tile in the middle once it has loaded. `wash` is already
+/// rounded by `radius`; the shade over it is rounded the same.
 fn backdrop<V: 'static>(
     wash: AnyElement,
     tile: Option<Art<'_>>,
     images: &Entity<ImageCache>,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let tile = match tile.and_then(|source| state_of(source, Kind::Cover, images, cx)) {
@@ -333,7 +357,7 @@ fn backdrop<V: 'static>(
         .size_full()
         .overflow_hidden()
         .child(div().absolute().inset_0().child(wash))
-        .child(div().absolute().inset_0().bg(shade))
+        .child(div().absolute().inset_0().rounded(radius).bg(shade))
         .when_some(tile, |d, image| {
             d.child(
                 div()
@@ -361,24 +385,29 @@ pub fn art<V: 'static>(
     source: Art<'_>,
     images: &Entity<ImageCache>,
     with_title: bool,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    first_of(title, &[source], images, with_title, cx)
+    first_of(title, &[source], images, with_title, radius, cx)
 }
 
 /// The first of `sources` that loads, filling its parent. One still
 /// loading shows a placeholder, and the later ones are not asked for yet;
 /// one that is missing or fails gives way to the next. Generated art when
 /// none loads.
+///
+/// `radius` rounds the image itself: GPUI clips children to rectangles
+/// only, so a rounded parent does not round the art inside it.
 pub fn first_of<V: 'static>(
     title: &str,
     sources: &[Art<'_>],
     images: &Entity<ImageCache>,
     with_title: bool,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let sources: Vec<_> = sources.iter().map(|art| (*art, Kind::Cover)).collect();
-    pick(title, &sources, images, with_title, cx).0
+    pick(title, &sources, images, with_title, radius, cx).0
 }
 
 /// [`first_of`] with a kind per source. Returns the element and which
@@ -388,6 +417,7 @@ fn pick<V: 'static>(
     sources: &[(Art<'_>, Kind)],
     images: &Entity<ImageCache>,
     with_title: bool,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> (AnyElement, Option<usize>) {
     for (i, (source, kind)) in sources.iter().enumerate() {
@@ -395,6 +425,7 @@ fn pick<V: 'static>(
             Some(ImageState::Ready(image)) => {
                 let element = img(ImageSource::Render(image))
                     .size_full()
+                    .rounded(radius)
                     .object_fit(ObjectFit::Cover)
                     .into_any_element();
                 return (element, Some(i));
@@ -403,6 +434,7 @@ fn pick<V: 'static>(
                 let theme = Theme::get(cx);
                 let element = div()
                     .size_full()
+                    .rounded(radius)
                     .bg(theme.colors.placeholder)
                     .into_any_element();
                 return (element, Some(i));
@@ -410,7 +442,236 @@ fn pick<V: 'static>(
             Some(ImageState::Failed(_)) | None => {}
         }
     }
-    (generated(title, with_title, cx), None)
+    (generated(title, with_title, radius, cx), None)
+}
+
+/// A cover card as the grids and shelves draw it: the cover (2:3, rounded,
+/// lifted with a shadow under the pointer), up to two lines of title cut
+/// with an ellipsis, and a line of metadata. Over the cover, optionally:
+/// a rank chip top left, a score chip top right, the list status bottom
+/// left and a progress bar along the bottom edge.
+///
+/// [`CoverCard::render`] gives the card; add its `on_click`.
+pub struct CoverCard {
+    id: ElementId,
+    selector: String,
+    width: Pixels,
+    art: AnyElement,
+    title: SharedString,
+    meta: Option<SharedString>,
+    rank: Option<SharedString>,
+    score: Option<SharedString>,
+    status: Option<(ListStatus, MediaKind)>,
+    progress: Option<f32>,
+    focus: Option<gpui::FocusHandle>,
+}
+
+impl CoverCard {
+    /// A card `width` wide for `art`, which must be drawn with the cover
+    /// radius ([`Radii::md`](crate::theme::Radii::md)). `selector` names
+    /// it for tests.
+    pub fn new(
+        id: impl Into<ElementId>,
+        selector: String,
+        width: Pixels,
+        art: AnyElement,
+        title: SharedString,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            selector,
+            width,
+            art,
+            title,
+            meta: None,
+            rank: None,
+            score: None,
+            status: None,
+            progress: None,
+            focus: None,
+        }
+    }
+
+    /// The line under the title.
+    #[must_use]
+    pub fn meta(mut self, meta: SharedString) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
+    /// A rank chip ("#3") top left.
+    #[must_use]
+    pub fn rank(mut self, rank: Option<SharedString>) -> Self {
+        self.rank = rank;
+        self
+    }
+
+    /// A score chip ("84%") top right.
+    #[must_use]
+    pub fn score(mut self, score: Option<SharedString>) -> Self {
+        self.score = score;
+        self
+    }
+
+    /// The work's list status, named for `tab`.
+    #[must_use]
+    pub fn status(mut self, status: Option<ListStatus>, tab: MediaKind) -> Self {
+        self.status = status.map(|s| (s, tab));
+        self
+    }
+
+    /// The focus handle the card tracks, as a virtual grid keeps them
+    /// ([`CardFocus`](super::layout::CardFocus)); else the card keeps its own.
+    #[must_use]
+    pub fn focus(mut self, handle: gpui::FocusHandle) -> Self {
+        self.focus = Some(handle);
+        self
+    }
+
+    /// How far along the work is, 0 to 1, as a bar on the cover.
+    #[must_use]
+    pub fn progress(mut self, fraction: Option<f32>) -> Self {
+        self.progress = fraction.map(|f| f.clamp(0.0, 1.0));
+        self
+    }
+
+    /// The height of a card `width` wide, with or without its meta line,
+    /// for rows of a virtual list.
+    #[must_use]
+    pub fn height(width: Pixels, with_meta: bool, theme: &Theme) -> Pixels {
+        let title = theme.text.body * theme.line.card * 2.0;
+        let meta = if with_meta {
+            META_GAP + theme.text.small * theme.line.base
+        } else {
+            px(0.0)
+        };
+        width * 1.5 + theme.spacing.sm + title + meta
+    }
+
+    /// The card.
+    pub fn render(self, cx: &App) -> Stateful<Div> {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let r = theme.radii.md;
+        let group = SharedString::from(format!("cover-card-{}", self.selector));
+        let lift = theme.shadows.lift.clone();
+        let inset = theme.spacing.sm;
+        let status = self
+            .status
+            .map(|(s, tab)| super::status_badge(s, tab, super::BadgeOn::Art, cx));
+        let cover = div()
+            .id("cover")
+            .relative()
+            .flex_none()
+            .w(self.width)
+            .h(self.width * 1.5)
+            .rounded(r)
+            .bg(c.placeholder)
+            .group_hover(group.clone(), move |s| s.top(px(-4.0)).shadow(lift))
+            .child(self.art)
+            .when_some(self.rank, |d, rank| {
+                d.child(
+                    super::overlay_badge(rank, c.text, cx)
+                        .absolute()
+                        .top(inset)
+                        .left(inset),
+                )
+            })
+            .when_some(self.score, |d, score| {
+                d.child(
+                    super::overlay_badge(score, c.text, cx)
+                        .absolute()
+                        .top(inset)
+                        .right(inset),
+                )
+            })
+            .when_some(status, |d, badge| {
+                let selector = format!("{}-status", self.selector);
+                d.child(
+                    badge
+                        .debug_selector(move || selector.clone())
+                        .absolute()
+                        .left(inset)
+                        .bottom(if self.progress.is_some() {
+                            BAR_INSET + BAR_HEIGHT + theme.spacing.xs
+                        } else {
+                            inset
+                        }),
+                )
+            })
+            .when_some(self.progress, |d, f| d.child(progress_bar(f, theme)));
+        let selector = self.selector.clone();
+        let card = div()
+            .id(self.id)
+            .debug_selector(move || selector.clone())
+            .group(group)
+            .w(self.width)
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(r)
+            .cursor_pointer()
+            .child(cover)
+            .child(
+                div()
+                    .mt(theme.spacing.sm)
+                    .text_size(theme.text.body)
+                    .font_weight(theme.weights.medium)
+                    .line_height(relative(theme.line.card))
+                    .text_color(c.text)
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(self.title),
+            )
+            .when_some(self.meta, |d, meta| {
+                d.child(
+                    div()
+                        .mt(META_GAP)
+                        .text_size(theme.text.small)
+                        .line_height(relative(theme.line.base))
+                        .text_color(c.text_muted)
+                        .truncate()
+                        .child(meta),
+                )
+            });
+        let card = match &self.focus {
+            Some(h) => card.track_focus(h),
+            None => card,
+        };
+        super::focusable(card, theme)
+    }
+}
+
+/// Space between a card's title and its meta line: the prototype's 8 px
+/// gap less its -3 px margin.
+const META_GAP: Pixels = px(5.0);
+
+/// The progress bar's height.
+const BAR_HEIGHT: Pixels = px(4.0);
+/// The progress bar's inset from the cover's sides and bottom. GPUI
+/// clamps a corner to half the bar's height and cannot clip to a rounded
+/// cover, so a bar flush with the bottom would poke out of its rounded
+/// corners; inset this far, a pill-shaped bar stays inside them.
+const BAR_INSET: Pixels = px(6.0);
+
+/// A progress bar `fraction` full, along the bottom of a cover.
+fn progress_bar(fraction: f32, theme: &Theme) -> gpui::Div {
+    let c = theme.colors;
+    div()
+        .absolute()
+        .left(BAR_INSET)
+        .right(BAR_INSET)
+        .bottom(BAR_INSET)
+        .h(BAR_HEIGHT)
+        .rounded(theme.radii.pill)
+        .bg(c.progress_track)
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction))
+                .rounded(theme.radii.pill)
+                .bg(c.accent),
+        )
 }
 
 /// The image cache's state for `source` drawn as `kind`; `None` for
@@ -508,6 +769,32 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    /// Whether the point `(x, y)` from a corner of a box rounded `r` lies
+    /// inside the rounding.
+    fn inside_corner(x: f32, y: f32, radius: f32) -> bool {
+        x >= radius || y >= radius || (radius - x).hypot(radius - y) <= radius
+    }
+
+    #[test]
+    fn a_full_progress_bar_stays_inside_the_rounded_cover() {
+        let corner = crate::theme::Theme::shelf_dark("sans-serif".into())
+            .radii
+            .md
+            .as_f32();
+        let end = super::BAR_HEIGHT.as_f32() / 2.0;
+        // The bar's ends are half circles: check points around the end
+        // nearest the corner.
+        let centre = super::BAR_INSET.as_f32() + end;
+        for step in 0..=16_u8 {
+            let angle = f32::from(step) * std::f32::consts::TAU / 16.0;
+            let (px_x, px_y) = (centre + angle.cos() * end, centre + angle.sin() * end);
+            assert!(
+                inside_corner(px_x, px_y, corner),
+                "({px_x}, {px_y}) is outside a {corner} px corner"
+            );
+        }
+    }
 
     use super::*;
 
@@ -637,7 +924,15 @@ mod tests {
             ImageUrl::parse("https://img.example.test/c/3.png", &["img.example.test"]).unwrap();
         let draw = |cx: &mut gpui::TestAppContext| {
             let shown = probe.update(cx, |_, cx| {
-                banner("Kite Season", None, &[Art::Remote(&url)], &images, cx).from_cover
+                banner(
+                    "Kite Season",
+                    None,
+                    &[Art::Remote(&url)],
+                    &images,
+                    px(0.0),
+                    cx,
+                )
+                .from_cover
             });
             cx.run_until_parked();
             shown
@@ -665,6 +960,7 @@ mod tests {
                 Some(&wide),
                 &[Art::Remote(&url)],
                 &images,
+                px(0.0),
                 cx,
             )
             .from_cover
@@ -676,7 +972,15 @@ mod tests {
         let washed = cx.new(|_| ImageCache::new(64 * 1024 * 1024));
         for _ in 0..2 {
             let from_cover = probe.update(cx, |_, cx| {
-                banner_wash("Kite Season", None, &[Art::Remote(&url)], &washed, cx).from_cover
+                banner_wash(
+                    "Kite Season",
+                    None,
+                    &[Art::Remote(&url)],
+                    &washed,
+                    px(0.0),
+                    cx,
+                )
+                .from_cover
             });
             assert!(from_cover);
             cx.run_until_parked();
@@ -772,7 +1076,7 @@ mod tests {
         let probe = cx.new(|_| Probe);
         let draw = |cx: &mut gpui::TestAppContext| {
             probe.update(cx, |_, cx| {
-                item_banner(&item, &images, cx);
+                item_banner(&item, &images, px(0.0), cx);
             });
             cx.run_until_parked();
         };

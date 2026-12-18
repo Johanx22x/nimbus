@@ -823,8 +823,8 @@ impl Render for WorkView {
                 .into_any_element();
         };
         // The page draws its own cover beside the banner: the wash alone.
-        let banner_art = cover::item_banner_wash(&item, &self.images, cx);
-        let cover_art = cover::item_cover(&item, &self.images, true, cx);
+        let banner_art = cover::item_banner_wash(&item, &self.images, px(0.0), cx);
+        let cover_art = cover::item_cover(&item, &self.images, true, theme.radii.md, cx);
         let side = theme.spacing.xl + px(16.0);
 
         // A manga's chapters on disk open in the reader.

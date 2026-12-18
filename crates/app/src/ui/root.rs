@@ -168,6 +168,17 @@ impl AppRoot {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // A control that had focus can leave the screen (a cover card that
+        // opened its work); the root takes focus back, so the window's keys
+        // keep working.
+        // Inside a modal, its own box takes it.
+        cx.on_focus_lost(window, |this, window, cx| {
+            let target = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.focus.clone());
+            window.focus(&target, cx);
+        })
+        .detach();
         let mut this = Self {
             history: History::default(),
             focus,
@@ -681,7 +692,7 @@ impl AppRoot {
             .justify_between()
             .px(theme.spacing.lg)
             .py(theme.spacing.sm)
-            .bg(theme.colors.surface_hover)
+            .bg(theme.colors.surface_raised)
             .text_color(theme.colors.text)
             .child(cx.t_args("notice-link-rejected", &args))
             .child(button(
@@ -810,13 +821,10 @@ impl Render for AppRoot {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, _, cx| this.forward(cx)),
             )
+            .map(|d| crate::ui::window_root(d, &theme))
             .relative()
             .size_full()
             .flex()
-            .bg(theme.colors.background)
-            .text_color(theme.colors.text)
-            .font_family(theme.font_family.clone())
-            .text_size(theme.text.body)
             .child(self.sidebar(cx))
             .child(
                 div()

@@ -28,16 +28,22 @@ use std::{
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
-    Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, Context, ElementId, Entity, EventEmitter, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Task,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use tracker::{
     AdultContent, Genre, MediaCard, MediaFormat, MediaKind as RemoteKind, Season, SeasonYear,
     sync::WorkKey as RemoteKey,
 };
 
-use super::{Navigate, chip, cover, ghost_button, headline, media_switch, muted};
+use super::{
+    Navigate, chip, chip_with,
+    cover::{self, CoverCard},
+    ghost_button, headline,
+    layout::{self, ContentBox, Grid, page_column, page_row},
+    media_switch, muted,
+};
 use crate::{
     i18n::Translate,
     images::ImageCache,
@@ -56,6 +62,12 @@ use crate::{
 
 /// Skeleton cards shown while the first page loads.
 const SKELETONS: usize = 12;
+
+/// The narrowest a Discover card gets, as the prototype's grid.
+const CARD_MIN: Pixels = px(160.0);
+
+/// Room above a row of cards for a card lifted under the pointer.
+const LIFT_ROOM: Pixels = px(6.0);
 
 /// How long a switch of tab, list or genre waits before reading, so
 /// that clicking through the chips reads only the one that stays.
@@ -105,6 +117,8 @@ pub struct DiscoverView {
     /// Fires when the season ends, while the screen shows.
     season_timer: Option<Task<()>>,
     grid: UniformListScrollHandle,
+    /// The cards' focus, for the arrow keys.
+    focus: layout::CardFocus,
     smooth: SmoothScrollHandle,
     now: Rc<dyn Fn() -> SystemTime>,
 }
@@ -200,6 +214,7 @@ impl DiscoverView {
             debounce: None,
             season_timer: None,
             grid,
+            focus: layout::CardFocus::default(),
             smooth,
             now,
         };
@@ -590,20 +605,6 @@ impl DiscoverView {
         }
     }
 
-    /// Grid geometry for a window this wide: columns and card width.
-    fn grid_geometry(window: &Window, theme: &Theme) -> (usize, Pixels) {
-        let l = theme.layout;
-        let side = theme.spacing.xl * 2.0 + px(16.0) * 2.0;
-        let avail = (window.viewport_size().width - l.sidebar - side - px(24.0)).max(l.card_min);
-        let cols = ((avail + l.grid_gap_x) / (l.card_min + l.grid_gap_x))
-            .floor()
-            .max(1.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let n = cols as usize;
-        let card = (avail - l.grid_gap_x * (cols - 1.0)) / cols;
-        (n, card)
-    }
-
     fn mode_chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         Mode::for_tab(self.tab)
             .iter()
@@ -651,7 +652,7 @@ impl DiscoverView {
         )
     }
 
-    /// A chip that picks `genre`, styled as [`chip`].
+    /// A chip that picks `genre`.
     fn genre_chip(
         &self,
         id: String,
@@ -659,29 +660,9 @@ impl DiscoverView {
         genre: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = Theme::get(cx);
-        let c = theme.colors;
         let on = self.genre == genre;
-        let selector = id.clone();
-        div()
-            .id(ElementId::Name(id.into()))
-            .debug_selector(move || selector.clone())
-            .h(px(30.0))
-            .px(theme.spacing.md)
-            .flex()
-            .items_center()
-            .rounded(theme.radii.pill)
-            .border_1()
-            .border_color(c.border_strong)
-            .text_size(theme.text.small)
-            .when(on, |d| d.bg(c.border_strong).text_color(c.text))
-            .when(!on, move |d| {
-                d.text_color(c.text_sub)
-                    .hover(move |s| s.bg(c.surface_raised))
-            })
-            .cursor_pointer()
+        chip_with(ElementId::Name(id.clone().into()), id, label, on, cx)
             .on_click(cx.listener(move |this, _, _, cx| this.set_genre(genre.clone(), cx)))
-            .child(label)
             .into_any_element()
     }
 
@@ -690,72 +671,37 @@ impl DiscoverView {
         ix: usize,
         card: &MediaCard,
         width: Pixels,
-        cover_h: Pixels,
+        focus: gpui::FocusHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
-        let (route, mine) = discover::target(&self.index, card);
+        let radius = Theme::get(cx).radii.md;
+        let (route, status) = discover::target(&self.index, card);
         let title = title_of(card);
         let url = discover::cover_of(&self.index, card);
         let source = url
             .as_ref()
             .map_or(cover::Art::Generated, cover::Art::Remote);
-        let art = cover::art(&title, source, &self.images, true, cx);
-        let meta = card_meta(card, cx);
-        div()
-            .id(("discover-card", ix))
-            .debug_selector(move || format!("discover-card-{ix}"))
-            .w(width)
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.sm)
-            .cursor_pointer()
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
-            .child(
-                div()
-                    .relative()
-                    .w(width)
-                    .h(cover_h)
-                    .rounded(theme.radii.md)
-                    .overflow_hidden()
-                    .bg(c.placeholder)
-                    .child(art)
-                    .when(mine, |d| {
-                        d.child(
-                            div()
-                                .debug_selector(move || format!("discover-in-list-{ix}"))
-                                .absolute()
-                                .top(theme.spacing.sm)
-                                .left(theme.spacing.sm)
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .rounded(theme.radii.pill)
-                                .bg(c.overlay)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(div().size(px(6.0)).rounded_full().bg(c.accent))
-                                .child(cx.t("discover-in-list")),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(theme.text.body)
-                    .font_weight(FontWeight::MEDIUM)
-                    .line_clamp(2)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(theme.text.small)
-                    .text_color(c.text_muted)
-                    .child(meta),
-            )
-            .into_any_element()
+        let art = cover::art(&title, source, &self.images, true, radius, cx);
+        let ranked = !matches!(self.mode(), Mode::Upcoming);
+        let rank = ranked.then(|| SharedString::from(format!("#{}", ix + 1)));
+        let score = card
+            .average_score
+            .map(|s| SharedString::from(format!("{s}%")));
+        cover::CoverCard::new(
+            ("discover-card", ix),
+            format!("discover-card-{ix}"),
+            width,
+            art,
+            title.into(),
+        )
+        .meta(card_meta(card, cx))
+        .rank(rank)
+        .score(score)
+        .status(status, self.tab)
+        .focus(focus)
+        .render(cx)
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
+        .into_any_element()
     }
 
     fn skeleton(ix: usize, width: Pixels, cover_h: Pixels, cx: &App) -> AnyElement {
@@ -875,61 +821,98 @@ impl DiscoverView {
         None
     }
 
+    /// The grid and its states, laid out in the width the screen really
+    /// has: the window less the sidebar and any docked reader.
+    fn body(cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity();
+        layout::measured(move |size, window, cx| {
+            view.update(cx, |this, cx| this.body_at(size.width, window, cx))
+        })
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
+    }
+
     #[allow(clippy::too_many_lines)] // The grid and its states, top to bottom.
-    fn body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn body_at(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
-        let (cols, card_w) = Self::grid_geometry(window, &theme);
-        let cover_h = card_w * 1.5;
-        let row_h = cover_h + px(84.0);
+        let cb = ContentBox::in_window(area, window, &theme);
+        let grid = Grid::covers(cb.width, CARD_MIN, &theme);
+        let card_w = grid.card;
+        let cover_h = grid.cover_height();
+        // Each row keeps the gap above its cards, so a card lifted under
+        // the pointer has room and the first row is not cut.
+        let row_h = CoverCard::height(card_w, true, &theme) + theme.layout.grid_gap_y;
+        let row_top = LIFT_ROOM;
         if self.services.read(cx).catalog().is_none() {
-            return Self::message(
-                "discover-unavailable",
-                cx.t("discover-unavailable"),
-                None,
-                false,
-                cx,
-            );
+            return page_row(
+                cb,
+                Self::message(
+                    "discover-unavailable",
+                    cx.t("discover-unavailable"),
+                    None,
+                    false,
+                    cx,
+                ),
+            )
+            .into_any_element();
         }
         let state = self.feed().map_or(FeedState::Loading, Feed::state);
         let hidden = self.feed().is_some_and(|f| f.hidden() > 0);
         match state {
             FeedState::Loading => {
-                let cards: Vec<_> = (0..SKELETONS)
-                    .map(|ix| Self::skeleton(ix, card_w, cover_h, cx))
+                // Laid out as the grid will be, row by row, with whole
+                // rows of placeholders.
+                let rows: Vec<_> = (0..grid.rows(SKELETONS))
+                    .map(|row| {
+                        let cards = (row * grid.cols..(row + 1) * grid.cols)
+                            .map(|ix| Self::skeleton(ix, card_w, cover_h, cx));
+                        div()
+                            .h(row_h)
+                            .pt(row_top)
+                            .flex()
+                            .gap(grid.gap)
+                            .children(cards)
+                    })
                     .collect();
-                return div()
-                    .debug_selector(|| "discover-loading".into())
-                    .flex()
-                    .flex_wrap()
-                    .gap_x(theme.layout.grid_gap_x)
-                    .gap_y(theme.layout.grid_gap_y)
-                    .children(cards)
-                    .into_any_element();
+                return page_row(
+                    cb,
+                    div()
+                        .debug_selector(|| "discover-loading".into())
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .into_any_element();
             }
             FeedState::Empty => {
                 // Works were read, and all of them were left out.
                 let hint = hidden.then(|| cx.t("discover-hidden"));
-                return Self::message("discover-empty", cx.t("discover-empty"), hint, false, cx);
+                let message =
+                    Self::message("discover-empty", cx.t("discover-empty"), hint, false, cx);
+                return page_row(cb, message).into_any_element();
             }
             FeedState::Failed(f) => {
-                return Self::message(
+                let message = Self::message(
                     failure_text(f),
                     cx.t(failure_text(f)),
                     None,
                     f.retryable(),
                     cx,
                 );
+                return page_row(cb, message).into_any_element();
             }
             FeedState::Ready => {}
         }
         let cards = self.cards();
-        let card_rows = cards.len().div_ceil(cols);
+        let card_rows = grid.rows(cards.len());
         let rows = card_rows + 1;
-        let grid = uniform_list(
+        let (cols, len) = (grid.cols, cards.len());
+        self.focus.follow(cols, &self.grid, window);
+        let list = uniform_list(
             "discover-grid",
             rows,
             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                let theme = Theme::get(cx).clone();
                 // The last row coming into view reads the next page, once
                 // this frame is drawn.
                 let wants_more = this
@@ -941,17 +924,19 @@ impl DiscoverView {
                 range
                     .map(|row| {
                         if row >= card_rows {
-                            return div().h(row_h).children(this.footer(cx)).into_any_element();
+                            return page_row(cb, div().children(this.footer(cx)))
+                                .h(row_h)
+                                .into_any_element();
                         }
                         let adult = Self::tag_of(&this.services, cx).adult;
-                        let items: Vec<_> = row_cards(&cards, row, cols, adult)
-                            .map(|(ix, card)| this.card(ix, card, card_w, cover_h, cx))
+                        let items: Vec<_> = row_cards(&cards, row, grid.cols, adult)
+                            .map(|(ix, card)| {
+                                let focus = this.focus.handle(ix, cx);
+                                this.card(ix, card, card_w, focus, cx)
+                            })
                             .collect();
-                        div()
+                        page_row(cb, div().pt(row_top).flex().gap(grid.gap).children(items))
                             .h(row_h)
-                            .flex()
-                            .gap(theme.layout.grid_gap_x)
-                            .children(items)
                             .into_any_element()
                     })
                     .collect()
@@ -960,9 +945,16 @@ impl DiscoverView {
         .track_scroll(&self.grid)
         .size_full();
         div()
-            .flex_1()
-            .min_h_0()
-            .child(smooth_scroll(&self.smooth, grid))
+            .size_full()
+            .on_key_down(
+                cx.listener(move |this, e: &gpui::KeyDownEvent, window, cx| {
+                    if this.focus.key_down(e, cols, len, &this.grid, window, cx) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(smooth_scroll(&self.smooth, list))
             .into_any_element()
     }
 }
@@ -1007,18 +999,15 @@ impl Render for DiscoverView {
         let modes = self.mode_chips(cx);
         let genres = self.genre_row(cx);
         let subtitle = self.subtitle(cx);
-        let body = self.body(window, cx);
-        div()
-            .id("discover")
-            .size_full()
+        let body = Self::body(cx);
+        let header = div()
             .flex()
             .flex_col()
             .gap(theme.spacing.lg)
-            .px(theme.spacing.xl + px(16.0))
-            .pt(px(26.0))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(theme.spacing.md)
                     .child(headline(cx.t("discover-title"), cx))
@@ -1034,7 +1023,15 @@ impl Render for DiscoverView {
                     .children(modes),
             )
             .children(genres)
-            .child(muted(subtitle, cx))
+            .child(muted(subtitle, cx));
+        div()
+            .id("discover")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.lg - LIFT_ROOM)
+            .pt(theme.layout.page_top)
+            .child(page_column(window, &theme, header))
             .child(body)
     }
 }
@@ -1500,8 +1497,8 @@ mod tests {
         });
         view.update(cx, |v, cx| v.set_visible(true, cx));
         cx.run_until_parked();
-        assert!(cx.debug_bounds("discover-in-list-0").is_some());
-        assert!(cx.debug_bounds("discover-in-list-1").is_none());
+        assert!(cx.debug_bounds("discover-card-0-status").is_some());
+        assert!(cx.debug_bounds("discover-card-1-status").is_none());
 
         for selector in ["discover-card-0", "discover-card-1"] {
             let card = cx.debug_bounds(selector).expect("the card is drawn");
@@ -1527,6 +1524,89 @@ mod tests {
         );
     }
 
+    /// Discover beside a fixed panel, as with a docked reader.
+    struct Docked {
+        discover: Entity<DiscoverView>,
+    }
+
+    impl Render for Docked {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.discover.clone()),
+                )
+                .child(div().w(px(500.0)).h_full())
+        }
+    }
+
+    #[gpui::test]
+    fn the_grid_fits_and_centres_in_the_width_it_gets(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=30);
+        let (docked, cx) = cx.add_window_view(|_, cx| Docked {
+            discover: cx.new(|cx| build(&f, cx)),
+        });
+        cx.simulate_resize(gpui::size(px(1400.0), px(900.0)));
+        let view = docked.read_with(cx, |d, _| d.discover.clone());
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        let theme = cx.update(|_, cx| Theme::get(cx).clone());
+        let area = px(900.0);
+        let cb = ContentBox::new(area, px(1400.0), &theme);
+        let grid = Grid::covers(cb.width, CARD_MIN, &theme);
+        let first = cx.debug_bounds("discover-card-0").expect("drawn");
+        let last = cx
+            .debug_bounds(Box::leak(
+                format!("discover-card-{}", grid.cols - 1).into_boxed_str(),
+            ))
+            .expect("drawn");
+        // The row starts after the padding and ends before the panel.
+        assert!((first.left() - cb.pad).abs() < px(0.5), "{first:?} {cb:?}");
+        assert!(
+            (last.right() - (area - cb.pad)).abs() < px(0.5),
+            "{last:?} {cb:?}"
+        );
+        assert!((first.size.width - grid.card).abs() < px(0.5));
+        assert!(
+            cx.debug_bounds(Box::leak(
+                format!("discover-card-{}", grid.cols).into_boxed_str()
+            ))
+            .is_none_or(|b| b.top() > first.top()),
+            "the next card starts the next row"
+        );
+    }
+
+    #[gpui::test]
+    fn beside_the_dock_at_the_minimum_window_a_card_still_fits(cx: &mut TestAppContext) {
+        use crate::ui::layout::testing::{Beside, docked};
+        let f = fixture(None, cx);
+        anime(&f, 1..=4);
+        let (left, right) = docked(880.0);
+        let discover = cx.new(|cx| build(&f, cx));
+        let screen = discover.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Beside {
+            left,
+            right,
+            screen: screen.into(),
+        });
+        cx.simulate_resize(gpui::size(px(880.0), px(700.0)));
+        discover.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        let area = (left, px(880.0) - right);
+        let card = cx.debug_bounds("discover-card-0").expect("a card is drawn");
+        assert!(
+            card.left() >= area.0 && card.right() <= area.1,
+            "{card:?} {area:?}"
+        );
+        assert!(card.size.width >= CARD_MIN, "{card:?}");
+    }
+
     #[gpui::test]
     fn the_library_is_indexed_again_only_when_the_screen_shows(cx: &mut TestAppContext) {
         let f = fixture(None, cx);
@@ -1550,7 +1630,10 @@ mod tests {
         show(&view, cx);
         view.read_with(cx, |v, _| {
             let card = &v.cards()[0];
-            assert!(discover::target(&v.index, card).1, "marked once shown");
+            assert!(
+                discover::target(&v.index, card).1.is_some(),
+                "marked once shown"
+            );
         });
         // While it shows, a change is indexed at once.
         f.services.update(cx, |s, cx| {
@@ -1568,7 +1651,24 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        assert!(cx.debug_bounds("discover-skeleton-0").is_some());
+        let first = cx.debug_bounds("discover-skeleton-0").expect("skeletons");
+        // Whole rows, laid out as the grid: never a card pushed alone to
+        // a row of its own.
+        let skeleton = |ix: usize, cx: &mut VisualTestContext| {
+            let selector: &'static str = format!("discover-skeleton-{ix}").leak();
+            cx.debug_bounds(selector)
+        };
+        let drawn: Vec<_> = (0..64).map_while(|ix| skeleton(ix, cx)).collect();
+        let cols = drawn.iter().filter(|b| b.top() == first.top()).count();
+        assert!(
+            cols > 1 && drawn.len() % cols == 0,
+            "{cols} {}",
+            drawn.len()
+        );
+        let box_ = cx
+            .debug_bounds("discover-loading")
+            .expect("the loading box");
+        assert!(drawn.iter().all(|b| b.right() <= box_.right() + px(0.5)));
         cx.run_until_parked();
         assert!(cx.debug_bounds("discover-skeleton-0").is_none());
         assert!(cx.debug_bounds("discover-empty").is_some());
