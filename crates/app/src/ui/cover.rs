@@ -208,10 +208,9 @@ pub struct Banner {
     /// filling its parent.
     pub art: AnyElement,
     /// Whether `art` is the work's portrait cover standing in for a
-    /// missing banner (or its placeholder). It is decoded tiny
-    /// ([`Kind::Backdrop`]), so drawn over the band it comes out as a
-    /// blurred wash of the cover's colours: darken it and put the sharp
-    /// cover over it, rather than drawing it as a picture.
+    /// missing banner. `art` then already draws it as a backdrop: the
+    /// cover decoded tiny ([`Kind::Backdrop`]) so it blurs over the band,
+    /// darkened, with the sharp cover as a rounded tile on top.
     pub from_cover: bool,
 }
 
@@ -255,10 +254,63 @@ pub fn banner<V: 'static>(
     sources.extend(wide.map(|url| (Art::Remote(url), Kind::Banner)));
     sources.extend(covers.iter().map(|art| (*art, Kind::Backdrop)));
     let (art, shown) = pick(title, &sources, images, false, cx);
-    Banner {
-        art,
-        from_cover: shown.is_some_and(|i| sources[i].1 == Kind::Backdrop),
+    match shown.map(|i| sources[i]) {
+        Some((source, Kind::Backdrop)) => Banner {
+            art: backdrop(art, source, images, cx),
+            from_cover: true,
+        },
+        _ => Banner {
+            art,
+            from_cover: false,
+        },
     }
+}
+
+/// How much of the window background is laid over a cover's blurred
+/// wash: enough to keep it a backdrop, not a picture.
+const BACKDROP_SHADE: f32 = 0.6;
+
+/// A cover standing in for a banner: `wash`, the cover decoded tiny and
+/// so blurred when stretched over the band, darkened with the window
+/// background, and the sharp cover from `source` as a rounded tile in
+/// the middle once it has loaded.
+fn backdrop<V: 'static>(
+    wash: AnyElement,
+    source: Art<'_>,
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let tile = match state_of(source, Kind::Cover, images, cx) {
+        Some(ImageState::Ready(image)) => Some(image),
+        _ => None,
+    };
+    let theme = Theme::get(cx);
+    let mut shade = theme.colors.background;
+    shade.a = BACKDROP_SHADE;
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(div().absolute().inset_0().child(wash))
+        .child(div().absolute().inset_0().bg(shade))
+        .when_some(tile, |d, image| {
+            d.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(ImageSource::Render(image))
+                            .h(gpui::relative(0.8))
+                            .aspect_ratio(2.0 / 3.0)
+                            .rounded(theme.radii.md)
+                            .object_fit(ObjectFit::Cover),
+                    ),
+            )
+        })
+        .into_any_element()
 }
 
 /// A cover from `source`, filling its parent; generated art when it has
@@ -528,6 +580,55 @@ mod tests {
             (480, 720),
             "shrunk into the cover box at the default scale"
         );
+    }
+
+    #[gpui::test]
+    fn a_cover_standing_in_for_a_banner_is_a_backdrop_with_the_sharp_cover(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        crate::ui::library::tests::init(cx);
+        let png = crate::images::decode::tests::png(460, 690);
+        cx.update(|cx| cx.set_global(Covers::with(Arc::new(Fixed(Ok(png))))));
+        let images = cx.new(|_| ImageCache::new(64 * 1024 * 1024));
+        let probe = cx.new(|_| Probe);
+        let url =
+            ImageUrl::parse("https://img.example.test/c/3.png", &["img.example.test"]).unwrap();
+        let draw = |cx: &mut gpui::TestAppContext| {
+            let shown = probe.update(cx, |_, cx| {
+                banner("Kite Season", None, &[Art::Remote(&url)], &images, cx).from_cover
+            });
+            cx.run_until_parked();
+            shown
+        };
+        assert!(draw(cx), "the cover stands in, while it loads too");
+        assert!(draw(cx));
+        // Both the tiny wash and the sharp tile were loaded.
+        let sizes = images.update(cx, |cache, cx| {
+            [Kind::Backdrop, Kind::Cover].map(|kind| {
+                let key = remote_key(&url, kind, cache);
+                match cache.request(key, || unreachable!("loaded"), cx) {
+                    ImageState::Ready(image) => image.size(0).width.0,
+                    other => panic!("{kind:?}: {other:?}"),
+                }
+            })
+        });
+        assert_eq!(sizes, [40, 460]);
+
+        // A real banner is not a stand-in.
+        let wide =
+            ImageUrl::parse("https://img.example.test/b/3.png", &["img.example.test"]).unwrap();
+        let real = probe.update(cx, |_, cx| {
+            banner(
+                "Kite Season",
+                Some(&wide),
+                &[Art::Remote(&url)],
+                &images,
+                cx,
+            )
+            .from_cover
+        });
+        assert!(!real);
     }
 
     #[gpui::test]
