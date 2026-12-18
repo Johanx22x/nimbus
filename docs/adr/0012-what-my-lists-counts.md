@@ -13,11 +13,18 @@ SPDX-License-Identifier: GPL-3.0-or-later
 ## Context
 
 The Schedule shows the episodes that air each day. Its "My lists" view
-shows only the user's works, and the user's works are their tracker
-list entries. A list entry has one of six statuses: Current, Repeating,
+shows only the user's works: the library's anime that have a tracker
+key, whether they are local works linked to the tracker or entries of
+the tracker list not on disk. Each has a list status, one of six: Current, Repeating,
 Paused, Planning, Completed and Dropped. Which of them count decides
 whether the view is useful: too few, and a show the user follows is
 missing; too many, and it fills with shows they finished or gave up.
+
+## Criteria
+
+1. Follows the maintainer's answer on 2026-12-18.
+2. A show the user follows, or plans to start, is on the view.
+3. Shows they finished or gave up are not.
 
 ## Decision
 
@@ -27,8 +34,13 @@ missing; too many, and it fills with shows they finished or gave up.
 - **Completed** and **Dropped** do not count.
 - **Paused** is still to be confirmed. The code includes it for now.
 - The rule is `counts_as_mine`, and `my_works` applies it to the
-  library's anime with a tracker entry
-  (`crates/app/src/services/schedule.rs`). Nothing else decides it.
+  library's anime with a tracker key
+  (`crates/app/src/services/schedule.rs`). The status it reads is the
+  tracker entry's; without one, the status stored with the link; and
+  without that, the local status (`items` in
+  `crates/app/src/services/library.rs`).
+- Nothing else decides what the Schedule's "My lists" counts. Home's
+  "This week" is a separate view and has no status filter.
 
 ## Alternatives
 
