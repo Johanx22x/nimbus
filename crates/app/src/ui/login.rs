@@ -732,6 +732,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (
         Entity<Services>,
+        Entity<LoginView>,
         std::sync::Arc<Pictures>,
         &mut VisualTestContext,
     ) {
@@ -742,12 +743,13 @@ mod tests {
         let services = cx.new(|_| Services::detached());
         let images = cx.new(|_| ImageCache::new(16 * 1024 * 1024));
         let s = services.clone();
-        let (_, cx) = cx.add_window_view(move |_, cx| {
+        let (screen, cx) = cx.add_window_view(move |_, cx| {
             let inbox = cx.new(|_| LinkInbox::default());
             let account = cx.new(|cx| Account::new(s.clone(), &inbox, cx));
             Screen(cx.new(|cx| LoginView::new(account, s, cx).with_images(images, cx)))
         });
-        (services, pictures, cx)
+        let login = screen.read_with(cx, |screen, _| screen.0.clone());
+        (services, login, pictures, cx)
     }
 
     fn set_session(services: &Entity<Services>, session: SessionState, cx: &mut VisualTestContext) {
@@ -772,7 +774,7 @@ mod tests {
 
     #[gpui::test]
     fn the_card_shows_the_accounts_picture_in_the_initials_circle(cx: &mut TestAppContext) {
-        let (services, pictures, cx) = with_pictures(cx);
+        let (services, _, pictures, cx) = with_pictures(cx);
         let good = cover::testing::url("good/avatar.png");
         set_session(&services, signed_in(Some(good.clone())), cx);
         let picture = drawn(cx, "login-avatar-image");
@@ -802,9 +804,34 @@ mod tests {
         assert!(cx.debug_bounds("login-avatar-letter").is_none());
     }
 
+    /// The picture finishes loading after the card was drawn with the
+    /// initial: the card is told, and draws it without any other change.
+    #[gpui::test]
+    fn a_picture_that_loads_later_replaces_the_initial(cx: &mut TestAppContext) {
+        let (services, login, _, cx) = with_pictures(cx);
+        set_session(
+            &services,
+            signed_in(Some(cover::testing::url("good/late.png"))),
+            cx,
+        );
+        // Drawn before the load had a chance to run: the initial.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("login-avatar-letter").is_some());
+        assert!(cx.debug_bounds("login-avatar-image").is_none());
+        let told = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = told.clone();
+        let _watch = cx.update(|_, cx| cx.observe(&login, move |_, _| count.set(count.get() + 1)));
+        cx.run_until_parked();
+        assert!(told.get() > 0, "the finished load re-renders the card");
+        drawn(cx, "login-avatar-image");
+        assert!(cx.debug_bounds("login-avatar-letter").is_none());
+    }
+
     #[gpui::test]
     fn a_picture_that_does_not_load_leaves_the_initial(cx: &mut TestAppContext) {
-        let (services, pictures, cx) = with_pictures(cx);
+        let (services, _, pictures, cx) = with_pictures(cx);
         let bad = cover::testing::url("bad/avatar.png");
         set_session(&services, signed_in(Some(bad.clone())), cx);
         drawn(cx, "login-avatar-letter");
