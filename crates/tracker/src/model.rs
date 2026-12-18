@@ -5,6 +5,8 @@
 
 use std::time::SystemTime;
 
+use crate::ImageUrl;
+
 /// Anime or manga: trackers keep a separate list for each.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -210,6 +212,13 @@ pub struct ListEntry {
     pub hidden_from_status_lists: bool,
     /// Notes, dates, repeats, priority, privacy and section scores.
     pub details: EntryDetails,
+    /// The work's cover, as the tracker sent it with the entry: work
+    /// metadata, not something the user set, so never written back.
+    /// `None` when the tracker sent none, or an address that failed
+    /// [`ImageUrl::parse`].
+    pub cover: Option<ImageUrl>,
+    /// The work's wide banner, like [`ListEntry::cover`].
+    pub banner: Option<ImageUrl>,
 }
 
 /// A change to one entry of the user's list. Fields left `None` are not

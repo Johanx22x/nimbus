@@ -28,8 +28,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AccessToken, Capabilities, EntryId, EntryUpdate, Error, ListEntry, ListStatus, LoginFlow,
-    Media, MediaKind, Progress, RemoteId, Score, Title, Tracker, UserId, Viewer,
+    AccessToken, Capabilities, EntryId, EntryUpdate, Error, ImageUrl, ListEntry, ListStatus,
+    LoginFlow, Media, MediaKind, Progress, RemoteId, Score, Title, Tracker, UserId, Viewer,
     error::clean,
     http::{self, Http},
     text::{MAX_LABELS, MAX_TITLE_CHARS, label},
@@ -390,7 +390,32 @@ struct WireEntry {
     advanced_scores: Option<Value>,
     started_at: Option<WireFuzzyDate>,
     completed_at: Option<WireFuzzyDate>,
-    media: Option<WireMedia>,
+    media: Option<WireEntryMedia>,
+}
+
+/// An entry's work, with its art. The art is read loosely, as JSON of any
+/// shape: an image the adapter cannot use is no image, never a reason to
+/// lose the entry, or the whole list.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireEntryMedia {
+    #[serde(flatten)]
+    media: WireMedia,
+    cover_image: Option<Value>,
+    banner_image: Option<Value>,
+}
+
+/// The image at `v`, if it is a string that passes [`catalog::image`].
+fn loose_image(v: Option<&Value>) -> Option<ImageUrl> {
+    catalog::image(v?.as_str())
+}
+
+impl WireEntryMedia {
+    /// The largest cover size sent that passes the checks.
+    fn cover(&self) -> Option<ImageUrl> {
+        let c = self.cover_image.as_ref()?;
+        loose_image(c.get("extraLarge")).or_else(|| loose_image(c.get("large")))
+    }
 }
 
 #[derive(Deserialize)]
@@ -435,10 +460,12 @@ fn enabled_lists(v: Option<Value>) -> Vec<String> {
 impl WireEntry {
     /// `None` for an entry without its media (deleted on the tracker).
     fn into_entry(self, kind: MediaKind) -> Result<Option<ListEntry>, Error> {
-        let Some(media) = self.media else {
+        let Some(wire) = self.media else {
             return Ok(None);
         };
-        let media = media.into_media(kind)?;
+        let cover = wire.cover();
+        let banner = loose_image(wire.banner_image.as_ref());
+        let media = wire.media.into_media(kind)?;
         let status = parse_status(
             self.status
                 .as_deref()
@@ -473,6 +500,8 @@ impl WireEntry {
                 private: self.private.unwrap_or(false),
                 advanced_scores: self.advanced_scores.filter(|v| !v.is_null()),
             },
+            cover,
+            banner,
         }))
     }
 }

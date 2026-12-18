@@ -487,6 +487,8 @@ mod tests {
             custom_lists: vec![],
             hidden_from_status_lists: false,
             details: crate::EntryDetails::default(),
+            cover: None,
+            banner: None,
         }
     }
     fn run(outbox: &[OutboxChange], local: &[LocalEntry], remote: &[ListEntry]) -> Plan {

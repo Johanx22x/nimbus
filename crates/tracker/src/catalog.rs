@@ -515,6 +515,8 @@ mod tests {
             custom_lists: Vec::new(),
             hidden_from_status_lists: false,
             details: crate::EntryDetails::default(),
+            cover: None,
+            banner: None,
         };
         let entries = [
             entry(3, MediaKind::Anime, ListStatus::Current),
