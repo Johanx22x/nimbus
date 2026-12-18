@@ -244,6 +244,11 @@ pub struct ReaderView {
     fade: Option<Task<()>>,
     /// The page-fit menu of the full reader is open.
     fit_menu: bool,
+    /// Where the page-fit button was last drawn: a press on it is not a
+    /// press outside its menu, so the button closes the menu it opened.
+    fit_button: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// Holds the mini card's buttons, so they show while one has focus.
+    mini_controls: FocusHandle,
     /// Counts the changes of presentation, to key the dock's entrance.
     presentation_serial: usize,
 
@@ -345,6 +350,8 @@ impl ReaderView {
             bars_fading: false,
             fade: None,
             fit_menu: false,
+            fit_button: std::rc::Rc::default(),
+            mini_controls: cx.focus_handle(),
             presentation_serial: 0,
             pending_progress: None,
             reported: None,
@@ -753,6 +760,13 @@ impl ReaderView {
     #[must_use]
     pub fn fit_menu_open(&self) -> bool {
         self.fit_menu
+    }
+
+    /// Whether the mini card's buttons show without the pointer: while
+    /// one of them has focus, so the keyboard never lands on a hidden one.
+    #[must_use]
+    pub fn mini_controls_shown(&self, window: &gpui::Window, cx: &App) -> bool {
+        self.mini_controls.contains_focused(window, cx)
     }
 
     /// Opens or closes the page-fit menu.

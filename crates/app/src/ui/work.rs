@@ -1097,7 +1097,8 @@ impl WorkView {
                 .into_any_element();
         };
         // The page draws its own cover beside the banner: the wash alone.
-        let banner_art = cover::item_banner_wash(&item, &self.images, theme.radii.xl, cx);
+        let banner_art =
+            cover::item_banner_wash(&item, &self.images, work_header::banner_radius(&theme), cx);
         let cover_art = cover::item_cover(&item, &self.images, true, theme.radii.md, cx);
 
         // A manga's chapters on disk open in the reader.
@@ -1654,20 +1655,6 @@ mod tests {
         assert_eq!(cover.size.width, px(work_header::NARROW_COVER));
         let info = bounds(cx, "work-info");
         assert!(info.left() > cover.right(), "{info:?} {cover:?}");
-    }
-
-    #[gpui::test]
-    fn a_local_works_chapters_show_a_skeleton_while_they_load(cx: &mut TestAppContext) {
-        let (view, _, _, cx) = framed(cx, 1280.0, 800.0, 0);
-        // Nothing to load: no skeleton.
-        assert!(cx.debug_bounds("work-skeleton").is_none());
-        // While chapters are read, the skeleton stands in for the list.
-        view.update(cx, |v, cx| {
-            v.loading = true;
-            cx.notify();
-        });
-        draw(cx);
-        assert!(cx.debug_bounds("work-skeleton").is_some());
     }
 
     #[gpui::test]

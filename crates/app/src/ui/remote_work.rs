@@ -259,30 +259,7 @@ impl RemoteWorkView {
         let theme = Theme::get(cx).clone();
         let header = Header::at(cb.width, &theme);
         let back = self.back_button(cx);
-        let beside = cb.width >= px(SIDE_BESIDE_FROM);
-        let body = div()
-            .debug_selector(|| "remote-work-body".into())
-            .mt(theme.layout.section_gap)
-            .flex()
-            .gap(theme.layout.section_gap)
-            .when(!beside, gpui::Styled::flex_col)
-            .when_some(side, |d, side| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .when(beside, |d| d.w(px(SIDE_PANEL)))
-                        .child(side),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.layout.section_gap)
-                    .children(main),
-            );
+        let body = body(cb.width, main, side, cx);
         let content = div()
             .id("remote-work")
             .debug_selector(|| "remote-work".into())
@@ -425,6 +402,7 @@ impl RemoteWorkView {
                 ))
                 .child(
                     div()
+                        .debug_selector(|| "remote-work-synopsis-text".into())
                         .max_w(px(SYNOPSIS_MAX))
                         .text_size(theme.text.body)
                         .line_height(gpui::relative(theme.line.base))
@@ -530,6 +508,41 @@ const SIDE_BESIDE_FROM: f32 = 900.0;
 /// Widest a synopsis runs (`max-width: 680px`).
 const SYNOPSIS_MAX: f32 = 680.0;
 
+/// The page's body in a page box `width` wide: `main`'s sections in a
+/// column, and `side`, when there is one, as a panel on their left, as
+/// the prototype's facts panel; below [`SIDE_BESIDE_FROM`] it goes under
+/// them, so the sections come first.
+fn body(width: Pixels, main: Vec<AnyElement>, side: Option<AnyElement>, cx: &App) -> gpui::Div {
+    let theme = Theme::get(cx);
+    let beside = width >= px(SIDE_BESIDE_FROM);
+    let gap = theme.layout.section_gap;
+    let main = div()
+        .debug_selector(|| "remote-work-main".into())
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(gap)
+        .children(main);
+    let side = side.map(|side| {
+        div()
+            .debug_selector(|| "remote-work-side".into())
+            .flex_none()
+            .when(beside, |d| d.w(px(SIDE_PANEL)))
+            .child(side)
+    });
+    let row = div()
+        .debug_selector(|| "remote-work-body".into())
+        .mt(gap)
+        .flex()
+        .gap(gap);
+    if beside {
+        row.children(side).child(main)
+    } else {
+        row.flex_col().child(main).children(side)
+    }
+}
+
 /// The banner of a work's page, filling its parent: the tracker's banner,
 /// else its cover as a blurred backdrop when there is no banner or it
 /// does not load, else generated art. See [`cover::banner_wash`].
@@ -542,7 +555,9 @@ fn banner_art<V: 'static>(
     let cover_url = covers::best(&d.card.cover);
     let covers: Vec<cover::Art<'_>> = cover_url.iter().map(cover::Art::Remote).collect();
     // The page draws its own cover beside the banner: the wash alone.
-    cover::banner_wash(title, d.banner.as_ref(), &covers, images, px(0.0), cx).art
+    // Rounded as the band it fills.
+    let radius = work_header::banner_radius(Theme::get(cx));
+    cover::banner_wash(title, d.banner.as_ref(), &covers, images, radius, cx).art
 }
 
 fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {
@@ -850,7 +865,12 @@ mod tests {
         w: f32,
         h: f32,
         run: bool,
-    ) -> (gpui::Pixels, gpui::Pixels, &mut gpui::VisualTestContext) {
+    ) -> (
+        Entity<RemoteWorkView>,
+        gpui::Pixels,
+        gpui::Pixels,
+        &mut gpui::VisualTestContext,
+    ) {
         use crate::ui::layout::testing::Beside;
         crate::ui::library::tests::init(cx);
         let fake = fake_catalog::shared();
@@ -886,7 +906,7 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        (left, px(w), cx)
+        (view, left, px(w), cx)
     }
 
     fn inside(
@@ -907,7 +927,18 @@ mod tests {
 
     #[gpui::test]
     fn on_a_wide_window_the_page_is_centred_in_the_content_box(cx: &mut TestAppContext) {
-        let (left, right, cx) = framed(cx, 2560.0, 1440.0, true);
+        let (view, left, right, cx) = framed(cx, 2560.0, 1440.0, true);
+        // A synopsis long enough to run past its cap.
+        view.update(cx, |v, cx| {
+            if let PageState::Ready(d) = &mut v.state {
+                d.synopsis = Some("A long synopsis. ".repeat(80));
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
         let banner = cx.debug_bounds("work-banner").expect("the banner");
         assert!(
             (banner.size.width - px(1500.0)).abs() < px(1.0),
@@ -925,13 +956,16 @@ mod tests {
                 "remote-work-synopsis",
             ],
         );
-        let synopsis = cx.debug_bounds("remote-work-synopsis").expect("drawn");
-        assert!(synopsis.size.width <= px(1500.0));
+        let text = cx.debug_bounds("remote-work-synopsis-text").expect("drawn");
+        assert!(
+            (text.size.width - px(SYNOPSIS_MAX)).abs() <= px(0.5),
+            "{text:?}"
+        );
     }
 
     #[gpui::test]
     fn at_the_minimum_window_nothing_runs_past_the_screen(cx: &mut TestAppContext) {
-        let (left, right, cx) = framed(cx, 880.0, 600.0, true);
+        let (_, left, right, cx) = framed(cx, 880.0, 600.0, true);
         let banner = cx.debug_bounds("work-banner").expect("the banner");
         assert!(
             banner.left() >= left && banner.right() <= right,
@@ -953,10 +987,55 @@ mod tests {
 
     #[gpui::test]
     fn while_loading_the_frame_is_already_in_place(cx: &mut TestAppContext) {
-        let (_, _, cx) = framed(cx, 1280.0, 800.0, false);
+        let (_, _, _, cx) = framed(cx, 1280.0, 800.0, false);
         assert!(cx.debug_bounds("remote-work-loading").is_some());
         let back = cx.debug_bounds("work-back").expect("the way back");
         let banner = cx.debug_bounds("work-banner").expect("the banner's place");
         assert!(banner.contains(&back.origin), "{back:?} {banner:?}");
+    }
+
+    /// The body alone, `width` wide, with a section and a side panel.
+    struct BodyProbe(Pixels);
+
+    impl Render for BodyProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let section = div().h(px(400.0)).child("A section").into_any_element();
+            let side = div().h(px(200.0)).child("Facts").into_any_element();
+            div()
+                .w(self.0)
+                .child(body(self.0, vec![section], Some(side), cx))
+        }
+    }
+
+    fn body_at(
+        width: f32,
+        cx: &mut TestAppContext,
+    ) -> (gpui::Bounds<Pixels>, gpui::Bounds<Pixels>) {
+        crate::ui::library::tests::init(cx);
+        let (_, cx) = cx.add_window_view(move |_, _| BodyProbe(px(width)));
+        cx.simulate_resize(gpui::size(px(width + 100.0), px(1200.0)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (
+            cx.debug_bounds("remote-work-main").expect("the sections"),
+            cx.debug_bounds("remote-work-side").expect("the side panel"),
+        )
+    }
+
+    #[gpui::test]
+    fn the_side_panel_sits_left_of_the_sections_in_a_wide_box(cx: &mut TestAppContext) {
+        let (main, side) = body_at(1200.0, cx);
+        assert_eq!(side.size.width, px(SIDE_PANEL));
+        assert!(side.right() <= main.left(), "{side:?} {main:?}");
+        assert_eq!(side.top(), main.top());
+    }
+
+    #[gpui::test]
+    fn below_900_px_the_side_panel_goes_under_the_sections(cx: &mut TestAppContext) {
+        let (main, side) = body_at(800.0, cx);
+        assert!(side.top() >= main.bottom(), "{side:?} {main:?}");
+        assert!(side.right() <= px(800.0) + px(0.5));
     }
 }

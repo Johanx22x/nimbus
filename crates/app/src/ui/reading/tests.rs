@@ -910,3 +910,25 @@ fn the_mini_card_never_covers_the_sidebar(cx: &mut TestAppContext) {
     assert!(card.left() >= sidebar, "{card:?} over the sidebar");
     assert!(card.left() > chip.right(), "{card:?} covers {chip:?}");
 }
+
+#[gpui::test]
+fn a_local_works_page_shows_a_skeleton_until_its_chapters_are_read(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    let key = WorkKey::Local(app.work);
+    app.root
+        .update(app.cx, |r, cx| r.navigate(Route::Work(key), cx));
+    // One frame, before the background read of the chapters has run.
+    app.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let page = app
+        .root
+        .read_with(app.cx, |r, cx| r.work_view().read(cx).is_loading());
+    assert!(page, "the page did not say it is reading");
+    assert!(app.cx.debug_bounds("work-skeleton").is_some());
+    app.draw();
+    let work = app.root.read_with(app.cx, |r, _| r.work_view().clone());
+    assert!(!work.read_with(app.cx, |w, _| w.is_loading()));
+    assert!(!work.read_with(app.cx, |w, _| w.chapters().is_empty()));
+    assert!(app.cx.debug_bounds("work-skeleton").is_none());
+}
