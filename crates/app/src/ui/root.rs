@@ -1828,6 +1828,92 @@ mod tests {
         );
     }
 
+    /// A search read under a session that the test can change.
+    struct Tagged {
+        inner: Queued,
+        tag: std::sync::Mutex<crate::services::catalog::ReadTag>,
+    }
+
+    impl crate::services::search::SearchSource for Tagged {
+        fn search(&self, query: &str) -> Vec<crate::services::search::RemoteHit> {
+            self.inner.search(query)
+        }
+
+        fn run(&self, job: crate::services::catalog::Job) {
+            self.inner.run(job);
+        }
+
+        fn search_tagged(
+            &self,
+            query: &str,
+        ) -> (
+            Vec<crate::services::search::RemoteHit>,
+            Option<crate::services::catalog::ReadTag>,
+        ) {
+            (self.search(query), self.tag())
+        }
+
+        fn tag(&self) -> Option<crate::services::catalog::ReadTag> {
+            Some(*self.tag.lock().unwrap())
+        }
+    }
+
+    #[gpui::test]
+    fn tracker_hits_read_before_a_sign_out_are_dropped(cx: &mut TestAppContext) {
+        use crate::{
+            services::{catalog::ReadTag, home::NoAiring, search::FixedSearch, upstream::Upstream},
+            ui::palette::DEBOUNCE,
+        };
+        let (root, _, cx) = palette_root(cx);
+        let catalogue = vec![
+            fake::entry(
+                RKind::Anime,
+                50,
+                "Kite Runner Days",
+                ListStatus::Planning,
+                0,
+            )
+            .media,
+        ];
+        let signed_in = ReadTag {
+            adult: tracker::AdultContent::Include,
+            viewer: Some(tracker::UserId(7)),
+        };
+        let source = Arc::new(Tagged {
+            inner: Queued {
+                inner: FixedSearch::new(catalogue),
+                jobs: std::sync::Mutex::default(),
+            },
+            tag: std::sync::Mutex::new(signed_in),
+        });
+        let global = source.clone();
+        cx.update(|_, cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(NoAiring),
+                search: global,
+            });
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        let jobs = std::mem::take(&mut *source.inner.jobs.lock().unwrap());
+        assert_eq!(jobs.len(), 1);
+        for job in jobs {
+            job();
+        }
+        // The account signs out while the answer is on its way.
+        *source.tag.lock().unwrap() = ReadTag::anonymous();
+        cx.run_until_parked();
+        let palette = root.read_with(cx, |r, _| r.palette().unwrap().clone());
+        assert!(!palette.read_with(cx, |p, _| p.searching()), "done");
+        assert!(
+            !rows(&root, cx).iter().any(|r| r.starts_with("tracker ")),
+            "{:?}",
+            rows(&root, cx)
+        );
+    }
+
     /// A search whose runner drops every job.
     struct Dropping;
 

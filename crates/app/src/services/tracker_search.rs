@@ -19,7 +19,7 @@ use std::{
 use tracker::MediaKind;
 
 use super::{
-    catalog::Catalog,
+    catalog::{Catalog, ReadTag},
     search::{RemoteHit, SearchSource},
 };
 
@@ -71,14 +71,25 @@ impl SearchSource for TrackerSearch {
     }
 
     fn search(&self, query: &str) -> Vec<RemoteHit> {
+        self.search_tagged(query).0
+    }
+
+    fn tag(&self) -> Option<ReadTag> {
+        Some(self.catalog.tag())
+    }
+
+    /// Both kinds, tagged with the session they were read under. If the
+    /// session changed between the two reads, only the kind read under
+    /// the session as it is now is kept.
+    fn search_tagged(&self, query: &str) -> (Vec<RemoteHit>, Option<ReadTag>) {
         let text = query.trim();
         if text.is_empty() {
-            return Vec::new();
+            return (Vec::new(), self.tag());
         }
         let kinds = [MediaKind::Anime, MediaKind::Manga];
         if self.in_flight.load(Ordering::Relaxed) + kinds.len() > MAX_IN_FLIGHT {
             tracing::info!("tracker search skipped: earlier searches are still waiting");
-            return Vec::new();
+            return (Vec::new(), self.tag());
         }
         let (tx, rx) = mpsc::channel();
         for (slot, kind) in kinds.into_iter().enumerate() {
@@ -91,7 +102,7 @@ impl SearchSource for TrackerSearch {
                 .name("search".into())
                 .spawn(move || {
                     let _guard = guard;
-                    let _ = tx.send((slot, catalog.search(kind, &text)));
+                    let _ = tx.send((slot, catalog.search_tagged(kind, &text)));
                 });
             if let Err(e) = started {
                 tracing::warn!("cannot start a tracker search: {e}");
@@ -100,22 +111,30 @@ impl SearchSource for TrackerSearch {
         drop(tx);
         let deadline = Instant::now() + self.timeout;
         let mut by_kind: [Vec<RemoteHit>; 2] = [Vec::new(), Vec::new()];
+        let mut tags: [Option<ReadTag>; 2] = [None, None];
         for _ in 0..kinds.len() {
             let left = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left) {
-                Ok((slot, Ok(page))) => {
+                Ok((slot, (Ok(page), tag))) => {
+                    tags[slot] = Some(tag);
                     by_kind[slot] = page
                         .items
                         .iter()
                         .map(|c| RemoteHit::from_media(&c.media))
                         .collect();
                 }
-                Ok((_, Err(e))) => tracing::info!("tracker search failed: {e}"),
+                Ok((_, (Err(e), _))) => tracing::info!("tracker search failed: {e}"),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     tracing::info!("tracker search timed out");
                     break;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let now = self.catalog.tag();
+        for (hits, tag) in by_kind.iter_mut().zip(tags) {
+            if tag.is_some_and(|t| t != now) {
+                hits.clear();
             }
         }
         // Anime and manga take turns, each in the tracker's order.
@@ -128,7 +147,7 @@ impl SearchSource for TrackerSearch {
                 (x, y) => out.extend(x.into_iter().chain(y)),
             }
         }
-        out
+        (out, Some(now))
     }
 }
 
@@ -171,6 +190,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(700));
         let again: Vec<_> = s.search("quick").into_iter().map(|h| h.title).collect();
         assert_eq!(again, ["Quick Fox"]);
+    }
+
+    #[test]
+    fn hits_read_for_a_session_that_ended_meanwhile_are_dropped() {
+        let fake = fake_catalog::shared();
+        fake.put_work(MediaKind::Anime, 1, "Slow Boat", false);
+        fake.slow_search("slow", Duration::from_millis(300));
+        let shared = crate::services::session::SharedSession::default();
+        shared.set(Some(crate::services::catalog::tests::session(Some(true))));
+        let c = Arc::new(Catalog::new(
+            fake,
+            shared.clone(),
+            crate::services::catalog::inline_runner(),
+            Arc::new(|_| {}),
+        ));
+        let s = TrackerSearch::with_timeout(c, Duration::from_secs(5));
+        let signed_in = s.tag();
+        assert_eq!(signed_in.map(|t| t.viewer.is_some()), Some(true));
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            shared.set(None);
+        });
+        let (hits, tag) = s.search_tagged("slow");
+        ends.join().unwrap();
+        assert_eq!(hits, [], "read for the account that signed out");
+        assert_eq!(tag, Some(ReadTag::anonymous()));
+        // Read under the session as it is now, they are kept.
+        let (hits, tag) = s.search_tagged("slow");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(tag, s.tag());
     }
 
     #[test]
