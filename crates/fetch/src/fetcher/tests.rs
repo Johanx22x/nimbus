@@ -1144,3 +1144,106 @@ fn an_unbounded_total_timeout_does_not_panic() {
     });
     f.fetch(URL).unwrap();
 }
+
+#[test]
+fn a_peek_reads_the_index_only() {
+    let bytes = png(100);
+    let rig = Rig::new([ok(bytes)]);
+    let f = rig.fetcher();
+    assert_eq!(f.peek(URL).unwrap(), None, "nothing cached yet");
+    let fetched = f.fetch(URL).unwrap();
+    let peek = f.peek(URL).unwrap().unwrap();
+    assert_eq!(peek.sha256, fetched.sha256);
+    assert!(!peek.stale);
+
+    // A week later it is due a check, and the look counts as a use.
+    rig.clock.advance(8 * DAY);
+    let before = f.entry(URL).unwrap().accessed;
+    assert!(f.peek(URL).unwrap().unwrap().stale);
+    assert_eq!(f.entry(URL).unwrap().accessed, before + 8 * DAY.as_secs());
+
+    // The file is not read: a copy damaged after a restart still peeks
+    // as stored, while a look that reads it finds the damage.
+    drop(f);
+    let mut damaged = fs::read(&fetched.path).unwrap();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0xff;
+    fs::write(&fetched.path, damaged).unwrap();
+    let f = rig.fetcher();
+    assert_eq!(f.peek(URL).unwrap().unwrap().sha256, fetched.sha256);
+    assert_eq!(f.cached(URL).unwrap(), None, "the full check removes it");
+    assert_eq!(f.peek(URL).unwrap(), None);
+    assert_eq!(rig.mock.calls(), 1, "never a request");
+
+    // A host off the allowlist is refused here too.
+    assert!(matches!(
+        f.peek("https://elsewhere.example.test/a.png"),
+        Err(Error::HostNotAllowed(_))
+    ));
+}
+
+// --- Benchmark -----------------------------------------------------------
+
+/// How long looking up a library's worth of covers takes on a cold start
+/// with a warm cache: the first look in a session checks each file's
+/// content hash. Ignored by default:
+/// `cargo nextest run -p fetch --run-ignored only bench --no-capture`.
+#[test]
+#[ignore = "a benchmark: run it on its own, with --run-ignored"]
+fn bench_cold_start_lookups() {
+    const COVERS: usize = 300;
+    const COVERS_U32: u32 = 300;
+    // About what a tracker's largest cover weighs.
+    const SIZE: usize = 200 * 1024;
+    let url = |i: usize| format!("https://{HOST}/covers/{i}.jpg");
+    let rig = Rig::new((0..COVERS).map(|i| {
+        let mut bytes = image(MediaType::Jpeg, SIZE);
+        bytes[100..108].copy_from_slice(&(i as u64).to_le_bytes());
+        ok(bytes)
+    }));
+    {
+        let f = rig.fetcher();
+        for i in 0..COVERS {
+            f.fetch(&url(i)).unwrap();
+        }
+    }
+    let f = rig.fetcher();
+    let started = Instant::now();
+    for i in 0..COVERS {
+        assert!(f.cached(&url(i)).unwrap().is_some());
+    }
+    let first = started.elapsed();
+    let started = Instant::now();
+    for i in 0..COVERS {
+        assert!(f.cached(&url(i)).unwrap().is_some());
+    }
+    let again = started.elapsed();
+    drop(f);
+    let f = rig.fetcher();
+    let started = Instant::now();
+    for i in 0..COVERS {
+        assert!(f.peek(&url(i)).unwrap().is_some());
+    }
+    let peeked = started.elapsed();
+    let build = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    println!(
+        "{COVERS} cached covers of {} KiB, {build} build:",
+        SIZE / 1024
+    );
+    println!(
+        "  first look this session: {first:.1?} ({:.2?} each)",
+        first / COVERS_U32
+    );
+    println!(
+        "  looked up again: {again:.1?} ({:.2?} each)",
+        again / COVERS_U32
+    );
+    println!(
+        "  peeked, first look: {peeked:.1?} ({:.2?} each)",
+        peeked / COVERS_U32
+    );
+}
