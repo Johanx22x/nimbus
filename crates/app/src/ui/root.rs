@@ -982,7 +982,6 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: std::time::Duration::from_millis(50),
-            carry_signed_out: false,
         };
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
         let mut worker = None;
@@ -1057,7 +1056,6 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: std::time::Duration::ZERO,
-            carry_signed_out: false,
         };
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
         let mut worker = None;
@@ -1102,7 +1100,6 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: std::time::Duration::ZERO,
-            carry_signed_out: false,
         };
         let mut worker = None;
         let services = cx.new(|cx| {

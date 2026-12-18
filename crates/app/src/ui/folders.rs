@@ -551,7 +551,6 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: std::time::Duration::ZERO,
-            carry_signed_out: false,
         };
         let services = cx.new(|cx| Services::start_inline(config, cx).0);
         let view = cx.new(|cx| FoldersView::new(services.clone(), cx));

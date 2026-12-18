@@ -33,11 +33,6 @@ pub struct Settings {
     pub library: LibrarySettings,
     /// Reader defaults.
     pub reader: ReaderSettings,
-    /// What earlier builds kept about the tracker session. Its note now
-    /// lives in the library database; the file keeps it only until it is
-    /// carried over.
-    #[serde(skip_serializing_if = "TrackerSettings::is_default")]
-    pub tracker: TrackerSettings,
     /// The first-run step to show, while the first run is not finished.
     /// `None` once it is, and for files from before it existed.
     pub first_run: Option<FirstRunStep>,
@@ -143,23 +138,6 @@ impl HomeSettings {
         }
         order.extend(next.map(|s| s.key().to_owned()));
         self.order = order;
-    }
-}
-
-/// The tracker section of settings files from earlier builds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TrackerSettings {
-    /// A sign-out the secret store could not finish. Carried into the
-    /// database once at start, then dropped from the file.
-    pub signed_out: bool,
-}
-
-impl TrackerSettings {
-    /// Whether there is nothing to write.
-    #[must_use]
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
     }
 }
 
@@ -499,6 +477,25 @@ mod tests {
         let store = SettingsStore::load(path);
         assert_eq!(store.get().performance.inactive_frame_interval_ms, Some(5));
         assert_eq!(store.get().language, None);
+    }
+
+    #[test]
+    fn a_stray_tracker_section_parses_and_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "language = \"es\"\n\n[tracker]\nsigned_out = true\n").unwrap();
+        let store = SettingsStore::load(path.clone());
+        assert_eq!(
+            store.get().language.as_deref(),
+            Some("es"),
+            "the rest of the file is read, not replaced by defaults"
+        );
+        store.save().unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("signed_out"),
+            "and not written back: {saved}"
+        );
     }
 
     #[test]

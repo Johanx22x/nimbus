@@ -39,25 +39,14 @@ fn harness(cx: &mut TestAppContext) -> Harness {
 
 /// Starts the services over `f` and `secrets`, as an app start does.
 fn restart(f: Fixture, secrets: FakeSecrets, cx: &mut TestAppContext) -> Harness {
-    restart_with(f, secrets, false, cx)
+    restart_hooked(f, secrets, |_| {}, cx)
 }
 
-/// As [`restart`], with an old settings file's sign-out note to carry.
-fn restart_with(
-    f: Fixture,
-    secrets: FakeSecrets,
-    carry_signed_out: bool,
-    cx: &mut TestAppContext,
-) -> Harness {
-    restart_hooked(f, secrets, carry_signed_out, |_| {}, cx)
-}
-
-/// As [`restart_with`], running `before_pass` once the services are up
+/// As [`restart`], running `before_pass` once the services are up
 /// and before their first pass.
 fn restart_hooked(
     f: Fixture,
     secrets: FakeSecrets,
-    carry_signed_out: bool,
     before_pass: impl FnOnce(&Fixture),
     cx: &mut TestAppContext,
 ) -> Harness {
@@ -68,7 +57,6 @@ fn restart_hooked(
         folders: Vec::new(),
         backup_dir: f.backups.clone(),
         debounce: Duration::ZERO,
-        carry_signed_out,
     };
     let mut worker = None;
     let services = cx.new(|cx| {
@@ -667,8 +655,10 @@ fn start_at(
     path: &std::path::Path,
     cx: &mut TestAppContext,
 ) -> Harness {
-    let carry = settings_at(path).get().tracker.signed_out;
-    restart_with(f, secrets, carry, cx)
+    // The app reads its settings first; nothing in them decides whether
+    // a token loads.
+    let _settings = settings_at(path);
+    restart(f, secrets, cx)
 }
 
 /// Whether the start loaded a token.
@@ -721,68 +711,12 @@ fn the_note_outlives_another_instances_settings_and_store_handle(cx: &mut TestAp
     assert!(!loaded(&h, cx));
 }
 
-#[gpui::test]
-fn an_old_settings_note_is_carried_into_the_database_once(cx: &mut TestAppContext) {
-    let f = fixture();
-    let secrets = FakeSecrets::default();
-    secrets.state().token = Some(crate::services::sync::tests::token());
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.toml");
-    std::fs::write(&path, "[tracker]\nsigned_out = true\n").unwrap();
-    let h = start_at(f, secrets, &path, cx);
-    assert!(h.services.read_with(cx, |s, _| s.carried_sign_out()));
-    assert!(!loaded(&h, cx), "the old note still keeps the token out");
-    assert!(
-        h.secrets.state().token.is_none(),
-        "and the removal it stood for is retried, and done"
-    );
-    assert!(!noted(&h.f), "done, so the note goes");
-    // Any save keeps it until the start drops it, as the shell does
-    // once it was carried.
-    settings_at(&path).save().unwrap();
-    assert!(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("signed_out")
-    );
-    let mut settings = settings_at(&path);
-    settings.update(|s| s.tracker = crate::settings::TrackerSettings::default());
-    settings.save().unwrap();
-    assert!(
-        !std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("signed_out")
-    );
-}
-
 /// Runs `sql` on the fixture's database through a second connection.
 fn break_db(f: &Fixture, sql: &str) {
     rusqlite::Connection::open(f.dir.path().join("db.sqlite3"))
         .unwrap()
         .execute_batch(sql)
         .unwrap();
-}
-
-const REFUSE_NOTES: &str = "CREATE TRIGGER refuse_notes BEFORE INSERT ON tracker_state
-     BEGIN SELECT RAISE(ABORT, 'refused'); END;";
-
-#[gpui::test]
-fn a_failed_carry_over_still_keeps_the_token_out_and_the_file_keeps_its_note(
-    cx: &mut TestAppContext,
-) {
-    let f = fixture();
-    break_db(&f, REFUSE_NOTES);
-    let secrets = FakeSecrets::default();
-    secrets.state().token = Some(crate::services::sync::tests::token());
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.toml");
-    std::fs::write(&path, "[tracker]\nsigned_out = true\n").unwrap();
-    let h = start_at(f, secrets, &path, cx);
-    assert!(!h.services.read_with(cx, |s, _| s.carried_sign_out()));
-    assert!(!loaded(&h, cx), "the token does not load in this run");
-    // Something else saves the settings: the note stays in the file.
-    settings_at(&path).save().unwrap();
-    assert!(settings_at(&path).get().tracker.signed_out);
 }
 
 #[gpui::test]
@@ -834,7 +768,6 @@ fn a_sign_out_in_another_instance_keeps_the_token_out_here(cx: &mut TestAppConte
     let h = restart_hooked(
         f,
         secrets,
-        false,
         |f| {
             // The other instance signs out after this one started.
             let db = f.dir.path().join("db.sqlite3");

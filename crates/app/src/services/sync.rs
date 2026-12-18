@@ -393,17 +393,6 @@ impl Engine {
         SignedIn { stored, kept }
     }
 
-    /// Starts signed out, from a sign-out noted in an old settings file:
-    /// whether or not the database took the note, its token must not load
-    /// and is removed.
-    #[must_use]
-    pub fn with_carried_sign_out(mut self) -> Self {
-        self.signed_out = true;
-        self.delete_pending = true;
-        self.note_unread = false;
-        self
-    }
-
     /// Reads the sign-out note again before a token is loaded: another
     /// instance may have signed out, or an earlier read may have failed.
     fn reread_note(&mut self) {

@@ -48,10 +48,6 @@ pub struct Config {
     pub backup_dir: PathBuf,
     /// Quiet time after a progress change before a sync pass.
     pub debounce: Duration,
-    /// A settings file from an earlier build noted an unfinished
-    /// sign-out: it is carried into the database once, where the note
-    /// now lives.
-    pub carry_signed_out: bool,
 }
 
 /// Something changed that screens may want to redraw for.
@@ -80,8 +76,6 @@ pub struct Services {
     threaded: bool,
     /// The one scan thread, in the running app.
     scanner: Option<worker::Scanner>,
-    /// Whether the settings' old sign-out note is now in the database.
-    carried_sign_out: bool,
     listener: Option<Task<()>>,
 }
 
@@ -105,7 +99,6 @@ impl Services {
             events: None,
             threaded: true,
             scanner: None,
-            carried_sign_out: false,
             listener: None,
         }
     }
@@ -181,20 +174,9 @@ impl Services {
         let Some(tracker) = config.tracker else {
             return (this, None);
         };
-        let key = sync::tracker_key(tracker.as_ref());
-        if config.carry_signed_out {
-            match store.set_signed_out(&key, true) {
-                Ok(()) => this.carried_sign_out = true,
-                Err(e) => tracing::error!("cannot carry the sign-out note over: {e}"),
-            }
-        }
-        this.tracker_key = Some(key);
+        this.tracker_key = Some(sync::tracker_key(tracker.as_ref()));
         this.tracker = Some(tracker.clone());
-        let mut engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
-        if config.carry_signed_out {
-            // Even if the database refused the note.
-            engine = engine.with_carried_sign_out();
-        }
+        let engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
         let (tx, commands) = mpsc::channel();
         this.sync = Some(tx);
         (this, Some((engine, commands, events)))
@@ -295,13 +277,6 @@ impl Services {
     pub fn sign_in(&self, token: AccessToken) -> Option<Receiver<sync::SignedIn>> {
         let (tx, rx) = async_channel::bounded(1);
         self.send(Command::SignIn(token, tx)).then_some(rx)
-    }
-
-    /// Whether the old settings note of an unfinished sign-out was carried
-    /// into the database at start, so the settings can drop it.
-    #[must_use]
-    pub fn carried_sign_out(&self) -> bool {
-        self.carried_sign_out
     }
 
     /// Removes the token from the secret store and ends the session.
@@ -407,7 +382,6 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: Duration::ZERO,
-            carry_signed_out: false,
         };
         let services = cx.new(|cx| Services::start_inline(config, cx).0);
         cx.run_until_parked();
@@ -488,7 +462,6 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: Duration::ZERO,
-            carry_signed_out: false,
         };
         let services = cx.new(|cx| Services::start_inline(config, cx).0);
         cx.run_until_parked();
@@ -543,7 +516,6 @@ mod tests {
             folders: Vec::new(),
             backup_dir: f.backups.clone(),
             debounce: Duration::ZERO,
-            carry_signed_out: false,
         };
         let mut worker = None;
         let services = cx.new(|cx| {

@@ -144,7 +144,6 @@ fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
         folders: Vec::new(),
         backup_dir: f.backups.clone(),
         debounce: Duration::ZERO,
-        carry_signed_out: false,
     };
     let mut worker: Option<Inline> = None;
     let services = cx.new(|cx| {
