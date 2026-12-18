@@ -179,8 +179,8 @@ impl RemoteWorkView {
 
     /// Sets the clock the page reads, for tests.
     #[cfg(test)]
-    pub(crate) fn first_row(&self) -> gpui::FocusHandle {
-        self.tracked.first_row()
+    pub(crate) fn row_focus(&self) -> (gpui::FocusHandle, Option<usize>) {
+        (self.tracked.row_focus(), self.tracked.focus_at())
     }
 
     /// What "Show earlier" does, without the frame a click draws.

@@ -1046,23 +1046,33 @@ fn a_wheel_scroll_right_after_showing_earlier_rows_is_kept(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn the_last_earlier_rows_hand_focus_to_the_first_row(cx: &mut TestAppContext) {
+fn the_last_earlier_rows_hand_focus_to_the_first_row_in_view(cx: &mut TestAppContext) {
     // From 141: one click shows 41.., the next reaches episode 1.
     let mut rig = runner_at(cx, 150);
     scroll_to_earlier(&mut rig);
     rig.click("work-earlier-rows");
     rig.draw();
-    let first = rig.view.read_with(rig.cx, |v, _| v.first_row());
-    assert!(!rig.cx.update(|window, _| first.is_focused(window)));
+    let (focus, _) = rig.view.read_with(rig.cx, |v, _| v.row_focus());
+    assert!(!rig.cx.update(|window, _| focus.is_focused(window)));
     scroll_to_earlier(&mut rig);
+    let (number, y) = top_row(&mut rig, 41..=200);
     rig.click("work-earlier-rows");
     rig.draw();
     assert!(!rig.has("work-earlier-rows"), "nothing is left above");
-    // Focused, and held by an element of the frame drawn: the first row
-    // tracks it, and only it does.
+    // The row that was first in view holds focus, where it was: the
+    // view did not move to episode 1.
+    let (focus, at) = rig.view.read_with(rig.cx, |v, _| v.row_focus());
+    assert_eq!(at, Some(number as usize - 1), "episode {number}");
     let (focused, drawn) = rig
         .cx
-        .update(|window, _| (first.is_focused(window), first.is_rendered(window)));
+        .update(|window, _| (focus.is_focused(window), focus.is_rendered(window)));
     assert!(focused && drawn, "focused {focused}, drawn {drawn}");
-    assert!(rig.has("work-row-1"), "the first row is drawn");
+    let id: &'static str = Box::leak(format!("work-row-{number}").into_boxed_str());
+    let row = rig.bounds(id).expect("the focused row");
+    let page = rig.bounds("remote-work").expect("the page");
+    assert_eq!(row.top(), y, "the view stayed");
+    assert!(
+        row.top() >= page.top() && row.bottom() <= page.bottom(),
+        "{row:?} in {page:?}"
+    );
 }

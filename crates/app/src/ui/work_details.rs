@@ -1913,13 +1913,20 @@ pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyEle
         &args,
     );
     let (from, to, anchor) = row_window(&all, m.earlier, m.rows.max(ROWS_STEP));
-    let first_row = m.tracked.first_row();
+    let (row_focus, focus_at) = (m.tracked.row_focus(), m.tracked.focus_at());
     let row_els: Vec<AnyElement> = all[from..to]
         .iter()
         .enumerate()
-        .map(|(i, r)| episode_row(r, kind, (i == 0 && from == 0).then_some(&first_row), cx))
+        .map(|(i, r)| {
+            episode_row(
+                r,
+                kind,
+                (focus_at == Some(from + i)).then_some(&row_focus),
+                cx,
+            )
+        })
         .collect();
-    let show_earlier = (from > 0).then(|| earlier_button(m, from, &first_row, cx));
+    let show_earlier = (from > 0).then(|| earlier_button(m, from, &row_focus, cx));
     // The next episode, brought into view when the tab opens.
     #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
     let row_y = (anchor - from) as f32 * ROW_PITCH;
@@ -2005,17 +2012,17 @@ fn rows_measure(m: &Main<'_>, from: usize, row_y: f32, view: gpui::EntityId) -> 
 fn earlier_button<V: TrackedHost>(
     m: &Main<'_>,
     from: usize,
-    first_row: &FocusHandle,
+    row_focus: &FocusHandle,
     cx: &mut Context<V>,
 ) -> AnyElement {
     // The last batch above: the button goes, and focus goes to the first
-    // row rather than nowhere.
+    // row in view rather than nowhere.
     let last = from <= ROWS_STEP;
     let scroll = m.scroll.clone();
     rows_button(
         "work-earlier-rows",
         "remote-work-show-earlier",
-        last.then(|| first_row.clone()),
+        last.then(|| row_focus.clone()),
         cx,
         move |t, cx| t.earlier_rows(&scroll, cx),
     )

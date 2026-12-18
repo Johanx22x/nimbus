@@ -83,8 +83,10 @@ pub struct Tracked {
     /// How far frames had to move the rows after rows were added above,
     /// for tests: the click should already have put them in place.
     rows_corrected: Rc<Cell<f32>>,
-    /// The first row, for focus when nothing above it is left to show.
-    first_row: FocusHandle,
+    /// The focus of a row, and which row holds it: once nothing above is
+    /// left to show, the first row in view takes it from the button.
+    row_focus: FocusHandle,
+    focus_at: Option<usize>,
     /// Whether the page is on screen: sections are read only then.
     visible: bool,
     /// Whether the page shows an anime's airing schedule.
@@ -145,7 +147,8 @@ impl Tracked {
             rows_painted: Rc::default(),
             rows_held: Rc::default(),
             rows_corrected: Rc::default(),
-            first_row: cx.focus_handle(),
+            row_focus: cx.focus_handle(),
+            focus_at: None,
             visible: true,
             episodes_wanted: true,
             first_tab: Tab::Overview,
@@ -221,10 +224,16 @@ impl Tracked {
         Rc::clone(&self.rows_corrected)
     }
 
-    /// The first episode row's focus.
+    /// The focus an episode row takes from "Show earlier".
     #[must_use]
-    pub fn first_row(&self) -> FocusHandle {
-        self.first_row.clone()
+    pub fn row_focus(&self) -> FocusHandle {
+        self.row_focus.clone()
+    }
+
+    /// Which row, counted from the first, holds [`Self::row_focus`].
+    #[must_use]
+    pub fn focus_at(&self) -> Option<usize> {
+        self.focus_at
     }
 
     /// Whether to bring the next episode into view on the next frame;
@@ -271,6 +280,7 @@ impl Tracked {
             self.synopsis_open = false;
             self.rows = details::ROWS_STEP;
             self.earlier = 0;
+            self.focus_at = None;
             self.reveal.set(self.tab == Tab::Episodes);
         }
         if other || self.stale(cx) || self.state == PageState::Idle || self.may_retry() {
@@ -379,6 +389,7 @@ impl Tracked {
             self.tab = tab;
             self.rows = details::ROWS_STEP;
             self.earlier = 0;
+            self.focus_at = None;
             self.reveal.set(tab == Tab::Episodes);
             self.ensure_sections(cx);
             cx.notify();
@@ -440,6 +451,24 @@ impl Tracked {
         // The rows on screen stay where they are: the rows added are all
         // one height, so the scroll moves by theirs now, before the next
         // frame places anything.
+        let last = self
+            .rows_painted
+            .get()
+            .is_none_or(|at| at.from <= details::ROWS_STEP);
+        if last {
+            // The button goes: focus goes to the first row in view, which
+            // stays where it is, rather than nowhere.
+            self.focus_at = Some(self.rows_painted.get().map_or(0, |at| {
+                let above = (scroll.bounds().top().as_f32() - at.top) / details::ROW_PITCH;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to a small count of rows first"
+                )]
+                let skip = above.ceil().clamp(0.0, 1e6) as usize;
+                at.from + skip
+            }));
+        }
         if let Some(at) = self.rows_painted.get() {
             let added = at.from - at.from.saturating_sub(details::ROWS_STEP);
             #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
