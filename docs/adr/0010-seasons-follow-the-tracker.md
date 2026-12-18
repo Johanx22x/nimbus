@@ -5,7 +5,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0010: Seasons follow the tracker's convention
 
-- **Status:** Accepted
+- **Status:** Superseded by
+  [ADR-0015](0015-seasons-are-calendar-quarters.md).
 - **Date:** 2026-12-18
 - **Type:** Two-way door: one function maps a date to a season
 

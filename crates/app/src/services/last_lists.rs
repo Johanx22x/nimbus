@@ -60,6 +60,7 @@ struct StoredEntry {
     hidden: bool,
     details: Option<EntryDetails>,
     cover: Option<String>,
+    cover_color: Option<String>,
     banner: Option<String>,
 }
 
@@ -91,6 +92,9 @@ impl StoredEntry {
             hidden: e.hidden_from_status_lists,
             details: Some(e.details.clone()),
             cover: e.cover.as_ref().map(|u| u.as_str().to_owned()),
+            cover_color: e
+                .cover_color
+                .map(|tracker::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}")),
             banner: e.banner.as_ref().map(|u| u.as_str().to_owned()),
         }
     }
@@ -129,6 +133,10 @@ impl StoredEntry {
             hidden_from_status_lists: self.hidden,
             details: self.details.unwrap_or_default(),
             cover: url(self.cover),
+            cover_color: self
+                .cover_color
+                .as_deref()
+                .and_then(tracker::Rgb::parse_hex),
             banner: url(self.banner),
         })
     }
@@ -189,6 +197,7 @@ mod tests {
         let mut entry = fake::entry(MediaKind::Anime, 12, "Kite Season", ListStatus::Current, 3);
         entry.cover = ImageUrl::parse("https://img.example.test/cover/12.jpg", HOSTS);
         entry.score = Score::new(80);
+        entry.cover_color = Some(tracker::Rgb(0x12, 0xab, 0xef));
         entry.updated_at = Some(UNIX_EPOCH + Duration::from_millis(1_700_000_000_123));
         let mut lists = RemoteSnapshot {
             entries: vec![entry],

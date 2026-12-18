@@ -24,3 +24,28 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+
+# Decoding images in a debug build was the whole of a warm start's wait
+# for its covers: a 480x720 JPEG took 57 ms unoptimised and 2 ms
+# optimised, and the RGBA to BGRA swap 10 ms more; the resizer cuts
+# resizing an original from 61 ms to 47. These crates are
+# small, so building them optimised costs seconds once and makes debug
+# builds draw covers like release ones (crates/app/src/images/bench.rs).
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.pixels]
+opt-level = 3

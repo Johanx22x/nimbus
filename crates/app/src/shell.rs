@@ -167,6 +167,7 @@ pub fn run() -> ExitCode {
             |dir| Covers::open(&dir, tracker::DEFAULT_IMAGE_HOSTS),
         );
         cx.set_global(covers);
+        warm_thumbnails(&images, cx);
         let locked = cx.global::<InstanceGuard>().1.is_some();
         let config = services_config(Prefs::settings(cx), locked);
         let services = cx.new(|cx| Services::start(config, cx));
@@ -227,6 +228,24 @@ fn install_theme(cx: &mut App) {
 /// threads of their own so they never hold GPUI's background threads.
 fn image_cache() -> ImageCache {
     ImageCache::with_lanes(DEFAULT_BUDGET, Lanes::for_machine()).with_download_threads()
+}
+
+/// Gives placeholders their thumbnail's colour, and opens the folder of
+/// thumbnails now, off the UI thread, so the first covers asked for do
+/// not wait for it to be listed.
+fn warm_thumbnails(images: &gpui::Entity<ImageCache>, cx: &mut App) {
+    let Some(fetch) = Covers::get(cx) else {
+        return;
+    };
+    let tones = std::sync::Arc::clone(&fetch);
+    images.update(cx, |c, _| {
+        c.set_tones(std::sync::Arc::new(move |key| tones.tone(key)));
+    });
+    cx.background_executor()
+        .spawn(async move {
+            fetch.thumbs();
+        })
+        .detach();
 }
 
 /// Sizes artwork for the screen the window is on, now and whenever it

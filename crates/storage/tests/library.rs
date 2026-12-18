@@ -366,7 +366,7 @@ fn queued_works(f: &Fixture) -> Vec<WorkId> {
         .outbox_dequeue(&tracker, 10)
         .unwrap()
         .iter()
-        .map(|e| e.work)
+        .map(|e| e.work().unwrap())
         .collect()
 }
 

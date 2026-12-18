@@ -66,7 +66,7 @@ the state of an account that signed out) nobody can tell who changed
 what, and the old rule applies.
 
 **Asking.** A work the rules cannot settle is a conflict, stored per
-work and account (`sync_conflicts`, schema version 4) with the base,
+work and account (`sync_conflicts`, schema version 5) with the base,
 both sides' values and when each changed. Until it is answered nothing
 of that work is sent: its outbox rows are held, neither sent nor
 dropped, and its link keeps the base. The rest of the pass goes on. A
@@ -126,8 +126,7 @@ and image addresses are checked again against the adapter's hosts.
   no pass can reach yet.
 - A start shows the lists of the last pass immediately; they can be as
   old as that pass.
-- Database version 4 adds two tables. Version numbers are shared with
-  other work on the schema: whichever lands second renumbers.
+- Database version 5 adds two tables.
 
 ## What would reopen it
 

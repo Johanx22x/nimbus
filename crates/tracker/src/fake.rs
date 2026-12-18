@@ -190,6 +190,14 @@ impl FakeTracker {
             .insert(kind, names.iter().map(|n| (*n).to_owned()).collect());
     }
 
+    /// Removes the user's entry for `media`, as removing it on the site
+    /// does.
+    pub fn remove_entry(&self, kind: MediaKind, media: RemoteId) {
+        if let Some(list) = self.lock().lists.get_mut(&kind) {
+            list.retain(|e| e.media.id != media);
+        }
+    }
+
     /// Makes the next call fail with `error`. Several queue up in order.
     pub fn fail_next(&self, error: Error) {
         self.lock().failures.push_back(error);
@@ -268,6 +276,7 @@ pub fn entry(kind: MediaKind, id: u64, title: &str, status: ListStatus, count: u
         hidden_from_status_lists: false,
         details: EntryDetails::default(),
         cover: None,
+        cover_color: None,
         banner: None,
     }
 }

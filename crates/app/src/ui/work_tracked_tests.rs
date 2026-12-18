@@ -18,7 +18,9 @@ use crate::services::{
     session::SharedSession,
     worker::Event,
 };
+use crate::ui::episode_list::{Item as ListItem, Row as ListRow, State};
 use crate::ui::work_details::tests::{self as fixtures, Host, NOW};
+use domain::ids::WorkId;
 
 /// The lists: the airing anime (7 watched), the manga (10 read) and
 /// an anime the tracker may mark adult.
@@ -73,10 +75,16 @@ impl Rig<'_> {
         self.draw();
     }
 
-    fn groups(&mut self) -> Rc<Vec<Group>> {
-        self.view.read_with(self.cx, |v, _| {
-            Rc::clone(&v.groups.as_ref().expect("grouped").1)
-        })
+    fn items(&mut self) -> Rc<Vec<ListItem>> {
+        super::tests::items(&self.view, self.cx)
+    }
+
+    /// The row numbered `n`.
+    fn row(&mut self, n: u32) -> ListRow {
+        self.items()
+            .iter()
+            .find_map(|i| i.row().filter(|r| r.number == Some(n)).cloned())
+            .unwrap_or_else(|| panic!("row {n}"))
     }
 }
 
@@ -228,18 +236,18 @@ fn the_episodes_tab_is_the_list_with_the_trackers_states(cx: &mut TestAppContext
     assert_eq!(fake.count("episodes"), 0, "not before the tab is open");
     rig.click("work-tab-episodes");
     assert_eq!(fake.count("episodes"), 1);
-    assert!(rig.has("work-groups") && rig.has("work-group-0"));
-    let groups = rig.groups();
-    let rows = &groups[0].rows;
+    assert!(rig.has("work-groups") && rig.has("work-list"));
+    let items = rig.items();
+    let rows: Vec<&ListRow> = items.iter().filter_map(ListItem::row).collect();
     assert_eq!(rows.len(), 12);
-    assert_eq!(rows[0].label, "Title 1", "the tracker's title");
-    assert_eq!(rows[2].label, "Episode 3");
-    assert_eq!(rows[6].state, RowState::Done);
-    assert_eq!(rows[7].state, RowState::Current);
-    assert_eq!(rows[8].state, RowState::NotAired);
+    assert_eq!(rows[0].title, "Title 1", "the tracker's title");
+    assert_eq!(rows[2].title, "Episode 3");
+    assert_eq!(rows[6].state, State::Done);
+    assert_eq!(rows[7].state, State::Next);
+    assert_eq!(rows[8].state, State::NotAired);
     assert!(
         rows[8]
-            .note
+            .date
             .as_deref()
             .is_some_and(|n| n.starts_with("Airs"))
     );
@@ -333,16 +341,16 @@ fn a_linked_manga_on_disk_keeps_its_chapters_under_the_tabs(cx: &mut TestAppCont
         v.chapters = (1..=3)
             .map(|n| super::tests::row(i64::from(n), None, n, None))
             .collect();
-        v.groups = None;
+        v.rows = None;
         cx.notify();
     });
     rig.click("work-tab-episodes");
     assert_eq!(fake.count("episodes"), 0, "a manga has no airing schedule");
     // The chapters on disk, read on the tracker up to 10, open the reader.
     assert!(rig.has("work-chapter-1"));
-    let groups = rig.groups();
-    assert_eq!(groups[0].rows.len(), 3);
-    assert!(groups[0].rows.iter().all(|r| r.state == RowState::Done));
+    let items = rig.items();
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|i| i.row().unwrap().state == State::Done));
     let label = rig
         .cx
         .update(|_, cx| cx.t("remote-work-tab-chapters").to_string());
@@ -386,7 +394,7 @@ fn a_hidden_page_is_not_asked_for_again_when_the_lists_change(cx: &mut TestAppCo
 }
 
 fn frames(rig: &mut Rig<'_>) -> usize {
-    rig.view.read_with(rig.cx, |v, _| v.drawn_spans.len())
+    rig.view.read_with(rig.cx, |v, _| v.frames)
 }
 
 #[gpui::test]
@@ -537,7 +545,7 @@ fn under_the_tabs_the_rows_drawn_follow_the_list_itself(cx: &mut TestAppContext)
         rig.draw();
         rig.view.update(rig.cx, |_, cx| cx.notify());
         rig.draw();
-        super::tests::assert_span(&rig.view, rig.cx);
+        super::tests::assert_drawn(&rig.view, rig.cx);
     }
 }
 
@@ -576,12 +584,14 @@ fn a_long_list_opens_around_the_next_episode_from_the_lists(cx: &mut TestAppCont
     rig.click("work-tab-episodes");
     rig.draw();
     rig.draw();
-    let groups = rig.groups();
-    assert_eq!(groups[24].rows[11].state, RowState::Done, "episode 300");
-    assert_eq!(groups[25].rows[0].state, RowState::Current, "episode 301");
-    let drawn = rig.view.read_with(rig.cx, |v, _| v.drawn.clone());
-    assert!(drawn[0].is_empty(), "the first episodes are far above");
-    assert!(!drawn[25].is_empty(), "the next one is in view");
+    assert_eq!(rig.row(300).state, State::Done);
+    assert_eq!(rig.row(301).state, State::Next);
+    let (from, to) = rig.view.read_with(rig.cx, |v, _| v.tracked.nav().drawn());
+    assert!(from > 0, "the first episodes are far above");
+    assert!((from..to).contains(&300), "the next one is in view");
+    let page = rig.bounds("work-page").expect("the page");
+    let next = rig.bounds("work-row-301").expect("episode 301");
+    assert!(next.top() >= page.top() && next.bottom() <= page.bottom());
 }
 
 #[gpui::test]
@@ -615,7 +625,7 @@ fn an_unknown_count_waits_for_the_schedule_with_a_skeleton(cx: &mut TestAppConte
     rig.click("work-tab-episodes");
     assert!(rig.has("work-skeleton"), "the schedule is on its way");
     run(&mut rig);
-    assert!(!rig.has("work-skeleton") && rig.has("work-group-0"));
+    assert!(!rig.has("work-skeleton") && rig.has("work-list"));
 }
 
 #[gpui::test]
@@ -627,7 +637,7 @@ fn a_schedule_that_fails_says_so_above_the_list(cx: &mut TestAppContext) {
     rig.click("work-retry-episodes");
     assert!(!rig.has("work-failed-episodes"));
     assert_eq!(fake.count("episodes"), 2);
-    assert_eq!(rig.groups()[0].rows[8].state, RowState::NotAired);
+    assert_eq!(rig.row(9).state, State::NotAired);
 }
 
 #[gpui::test]
@@ -661,7 +671,7 @@ fn the_next_chapter_stays_put_when_the_synopsis_arrives(cx: &mut TestAppContext)
         v.chapters = (1..=300)
             .map(|n| super::tests::row(i64::from(n), None, n, None))
             .collect();
-        v.groups = None;
+        v.rows = None;
         cx.notify();
     });
     rig.draw();
@@ -717,7 +727,7 @@ fn a_list_scrolled_while_the_page_loads_is_left_where_it_was(cx: &mut TestAppCon
         v.chapters = (1..=300)
             .map(|n| super::tests::row(i64::from(n), None, n, None))
             .collect();
-        v.groups = None;
+        v.rows = None;
         cx.notify();
     });
     rig.draw();

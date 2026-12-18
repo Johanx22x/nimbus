@@ -19,13 +19,14 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{Context, Entity, EventEmitter, FocusHandle, Pixels, ScrollHandle, Task, Window};
+use gpui::{Context, Entity, EventEmitter, Pixels, Task, Window};
 use tracker::{Error, MediaDetails, MediaKind as RemoteKind, sync::WorkKey as RemoteKey};
 
 use super::{
     Navigate,
     cover_row::CoverRow,
     discover::OpenDiscover,
+    episode_list::EpisodeNav,
     remote_work::{Failure, PageState},
     work_details::{self as details, Load, Part, Sections, Tab},
 };
@@ -75,23 +76,10 @@ pub struct Tracked {
     /// Whether the last synopsis measured runs past its lines, with the
     /// width and text it was measured at.
     synopsis_fit: RefCell<Option<(SynopsisFit, bool)>>,
-    /// Episode or chapter rows drawn.
-    rows: usize,
-    /// Rows drawn above the window around the next episode.
-    earlier: usize,
     /// Whether to bring the next episode into view on the next frame.
     reveal: Rc<Cell<bool>>,
-    /// Where the last frame painted the episode rows; and where they
-    /// should be once rows are added above.
-    rows_painted: Rc<Cell<Option<RowsAt>>>,
-    rows_held: Rc<Cell<Option<RowsAt>>>,
-    /// How far frames had to move the rows after rows were added above,
-    /// for tests: the click should already have put them in place.
-    rows_corrected: Rc<Cell<f32>>,
-    /// The focus of a row, and which row holds it: once nothing above is
-    /// left to show, the first row in view takes it from the button.
-    row_focus: FocusHandle,
-    focus_at: Option<usize>,
+    /// The Episodes tab's list: its tools and where it was drawn.
+    nav: EpisodeNav,
     /// Whether the page is on screen: sections are read only then.
     visible: bool,
     /// Whether the page shows an anime's airing schedule.
@@ -113,17 +101,6 @@ pub struct Tracked {
     recommended_row: CoverRow,
 }
 
-/// Where a frame painted the episode rows.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RowsAt {
-    /// The first row drawn.
-    pub from: usize,
-    /// The top of the rows, on screen.
-    pub top: f32,
-    /// The scroll offset then.
-    pub offset: f32,
-}
-
 /// What a synopsis was measured at: a change to any of them may wrap it
 /// to another number of lines.
 #[derive(PartialEq)]
@@ -135,9 +112,14 @@ struct SynopsisFit {
 }
 
 impl Tracked {
-    /// Nothing open, reading through `services`' catalogue.
+    /// Nothing open, reading through `services`' catalogue, on a page
+    /// scrolled by `scroll`.
     #[must_use]
-    pub fn new(services: Entity<Services>, cx: &mut gpui::App) -> Self {
+    pub fn new<V: TrackedHost>(
+        services: Entity<Services>,
+        scroll: crate::scroll::SmoothScrollHandle,
+        cx: &mut Context<V>,
+    ) -> Self {
         Self {
             services,
             key: None,
@@ -149,14 +131,8 @@ impl Tracked {
             spoilers: false,
             synopsis_open: false,
             synopsis_fit: RefCell::new(None),
-            rows: details::ROWS_STEP,
-            earlier: 0,
             reveal: Rc::default(),
-            rows_painted: Rc::default(),
-            rows_held: Rc::default(),
-            rows_corrected: Rc::default(),
-            row_focus: cx.focus_handle(),
-            focus_at: None,
+            nav: EpisodeNav::new(scroll, cx),
             visible: true,
             episodes_wanted: true,
             first_tab: Tab::Overview,
@@ -215,47 +191,10 @@ impl Tracked {
         self.spoilers
     }
 
-    /// Episode or chapter rows drawn.
+    /// The Episodes tab's list.
     #[must_use]
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    /// Rows drawn above the window around the next episode.
-    #[must_use]
-    pub fn earlier(&self) -> usize {
-        self.earlier
-    }
-
-    /// Where the last frame painted the episode rows, and from which.
-    #[must_use]
-    pub fn rows_painted(&self) -> Rc<Cell<Option<RowsAt>>> {
-        Rc::clone(&self.rows_painted)
-    }
-
-    /// Where the rows should be after rows were added above, until the
-    /// next frame checks them there.
-    #[must_use]
-    pub fn rows_held(&self) -> Rc<Cell<Option<RowsAt>>> {
-        Rc::clone(&self.rows_held)
-    }
-
-    /// How far frames had to move the rows after rows were added above.
-    #[must_use]
-    pub fn rows_corrected(&self) -> Rc<Cell<f32>> {
-        Rc::clone(&self.rows_corrected)
-    }
-
-    /// The focus an episode row takes from "Show earlier".
-    #[must_use]
-    pub fn row_focus(&self) -> FocusHandle {
-        self.row_focus.clone()
-    }
-
-    /// Which row, counted from the first, holds [`Self::row_focus`].
-    #[must_use]
-    pub fn focus_at(&self) -> Option<usize> {
-        self.focus_at
+    pub fn nav(&self) -> &EpisodeNav {
+        &self.nav
     }
 
     /// Whether to bring the next episode into view on the next frame;
@@ -300,9 +239,7 @@ impl Tracked {
             self.tab = self.first_tab;
             self.spoilers = false;
             self.synopsis_open = false;
-            self.rows = details::ROWS_STEP;
-            self.earlier = 0;
-            self.focus_at = None;
+            self.nav.reset();
             self.related_row.reset();
             self.recommended_row.reset();
             self.reveal.set(self.tab == Tab::Episodes);
@@ -411,9 +348,7 @@ impl Tracked {
     pub fn pick_tab<V: TrackedHost>(&mut self, tab: Tab, cx: &mut Context<V>) {
         if self.tab != tab {
             self.tab = tab;
-            self.rows = details::ROWS_STEP;
-            self.earlier = 0;
-            self.focus_at = None;
+            self.nav.reset();
             self.reveal.set(tab == Tab::Episodes);
             self.ensure_sections(cx);
             cx.notify();
@@ -468,51 +403,6 @@ impl Tracked {
         let long = details::synopsis_lines(text, width, window, theme) > details::SYNOPSIS_LINES;
         *self.synopsis_fit.borrow_mut() = Some((fit, long));
         long
-    }
-
-    /// Draws more episode or chapter rows above those drawn.
-    pub fn earlier_rows<V: TrackedHost>(&mut self, scroll: &ScrollHandle, cx: &mut Context<V>) {
-        // The rows on screen stay where they are: the rows added are all
-        // one height, so the scroll moves by theirs now, before the next
-        // frame places anything.
-        let last = self
-            .rows_painted
-            .get()
-            .is_none_or(|at| at.from <= details::ROWS_STEP);
-        if last {
-            // The button goes: focus goes to the first row in view, which
-            // stays where it is, rather than nowhere.
-            self.focus_at = Some(self.rows_painted.get().map_or(0, |at| {
-                let above = (scroll.bounds().top().as_f32() - at.top) / details::ROW_PITCH;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped to a small count of rows first"
-                )]
-                let skip = above.ceil().clamp(0.0, 1e6) as usize;
-                at.from + skip
-            }));
-        }
-        if let Some(at) = self.rows_painted.get() {
-            let added = at.from - at.from.saturating_sub(details::ROWS_STEP);
-            #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
-            let dy = added as f32 * details::ROW_PITCH;
-            let offset = scroll.offset();
-            scroll.set_offset(gpui::point(offset.x, offset.y - gpui::px(dy)));
-            self.rows_held.set(Some(RowsAt {
-                from: at.from - added,
-                top: at.top - dy,
-                offset: at.offset - dy,
-            }));
-        }
-        self.earlier = self.earlier.saturating_add(details::ROWS_STEP);
-        cx.notify();
-    }
-
-    /// Draws more episode or chapter rows.
-    pub fn more_rows<V: TrackedHost>(&mut self, cx: &mut Context<V>) {
-        self.rows = self.rows.saturating_add(details::ROWS_STEP);
-        cx.notify();
     }
 
     /// Reads a failed section again.

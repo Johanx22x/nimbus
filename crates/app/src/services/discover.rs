@@ -33,14 +33,15 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::BuildHasher,
+    ops::Range,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tracker::{
-    AdultContent, DiscoverFilters, DiscoverList, DiscoverSort, Error, Genre, ImageUrl, ListStatus,
-    MediaCard, MediaFormat, PageRequest, ReleaseStatus, RemoteId, ResultPage, Season, SeasonYear,
-    Tag, TitleOrder, sync::WorkKey as RemoteKey,
+    AdultContent, CountRange, Country, DiscoverFilters, DiscoverList, DiscoverSort, Error, Genre,
+    ImageUrl, ListStatus, MediaCard, MediaFormat, PageRequest, ReleaseStatus, RemoteId, ResultPage,
+    Season, SeasonYear, SourceMaterial, StudioId, Tag, TitleOrder, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -71,7 +72,7 @@ pub const MIN_SHARED: usize = 24;
 /// Most lists kept in memory; the least recently shown goes first.
 pub const MAX_FEEDS: usize = 24;
 
-/// The season now and the one after, by the tracker's calendar.
+/// The season now and the one after, by calendar quarter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Seasons {
     /// The season `now` is in.
@@ -80,9 +81,9 @@ pub struct Seasons {
     pub next: SeasonYear,
 }
 
-/// The seasons at `now`, by the tracker's convention: December counts as
-/// the next year's winter, so December 2026 is Winter 2027 and the next
-/// season is Spring 2027. `None` before 1970 or past the last year.
+/// The seasons at `now`, by calendar quarter (UTC): Winter is January to
+/// March of its own year, so December 2026 is Fall 2026 and the next
+/// season is Winter 2027. `None` before 1970 or past the last year.
 #[must_use]
 pub fn seasons_at(now: SystemTime) -> Option<Seasons> {
     let current = SeasonYear::at(now)?;
@@ -104,19 +105,18 @@ pub fn next_season(s: SeasonYear) -> Option<SeasonYear> {
     Some(SeasonYear { season, year })
 }
 
-/// When the season `now` is in ends, by the tracker's calendar (UTC):
-/// the first day of the next season's first month. `None` where
+/// When the season `now` is in ends, by calendar quarter (UTC): the
+/// first day of the next season's first month. `None` where
 /// [`seasons_at`] has none.
 #[must_use]
 pub fn season_ends_at(now: SystemTime) -> Option<SystemTime> {
     let next = seasons_at(now)?.next;
     let year = i64::from(next.year);
     let (year, month) = match next.season {
-        // Winter starts in the December before its year.
-        Season::Winter => (year - 1, 12),
-        Season::Spring => (year, 3),
-        Season::Summer => (year, 6),
-        Season::Fall => (year, 9),
+        Season::Winter => (year, 1),
+        Season::Spring => (year, 4),
+        Season::Summer => (year, 7),
+        Season::Fall => (year, 10),
     };
     let days = u64::try_from(days_from_civil(year, month)).ok()?;
     Some(UNIX_EPOCH + Duration::from_secs(days * 86_400))
@@ -134,28 +134,128 @@ fn days_from_civil(year: i64, month: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// What a tab is narrowed by and in which order. Genres and tags are
-/// kept sorted, so the same choice is the same list whatever order it was
-/// made in.
+/// Whether works in the user's lists are shown: the "In my lists"
+/// filter. Only sent with a session; signed out, every work shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Presence {
+    /// Every work.
+    #[default]
+    Any,
+    /// Only works not in the user's lists.
+    Hide,
+    /// Only works in them.
+    Only,
+}
+
+impl Presence {
+    /// What the tracker is sent: `onList`.
+    #[must_use]
+    pub fn on_list(self) -> Option<bool> {
+        match self {
+            Self::Any => None,
+            Self::Hide => Some(false),
+            Self::Only => Some(true),
+        }
+    }
+}
+
+/// The filters of the advanced panel. A range end left `None` is open.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Advanced {
+    /// The country of origin.
+    pub country: Option<Country>,
+    /// Source material, any of; kept in [`SOURCES`] order.
+    pub sources: Vec<SourceMaterial>,
+    /// The years the works started in, both included.
+    pub years: CountRange,
+    /// Episodes (anime).
+    pub episodes: CountRange,
+    /// Minutes per episode (anime).
+    pub duration: CountRange,
+    /// Chapters (manga).
+    pub chapters: CountRange,
+    /// Volumes (manga).
+    pub volumes: CountRange,
+    /// Tags count only at this rank or more, 1 to 100; `None` for any.
+    pub min_tag_rank: Option<u8>,
+    /// Works in the user's lists.
+    pub presence: Presence,
+}
+
+impl Advanced {
+    /// How many of these narrow a list on `tab`: the sliders button's
+    /// badge. Each range counts once, and only the tab's own ranges; the
+    /// list filter only `signed_in`, as it is not sent otherwise.
+    #[must_use]
+    pub fn count(&self, tab: MediaKind, signed_in: bool) -> usize {
+        let ranges: [CountRange; 3] = match tab {
+            MediaKind::Anime => [self.years, self.episodes, self.duration],
+            MediaKind::Manga => [self.years, self.chapters, self.volumes],
+        };
+        usize::from(self.country.is_some())
+            + usize::from(!self.sources.is_empty())
+            + ranges.iter().filter(|r| !r.is_open()).count()
+            + usize::from(self.min_tag_rank.is_some())
+            + usize::from(signed_in && self.presence != Presence::Any)
+    }
+
+    /// Picks or unpicks the source `s`.
+    pub fn toggle_source(&mut self, s: SourceMaterial) {
+        toggle_in(&mut self.sources, s, &SOURCES);
+    }
+}
+
+/// A studio a list is narrowed to: the works it made, from the tracker's
+/// list of them ([`StudioWorks`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StudioPick {
+    /// The studio.
+    pub id: StudioId,
+    /// Its name, for the chip and the caption.
+    pub name: String,
+}
+
+/// Whether a genre or tag is picked in or out: the Genres and tags
+/// menu cycles through none, in and out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pick {
+    /// Only works with it.
+    In,
+    /// No works with it.
+    Out,
+}
+
+/// What a tab is narrowed by and in which order. Names, formats,
+/// statuses and sources are kept in one order, so the same choice is the
+/// same list whatever order it was made in.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Filters {
     /// The order. [`DiscoverSort::Relevance`] only goes with a search.
     pub sort: DiscoverSort,
     /// Title text, trimmed; `None` for no search.
     pub search: Option<String>,
-    /// Genre names.
+    /// Genre names picked in.
     pub genres: Vec<String>,
-    /// Tag names.
+    /// Tag names picked in.
     pub tags: Vec<String>,
+    /// Genre names picked out.
+    pub genres_out: Vec<String>,
+    /// Tag names picked out.
+    pub tags_out: Vec<String>,
     /// The year the works started, or the year of [`Self::season`].
     pub year: Option<u16>,
     /// The season (anime). Without a year, the most recent of that name
     /// that has started: see [`season_year`].
     pub season: Option<Season>,
-    /// The format; one of the tab's.
-    pub format: Option<MediaFormat>,
-    /// Where the works are in their release.
-    pub status: Option<ReleaseStatus>,
+    /// The formats, any of; each one of the tab's, in [`FORMATS`] order.
+    pub formats: Vec<MediaFormat>,
+    /// Where the works are in their release, any of, in [`STATUSES`]
+    /// order.
+    pub statuses: Vec<ReleaseStatus>,
+    /// The advanced panel's filters.
+    pub advanced: Advanced,
+    /// Only the works of this studio.
+    pub studio: Option<StudioPick>,
 }
 
 impl Filters {
@@ -165,10 +265,14 @@ impl Filters {
         self.search.is_some()
             || !self.genres.is_empty()
             || !self.tags.is_empty()
+            || !self.genres_out.is_empty()
+            || !self.tags_out.is_empty()
             || self.year.is_some()
             || self.season.is_some()
-            || self.format.is_some()
-            || self.status.is_some()
+            || !self.formats.is_empty()
+            || !self.statuses.is_empty()
+            || self.advanced != Advanced::default()
+            || self.studio.is_some()
     }
 
     /// Sets the search text: trimmed, at most [`MAX_SEARCH_CHARS`], and
@@ -185,28 +289,149 @@ impl Filters {
         }
     }
 
-    /// Picks or unpicks the genre `name`.
+    /// Picks the genre `name` in, or takes it out of the pick in.
     pub fn toggle_genre(&mut self, name: &str) {
+        remove(&mut self.genres_out, name);
         toggle(&mut self.genres, name);
     }
 
-    /// Picks or unpicks the tag `name`.
+    /// Picks the tag `name` in, or takes it out of the pick in.
     pub fn toggle_tag(&mut self, name: &str) {
+        remove(&mut self.tags_out, name);
         toggle(&mut self.tags, name);
     }
 
-    /// Keeps only the genres and tags `keep` allows; returns whether any
-    /// was dropped.
-    pub fn retain_names(
-        &mut self,
-        keep_genre: impl Fn(&str) -> bool,
-        keep_tag: impl Fn(&str) -> bool,
-    ) -> bool {
-        let before = (self.genres.len(), self.tags.len());
-        self.genres.retain(|g| keep_genre(g));
-        self.tags.retain(|t| keep_tag(t));
-        before != (self.genres.len(), self.tags.len())
+    /// Whether the genre `name` is picked, and how.
+    #[must_use]
+    pub fn genre_pick(&self, name: &str) -> Option<Pick> {
+        pick_of(&self.genres, &self.genres_out, name)
     }
+
+    /// Whether the tag `name` is picked, and how.
+    #[must_use]
+    pub fn tag_pick(&self, name: &str) -> Option<Pick> {
+        pick_of(&self.tags, &self.tags_out, name)
+    }
+
+    /// Moves the genre `name` on: none, in, out, none.
+    pub fn cycle_genre(&mut self, name: &str) {
+        cycle(&mut self.genres, &mut self.genres_out, name);
+    }
+
+    /// Moves the tag `name` on: none, in, out, none.
+    pub fn cycle_tag(&mut self, name: &str) {
+        cycle(&mut self.tags, &mut self.tags_out, name);
+    }
+
+    /// Drops every genre and tag, in and out.
+    pub fn clear_names(&mut self) {
+        self.genres.clear();
+        self.tags.clear();
+        self.genres_out.clear();
+        self.tags_out.clear();
+    }
+
+    /// Picks or unpicks the format `f`.
+    pub fn toggle_format(&mut self, f: MediaFormat) {
+        toggle_in(&mut self.formats, f, &FORMATS);
+    }
+
+    /// Picks or unpicks the release status `s`.
+    pub fn toggle_status(&mut self, s: ReleaseStatus) {
+        toggle_in(&mut self.statuses, s, &STATUSES);
+    }
+
+    /// Puts back every filter of the advanced panel.
+    pub fn reset_advanced(&mut self) {
+        self.advanced = Advanced::default();
+    }
+}
+
+/// The formats, in the order they are kept and offered.
+pub const FORMATS: [MediaFormat; 10] = [
+    MediaFormat::Tv,
+    MediaFormat::TvShort,
+    MediaFormat::Movie,
+    MediaFormat::Special,
+    MediaFormat::Ova,
+    MediaFormat::Ona,
+    MediaFormat::Music,
+    MediaFormat::Manga,
+    MediaFormat::Novel,
+    MediaFormat::OneShot,
+];
+
+/// The release statuses, in the order they are kept and offered.
+pub const STATUSES: [ReleaseStatus; 5] = [
+    ReleaseStatus::Releasing,
+    ReleaseStatus::Finished,
+    ReleaseStatus::NotYetReleased,
+    ReleaseStatus::Hiatus,
+    ReleaseStatus::Cancelled,
+];
+
+/// The source materials, in the order they are kept and offered.
+pub const SOURCES: [SourceMaterial; 15] = [
+    SourceMaterial::Original,
+    SourceMaterial::Manga,
+    SourceMaterial::LightNovel,
+    SourceMaterial::WebNovel,
+    SourceMaterial::Novel,
+    SourceMaterial::VisualNovel,
+    SourceMaterial::VideoGame,
+    SourceMaterial::Game,
+    SourceMaterial::Anime,
+    SourceMaterial::Comic,
+    SourceMaterial::Doujinshi,
+    SourceMaterial::PictureBook,
+    SourceMaterial::MultimediaProject,
+    SourceMaterial::LiveAction,
+    SourceMaterial::Other,
+];
+
+/// The countries offered, in the panel's order.
+pub const COUNTRIES: [Country; 4] = [
+    Country::Japan,
+    Country::SouthKorea,
+    Country::China,
+    Country::Taiwan,
+];
+
+/// Adds `v` to `list`, kept in `order`'s order, or takes it out.
+fn toggle_in<T: Copy + PartialEq>(list: &mut Vec<T>, v: T, order: &[T]) {
+    if let Some(at) = list.iter().position(|x| *x == v) {
+        list.remove(at);
+        return;
+    }
+    list.push(v);
+    let rank = |x: &T| order.iter().position(|o| o == x).unwrap_or(usize::MAX);
+    list.sort_by_key(rank);
+}
+
+fn pick_of(picked_in: &[String], out: &[String], name: &str) -> Option<Pick> {
+    if picked_in.iter().any(|n| n == name) {
+        Some(Pick::In)
+    } else if out.iter().any(|n| n == name) {
+        Some(Pick::Out)
+    } else {
+        None
+    }
+}
+
+/// None, in, out, none, keeping both lists sorted.
+fn cycle(picked_in: &mut Vec<String>, out: &mut Vec<String>, name: &str) {
+    match pick_of(picked_in, out, name) {
+        None => toggle(picked_in, name),
+        Some(Pick::In) => {
+            remove(picked_in, name);
+            toggle(out, name);
+        }
+        Some(Pick::Out) => remove(out, name),
+    }
+}
+
+fn remove(names: &mut Vec<String>, name: &str) {
+    names.retain(|n| n != name);
 }
 
 /// Adds `name` to the sorted `names`, or takes it out.
@@ -239,12 +464,12 @@ pub struct FeedKey {
 }
 
 /// The year a season picked without one stands for, in `seasons`: the
-/// most recent time that season started, the current one included. A
-/// winter's year is the year of its January, and it starts the December
-/// before. In December 2026 (Winter 2027), "Winter" is Winter 2027 and
-/// "Spring", "Summer" and "Fall" are those of 2026; in July 2026 (Summer
-/// 2026), "Fall" is Fall 2025. Never a season still to come, so a list
-/// opened with a season and no year is never one of works not out yet.
+/// most recent time that season started, the current one included.
+/// Seasons are calendar quarters of their own year. In December 2026
+/// (Fall 2026), every season is that of 2026; in February 2027 (Winter
+/// 2027), "Winter" is Winter 2027 and the others are those of 2026. Never
+/// a season still to come, so a list opened with a season and no year is
+/// never one of works not out yet.
 #[must_use]
 pub fn season_year(season: Season, seasons: Seasons) -> Option<u16> {
     let order = |s: Season| match s {
@@ -282,24 +507,83 @@ pub struct Vocabulary {
     tags: Option<HashSet<String>>,
 }
 
+/// Whether a genre or tag picked is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameState {
+    /// It is sent.
+    Sent,
+    /// The tracker's list of names is not read yet: the list waits for
+    /// it rather than show works the name would leave out.
+    Waiting,
+    /// The tracker's list says it may not be sent under the policy (an
+    /// adult genre or tag while adult works are left out), or does not
+    /// have it: it stays picked, shown as not applied.
+    Refused,
+}
+
 impl Vocabulary {
     /// Whether the genre `name` may be sent under `adult`.
     #[must_use]
     pub fn genre_allowed(&self, name: &str, adult: AdultContent) -> bool {
-        adult == AdultContent::Include || self.genres.as_ref().is_some_and(|g| g.contains(name))
+        self.genre_state(name, adult) == NameState::Sent
     }
 
     /// Whether the tag `name` may be sent under `adult`.
     #[must_use]
     pub fn tag_allowed(&self, name: &str, adult: AdultContent) -> bool {
-        adult == AdultContent::Include || self.tags.as_ref().is_some_and(|t| t.contains(name))
+        self.tag_state(name, adult) == NameState::Sent
+    }
+
+    /// What becomes of the genre `name` under `adult`.
+    #[must_use]
+    pub fn genre_state(&self, name: &str, adult: AdultContent) -> NameState {
+        state_in(self.genres.as_ref(), name, adult)
+    }
+
+    /// What becomes of the tag `name` under `adult`.
+    #[must_use]
+    pub fn tag_state(&self, name: &str, adult: AdultContent) -> NameState {
+        state_in(self.tags.as_ref(), name, adult)
+    }
+
+    /// Whether any name `f` picks, in or out, waits for its list.
+    #[must_use]
+    pub fn waits(&self, f: &Filters, adult: AdultContent) -> bool {
+        f.genres
+            .iter()
+            .chain(&f.genres_out)
+            .any(|g| self.genre_state(g, adult) == NameState::Waiting)
+            || f.tags
+                .iter()
+                .chain(&f.tags_out)
+                .any(|t| self.tag_state(t, adult) == NameState::Waiting)
     }
 }
 
+fn state_in(names: Option<&HashSet<String>>, name: &str, adult: AdultContent) -> NameState {
+    match (adult, names) {
+        (AdultContent::Include, _) => NameState::Sent,
+        (_, None) => NameState::Waiting,
+        (_, Some(n)) if n.contains(name) => NameState::Sent,
+        _ => NameState::Refused,
+    }
+}
+
+/// The names of `names` `ok` lets through, at most [`MAX_NAMES`].
+fn sent_names(names: &[String], ok: impl Fn(&str) -> bool) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| ok(n))
+        .take(MAX_NAMES)
+        .cloned()
+        .collect()
+}
+
 /// The list `filters` show on `tab`, as it is sent: a format of the
-/// other kind, a season for manga and the genres and tags `vocabulary`
-/// does not allow under `adult` are left out; relevance without a search
-/// is trending, and a title order is `title`'s.
+/// other kind, a season for manga, the ranges of the other kind, the
+/// list filter while `signed_in` is false and the genres and tags
+/// `vocabulary` does not allow under `adult` are left out; relevance
+/// without a search is trending, and a title order is `title`'s.
 #[must_use]
 pub fn sent_key(
     tab: MediaKind,
@@ -307,6 +591,7 @@ pub fn sent_key(
     vocabulary: &Vocabulary,
     adult: AdultContent,
     title: TitleOrder,
+    signed_in: bool,
 ) -> FeedKey {
     let f = filters;
     let kind = convert::tab_kind(tab);
@@ -315,32 +600,52 @@ pub fn sent_key(
         (DiscoverSort::Title(_), _) => DiscoverSort::Title(title),
         (sort, _) => sort,
     };
-    let names = |names: &[String], ok: &dyn Fn(&str) -> bool| -> Vec<String> {
-        names
-            .iter()
-            .filter(|n| ok(n))
-            .take(MAX_NAMES)
-            .cloned()
-            .collect()
+    let genre = |g: &str| vocabulary.genre_allowed(g, adult);
+    let tag = |t: &str| vocabulary.tag_allowed(t, adult);
+    let a = &f.advanced;
+    let anime = tab == MediaKind::Anime;
+    let open = CountRange::default();
+    let tags = sent_names(&f.tags, tag);
+    let advanced = Advanced {
+        country: a.country,
+        sources: a.sources.clone(),
+        years: a.years,
+        episodes: if anime { a.episodes } else { open },
+        duration: if anime { a.duration } else { open },
+        chapters: if anime { open } else { a.chapters },
+        volumes: if anime { open } else { a.volumes },
+        // The rank only narrows the tags picked in.
+        min_tag_rank: a.min_tag_rank.filter(|_| !tags.is_empty()),
+        presence: if signed_in { a.presence } else { Presence::Any },
     };
     FeedKey {
         tab,
         filters: Filters {
             sort,
             search: f.search.clone(),
-            genres: names(&f.genres, &|g| vocabulary.genre_allowed(g, adult)),
-            tags: names(&f.tags, &|t| vocabulary.tag_allowed(t, adult)),
+            genres: sent_names(&f.genres, genre),
+            tags,
+            genres_out: sent_names(&f.genres_out, genre),
+            tags_out: sent_names(&f.tags_out, tag),
             year: f.year,
-            season: f.season.filter(|_| tab == MediaKind::Anime),
-            format: f.format.filter(|x| x.kind() == kind),
-            status: f.status,
+            season: f.season.filter(|_| anime),
+            formats: f
+                .formats
+                .iter()
+                .copied()
+                .filter(|x| x.kind() == kind)
+                .collect(),
+            statuses: f.statuses.clone(),
+            advanced,
+            studio: f.studio.clone(),
         },
     }
 }
 
 /// What a list asks the tracker for, in `seasons` and under `adult`. A
 /// format of the other kind, a season for manga and any genre or tag
-/// `vocabulary` does not allow are left out.
+/// `vocabulary` does not allow are left out. A list of a studio's works
+/// needs [`query_with`].
 #[must_use]
 pub fn query_for(
     key: &FeedKey,
@@ -348,36 +653,58 @@ pub fn query_for(
     vocabulary: &Vocabulary,
     adult: AdultContent,
 ) -> (DiscoverList, DiscoverFilters) {
+    query_with(key, seasons, vocabulary, adult, None)
+}
+
+/// [`query_for`], narrowed to `ids` when the list is a studio's: the
+/// works collected of it so far (none yet is no works).
+#[must_use]
+pub fn query_with(
+    key: &FeedKey,
+    seasons: Seasons,
+    vocabulary: &Vocabulary,
+    adult: AdultContent,
+    ids: Option<&[RemoteId]>,
+) -> (DiscoverList, DiscoverFilters) {
     let f = &key.filters;
     let kind = convert::tab_kind(key.tab);
     let anime = key.tab == MediaKind::Anime;
-    let season = f.season.filter(|_| anime);
-    let year = sent_year(key.tab, f, Some(seasons));
     let sort = match (f.sort, &f.search) {
         (DiscoverSort::Relevance, None) => DiscoverSort::Trending,
         (sort, _) => sort,
     };
+    let genre = |g: &str| vocabulary.genre_allowed(g, adult);
+    let tag = |t: &str| vocabulary.tag_allowed(t, adult);
+    let tags = sent_names(&f.tags, tag);
+    let a = &f.advanced;
+    let open = CountRange::default();
     let filters = DiscoverFilters {
         sort: Some(sort),
         search: f.search.clone(),
-        format: f.format.filter(|x| x.kind() == kind),
-        status: f.status,
-        genres: f
-            .genres
+        formats: f
+            .formats
             .iter()
-            .filter(|g| vocabulary.genre_allowed(g, adult))
-            .take(MAX_NAMES)
-            .cloned()
+            .copied()
+            .filter(|x| x.kind() == kind)
             .collect(),
-        tags: f
-            .tags
-            .iter()
-            .filter(|t| vocabulary.tag_allowed(t, adult))
-            .take(MAX_NAMES)
-            .cloned()
-            .collect(),
-        year,
-        season,
+        statuses: f.statuses.clone(),
+        genres: sent_names(&f.genres, genre),
+        genres_excluded: sent_names(&f.genres_out, genre),
+        tags_excluded: sent_names(&f.tags_out, tag),
+        min_tag_rank: a.min_tag_rank.filter(|_| !tags.is_empty()),
+        tags,
+        year: sent_year(key.tab, f, Some(seasons)),
+        season: f.season.filter(|_| anime),
+        country: a.country,
+        sources: a.sources.clone(),
+        years: a.years,
+        episodes: if anime { a.episodes } else { open },
+        duration: if anime { a.duration } else { open },
+        chapters: if anime { open } else { a.chapters },
+        volumes: if anime { open } else { a.volumes },
+        on_list: a.presence.on_list(),
+        ids: f.studio.as_ref().map(|_| ids.unwrap_or_default().to_vec()),
+        ..DiscoverFilters::default()
     };
     (DiscoverList::Browse, filters)
 }
@@ -527,6 +854,15 @@ pub struct Feed {
     /// often it comes back.
     hidden: HashSet<RemoteId>,
     used: u64,
+    /// For a studio's list, the studio's works (by their place in
+    /// [`StudioWorks::ids`]) the pages being read are narrowed to. The
+    /// works come in while the list is read: once these run out, the
+    /// list goes on with the ones that came since, after the cards it
+    /// shows, rather than reading again from the top.
+    studio_span: Option<Range<usize>>,
+    /// A studio's list read to the end of the works collected so far,
+    /// waiting for more of them.
+    awaiting_studio: bool,
 }
 
 impl Feed {
@@ -539,6 +875,8 @@ impl Feed {
             failure: None,
             hidden: HashSet::new(),
             used,
+            studio_span: None,
+            awaiting_studio: false,
         }
     }
 
@@ -569,10 +907,23 @@ impl Feed {
         self.pending.is_some()
     }
 
-    /// Whether another page may be read.
+    /// Whether another page may be read, or more of a studio's works
+    /// are on their way.
     #[must_use]
     pub fn has_more(&self) -> bool {
-        self.next.is_some()
+        self.next.is_some() || self.awaiting_studio
+    }
+
+    /// Whether a studio's list has cards and the first page of the works
+    /// that came since to read: read it at once, as the list was read to
+    /// its end.
+    #[must_use]
+    pub fn goes_on(&self) -> bool {
+        self.studio_span.as_ref().is_some_and(|s| s.start > 0)
+            && !self.items.is_empty()
+            && self.pending.is_none()
+            && self.failure.is_none()
+            && self.next.is_some_and(|p| p.page == 1)
     }
 
     /// Why the last read failed, until the next one starts.
@@ -596,6 +947,7 @@ impl Feed {
         match (self.failure, self.pending, self.next) {
             (Some(f), None, _) => FeedState::Failed(f),
             (_, Some(_), _) | (None, None, Some(_)) => FeedState::Loading,
+            (None, None, None) if self.awaiting_studio => FeedState::Loading,
             (None, None, None) => FeedState::Empty,
         }
     }
@@ -619,6 +971,120 @@ pub struct Request {
     pub page: PageRequest,
 }
 
+/// Works asked for per page of a studio's list: the most the tracker
+/// gives (measured).
+pub const STUDIO_PER_PAGE: u8 = 25;
+
+/// Most works of one studio a list is narrowed to: the most popular
+/// ones, as the tracker sends them first.
+pub const MAX_STUDIO_WORKS: usize = 2_000;
+
+/// Most pages read of one studio's list, even if pages come back short
+/// or repeat themselves.
+pub const MAX_STUDIO_PAGES: u32 = 120;
+
+/// Works of a studio collected before its list is first read: a small
+/// studio is whole by then, and a large one shows its best known works
+/// while the rest come in.
+pub const STUDIO_FIRST_READ: usize = 100;
+
+/// How long to wait to read on after the tracker asked to, when it did
+/// not say; and the least wait, whatever it said.
+pub const STUDIO_RESUME: Duration = Duration::from_secs(30);
+const STUDIO_RESUME_MIN: Duration = Duration::from_secs(1);
+
+/// The works of one studio, collected page by page: each once, in the
+/// tracker's order, at most [`MAX_STUDIO_WORKS`].
+#[derive(Clone, Debug)]
+pub struct StudioWorks {
+    ids: Vec<RemoteId>,
+    seen: HashSet<RemoteId>,
+    /// The page to read next; `None` once complete.
+    next: Option<PageRequest>,
+    pending: Option<u64>,
+    failure: Option<Failure>,
+    /// After a failure the tracker set a wait for: when to go on by
+    /// itself.
+    resume_in: Option<Duration>,
+}
+
+impl Default for StudioWorks {
+    /// Nothing collected, the first page to read.
+    fn default() -> Self {
+        Self {
+            ids: Vec::new(),
+            seen: HashSet::new(),
+            next: Some(PageRequest::first(STUDIO_PER_PAGE)),
+            pending: None,
+            failure: None,
+            resume_in: None,
+        }
+    }
+}
+
+impl StudioWorks {
+    /// The works so far.
+    #[must_use]
+    pub fn ids(&self) -> &[RemoteId] {
+        &self.ids
+    }
+
+    /// Whether every page was read, or the caps were reached.
+    #[must_use]
+    pub fn complete(&self) -> bool {
+        self.next.is_none()
+    }
+
+    /// Why the last page failed, until it is read again.
+    #[must_use]
+    pub fn failure(&self) -> Option<Failure> {
+        self.failure
+    }
+
+    /// After a rate limit, how long to wait before reading on: see
+    /// [`Discover::resume_studio`]. `None` for any other failure, which
+    /// waits for a retry.
+    #[must_use]
+    pub fn resume_in(&self) -> Option<Duration> {
+        self.resume_in.filter(|_| self.failure.is_some())
+    }
+
+    /// Whether a list may be read from what is collected: all of it, or
+    /// [`STUDIO_FIRST_READ`] works to start with.
+    #[must_use]
+    pub fn readable(&self) -> bool {
+        self.complete() || self.ids.len() >= STUDIO_FIRST_READ
+    }
+
+    /// Takes one page; returns whether it added anything or ended the
+    /// list.
+    fn take(&mut self, page: &ResultPage<RemoteId>, asked: PageRequest) -> bool {
+        let before = self.ids.len();
+        for id in &page.items {
+            if self.ids.len() < MAX_STUDIO_WORKS && self.seen.insert(*id) {
+                self.ids.push(*id);
+            }
+        }
+        self.next = Some(asked)
+            .filter(|p| page.has_next && p.page < MAX_STUDIO_PAGES)
+            .filter(|_| self.ids.len() < MAX_STUDIO_WORKS)
+            .map(PageRequest::next);
+        self.ids.len() != before || self.next.is_none()
+    }
+}
+
+/// A page of a studio's works to read: hand it to the catalogue and
+/// give the answer to [`Discover::finish_studio`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StudioRequest {
+    /// Whose works.
+    pub studio: StudioId,
+    /// The generation the answer must carry back.
+    pub generation: u64,
+    /// Which page.
+    pub page: PageRequest,
+}
+
 /// What a read returned: the page, and the tag it was read under.
 pub type Answer = (Result<ResultPage<MediaCard>, Error>, ReadTag);
 
@@ -632,6 +1098,11 @@ pub struct Discover {
     seasons: Option<Seasons>,
     vocabulary: Vocabulary,
     title: TitleOrder,
+    /// Whether the session is signed in: the list filter is sent only
+    /// then.
+    signed_in: bool,
+    /// The works of each studio picked, kept for the session.
+    studios: HashMap<StudioId, StudioWorks>,
 }
 
 impl Discover {
@@ -646,6 +1117,123 @@ impl Discover {
             seasons,
             vocabulary: Vocabulary::default(),
             title: TitleOrder::default(),
+            signed_in: tag.viewer.is_some(),
+            studios: HashMap::new(),
+        }
+    }
+
+    /// Whether the list `filters` show waits for the genres or tags to be
+    /// read before it may be sent: see [`NameState::Waiting`].
+    #[must_use]
+    pub fn waits_for_names(&self, filters: &Filters) -> bool {
+        self.vocabulary.waits(filters, self.tag.adult)
+    }
+
+    /// The works of `studio` collected so far, if any were asked for.
+    #[must_use]
+    pub fn studio(&self, studio: StudioId) -> Option<&StudioWorks> {
+        self.studios.get(&studio)
+    }
+
+    /// The next page of `studio`'s works to read, unless one is being
+    /// read, the last failed (see [`Discover::retry`]) or all are in.
+    pub fn studio_request(&mut self, studio: StudioId) -> Option<StudioRequest> {
+        let works = self.studios.entry(studio).or_default();
+        if works.pending.is_some() || works.failure.is_some() {
+            return None;
+        }
+        let page = works.next?;
+        self.generation += 1;
+        works.pending = Some(self.generation);
+        Some(StudioRequest {
+            studio,
+            generation: self.generation,
+            page,
+        })
+    }
+
+    /// Takes a page of a studio's works. Its lists are read once enough
+    /// are in ([`StudioWorks::readable`]); once all are, the lists read
+    /// with fewer are dropped, so the one shown is read again with all
+    /// of them. Returns false, changing nothing, for an answer nobody
+    /// waits for.
+    pub fn finish_studio(
+        &mut self,
+        studio: StudioId,
+        generation: u64,
+        answer: Result<ResultPage<RemoteId>, Error>,
+    ) -> bool {
+        let Some(works) = self.studios.get_mut(&studio) else {
+            return false;
+        };
+        if works.pending != Some(generation) {
+            return false;
+        }
+        works.pending = None;
+        let asked = works.next;
+        match answer {
+            Err(e) => {
+                tracing::info!("cannot read a studio's works: {e}");
+                works.failure = Some(Failure::of(&e));
+                works.resume_in = match e {
+                    Error::RateLimited { retry_in } => {
+                        Some(retry_in.unwrap_or(STUDIO_RESUME).max(STUDIO_RESUME_MIN))
+                    }
+                    _ => None,
+                };
+            }
+            Ok(page) => {
+                let Some(asked) = asked else { return true };
+                works.take(&page, asked);
+            }
+        }
+        self.go_on(studio);
+        true
+    }
+
+    /// Lets the collection of `studio`'s works that failed go on: the
+    /// next [`Discover::studio_request`] reads the page that failed.
+    /// Returns whether it had failed.
+    pub fn resume_studio(&mut self, studio: StudioId) -> bool {
+        let Some(w) = self.studios.get_mut(&studio) else {
+            return false;
+        };
+        w.resume_in = None;
+        let failed = w.failure.take().is_some();
+        if failed {
+            for (k, f) in &mut self.feeds {
+                if k.filters.studio.as_ref().is_some_and(|s| s.id == studio) {
+                    f.failure = None;
+                }
+            }
+        }
+        failed
+    }
+
+    /// Moves `studio`'s lists read to the end of its works collected so
+    /// far on to the ones that came since; marks those with none yet as
+    /// waiting for more.
+    fn go_on(&mut self, studio: StudioId) {
+        let Some(w) = self.studios.get(&studio) else {
+            return;
+        };
+        let (have, complete) = (w.ids.len(), w.complete());
+        for (k, f) in &mut self.feeds {
+            if k.filters.studio.as_ref().is_none_or(|s| s.id != studio) {
+                continue;
+            }
+            let Some(span) = f.studio_span.clone() else {
+                continue;
+            };
+            if f.next.is_some() || f.pending.is_some() {
+                f.awaiting_studio = false;
+            } else if span.end < have && f.items.len() < MAX_ITEMS {
+                f.studio_span = Some(span.end..have);
+                f.next = Some(PageRequest::first(PER_PAGE));
+                f.awaiting_studio = false;
+            } else {
+                f.awaiting_studio = !complete;
+            }
         }
     }
 
@@ -653,7 +1241,14 @@ impl Discover {
     /// it is cached under. See [`sent_key`].
     #[must_use]
     pub fn key(&self, tab: MediaKind, filters: &Filters) -> FeedKey {
-        sent_key(tab, filters, &self.vocabulary, self.tag.adult, self.title)
+        sent_key(
+            tab,
+            filters,
+            &self.vocabulary,
+            self.tag.adult,
+            self.title,
+            self.signed_in,
+        )
     }
 
     /// Which title an A to Z order follows: the one the cards show.
@@ -735,6 +1330,7 @@ impl Discover {
             return false;
         }
         self.tag = tag;
+        self.signed_in = tag.viewer.is_some();
         self.seasons = seasons;
         self.feeds.clear();
         true
@@ -862,6 +1458,13 @@ impl Discover {
 
     /// Reads again the page that failed.
     pub fn retry(&mut self, key: &FeedKey) -> Option<Request> {
+        // A studio whose works failed reads them again first
+        // ([`Discover::studio_request`]); the list follows.
+        if let Some(s) = &key.filters.studio
+            && self.resume_studio(s.id)
+        {
+            return None;
+        }
         let feed = self.feeds.get_mut(key)?;
         if feed.pending.is_some() || !feed.failure.is_some_and(Failure::retryable) {
             return None;
@@ -872,15 +1475,39 @@ impl Discover {
 
     fn request(&mut self, key: &FeedKey) -> Option<Request> {
         let adult = self.tag.adult;
+        // A studio's list waits for its works: enough to start with, or
+        // a failure to show.
+        let works = match &key.filters.studio {
+            Some(s) => match self.studios.get(&s.id) {
+                Some(w) if w.readable() => Some(w.ids.as_slice()),
+                Some(w) => {
+                    let failure = w.failure.filter(|_| w.pending.is_none());
+                    if let Some(feed) = self.feeds.get_mut(key) {
+                        feed.failure = failure;
+                    }
+                    return None;
+                }
+                None => return None,
+            },
+            None => None,
+        };
+        let feed = self.feeds.get(key)?;
+        let page = feed.next?;
+        // Every page goes with the works its span stands for, so the
+        // pages follow on while more of the studio's come in.
+        let span = works.map(|ids| feed.studio_span.clone().unwrap_or(0..ids.len()));
+        let narrowed = works
+            .zip(span.clone())
+            .map(|(ids, span)| &ids[span.start.min(ids.len())..span.end.min(ids.len())]);
         let query = self
             .seasons
-            .map(|s| query_for(key, s, &self.vocabulary, adult));
+            .map(|s| query_with(key, s, &self.vocabulary, adult, narrowed));
         let feed = self.feeds.get_mut(key)?;
-        let page = feed.next?;
         let Some((list, filters)) = query else {
             feed.failure = Some(Failure::Other);
             return None;
         };
+        feed.studio_span = span;
         self.generation += 1;
         feed.pending = Some(self.generation);
         Some(Request {
@@ -933,6 +1560,10 @@ impl Discover {
                     .map(PageRequest::next);
             }
         }
+        if let Some(s) = &key.filters.studio {
+            let id = s.id;
+            self.go_on(id);
+        }
         true
     }
 
@@ -976,21 +1607,50 @@ mod tests {
     }
 
     #[test]
-    fn december_counts_as_the_next_winter() {
+    fn seasons_are_calendar_quarters() {
+        // 2026-12-18: Fall 2026, followed by Winter 2027.
         assert_eq!(
             now(),
             Seasons {
-                current: sy(Season::Winter, 2027),
-                next: sy(Season::Spring, 2027),
-            }
-        );
-        // 2026-11-30T23:59:59Z is still Fall 2026, followed by Winter 2027.
-        assert_eq!(
-            seasons_at(at(1_796_083_199)),
-            Some(Seasons {
                 current: sy(Season::Fall, 2026),
                 next: sy(Season::Winter, 2027),
-            })
+            }
+        );
+        let current = |secs: u64| seasons_at(at(secs)).map(|s| s.current);
+        // Each boundary: the last second of a quarter and the next one.
+        let boundaries = [
+            // 2026-03-31T23:59:59Z / 2026-04-01T00:00:00Z.
+            (
+                1_775_001_599,
+                sy(Season::Winter, 2026),
+                sy(Season::Spring, 2026),
+            ),
+            // 2026-06-30T23:59:59Z / 2026-07-01T00:00:00Z.
+            (
+                1_782_863_999,
+                sy(Season::Spring, 2026),
+                sy(Season::Summer, 2026),
+            ),
+            // 2026-09-30T23:59:59Z / 2026-10-01T00:00:00Z.
+            (
+                1_790_812_799,
+                sy(Season::Summer, 2026),
+                sy(Season::Fall, 2026),
+            ),
+            // 2026-12-31T23:59:59Z / 2027-01-01T00:00:00Z.
+            (
+                1_798_761_599,
+                sy(Season::Fall, 2026),
+                sy(Season::Winter, 2027),
+            ),
+        ];
+        for (last, before, after) in boundaries {
+            assert_eq!(current(last), Some(before), "{last}");
+            assert_eq!(current(last + 1), Some(after), "{last} + 1");
+        }
+        assert_eq!(
+            seasons_at(at(1_798_761_600)).map(|s| s.next),
+            Some(sy(Season::Spring, 2027))
         );
         assert_eq!(
             next_season(sy(Season::Summer, 2027)),
@@ -1047,23 +1707,25 @@ mod tests {
             }
         );
         // A season without a year: the most recent of that name that has
-        // started. In December 2026 that is Winter 2027, Fall 2026.
+        // started. In December 2026 that is Winter 2026, Fall 2026.
         let mut winter = key(MediaKind::Anime, DiscoverSort::Popularity);
         winter.filters.season = Some(Season::Winter);
         assert_eq!(
             (query(&winter).1.season, query(&winter).1.year),
-            (Some(Season::Winter), Some(2027))
+            (Some(Season::Winter), Some(2026)),
+            "never a winter to come"
         );
         winter.filters.season = Some(Season::Fall);
-        assert_eq!(query(&winter).1.year, Some(2026), "never a fall to come");
+        assert_eq!(query(&winter).1.year, Some(2026), "the current fall");
         winter.filters.year = Some(2019);
         assert_eq!(query(&winter).1.year, Some(2019), "a year picked wins");
         // Manga has no seasons, and a format of the other kind goes.
         let mut m = key(MediaKind::Manga, DiscoverSort::Score);
         m.filters.season = Some(Season::Spring);
-        m.filters.format = Some(MediaFormat::Tv);
+        m.filters.formats = vec![MediaFormat::Tv];
         let (_, manga) = query(&m);
-        assert_eq!((manga.season, manga.year, manga.format), (None, None, None));
+        assert_eq!((manga.season, manga.year), (None, None));
+        assert_eq!(manga.formats, []);
         // Relevance needs a search.
         let mut r = key(MediaKind::Anime, DiscoverSort::Relevance);
         assert_eq!(query(&r).1.sort, Some(DiscoverSort::Trending));
@@ -1076,24 +1738,25 @@ mod tests {
         use Season::{Fall, Spring, Summer, Winter};
         let year = |secs: u64, s: Season| season_year(s, seasons_at(at(secs)).unwrap());
         let all = |secs: u64| [Winter, Spring, Summer, Fall].map(|s| year(secs, s));
-        // 2026-12-18: Winter 2027 has started, the rest are 2026's.
+        // 2026-12-18, Fall 2026: every season is 2026's.
         let dec = all(DEC_2026);
-        assert_eq!(dec, [Some(2027), Some(2026), Some(2026), Some(2026)]);
-        // 2026-12-01T00:00:00Z, the first moment of Winter 2027.
-        assert_eq!(all(1_796_083_200), dec);
-        // 2026-11-30T23:59:59Z, still Fall 2026: Winter 2027 is to come.
-        let nov = all(1_796_083_199);
-        assert_eq!(nov, [Some(2026), Some(2026), Some(2026), Some(2026)]);
-        // 2027-01-01T00:00:00Z: still Winter 2027.
-        assert_eq!(all(1_798_761_600), dec);
+        assert_eq!(dec, [Some(2026), Some(2026), Some(2026), Some(2026)]);
+        // 2026-12-31T23:59:59Z: still Fall 2026, Winter 2027 is to come.
+        assert_eq!(all(1_798_761_599), dec);
+        // 2027-01-01T00:00:00Z, the first moment of Winter 2027.
+        let jan = all(1_798_761_600);
+        assert_eq!(jan, [Some(2027), Some(2026), Some(2026), Some(2026)]);
+        // 2027-02-10T00:00:00Z, Winter 2027: Fall is last year's.
+        assert_eq!(year(1_802_217_600, Fall), Some(2026));
+        assert_eq!(year(1_802_217_600, Winter), Some(2027));
         // 2026-07-15T12:00:00Z, Summer 2026: Fall is last year's.
         let jul = all(1_784_116_800);
         assert_eq!(jul, [Some(2026), Some(2026), Some(2026), Some(2025)]);
-        // 2026-02-28T23:59:59Z, Winter 2026, then Spring 2026 a second on.
-        let feb = all(1_772_323_199);
-        assert_eq!(feb, [Some(2026), Some(2025), Some(2025), Some(2025)]);
-        let mar = all(1_772_323_200);
-        assert_eq!(mar, [Some(2026), Some(2026), Some(2025), Some(2025)]);
+        // 2026-03-31T23:59:59Z, Winter 2026, then Spring 2026 a second on.
+        let mar = all(1_775_001_599);
+        assert_eq!(mar, [Some(2026), Some(2025), Some(2025), Some(2025)]);
+        let apr = all(1_775_001_600);
+        assert_eq!(apr, [Some(2026), Some(2026), Some(2025), Some(2025)]);
         // None before the first year.
         let first = Seasons {
             current: sy(Winter, 0),
@@ -1162,11 +1825,6 @@ mod tests {
             f.toggle_tag(&format!("T{n:02}"));
         }
         assert_eq!(f.tags.len(), MAX_NAMES, "capped");
-        assert!(f.retain_names(|g| g == "Drama", |_| false));
-        assert_eq!(
-            (f.genres.as_slice(), f.tags.len()),
-            (&["Drama".to_owned()][..], 0)
-        );
     }
 
     #[test]
@@ -1175,7 +1833,7 @@ mod tests {
         let mut picked = Filters::default();
         picked.toggle_genre("Drama");
         picked.toggle_tag("Time Skip");
-        picked.format = Some(MediaFormat::Tv);
+        picked.formats = vec![MediaFormat::Tv];
         picked.season = Some(Season::Spring);
         // Nothing vouched for yet: the key, and so the cache and the
         // caption, carry none of the names; nor a format or season the
@@ -1406,7 +2064,8 @@ mod tests {
         d.finish(&k, r.generation, ok(page(0..2, 1, false)));
         assert!(!d.reset_if_changed(ReadTag::anonymous(), Some(now())));
         assert!(d.open(&k).is_none(), "cached");
-        let spring = seasons_at(at(DEC_2026 + 90 * 86_400));
+        // 2027-04-02, Spring 2027.
+        let spring = seasons_at(at(DEC_2026 + 105 * 86_400));
         assert!(d.reset_if_changed(ReadTag::anonymous(), spring));
         let r = d.open(&k).unwrap();
         assert_eq!(r.filters.year, Some(2027), "this spring, now it began");
@@ -1579,16 +2238,13 @@ mod tests {
 
     #[test]
     fn a_season_ends_on_the_first_day_of_the_next_one() {
-        // Winter 2027 ends on 2027-03-01T00:00:00Z.
-        assert_eq!(season_ends_at(at(DEC_2026)), Some(at(1_803_859_200)));
-        // Fall 2026 ends on 2026-12-01T00:00:00Z, where Winter 2027 starts.
-        assert_eq!(season_ends_at(at(1_796_083_199)), Some(at(1_796_083_200)));
-        assert_eq!(
-            seasons_at(at(1_796_083_200)).map(|s| s.current),
-            Some(sy(Season::Winter, 2027))
-        );
-        // Summer 2026 (July) ends on 2026-09-01T00:00:00Z.
-        assert_eq!(season_ends_at(at(1_783_000_000)), Some(at(1_788_220_800)));
+        // Fall 2026 ends on 2027-01-01T00:00:00Z, where Winter 2027 starts.
+        assert_eq!(season_ends_at(at(DEC_2026)), Some(at(1_798_761_600)));
+        assert_eq!(season_ends_at(at(1_798_761_599)), Some(at(1_798_761_600)));
+        // Winter 2027 ends on 2027-04-01T00:00:00Z.
+        assert_eq!(season_ends_at(at(1_798_761_600)), Some(at(1_806_537_600)));
+        // Summer 2026 (July) ends on 2026-10-01T00:00:00Z.
+        assert_eq!(season_ends_at(at(1_783_000_000)), Some(at(1_790_812_800)));
     }
 
     #[test]
@@ -1770,5 +2426,371 @@ mod tests {
         );
         assert!(d.finish(&k, r.generation, ok(p)));
         assert_eq!(d.feed(&k).unwrap().hidden(), 3, "each counted once");
+    }
+    #[test]
+    fn a_name_cycles_in_then_out_then_off() {
+        let mut f = Filters::default();
+        f.cycle_genre("Drama");
+        assert_eq!(f.genre_pick("Drama"), Some(Pick::In));
+        assert_eq!(
+            (f.genres.as_slice(), f.genres_out.len()),
+            (["Drama".to_owned()].as_slice(), 0)
+        );
+        f.cycle_genre("Drama");
+        assert_eq!(f.genre_pick("Drama"), Some(Pick::Out));
+        assert_eq!(
+            (f.genres.len(), f.genres_out.as_slice()),
+            (0, ["Drama".to_owned()].as_slice())
+        );
+        f.cycle_genre("Drama");
+        assert_eq!(f.genre_pick("Drama"), None);
+        assert_eq!(f, Filters::default());
+        // Tags the same way; picking a name in takes it out of the out list.
+        f.cycle_tag("Time Skip");
+        f.cycle_tag("Time Skip");
+        assert_eq!(f.tag_pick("Time Skip"), Some(Pick::Out));
+        f.toggle_tag("Time Skip");
+        assert_eq!(f.tag_pick("Time Skip"), Some(Pick::In));
+        assert_eq!(f.tags_out.len(), 0);
+        f.clear_names();
+        assert_eq!(f, Filters::default());
+    }
+
+    #[test]
+    fn names_picked_out_are_sent_as_left_out() {
+        let d = vocabulary(
+            &[("Drama", false), ("Comedy", false)],
+            &[("Time Skip", false)],
+        );
+        let mut f = Filters::default();
+        f.cycle_genre("Drama");
+        f.cycle_genre("Comedy");
+        f.cycle_genre("Comedy");
+        f.cycle_tag("Time Skip");
+        f.cycle_tag("Time Skip");
+        let k = d.key(MediaKind::Anime, &f);
+        let (_, sent) = query_for(&k, now(), &d.vocabulary, AdultContent::Exclude);
+        assert_eq!(sent.genres, ["Drama"]);
+        assert_eq!(sent.genres_excluded, ["Comedy"]);
+        assert_eq!(sent.tags_excluded, ["Time Skip"]);
+        assert_eq!(sent.tags.len(), 0);
+    }
+
+    #[test]
+    fn several_formats_and_statuses_go_as_lists() {
+        let none = Vocabulary::default();
+        let mut k = key(MediaKind::Anime, DiscoverSort::Popularity);
+        k.filters.toggle_format(MediaFormat::Movie);
+        k.filters.toggle_format(MediaFormat::Tv);
+        k.filters.toggle_status(ReleaseStatus::Finished);
+        k.filters.toggle_status(ReleaseStatus::Releasing);
+        let (_, sent) = query_for(&k, now(), &none, AdultContent::Include);
+        // In the menus' order, whatever order they were picked in.
+        assert_eq!(sent.formats, [MediaFormat::Tv, MediaFormat::Movie]);
+        assert_eq!(
+            sent.statuses,
+            [ReleaseStatus::Releasing, ReleaseStatus::Finished]
+        );
+        assert_eq!((sent.format, sent.status), (None, None));
+        // A second press takes one away.
+        k.filters.toggle_format(MediaFormat::Tv);
+        assert_eq!(k.filters.formats, [MediaFormat::Movie]);
+    }
+
+    fn every_advanced_filter() -> Advanced {
+        Advanced {
+            country: Some(Country::SouthKorea),
+            sources: vec![SourceMaterial::Manga, SourceMaterial::Original],
+            years: CountRange {
+                min: Some(2010),
+                max: Some(2020),
+            },
+            episodes: CountRange {
+                min: Some(10),
+                max: Some(26),
+            },
+            duration: CountRange {
+                min: None,
+                max: Some(30),
+            },
+            chapters: CountRange {
+                min: Some(50),
+                max: None,
+            },
+            volumes: CountRange {
+                min: Some(2),
+                max: Some(10),
+            },
+            min_tag_rank: Some(60),
+            presence: Presence::Hide,
+        }
+    }
+
+    #[test]
+    fn each_advanced_filter_is_sent_as_picked_on_its_tab() {
+        let d = Discover::new(open_tag(), Some(now()));
+        let mut f = Filters {
+            season: Some(Season::Spring),
+            advanced: every_advanced_filter(),
+            ..Filters::default()
+        };
+        f.toggle_tag("Time Skip");
+        let anime = d.key(MediaKind::Anime, &f);
+        let (_, sent) = query_for(&anime, now(), &d.vocabulary, AdultContent::Include);
+        let a = every_advanced_filter();
+        assert_eq!(sent.country, Some(Country::SouthKorea));
+        assert_eq!(sent.sources, a.sources);
+        assert_eq!(sent.years, a.years);
+        assert_eq!(sent.episodes, a.episodes);
+        assert_eq!(sent.duration, a.duration);
+        assert_eq!((sent.chapters, sent.volumes), Default::default());
+        assert_eq!(sent.min_tag_rank, Some(60));
+        assert_eq!(sent.on_list, Some(false));
+        assert_eq!(sent.season, Some(Season::Spring));
+        assert_eq!(sent.ids, None);
+        // Manga: its own counts, no season, no episodes or minutes.
+        let manga = d.key(MediaKind::Manga, &f);
+        let (_, sent) = query_for(&manga, now(), &d.vocabulary, AdultContent::Include);
+        assert_eq!(sent.chapters, a.chapters);
+        assert_eq!(sent.volumes, a.volumes);
+        assert_eq!((sent.episodes, sent.duration), Default::default());
+        assert_eq!(
+            (sent.season, sent.country),
+            (None, Some(Country::SouthKorea))
+        );
+        assert_eq!(sent.years, a.years);
+        // The other tab's counts do not tell the lists apart either.
+        let mut other = f.clone();
+        other.advanced.chapters = CountRange::default();
+        assert_eq!(d.key(MediaKind::Anime, &other), anime);
+        // The tag rank only goes with a tag picked in.
+        f.tags.clear();
+        let (_, sent) = query_for(
+            &d.key(MediaKind::Anime, &f),
+            now(),
+            &d.vocabulary,
+            AdultContent::Include,
+        );
+        assert_eq!(sent.min_tag_rank, None);
+        // Reset advanced puts every one of them back, and nothing else.
+        f.reset_advanced();
+        assert_eq!(f.advanced, Advanced::default());
+        assert_eq!(f.season, Some(Season::Spring));
+    }
+
+    #[test]
+    fn in_my_lists_sends_on_list_only_when_signed_in() {
+        let d = Discover::new(open_tag(), Some(now()));
+        let sent = |d: &Discover, p: Presence| {
+            let f = Filters {
+                advanced: Advanced {
+                    presence: p,
+                    ..Advanced::default()
+                },
+                ..Filters::default()
+            };
+            query_for(
+                &d.key(MediaKind::Anime, &f),
+                now(),
+                &d.vocabulary,
+                AdultContent::Include,
+            )
+            .1
+            .on_list
+        };
+        assert_eq!(sent(&d, Presence::Any), None);
+        assert_eq!(sent(&d, Presence::Hide), Some(false));
+        assert_eq!(sent(&d, Presence::Only), Some(true));
+        // Signed out there are no lists to look in: nothing is sent.
+        let out = discover();
+        assert_eq!(sent(&out, Presence::Only), None);
+        assert_eq!(sent(&out, Presence::Hide), None);
+    }
+
+    #[test]
+    fn the_badge_counts_the_panels_filters_of_the_tab() {
+        let a = every_advanced_filter();
+        // Country, sources, years, episodes, duration, tag rank, presence.
+        assert_eq!(a.count(MediaKind::Anime, true), 7);
+        // Country, sources, years, chapters, volumes, tag rank, presence.
+        assert_eq!(a.count(MediaKind::Manga, true), 7);
+        let only_episodes = Advanced {
+            episodes: a.episodes,
+            ..Advanced::default()
+        };
+        assert_eq!(only_episodes.count(MediaKind::Anime, true), 1);
+        assert_eq!(
+            only_episodes.count(MediaKind::Manga, true),
+            0,
+            "not manga's"
+        );
+        assert_eq!(Advanced::default().count(MediaKind::Anime, true), 0);
+        // Signed out, the list filter is not sent, nor counted.
+        assert_eq!(a.count(MediaKind::Anime, false), 6);
+    }
+
+    fn studio_key() -> FeedKey {
+        let mut k = key(MediaKind::Anime, DiscoverSort::Newest);
+        k.filters.studio = Some(StudioPick {
+            id: StudioId(4),
+            name: "Hillside Works".into(),
+        });
+        k
+    }
+
+    fn ids_page(
+        ids: impl IntoIterator<Item = u64>,
+        page: u32,
+        has_next: bool,
+    ) -> ResultPage<RemoteId> {
+        ResultPage {
+            items: ids.into_iter().map(RemoteId).collect(),
+            page,
+            has_next,
+            skipped: 0,
+        }
+    }
+
+    #[test]
+    fn a_studios_works_are_collected_page_by_page_each_once() {
+        let mut d = discover();
+        let k = studio_key();
+        // The list waits for the studio's works.
+        assert!(d.open(&k).is_none());
+        let studio = StudioId(4);
+        let r = d.studio_request(studio).unwrap();
+        assert_eq!(r.page, PageRequest::first(STUDIO_PER_PAGE));
+        assert!(d.studio_request(studio).is_none(), "one read at a time");
+        // Pages repeat works: each is kept once, in the tracker's order.
+        assert!(d.finish_studio(studio, r.generation, Ok(ids_page(1..=25, 1, true))));
+        let r = d.studio_request(studio).unwrap();
+        assert_eq!(r.page.page, 2);
+        assert!(d.finish_studio(studio, r.generation, Ok(ids_page((20..=44).rev(), 2, true))));
+        let works = d.studio(studio).unwrap();
+        assert_eq!(works.ids().len(), 44);
+        assert_eq!(works.ids()[..3], [RemoteId(1), RemoteId(2), RemoteId(3)]);
+        assert_eq!(works.ids()[25], RemoteId(44));
+        assert!(!works.readable(), "fewer than the first read takes");
+        assert!(d.open(&k).is_none());
+        // A late answer is dropped.
+        let r = d.studio_request(studio).unwrap();
+        assert!(!d.finish_studio(studio, r.generation + 7, Ok(ids_page(0..0, 3, false))));
+        // Enough to start with: the list reads with what came so far.
+        let more: Vec<u64> = (45..=120).collect();
+        assert!(d.finish_studio(studio, r.generation, Ok(ids_page(more, 3, true))));
+        let first = d.open(&k).expect("readable now");
+        let sent = first.filters.ids.clone().unwrap();
+        assert_eq!(sent.len(), 120);
+        assert_eq!(first.filters.sort, Some(DiscoverSort::Newest));
+        // The rest comes in; a second page of the list keeps to the works
+        // its first went with.
+        let r = d.studio_request(studio).unwrap();
+        assert!(d.finish_studio(studio, r.generation, Ok(ids_page(121..=130, 4, true))));
+        assert!(d.finish(&k, first.generation, ok(page(1..21, 1, true))));
+        let second = d.more(&k).expect("the next page");
+        assert_eq!(second.filters.ids.as_ref().map(Vec::len), Some(120));
+        // Read to the end of those, it goes on after its cards with the
+        // works that came since, not from the top.
+        assert!(d.finish(&k, second.generation, ok(page(21..41, 2, false))));
+        assert!(d.feed(&k).unwrap().goes_on());
+        let rest = d.more(&k).expect("the works that came since");
+        assert_eq!(rest.page.page, 1);
+        assert_eq!(
+            rest.filters.ids,
+            Some((121..=130).map(RemoteId).collect::<Vec<_>>())
+        );
+        assert!(d.finish(&k, rest.generation, ok(page(41..44, 1, false))));
+        // Read to the end of all collected, it waits for more.
+        let feed = d.feed(&k).unwrap();
+        assert!(feed.has_more() && !feed.goes_on());
+        assert_eq!(feed.state(), FeedState::Ready);
+        // The last of them: kept, and read on with.
+        let r = d.studio_request(studio).unwrap();
+        assert!(d.finish_studio(studio, r.generation, Ok(ids_page(131..=131, 5, false))));
+        assert!(d.studio(studio).unwrap().complete());
+        assert!(d.studio_request(studio).is_none(), "nothing left to read");
+        assert!(d.open(&k).is_none(), "nothing read from the top");
+        let feed = d.feed(&k).unwrap();
+        assert_eq!(feed.items().len(), 43);
+        assert!(feed.goes_on());
+        let last = d.more(&k).expect("the last");
+        assert_eq!(last.filters.ids, Some(vec![RemoteId(131)]));
+        assert!(d.finish(&k, last.generation, ok(page(44..45, 1, false))));
+        let feed = d.feed(&k).unwrap();
+        let shown: Vec<u64> = feed.items().iter().map(|c| c.media.id.0).collect();
+        assert_eq!(
+            shown,
+            (1..45).collect::<Vec<_>>(),
+            "in order, after the first"
+        );
+        assert!(!feed.has_more());
+    }
+
+    #[test]
+    fn a_failure_after_the_list_started_stops_it_until_a_retry_or_the_wait() {
+        let mut d = discover();
+        let studio = StudioId(4);
+        let k = studio_key();
+        let r = d.studio_request(studio).unwrap();
+        assert!(d.finish_studio(studio, r.generation, Ok(ids_page(1..=100, 1, true))));
+        let first = d.open(&k).unwrap();
+        assert!(d.finish(&k, first.generation, ok(page(1..21, 1, false))));
+        // The next page of works fails: the list keeps its cards.
+        let r = d.studio_request(studio).unwrap();
+        assert!(d.finish_studio(studio, r.generation, Err(Error::Transport("down".into()))));
+        let w = d.studio(studio).unwrap();
+        assert!(w.failure().is_some() && w.resume_in().is_none());
+        assert!(d.studio_request(studio).is_none(), "not until a retry");
+        assert_eq!(d.feed(&k).unwrap().items().len(), 20);
+        assert!(d.resume_studio(studio));
+        assert!(!d.resume_studio(studio), "once");
+        let r = d.studio_request(studio).expect("the page that failed");
+        assert_eq!(r.page.page, 2);
+        // A rate limit says how long to wait; nothing shorter than a second.
+        assert!(d.finish_studio(
+            studio,
+            r.generation,
+            Err(Error::RateLimited {
+                retry_in: Some(Duration::from_secs(7))
+            })
+        ));
+        assert_eq!(
+            d.studio(studio).unwrap().resume_in(),
+            Some(Duration::from_secs(7))
+        );
+        assert!(d.resume_studio(studio));
+        let r = d.studio_request(studio).unwrap();
+        assert!(d.finish_studio(
+            studio,
+            r.generation,
+            Err(Error::RateLimited { retry_in: None })
+        ));
+        assert_eq!(d.studio(studio).unwrap().resume_in(), Some(STUDIO_RESUME));
+    }
+
+    #[test]
+    fn a_studio_is_capped_and_a_failure_is_shown_and_retried() {
+        let mut d = discover();
+        let studio = StudioId(4);
+        let mut next = 0;
+        while let Some(r) = d.studio_request(studio) {
+            let page: Vec<u64> = (next..next + 25).collect();
+            next += 25;
+            assert!(d.finish_studio(studio, r.generation, Ok(ids_page(page, r.page.page, true))));
+        }
+        let works = d.studio(studio).unwrap();
+        assert!(works.complete());
+        assert_eq!(works.ids().len(), MAX_STUDIO_WORKS);
+        // A failure shows on the list, and a retry reads the works again.
+        let mut d = discover();
+        let k = studio_key();
+        assert!(d.open(&k).is_none());
+        let r = d.studio_request(studio).unwrap();
+        assert!(d.finish_studio(studio, r.generation, Err(Error::Transport("down".into()))));
+        assert!(d.studio_request(studio).is_none(), "not until a retry");
+        assert!(d.open(&k).is_none());
+        assert!(d.feed(&k).unwrap().failure().is_some());
+        assert!(d.retry(&k).is_none(), "the works come first");
+        assert!(d.studio_request(studio).is_some());
     }
 }

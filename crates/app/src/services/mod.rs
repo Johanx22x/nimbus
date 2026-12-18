@@ -28,7 +28,7 @@ pub mod upstream;
 pub mod worker;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
@@ -42,14 +42,14 @@ use async_channel::Receiver;
 use domain::{ids::ChapterId, progress::ChapterProgress, tracker::TrackerKey};
 use gpui::{App, Context, EventEmitter, Task};
 use storage::Store;
-use tracker::{AccessToken, PlannedMutation, Tracker, UserId};
+use tracker::{AccessToken, ListEntry, PlannedMutation, Tracker, UserId, sync::WorkKey};
 
 use activity::{Activity, Connectivity, Download, Network, SyncActivity};
 use airing::{AiringView, CatalogAiring, ScheduleScope, TimeWindow};
 use catalog::{Catalog, Runner};
 use model::{LocalSnapshot, RemoteSnapshot};
 use session::{SharedSession, TokenSource};
-use sync::{Engine, ListEdit, ListError, SyncStatus};
+use sync::{AddError, Engine, ListAdd, ListEdit, ListError, SyncStatus};
 use worker::{Command, Event};
 
 /// What [`Services::start`] needs. The shell builds it from the real
@@ -157,6 +157,53 @@ pub struct Services {
     /// The session the sync worker opened, shared with the catalogue: the
     /// one source of the account's title language.
     session: SharedSession,
+    /// Adds asked for that the worker has not answered yet: shown in the
+    /// lists from the moment they are asked for, over any lists that
+    /// come meanwhile.
+    adding: BTreeMap<WorkKey, ListEntry>,
+    /// Adds that did not happen, and why, until the work is added again
+    /// or the session ends.
+    add_failed: BTreeMap<WorkKey, AddFailure>,
+    /// Works whose page is being read before they are added.
+    add_reads: BTreeSet<WorkKey>,
+}
+
+/// Why a work could not be added to the lists, or why it was taken off
+/// them again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddFailure {
+    /// The tracker refused it: it came off the lists again.
+    Refused,
+    /// Not queued: nobody is signed in, or another account is.
+    SignedOut,
+    /// Not queued: the work is not shown for this account.
+    Hidden,
+    /// Not queued: the database or the worker failed.
+    Failed,
+}
+
+impl From<AddError> for AddFailure {
+    fn from(e: AddError) -> Self {
+        match e {
+            AddError::SignedOut | AddError::WrongAccount => Self::SignedOut,
+            AddError::Hidden => Self::Hidden,
+            AddError::Store => Self::Failed,
+        }
+    }
+}
+
+/// Why the add action is not offered for a work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddBlocked {
+    /// No tracker, or no sync worker.
+    Unavailable,
+    /// Nobody is signed in.
+    SignedOut,
+    /// A token is kept but the account could not be confirmed yet.
+    Unconfirmed,
+    /// The work is adult, or not known not to be, and the account does
+    /// not show adult works.
+    Hidden,
 }
 
 impl EventEmitter<Changed> for Services {}
@@ -199,6 +246,9 @@ impl Services {
             downloads: Vec::new(),
             probing: Arc::default(),
             session: SharedSession::default(),
+            adding: BTreeMap::new(),
+            add_failed: BTreeMap::new(),
+            add_reads: BTreeSet::new(),
         }
     }
 
@@ -315,6 +365,7 @@ impl Services {
                 // Stamped with the session's title language below,
                 // before any screen reads it.
                 self.remote = remote;
+                self.show_adding();
                 Changed::Library
             }
             Event::Status(status) => {
@@ -332,8 +383,10 @@ impl Services {
             }
             Event::Ended(ended) => {
                 // The last good sync and a pending retry were the old
-                // session's.
+                // session's, and so were its adds.
                 self.sync_activity.session_ended();
+                self.adding.clear();
+                self.add_failed.clear();
                 Self::session_ended(ended, cx);
                 Changed::Upstream
             }
@@ -352,6 +405,11 @@ impl Services {
             Event::Downloads(downloads) => {
                 self.downloads = downloads;
                 Changed::Status
+            }
+            Event::AddRefused(refused) => {
+                tracing::info!("the tracker refused an add: {}", refused.error);
+                self.add_failed.insert(refused.key, AddFailure::Refused);
+                Changed::Library
             }
         };
         // The session may have opened, closed or changed account with any
@@ -706,6 +764,215 @@ impl Services {
             scanner.push(scan);
         } else {
             tracing::error!("there is no scan thread");
+        }
+    }
+
+    /// The account whose lists are shown, while its session is open.
+    #[must_use]
+    pub fn account(&self) -> Option<UserId> {
+        self.session
+            .get(std::time::SystemTime::now())
+            .map(|s| s.viewer.id)
+    }
+
+    /// The entry the lists hold for a work, if they hold one.
+    #[must_use]
+    pub fn listed(&self, key: WorkKey) -> Option<&ListEntry> {
+        self.remote
+            .entries
+            .iter()
+            .find(|e| e.media.kind == key.kind && e.media.id == key.id)
+    }
+
+    /// Whether the add action may be offered for `media`, and for whose
+    /// lists; why not otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`AddBlocked`].
+    pub fn can_add(&self, media: &tracker::Media) -> Result<UserId, AddBlocked> {
+        let session = self.add_session()?;
+        if media.is_adult != Some(false) && session.viewer.display_adult != Some(true) {
+            return Err(AddBlocked::Hidden);
+        }
+        Ok(session.viewer.id)
+    }
+
+    /// Whether adds may be offered at all now, before the work is known:
+    /// a sync worker and an open session.
+    ///
+    /// # Errors
+    ///
+    /// [`AddBlocked`], never [`AddBlocked::Hidden`].
+    pub fn can_offer_add(&self) -> Result<UserId, AddBlocked> {
+        self.add_session().map(|s| s.viewer.id)
+    }
+
+    fn add_session(&self) -> Result<session::Session, AddBlocked> {
+        if self.sync.is_none() {
+            return Err(AddBlocked::Unavailable);
+        }
+        self.session
+            .get(std::time::SystemTime::now())
+            .ok_or(match self.status.session {
+                session::SessionState::Unverified | session::SessionState::Unknown => {
+                    AddBlocked::Unconfirmed
+                }
+                _ => AddBlocked::SignedOut,
+            })
+    }
+
+    /// Whether the work's page is being read for an add
+    /// ([`Services::add_by_key`]).
+    #[must_use]
+    pub fn add_reading(&self, key: WorkKey) -> bool {
+        self.add_reads.contains(&key)
+    }
+
+    /// Adds the work `key` with `status`, for a screen that knows only
+    /// the work's key, such as the Schedule: its page is read first
+    /// through the catalogue, for its record and whether it is safe for
+    /// the account, and then it is added as [`Services::add_to_list`]
+    /// does, under the rules of [`Services::can_add`]. Nothing is
+    /// guessed: a work the read cannot vouch for is not added, and
+    /// [`Services::add_failure`] says why. A work already in the lists is
+    /// left as it is.
+    pub fn add_by_key(
+        &mut self,
+        key: WorkKey,
+        status: tracker::ListStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.add_reads.contains(&key) || self.adding.contains_key(&key) {
+            return;
+        }
+        if self.listed(key).is_some() || self.can_offer_add().is_err() {
+            return;
+        }
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        self.add_failed.remove(&key);
+        self.add_reads.insert(key);
+        let (tx, rx) = async_channel::bounded(1);
+        let reader = Arc::clone(&catalog);
+        catalog.run(Box::new(move || {
+            let _ = tx.send_blocking(reader.details(key));
+        }));
+        cx.spawn(async move |this, cx| {
+            let read = rx.recv().await;
+            let _ = this.update(cx, |s, cx| {
+                s.add_reads.remove(&key);
+                match read {
+                    Ok(Ok(d)) if d.list_entry.is_some() => {}
+                    Ok(Ok(d)) => match s.can_add(&d.card.media) {
+                        Ok(owner) => s.add_to_list(
+                            &ListAdd {
+                                media: d.card.media.clone(),
+                                status,
+                                cover: covers::best(&d.card.cover),
+                                banner: d.banner.clone(),
+                                owner,
+                            },
+                            cx,
+                        ),
+                        Err(AddBlocked::Hidden) => {
+                            s.add_failed.insert(key, AddFailure::Hidden);
+                        }
+                        Err(_) => {
+                            s.add_failed.insert(key, AddFailure::SignedOut);
+                        }
+                    },
+                    Ok(Err(tracker::Error::AdultHidden)) => {
+                        s.add_failed.insert(key, AddFailure::Hidden);
+                    }
+                    Ok(Err(e)) => {
+                        tracing::info!("cannot read a work to add it: {e}");
+                        s.add_failed.insert(key, AddFailure::Failed);
+                    }
+                    Err(_) => {
+                        s.add_failed.insert(key, AddFailure::Failed);
+                    }
+                }
+                cx.emit(Changed::Library);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.emit(Changed::Library);
+        cx.notify();
+    }
+
+    /// Why the last add of a work did not happen, if it did not.
+    #[must_use]
+    pub fn add_failure(&self, key: WorkKey) -> Option<AddFailure> {
+        self.add_failed.get(&key).copied()
+    }
+
+    /// Forgets why the last add of a work did not happen.
+    pub fn dismiss_add_failure(&mut self, key: WorkKey, cx: &mut Context<Self>) {
+        if self.add_failed.remove(&key).is_some() {
+            cx.emit(Changed::Library);
+            cx.notify();
+        }
+    }
+
+    /// Adds `add`'s work to the lists of the account signed in: it shows
+    /// there at once, and the change goes through the outbox, so it is
+    /// kept offline and sent, and retried, by the sync worker. If it
+    /// cannot be queued, or the tracker refuses it, it comes off the
+    /// lists again and [`Services::add_failure`] says why. Asking again
+    /// while one is queued queues nothing more.
+    pub fn add_to_list(&mut self, add: &ListAdd, cx: &mut Context<Self>) {
+        let key = add.key();
+        if self.adding.contains_key(&key) {
+            return;
+        }
+        self.add_failed.remove(&key);
+        let (tx, rx) = async_channel::bounded(1);
+        if !self.send(Command::AddToList(add.clone(), tx)) {
+            self.add_failed.insert(key, AddFailure::Failed);
+            cx.emit(Changed::Library);
+            cx.notify();
+            return;
+        }
+        self.adding.insert(key, add.entry());
+        self.show_adding();
+        cx.spawn(async move |this, cx| {
+            let answer = rx.recv().await.unwrap_or(Err(AddError::Store));
+            let _ = this.update(cx, |s, cx| s.add_answered(key, answer, cx));
+        })
+        .detach();
+        cx.emit(Changed::Library);
+        cx.notify();
+    }
+
+    /// The worker answered an add: from now on its lists carry it, or it
+    /// was not queued and comes off them.
+    fn add_answered(&mut self, key: WorkKey, answer: Result<(), AddError>, cx: &mut Context<Self>) {
+        let Some(shown) = self.adding.remove(&key) else {
+            return;
+        };
+        if let Err(e) = answer {
+            let remote = Arc::make_mut(&mut self.remote);
+            remote.entries.retain(|e| *e != shown);
+            self.add_failed.insert(key, e.into());
+            cx.emit(Changed::Library);
+            cx.notify();
+        }
+    }
+
+    /// Puts the adds waiting for the worker in the lists, where the lists
+    /// do not have the work yet.
+    fn show_adding(&mut self) {
+        let missing: Vec<ListEntry> = self
+            .adding
+            .iter()
+            .filter(|(k, _)| self.listed(**k).is_none())
+            .map(|(_, e)| e.clone())
+            .collect();
+        if !missing.is_empty() {
+            Arc::make_mut(&mut self.remote).entries.extend(missing);
         }
     }
 

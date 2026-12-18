@@ -24,7 +24,7 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use tracker::MediaFormat;
 
 use super::{
-    Navigate,
+    ButtonKind, Navigate,
     art_frame::{self, ArtFrame},
     cover, focusable, ghost_button, headline, hint,
     home::weekday,
@@ -40,7 +40,7 @@ use crate::{
     nav::{MediaKind, Route},
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
-        Changed, Services,
+        AddFailure, Changed, Services,
         catalog::ReadTag,
         home::{self, Airing},
         library::{self, Item},
@@ -1157,9 +1157,79 @@ impl ScheduleView {
             .into_any_element()
     }
 
+    /// A premiere's line about the lists: "✓ In <status>" for a work in
+    /// them, else "Add to Planning", which reads the work's page and adds
+    /// it through the outbox ([`Services::add_by_key`]), and why the last
+    /// add did not happen. Nothing while adds cannot be offered (signed
+    /// out, say): the work's page says why.
+    fn premiere_list(&self, i: usize, e: &Entry, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::get(cx).clone();
+        let s = self.services.read(cx);
+        let key = e.work;
+        if let Some(entry) = s.listed(key) {
+            let mut args = FluentArgs::new();
+            let status =
+                super::library::status_label(entry.status, MediaKind::Anime, cx).to_string();
+            args.set("status", status);
+            return Some(
+                div()
+                    .debug_selector(move || format!("schedule-premiere-{i}-listed"))
+                    .child(hint(cx.t_args("schedule-premiere-in", &args), cx))
+                    .into_any_element(),
+            );
+        }
+        s.can_offer_add().ok()?;
+        let reading = s.add_reading(key);
+        let failure = s.add_failure(key);
+        let label = cx.t(if reading {
+            "schedule-premiere-adding"
+        } else {
+            "schedule-premiere-add"
+        });
+        let services = self.services.clone();
+        let button = super::action_button(
+            ("schedule-premiere-add", i),
+            label,
+            ButtonKind::Secondary,
+            cx,
+        )
+        .debug_selector(move || format!("schedule-premiere-{i}-add"))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            services.update(cx, |s, cx| {
+                s.add_by_key(key, tracker::ListStatus::Planning, cx);
+            });
+        });
+        let note = failure.map(|f| {
+            let message = match f {
+                AddFailure::Refused => "remote-work-add-refused",
+                AddFailure::SignedOut => "remote-work-add-signed-out",
+                AddFailure::Hidden => "remote-work-add-hidden",
+                AddFailure::Failed => "remote-work-add-failed",
+            };
+            div()
+                .debug_selector(move || format!("schedule-premiere-{i}-failure:{f:?}"))
+                .text_size(theme.text.small)
+                .text_color(theme.colors.error)
+                .child(cx.t(message))
+        });
+        Some(
+            div()
+                .pt(theme.spacing.xs)
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(theme.spacing.xs)
+                .child(button)
+                .children(note)
+                .into_any_element(),
+        )
+    }
+
     /// The week's premieres: a card per first episode, cover, when, title
-    /// and what is known of the work. Read-only: adding one to a list is
-    /// the work page's.
+    /// and what is known of the work, and, as the prototype's, "Add to
+    /// Planning" for a work not in the lists or where it is for one that
+    /// is ([`Self::premiere_list`]).
     #[allow(clippy::too_many_lines)] // One card's parts, then the section.
     fn premieres(&self, list: &[Entry], width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
@@ -1245,7 +1315,8 @@ impl ScheduleView {
                                     .text_ellipsis()
                                     .child(e.title.clone()),
                             )
-                            .child(hint(meta.join(" · ").into(), cx)),
+                            .child(hint(meta.join(" · ").into(), cx))
+                            .children(self.premiere_list(i, e, cx)),
                     );
                 focusable(el, &theme).into_any_element()
             })
@@ -2943,5 +3014,172 @@ mod tests {
         let west = TimeZone::fixed(jiff::tz::offset(-5));
         assert_eq!(clock(noon(), &TimeZone::UTC), "12:00");
         assert_eq!(clock(noon(), &west), "07:00");
+    }
+
+    /// The screen over services with the sync worker run by hand, signed
+    /// in or not, the catalogue holding the work 40 (adult or not), and a
+    /// week with two premieres: Kite Season (12), being watched, and
+    /// Paper Harbour (40), in no list.
+    struct AddRig<'a> {
+        f: crate::services::sync::tests::Fixture,
+        services: Entity<Services>,
+        worker: crate::services::worker::Inline,
+        cx: &'a mut VisualTestContext,
+        opened: Arc<Mutex<Vec<Route>>>,
+    }
+
+    fn add_rig(cx: &mut TestAppContext, signed_in: bool, adult: bool) -> AddRig<'_> {
+        use crate::services::{
+            Config,
+            catalog::{Catalog, inline_runner, tests::session},
+            fake_catalog,
+            session::{Fixed, SharedSession},
+            sync::tests as fixtures,
+        };
+        init(cx);
+        let source = Arc::new(Switch::default());
+        *source.answer.lock().unwrap() = Some(Ok(vec![
+            listing(12, 1, noon() + HOUR * 6, Some("Kite Season")),
+            listing(40, 1, noon() + HOUR * 24, Some("Paper Harbour")),
+        ]));
+        cx.update(|cx| cx.set_global(Schedules(source)));
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(signed_in.then(fixtures::token))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.expect("a tracker is configured");
+        let pages = fake_catalog::shared();
+        pages.put_work(RKind::Anime, 40, "Paper Harbour", adult);
+        let shared = SharedSession::default();
+        shared.set(signed_in.then(|| session(Some(false))));
+        let catalog = Arc::new(Catalog::new(
+            pages,
+            shared,
+            inline_runner(),
+            Arc::new(|| {}),
+        ));
+        services.update(cx, |s, _| s.set_catalog(catalog));
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let s = services.clone();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            ScheduleView::with_clock(s, images, Some(noon()), TimeZone::UTC, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1400.0), px(1000.0)));
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, Navigate(route), _| {
+                seen.lock().unwrap().push(*route);
+            })
+            .detach();
+        });
+        let mut r = AddRig {
+            f,
+            services,
+            worker,
+            cx,
+            opened,
+        };
+        r.click("schedule-scope-all");
+        r
+    }
+
+    impl AddRig<'_> {
+        fn draw(&mut self) {
+            self.cx.run_until_parked();
+            self.cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+
+        fn drawn(&mut self, selector: &'static str) -> bool {
+            self.draw();
+            self.cx.debug_bounds(selector).is_some()
+        }
+
+        fn click(&mut self, selector: &'static str) {
+            self.draw();
+            let bounds = self
+                .cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"));
+            self.cx.simulate_click(bounds.center(), Modifiers::none());
+            self.draw();
+        }
+
+        fn adds(&self) -> Vec<domain::outbox::OutboxEntry> {
+            let key = crate::services::sync::tracker_key(self.f.fake.as_ref());
+            self.f
+                .store
+                .outbox_dequeue(&key, 10)
+                .unwrap()
+                .into_iter()
+                .filter(|o| o.adds)
+                .collect()
+        }
+    }
+
+    #[gpui::test]
+    fn a_premiere_not_in_the_lists_is_added_to_planning(cx: &mut TestAppContext) {
+        let mut r = add_rig(cx, true, false);
+        assert!(
+            r.drawn("schedule-premiere-0-listed"),
+            "Kite Season is watched"
+        );
+        assert!(!r.drawn("schedule-premiere-0-add"));
+        r.click("schedule-premiere-1-add");
+        assert_eq!(r.opened.lock().unwrap().len(), 0, "the card stays");
+        // Read, then shown in the lists at once.
+        assert!(r.drawn("schedule-premiere-1-listed"));
+        let listed = r
+            .services
+            .read_with(r.cx, |s, _| s.listed(key(40)).map(|e| e.status));
+        assert_eq!(listed, Some(ListStatus::Planning));
+        r.worker.pump();
+        let adds = r.adds();
+        assert_eq!(adds.len(), 1);
+        assert_eq!(
+            adds[0].update.status,
+            Some(domain::tracker::ListStatus::Planning)
+        );
+        r.worker.pass();
+        assert_eq!(r.adds().len(), 0, "sent");
+        assert!(r.drawn("schedule-premiere-1-listed"));
+    }
+
+    #[gpui::test]
+    fn a_premiere_the_read_does_not_vouch_for_is_not_added(cx: &mut TestAppContext) {
+        let mut r = add_rig(cx, true, true);
+        r.click("schedule-premiere-1-add");
+        r.worker.pump();
+        assert_eq!(r.adds().len(), 0);
+        assert!(r.drawn("schedule-premiere-1-failure:Hidden"));
+        let listed = r
+            .services
+            .read_with(r.cx, |s, _| s.listed(key(40)).is_some());
+        assert!(!listed);
+    }
+
+    #[gpui::test]
+    fn signed_out_a_premiere_offers_no_add(cx: &mut TestAppContext) {
+        let mut r = add_rig(cx, false, false);
+        assert!(r.drawn("schedule-premiere-1"));
+        assert!(!r.drawn("schedule-premiere-1-add"));
+        assert!(!r.drawn("schedule-premiere-0-add"));
     }
 }
