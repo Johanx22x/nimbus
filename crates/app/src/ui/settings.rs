@@ -100,6 +100,12 @@ impl SettingsView {
         self.section
     }
 
+    /// The library folders, for tests.
+    #[cfg(test)]
+    pub(crate) fn folders(&self) -> &Entity<FoldersView> {
+        &self.folders
+    }
+
     /// Shows `section`.
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;

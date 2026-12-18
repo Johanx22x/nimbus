@@ -172,9 +172,63 @@ fn ctrl_b_in_a_text_field_folds_and_types_nothing(cx: &mut TestAppContext) {
         .expect("the palette is open");
     assert_eq!(
         palette.read_with(cx, crate::ui::palette::Palette::query),
-        "ab"
+        "ab",
+        "the query keeps what was typed"
     );
-    assert!(collapsed_setting(cx));
+    assert!(
+        !collapsed_setting(cx),
+        "the sidebar stays behind the palette"
+    );
+    assert!((width(cx) - px(232.0)).abs() < px(0.5));
+
+    cx.simulate_keystrokes("escape");
+    root.update_in(cx, |r, window, cx| {
+        r.open_list_dialog(
+            crate::ui::lists::OpenListDialog::Create(tracker::MediaKind::Anime),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let dialog = root
+        .read_with(cx, |r, _| r.dialog().cloned())
+        .expect("the dialog is open");
+    cx.simulate_input("ab");
+    cx.simulate_keystrokes("ctrl-b");
+    cx.run_until_parked();
+    let field = dialog
+        .read_with(cx, |d, _| d.field().cloned())
+        .expect("a name field");
+    assert_eq!(field.read_with(cx, |f, _| f.text().to_owned()), "ab");
+    assert!(
+        !collapsed_setting(cx),
+        "the sidebar stays behind the dialog"
+    );
+}
+
+#[gpui::test]
+fn ctrl_b_in_a_field_on_a_screen_folds_and_types_nothing(cx: &mut TestAppContext) {
+    init(cx);
+    let (root, cx) = root(cx, 1280.0, 800.0);
+    let settings = root.read_with(cx, |r, _| r.settings_view().clone());
+    settings.update(cx, |s, cx| {
+        s.show(crate::ui::settings::Section::Library, cx);
+    });
+    root.update(cx, |r, cx| r.navigate(Route::Settings, cx));
+    cx.run_until_parked();
+    let field = settings.read_with(cx, |s, cx| s.folders().read(cx).field().clone());
+    cx.update(|window, cx| {
+        let handle = gpui::Focusable::focus_handle(field.read(cx), cx);
+        window.focus(&handle, cx);
+    });
+    cx.simulate_input("ab");
+    cx.simulate_keystrokes("ctrl-b");
+    cx.run_until_parked();
+    assert_eq!(field.read_with(cx, |f, _| f.text().to_owned()), "ab");
+    assert!(
+        collapsed_setting(cx),
+        "the screen's field lets the key through"
+    );
 }
 
 #[gpui::test]

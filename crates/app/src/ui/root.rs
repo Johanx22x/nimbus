@@ -294,6 +294,17 @@ impl AppRoot {
         &self.sidebar
     }
 
+    /// Opens a list dialog as a screen would ask, for tests.
+    #[cfg(test)]
+    pub(crate) fn open_list_dialog(
+        &mut self,
+        request: OpenListDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dialog(request, window, cx);
+    }
+
     /// The library screen, for tests.
     #[cfg(test)]
     pub(crate) fn library_view(&self) -> &Entity<LibraryView> {
@@ -507,6 +518,16 @@ impl AppRoot {
         }
     }
 
+    /// Ctrl B: folds or opens the sidebar, unless the palette, a dialog
+    /// or the full reader covers it; then the key goes on.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() && self.dialog.is_none() && !self.reader_full(cx) {
+            self.sidebar.update(cx, |s, cx| s.toggle(window, cx));
+        } else {
+            cx.propagate();
+        }
+    }
+
     fn back(&mut self, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
         if self.reader_full(cx) {
@@ -704,7 +725,7 @@ impl Render for AppRoot {
                 this.close_reading(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-                this.sidebar.update(cx, |s, cx| s.toggle(window, cx));
+                this.toggle_sidebar(window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
