@@ -48,7 +48,10 @@ last sync saw on the tracker:
 | Both changed it to the same value | Nothing to decide |
 | Progress: both went up | The higher, by itself |
 | Progress: the tracker went down (a reset, a rewatch) below what this device read | **Ask**, even with nothing queued here |
-| Progress: this device read on while the tracker stays below what this device had read (a reset the user kept) | **Ask** |
+| Progress: this device above the tracker, with nothing known of this device's side (a work linked just now, reading while signed out, a database from before the device's base) | **Ask**, once |
+| Progress: the same, over a planned entry with no progress | By itself: a catch-up |
+| Progress without any base: a count queued here above a tracker that has some progress | **Ask**; never the higher by itself |
+| Progress in a rewatch (the user kept a tracker value below this device's) | The chapter or episode just read, if above the tracker; never asks |
 | Status that only follows the progress: reaching the last episode or chapter makes Completed; the first progress on a planned work makes Watching or Reading | By itself |
 | Status changed to different values on both sides | **Ask** |
 | Score different on both sides | **Ask** |
@@ -70,9 +73,15 @@ chapter again after a reset is not a change. A work waiting for an
 answer keeps the base its conflict was found against. Otherwise the
 tracker's side is the work's entry in the lists the last pass kept
 (below), and before any were kept, the status and progress its link
-mirrors. With none of them (a work linked just now,
-the state of an account that signed out) nobody can tell who changed
-what, and the old rule applies.
+mirrors. With none of them (a link that mirrors nothing, a work added
+back after the user kept it) nobody can tell who changed what: a status
+goes by the later change, and a higher count here over a tracker with
+some progress is asked, never taken as the higher.
+
+**Linking.** A work linked as it is first seen on the tracker catches up
+by itself only over an entry with no progress that is still planned.
+At or below the tracker it is only linked; above any other tracker value
+it is asked about, since the tracker may have been reset on purpose.
 
 **Asking.** A work the rules cannot settle is a conflict, stored per
 work and account (`sync_conflicts`, schema version 5) with the base,
@@ -80,9 +89,11 @@ both sides' values and when each changed. Until it is answered nothing
 of that work is sent: its outbox rows are held, neither sent nor
 dropped, and its link keeps the base. The rest of the pass goes on. A
 push whose fresh read of the entry shows the tracker changed the same
-field meanwhile is held the same way. Each pass works the conflicts out
-again from the base, the outbox and the lists, so one the two sides have
-since agreed on goes by itself.
+field meanwhile is held the same way. A held question is never settled
+again by the rules, which could write: each pass shows it with each
+side's values now, and it goes, without a write, only once both sides
+agree. Each divergence is asked once; an answer is followed without
+asking again.
 
 The activity indicator shows a small accent dot, and its popover one
 calm line, "1 change needs you", which opens a dialog in the app's
@@ -95,7 +106,11 @@ Settling one is one transaction: the link takes the tracker's values as
 its base; *Keep this device* queues this device's values through the
 normal outbox, which the next pass sends; *Keep the tracker* drops the
 work's held rows and takes this device's progress as its side of the
-base. For a removed entry, *Keep the tracker* also unlinks the work, and
+base. When the tracker's kept value is below this device's, the link
+records a **rewatch** (`rewatch_from`, schema version 6) with this
+device's highest: reading here then sends the chapter or episode just
+read, never the old highest, and asks nothing, until the tracker is back
+at or past that highest and the rewatch ends. For a removed entry, *Keep the tracker* also unlinks the work, and
 *Keep this device* clears its base so the next pass adds it back.
 
 The planner reads every entry fresh before writing it, and a push that
@@ -145,14 +160,13 @@ and image addresses are checked again against the adapter's hosts.
 - A start shows the lists of the last pass immediately; they can be as
   old as that pass.
 - Database version 5 adds two tables, and this device's side of the
-  base to the links. The folder is private to the user (0700) and the
+  base to the links; version 6 adds the rewatch. The folder is private to the user (0700) and the
   database files 0600, tightened on every open. The lists kept leave
   out each entry's notes and other details: no screen needs them on
   the first frame.
-- After the user keeps a tracker's reset, reading on past where this
-  device was asks again, chapter by chapter, until the tracker catches
-  up: the device counts the highest chapter read and has no rewatch of
-  its own to send.
+- A library from before this device's base asks once about every work
+  this device has read further than the tracker shows; those answers
+  are the price of never guessing which side moved.
 
 ## What would reopen it
 
