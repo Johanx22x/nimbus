@@ -288,8 +288,8 @@ impl ThumbStore {
     /// Deletes the thumbnail under `key`, if any.
     pub fn remove(&self, key: &str) {
         let name = name(key);
-        let _ = fs::remove_file(self.dir.join(&name));
         self.index().remove(&name);
+        let _ = fs::remove_file(self.dir.join(&name));
     }
 
     /// Deletes every thumbnail.
@@ -298,14 +298,15 @@ impl ThumbStore {
     ///
     /// If a file cannot be deleted.
     pub fn clear(&self) -> io::Result<()> {
-        let mut index = self.index();
-        for name in index.files.keys() {
+        // Unlinked after the lock is let go: the UI thread looks colours up
+        // under it, and must not wait on the disk.
+        let files = std::mem::take(&mut *self.index()).files;
+        for name in files.keys() {
             match fs::remove_file(self.dir.join(name)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
             }
         }
-        *index = Index::default();
         Ok(())
     }
 
@@ -318,6 +319,7 @@ impl ThumbStore {
     /// Deletes the least recently used files, never `keep`, until the
     /// folder is within its budget.
     fn evict(&self, keep: Option<&str>) {
+        let mut gone = Vec::new();
         let mut index = self.index();
         while index.total > self.budget {
             let Some(oldest) = index
@@ -329,8 +331,13 @@ impl ThumbStore {
             else {
                 break;
             };
-            let _ = fs::remove_file(self.dir.join(&oldest));
             index.remove(&oldest);
+            gone.push(oldest);
+        }
+        // Unlinked after the lock is let go, as in `clear`.
+        drop(index);
+        for name in gone {
+            let _ = fs::remove_file(self.dir.join(name));
         }
     }
 
