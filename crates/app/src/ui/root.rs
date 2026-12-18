@@ -27,7 +27,7 @@ use super::{
     remote_work::RemoteWorkView,
     schedule::ScheduleView,
     settings::SettingsView,
-    sidebar::{OpenPalette, Sidebar},
+    sidebar::{OpenPalette, Sidebar, ToggleSidebar},
     work::WorkView,
 };
 use crate::{
@@ -122,7 +122,7 @@ impl AppRoot {
             }
         })
         .detach();
-        let sidebar = cx.new(|_| Sidebar::new(activity.clone()));
+        let sidebar = cx.new(|cx| Sidebar::new(activity.clone(), cx));
         Self::follow_navigation(&sidebar, cx);
         cx.subscribe_in(&sidebar, window, |this, _, _: &OpenPalette, window, cx| {
             this.toggle_palette(window, cx);
@@ -286,6 +286,18 @@ impl AppRoot {
     #[must_use]
     pub fn reading(&self) -> &Entity<Reading> {
         &self.reading
+    }
+
+    /// The sidebar, for tests.
+    #[cfg(test)]
+    pub(crate) fn sidebar(&self) -> &Entity<Sidebar> {
+        &self.sidebar
+    }
+
+    /// The library screen, for tests.
+    #[cfg(test)]
+    pub(crate) fn library_view(&self) -> &Entity<LibraryView> {
+        &self.library
     }
 
     /// Home, for tests.
@@ -691,6 +703,9 @@ impl Render for AppRoot {
             .on_action(cx.listener(|this, _: &CloseReading, window, cx| {
                 this.close_reading(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.sidebar.update(cx, |s, cx| s.toggle(window, cx));
+            }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, _, cx| this.back(cx)),
@@ -706,6 +721,7 @@ impl Render for AppRoot {
             .child(self.sidebar.clone())
             .child(
                 div()
+                    .debug_selector(|| "screen".into())
                     .flex_1()
                     .min_w_0()
                     .flex()

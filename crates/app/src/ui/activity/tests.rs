@@ -626,7 +626,10 @@ fn the_keyboard_reaches_opens_and_closes_the_popover(cx: &mut TestAppContext) {
     let services = cx.new(|_| Services::detached());
     let (root, cx) = root(&services, cx);
     let activity = indicator(&root, cx);
-    cx.simulate_keystrokes("tab");
+    // After the sidebar's toggle, Search and its five entries.
+    for _ in 0..8 {
+        cx.simulate_keystrokes("tab");
+    }
     let focused = cx.update(|window, cx| {
         let handle = activity.read(cx).focus_handle().clone();
         handle.is_focused(window)

@@ -389,6 +389,9 @@ nav-home = Inicio
 nav-schedule = Calendario
 nav-search = Buscar
 nav-search-keys = Ctrl K
+sidebar-collapse = Contraer la barra lateral
+sidebar-expand = Expandir la barra lateral
+sidebar-toggle-keys = Ctrl B
 spotlight-airs-today = El episodio { $episode } se emite hoy a las { $time }
 spotlight-behind = { $count ->
     [one] Vas un episodio por detrás
