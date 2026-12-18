@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The outbox of progress updates waiting for a tracker.
+//!
+//! Delivery is at least once: [`Store::outbox_dequeue`] hands out entries
+//! without removing them, and [`Store::outbox_ack`] removes one after the
+//! tracker accepted it. An entry that was sent but not acknowledged, for
+//! example because the app quit, is sent again; updates are absolute, so
+//! sending one twice is harmless.
+
+use domain::ids::{OutboxId, WorkId};
+use domain::outbox::{OutboxEntry, ProgressUpdate};
+use domain::time::Timestamp;
+use domain::tracker::{ListStatus, TrackerKey};
+use rusqlite::params;
+
+use crate::codec::to_u32;
+use crate::error::{Error, Result};
+use crate::store::Store;
+use crate::tracker::require_work;
+
+/// Longest error message kept for an entry.
+const MAX_ERROR_LEN: usize = 1024;
+
+impl Store {
+    /// Queues an update of `work` on `tracker`.
+    ///
+    /// Updates are absolute, so the new entry replaces any older pending one
+    /// for the same work and tracker, and goes to the back of the queue. An
+    /// older entry already handed out by [`Store::outbox_dequeue`] is
+    /// replaced too: acknowledging it later is harmless and leaves the new
+    /// entry queued.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the work does not exist.
+    pub fn outbox_enqueue(
+        &self,
+        work: WorkId,
+        tracker: &TrackerKey,
+        update: ProgressUpdate,
+        at: Timestamp,
+    ) -> Result<OutboxId> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            require_work(tx, work)?;
+            tx.execute(
+                "DELETE FROM outbox WHERE work_id = ?1 AND tracker = ?2",
+                params![work.raw(), tracker.as_str()],
+            )?;
+            let id: i64 = tx.query_row(
+                "INSERT INTO outbox (work_id, tracker, chapters, volumes, status, enqueued_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+                params![
+                    work.raw(),
+                    tracker.as_str(),
+                    update.chapters,
+                    update.volumes,
+                    update.status.map(ListStatus::as_str),
+                    at.as_millis()
+                ],
+                |row| row.get(0),
+            )?;
+            Ok(OutboxId::from_raw(id))
+        })
+    }
+
+    /// Up to `limit` pending entries for `tracker`, oldest first. They stay
+    /// queued until acknowledged.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn outbox_dequeue(&self, tracker: &TrackerKey, limit: usize) -> Result<Vec<OutboxEntry>> {
+        self.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT id, work_id, chapters, volumes, status, enqueued_at, attempts, last_error
+                 FROM outbox WHERE tracker = ?1 ORDER BY id LIMIT ?2",
+            )?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let raws = stmt
+                .query_map(params![tracker.as_str(), limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            raws.into_iter()
+                .map(
+                    |(id, work, chapters, volumes, status, at, attempts, error)| {
+                        Ok(OutboxEntry {
+                            id: OutboxId::from_raw(id),
+                            work: WorkId::from_raw(work),
+                            tracker: tracker.clone(),
+                            update: ProgressUpdate {
+                                chapters: to_u32(chapters, "chapters")?,
+                                volumes: volumes.map(|v| to_u32(v, "volumes")).transpose()?,
+                                status: status
+                                    .map(|s| s.parse::<ListStatus>())
+                                    .transpose()
+                                    .map_err(|e| Error::Invalid(e.to_string()))?,
+                            },
+                            enqueued_at: Timestamp::from_millis(at),
+                            attempts: to_u32(attempts, "attempts")?,
+                            last_error: error,
+                        })
+                    },
+                )
+                .collect()
+        })
+    }
+
+    /// Removes an entry the tracker accepted. Returns whether it was still
+    /// queued; `false` means it was replaced by a newer update meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn outbox_ack(&self, id: OutboxId) -> Result<bool> {
+        self.write(move |tx| Ok(tx.execute("DELETE FROM outbox WHERE id = ?1", [id.raw()])? > 0))
+    }
+
+    /// Records a failed attempt to send an entry, which stays queued.
+    /// Returns whether it was still queued.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn outbox_fail(&self, id: OutboxId, error: &str) -> Result<bool> {
+        let error: String = error.chars().take(MAX_ERROR_LEN).collect();
+        self.write(move |tx| {
+            let updated = tx.execute(
+                "UPDATE outbox SET attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
+                params![id.raw(), error],
+            )?;
+            Ok(updated > 0)
+        })
+    }
+}

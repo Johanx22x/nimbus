@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The sync outbox: order, replacement, acknowledgement and links.
+
+mod common;
+
+use std::path::Path;
+
+use common::{Fixture, at, sample};
+use domain::ids::{OutboxId, WorkId};
+use domain::outbox::ProgressUpdate;
+use domain::tracker::{ListStatus, RemoteId, Score, TrackerKey, TrackerLink};
+use storage::Error;
+
+fn update(chapters: u32) -> ProgressUpdate {
+    ProgressUpdate {
+        chapters,
+        volumes: None,
+        status: None,
+    }
+}
+
+fn setup() -> (Fixture, WorkId, WorkId, TrackerKey) {
+    let f = Fixture::new();
+    f.store
+        .upsert_library(sample(Path::new("/lib")), at(1))
+        .unwrap();
+    let works = f.store.works(None).unwrap();
+    (
+        f,
+        works[0].id,
+        works[1].id,
+        TrackerKey::new("example").unwrap(),
+    )
+}
+
+#[test]
+fn entries_come_out_in_the_order_they_went_in() {
+    let (f, a, b, tracker) = setup();
+    let first = f
+        .store
+        .outbox_enqueue(a, &tracker, update(1), at(10))
+        .unwrap();
+    let second = f
+        .store
+        .outbox_enqueue(b, &tracker, update(4), at(11))
+        .unwrap();
+    let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
+    let order: Vec<_> = pending
+        .iter()
+        .map(|e| (e.id, e.work, e.update.chapters))
+        .collect();
+    assert_eq!(order, [(first, a, 1), (second, b, 4)]);
+    assert_eq!(pending[0].enqueued_at, at(10));
+    assert_eq!(f.store.outbox_dequeue(&tracker, 1).unwrap().len(), 1);
+
+    // Dequeue does not remove; ack does, and only once.
+    assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 2);
+    assert!(f.store.outbox_ack(first).unwrap());
+    assert!(!f.store.outbox_ack(first).unwrap());
+    let left: Vec<_> = f
+        .store
+        .outbox_dequeue(&tracker, 10)
+        .unwrap()
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(left, [second]);
+}
+
+#[test]
+fn a_newer_update_replaces_the_pending_one_and_moves_to_the_back() {
+    let (f, a, b, tracker) = setup();
+    let stale = f
+        .store
+        .outbox_enqueue(a, &tracker, update(1), at(10))
+        .unwrap();
+    f.store
+        .outbox_enqueue(b, &tracker, update(4), at(11))
+        .unwrap();
+    let sent = f.store.outbox_dequeue(&tracker, 1).unwrap();
+    assert_eq!(sent[0].id, stale);
+
+    // While the first is in flight, more reading happens.
+    let fresh = f
+        .store
+        .outbox_enqueue(
+            a,
+            &tracker,
+            ProgressUpdate {
+                chapters: 2,
+                volumes: Some(1),
+                status: Some(ListStatus::Current),
+            },
+            at(12),
+        )
+        .unwrap();
+    assert!(fresh > stale);
+    // The ack of the stale send must not drop the fresh update.
+    assert!(!f.store.outbox_ack(stale).unwrap());
+    let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
+    let order: Vec<_> = pending
+        .iter()
+        .map(|e| (e.work, e.update.chapters))
+        .collect();
+    assert_eq!(order, [(b, 4), (a, 2)]);
+    assert_eq!(pending[1].update.volumes, Some(1));
+    assert_eq!(pending[1].update.status, Some(ListStatus::Current));
+}
+
+#[test]
+fn ids_are_never_reused() {
+    let (f, a, b, tracker) = setup();
+    let first = f
+        .store
+        .outbox_enqueue(a, &tracker, update(1), at(10))
+        .unwrap();
+    assert!(f.store.outbox_ack(first).unwrap());
+    // The table is empty again; a reused id would let a late ack of
+    // `first` remove this entry.
+    let next = f
+        .store
+        .outbox_enqueue(b, &tracker, update(1), at(11))
+        .unwrap();
+    assert!(next > first);
+    assert!(!f.store.outbox_ack(first).unwrap());
+    assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn trackers_have_separate_queues() {
+    let (f, a, _, tracker) = setup();
+    let other = TrackerKey::new("other").unwrap();
+    f.store
+        .outbox_enqueue(a, &tracker, update(1), at(10))
+        .unwrap();
+    f.store
+        .outbox_enqueue(a, &other, update(2), at(11))
+        .unwrap();
+    assert_eq!(
+        f.store.outbox_dequeue(&tracker, 10).unwrap()[0]
+            .update
+            .chapters,
+        1
+    );
+    assert_eq!(
+        f.store.outbox_dequeue(&other, 10).unwrap()[0]
+            .update
+            .chapters,
+        2
+    );
+}
+
+#[test]
+fn failures_are_counted_and_the_entry_stays() {
+    let (f, a, _, tracker) = setup();
+    let id = f
+        .store
+        .outbox_enqueue(a, &tracker, update(1), at(10))
+        .unwrap();
+    assert!(f.store.outbox_fail(id, "offline").unwrap());
+    assert!(f.store.outbox_fail(id, &"x".repeat(5000)).unwrap());
+    let entry = &f.store.outbox_dequeue(&tracker, 10).unwrap()[0];
+    assert_eq!(entry.attempts, 2);
+    assert_eq!(entry.last_error.as_ref().unwrap().len(), 1024);
+    assert!(
+        !f.store
+            .outbox_fail(OutboxId::from_raw(999), "gone")
+            .unwrap()
+    );
+}
+
+#[test]
+fn enqueue_for_an_unknown_work_fails() {
+    let (f, _, _, tracker) = setup();
+    let err = f
+        .store
+        .outbox_enqueue(WorkId::from_raw(999), &tracker, update(1), at(1))
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound { what: "work", .. }), "{err}");
+}
+
+#[test]
+fn links_are_set_replaced_found_and_removed() {
+    let (f, a, b, tracker) = setup();
+    let remote = RemoteId::new("101").unwrap();
+    let mut link = TrackerLink {
+        work: a,
+        tracker: tracker.clone(),
+        remote_id: remote.clone(),
+        status: Some(ListStatus::Planning),
+        score: None,
+        remote_progress: None,
+        synced_at: None,
+    };
+    f.store.set_link(link.clone()).unwrap();
+    link.status = Some(ListStatus::Current);
+    link.score = Some(Score::new(85).unwrap());
+    link.remote_progress = Some(12);
+    link.synced_at = Some(at(50));
+    f.store.set_link(link.clone()).unwrap();
+    assert_eq!(f.store.links(a).unwrap(), [link.clone()]);
+    assert_eq!(f.store.link(a, &tracker).unwrap(), Some(link.clone()));
+
+    // The same entry linked from a second copy of the series.
+    f.store
+        .set_link(TrackerLink {
+            work: b,
+            ..link.clone()
+        })
+        .unwrap();
+    assert_eq!(f.store.works_linked_to(&tracker, &remote).unwrap(), [a, b]);
+
+    assert!(f.store.remove_link(a, &tracker).unwrap());
+    assert!(!f.store.remove_link(a, &tracker).unwrap());
+    assert_eq!(f.store.link(a, &tracker).unwrap(), None);
+    assert_eq!(f.store.works_linked_to(&tracker, &remote).unwrap(), [b]);
+
+    let err = f
+        .store
+        .set_link(TrackerLink {
+            work: WorkId::from_raw(999),
+            ..link
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound { .. }), "{err}");
+}

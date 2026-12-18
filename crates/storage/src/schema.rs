@@ -1,0 +1,125 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The schema, as versioned migrations.
+//!
+//! Never edit a migration that has been released: add a new one. The
+//! version lives in SQLite's `user_version`.
+
+use rusqlite_migration::{M, Migrations};
+
+/// Version 1: library, progress, tracker links, outbox and title search.
+const V1: &str = r"
+CREATE TABLE folders (
+    id   INTEGER PRIMARY KEY,
+    path BLOB NOT NULL UNIQUE
+) STRICT;
+
+CREATE TABLE works (
+    id            INTEGER PRIMARY KEY,
+    folder_id     INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL CHECK (kind IN ('manga', 'anime')),
+    title         TEXT NOT NULL,
+    path          BLOB NOT NULL,
+    missing_since INTEGER,
+    UNIQUE (folder_id, path)
+) STRICT;
+
+CREATE TABLE volumes (
+    id      INTEGER PRIMARY KEY,
+    work_id INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    number  INTEGER NOT NULL CHECK (number >= 0),
+    UNIQUE (work_id, number)
+) STRICT;
+
+-- Paths are relative to the folder; hash is a 32-byte content digest.
+CREATE TABLE chapters (
+    id            INTEGER PRIMARY KEY,
+    work_id       INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    volume_id     INTEGER REFERENCES volumes(id) ON DELETE SET NULL,
+    number        INTEGER CHECK (number >= 0),
+    title         TEXT,
+    path          BLOB NOT NULL,
+    size          INTEGER NOT NULL CHECK (size >= 0),
+    modified      INTEGER NOT NULL,
+    hash          BLOB NOT NULL CHECK (length(hash) = 32),
+    missing_since INTEGER,
+    UNIQUE (work_id, path)
+) STRICT;
+CREATE INDEX chapters_hash ON chapters (hash);
+CREATE INDEX chapters_volume ON chapters (volume_id);
+
+CREATE TABLE chapter_progress (
+    chapter_id INTEGER PRIMARY KEY REFERENCES chapters(id) ON DELETE CASCADE,
+    page       INTEGER NOT NULL CHECK (page >= 0),
+    completed  INTEGER NOT NULL CHECK (completed IN (0, 1)),
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE tracker_links (
+    work_id         INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    tracker         TEXT NOT NULL,
+    remote_id       TEXT NOT NULL,
+    status          TEXT CHECK (status IN
+                        ('planning', 'current', 'completed', 'paused', 'dropped', 'repeating')),
+    score           INTEGER CHECK (score BETWEEN 0 AND 100),
+    remote_progress INTEGER CHECK (remote_progress >= 0),
+    synced_at       INTEGER,
+    PRIMARY KEY (work_id, tracker)
+) STRICT;
+CREATE INDEX tracker_links_remote ON tracker_links (tracker, remote_id);
+
+-- AUTOINCREMENT: an id is never reused, so a late ack cannot remove a
+-- newer entry, and id order is queue order.
+CREATE TABLE outbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_id     INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    tracker     TEXT NOT NULL,
+    chapters    INTEGER NOT NULL CHECK (chapters >= 0),
+    volumes     INTEGER CHECK (volumes >= 0),
+    status      TEXT CHECK (status IN
+                    ('planning', 'current', 'completed', 'paused', 'dropped', 'repeating')),
+    enqueued_at INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error  TEXT
+) STRICT;
+CREATE INDEX outbox_target ON outbox (tracker, work_id);
+
+-- Trigram tokens match substrings in any script, Japanese included, and
+-- fold case and diacritics. Queries shorter than three characters fall
+-- back to LIKE (see search.rs).
+CREATE VIRTUAL TABLE works_fts USING fts5(
+    title,
+    content = 'works',
+    content_rowid = 'id',
+    tokenize = 'trigram case_sensitive 0 remove_diacritics 1'
+);
+CREATE TRIGGER works_fts_insert AFTER INSERT ON works BEGIN
+    INSERT INTO works_fts (rowid, title) VALUES (new.id, new.title);
+END;
+CREATE TRIGGER works_fts_delete AFTER DELETE ON works BEGIN
+    INSERT INTO works_fts (works_fts, rowid, title) VALUES ('delete', old.id, old.title);
+END;
+CREATE TRIGGER works_fts_update AFTER UPDATE OF title ON works BEGIN
+    INSERT INTO works_fts (works_fts, rowid, title) VALUES ('delete', old.id, old.title);
+    INSERT INTO works_fts (rowid, title) VALUES (new.id, new.title);
+END;
+";
+
+const LIST: &[M<'static>] = &[M::up(V1).foreign_key_check()];
+
+/// Every migration, oldest first.
+pub const MIGRATIONS: Migrations<'static> = Migrations::from_slice(LIST);
+
+/// The schema version a fully migrated database has.
+pub const LATEST: usize = LIST.len();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_are_valid() {
+        MIGRATIONS.validate().unwrap();
+    }
+}
