@@ -1,0 +1,1253 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The manga reader: full screen, docked beside the app, or as a mini card
+//! (issue #18).
+//!
+//! A host opens a book with [`ReaderView::new`] and subscribes to
+//! [`ReaderEvent`]s. The view never navigates on its own: it reports what
+//! happened, and the host decides where it lives.
+//!
+//! ```ignore
+//! let reader = cx.new(|cx| ReaderView::new(book, start, Mode::Single, images, cx));
+//! cx.subscribe(&reader, |host, reader, event: &ReaderEvent, cx| match event {
+//!     ReaderEvent::Close => host.close_reader(cx),
+//!     ReaderEvent::Dock | ReaderEvent::Mini | ReaderEvent::Expand => host.relayout(cx),
+//!     ReaderEvent::ProgressChanged { chapter, page } => host.save(*chapter, *page, cx),
+//!     ReaderEvent::ChapterFinished { chapter } => host.finish(*chapter, cx),
+//! })
+//! .detach();
+//! ```
+//!
+//! Where each presentation goes:
+//! - [`Presentation::Full`] fills its parent.
+//! - [`Presentation::Docked`] is a fixed-width column; put it last in a
+//!   horizontal flex row beside the screen being browsed.
+//! - [`Presentation::Mini`] fills its parent with an overlay that only the
+//!   card itself catches the mouse in; make it the last child of a
+//!   `relative()` container that covers the window.
+//!
+//! Key bindings ([`key_bindings`]) work while the reader has focus. In the
+//! docked and mini presentations focus stays with the screen being browsed
+//! until the reader is clicked.
+//!
+//! Progress is debounced. A host that ends a session must call
+//! [`ReaderView::close`] (or read [`ReaderView::pending_progress`]) before
+//! dropping the view: a view cannot send events while it is dropped, so a
+//! page turned less than [`PROGRESS_DEBOUNCE`] before would be lost.
+
+mod layout;
+mod pages;
+mod render;
+mod strip;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use domain::ids::ChapterId;
+use gpui::{
+    Animation, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
+    SharedString, Task, actions, ease_out_quint,
+};
+use reader::{Direction, PageSource};
+
+pub use layout::{
+    CORNER_MARGIN, Corner, DOCK_DEFAULT, DOCK_MAX, DOCK_MIN, Extent, Fit, MAIN_MIN, Mode,
+    Presentation, SCRUB_SEGMENTS, UNKNOWN_PAGE, WHEEL_TURN_PX, clamp_dock, contain, corner_origin,
+    nearest_corner, next_view, page_box, previous_view, scrub_segments, view_at,
+};
+pub use pages::{PageError, PageImage, PageState, TEXTURE_LIMIT};
+pub use strip::{Anchor, Strip};
+
+use crate::{
+    images::{ImageCache, ImageInput, ImageState},
+    scroll::ScrollMotion,
+};
+use layout::WheelTurns;
+use pages::{Slot, Tiles};
+
+/// The key context the reader's bindings live in.
+pub const KEY_CONTEXT: &str = "ReaderView";
+
+/// Progress is reported once page turns pause this long.
+pub const PROGRESS_DEBOUNCE: Duration = Duration::from_millis(750);
+
+/// The full reader hides its bars after the pointer rests this long.
+pub const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
+
+/// How long the page-turn animation lasts.
+pub const TURN_DURATION: Duration = Duration::from_millis(200);
+
+/// How far a turning page slides, in logical pixels.
+pub const TURN_SLIDE: f32 = 24.0;
+
+/// How long the mini card takes to settle in its corner.
+pub const SNAP_DURATION: Duration = Duration::from_millis(180);
+
+/// How much of the screen `PageUp` and `PageDown` scroll the strip by.
+pub const STRIP_PAGE: f32 = 0.9;
+
+/// Pages before and after the current view kept read, so a turn back is
+/// instant too.
+const KEEP_BEHIND: usize = 3;
+const KEEP_AHEAD: usize = 5;
+
+/// Pointer travel before a press on the mini card counts as a drag.
+const DRAG_SLOP: f32 = 4.0;
+
+actions!(
+    reader_view,
+    [
+        /// Turn towards the left: forward in a right-to-left book.
+        TurnLeft,
+        /// Turn towards the right: forward in a left-to-right book.
+        TurnRight,
+        /// The next page or spread; a screen further down the strip.
+        NextPage,
+        /// The previous page or spread; a screen back up the strip.
+        PreviousPage,
+        /// The first page.
+        FirstPage,
+        /// The last page.
+        LastPage,
+        /// Close the reader.
+        CloseReader,
+    ]
+);
+
+/// The reader's key bindings, in the [`KEY_CONTEXT`] context. The host adds
+/// them once with `cx.bind_keys(reader_view::key_bindings())`.
+#[must_use]
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let context = Some(KEY_CONTEXT);
+    vec![
+        KeyBinding::new("left", TurnLeft, context),
+        KeyBinding::new("right", TurnRight, context),
+        KeyBinding::new("pagedown", NextPage, context),
+        KeyBinding::new("pageup", PreviousPage, context),
+        KeyBinding::new("home", FirstPage, context),
+        KeyBinding::new("end", LastPage, context),
+        KeyBinding::new("escape", CloseReader, context),
+    ]
+}
+
+/// A chapter to read.
+#[derive(Clone)]
+pub struct Book {
+    /// Its pages.
+    pub source: Arc<dyn PageSource>,
+    /// The chapter, as progress events name it.
+    pub chapter: ChapterId,
+    /// A key unique to this file, such as its content hash: image cache
+    /// keys are built from it.
+    pub key: SharedString,
+    /// The work's title, for the top bar.
+    pub title: SharedString,
+    /// The chapter's label, such as "Chapter 12", for the top bar.
+    pub chapter_label: SharedString,
+}
+
+/// What the reader tells its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderEvent {
+    /// The user closed the reader. Progress is reported first.
+    Close,
+    /// The reader moved into the docked presentation.
+    Dock,
+    /// The reader moved into the mini presentation.
+    Mini,
+    /// The reader went back to the full presentation.
+    Expand,
+    /// The reader settled on a page: the zero-based index of the last page
+    /// shown, as `domain::progress::ChapterProgress` stores it. Debounced
+    /// by [`PROGRESS_DEBOUNCE`].
+    ProgressChanged {
+        /// The chapter read.
+        chapter: ChapterId,
+        /// The last page shown.
+        page: u32,
+    },
+    /// The last page was shown, or the chapter opened on it. Sent once per
+    /// opened chapter.
+    ChapterFinished {
+        /// The chapter finished.
+        chapter: ChapterId,
+    },
+}
+
+/// A press on the mini card, and how far it has moved.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    /// Pointer position minus card origin when the press began.
+    grab: (f32, f32),
+    /// Where the press began, in window coordinates.
+    start: (f32, f32),
+    /// The card's origin now, inside its area.
+    at: (f32, f32),
+    moved: bool,
+}
+
+/// A press on the page that pans it: the pointer's last position.
+#[derive(Clone, Copy, Debug)]
+struct Pan {
+    last: (f32, f32),
+}
+
+/// The reader.
+// The flags are independent: bars shown, pointer on a bar, chapter
+// finished, prefetch queued.
+#[allow(clippy::struct_excessive_bools)]
+pub struct ReaderView {
+    book: Book,
+    images: Entity<ImageCache>,
+    focus: FocusHandle,
+    direction: Direction,
+
+    page: usize,
+    mode: Mode,
+    fit: Fit,
+    presentation: Presentation,
+
+    slots: HashMap<usize, Slot>,
+    /// Pages the image cache has decoded, held here so that drawing never
+    /// touches the cache: GPUI redraws a view whenever an entity it read
+    /// while rendering changes, and the cache changes for every image in
+    /// the app.
+    decoded: HashMap<usize, Arc<gpui::RenderImage>>,
+    tiles: HashMap<usize, Tiles>,
+    /// Pages the last frame wanted and did not have; loaded after it.
+    missing: Vec<usize>,
+    /// Pages whose bytes the image cache is decoding: only their arrival
+    /// redraws the reader.
+    waiting: HashSet<usize>,
+    /// Sizes of pages decoded so far, so the strip keeps its layout when
+    /// far pages are let go.
+    sizes: HashMap<usize, Extent>,
+    texture_limit: u32,
+
+    controls: bool,
+    over_controls: bool,
+    idle: Option<Task<()>>,
+
+    pending_progress: Option<u32>,
+    reported: Option<u32>,
+    progress: Option<Task<()>>,
+    finished: bool,
+
+    /// The last page turn, for its animation: +1 forward, -1 back, and a
+    /// serial that restarts the animation.
+    turn: (i8, u64),
+    wheel: WheelTurns,
+    /// How far a page taller than the stage is scrolled down, in pixels.
+    page_scroll: f32,
+    /// How far a page wider than the stage is panned right, in pixels.
+    pan_x: f32,
+    pan: Option<Pan>,
+    /// Where the strip is.
+    anchor: Anchor,
+    /// The strip's eased wheel motion: how far the shown offset trails the
+    /// real one when the motion started, and when.
+    lag: Option<(f32, Instant)>,
+    /// The pages the strip drew last.
+    strip_visible: Range<usize>,
+    /// The stage's last laid-out size.
+    stage: Extent,
+    /// The stage's first measured size.
+    first_stage: Option<Extent>,
+    /// A deferred prefetch is pending.
+    prefetch_queued: bool,
+    /// The window's width at the last frame.
+    window_width: f32,
+    /// Device pixels per logical pixel at the last frame.
+    device_scale: f32,
+
+    dock_width: f32,
+    /// A dock resize in progress: pointer x and width when it began.
+    resizing: Option<(f32, f32)>,
+
+    corner: Corner,
+    drag: Option<Drag>,
+    /// The card's last laid-out area: origin and size.
+    mini_area: ((f32, f32), Extent),
+    /// Where the card was dropped, to ease it into its corner.
+    snap: Option<((f32, f32), u64)>,
+
+    /// Frames rendered and pages the strip drew in the last one.
+    #[cfg(test)]
+    stats: (usize, usize),
+}
+
+impl EventEmitter<ReaderEvent> for ReaderView {}
+
+impl Focusable for ReaderView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ReaderView {
+    /// Opens `book` at page `start` in `mode`, drawing pages through
+    /// `images`. The reader starts full; focus it with
+    /// `window.focus(&reader.focus_handle(cx), cx)`.
+    ///
+    /// A chapter that opens on its last page reports
+    /// [`ReaderEvent::ChapterFinished`] right after, so a host subscribing
+    /// in the same update hears it.
+    pub fn new(
+        book: Book,
+        start: usize,
+        mode: Mode,
+        images: Entity<ImageCache>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&images, Self::images_changed).detach();
+        let direction = book.source.direction().unwrap_or(Direction::RightToLeft);
+        let count = book.source.len();
+        let page = view_at(mode, start, count, &|_| false).start;
+        let mut this = Self {
+            book,
+            images,
+            focus: cx.focus_handle(),
+            direction,
+            page,
+            mode,
+            fit: Fit::default(),
+            presentation: Presentation::Full,
+            slots: HashMap::new(),
+            decoded: HashMap::new(),
+            tiles: HashMap::new(),
+            missing: Vec::new(),
+            waiting: HashSet::new(),
+            sizes: HashMap::new(),
+            texture_limit: TEXTURE_LIMIT,
+            controls: true,
+            over_controls: false,
+            idle: None,
+            pending_progress: None,
+            reported: None,
+            progress: None,
+            finished: false,
+            turn: (0, 0),
+            wheel: WheelTurns::default(),
+            page_scroll: 0.0,
+            pan_x: 0.0,
+            pan: None,
+            anchor: Anchor::top_of(page),
+            lag: None,
+            strip_visible: 0..0,
+            stage: Extent::default(),
+            first_stage: None,
+            prefetch_queued: false,
+            window_width: 0.0,
+            device_scale: 1.0,
+            dock_width: DOCK_DEFAULT,
+            resizing: None,
+            corner: Corner::default(),
+            drag: None,
+            mini_area: ((0.0, 0.0), Extent::default()),
+            snap: None,
+            #[cfg(test)]
+            stats: (0, 0),
+        };
+        this.show_controls(cx);
+        this.prefetch(cx);
+        // After the host has subscribed.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, Self::check_finished);
+        })
+        .detach();
+        this
+    }
+
+    /// The book being read.
+    #[must_use]
+    pub fn book(&self) -> &Book {
+        &self.book
+    }
+
+    /// The current page: the first one of the view, or in the strip the
+    /// one at the top edge (the last one once the end is in view).
+    #[must_use]
+    pub fn page(&self) -> usize {
+        self.page
+    }
+
+    /// The pages on screen, in reading order.
+    #[must_use]
+    pub fn visible(&self) -> Range<usize> {
+        self.view_of(self.page)
+    }
+
+    /// The number of pages.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.book.source.len()
+    }
+
+    /// The layout mode.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// How pages are scaled.
+    #[must_use]
+    pub fn fit(&self) -> Fit {
+        self.fit
+    }
+
+    /// Where the reader is drawn.
+    #[must_use]
+    pub fn presentation(&self) -> Presentation {
+        self.presentation
+    }
+
+    /// The docked width asked for, in logical pixels. It is drawn narrower
+    /// when the window leaves less room ([`clamp_dock`]).
+    #[must_use]
+    pub fn dock_width(&self) -> f32 {
+        self.dock_width
+    }
+
+    /// The corner the mini card rests in.
+    #[must_use]
+    pub fn corner(&self) -> Corner {
+        self.corner
+    }
+
+    /// Whether the full reader shows its bars.
+    #[must_use]
+    pub fn controls_visible(&self) -> bool {
+        self.controls
+    }
+
+    /// Files the book left out, as its source reports them.
+    #[must_use]
+    pub fn skipped(&self) -> usize {
+        self.book.source.skipped()
+    }
+
+    /// Where the strip is.
+    #[must_use]
+    pub fn anchor(&self) -> Anchor {
+        self.anchor
+    }
+
+    /// Progress not reported yet: the page a
+    /// [`ReaderEvent::ProgressChanged`] waiting for its debounce would
+    /// carry. A host that drops the view without [`Self::close`] saves
+    /// this itself.
+    #[must_use]
+    pub fn pending_progress(&self) -> Option<u32> {
+        self.pending_progress.filter(|p| self.reported != Some(*p))
+    }
+
+    /// Sets the largest image side the GPU takes, for a host that knows
+    /// the device's limit. Pages decoded later follow it.
+    pub fn set_texture_limit(&mut self, limit: u32) {
+        self.texture_limit = limit.max(1);
+    }
+
+    /// The mode pages are stepped through: the docked and mini readers show
+    /// one page at a time whatever the mode.
+    fn paging(&self) -> Mode {
+        if self.presentation == Presentation::Full {
+            self.mode
+        } else {
+            Mode::Single
+        }
+    }
+
+    /// Whether page `index` is known to be a double page.
+    fn wide(&self, index: usize) -> bool {
+        self.sizes.get(&index).is_some_and(|s| s.w > s.h)
+    }
+
+    /// The view that holds `page` in the current paging.
+    fn view_of(&self, page: usize) -> Range<usize> {
+        view_at(self.paging(), page, self.count(), &|i| self.wide(i))
+    }
+
+    /// Changes the layout mode, keeping the current page in view.
+    pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.page = self.view_of(self.page).start;
+        self.page_scroll = 0.0;
+        self.pan_x = 0.0;
+        self.anchor = Anchor::top_of(self.page);
+        self.lag = None;
+        self.prefetch(cx);
+        cx.notify();
+    }
+
+    /// Changes how pages are scaled.
+    pub fn set_fit(&mut self, fit: Fit, cx: &mut Context<Self>) {
+        self.fit = fit;
+        self.page_scroll = 0.0;
+        self.pan_x = 0.0;
+        cx.notify();
+    }
+
+    /// Moves the reader to another presentation and tells the host with
+    /// [`ReaderEvent::Dock`], [`ReaderEvent::Mini`] or [`ReaderEvent::Expand`].
+    pub fn set_presentation(&mut self, presentation: Presentation, cx: &mut Context<Self>) {
+        if self.presentation == presentation {
+            return;
+        }
+        self.presentation = presentation;
+        self.drag = None;
+        self.resizing = None;
+        self.snap = None;
+        self.pan = None;
+        self.page = self.view_of(self.page).start;
+        if self.paging() == Mode::Webtoon && self.anchor.page != self.page {
+            // The page changed while docked or mini: the strip follows.
+            self.anchor = Anchor::top_of(self.page);
+        }
+        self.lag = None;
+        self.show_controls(cx);
+        cx.emit(match presentation {
+            Presentation::Full => ReaderEvent::Expand,
+            Presentation::Docked => ReaderEvent::Dock,
+            Presentation::Mini => ReaderEvent::Mini,
+        });
+        cx.notify();
+    }
+
+    /// Shows the view that holds `page`.
+    pub fn go_to(&mut self, page: usize, cx: &mut Context<Self>) {
+        if self.count() == 0 {
+            return;
+        }
+        let page = self.view_of(page).start;
+        if self.paging() == Mode::Webtoon {
+            self.anchor = Anchor::top_of(page);
+            self.lag = None;
+        }
+        if page == self.page {
+            self.prefetch(cx);
+            cx.notify();
+            return;
+        }
+        let forward = page > self.page;
+        self.turn = (if forward { 1 } else { -1 }, self.turn.1 + 1);
+        self.page = page;
+        self.page_scroll = 0.0;
+        self.pan_x = 0.0;
+        self.page_changed(cx);
+    }
+
+    /// The next page or spread.
+    pub fn next(&mut self, cx: &mut Context<Self>) {
+        let next = next_view(self.paging(), self.page, self.count(), &|i| self.wide(i));
+        if let Some(page) = next {
+            self.go_to(page, cx);
+        }
+    }
+
+    /// The previous page or spread.
+    pub fn previous(&mut self, cx: &mut Context<Self>) {
+        let previous = previous_view(self.paging(), self.page, self.count(), &|i| self.wide(i));
+        if let Some(page) = previous {
+            self.go_to(page, cx);
+        }
+    }
+
+    /// `PageDown` and `PageUp`: a screen along the strip, a view elsewhere.
+    fn page_key(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.paging() == Mode::Webtoon && self.stage.h > 0.0 {
+            let by = self.stage.h * STRIP_PAGE;
+            let smooth = !cx.reduce_motion() && Self::motion(cx).wheel;
+            self.scroll_strip(if forward { by } else { -by }, smooth, cx);
+        } else if forward {
+            self.next(cx);
+        } else {
+            self.previous(cx);
+        }
+    }
+
+    /// A turn towards the left or the right, following the book's direction.
+    fn turn_towards(&mut self, left: bool, cx: &mut Context<Self>) {
+        let rtl = self.direction == Direction::RightToLeft;
+        if left == rtl {
+            self.next(cx);
+        } else {
+            self.previous(cx);
+        }
+    }
+
+    /// Reports progress now and asks the host to close the reader.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.flush_progress(cx);
+        cx.emit(ReaderEvent::Close);
+    }
+
+    /// Bookkeeping after the current page changed, however it did.
+    fn page_changed(&mut self, cx: &mut Context<Self>) {
+        let view = self.visible();
+        // Zero-based index of the last page shown; books stay far below
+        // u32::MAX pages (BookLimits::max_entries).
+        let shown = u32::try_from(view.end.saturating_sub(1)).unwrap_or(u32::MAX);
+        self.pending_progress = Some(shown);
+        self.progress = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PROGRESS_DEBOUNCE).await;
+            let _ = this.update(cx, Self::flush_progress);
+        }));
+        self.check_finished(cx);
+        self.prefetch(cx);
+        cx.notify();
+    }
+
+    /// Reports the chapter finished the first time its last page shows:
+    /// the last view is current, or the strip's end is on screen.
+    fn check_finished(&mut self, cx: &mut Context<Self>) {
+        let count = self.count();
+        if count == 0 || self.finished {
+            return;
+        }
+        if self.visible().end == count || self.strip_at_end() {
+            self.finished = true;
+            cx.emit(ReaderEvent::ChapterFinished {
+                chapter: self.book.chapter,
+            });
+        }
+    }
+
+    /// Whether the strip, laid out on a measured stage, shows its end.
+    fn strip_at_end(&self) -> bool {
+        if self.paging() != Mode::Webtoon {
+            return false;
+        }
+        let strip = self.strip_layout();
+        !strip.is_empty() && strip.at_end(strip.offset_of(self.anchor, self.stage.h), self.stage.h)
+    }
+
+    /// Runs [`Self::check_finished`] after the current update: layout
+    /// changes found while rendering call this.
+    /// Only while the stage keeps its first measured size: after a resize,
+    /// only input finishes the chapter, so that narrowing the window until
+    /// the whole strip fits does not.
+    fn check_finished_later(&self, cx: &mut Context<Self>) {
+        if self.finished || self.paging() != Mode::Webtoon || self.first_stage != Some(self.stage) {
+            return;
+        }
+        let entity = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = entity.update(cx, Self::check_finished);
+        });
+    }
+
+    fn flush_progress(&mut self, cx: &mut Context<Self>) {
+        self.progress = None;
+        if let Some(page) = self.pending_progress.take()
+            && self.reported != Some(page)
+        {
+            self.reported = Some(page);
+            cx.emit(ReaderEvent::ProgressChanged {
+                chapter: self.book.chapter,
+                page,
+            });
+        }
+    }
+
+    /// Shows the full reader's bars until the pointer rests.
+    fn show_controls(&mut self, cx: &mut Context<Self>) {
+        if !self.controls {
+            self.controls = true;
+            cx.notify();
+        }
+        self.idle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CONTROLS_IDLE).await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.over_controls {
+                    this.controls = false;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The image cache key of page `index`.
+    fn cache_key(&self, index: usize) -> SharedString {
+        format!("reader:{}:{index}", self.book.key).into()
+    }
+
+    /// Reads the pages around the current view and hands them to the image
+    /// cache, and lets go of pages far from it.
+    fn prefetch(&mut self, cx: &mut Context<Self>) {
+        let count = self.count();
+        if count == 0 {
+            return;
+        }
+        let view = self.visible();
+        let wide = |i| self.wide(i);
+        let strip = self.strip_layout();
+        let (behind, ahead) = if self.paging() == Mode::Webtoon && !strip.is_empty() {
+            // Measured in screens, not pages: two screens either way, so
+            // that a screen's jump finds its pages decoded.
+            let screen = self.stage.h;
+            let offset = strip.offset_of(self.anchor, screen);
+            let near = strip.visible((offset - 2.0 * screen).max(0.0), 5.0 * screen);
+            // What the next frame draws, held from now on so that it is
+            // taken from the cache before that frame.
+            let drawn = strip.visible((offset - screen / 2.0).max(0.0), 2.0 * screen);
+            self.strip_visible = if self.strip_visible.is_empty() {
+                drawn
+            } else {
+                self.strip_visible.start.min(drawn.start)..self.strip_visible.end.max(drawn.end)
+            };
+            (near.start, near.end)
+        } else if self.paging() == Mode::Webtoon {
+            (view.start.saturating_sub(1), (view.end + 3).min(count))
+        } else {
+            let paging = self.paging();
+            let ahead = next_view(paging, self.page, count, &wide)
+                .map_or(view.end, |next| view_at(paging, next, count, &wide).end);
+            let behind = previous_view(paging, self.page, count, &wide).unwrap_or(view.start);
+            (behind, ahead)
+        };
+        // Nearest first: the cache decodes the newest request first.
+        let mut wanted: Vec<usize> = (behind..ahead).collect();
+        wanted.sort_by_key(|i| (i.abs_diff(self.page), *i));
+        for index in wanted.into_iter().rev() {
+            self.ensure(index, cx);
+        }
+        let keep = self.keep(behind..ahead);
+        self.slots
+            .retain(|index, slot| keep.contains(index) || matches!(slot, Slot::Failed(_)));
+        self.waiting.retain(|i| keep.contains(i));
+        self.release_unheld(cx);
+    }
+
+    /// The pages this reader holds decoded pixels for: the ones drawn now.
+    /// Every other page lives only in the image cache, within its budget.
+    fn held(&self) -> Range<usize> {
+        let view = self.visible();
+        if self.paging() == Mode::Webtoon && !self.strip_visible.is_empty() {
+            view.start.min(self.strip_visible.start)..view.end.max(self.strip_visible.end)
+        } else {
+            view
+        }
+    }
+
+    /// Runs [`Self::prefetch`] after the current update, once however
+    /// often it is asked for: page sizes found while rendering ask.
+    fn prefetch_later(&mut self, cx: &mut Context<Self>) {
+        if self.prefetch_queued {
+            return;
+        }
+        self.prefetch_queued = true;
+        let entity = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = entity.update(cx, |this, cx| {
+                this.prefetch_queued = false;
+                this.prefetch(cx);
+            });
+        });
+    }
+
+    /// Records a stage measurement. The first one checks whether the
+    /// chapter is already finished; later ones, resizes, do not.
+    fn stage_measured(&mut self, size: Extent, cx: &mut Context<Self>) {
+        self.stage = size;
+        self.clamp_scroll();
+        self.prefetch(cx);
+        if self.first_stage.is_none() && size.w > 0.0 && size.h > 0.0 {
+            self.first_stage = Some(size);
+            self.check_finished(cx);
+        }
+    }
+
+    /// Lets go of decoded pages and tiles that are no longer drawn.
+    fn release_unheld(&mut self, cx: &mut Context<Self>) {
+        let held = self.held();
+        self.decoded.retain(|index, _| held.contains(index));
+        let dropped: Vec<usize> = self
+            .tiles
+            .keys()
+            .copied()
+            .filter(|i| !held.contains(i))
+            .collect();
+        for index in dropped {
+            if let Some(Tiles::Ready(image)) = self.tiles.remove(&index) {
+                for tile in image.tiles {
+                    cx.drop_image(tile, None);
+                }
+            }
+        }
+    }
+
+    /// The pages kept read: around the current view, what the strip
+    /// shows, and `wanted`.
+    fn keep(&self, wanted: Range<usize>) -> Range<usize> {
+        let view = self.visible();
+        let start = self
+            .page
+            .saturating_sub(KEEP_BEHIND)
+            .min(self.strip_visible.start)
+            .min(wanted.start);
+        let end = (view.end + KEEP_AHEAD)
+            .max(self.strip_visible.end)
+            .max(wanted.end);
+        start..end
+    }
+
+    /// Starts reading page `index` unless it is read or being read, and
+    /// asks the cache for it if its bytes are here.
+    fn ensure(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.decoded.contains_key(&index) || self.tiles.contains_key(&index) {
+            return;
+        }
+        match self.slots.get(&index) {
+            Some(Slot::Reading(_) | Slot::Failed(_)) => {}
+            Some(Slot::Bytes(_)) => {
+                if self.poll(index, cx) {
+                    cx.notify();
+                }
+            }
+            None => {
+                let source = Arc::clone(&self.book.source);
+                let task = cx.spawn(async move |this, cx| {
+                    let read = cx
+                        .background_executor()
+                        .spawn(async move { source.read_page(index) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        match read {
+                            Ok(bytes) => {
+                                this.slots.insert(index, Slot::Bytes(bytes.into()));
+                                this.ensure(index, cx);
+                            }
+                            Err(err) => {
+                                tracing::debug!("page {index} could not be read: {err}");
+                                this.slots
+                                    .insert(index, Slot::Failed(PageError::from(&err)));
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+                self.slots.insert(index, Slot::Reading(task));
+            }
+        }
+    }
+
+    /// Asks the cache for page `index`, whose bytes are here. Returns
+    /// whether it is done: decoded, or failed.
+    fn poll(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(Slot::Bytes(bytes)) = self.slots.get(&index) else {
+            return false;
+        };
+        let bytes = Arc::clone(bytes);
+        let key = self.cache_key(index);
+        let state = self.images.update(cx, |cache, cx| {
+            cache.request(key, || ImageInput::Bytes(bytes), cx)
+        });
+        match state {
+            ImageState::Loading => {
+                self.waiting.insert(index);
+                false
+            }
+            ImageState::Ready(image) => {
+                self.waiting.remove(&index);
+                // Its size is known now: spreads and the strip lay out with
+                // it. Pages not drawn stay in the cache only.
+                self.record_size(index, pages::size_of(&image), cx);
+                if self.held().contains(&index) {
+                    self.decoded.insert(index, image);
+                    true
+                } else {
+                    false
+                }
+            }
+            ImageState::Failed(err) => {
+                self.waiting.remove(&index);
+                self.slots
+                    .insert(index, Slot::Failed(PageError::from(&err)));
+                true
+            }
+        }
+    }
+
+    /// The image cache changed: redraws only if one of the pages it was
+    /// decoding for this reader arrived.
+    fn images_changed(&mut self, _: Entity<ImageCache>, cx: &mut Context<Self>) {
+        let waiting: Vec<usize> = self.waiting.iter().copied().collect();
+        let mut arrived = false;
+        for index in waiting {
+            arrived |= self.poll(index, cx);
+        }
+        if arrived {
+            cx.notify();
+        }
+    }
+
+    /// What there is to draw for page `index`, starting its load if needed.
+    pub fn page_state(&mut self, index: usize, cx: &mut Context<Self>) -> PageState {
+        let state = self.lookup(index, cx);
+        if matches!(state, PageState::Loading) {
+            self.ensure(index, cx);
+            return self.lookup(index, cx);
+        }
+        state
+    }
+
+    /// What there is to draw for page `index` while rendering: it never
+    /// touches the image cache, and pages still to load are noted in
+    /// [`Self::missing`] for after the frame.
+    fn drawn(&mut self, index: usize, cx: &mut Context<Self>) -> PageState {
+        let state = self.lookup(index, cx);
+        if matches!(state, PageState::Loading) {
+            self.missing.push(index);
+        }
+        state
+    }
+
+    /// Loads the pages the last frame missed.
+    fn load_missing(&mut self, cx: &mut Context<Self>) {
+        if self.missing.is_empty() {
+            return;
+        }
+        let entity = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = entity.update(cx, |this, cx| {
+                for index in std::mem::take(&mut this.missing) {
+                    this.ensure(index, cx);
+                }
+            });
+        });
+    }
+
+    /// What this reader holds for page `index`.
+    fn lookup(&mut self, index: usize, cx: &mut Context<Self>) -> PageState {
+        if index >= self.count() {
+            return PageState::Failed(PageError::Missing);
+        }
+        match self.tiles.get(&index) {
+            Some(Tiles::Ready(image)) => return PageState::Ready(image.clone()),
+            Some(Tiles::Cutting(_)) => return PageState::Loading,
+            None => {}
+        }
+        if let Some(image) = self.decoded.get(&index).cloned() {
+            let size = pages::size_of(&image);
+            self.record_size(index, size, cx);
+            #[allow(clippy::cast_precision_loss)]
+            let limit = self.texture_limit as f32;
+            return if size.w > limit {
+                PageState::Failed(PageError::TooLarge)
+            } else if size.h > limit {
+                self.decoded.remove(&index);
+                self.cut(index, image, cx);
+                PageState::Loading
+            } else {
+                PageState::Ready(PageImage {
+                    tiles: vec![image],
+                    size,
+                })
+            };
+        }
+        match self.slots.get(&index) {
+            Some(Slot::Failed(err)) => PageState::Failed(*err),
+            _ => PageState::Loading,
+        }
+    }
+
+    /// Cuts a page taller than the texture limit into tiles, then lets the
+    /// cache drop the whole image.
+    fn cut(&mut self, index: usize, image: Arc<gpui::RenderImage>, cx: &mut Context<Self>) {
+        let limit = self.texture_limit;
+        let size = pages::size_of(&image);
+        let task = cx.spawn(async move |this, cx| {
+            let tiles = cx
+                .background_executor()
+                .spawn(async move { pages::cut(&image, limit) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let tiles = tiles.into_iter().map(Arc::new).collect();
+                this.tiles
+                    .insert(index, Tiles::Ready(PageImage { tiles, size }));
+                let key = this.cache_key(index);
+                this.images.update(cx, |cache, cx| cache.forget(&key, cx));
+                cx.notify();
+            });
+        });
+        self.tiles.insert(index, Tiles::Cutting(task));
+    }
+
+    fn record_size(&mut self, index: usize, size: Extent, cx: &mut Context<Self>) {
+        if self.sizes.insert(index, size) != Some(size) {
+            self.clamp_scroll();
+            self.check_finished_later(cx);
+            if self.paging() == Mode::Webtoon {
+                // The strip's screens hold more or fewer pages now.
+                self.prefetch_later(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Forgets page `index` and reads it again.
+    pub fn retry(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.slots.remove(&index);
+        self.tiles.remove(&index);
+        self.decoded.remove(&index);
+        let key = self.cache_key(index);
+        self.images.update(cx, |cache, cx| cache.forget(&key, cx));
+        self.ensure(index, cx);
+        cx.notify();
+    }
+
+    /// The size page `index` is known to have.
+    fn size_of(&self, index: usize) -> Extent {
+        self.sizes.get(&index).copied().unwrap_or(UNKNOWN_PAGE)
+    }
+
+    fn motion(cx: &App) -> ScrollMotion {
+        cx.try_global::<ScrollMotion>().copied().unwrap_or_default()
+    }
+
+    /// Wheel input. `dx` and `dy` are in GPUI's sign: negative moves right
+    /// and down the book.
+    fn wheel(&mut self, dx: f32, dy: f32, notch: bool, cx: &mut Context<Self>) {
+        if dx != 0.0 && self.overflow_x() > 0.0 {
+            self.pan_x = (self.pan_x - dx).clamp(0.0, self.overflow_x());
+            cx.notify();
+        }
+        if dy == 0.0 {
+            return;
+        }
+        if self.paging() == Mode::Webtoon {
+            let smooth = notch && !cx.reduce_motion() && Self::motion(cx).wheel;
+            self.scroll_strip(-dy, smooth, cx);
+            return;
+        }
+        let overflow = self.page_overflow();
+        if overflow > 0.0 {
+            let down = dy < 0.0;
+            let room = if down {
+                self.page_scroll < overflow
+            } else {
+                self.page_scroll > 0.0
+            };
+            if room {
+                self.page_scroll = (self.page_scroll - dy).clamp(0.0, overflow);
+                self.wheel = WheelTurns::default();
+                cx.notify();
+                return;
+            }
+        }
+        match self.wheel.push(dy, notch) {
+            Some(true) => self.next(cx),
+            Some(false) => self.previous(cx),
+            None => {}
+        }
+    }
+
+    /// The column the current view's pages are laid out in.
+    fn view_boxes(&self) -> Vec<Extent> {
+        let view = self.visible();
+        let columns = view.len();
+        view.map(|i| page_box(self.fit, self.stage, columns, self.size_of(i)))
+            .collect()
+    }
+
+    /// How much taller than the stage the current view is.
+    fn page_overflow(&self) -> f32 {
+        if self.presentation != Presentation::Full || self.paging() == Mode::Webtoon {
+            return 0.0;
+        }
+        self.view_boxes().iter().map(|b| b.h).fold(0.0, f32::max) - self.stage.h
+    }
+
+    /// How much wider than the stage the widest thing on it is.
+    fn overflow_x(&self) -> f32 {
+        if self.presentation != Presentation::Full {
+            return 0.0;
+        }
+        let width = if self.paging() == Mode::Webtoon {
+            let fit = self.strip_fit();
+            self.strip_visible
+                .clone()
+                .map(|i| page_box(fit, self.stage, 1, self.size_of(i)).w)
+                .fold(0.0, f32::max)
+        } else {
+            self.view_boxes().iter().map(|b| b.w).sum()
+        };
+        width - self.stage.w
+    }
+
+    /// Keeps the page scroll and pan within what the page now allows.
+    fn clamp_scroll(&mut self) {
+        self.page_scroll = self.page_scroll.clamp(0.0, self.page_overflow().max(0.0));
+        self.pan_x = self.pan_x.clamp(0.0, self.overflow_x().max(0.0));
+    }
+
+    /// How the strip scales pages: as wide as the stage, or at their size.
+    fn strip_fit(&self) -> Fit {
+        if self.fit == Fit::Original {
+            Fit::Original
+        } else {
+            Fit::Width
+        }
+    }
+
+    /// The strip laid out on the current stage; empty until the stage has
+    /// a size, so nothing is drawn or read from a layout of zeros.
+    fn strip_layout(&self) -> Strip {
+        if self.stage.w <= 0.0 || self.stage.h <= 0.0 {
+            return Strip::default();
+        }
+        let fit = self.strip_fit();
+        Strip::new((0..self.count()).map(|i| page_box(fit, self.stage, 1, self.size_of(i)).h))
+    }
+
+    /// How far the shown strip trails the real offset at `now`.
+    fn lag_at(&self, now: Instant) -> f32 {
+        let Some((lag, start)) = self.lag else {
+            return 0.0;
+        };
+        let settle = Self::motion_settle();
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed >= settle {
+            return 0.0;
+        }
+        let s = elapsed.as_secs_f32() / settle.as_secs_f32();
+        let inv = 1.0 - s;
+        lag * inv * inv * inv
+    }
+
+    fn motion_settle() -> Duration {
+        crate::scroll::easing::DEFAULT_SETTLE
+    }
+
+    /// Moves the strip `by` pixels down (negative: up), eased or at once.
+    fn scroll_strip(&mut self, by: f32, smooth: bool, cx: &mut Context<Self>) {
+        let strip = self.strip_layout();
+        let view = self.stage.h;
+        let now = cx.background_executor().now();
+        let old = strip.offset_of(self.anchor, view);
+        let shown = old + self.lag_at(now);
+        let new = (old + by).clamp(0.0, strip.max_offset(view));
+        #[allow(clippy::float_cmp)]
+        if new == old {
+            // Input at the end: a strip resized to fit is finished now.
+            self.check_finished(cx);
+            return;
+        }
+        self.anchor = strip.anchor_at(new);
+        self.lag = smooth.then_some((shown - new, now));
+        let page = if strip.at_end(new, view) {
+            self.count().saturating_sub(1)
+        } else {
+            self.anchor.page
+        };
+        if page == self.page {
+            self.prefetch(cx);
+            cx.notify();
+        } else {
+            self.page = page;
+            self.page_changed(cx);
+        }
+    }
+
+    /// Starts a dock resize at pointer `x`.
+    fn start_resize(&mut self, x: f32) {
+        self.resizing = Some((x, clamp_dock(self.dock_width, self.window_width)));
+    }
+
+    /// Starts panning a page larger than the stage, if it is.
+    fn start_pan(&mut self, x: f32, y: f32) {
+        let strip = self.paging() == Mode::Webtoon;
+        if self.overflow_x() > 0.0 || self.page_overflow() > 0.0 || strip {
+            self.pan = Some(Pan { last: (x, y) });
+        }
+    }
+
+    /// Moves the pointer during a dock resize, a card drag or a pan.
+    fn pointer_moved(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        if let Some((start, width)) = self.resizing {
+            // The panel sits on the right: moving left widens it.
+            self.dock_width = clamp_dock(width + start - x, self.window_width);
+            cx.notify();
+        }
+        if let Some(pan) = self.pan.as_mut() {
+            let (dx, dy) = (x - pan.last.0, y - pan.last.1);
+            pan.last = (x, y);
+            self.pan_x = (self.pan_x - dx).clamp(0.0, self.overflow_x().max(0.0));
+            if self.paging() == Mode::Webtoon {
+                self.scroll_strip(-dy, false, cx);
+            } else {
+                self.page_scroll =
+                    (self.page_scroll - dy).clamp(0.0, self.page_overflow().max(0.0));
+            }
+            cx.notify();
+        }
+        if let Some(drag) = self.drag.as_mut() {
+            if !drag.moved && (x - drag.start.0).hypot(y - drag.start.1) < DRAG_SLOP {
+                return;
+            }
+            drag.moved = true;
+            let ((ox, oy), _) = self.mini_area;
+            drag.at = (x - ox - drag.grab.0, y - oy - drag.grab.1);
+            cx.notify();
+        }
+    }
+
+    /// Ends a dock resize, a pan or a card drag; a dragged card snaps to
+    /// the nearest corner.
+    fn pointer_released(&mut self, cx: &mut Context<Self>) {
+        self.resizing = None;
+        self.pan = None;
+        if let Some(drag) = self.drag.take()
+            && drag.moved
+        {
+            let area = self.mini_area.1;
+            let card = render::MINI_CARD;
+            self.corner = nearest_corner(drag.at.0, drag.at.1, card, area);
+            self.snap = Some((drag.at, self.snap.map_or(0, |(_, n)| n + 1)));
+        }
+        cx.notify();
+    }
+
+    /// Starts a press on the mini card at window position `(x, y)`.
+    fn start_drag(&mut self, x: f32, y: f32) {
+        let ((ox, oy), area) = self.mini_area;
+        let origin = self.card_origin(area);
+        self.drag = Some(Drag {
+            grab: (x - ox - origin.0, y - oy - origin.1),
+            start: (x, y),
+            at: origin,
+            moved: false,
+        });
+    }
+
+    fn card_origin(&self, area: Extent) -> (f32, f32) {
+        match self.drag {
+            Some(drag) if drag.moved => drag.at,
+            _ => corner_origin(self.corner, render::MINI_CARD, area),
+        }
+    }
+}
+
+/// The page-turn animation, or none when the system asks for reduced
+/// motion.
+#[must_use]
+pub fn turn_animation(cx: &App) -> Option<Animation> {
+    (!cx.reduce_motion()).then(|| Animation::new(TURN_DURATION).with_easing(ease_out_quint()))
+}
+
+/// The corner-snap animation, or none when the system asks for reduced
+/// motion.
+#[must_use]
+pub fn snap_animation(cx: &App) -> Option<Animation> {
+    (!cx.reduce_motion()).then(|| Animation::new(SNAP_DURATION).with_easing(ease_out_quint()))
+}

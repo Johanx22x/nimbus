@@ -595,13 +595,42 @@ impl WorkView {
     }
 }
 
+impl WorkView {
+    /// The glass button that names where it returns.
+    fn back_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .id("work-back")
+            .debug_selector(|| "work-back".into())
+            .h(px(40.0))
+            .pl(px(10.0))
+            .pr(px(14.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(theme.radii.pill)
+            .bg(theme.colors.overlay)
+            .text_size(theme.text.body)
+            .cursor_pointer()
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(Back)))
+            .child("‹")
+            .child(self.back_label.clone())
+    }
+}
+
 impl Render for WorkView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let Some(item) = self.item(cx) else {
+            // Nothing to show, but the way back is always there.
             return div()
                 .p(theme.spacing.xl)
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(theme.spacing.lg)
+                .child(self.back_button(cx))
                 .child(super::muted(cx.t("work-missing"), cx))
                 .into_any_element();
         };
@@ -639,24 +668,10 @@ impl Render for WorkView {
                     )))
                     .child(
                         div()
-                            .id("work-back")
-                            .debug_selector(|| "work-back".into())
                             .absolute()
                             .top(px(18.0))
                             .left(side)
-                            .h(px(40.0))
-                            .pl(px(10.0))
-                            .pr(px(14.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .rounded(theme.radii.pill)
-                            .bg(c.overlay)
-                            .text_size(theme.text.body)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Back)))
-                            .child("‹")
-                            .child(self.back_label.clone()),
+                            .child(self.back_button(cx)),
                     ),
             )
             .child(

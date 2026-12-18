@@ -205,6 +205,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "jiff",
  "parser",
  "reader",
  "rusqlite",
@@ -221,6 +222,7 @@ dependencies = [
  "unic-langid",
  "zbus 5.19.0",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

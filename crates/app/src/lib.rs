@@ -22,6 +22,7 @@ pub mod images;
 pub mod links;
 pub mod nav;
 pub mod prefs;
+pub mod reader_view;
 pub mod scroll;
 pub mod services;
 pub mod settings;

@@ -35,8 +35,13 @@ impl MediaKind {
 /// A screen the app can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
-    /// The user's library: the start screen.
+    /// Home: the Spotlight, this week and what is new. The start screen.
+    Home,
+    /// The user's library.
     Library,
+    /// The airing schedule. A placeholder until the tracker's airing
+    /// times land.
+    Schedule,
     /// One work's detail page.
     Work(WorkKey),
     /// The manga reader, open on a work.
@@ -61,7 +66,7 @@ pub const MAX_BACK: usize = 64;
 
 impl Default for History {
     fn default() -> Self {
-        Self::new(Route::Library)
+        Self::new(Route::Home)
     }
 }
 
@@ -152,8 +157,13 @@ mod tests {
     }
 
     #[test]
+    fn home_is_the_start_screen() {
+        assert_eq!(History::default().current(), Route::Home);
+    }
+
+    #[test]
     fn back_and_forward_walk_the_history() {
-        let mut history = History::default();
+        let mut history = History::new(Route::Library);
         assert!(history.navigate(Route::Work(WorkKey(1))));
         assert!(history.navigate(Route::Reader(WorkKey(1))));
         assert!(history.back());
@@ -170,7 +180,7 @@ mod tests {
 
     #[test]
     fn navigating_drops_the_forward_history() {
-        let mut history = History::default();
+        let mut history = History::new(Route::Library);
         history.navigate(Route::Settings);
         history.back();
         assert!(history.can_go_forward());
@@ -183,7 +193,7 @@ mod tests {
     #[test]
     fn navigating_to_the_current_route_is_a_no_op() {
         let mut history = History::default();
-        assert!(!history.navigate(Route::Library));
+        assert!(!history.navigate(Route::Home));
         assert!(!history.can_go_back());
     }
 
