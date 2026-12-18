@@ -10,10 +10,10 @@
 //! It is its own view so that hovering an entry redraws only the
 //! sidebar; the root caches the screen beside it.
 
-use std::time::{Duration, Instant};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    Animation, AnimationExt as _, App, Context, Entity, EventEmitter, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, Transformation, Window, div, linear_color_stop,
     linear_gradient, prelude::FluentBuilder as _, px, size,
@@ -108,26 +108,12 @@ fn grow(t: f32) -> f32 {
 /// settings stay out of its frames, and quick folds save once.
 pub const SAVE_AFTER: Duration = Duration::from_millis(500);
 
-/// The last fold or unfold: the widths it slides between, when it
-/// started, and how many there were, which keys the animation.
+/// The last fold or unfold: the width it slides from, and how many there
+/// were, which keys the animation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Slide {
     from: Pixels,
-    to: Pixels,
-    started: Instant,
     moves: usize,
-}
-
-impl Slide {
-    /// The width on screen at `now`, as the animation draws it.
-    fn width_at(&self, now: Instant, length: Duration) -> Pixels {
-        let t = now.saturating_duration_since(self.started).as_secs_f32()
-            / length.as_secs_f32().max(f32::EPSILON);
-        if t >= 1.0 {
-            return self.to;
-        }
-        self.from + (self.to - self.from) * theme::ease_out(t)
-    }
 }
 
 /// The highlight pill: the entry it slides from, the one it ends on, and
@@ -160,8 +146,13 @@ pub struct Sidebar {
     toggle_focus: FocusHandle,
     /// The pointer is over the fold button: its icon brightens.
     toggle_hovered: bool,
-    /// Saves the choice once the folding stops ([`SAVE_AFTER`]).
+    /// Saves the choice once the folding stops ([`SAVE_AFTER`]); `None`
+    /// once saved.
     save: Option<gpui::Task<()>>,
+    /// The width GPUI last drew, mid-slide included: a fold during a
+    /// slide starts from it. The animation times itself on the executor's
+    /// clock, so this is read from what it drew, not worked out again.
+    drawn: Rc<Cell<Pixels>>,
     /// How many times the sidebar was drawn, for tests.
     #[cfg(test)]
     pub(crate) renders: usize,
@@ -174,6 +165,14 @@ impl Sidebar {
     /// A sidebar around `activity`, on Home, folded as the settings say.
     #[must_use]
     pub fn new(activity: Entity<ActivityIndicator>, cx: &mut Context<Self>) -> Self {
+        // A fold saved late must not be lost: on quit, or when the window
+        // closes and drops the sidebar, it is saved at once.
+        cx.on_app_quit(|this, cx| {
+            this.save_now(cx);
+            async {}
+        })
+        .detach();
+        cx.on_release(Self::save_now).detach();
         Self {
             route: Route::Home,
             activity,
@@ -184,6 +183,7 @@ impl Sidebar {
             toggle_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             toggle_hovered: false,
             save: None,
+            drawn: Rc::new(Cell::new(px(0.0))),
             #[cfg(test)]
             renders: 0,
         }
@@ -225,18 +225,15 @@ impl Sidebar {
         if is_narrow(window) {
             return;
         }
-        let theme = Theme::get(cx);
-        let settled = self.width(window, theme);
-        // A fold during the last slide starts where the edge is now.
-        let from = match self.slide {
-            Some(slide) if !cx.reduce_motion() => slide.width_at(Instant::now(), theme.motion.fast),
-            _ => settled,
+        let from = if self.slide.is_some() {
+            // Where the edge is now, mid-slide or settled.
+            self.drawn.get()
+        } else {
+            self.width(window, Theme::get(cx))
         };
         self.collapsed = !self.collapsed;
         self.slide = Some(Slide {
             from,
-            to: self.width(window, theme),
-            started: Instant::now(),
             moves: self.slide.map_or(0, |s| s.moves) + 1,
         });
         // The button moves away from under the pointer.
@@ -245,12 +242,17 @@ impl Sidebar {
         // redraws: wait until the folding stops, then save once.
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_AFTER).await;
-            let _ = this.update(cx, |this, cx| {
-                let collapsed = this.collapsed;
-                Prefs::record(cx, |s| s.sidebar.collapsed = collapsed);
-            });
+            let _ = this.update(cx, |this, cx| this.save_now(cx));
         }));
         cx.notify();
+    }
+
+    /// Saves a fold that waits to be saved.
+    fn save_now(&mut self, cx: &mut App) {
+        if self.save.take().is_some() {
+            let collapsed = self.collapsed;
+            Prefs::record(cx, |s| s.sidebar.collapsed = collapsed);
+        }
     }
 
     /// The whole sidebar. Its width slides on its own track, under
@@ -277,13 +279,20 @@ impl Sidebar {
         let track = div().h_full().w(width - border);
         // With reduced motion GPUI draws where it ends.
         let track = match self.slide {
-            Some(Slide { from, moves, .. }) => track
-                .with_animation(
-                    ("sidebar-slide", moves),
-                    Animation::new(theme.motion.fast).with_easing(theme::ease_out),
-                    move |d, t| d.w(from + (width - from) * t - border),
-                )
-                .into_any_element(),
+            Some(Slide { from, moves }) => {
+                let drawn = Rc::clone(&self.drawn);
+                track
+                    .with_animation(
+                        ("sidebar-slide", moves),
+                        Animation::new(theme.motion.fast).with_easing(theme::ease_out),
+                        move |d, t| {
+                            let w = from + (width - from) * t;
+                            drawn.set(w);
+                            d.w(w - border)
+                        },
+                    )
+                    .into_any_element()
+            }
             None => track.into_any_element(),
         };
         let content = div()

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::time::Duration;
+
 use gpui::{
     AppContext as _, Bounds, Entity, KeyUpEvent, Keystroke, Modifiers, Pixels, TestAppContext,
     VisualTestContext, px, size,
@@ -154,6 +156,9 @@ fn the_width_slides_and_nothing_wraps_on_the_way(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-b ctrl-b");
     cx.run_until_parked();
     assert!((width(cx) - px(68.0)).abs() < px(0.5));
+    // GPUI times the slides on the executor's clock: let the last one end
+    // before motion comes back, or it would play from its start.
+    cx.executor().advance_clock(Duration::from_secs(1));
     cx.update(|_, cx| cx.set_reduce_motion(false));
     cx.simulate_keystrokes("ctrl-b");
     cx.run_until_parked();
@@ -177,19 +182,56 @@ fn the_width_slides_and_nothing_wraps_on_the_way(cx: &mut TestAppContext) {
 fn a_fold_during_a_slide_starts_where_the_edge_is(cx: &mut TestAppContext) {
     init(cx);
     let (_root, cx) = root(cx, 1280.0, 800.0);
+    let length = cx.update(|_, cx| Theme::get(cx).motion.fast);
+    let half = length / 2;
+    let eased = crate::theme::ease_out(0.5);
+    let near = |a: Pixels, b: f32| (a - px(b)).abs() < px(0.5);
+    // Time passes on the executor's clock; the next frame draws it.
+    let wait = |cx: &mut VisualTestContext, d: Duration| {
+        cx.executor().advance_clock(d);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+
+    // Halfway through the fold, on the executor's clock as GPUI times it.
     cx.simulate_keystrokes("ctrl-b");
     cx.run_until_parked();
-    let folding = width(cx);
-    assert!(
-        folding > px(200.0),
-        "the fold has barely begun: {folding:?}"
-    );
+    assert!(near(width(cx), 232.0), "it starts where it was");
+    wait(cx, half);
+    let mid = 232.0 + (68.0 - 232.0) * eased;
+    assert!(near(width(cx), mid), "{:?}, eased {mid}", width(cx));
+
     // Changed its mind: it opens again from there, not from the rail.
     cx.simulate_keystrokes("ctrl-b");
     cx.run_until_parked();
-    let w = width(cx);
-    assert!(w > px(200.0), "no jump to the rail: {w:?}");
+    assert!(near(width(cx), mid), "no jump: {:?}", width(cx));
+    wait(cx, half);
+    let back = mid + (232.0 - mid) * eased;
+    assert!(near(width(cx), back), "{:?}, eased {back}", width(cx));
+    wait(cx, length);
+    assert!(near(width(cx), 232.0));
     assert!(!collapsed_setting(cx));
+}
+
+#[gpui::test]
+fn a_fold_not_yet_saved_is_saved_when_the_window_closes(cx: &mut TestAppContext) {
+    init(cx);
+    let (root, vcx) = root(cx, 1280.0, 800.0);
+    vcx.simulate_keystrokes("ctrl-b");
+    drop(root);
+    vcx.update(|window, _| window.remove_window());
+    vcx.run_until_parked();
+    // Before the save was due.
+    assert!(cx.update(|cx| Prefs::settings(cx).sidebar.collapsed));
+}
+
+#[gpui::test]
+fn a_fold_not_yet_saved_is_saved_when_the_app_quits(cx: &mut TestAppContext) {
+    init(cx);
+    let (_root, vcx) = root(cx, 1280.0, 800.0);
+    vcx.simulate_keystrokes("ctrl-b");
+    cx.update(gpui::App::shutdown);
+    assert!(cx.update(|cx| Prefs::settings(cx).sidebar.collapsed));
 }
 
 #[gpui::test]
