@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{
     i18n::Translate,
-    images::ImageCache,
+    images::{ImageCache, ImageState},
     nav::{MediaKind, Route, WorkKey},
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
@@ -520,8 +520,26 @@ impl Palette {
                         Some(year) => format!("{year} · {}", cx.t("palette-not-in-lists")),
                         None => cx.t("palette-not-in-lists").to_string(),
                     };
+                    // The tracker's cover, as the cards draw it: the same
+                    // cached copy, generated art while there is none.
+                    let sources = cover::sources(None, hit.cover.as_ref());
+                    let shown = hit.cover.as_ref().is_some_and(|url| {
+                        matches!(
+                            cover::remote_state(url, &self.images, cx),
+                            Some(ImageState::Ready(_))
+                        )
+                    });
+                    let art =
+                        cover::first_of(&hit.title, &sources, &self.images, false, px(4.0), cx);
+                    let art = div()
+                        .size_full()
+                        .when(shown, |d| {
+                            d.debug_selector(move || format!("palette-cover-{ix}"))
+                        })
+                        .child(art)
+                        .into_any_element();
                     (
-                        thumb(cover::generated(&hit.title, false, px(4.0), cx)),
+                        thumb(art),
                         hit.title.clone().into(),
                         Some(note.into()),
                         Some(kind_badge(tab, cx).into_any_element()),
@@ -929,5 +947,159 @@ mod tests {
         let scroll = palette.read_with(cx, |p, _| p.scroll.clone());
         let at = bounds(cx, "palette-results").center();
         crate::scroll::testing::assert_wheel_is_eased(cx, &scroll, at);
+    }
+
+    /// Tracker hits for each query, with covers named after it: two per
+    /// query, `cover/<query>/<n>.png`. Notes the queries it is asked.
+    #[derive(Default)]
+    struct Covered(std::sync::Mutex<Vec<String>>);
+
+    impl search::SearchSource for Covered {
+        fn search(&self, query: &str) -> Vec<RemoteHit> {
+            self.0.lock().unwrap().push(query.to_owned());
+            (1..=2_u64)
+                .map(|n| {
+                    let mut media = fake::entry(
+                        RKind::Manga,
+                        900 + n,
+                        &format!("{query} {n}"),
+                        ListStatus::Current,
+                        0,
+                    )
+                    .media;
+                    media.synonyms.clear();
+                    RemoteHit {
+                        cover: Some(crate::ui::cover::testing::url(&format!(
+                            "cover/{query}/{n}.png"
+                        ))),
+                        ..RemoteHit::from_media(&media)
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// Serves a small image for every address, and notes what it is
+    /// asked for.
+    #[derive(Default)]
+    struct Serving(std::sync::Mutex<Vec<String>>);
+
+    impl crate::services::covers::CoverFetch for Serving {
+        fn fetch(&self, url: &tracker::ImageUrl) -> Result<Vec<u8>, String> {
+            self.0.lock().unwrap().push(url.as_str().to_owned());
+            Ok(crate::images::decode::tests::png(8, 12))
+        }
+    }
+
+    impl Serving {
+        fn install(cx: &mut VisualTestContext) -> Arc<Self> {
+            let s = Arc::new(Self::default());
+            let fetch: Arc<dyn crate::services::covers::CoverFetch> = s.clone();
+            cx.update(|_, cx| cx.set_global(crate::services::covers::Covers::with(fetch)));
+            s
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// A palette whose tracker search is [`Covered`].
+    fn with_tracker(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Palette>, Arc<Covered>, &mut VisualTestContext) {
+        let source = Arc::new(Covered::default());
+        let search: Arc<dyn search::SearchSource> = source.clone();
+        cx.update(|cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(crate::services::home::NoAiring),
+                search,
+            });
+        });
+        let (palette, _, cx) = open(cx);
+        (palette, source, cx)
+    }
+
+    /// Asserts the tracker rows come first: nothing in the library or
+    /// among the screens matches the queries of these tests.
+    fn hits_first(palette: &Entity<Palette>, cx: &mut VisualTestContext) {
+        palette.read_with(cx, |p, _| {
+            assert_eq!(p.rows()[..2], [Row::Tracker(0), Row::Tracker(1)]);
+        });
+    }
+
+    fn draws(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds(selector).is_some()
+    }
+
+    #[gpui::test]
+    fn tracker_results_show_their_covers(cx: &mut TestAppContext) {
+        let (palette, _, cx) = with_tracker(cx);
+        let images = Serving::install(cx);
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        hits_first(&palette, cx);
+        // The first draw asks for the covers; the next shows them.
+        draws(cx, "palette");
+        assert!(draws(cx, "palette-cover-0"), "the image is drawn");
+        assert!(draws(cx, "palette-cover-1"));
+        let mut asked = images.asked();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                "https://img.example.test/cover/kite/1.png",
+                "https://img.example.test/cover/kite/2.png"
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_cover_that_arrives_redraws_the_palette(cx: &mut TestAppContext) {
+        let (palette, _, cx) = with_tracker(cx);
+        let images = Serving::install(cx);
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        // No draw is forced here: the window draws again only when the
+        // palette says it changed. The frame that showed the hits asked
+        // for their covers; the one after shows them only if the palette
+        // redraws when they come in.
+        cx.run_until_parked();
+        hits_first(&palette, cx);
+        assert_eq!(images.asked().len(), 2, "the hits' frame asked for them");
+        assert!(
+            cx.debug_bounds("palette-cover-0").is_some(),
+            "the last frame drawn shows the cover"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_on_asks_no_covers_for_the_queries_left_behind(cx: &mut TestAppContext) {
+        let (_, source, cx) = with_tracker(cx);
+        let images = Serving::install(cx);
+        for ch in ["k", "i", "t", "e"] {
+            cx.simulate_input(ch);
+            cx.executor().advance_clock(DEBOUNCE / 3);
+            draws(cx, "palette");
+        }
+        cx.executor().advance_clock(DEBOUNCE);
+        draws(cx, "palette");
+        draws(cx, "palette");
+        assert_eq!(
+            *source.0.lock().unwrap(),
+            ["kite"],
+            "one search, when typing paused"
+        );
+        let asked = images.asked();
+        assert_eq!(asked.len(), 2);
+        assert!(
+            asked.iter().all(|u| u.contains("/cover/kite/")),
+            "only the settled query's covers: {asked:?}"
+        );
     }
 }

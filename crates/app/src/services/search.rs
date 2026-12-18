@@ -10,9 +10,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tracker::{Media, TitleLanguage, sync::WorkKey as RemoteKey};
+use tracker::{ImageUrl, Media, MediaCard, TitleLanguage, sync::WorkKey as RemoteKey};
 
-use super::{catalog::ReadTag, library::Item, sync::normalise};
+use super::{catalog::ReadTag, covers, library::Item, sync::normalise};
 
 /// One work the tracker found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,10 @@ pub struct RemoteHit {
     /// Every title it has, so it can be titled again in another language
     /// ([`RemoteHit::retitle`]).
     pub titles: tracker::Title,
+    /// The cover the tracker sent with it, if any: the address the
+    /// app's cards use ([`covers::best`]), so the palette shares their
+    /// downloaded and resized copy.
+    pub cover: Option<ImageUrl>,
 }
 
 impl RemoteHit {
@@ -46,6 +50,17 @@ impl RemoteHit {
             title: media.title.preferred_in(language).unwrap_or("?").to_owned(),
             year: media.start_year,
             titles: media.title.clone(),
+            cover: None,
+        }
+    }
+
+    /// A hit for the work on `card`, titled in `language` first, with the
+    /// card's cover.
+    #[must_use]
+    pub fn from_card_in(card: &MediaCard, language: TitleLanguage) -> Self {
+        Self {
+            cover: covers::best(&card.cover),
+            ..Self::from_media_in(&card.media, language)
         }
     }
 

@@ -2086,6 +2086,7 @@ mod tests {
             title: "Kingdom of Old".into(),
             year: None,
             titles: tracker::Title::default(),
+            cover: None,
         }];
         palette.update(cx, |p, cx| p.apply_hits(old, stale, cx));
         assert!(
