@@ -13,7 +13,7 @@
 
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use fluent_bundle::FluentArgs;
@@ -86,8 +86,13 @@ pub struct ScheduleView {
     refresh: Option<Task<()>>,
     /// The session the last request was made under.
     session: SessionState,
-    /// A fixed clock, for tests; the system clock without it.
-    fixed_now: Option<SystemTime>,
+    /// The local date the window on screen was laid out for.
+    laid_out_on: Date,
+    /// How many times the refresh timer fired, for tests.
+    ticks: usize,
+    /// A test clock: a start time, moved along by the executor's clock
+    /// from the instant it was read. The system clock without it.
+    test_clock: Option<(SystemTime, Instant)>,
     tz: TimeZone,
 }
 
@@ -124,6 +129,7 @@ impl ScheduleView {
         })
         .detach();
         let session = services.read(cx).status().session.clone();
+        let test_clock = fixed_now.map(|t| (t, cx.background_executor().now()));
         let today = home::local_date(fixed_now.unwrap_or_else(SystemTime::now), &tz)
             .unwrap_or_else(|| jiff::civil::date(1970, 1, 1));
         let mut this = Self {
@@ -136,19 +142,26 @@ impl ScheduleView {
             fetch: None,
             refresh: None,
             session,
-            fixed_now,
+            laid_out_on: today,
+            ticks: 0,
+            test_clock,
             tz,
         };
         this.load(true, cx);
         this
     }
 
-    fn now(&self) -> SystemTime {
-        self.fixed_now.unwrap_or_else(SystemTime::now)
+    fn now(&self, cx: &App) -> SystemTime {
+        match self.test_clock {
+            Some((start, at)) => {
+                start + cx.background_executor().now().saturating_duration_since(at)
+            }
+            None => SystemTime::now(),
+        }
     }
 
-    fn today(&self) -> Date {
-        home::local_date(self.now(), &self.tz).unwrap_or(self.cursor.anchor)
+    fn today(&self, cx: &App) -> Date {
+        home::local_date(self.now(cx), &self.tz).unwrap_or(self.cursor.anchor)
     }
 
     fn items(&self, cx: &App) -> Vec<Item> {
@@ -181,7 +194,9 @@ impl ScheduleView {
         let items = self.items(cx);
         let query = Query::for_scope(self.scope, &items);
         let source = Schedules::get(cx);
-        let (scope, cursor, today, tz) = (self.scope, self.cursor, self.today(), self.tz.clone());
+        let today = self.today(cx);
+        self.laid_out_on = today;
+        let (scope, cursor, tz) = (self.scope, self.cursor, self.tz.clone());
         // Replacing the task drops the request before it. The answer is
         // laid out off the UI thread too: a source may return a lot.
         self.fetch = Some(cx.spawn(async move |this, cx| {
@@ -209,18 +224,45 @@ impl ScheduleView {
         if let Err(err) = &answer {
             tracing::warn!(?err, "the schedule could not be read");
         }
-        let airings: Vec<Airing> = answer
-            .as_ref()
-            .map_or_else(|_| Vec::new(), |t| t.drawn.clone());
         self.answer = Some(answer);
-        // "Aired" and "today" change as episodes air and at midnight.
-        self.refresh = home::next_refresh(&airings, self.now(), &self.tz).map(|wait| {
+        self.arm_refresh(cx);
+        cx.notify();
+    }
+
+    /// Sets the timer for the next change on screen: an episode drawn
+    /// turning "aired", or midnight.
+    fn arm_refresh(&mut self, cx: &mut Context<Self>) {
+        let drawn: &[Airing] = match &self.answer {
+            Some(Ok(t)) => &t.drawn,
+            _ => &[],
+        };
+        let now = self.now(cx);
+        self.refresh = home::next_refresh(drawn, now, &self.tz).map(|wait| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
-                let _ = this.update(cx, |_, cx| cx.notify());
+                let _ = this.update(cx, Self::tick);
             })
         });
+    }
+
+    /// The refresh timer fired: redraw, and after midnight move the
+    /// current week or month along with today and lay it out again.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.ticks += 1;
+        let today = self.today(cx);
+        if today == self.laid_out_on {
+            self.arm_refresh(cx);
+        } else {
+            self.cursor.roll_over(self.laid_out_on, today);
+            self.load(false, cx);
+        }
         cx.notify();
+    }
+
+    /// How many times the refresh timer fired.
+    #[must_use]
+    pub fn ticks(&self) -> usize {
+        self.ticks
     }
 
     /// What the screen shows now.
@@ -256,7 +298,7 @@ impl ScheduleView {
     /// Switches between the week and the month.
     pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
         if self.cursor.view != view {
-            let today = self.today();
+            let today = self.today(cx);
             self.cursor.set_view(view, today);
             self.load(true, cx);
         }
@@ -270,7 +312,7 @@ impl ScheduleView {
 
     /// Back to today.
     pub fn go_today(&mut self, cx: &mut Context<Self>) {
-        let today = self.today();
+        let today = self.today(cx);
         self.cursor.today(today);
         self.load(true, cx);
     }
@@ -474,7 +516,7 @@ impl ScheduleView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let route = e.route;
-        let aired = e.aired(self.now());
+        let aired = e.aired(self.now(cx));
         let mark = e.mine && self.scope == Scope::Everything;
         let mut args = FluentArgs::new();
         args.set("episode", e.episode);
@@ -1133,6 +1175,32 @@ mod tests {
         assert!(r.drawn("schedule-entry-0-59"));
         assert!(!r.drawn("schedule-entry-0-60"));
         assert!(r.drawn("schedule-column-more-0"));
+    }
+
+    #[gpui::test]
+    fn the_screen_redraws_as_each_episode_airs_and_moves_on_at_midnight(cx: &mut TestAppContext) {
+        let soon = vec![
+            listing(1, 5, noon() + HOUR, None),
+            listing(1, 6, noon() + HOUR * 2, None),
+        ];
+        let mut r = rig(cx, Ok(soon));
+        let ticks = |r: &mut Rig<'_>| r.view.read_with(r.cx, |v, _| v.ticks());
+        let wait = |r: &mut Rig<'_>, d| {
+            r.cx.executor().advance_clock(d);
+            r.cx.run_until_parked();
+        };
+        wait(&mut r, Duration::from_secs(3599));
+        assert_eq!(ticks(&mut r), 0, "not before the first airs");
+        wait(&mut r, Duration::from_secs(1));
+        assert_eq!(ticks(&mut r), 1);
+        wait(&mut r, HOUR);
+        assert_eq!(ticks(&mut r), 2, "the timer was set again");
+        let calls = r.source.calls.lock().unwrap().len();
+        // Then midnight: this week starts on the new today.
+        wait(&mut r, HOUR * 10);
+        assert_eq!(ticks(&mut r), 3);
+        assert_eq!(r.cursor().anchor, date(2026, 12, 18));
+        assert_eq!(r.source.calls.lock().unwrap().len(), calls + 1);
     }
 
     #[gpui::test]
