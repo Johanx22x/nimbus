@@ -3,9 +3,10 @@
 
 //! The tracker session: where the token comes from, and who it belongs to.
 //!
-//! The token is only ever loaded through [`TokenSource`]; in the running
-//! app that is [`Keyring`], the tracker crate's secret store (ADR 0006),
-//! which never reads or writes a file. Tests hand in a token directly.
+//! The token is only ever loaded, saved and removed through
+//! [`TokenSource`]; in the running app that is [`Keyring`], the tracker
+//! crate's secret store (ADR 0006), which never reads or writes a file.
+//! Tests hand in a token directly, or use a fake store.
 
 use std::{
     sync::{Arc, PoisonError, RwLock},
@@ -14,14 +15,25 @@ use std::{
 
 use tracker::{
     AccessToken, Tracker, Viewer,
-    secret::{SessionStore, StoreStatus},
+    secret::{SessionStore, StoreError, StoreStatus, Unavailable},
     token::Expiry,
 };
 
-/// Where the session's token comes from.
+/// Where the session's token comes from, and where a new one goes.
 pub trait TokenSource: Send {
     /// The kept token, if there is one. Blocks; may show an unlock prompt.
     fn load(&mut self) -> Option<AccessToken>;
+
+    /// Keeps `token`, replacing any earlier one, and says where it went.
+    /// Blocks; may show an unlock prompt.
+    fn save(&mut self, token: &AccessToken) -> StoreStatus;
+
+    /// Forgets the token everywhere (sign out).
+    ///
+    /// # Errors
+    ///
+    /// When a stored token may remain because the store cannot be reached.
+    fn delete(&mut self) -> Result<(), StoreError>;
 
     /// Whether the token survives a restart, for the UI.
     fn persistent(&self) -> bool {
@@ -51,17 +63,40 @@ impl TokenSource for Keyring {
         }
     }
 
+    fn save(&mut self, token: &AccessToken) -> StoreStatus {
+        self.0.save(token).clone()
+    }
+
+    fn delete(&mut self) -> Result<(), StoreError> {
+        self.0.delete()
+    }
+
     fn persistent(&self) -> bool {
         *self.0.status() == StoreStatus::Persistent
     }
 }
 
 /// A fixed token, or none: for tests and for a session that has no store.
+/// A saved token replaces it, in memory only.
 pub struct Fixed(pub Option<AccessToken>);
 
 impl TokenSource for Fixed {
     fn load(&mut self) -> Option<AccessToken> {
         self.0.clone()
+    }
+
+    fn save(&mut self, token: &AccessToken) -> StoreStatus {
+        self.0 = Some(token.clone());
+        StoreStatus::MemoryOnly(Unavailable::NoService)
+    }
+
+    fn delete(&mut self) -> Result<(), StoreError> {
+        self.0 = None;
+        Ok(())
+    }
+
+    fn persistent(&self) -> bool {
+        false
     }
 }
 
@@ -141,11 +176,24 @@ impl LazyKeyring {
     }
 }
 
-impl TokenSource for LazyKeyring {
-    fn load(&mut self) -> Option<AccessToken> {
+impl LazyKeyring {
+    fn keyring(&mut self) -> &mut Keyring {
         self.open
             .get_or_insert_with(|| Keyring::open(self.tracker_id))
-            .load()
+    }
+}
+
+impl TokenSource for LazyKeyring {
+    fn load(&mut self) -> Option<AccessToken> {
+        self.keyring().load()
+    }
+
+    fn save(&mut self, token: &AccessToken) -> StoreStatus {
+        self.keyring().save(token)
+    }
+
+    fn delete(&mut self) -> Result<(), StoreError> {
+        self.keyring().delete()
     }
 
     fn persistent(&self) -> bool {
@@ -174,6 +222,80 @@ impl SharedSession {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .filter(|s| !matches!(s.token.expiry(now), Expiry::Expired { .. }))
+    }
+}
+
+/// A secret store for tests: it keeps the token in memory, records what
+/// was saved and removed, and can be told to fail.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct FakeSecrets(std::sync::Arc<std::sync::Mutex<FakeSecretsState>>);
+
+#[cfg(test)]
+#[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent failure switches of a test fake"
+)]
+pub(crate) struct FakeSecretsState {
+    pub token: Option<AccessToken>,
+    pub saves: usize,
+    pub deletes: usize,
+    /// Saves land in memory only, as without a secret service.
+    pub memory_only: bool,
+    /// Deletes fail, as with a locked keyring.
+    pub fail_delete: bool,
+    /// Saves land in memory only because the keyring stayed locked.
+    pub locked: bool,
+    /// No secret service runs: deletes answer `Ok` with nothing asked,
+    /// and nothing survives a restart.
+    pub no_service: bool,
+}
+
+#[cfg(test)]
+impl FakeSecrets {
+    pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, FakeSecretsState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+impl TokenSource for FakeSecrets {
+    fn load(&mut self) -> Option<AccessToken> {
+        self.state().token.clone()
+    }
+
+    fn save(&mut self, token: &AccessToken) -> StoreStatus {
+        let mut s = self.state();
+        s.token = Some(token.clone());
+        s.saves += 1;
+        if s.locked {
+            StoreStatus::MemoryOnly(Unavailable::Locked)
+        } else if s.memory_only {
+            StoreStatus::MemoryOnly(Unavailable::NoService)
+        } else {
+            StoreStatus::Persistent
+        }
+    }
+
+    fn delete(&mut self) -> Result<(), StoreError> {
+        let mut s = self.state();
+        s.deletes += 1;
+        if s.fail_delete {
+            return Err(StoreError::Unavailable(Unavailable::Locked));
+        }
+        if s.no_service {
+            // As the real store: nothing to ask, so nothing is removed.
+            return Ok(());
+        }
+        s.token = None;
+        Ok(())
+    }
+
+    fn persistent(&self) -> bool {
+        !self.state().no_service
     }
 }
 

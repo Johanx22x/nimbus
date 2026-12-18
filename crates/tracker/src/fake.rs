@@ -215,8 +215,16 @@ impl Tracker for FakeTracker {
         "Fake tracker"
     }
 
-    fn authorize_url(&self, _flow: LoginFlow, _state: &str) -> Option<String> {
-        None
+    /// A URL on a reserved domain (RFC 6761), so opening it can never
+    /// reach a real service. It names the flow and carries the state.
+    fn authorize_url(&self, flow: LoginFlow, state: &str) -> Option<String> {
+        let flow = match flow {
+            LoginFlow::Redirect => "redirect",
+            LoginFlow::Pin => "pin",
+        };
+        Some(format!(
+            "https://tracker.invalid/authorize?flow={flow}&state={state}"
+        ))
     }
 
     fn viewer(&self, _token: &AccessToken) -> Result<Viewer, Error> {
@@ -409,6 +417,21 @@ mod tests {
 
     fn token() -> AccessToken {
         AccessToken::parse("fake-token-0123456789").unwrap()
+    }
+
+    #[test]
+    fn the_login_url_is_on_a_reserved_domain_and_carries_the_state() {
+        let fake = FakeTracker::new(Viewer {
+            id: UserId(7),
+            name: "example-reader".into(),
+            display_adult: None,
+        });
+        let url = fake.authorize_url(LoginFlow::Pin, "s123").unwrap();
+        assert!(url.starts_with("https://tracker.invalid/"), "{url}");
+        assert!(
+            url.contains("flow=pin") && url.ends_with("state=s123"),
+            "{url}"
+        );
     }
 
     #[test]
