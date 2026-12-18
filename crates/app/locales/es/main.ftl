@@ -346,7 +346,7 @@ folders-skipped = { $count ->
 
 ## First run
 
-app-name = { -app-name }
+first-run-brand = { -app-name }
 first-run-welcome = Te damos la bienvenida a { -app-name }
 first-run-welcome-body = Lee manga y mira anime desde tus propios archivos, con tu tracker de listas al día. Se configura en un minuto.
 first-run-start = Empezar

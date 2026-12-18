@@ -191,7 +191,7 @@ impl Render for FirstRunView {
                     .text_size(px(20.0))
                     .font_weight(theme.weights.heavy)
                     .text_color(c.text)
-                    .child(cx.t("app-name")),
+                    .child(cx.t("first-run-brand")),
             );
         let step_body = div()
             .debug_selector(|| "first-run-step".into())
