@@ -332,40 +332,62 @@ pub fn plan(input: Input<'_>, limits: Limits) -> Plan {
 pub struct PushReport {
     /// Outbox rows now on the tracker: drop them.
     pub done: Vec<u64>,
-    /// The entries as the tracker now has them, to store locally.
+    /// The entries as the tracker now has them after a write, to store
+    /// locally.
     pub updated: Vec<ListEntry>,
+    /// Pushes skipped because the fresh entry was already at or above the
+    /// local side: apply these locally, as with [`Plan::pull`].
+    pub pull: Vec<Pull>,
     /// Outbox rows not sent, because a push failed first. Keep them.
     pub remaining: Vec<u64>,
     /// The error that stopped the batch, if any.
     pub stopped_by: Option<Error>,
 }
 
-/// One push: a create first reads the entry, and is decided again against
-/// it if the work turns out to be in the list after all.
-fn send(
-    tracker: &dyn Tracker,
-    token: &AccessToken,
-    user: UserId,
-    p: &Push,
-) -> Result<ListEntry, Error> {
-    if p.creates {
-        let key = WorkKey {
-            kind: p.update.kind,
-            id: p.update.media,
-        };
-        if let Some(existing) = tracker.entry(token, user, key.kind, key.id)? {
-            return match decide(key, p.local, Some(&existing)) {
-                None => Ok(existing),
-                Some(update) => tracker.update_entry(token, &update),
-            };
-        }
-    }
-    tracker.update_entry(token, &p.update)
+/// What one push came to.
+enum Sent {
+    /// The tracker took an update and returned the entry.
+    Written(ListEntry),
+    /// The fresh entry already had everything: nothing was sent.
+    Skipped(Pull),
 }
 
-/// Sends a plan's pushes in order for `user`. Stops at the first error, so
-/// a lost session or a rate limit does not burn through the rest of the
-/// batch; everything not sent is reported as remaining.
+/// One push. The entry is read fresh first and the update decided again
+/// against it: the plan's remote list may be stale, and sending the
+/// planned update could lower progress the user raised on the site
+/// meanwhile, or overwrite an entry the list did not show.
+fn send(tracker: &dyn Tracker, token: &AccessToken, user: UserId, p: &Push) -> Result<Sent, Error> {
+    let key = WorkKey {
+        kind: p.update.kind,
+        id: p.update.media,
+    };
+    let fresh = tracker.entry(token, user, key.kind, key.id)?;
+    match (decide(key, p.local, fresh.as_ref()), fresh) {
+        (Some(update), _) => tracker.update_entry(token, &update).map(Sent::Written),
+        (None, Some(r)) => {
+            // At or above local: take it locally instead.
+            let remote_wins = p
+                .local
+                .status
+                .is_none_or(|(_, at)| r.updated_at.is_some_and(|ru| ru >= at));
+            let status = remote_wins.then_some(r.status);
+            Ok(Sent::Skipped(Pull {
+                key,
+                progress: p.local.progress.max(r.progress),
+                status,
+                remote_updated_at: status.and(r.updated_at),
+            }))
+        }
+        // `decide` always creates when there is no entry.
+        (None, None) => Err(Error::Decode("nothing to create".into())),
+    }
+}
+
+/// Sends a plan's pushes in order for `user`, each after a fresh read of
+/// its entry (one extra request per push; the limiter paces both). Stops
+/// at the first error, so a lost session or a rate limit does not burn
+/// through the rest of the batch; everything not sent is reported as
+/// remaining.
 pub fn push(
     tracker: &dyn Tracker,
     token: &AccessToken,
@@ -375,9 +397,12 @@ pub fn push(
     let mut report = PushReport::default();
     for (i, p) in pushes.iter().enumerate() {
         match send(tracker, token, user, p) {
-            Ok(entry) => {
+            Ok(sent) => {
                 report.done.extend(&p.outbox_ids);
-                report.updated.push(entry);
+                match sent {
+                    Sent::Written(entry) => report.updated.push(entry),
+                    Sent::Skipped(pull) => report.pull.push(pull),
+                }
             }
             Err(e) => {
                 report.stopped_by = Some(e);
@@ -691,6 +716,7 @@ mod tests {
         fail_at: Option<usize>,
         calls: Mutex<Vec<EntryUpdate>>,
         existing: Vec<ListEntry>,
+        entry_fails: bool,
     }
 
     impl Tracker for Recorder {
@@ -735,6 +761,9 @@ mod tests {
             _: MediaKind,
             media: RemoteId,
         ) -> Result<Option<ListEntry>, Error> {
+            if self.entry_fails {
+                return Err(Error::Unauthorized);
+            }
             Ok(self.existing.iter().find(|e| e.media.id == media).cloned())
         }
         fn update_entry(&self, _: &AccessToken, u: &EntryUpdate) -> Result<ListEntry, Error> {
@@ -792,7 +821,16 @@ mod tests {
         let r = push(&t1, &token, UserId(1), &p.push);
         assert_eq!(t1.calls.lock().unwrap().len(), 0, "nothing to send");
         assert_eq!(r.done, vec![1]);
-        assert_eq!(r.updated, vec![done.clone()]);
+        assert_eq!(r.updated, Vec::<ListEntry>::new());
+        assert_eq!(
+            r.pull,
+            vec![Pull {
+                key: key(10),
+                progress: prog(120, 0),
+                status: Some(Completed),
+                remote_updated_at: Some(t(500)),
+            }]
+        );
 
         // Local is ahead of the found entry: an update of that entry, not
         // a create with a default status.
@@ -815,5 +853,58 @@ mod tests {
                 progress: Some(prog(3, 0)),
             }
         );
+    }
+
+    #[test]
+    fn a_push_never_lowers_progress_raised_on_the_site_meanwhile() {
+        let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
+        // Planned against remote 3: push 5.
+        let p = run(
+            &[change(1, 10, 5, None, 100)],
+            &[local(10, 5, Some(Current), Some(50))],
+            &[remote(10, 3, Current, 60)],
+        );
+        assert_eq!(p.push[0].update.progress, Some(prog(5, 0)));
+        assert!(!p.push[0].creates);
+
+        // Meanwhile the user reached 9 on the site.
+        let ahead = Recorder {
+            existing: vec![remote(10, 9, Current, 200)],
+            ..Recorder::default()
+        };
+        let r = push(&ahead, &token, UserId(1), &p.push);
+        assert_eq!(ahead.calls.lock().unwrap().len(), 0, "9 must not become 5");
+        assert_eq!(r.done, vec![1]);
+        assert_eq!(r.pull.len(), 1);
+        assert_eq!(r.pull[0].progress, prog(9, 0));
+        assert_eq!(r.pull[0].status, Some(Current));
+
+        // Or only to 4: the push still goes out, decided against 4.
+        let behind = Recorder {
+            existing: vec![remote(10, 4, Current, 200)],
+            ..Recorder::default()
+        };
+        let r = push(&behind, &token, UserId(1), &p.push);
+        assert_eq!(behind.calls.lock().unwrap()[0].progress, Some(prog(5, 0)));
+        assert_eq!(r.updated.len(), 1);
+        assert_eq!(r.pull, Vec::<Pull>::new());
+    }
+
+    #[test]
+    fn a_failed_fresh_read_stops_the_batch() {
+        let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
+        let p = run(
+            &[change(1, 10, 5, None, 100)],
+            &[],
+            &[remote(10, 3, Current, 60)],
+        );
+        let broken = Recorder {
+            entry_fails: true,
+            ..Recorder::default()
+        };
+        let r = push(&broken, &token, UserId(1), &p.push);
+        assert_eq!(r.remaining, vec![1]);
+        assert_eq!(r.stopped_by, Some(Error::Unauthorized));
+        assert_eq!(broken.calls.lock().unwrap().len(), 0);
     }
 }

@@ -254,7 +254,14 @@ impl SessionStore {
     pub fn delete(&mut self) -> Result<(), StoreError> {
         self.memory = None;
         match &self.backend {
-            Some(b) => b.delete(&self.key).map_err(StoreError::Unavailable),
+            Some(b) => {
+                let r = b.delete(&self.key).map_err(StoreError::Unavailable);
+                if r.is_ok() {
+                    // The store answered: it is usable again.
+                    self.status = StoreStatus::Persistent;
+                }
+                r
+            }
             None => match Oo7::connect() {
                 // The store may have come back, holding a token from an
                 // earlier run.
@@ -520,6 +527,20 @@ mod tests {
         assert_eq!(s.load().unwrap().unwrap().expose(), TOK);
         assert_eq!(s.status(), &StoreStatus::Persistent);
         assert_eq!(fake.stored(), vec![TOK.to_owned()]);
+    }
+
+    #[test]
+    fn a_working_delete_clears_a_memory_only_status() {
+        let fake = Fake::default();
+        let mut s = store(&fake);
+        *fake.down.lock().unwrap() = Some(Unavailable::Locked);
+        assert_eq!(
+            s.save(&tok()),
+            &StoreStatus::MemoryOnly(Unavailable::Locked)
+        );
+        *fake.down.lock().unwrap() = None;
+        s.delete().unwrap();
+        assert_eq!(s.status(), &StoreStatus::Persistent);
     }
 
     #[test]
