@@ -1673,7 +1673,12 @@ impl DiscoverView {
             parts.push(arg("discover-caption-adapted", sources.to_string()));
         }
         parts.extend(self.range_parts(&f, cx));
-        match a.presence {
+        let presence = if self.lists.tag().viewer.is_some() {
+            a.presence
+        } else {
+            discover::Presence::Any
+        };
+        match presence {
             discover::Presence::Any => {}
             discover::Presence::Hide => parts.push(cx.t("discover-caption-hide-listed")),
             discover::Presence::Only => parts.push(cx.t("discover-caption-only-listed")),

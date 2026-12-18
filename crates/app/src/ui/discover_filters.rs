@@ -702,7 +702,8 @@ impl DiscoverView {
     /// How many filters of the advanced panel are on: the button's badge.
     #[must_use]
     pub fn advanced_count(&self) -> usize {
-        self.filters().advanced.count(self.tab)
+        let signed_in = self.lists.tag().viewer.is_some();
+        self.filters().advanced.count(self.tab, signed_in)
     }
 
     /// Whether the advanced panel is open.
@@ -926,7 +927,13 @@ impl DiscoverView {
                 ));
             }
         }
-        match a.presence {
+        // Signed out, the list filter is not sent: no chip says it is.
+        let presence = if self.lists.tag().viewer.is_some() {
+            a.presence
+        } else {
+            Presence::Any
+        };
+        match presence {
             Presence::Any => {}
             Presence::Hide => out.push(chip(
                 cx.t("discover-chip-hide-listed"),
@@ -1665,7 +1672,12 @@ impl DiscoverView {
                             this.update_filters(|f| f.advanced.presence = p, cx);
                         }))
                 });
-            focusable(el, &theme).child(cx.t(label)).into_any_element()
+            // Signed out they cannot be picked: no tab stops.
+            if signed_in {
+                focusable(el, &theme).child(cx.t(label)).into_any_element()
+            } else {
+                el.child(cx.t(label)).into_any_element()
+            }
         })
         .collect::<Vec<_>>();
         let switch = div()

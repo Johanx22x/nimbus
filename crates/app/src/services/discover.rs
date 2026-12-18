@@ -185,9 +185,10 @@ pub struct Advanced {
 
 impl Advanced {
     /// How many of these narrow a list on `tab`: the sliders button's
-    /// badge. Each range counts once, and only the tab's own ranges.
+    /// badge. Each range counts once, and only the tab's own ranges; the
+    /// list filter only `signed_in`, as it is not sent otherwise.
     #[must_use]
-    pub fn count(&self, tab: MediaKind) -> usize {
+    pub fn count(&self, tab: MediaKind, signed_in: bool) -> usize {
         let ranges: [CountRange; 3] = match tab {
             MediaKind::Anime => [self.years, self.episodes, self.duration],
             MediaKind::Manga => [self.years, self.chapters, self.volumes],
@@ -196,7 +197,7 @@ impl Advanced {
             + usize::from(!self.sources.is_empty())
             + ranges.iter().filter(|r| !r.is_open()).count()
             + usize::from(self.min_tag_rank.is_some())
-            + usize::from(self.presence != Presence::Any)
+            + usize::from(signed_in && self.presence != Presence::Any)
     }
 
     /// Picks or unpicks the source `s`.
@@ -2582,16 +2583,22 @@ mod tests {
     fn the_badge_counts_the_panels_filters_of_the_tab() {
         let a = every_advanced_filter();
         // Country, sources, years, episodes, duration, tag rank, presence.
-        assert_eq!(a.count(MediaKind::Anime), 7);
+        assert_eq!(a.count(MediaKind::Anime, true), 7);
         // Country, sources, years, chapters, volumes, tag rank, presence.
-        assert_eq!(a.count(MediaKind::Manga), 7);
+        assert_eq!(a.count(MediaKind::Manga, true), 7);
         let only_episodes = Advanced {
             episodes: a.episodes,
             ..Advanced::default()
         };
-        assert_eq!(only_episodes.count(MediaKind::Anime), 1);
-        assert_eq!(only_episodes.count(MediaKind::Manga), 0, "not manga's");
-        assert_eq!(Advanced::default().count(MediaKind::Anime), 0);
+        assert_eq!(only_episodes.count(MediaKind::Anime, true), 1);
+        assert_eq!(
+            only_episodes.count(MediaKind::Manga, true),
+            0,
+            "not manga's"
+        );
+        assert_eq!(Advanced::default().count(MediaKind::Anime, true), 0);
+        // Signed out, the list filter is not sent, nor counted.
+        assert_eq!(a.count(MediaKind::Anime, false), 6);
     }
 
     fn studio_key() -> FeedKey {

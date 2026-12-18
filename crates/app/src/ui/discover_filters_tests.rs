@@ -692,3 +692,34 @@ fn changing_filters_does_not_restart_a_studios_collection(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(studio_jobs(&f), 1, "one read of the first page, not one per change");
 }
+
+#[gpui::test]
+fn the_list_filter_neither_shows_nor_counts_once_signed_out(cx: &mut TestAppContext) {
+    let f = fixture(Some(session(Some(true))), cx);
+    anime(&f, 1..=2);
+    let view = headless(&f, cx);
+    show(&view, cx);
+    view.update(cx, |v, cx| {
+        v.update_filters(|f| f.advanced.presence = Presence::Only, cx);
+    });
+    settle(cx);
+    let state = |view: &Entity<DiscoverView>, cx: &mut TestAppContext| {
+        view.read_with(cx, |v, cx| {
+            let chips: Vec<_> = v.chips(cx).into_iter().map(|c| c.label.to_string()).collect();
+            (v.advanced_count(), chips, v.caption(cx).to_string())
+        })
+    };
+    let (count, chips, caption) = state(&view, cx);
+    assert_eq!((count, chips.as_slice()), (1, ["Only works in my lists".to_owned()].as_slice()));
+    assert!(caption.contains("my lists"), "{caption}");
+    assert_eq!(last_sent(&f).on_list, Some(true));
+    f.shared.set(None);
+    status_changed(&f, cx);
+    settle(cx);
+    let (count, chips, caption) = state(&view, cx);
+    assert_eq!((count, chips.len()), (0, 0), "{chips:?}");
+    assert!(!caption.contains("my lists"), "{caption}");
+    assert_eq!(last_sent(&f).on_list, None);
+    // Kept, should the account come back.
+    view.read_with(cx, |v, _| assert_eq!(v.filters().advanced.presence, Presence::Only));
+}
