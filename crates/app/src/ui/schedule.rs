@@ -86,6 +86,10 @@ pub struct ScheduleView {
     refresh: Option<Task<()>>,
     /// The session the last request was made under.
     session: SessionState,
+    /// Counts the answers that fade in: new windows and scopes only.
+    fades: u64,
+    /// The fade the last frame drew the schedule with, for tests.
+    drawn_fade: Option<u64>,
     /// The screen is on top.
     visible: bool,
     /// What is shown is out of date: ask again when shown.
@@ -147,6 +151,8 @@ impl ScheduleView {
             fetch: None,
             refresh: None,
             session,
+            fades: 0,
+            drawn_fade: None,
             visible: false,
             stale: true,
             laid_out_on: today,
@@ -190,6 +196,12 @@ impl ScheduleView {
         }
     }
 
+    /// The fade the last frame drew the schedule with, if any.
+    #[must_use]
+    pub fn drawn_fade(&self) -> Option<u64> {
+        self.drawn_fade
+    }
+
     /// Whether the redraw timer is set, for tests.
     #[must_use]
     pub fn refresh_armed(&self) -> bool {
@@ -227,6 +239,7 @@ impl ScheduleView {
         self.session = self.services.read(cx).status().session.clone();
         if clear {
             self.answer = None;
+            self.fades += 1;
         }
         cx.notify();
         let Some((from, until)) = self.cursor.window(&self.tz) else {
@@ -891,30 +904,17 @@ impl ScheduleView {
             State::Empty(Scope::Everything) => {
                 message("schedule-empty-all", "schedule-empty-all", cx).into_any_element()
             }
-            State::Ready => {
-                let grid = match &self.answer {
-                    Some(Ok(Timetable {
-                        layout: Layout::Week(days),
-                        ..
-                    })) => self.week_view(days, cx),
-                    Some(Ok(Timetable {
-                        layout: Layout::Month(cells),
-                        ..
-                    })) => self.month_view(cells, cx),
-                    _ => div().into_any_element(),
-                };
-                match fade(cx) {
-                    Some(animation) => div()
-                        .child(grid)
-                        .with_animation(
-                            ("schedule-fade", self.generation),
-                            animation,
-                            gpui::Styled::opacity,
-                        )
-                        .into_any_element(),
-                    None => grid,
-                }
-            }
+            State::Ready => match &self.answer {
+                Some(Ok(Timetable {
+                    layout: Layout::Week(days),
+                    ..
+                })) => self.week_view(days, cx),
+                Some(Ok(Timetable {
+                    layout: Layout::Month(cells),
+                    ..
+                })) => self.month_view(cells, cx),
+                _ => div().into_any_element(),
+            },
         }
     }
 }
@@ -924,6 +924,21 @@ impl Render for ScheduleView {
         let theme = Theme::get(cx).clone();
         let header = self.header(cx);
         let body = self.body(cx);
+        // A new window or scope fades in; a quiet refresh of the same one
+        // does not, nor anything under reduced motion.
+        let animation = (self.state(cx) == State::Ready).then(|| fade(cx)).flatten();
+        self.drawn_fade = animation.as_ref().map(|_| self.fades);
+        let body = match animation {
+            Some(animation) => div()
+                .child(body)
+                .with_animation(
+                    ("schedule-fade", self.fades),
+                    animation,
+                    gpui::Styled::opacity,
+                )
+                .into_any_element(),
+            None => body,
+        };
         div()
             .id("schedule")
             .size_full()
@@ -1378,13 +1393,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_new_window_fades_in_and_a_refresh_does_not(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        let drawn = |r: &mut Rig<'_>| {
+            r.cx.run_until_parked();
+            r.view.read_with(r.cx, |v, _| v.drawn_fade())
+        };
+        let start = drawn(&mut r).expect("the answer fades in");
+        r.click("schedule-scope-all");
+        let first = drawn(&mut r).expect("a new scope fades in");
+        assert_eq!(first, start + 1);
+        let services = r.services.clone();
+        services.update(r.cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(RemoteSnapshot::default())), cx);
+        });
+        r.view.update(r.cx, |_, cx| cx.notify());
+        assert_eq!(r.state(), State::Ready, "the old answer stays while asked");
+        assert_eq!(drawn(&mut r), Some(first), "a refresh keeps its fade");
+        r.click("schedule-view-month");
+        assert_eq!(drawn(&mut r), Some(first + 1), "a new window fades in");
+    }
+
+    #[gpui::test]
     fn reduced_motion_turns_the_fade_off(cx: &mut TestAppContext) {
-        init(cx);
-        cx.update(|cx| {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        r.cx.update(|_, cx| {
             assert!(fade(cx).is_some());
             Prefs::set_system_motion(MotionPreference::Reduced, cx);
             assert!(fade(cx).is_none());
         });
+        r.view.update(r.cx, |_, cx| cx.notify());
+        r.cx.run_until_parked();
+        assert_eq!(r.view.read_with(r.cx, |v, _| v.drawn_fade()), None);
+        assert!(
+            r.drawn("schedule-entry-0-0"),
+            "still drawn, without the fade"
+        );
     }
 
     #[test]
