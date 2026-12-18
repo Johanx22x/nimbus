@@ -278,7 +278,8 @@ login-error-refused = Tu tracker no aceptó este inicio de sesión. Empieza otra
 login-error-offline = No se puede contactar con tu tracker. Inténtalo más tarde.
 login-error-other = No funcionó: { $detail }
 login-error-sign-out = No se pudo contactar con el llavero del sistema, así que la sesión guardada puede seguir ahí. Por ahora tienes la sesión cerrada.
-login-error-sign-out-forgotten = Tampoco se pudieron guardar los ajustes, así que la app volverá a iniciar sesión la próxima vez que la abras.
+login-error-sign-out-forgotten = Tampoco se pudo anotar en la base de datos de la biblioteca, así que la app volverá a iniciar sesión la próxima vez que la abras.
+login-error-nothing-stored = Sesión cerrada. No hay ningún llavero del sistema en marcha, así que no se guardó nada en este dispositivo.
 
 ## Notices
 

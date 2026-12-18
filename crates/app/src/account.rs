@@ -32,8 +32,7 @@ use tracker::{
 use crate::{
     desktop::uri::UriTarget,
     links::{LinkEvent, LinkInbox},
-    prefs::Prefs,
-    services::{Services, session::SessionState},
+    services::{Services, session::SessionState, sync::SignOut},
 };
 
 /// Where the sign-in stands.
@@ -89,9 +88,12 @@ pub enum Problem {
     /// The secret store could not be reached, so a stored token may
     /// remain. This session is signed out anyway.
     SignOutIncomplete,
-    /// As [`Problem::SignOutIncomplete`], and the settings could not note
-    /// it either: the next start will load the token again.
+    /// As [`Problem::SignOutIncomplete`], and the library database could
+    /// not note it either: the next start will load the token again.
     SignOutForgotten,
+    /// Signed out with no secret service running: nothing was stored on
+    /// this device.
+    NothingStored,
 }
 
 /// The sign-in flow. One per window; the login screen, the settings
@@ -117,16 +119,6 @@ impl Account {
         cx.observe(&services, |this, services, cx| {
             let status = services.read(cx).status();
             let session = status.session.clone();
-            // A later pass, or a restart, finished the sign-out. Only a
-            // signed-out status the worker sent after it handled the
-            // sign-out says so: one from a pass still running before it
-            // says nothing about the removal.
-            if this.phase != Phase::SigningOut
-                && session == SessionState::SignedOut
-                && !status.sign_out_pending
-            {
-                remember_sign_out(false, cx);
-            }
             if matches!(this.phase, Phase::Done { .. })
                 && matches!(session, SessionState::Expired | SessionState::SignedOut)
             {
@@ -340,7 +332,6 @@ impl Account {
             let stored = reply.recv().await;
             let _ = this.update(cx, |this, cx| match stored {
                 Ok(stored) => {
-                    remember_sign_out(false, cx);
                     services.read(cx).sync_now();
                     this.set(Phase::Done { name, stored }, None, cx);
                 }
@@ -353,9 +344,6 @@ impl Account {
     /// Removes the token from the secret store and ends the session.
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.reset();
-        // Noted before the attempt: if the store cannot remove the token,
-        // the next start must not load it.
-        let noted = remember_sign_out(true, cx);
         let Some(reply) = self.services.read(cx).sign_out() else {
             return self.set(Phase::Idle, Some(Problem::Unavailable), cx);
         };
@@ -363,16 +351,10 @@ impl Account {
             let removed = reply.recv().await;
             let _ = this.update(cx, |this, cx| {
                 let problem = match removed {
-                    Ok(Ok(())) => {
-                        remember_sign_out(false, cx);
-                        None
-                    }
-                    // Noted again: anything that cleared it meanwhile
-                    // did not know the removal would fail.
-                    Ok(Err(_)) if noted && remember_sign_out(true, cx) => {
-                        Some(Problem::SignOutIncomplete)
-                    }
-                    Ok(Err(_)) => Some(Problem::SignOutForgotten),
+                    Ok(SignOut::Removed) => None,
+                    Ok(SignOut::Pending) => Some(Problem::SignOutIncomplete),
+                    Ok(SignOut::NothingStored) => Some(Problem::NothingStored),
+                    Ok(SignOut::Unnoted) => Some(Problem::SignOutForgotten),
                     Err(_) => Some(Problem::Unavailable),
                 };
                 this.set(Phase::Idle, problem, cx);
@@ -386,19 +368,6 @@ impl Account {
         self.problem = None;
         cx.notify();
     }
-}
-
-/// Notes in the settings, which never hold the token, that a sign-out is
-/// not finished, and says whether the note was saved. Does nothing
-/// without the settings global (some tests).
-fn remember_sign_out(pending: bool, cx: &mut App) -> bool {
-    if cx.try_global::<Prefs>().is_none() {
-        return true;
-    }
-    if Prefs::settings(cx).tracker.signed_out == pending && !pending {
-        return true;
-    }
-    Prefs::record_required(cx, |s| s.tracker.signed_out = pending)
 }
 
 /// The text of a problem.
@@ -430,6 +399,7 @@ pub fn problem_text(problem: &Problem, cx: &App) -> gpui::SharedString {
             return cx.t_args("login-error-other", &args);
         }
         Problem::SignOutIncomplete => "login-error-sign-out",
+        Problem::NothingStored => "login-error-nothing-stored",
         Problem::SignOutForgotten => {
             return format!(
                 "{} {}",

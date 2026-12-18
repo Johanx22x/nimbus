@@ -21,7 +21,7 @@ use crate::{
     images::{DEFAULT_BUDGET, ImageCache},
     prefs::{self, Prefs},
     services::{self, Services, session::LazyKeyring},
-    settings::{Settings, SettingsStore, WindowGeometry},
+    settings::{Settings, SettingsStore, TrackerSettings, WindowGeometry},
     theme::{FONT_PREFERENCE, Theme, pick_font},
     ui::{palette::TogglePalette, root::AppRoot},
 };
@@ -148,6 +148,10 @@ pub fn run() -> ExitCode {
         let images = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
         let config = services_config(Prefs::settings(cx));
         let services = cx.new(|cx| Services::start(config, cx));
+        if services.read(cx).carried_sign_out() {
+            // The note is in the database now: the file stops holding it.
+            Prefs::record(cx, |s| s.tracker = TrackerSettings::default());
+        }
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
@@ -207,7 +211,7 @@ fn services_config(settings: &Settings) -> services::Config {
         folders: settings.library.folders.clone(),
         backup_dir: backup_dir.unwrap_or_default(),
         debounce: services::worker::DEBOUNCE,
-        signed_out: settings.tracker.signed_out,
+        carry_signed_out: settings.tracker.signed_out,
     }
 }
 

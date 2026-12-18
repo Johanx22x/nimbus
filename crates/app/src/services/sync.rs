@@ -192,6 +192,22 @@ pub struct Engine {
     remote: RemoteSnapshot,
 }
 
+/// How a sign-out went. The session ends in every case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignOut {
+    /// The secret store removed the token.
+    Removed,
+    /// The store could not be reached; the token may remain, and is noted
+    /// so it never loads. The removal is retried.
+    Pending,
+    /// No secret service runs, so nothing was stored on this device. A
+    /// service that starts later is still asked to remove it.
+    NothingStored,
+    /// The store could not remove the token and the database could not
+    /// note it: the next start will load it again.
+    Unnoted,
+}
+
 /// The tracker key storage uses for a tracker.
 ///
 /// # Panics
@@ -293,6 +309,12 @@ impl Engine {
         backup_dir: PathBuf,
     ) -> Self {
         let key = tracker_key(tracker.as_ref());
+        // A sign-out an earlier run could not finish: its token must not
+        // load. If the note cannot be read, nothing loads either.
+        let noted = store.signed_out(&key).unwrap_or_else(|e| {
+            tracing::error!("cannot read the sign-out note: {e}");
+            true
+        });
         Self {
             store,
             tracker,
@@ -300,8 +322,8 @@ impl Engine {
             tokens,
             session: None,
             state: SessionState::Unknown,
-            signed_out: false,
-            delete_pending: false,
+            signed_out: noted,
+            delete_pending: noted,
             refused: None,
             backup_dir,
             remote: RemoteSnapshot::default(),
@@ -336,6 +358,7 @@ impl Engine {
     /// the old session, so the next pass uses it.
     pub fn sign_in(&mut self, token: &AccessToken) -> StoreStatus {
         let status = self.tokens.save(token);
+        self.note_sign_out(false);
         self.signed_out = false;
         self.delete_pending = false;
         self.reset_session();
@@ -343,18 +366,36 @@ impl Engine {
     }
 
     /// Removes the token from the secret store and ends the session. The
-    /// session ends even when the store cannot be reached.
-    ///
-    /// # Errors
-    ///
-    /// When a stored token may remain; see [`TokenSource::delete`].
-    pub fn sign_out(&mut self) -> Result<(), StoreError> {
+    /// session ends even when the store cannot be reached; the database
+    /// notes it first, so a token left behind never loads again.
+    pub fn sign_out(&mut self) -> SignOut {
+        let noted = self.note_sign_out(true);
         let removed = self.delete_token();
         self.signed_out = true;
         self.delete_pending = removed.is_err();
         self.session = None;
         self.state = SessionState::SignedOut;
-        removed
+        match removed {
+            Ok(()) => {
+                self.note_sign_out(false);
+                SignOut::Removed
+            }
+            Err(_) if !noted => SignOut::Unnoted,
+            Err(StoreError::Unavailable(Unavailable::NoService)) => SignOut::NothingStored,
+            Err(_) => SignOut::Pending,
+        }
+    }
+
+    /// Notes, or clears, an unfinished sign-out in the database; says
+    /// whether it worked.
+    fn note_sign_out(&self, pending: bool) -> bool {
+        match self.store.set_signed_out(&self.key, pending) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!("cannot note the sign-out: {e}");
+                false
+            }
+        }
     }
 
     /// Removes the stored token. Done only when a store answered: with no
@@ -367,16 +408,6 @@ impl Engine {
         } else {
             Err(StoreError::Unavailable(Unavailable::NoService))
         }
-    }
-
-    /// Starts signed out, from a sign-out in an earlier run whose token
-    /// the store may still hold: nothing is loaded, and the removal is
-    /// retried at the first pass.
-    #[must_use]
-    pub fn after_failed_sign_out(mut self) -> Self {
-        self.signed_out = true;
-        self.delete_pending = true;
-        self
     }
 
     /// The sync state as it stands, without a pass.
@@ -436,7 +467,7 @@ impl Engine {
             return Err(Box::new(self.signed_out_report(None, None)));
         }
         if self.signed_out {
-            if self.delete_pending && self.delete_token().is_ok() {
+            if self.delete_pending && self.delete_token().is_ok() && self.note_sign_out(false) {
                 self.delete_pending = false;
             }
             self.state = SessionState::SignedOut;

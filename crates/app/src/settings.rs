@@ -33,8 +33,9 @@ pub struct Settings {
     pub library: LibrarySettings,
     /// Reader defaults.
     pub reader: ReaderSettings,
-    /// The tracker session, without the token: that is only ever in the
-    /// secret store.
+    /// What earlier builds kept about the tracker session. Read, never
+    /// written: the note it held now lives in the library database.
+    #[serde(skip_serializing)]
     pub tracker: TrackerSettings,
     /// The first-run step to show, while the first run is not finished.
     /// `None` once it is, and for files from before it existed.
@@ -144,13 +145,12 @@ impl HomeSettings {
     }
 }
 
-/// What the app remembers about the tracker session. Never a secret.
+/// The tracker section of settings files from earlier builds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrackerSettings {
-    /// The user signed out but the secret store could not remove the
-    /// token. While set, no token is loaded at start, and the removal is
-    /// retried; a new sign-in clears it.
+    /// A sign-out the secret store could not finish. Carried into the
+    /// database once at start, then dropped from the file.
     pub signed_out: bool,
 }
 
@@ -380,20 +380,6 @@ impl SettingsStore {
         &self.path
     }
 
-    /// Like [`SettingsStore::save`], but a file that did not parse is an
-    /// error instead of being left alone: for a change that must reach
-    /// the next start. A store with no file (tests) keeps it in memory.
-    ///
-    /// # Errors
-    ///
-    /// The file did not parse, or cannot be written.
-    pub fn save_required(&self) -> io::Result<()> {
-        if !self.writable && !self.path.as_os_str().is_empty() {
-            return Err(io::Error::other("the settings file did not parse"));
-        }
-        self.save()
-    }
-
     /// Writes the file atomically: a temporary file in the same directory,
     /// then a rename. Does nothing if the file on disk did not parse.
     ///
@@ -432,7 +418,6 @@ mod tests {
         store.update(|s| {
             s.language = Some("es".into());
             s.library.folders = vec![PathBuf::from("/srv/books")];
-            s.tracker.signed_out = true;
             s.reader = ReaderSettings {
                 mode: ReadMode::Webtoon,
                 rtl: true,

@@ -61,21 +61,6 @@ impl Prefs {
         apply(cx);
     }
 
-    /// Like [`Prefs::record`], for a change the next start must see: says
-    /// whether it was saved, a settings file that did not parse counting
-    /// as not saved.
-    pub fn record_required(cx: &mut App, change: impl FnOnce(&mut Settings)) -> bool {
-        let prefs = cx.global_mut::<Self>();
-        prefs.store.update(change);
-        match prefs.store.save_required() {
-            Ok(()) => true,
-            Err(err) => {
-                tracing::warn!("cannot save {}: {err}", prefs.store.path().display());
-                false
-            }
-        }
-    }
-
     /// Changes the settings in memory and saves them, without re-applying:
     /// for state that only matters at the next start, such as window size.
     pub fn record(cx: &mut App, change: impl FnOnce(&mut Settings)) {

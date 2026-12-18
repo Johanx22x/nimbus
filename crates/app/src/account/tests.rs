@@ -34,18 +34,21 @@ struct Harness {
 }
 
 fn harness(cx: &mut TestAppContext) -> Harness {
-    cx.update(|cx| {
-        if cx.try_global::<Prefs>().is_none() {
-            cx.set_global(Prefs::new(crate::settings::SettingsStore::memory()));
-        }
-    });
     restart(fixture(), FakeSecrets::default(), cx)
 }
 
-/// Starts the services over `f` and `secrets`, as an app start does: the
-/// sign-out note comes from the settings.
+/// Starts the services over `f` and `secrets`, as an app start does.
 fn restart(f: Fixture, secrets: FakeSecrets, cx: &mut TestAppContext) -> Harness {
-    let signed_out = cx.update(|cx| Prefs::settings(cx).tracker.signed_out);
+    restart_with(f, secrets, false, cx)
+}
+
+/// As [`restart`], with an old settings file's sign-out note to carry.
+fn restart_with(
+    f: Fixture,
+    secrets: FakeSecrets,
+    carry_signed_out: bool,
+    cx: &mut TestAppContext,
+) -> Harness {
     let config = Config {
         store: Some(f.store.clone()),
         tracker: Some(f.fake.clone()),
@@ -53,7 +56,7 @@ fn restart(f: Fixture, secrets: FakeSecrets, cx: &mut TestAppContext) -> Harness
         folders: Vec::new(),
         backup_dir: f.backups.clone(),
         debounce: Duration::ZERO,
-        signed_out,
+        carry_signed_out,
     };
     let mut worker = None;
     let services = cx.new(|cx| {
@@ -379,8 +382,10 @@ fn without_a_tracker_sign_in_is_unavailable(cx: &mut TestAppContext) {
     });
 }
 
-fn signed_out_noted(cx: &mut TestAppContext) -> bool {
-    cx.update(|cx| Prefs::settings(cx).tracker.signed_out)
+/// Whether the library database notes an unfinished sign-out.
+fn noted(f: &Fixture) -> bool {
+    let key = crate::services::sync::tracker_key(f.fake.as_ref());
+    f.store.signed_out(&key).unwrap()
 }
 
 fn signed_in(h: &mut Harness, cx: &mut TestAppContext) {
@@ -403,7 +408,7 @@ fn a_restart_after_a_failed_sign_out_stays_signed_out_until_the_token_is_gone(
     h.account.update(cx, Account::sign_out);
     settle(&mut h, cx);
     assert!(h.secrets.state().token.is_some(), "the store kept it");
-    assert!(signed_out_noted(cx), "the settings note it");
+    assert!(noted(&h.f), "the database notes it");
 
     // The next start: the token is still stored, and must not load.
     let Harness { f, secrets, .. } = h;
@@ -417,14 +422,14 @@ fn a_restart_after_a_failed_sign_out_stays_signed_out_until_the_token_is_gone(
         h.secrets.state().deletes > deletes,
         "the removal was retried"
     );
-    assert!(signed_out_noted(cx), "still not removed: still noted");
+    assert!(noted(&h.f), "still not removed: still noted");
 
     // The keyring works again: the next pass removes it and the note goes.
     h.secrets.state().fail_delete = false;
     h.worker.pass();
     cx.run_until_parked();
     assert!(h.secrets.state().token.is_none());
-    assert!(!signed_out_noted(cx));
+    assert!(!noted(&h.f));
     assert_eq!(
         h.services.read_with(cx, |s, _| s.status().session.clone()),
         SessionState::SignedOut
@@ -438,9 +443,9 @@ fn a_new_sign_in_clears_the_sign_out_note(cx: &mut TestAppContext) {
     h.secrets.state().fail_delete = true;
     h.account.update(cx, Account::sign_out);
     settle(&mut h, cx);
-    assert!(signed_out_noted(cx));
+    assert!(noted(&h.f));
     signed_in(&mut h, cx);
-    assert!(!signed_out_noted(cx));
+    assert!(!noted(&h.f));
 }
 
 #[gpui::test]
@@ -573,13 +578,13 @@ fn a_status_from_a_running_pass_does_not_lose_the_sign_out_note(cx: &mut TestApp
     settle(&mut h, cx);
     assert_eq!(problem(&h, cx), Some(Problem::SignOutIncomplete));
     assert!(h.secrets.state().token.is_some(), "the store kept it");
-    assert!(signed_out_noted(cx), "the note survives the stale status");
+    assert!(noted(&h.f), "the note survives the stale status");
     // The same report, applied only after the sign-out ended.
     h.services.update(cx, |s, cx| {
         s.apply(crate::services::worker::Event::Status(late), cx);
     });
     cx.run_until_parked();
-    assert!(signed_out_noted(cx), "only a finished removal clears it");
+    assert!(noted(&h.f), "only a finished removal clears it");
 }
 
 #[gpui::test]
@@ -590,21 +595,18 @@ fn without_a_secret_service_the_sign_out_stays_noted(cx: &mut TestAppContext) {
     h.secrets.state().no_service = true;
     h.account.update(cx, Account::sign_out);
     settle(&mut h, cx);
-    assert_eq!(problem(&h, cx), Some(Problem::SignOutIncomplete));
-    assert!(signed_out_noted(cx));
+    assert_eq!(problem(&h, cx), Some(Problem::NothingStored));
+    assert!(noted(&h.f));
 
     let Harness { f, secrets, .. } = h;
     let mut h = restart(f, secrets, cx);
-    assert!(
-        signed_out_noted(cx),
-        "a retry with no service is no removal"
-    );
+    assert!(noted(&h.f), "a retry with no service is no removal");
     // The service is back, with the old token in it.
     h.secrets.state().no_service = false;
     h.worker.pass();
     cx.run_until_parked();
     assert!(h.secrets.state().token.is_none());
-    assert!(!signed_out_noted(cx));
+    assert!(!noted(&h.f));
     assert_eq!(
         h.services.read_with(cx, |s, _| s.status().session.clone()),
         SessionState::SignedOut
@@ -612,20 +614,121 @@ fn without_a_secret_service_the_sign_out_stays_noted(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_sign_out_the_settings_cannot_note_says_it_will_sign_in_again(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.toml");
-    std::fs::write(&path, "this is = not [valid toml").unwrap();
-    cx.update(|cx| {
-        cx.set_global(Prefs::new(crate::settings::SettingsStore::load(path)));
-        cx.set_global(crate::i18n::I18n::new("en"));
-    });
+fn a_sign_out_the_database_cannot_note_says_it_will_sign_in_again(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(crate::i18n::I18n::new("en")));
     let mut h = harness(cx);
     signed_in(&mut h, cx);
+    // The note cannot be written: its table is gone.
+    rusqlite::Connection::open(h.f.dir.path().join("db.sqlite3"))
+        .unwrap()
+        .execute_batch("DROP TABLE tracker_state")
+        .unwrap();
     h.secrets.state().fail_delete = true;
     h.account.update(cx, Account::sign_out);
     settle(&mut h, cx);
     assert_eq!(problem(&h, cx), Some(Problem::SignOutForgotten));
     let text = cx.update(|cx| problem_text(&Problem::SignOutForgotten, cx));
     assert!(text.contains("sign in again at the next start"), "{text}");
+}
+
+fn settings_at(path: &std::path::Path) -> crate::settings::SettingsStore {
+    crate::settings::SettingsStore::load(path.to_owned())
+}
+
+/// Signs in, then out with a keyring that cannot remove the token.
+fn a_failed_sign_out(cx: &mut TestAppContext) -> (Fixture, FakeSecrets) {
+    let mut h = harness(cx);
+    signed_in(&mut h, cx);
+    h.secrets.state().fail_delete = true;
+    h.account.update(cx, Account::sign_out);
+    settle(&mut h, cx);
+    assert!(h.secrets.state().token.is_some());
+    let Harness { f, secrets, .. } = h;
+    (f, secrets)
+}
+
+/// Starts again as the app does, with the settings file at `path`.
+fn start_at(
+    f: Fixture,
+    secrets: FakeSecrets,
+    path: &std::path::Path,
+    cx: &mut TestAppContext,
+) -> Harness {
+    let carry = settings_at(path).get().tracker.signed_out;
+    restart_with(f, secrets, carry, cx)
+}
+
+/// Whether the start loaded a token.
+fn loaded(h: &Harness, cx: &mut TestAppContext) -> bool {
+    matches!(
+        h.services.read_with(cx, |s, _| s.status().session.clone()),
+        SessionState::SignedIn { .. }
+    )
+}
+
+#[gpui::test]
+fn an_unparseable_settings_file_does_not_load_a_signed_out_token(cx: &mut TestAppContext) {
+    let (f, secrets) = a_failed_sign_out(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    // A newer build's file, with a value this one does not know.
+    std::fs::write(&path, "[reader]\nmode = \"hologram\"\n").unwrap();
+    let h = start_at(f, secrets, &path, cx);
+    assert!(!loaded(&h, cx));
+}
+
+#[gpui::test]
+fn a_deleted_settings_file_does_not_load_a_signed_out_token(cx: &mut TestAppContext) {
+    let (f, secrets) = a_failed_sign_out(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    assert!(!path.exists());
+    let h = start_at(f, secrets, &path, cx);
+    assert!(!loaded(&h, cx));
+}
+
+#[gpui::test]
+fn the_note_outlives_another_instances_settings_and_store_handle(cx: &mut TestAppContext) {
+    let (f, secrets) = a_failed_sign_out(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    // A second instance saves its own copy of the settings over ours.
+    settings_at(&path).save().unwrap();
+    settings_at(&path).save().unwrap();
+    // And the database is opened again, by a new handle.
+    let db = f.dir.path().join("db.sqlite3");
+    let store = storage::Store::open(&db).unwrap();
+    let key = crate::services::sync::tracker_key(f.fake.as_ref());
+    assert!(
+        store.signed_out(&key).unwrap(),
+        "a second handle sees the note"
+    );
+    drop(store);
+    let h = start_at(f, secrets, &path, cx);
+    assert!(!loaded(&h, cx));
+}
+
+#[gpui::test]
+fn an_old_settings_note_is_carried_into_the_database_once(cx: &mut TestAppContext) {
+    let f = fixture();
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(crate::services::sync::tests::token());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, "[tracker]\nsigned_out = true\n").unwrap();
+    let h = start_at(f, secrets, &path, cx);
+    assert!(h.services.read_with(cx, |s, _| s.carried_sign_out()));
+    assert!(!loaded(&h, cx), "the old note still keeps the token out");
+    assert!(
+        h.secrets.state().token.is_none(),
+        "and the removal it stood for is retried, and done"
+    );
+    assert!(!noted(&h.f), "done, so the note goes");
+    // The file stops holding it at its next save.
+    settings_at(&path).save().unwrap();
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("signed_out")
+    );
 }
