@@ -502,7 +502,8 @@ impl Client {
             Some(_) if q.kind == Some(MediaKind::Manga) => {
                 return Err(Error::Invalid("seasons are for anime"));
             }
-            // The season's year, which may start the December before.
+            // The season and year as picked: the app counts seasons as
+            // calendar quarters (ADR-0015).
             Some((s, Some(y))) => {
                 vars.insert("season".into(), json!(name_of(&SEASONS, s)));
                 vars.insert("seasonYear".into(), json!(y));

@@ -16,9 +16,8 @@ use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::SystemTime}
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, Rgba,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use tracker::{
@@ -31,10 +30,11 @@ use super::{
     ButtonKind, Navigate, action_button, art_frame, cover,
     cover_row::{self, CoverRow},
     discover::{DiscoverLink, OpenDiscover, season_label},
+    episode_list,
     icons::{Icon, icon},
     muted,
     remote_work::{self, Failure},
-    tracked::{self, Tracked, TrackedHost},
+    tracked::{Tracked, TrackedHost},
     work_header,
 };
 use crate::{
@@ -226,8 +226,6 @@ pub const OVERVIEW_CHARACTERS: usize = 6;
 pub const OVERVIEW_STAFF: usize = 3;
 /// Characters or staff read per page.
 pub const CREDITS_PER_PAGE: u8 = 24;
-/// Episode or chapter rows drawn at first, and added by "Show more".
-pub const ROWS_STEP: usize = 100;
 /// Widest the trailer gets.
 const TRAILER_W: f32 = 420.0;
 /// Most rankings shown.
@@ -1187,12 +1185,8 @@ pub struct Main<'a> {
     pub width: Pixels,
     /// Now, in seconds since the Unix epoch.
     pub now: u64,
-    /// Episode or chapter rows drawn.
-    pub rows: usize,
     /// The images the page draws with.
     pub images: &'a Entity<ImageCache>,
-    /// Rows shown above the window around the next episode.
-    pub earlier: usize,
     /// The page's scroll, to bring the next episode into view.
     pub scroll: &'a gpui::ScrollHandle,
     /// Whether to bring it into view on the next frame.
@@ -1842,7 +1836,7 @@ fn trailer<V: TrackedHost>(
 }
 
 /// Where an episode or chapter stands for the user.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowState {
     /// Watched or read.
     Done,
@@ -1855,7 +1849,7 @@ pub enum RowState {
 }
 
 /// One row of the Episodes (or Chapters) tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Row {
     /// Its number.
     pub number: u32,
@@ -1996,8 +1990,13 @@ fn episode_info(
     (airing, titles)
 }
 
-/// The Episodes (or Chapters) tab.
-pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyElement {
+/// The Episodes (or Chapters) tab, for a viewport `view_h` tall until
+/// the page's scroll knows its own.
+pub fn episodes_tab<V: TrackedHost>(
+    m: &Main<'_>,
+    view_h: Pixels,
+    cx: &mut Context<V>,
+) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
     let kind = m.details.card.media.kind;
@@ -2038,42 +2037,39 @@ pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyEle
         },
         &args,
     );
-    let (from, to, anchor) = row_window(&all, m.earlier, m.rows.max(ROWS_STEP));
-    let (row_focus, focus_at) = (m.tracked.row_focus(), m.tracked.focus_at());
-    let row_els: Vec<AnyElement> = all[from..to]
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            episode_row(
-                r,
-                kind,
-                (focus_at == Some(from + i)).then_some(&row_focus),
-                cx,
-            )
-        })
-        .collect();
-    let show_earlier = (from > 0).then(|| earlier_button(m, from, &row_focus, cx));
-    // The next episode, brought into view when the tab opens.
-    #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
-    let row_y = (anchor - from) as f32 * ROW_PITCH;
-    let measure = rows_measure(m, from, row_y, cx.entity_id());
-    let show_more = (to < all.len()).then(|| {
-        rows_button(
-            "work-more-rows",
-            "remote-work-show-more",
-            None,
-            cx,
-            |t, cx| {
-                t.more_rows(cx);
-            },
-        )
-    });
     let summary = div()
         .flex_none()
         .text_size(theme.text.caption)
         .text_color(c.text_muted)
         .child(summary)
         .into_any_element();
+    let key = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::hash::DefaultHasher::new();
+        (&all, kind, cx.global::<crate::i18n::I18n>().language()).hash(&mut h);
+        h.finish()
+    };
+    let items = m
+        .tracked
+        .nav()
+        .items_for(key, || all.iter().map(|r| list_item(r, kind, cx)).collect());
+    let view_h = match m.scroll.bounds().size.height {
+        h if h > px(0.0) => h,
+        _ => view_h,
+    };
+    let parts = episode_list::draw(
+        &episode_list::List {
+            items,
+            kind,
+            width: m.width,
+            view_h,
+            reveal: Rc::clone(&m.reveal),
+            settling: false,
+            open: None,
+        },
+        m.tracked.nav(),
+        cx,
+    );
     section(
         "work-episodes",
         heading_row(title, Some(summary), cx),
@@ -2081,166 +2077,29 @@ pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyEle
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(ROW_GAP))
-            .children(show_earlier)
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(ROW_GAP))
-                    .child(measure)
-                    .children(row_els),
-            )
-            .children(show_more),
+            .gap(px(14.0))
+            .children(parts.tools)
+            .child(parts.list),
     )
 }
 
-/// Measures the episode rows each frame: keeps the row on top in place
-/// when rows are added above it, and brings the next episode into view.
-fn rows_measure(m: &Main<'_>, from: usize, row_y: f32, view: gpui::EntityId) -> AnyElement {
-    let handle = m.scroll.clone();
-    let reveal = Rc::clone(&m.reveal);
-    let (painted, held) = (m.tracked.rows_painted(), m.tracked.rows_held());
-    let corrected = m.tracked.rows_corrected();
-    gpui::canvas(
-        move |bounds, _, cx| {
-            let (top, offset) = (bounds.top().as_f32(), handle.offset().y.as_f32());
-            // Rows were added above, and the click moved the scroll by
-            // their height. What is left is a change in the layout above
-            // them, such as the button going: a wheel scroll since moved
-            // the offset and the rows alike, so it stays.
-            if let Some(want) = held.take()
-                && want.from == from
-            {
-                let moved = (top - offset) - (want.top - want.offset);
-                if moved != 0.0 {
-                    corrected.set(corrected.get() + moved.abs());
-                    let o = handle.offset();
-                    handle.set_offset(gpui::point(o.x, o.y - px(moved)));
-                    cx.notify(view);
-                }
-            }
-            painted.set(Some(tracked::RowsAt { from, top, offset }));
-            reveal_row(&handle, &reveal, (bounds.top(), row_y), view, cx);
-        },
-        |_, (), _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_0()
-    .into_any_element()
-}
-
-/// "Show earlier", above rows drawn from `from`.
-fn earlier_button<V: TrackedHost>(
-    m: &Main<'_>,
-    from: usize,
-    row_focus: &FocusHandle,
-    cx: &mut Context<V>,
-) -> AnyElement {
-    // The last batch above: the button goes, and focus goes to the first
-    // row in view rather than nowhere.
-    let last = from <= ROWS_STEP;
-    let scroll = m.scroll.clone();
-    rows_button(
-        "work-earlier-rows",
-        "remote-work-show-earlier",
-        last.then(|| row_focus.clone()),
-        cx,
-        move |t, cx| t.earlier_rows(&scroll, cx),
-    )
-}
-
-/// "Show earlier" or "Show more" around the rows.
-fn rows_button<V: TrackedHost>(
-    id: &'static str,
-    label: &'static str,
-    focus_after: Option<FocusHandle>,
-    cx: &mut Context<V>,
-    on_click: impl Fn(&mut Tracked, &mut Context<V>) + 'static,
-) -> AnyElement {
-    div()
-        .child(
-            action_button(id, cx.t(label), ButtonKind::Secondary, cx)
-                .debug_selector(move || id.into())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_click(this.tracked(), cx);
-                    if let Some(f) = &focus_after {
-                        window.focus(f, cx);
-                    }
-                })),
-        )
-        .into_any_element()
-}
-
-/// Space between episode rows.
-const ROW_GAP: f32 = 10.0;
-
-/// From the top of one episode row to the next.
-pub const ROW_PITCH: f32 = ROW_H + ROW_GAP;
-
-/// Rows shown before the next one when the tab opens.
-pub const ROWS_BEFORE: usize = 10;
-
-/// The rows of `all` to draw: from a little before the next one to
-/// watch or read, `earlier` more above, and `shown` from there; and that
-/// next one. Returns `(from, to, next)`.
-#[must_use]
-pub fn row_window(all: &[Row], earlier: usize, shown: usize) -> (usize, usize, usize) {
-    let next = all
-        .iter()
-        .position(|r| r.state != RowState::Done)
-        .unwrap_or(all.len().saturating_sub(1));
-    let top = next.saturating_sub(ROWS_BEFORE);
-    let from = top.saturating_sub(earlier);
-    let to = all.len().min(top + shown);
-    (from, to, next)
-}
-
-/// Scrolls `handle`, once `pending` asks for it, so that a row `row_y`
-/// below `top` (where the list was painted) sits a third of the way
-/// down the viewport.
-/// `view` is drawn again with the new offset.
-pub fn reveal_row(
-    handle: &gpui::ScrollHandle,
-    pending: &Cell<bool>,
-    (top, row_y): (Pixels, f32),
-    view_id: gpui::EntityId,
-    cx: &mut App,
-) {
-    let view = handle.bounds();
-    if !pending.get() || view.size.height <= px(0.0) {
-        return;
-    }
-    pending.set(false);
-    let offset = handle.offset();
-    let row = top.as_f32() + row_y;
-    let want = view.top().as_f32() + view.size.height.as_f32() / 3.0;
-    let y = (offset.y.as_f32() - (row - want)).min(0.0);
-    handle.set_offset(gpui::point(offset.x, px(y)));
-    // A cached view draws its last frame again unless it is notified.
-    cx.notify(view_id);
-}
-
-/// One row; `focus` makes it the row focus goes to.
-#[allow(clippy::too_many_lines)] // One row, drawn top to bottom.
-fn episode_row(r: &Row, kind: RemoteKind, focus: Option<&FocusHandle>, cx: &App) -> AnyElement {
-    let theme = Theme::get(cx);
-    let c = theme.colors;
-    let n = r.number;
+/// A row of the tracker's, for the list: its title, or "Episode 12";
+/// when it aired, or "Airs 3 Jun".
+pub fn list_item(r: &Row, kind: RemoteKind, cx: &App) -> episode_list::Item {
     let mut args = FluentArgs::new();
-    args.set("number", n);
-    let fallback = cx.t_args(
-        match kind {
-            RemoteKind::Anime => "work-episode",
-            RemoteKind::Manga => "work-chapter",
+    args.set("number", r.number);
+    let title = r.title.clone().map_or_else(
+        || {
+            cx.t_args(
+                match kind {
+                    RemoteKind::Anime => "work-episode",
+                    RemoteKind::Manga => "work-chapter",
+                },
+                &args,
+            )
         },
-        &args,
+        SharedString::from,
     );
-    let title: SharedString = r.title.clone().map_or(fallback, SharedString::from);
     let date = r.airing_at.and_then(|t| day_label(t, cx)).map(|day| {
         if r.state == RowState::NotAired {
             let mut args = FluentArgs::new();
@@ -2250,96 +2109,20 @@ fn episode_row(r: &Row, kind: RemoteKind, focus: Option<&FocusHandle>, cx: &App)
             SharedString::from(day)
         }
     });
-    let done_fill = with_alpha(c.success, 0.10);
-    let next_fill = with_alpha(c.accent, 0.12);
-    let (label, fg, bg) = match (r.state, kind) {
-        (RowState::Done, RemoteKind::Anime) => ("remote-work-state-watched", c.success, done_fill),
-        (RowState::Done, RemoteKind::Manga) => ("remote-work-state-read", c.success, done_fill),
-        (RowState::Next, _) => ("remote-work-state-next", c.accent_hover, next_fill),
-        (RowState::NotAired, RemoteKind::Anime) => (
-            "remote-work-state-not-aired",
-            c.text_muted,
-            c.surface_raised,
-        ),
-        (RowState::NotAired, RemoteKind::Manga) => {
-            ("remote-work-state-not-out", c.text_muted, c.surface_raised)
-        }
-        (RowState::Open, _) => ("", c.text_muted, c.surface_raised),
-    };
-    let chip = (!label.is_empty()).then(|| {
-        div()
-            .debug_selector(move || format!("work-row-state-{n}"))
-            .flex_none()
-            .px(px(9.0))
-            .py(px(3.0))
-            .rounded(px(7.0))
-            .bg(bg)
-            .text_color(fg)
-            .text_size(theme.text.small)
-            .font_weight(theme.weights.semibold)
-            .child(cx.t(label))
-    });
-    let faded = r.state == RowState::NotAired;
-    let thumb = (kind == RemoteKind::Anime).then(|| {
-        div()
-            .w(px(84.0))
-            .h(px(48.0))
-            .flex_none()
-            .rounded(px(6.0))
-            .bg(gpui::linear_gradient(
-                135.0,
-                gpui::linear_color_stop(c.surface_raised, 0.0),
-                gpui::linear_color_stop(c.placeholder, 1.0),
-            ))
-            .when(faded, |d| d.opacity(0.4))
-    });
-    div()
-        .debug_selector(move || format!("work-row-{n}"))
-        .h(px(ROW_H))
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(14.0))
-        .pl(px(8.0))
-        .pr(px(14.0))
-        .rounded(theme.radii.lg)
-        .bg(c.surface)
-        .border_1()
-        .border_color(c.border)
-        .children(thumb)
-        .child(
-            div()
-                .w(px(36.0))
-                .flex_none()
-                .text_size(theme.text.caption)
-                .font_weight(theme.weights.bold)
-                .text_color(c.text_muted)
-                .child(n.to_string()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(theme.text.caption)
-                        .font_weight(theme.weights.semibold)
-                        .truncate()
-                        .child(title),
-                )
-                .children(date.map(|d| {
-                    div()
-                        .text_size(theme.text.small)
-                        .text_color(c.text_muted)
-                        .child(d)
-                })),
-        )
-        .children(chip)
-        .when_some(focus, InteractiveElement::track_focus)
-        .into_any_element()
+    episode_list::Item::Row(episode_list::Row {
+        number: Some(r.number),
+        shown: r.number.to_string().into(),
+        title,
+        date,
+        state: match r.state {
+            RowState::Done => episode_list::State::Done,
+            RowState::Next => episode_list::State::Next,
+            RowState::NotAired => episode_list::State::NotAired,
+            RowState::Open => episode_list::State::Open,
+        },
+        note: None,
+        chapter: None,
+    })
 }
 
 /// The Characters or Staff tab.
