@@ -318,9 +318,7 @@ impl RemoteWorkView {
         let c = theme.colors;
         let title = d.card.media.title.preferred().unwrap_or("?").to_owned();
         let cover_url = covers::best(&d.card.cover);
-
-        let banner_url = d.banner.clone().or_else(|| cover_url.clone());
-        let banner_art = cover::art(&title, source(banner_url.as_ref()), &self.images, false, cx);
+        let banner_art = banner_art(&title, d, &self.images, cx);
         let cover_art = cover::art(&title, source(cover_url.as_ref()), &self.images, true, cx);
         let side = theme.spacing.xl + px(16.0);
         div()
@@ -394,6 +392,25 @@ impl RemoteWorkView {
             })
             .into_any_element()
     }
+}
+
+/// The banner of a work's page, filling its parent: the tracker's banner,
+/// else its cover when there is no banner or it does not load, else
+/// generated art.
+fn banner_art<V: 'static>(
+    title: &str,
+    d: &MediaDetails,
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> gpui::AnyElement {
+    let cover_url = covers::best(&d.card.cover);
+    let sources: Vec<cover::Art<'_>> = d
+        .banner
+        .iter()
+        .chain(cover_url.as_ref())
+        .map(cover::Art::Remote)
+        .collect();
+    cover::first_of(title, &sources, images, false, cx)
 }
 
 fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {
@@ -619,6 +636,62 @@ mod tests {
         assert_eq!(
             view.read_with(cx, |v, _| v.state().clone()),
             PageState::Failed(Failure::Unavailable)
+        );
+    }
+
+    /// Fails the banner, and serves a cover for anything else.
+    struct NoBanner(std::sync::Mutex<Vec<tracker::ImageUrl>>);
+
+    impl crate::services::covers::CoverFetch for NoBanner {
+        fn fetch(&self, url: &tracker::ImageUrl) -> Result<Vec<u8>, String> {
+            self.0.lock().unwrap().push(url.clone());
+            if url.path().contains("banner") {
+                Err("the image server answered 404".into())
+            } else {
+                Ok(crate::images::decode::tests::png(60, 90))
+            }
+        }
+    }
+
+    struct Probe;
+
+    #[gpui::test]
+    fn a_banner_that_fails_to_download_gives_way_to_the_cover(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(MediaKind::Anime, 3, "Kite Season", false);
+        let view = page(&fake, cx);
+        let PageState::Ready(mut d) = open(&view, key, cx) else {
+            panic!("not shown");
+        };
+        let banner = tracker::ImageUrl::parse(
+            &format!("https://{}/banner/3.png", fake_catalog::IMAGE_HOST),
+            &[fake_catalog::IMAGE_HOST],
+        )
+        .unwrap();
+        d.banner = Some(banner.clone());
+        let fetch = Arc::new(NoBanner(std::sync::Mutex::default()));
+        let global: Arc<dyn crate::services::covers::CoverFetch> = fetch.clone();
+        cx.update(|cx| cx.set_global(crate::services::covers::Covers::with(global)));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let probe = cx.new(|_| Probe);
+        // Only the banner is drawn: the banner fails, then the cover loads.
+        for _ in 0..3 {
+            probe.update(cx, |_, cx| {
+                banner_art("Kite Season", &d, &images, cx);
+            });
+            cx.run_until_parked();
+        }
+        let asked = fetch.0.lock().unwrap().clone();
+        assert_eq!(asked[0], banner, "the banner first");
+        assert!(
+            asked
+                .iter()
+                .any(|u| Some(u) == covers::best(&d.card.cover).as_ref()),
+            "{asked:?}"
+        );
+        assert!(
+            images.read_with(cx, |c, _| c.used_bytes()) > 0,
+            "the cover is drawn"
         );
     }
 }
