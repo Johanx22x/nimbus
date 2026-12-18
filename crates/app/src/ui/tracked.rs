@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{Context, Entity, EventEmitter, Pixels, Task, Window};
+use gpui::{Context, Entity, EventEmitter, FocusHandle, Pixels, Task, Window};
 use tracker::{Error, MediaDetails, MediaKind as RemoteKind, sync::WorkKey as RemoteKey};
 
 use super::{
@@ -69,13 +69,19 @@ pub struct Tracked {
     synopsis_open: bool,
     /// Whether the last synopsis measured runs past its lines, with the
     /// width and text it was measured at.
-    synopsis_fit: RefCell<Option<(Pixels, String, bool)>>,
+    synopsis_fit: RefCell<Option<(SynopsisFit, bool)>>,
     /// Episode or chapter rows drawn.
     rows: usize,
     /// Rows drawn above the window around the next episode.
     earlier: usize,
     /// Whether to bring the next episode into view on the next frame.
     reveal: Rc<Cell<bool>>,
+    /// The first episode row drawn and where the last frame painted the
+    /// rows; and those, kept when rows are added above.
+    rows_painted: Rc<Cell<Option<(usize, f32)>>>,
+    rows_held: Rc<Cell<Option<(usize, f32)>>>,
+    /// The first row, for focus when nothing above it is left to show.
+    first_row: FocusHandle,
     /// Whether the page is on screen: sections are read only then.
     visible: bool,
     /// Whether the page shows an anime's airing schedule.
@@ -94,10 +100,20 @@ pub struct Tracked {
     now: Option<u64>,
 }
 
+/// What a synopsis was measured at: a change to any of them may wrap it
+/// to another number of lines.
+#[derive(PartialEq)]
+struct SynopsisFit {
+    width: Pixels,
+    font: gpui::SharedString,
+    size: Pixels,
+    text: String,
+}
+
 impl Tracked {
     /// Nothing open, reading through `services`' catalogue.
     #[must_use]
-    pub fn new(services: Entity<Services>) -> Self {
+    pub fn new(services: Entity<Services>, cx: &mut gpui::App) -> Self {
         Self {
             services,
             key: None,
@@ -112,6 +128,9 @@ impl Tracked {
             rows: details::ROWS_STEP,
             earlier: 0,
             reveal: Rc::default(),
+            rows_painted: Rc::default(),
+            rows_held: Rc::default(),
+            first_row: cx.focus_handle(),
             visible: true,
             episodes_wanted: true,
             first_tab: Tab::Overview,
@@ -166,6 +185,25 @@ impl Tracked {
     #[must_use]
     pub fn earlier(&self) -> usize {
         self.earlier
+    }
+
+    /// Where the last frame painted the episode rows, and from which.
+    #[must_use]
+    pub fn rows_painted(&self) -> Rc<Cell<Option<(usize, f32)>>> {
+        Rc::clone(&self.rows_painted)
+    }
+
+    /// The rows' place before rows were added above, until the next
+    /// frame keeps them there.
+    #[must_use]
+    pub fn rows_held(&self) -> Rc<Cell<Option<(usize, f32)>>> {
+        Rc::clone(&self.rows_held)
+    }
+
+    /// The first episode row's focus.
+    #[must_use]
+    pub fn first_row(&self) -> FocusHandle {
+        self.first_row.clone()
     }
 
     /// Whether to bring the next episode into view on the next frame;
@@ -360,19 +398,26 @@ impl Tracked {
         window: &Window,
         theme: &crate::theme::Theme,
     ) -> bool {
-        if let Some((w, t, long)) = &*self.synopsis_fit.borrow()
-            && *w == width
-            && t == text
+        let fit = SynopsisFit {
+            width,
+            font: theme.font_family.clone(),
+            size: theme.text.body,
+            text: text.to_owned(),
+        };
+        if let Some((key, long)) = &*self.synopsis_fit.borrow()
+            && *key == fit
         {
             return *long;
         }
         let long = details::synopsis_lines(text, width, window, theme) > details::SYNOPSIS_LINES;
-        *self.synopsis_fit.borrow_mut() = Some((width, text.to_owned(), long));
+        *self.synopsis_fit.borrow_mut() = Some((fit, long));
         long
     }
 
     /// Draws more episode or chapter rows above those drawn.
     pub fn earlier_rows<V: TrackedHost>(&mut self, cx: &mut Context<V>) {
+        // The rows on screen stay where they are.
+        self.rows_held.set(self.rows_painted.get());
         self.earlier = self.earlier.saturating_add(details::ROWS_STEP);
         cx.notify();
     }

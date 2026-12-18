@@ -16,8 +16,9 @@ use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::SystemTime}
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use tracker::{
@@ -1111,6 +1112,8 @@ pub struct Main<'a> {
     pub reveal: Rc<Cell<bool>>,
     /// The account's title language, for the works the page shows.
     pub language: TitleLanguage,
+    /// The tracker part drawn.
+    pub tracked: &'a Tracked,
 }
 
 /// The overview: the countdown, related works, characters, staff, the
@@ -1830,10 +1833,14 @@ pub fn rows_at(
         .collect()
 }
 
-/// The airing times and titles of `episodes`, by number. A title the
-/// tracker numbers past the work's `count` is a later season's numbering
-/// ("Episode 13" of a second cour of 12): when every such title is past
-/// it, they are numbered again from 1; otherwise they are left out.
+/// The airing times and titles of `episodes`, by number.
+///
+/// A title the tracker numbers past the work's `count` with no airing of
+/// that number is a later season's numbering ("Episode 13" of a second
+/// cour of 12). When the lowest title (episode 0 aside) is exactly
+/// `count + 1`, the titles are numbered again from 1; other titles past
+/// the count are left out, as the offset is not known. A title whose
+/// number the airing schedule also uses is kept as numbered.
 fn episode_info(
     episodes: &[EpisodeInfo],
     count: Option<u32>,
@@ -1847,17 +1854,21 @@ fn episode_info(
         .filter_map(|e| Some((e.number, e.title.as_deref()?)));
     let titles = match count {
         Some(count) if count > 0 => {
-            let past = |n: u32| n > count && !airing.contains_key(&n);
-            let first = named.clone().map(|(n, _)| n).min();
+            let scheduled = |n: u32| airing.contains_key(&n);
+            let past = |n: u32| n > count && !scheduled(n);
+            let first = named.clone().map(|(n, _)| n).filter(|n| *n > 0).min();
             let shift = match first {
-                // Every title past the count: a later season's numbering.
-                Some(first) if past(first) => first - 1,
+                Some(first) if past(first) && first == count + 1 => count,
                 _ => 0,
             };
             named
                 .filter_map(|(n, t)| {
-                    let n = if past(n) { n.checked_sub(shift)? } else { n };
-                    (1..=count).contains(&n).then_some((n, t))
+                    if past(n) {
+                        let n = n.checked_sub(shift)?;
+                        (shift > 0 && (1..=count).contains(&n)).then_some((n, t))
+                    } else {
+                        ((1..=count).contains(&n) || scheduled(n)).then_some((n, t))
+                    }
                 })
                 .collect()
         }
@@ -1909,14 +1920,20 @@ pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyEle
         &args,
     );
     let (from, to, anchor) = row_window(&all, m.earlier, m.rows.max(ROWS_STEP));
+    let first_row = m.tracked.first_row();
     let row_els: Vec<AnyElement> = all[from..to]
         .iter()
-        .map(|r| episode_row(r, kind, cx))
+        .enumerate()
+        .map(|(i, r)| episode_row(r, kind, (i == 0 && from == 0).then_some(&first_row), cx))
         .collect();
     let show_earlier = (from > 0).then(|| {
+        // The last batch above: the button goes, and focus goes to the
+        // first row rather than nowhere.
+        let last = from <= ROWS_STEP;
         rows_button(
             "work-earlier-rows",
             "remote-work-show-earlier",
+            last.then(|| first_row.clone()),
             cx,
             |t, cx| {
                 t.earlier_rows(cx);
@@ -1926,21 +1943,17 @@ pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyEle
     // The next episode, brought into view when the tab opens.
     #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
     let row_y = (anchor - from) as f32 * (ROW_H + ROW_GAP);
-    let handle = m.scroll.clone();
-    let reveal = Rc::clone(&m.reveal);
-    let view = cx.entity_id();
-    let measure = gpui::canvas(
-        move |bounds, _, cx| reveal_row(&handle, &reveal, (bounds.top(), row_y), view, cx),
-        |_, (), _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_0();
+    let measure = rows_measure(m, from, row_y, cx.entity_id());
     let show_more = (to < all.len()).then(|| {
-        rows_button("work-more-rows", "remote-work-show-more", cx, |t, cx| {
-            t.more_rows(cx);
-        })
+        rows_button(
+            "work-more-rows",
+            "remote-work-show-more",
+            None,
+            cx,
+            |t, cx| {
+                t.more_rows(cx);
+            },
+        )
     });
     let summary = div()
         .flex_none()
@@ -1971,10 +1984,43 @@ pub fn episodes_tab<V: TrackedHost>(m: &Main<'_>, cx: &mut Context<V>) -> AnyEle
     )
 }
 
+/// Measures the episode rows each frame: keeps the row on top in place
+/// when rows are added above it, and brings the next episode into view.
+fn rows_measure(m: &Main<'_>, from: usize, row_y: f32, view: gpui::EntityId) -> AnyElement {
+    let handle = m.scroll.clone();
+    let reveal = Rc::clone(&m.reveal);
+    let (painted, held) = (m.tracked.rows_painted(), m.tracked.rows_held());
+    gpui::canvas(
+        move |bounds, _, cx| {
+            painted.set(Some((from, bounds.top().as_f32())));
+            // Rows were added above: the row that was first stays where
+            // it was on screen.
+            if let Some((old_from, old_top)) = held.take()
+                && old_from > from
+            {
+                #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+                let added = (old_from - from) as f32 * (ROW_H + ROW_GAP);
+                let moved = bounds.top().as_f32() + added - old_top;
+                let offset = handle.offset();
+                handle.set_offset(gpui::point(offset.x, offset.y - px(moved)));
+                cx.notify(view);
+            }
+            reveal_row(&handle, &reveal, (bounds.top(), row_y), view, cx);
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_0()
+    .into_any_element()
+}
+
 /// "Show earlier" or "Show more" around the rows.
 fn rows_button<V: TrackedHost>(
     id: &'static str,
     label: &'static str,
+    focus_after: Option<FocusHandle>,
     cx: &mut Context<V>,
     on_click: impl Fn(&mut Tracked, &mut Context<V>) + 'static,
 ) -> AnyElement {
@@ -1982,7 +2028,12 @@ fn rows_button<V: TrackedHost>(
         .child(
             action_button(id, cx.t(label), ButtonKind::Secondary, cx)
                 .debug_selector(move || id.into())
-                .on_click(cx.listener(move |this, _, _, cx| on_click(this.tracked(), cx))),
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_click(this.tracked(), cx);
+                    if let Some(f) = &focus_after {
+                        window.focus(f, cx);
+                    }
+                })),
         )
         .into_any_element()
 }
@@ -2033,8 +2084,9 @@ pub fn reveal_row(
     cx.notify(view_id);
 }
 
+/// One row; `focus` makes it the row focus goes to.
 #[allow(clippy::too_many_lines)] // One row, drawn top to bottom.
-fn episode_row(r: &Row, kind: RemoteKind, cx: &App) -> AnyElement {
+fn episode_row(r: &Row, kind: RemoteKind, focus: Option<&FocusHandle>, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let c = theme.colors;
     let n = r.number;
@@ -2145,6 +2197,7 @@ fn episode_row(r: &Row, kind: RemoteKind, cx: &App) -> AnyElement {
                 })),
         )
         .children(chip)
+        .when_some(focus, InteractiveElement::track_focus)
         .into_any_element()
 }
 

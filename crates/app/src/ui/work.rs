@@ -108,12 +108,17 @@ pub fn rows_in_view(
             };
             out.push(range);
         }
-        let tallest = line.iter().copied().max().unwrap_or(0);
-        #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
-        let height = ROW_H * (tallest as f32 + 1.0);
-        top += height + gap;
+        top += line_height(line.iter().copied().max().unwrap_or(0)) + gap;
     }
     out
+}
+
+/// The height of a line of groups whose longest has `tallest` rows: its
+/// heading and its rows.
+fn line_height(tallest: usize) -> f32 {
+    #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+    let rows = tallest as f32;
+    ROW_H * (rows + 1.0)
 }
 
 /// Where a chapter or episode stands.
@@ -368,10 +373,7 @@ pub fn next_row_y(groups: &[Group], cols: usize, gap: f32) -> Option<f32> {
     let cols = cols.max(1);
     let mut top = 0.0;
     for line in groups.chunks(cols).take(g / cols) {
-        let tallest = line.iter().map(|g| g.rows.len()).max().unwrap_or(0);
-        #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
-        let height = ROW_H * (tallest as f32 + 1.0);
-        top += height + gap;
+        top += line_height(line.iter().map(|g| g.rows.len()).max().unwrap_or(0)) + gap;
     }
     #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
     let row = ROW_H * (j as f32 + 1.0);
@@ -407,6 +409,8 @@ pub struct WorkView {
     /// groups every frame drew them for, for tests.
     drawn: Vec<std::ops::Range<usize>>,
     drawn_spans: Vec<(f32, f32)>,
+    /// How many times the rows were grouped, for tests.
+    regrouped: usize,
     /// Cards to a grid row in the last frame, for tests.
     drawn_cols: usize,
     /// A new work was opened: the layout the scroll handle recorded is
@@ -470,7 +474,7 @@ impl WorkView {
             cx.notify();
         })
         .detach();
-        let tracked = Tracked::new(services.clone());
+        let tracked = Tracked::new(services.clone(), cx);
         Self {
             services,
             images,
@@ -483,6 +487,7 @@ impl WorkView {
             groups: None,
             drawn: Vec::new(),
             drawn_spans: Vec::new(),
+            regrouped: 0,
             drawn_cols: 1,
             layout_stale: false,
             list_top: Rc::default(),
@@ -667,6 +672,7 @@ impl WorkView {
             Vec::new()
         });
         self.groups = Some((language, Rc::clone(&groups)));
+        self.regrouped += 1;
         groups
     }
 
@@ -1189,7 +1195,10 @@ impl WorkView {
         let measured = Rc::clone(&self.list_top);
         let handle = self.scroll.handle().clone();
         let reveal = self.tracked.reveal();
-        let next = next_row_y(groups, grid.cols, GROUP_GAP);
+        // Brought into view once the header is settled: the tracker's
+        // synopsis, still to come, would push the list down after it.
+        let settling = matches!(self.tracked.state(), remote_work::PageState::Loading);
+        let next = next_row_y(groups, grid.cols, GROUP_GAP).filter(|_| !settling);
         let view = cx.entity_id();
         let body = div()
             .debug_selector(|| "work-groups".into())
@@ -1455,6 +1464,7 @@ impl WorkView {
             scroll: self.scroll.handle(),
             reveal: t.reveal(),
             language: self.services.read(cx).title_language(),
+            tracked: t,
         };
         let main: Vec<AnyElement> = match tab {
             Tab::Overview => details::overview(&m, cx),

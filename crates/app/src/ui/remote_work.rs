@@ -146,7 +146,7 @@ impl RemoteWorkView {
             images,
             back_label: SharedString::default(),
             scroll: SmoothScrollHandle::new(),
-            tracked: Tracked::new(services.clone()),
+            tracked: Tracked::new(services.clone(), cx),
             services,
         }
     }
@@ -186,6 +186,11 @@ impl RemoteWorkView {
     }
 
     /// Sets the clock the page reads, for tests.
+    #[cfg(test)]
+    pub(crate) fn first_row(&self) -> gpui::FocusHandle {
+        self.tracked.first_row()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_now(&mut self, now: u64) {
         self.tracked.set_now(now);
@@ -480,6 +485,7 @@ impl RemoteWorkView {
             scroll: self.scroll.handle(),
             reveal: t.reveal(),
             language: self.services.read(cx).title_language(),
+            tracked: t,
         };
         let main: Vec<AnyElement> = match t.tab() {
             Tab::Overview => details::overview(&m, cx),
@@ -1079,6 +1085,27 @@ mod tests {
         // A word more runs to a fourth line.
         set_synopsis(&view, &format!("{three}kite"), cx);
         assert!(cx.debug_bounds("remote-work-read-more").is_some());
+    }
+
+    #[gpui::test]
+    fn the_synopsis_is_measured_again_in_another_font_or_size(cx: &mut TestAppContext) {
+        let (view, _, _, cx) = framed(cx, 2560.0, 1440.0, true);
+        let width = px(details::SYNOPSIS_MAX);
+        let three = words_for(3, width, cx);
+        set_synopsis(&view, &three, cx);
+        let long = |theme: &Theme, cx: &mut gpui::VisualTestContext| {
+            let (view, text, theme) = (view.clone(), three.clone(), theme.clone());
+            cx.update(|window, cx| {
+                view.read(cx)
+                    .tracked
+                    .synopsis_long(&text, width, window, &theme)
+            })
+        };
+        let theme = cx.update(|_, cx| Theme::get(cx).clone());
+        assert!(!long(&theme, cx), "three lines fit");
+        let mut bigger = theme.clone();
+        bigger.text.body = theme.text.body * 1.5;
+        assert!(long(&bigger, cx), "a larger size runs past them");
     }
 
     #[gpui::test]
