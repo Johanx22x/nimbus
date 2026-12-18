@@ -89,12 +89,23 @@ Then:
   as its own; an account that takes the state over does not.
 - **A sign-in whose claim cannot be written is refused.** No token is
   kept and nothing changes; the login screen says sign-in is not
-  available. So a kept token is always the owner's on record, and at
-  start, before the first session opens, reading is queued for the
-  owner on record. A crash between the claim and keeping the token
-  leaves the new owner on record with no token of its own: the next start
-  finds no token, nobody is signed in, and signing in again finds the
-  state already claimed.
+  available. So a kept token is the owner's on record.
+- **The database knows whether an account is signed in**
+  (`tracker_state.session_open`). Every claim sets it in its own
+  transaction; a sign-out (in the same write as its note), a refused or
+  expired token, and a pass that finds no token clear it. At start,
+  before any token is loaded (which may wait on an unlock prompt),
+  reading is queued for the owner on record only if it is set, and for
+  no one otherwise.
+- **A crash between the claim and keeping the token** leaves the new
+  owner on record and the flag set, with the token from before still in
+  the secret store, if there was one. With none, the first pass finds
+  no token and nobody is signed in; signing in again finds the state
+  already claimed. With an older account's token, reading between the
+  start and the first pass is queued for the new owner on record, the
+  account that was signing in, never for the older one; the first pass
+  opens the older account's session, its claim takes the state back,
+  and those rows are held for the new owner until it signs in.
 - **An update is tagged with the account it was worked out for.** If
   another account takes over between working it out and writing it, it
   is held for the first one. An update worked out before any account

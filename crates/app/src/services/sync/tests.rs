@@ -1321,11 +1321,62 @@ fn a_sign_in_under_way_queues_nothing_until_the_worker_finishes_it() {
     let signed = e.signed_in_account();
     let chapters = chapters_of(&f.store, "Lantern Atlas");
     // Asked for, not yet handled: a pass meanwhile does not undo it.
-    signed.begin_sign_in();
+    let signing_in = signed.begin_sign_in();
     e.cycle(now());
     assert_eq!(signed.get(), Signed::SigningIn);
     assert!(!e.record_progress(chapters[1], read_now()).unwrap());
     sign_in(&f, &mut e);
+    assert_eq!(signed.get(), Signed::SigningIn, "until the worker is done");
+    drop(signing_in);
     assert_eq!(signed.get(), Signed::Account(account_id(OWNER)));
     assert!(e.record_progress(chapters[2], read_now()).unwrap());
+}
+
+#[test]
+fn a_restart_after_a_sign_out_queues_nothing_before_any_pass() {
+    let f = fixture();
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(token());
+    let mut e = engine_with(&f, &secrets);
+    e.cycle(now());
+    e.sign_out();
+    assert!(!f.store.signed_out(e.key()).unwrap(), "the note is done");
+    drop(e);
+
+    let e = engine_with(&f, &secrets);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(!e.record_progress(chapters[1], read_now()).unwrap());
+    assert_eq!(e.current_status().pending, 0);
+}
+
+#[test]
+fn a_restart_while_signed_in_queues_for_that_account_before_any_pass() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    drop(e);
+
+    let e = engine(&f, true);
+    assert_eq!(e.signed_in_account().get(), Signed::OnRecord);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(e.record_progress(chapters[1], read_now()).unwrap());
+    let status = e.current_status();
+    assert_eq!((status.pending, status.held), (1, 0));
+}
+
+#[test]
+fn a_restart_after_a_refused_token_queues_nothing_before_any_pass() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    f.fake.fail_next(Error::Unauthorized);
+    e.cycle(now());
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    drop(e);
+
+    let e = engine(&f, true);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(!e.record_progress(chapters[1], read_now()).unwrap());
 }

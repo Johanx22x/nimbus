@@ -489,6 +489,35 @@ fn the_first_account_adopts_the_links_and_what_was_queued_before_it() {
 }
 
 #[test]
+fn a_claim_opens_the_session_and_a_sign_out_or_session_end_closes_it() {
+    let (f, _, _, tracker) = setup();
+    assert!(
+        !f.store.tracker_session_open(&tracker).unwrap(),
+        "no record"
+    );
+    f.store.set_signed_out(&tracker, false).unwrap();
+    assert!(!f.store.tracker_session_open(&tracker).unwrap());
+
+    for claim in [account("1"), account("1"), account("2")] {
+        f.store.close_tracker_session(&tracker).unwrap();
+        f.store.claim_tracker(&tracker, &claim, at(10)).unwrap();
+        assert!(f.store.tracker_session_open(&tracker).unwrap(), "{claim:?}");
+    }
+    // Clearing a sign-out note, as a sign-in does, keeps it open.
+    f.store.set_signed_out(&tracker, false).unwrap();
+    assert!(f.store.tracker_session_open(&tracker).unwrap());
+    // Noting a sign-out closes it in the same write.
+    f.store.set_signed_out(&tracker, true).unwrap();
+    assert!(!f.store.tracker_session_open(&tracker).unwrap());
+
+    f.store
+        .claim_tracker(&tracker, &account("2"), at(20))
+        .unwrap();
+    f.store.close_tracker_session(&tracker).unwrap();
+    assert!(!f.store.tracker_session_open(&tracker).unwrap());
+}
+
+#[test]
 fn another_account_gets_no_links_and_none_of_the_queued_changes() {
     let (f, a, b, tracker) = setup();
     f.store

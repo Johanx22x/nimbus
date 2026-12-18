@@ -60,6 +60,7 @@ pub enum Command {
     SignIn(
         AccessToken,
         tracker::Viewer,
+        super::session::SigningIn,
         Sender<Result<super::sync::SignedIn, super::sync::SignInRefused>>,
     ),
     /// Remove the token and end the session.
@@ -198,8 +199,11 @@ fn handle(
                 });
             let _ = reply.send_blocking(result);
         }
-        Command::SignIn(token, viewer, reply) => {
+        Command::SignIn(token, viewer, signing_in, reply) => {
             let signed_in = engine.sign_in(&token, &viewer, SystemTime::now());
+            // Whose the reading is is known now: finish the sign-in before
+            // anyone hears of it.
+            drop(signing_in);
             // The old session's state goes first, so nothing reads it as
             // the new one's.
             send_ended(engine, events);
@@ -678,9 +682,10 @@ mod tests {
         };
         f.fake.switch_account(viewer.clone());
         let (reply, answer) = async_channel::bounded(1);
+        let signing_in = engine.signed_in_account().begin_sign_in();
         handle(
             &mut engine,
-            Command::SignIn(fixtures::token(), viewer, reply),
+            Command::SignIn(fixtures::token(), viewer, signing_in, reply),
             &tx,
             &mut schedule,
             Duration::ZERO,
@@ -696,6 +701,47 @@ mod tests {
             }
         }
         assert_eq!(order, ["cleared", "ended", "status"]);
+    }
+
+    #[test]
+    fn a_sign_in_dropped_unhandled_is_no_longer_under_way() {
+        use crate::services::session::Signed;
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let engine = fixtures::engine(&f, true);
+        let signed = engine.signed_in_account();
+        let viewer = tracker::Tracker::viewer(f.fake.as_ref(), &fixtures::token()).unwrap();
+        let (reply, _answer) = async_channel::bounded(1);
+        let command = Command::SignIn(fixtures::token(), viewer, signed.begin_sign_in(), reply);
+        assert_eq!(signed.get(), Signed::SigningIn);
+        // A worker that stopped, or panicked, drops what it had.
+        drop(command);
+        assert_ne!(signed.get(), Signed::SigningIn);
+    }
+
+    #[test]
+    fn a_sign_in_is_under_way_until_the_worker_has_handled_it() {
+        use crate::services::session::Signed;
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let mut engine = fixtures::engine(&f, true);
+        let signed = engine.signed_in_account();
+        let (tx, _rx) = async_channel::unbounded();
+        let mut schedule = Schedule::default();
+        let viewer = tracker::Tracker::viewer(f.fake.as_ref(), &fixtures::token()).unwrap();
+        let (reply, answer) = async_channel::bounded(1);
+        handle(
+            &mut engine,
+            Command::SignIn(fixtures::token(), viewer, signed.begin_sign_in(), reply),
+            &tx,
+            &mut schedule,
+            Duration::ZERO,
+        );
+        assert!(matches!(answer.try_recv(), Ok(Ok(_))));
+        assert_eq!(
+            signed.get(),
+            Signed::Account(crate::services::sync::account_id(fixtures::OWNER))
+        );
     }
 
     /// Waits up to five seconds for an event that `want` accepts.

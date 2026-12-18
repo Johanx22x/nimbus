@@ -241,12 +241,30 @@ struct Known {
     signing_in: usize,
 }
 
+/// A sign-in under way ([`SignedInAccount::begin_sign_in`]); dropping it
+/// finishes it.
+pub struct SigningIn(SignedInAccount);
+
+impl Drop for SigningIn {
+    fn drop(&mut self) {
+        let mut known = (self.0).0.write().unwrap_or_else(PoisonError::into_inner);
+        known.signing_in = known.signing_in.saturating_sub(1);
+    }
+}
+
+impl std::fmt::Debug for SigningIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SigningIn")
+    }
+}
+
 /// What [`SignedInAccount`] knows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Signed {
-    /// This run has not opened a session or seen a sign-in yet, and no
-    /// sign-out is noted: the token kept is the one of the account on
-    /// record, which a sign-in claims at once.
+    /// This run has not opened a session or seen a sign-in yet, and the
+    /// database says an account was signed in when the last run stopped:
+    /// the token kept is the one of the account on record, which a
+    /// sign-in claims before it keeps the token.
     #[default]
     OnRecord,
     /// Nobody is signed in: reading stays on the device and is queued for
@@ -269,19 +287,18 @@ impl SignedInAccount {
             .signed = signed;
     }
 
-    /// Notes a sign-in asked for: until the worker finishes it, this
-    /// reads [`Signed::SigningIn`], whatever the worker sets meanwhile.
-    pub fn begin_sign_in(&self) {
+    /// Notes a sign-in asked for: until the returned guard is dropped,
+    /// this reads [`Signed::SigningIn`], whatever the worker sets
+    /// meanwhile. The guard travels with the sign-in command, so the
+    /// sign-in finishes however the command ends: handled, refused,
+    /// never sent, dropped unhandled or lost in a panic.
+    #[must_use = "the sign-in finishes when the guard is dropped"]
+    pub fn begin_sign_in(&self) -> SigningIn {
         self.0
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .signing_in += 1;
-    }
-
-    /// Notes a sign-in finished, kept or refused.
-    pub fn finish_sign_in(&self) {
-        let mut known = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        known.signing_in = known.signing_in.saturating_sub(1);
+        SigningIn(self.clone())
     }
 
     /// Who is signed in.

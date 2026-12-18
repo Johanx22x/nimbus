@@ -140,6 +140,11 @@ impl Store {
     ///
     /// # Errors
     ///
+    /// In the same transaction, `tracker` is noted as having a session
+    /// open ([`Store::tracker_session_open`]).
+    ///
+    /// # Errors
+    ///
     /// Database errors only. Nothing changes then.
     pub fn claim_tracker(
         &self,
@@ -151,7 +156,7 @@ impl Store {
         let account = account.clone();
         self.write(move |tx| {
             let claim = match owner_in(tx, &tracker)? {
-                Some(o) if o.account == account => return Ok(Claim::Same),
+                Some(o) if o.account == account => Claim::Same,
                 Some(o) => {
                     tx.execute(
                         "DELETE FROM tracker_links WHERE tracker = ?1",
@@ -188,6 +193,10 @@ impl Store {
                     Claim::Adopted
                 }
             };
+            tx.execute(
+                "UPDATE tracker_state SET session_open = 1 WHERE tracker = ?1",
+                [tracker.as_str()],
+            )?;
             Ok(claim)
         })
     }
@@ -213,7 +222,8 @@ impl Store {
     }
 
     /// Notes, or clears, a sign-out of `tracker` whose token the secret
-    /// store may still hold.
+    /// store may still hold. Noting one also notes the session closed, in
+    /// the same write.
     ///
     /// # Errors
     ///
@@ -223,8 +233,48 @@ impl Store {
         self.write(move |tx| {
             tx.execute(
                 "INSERT INTO tracker_state (tracker, signed_out) VALUES (?1, ?2)
-                 ON CONFLICT (tracker) DO UPDATE SET signed_out = excluded.signed_out",
+                 ON CONFLICT (tracker) DO UPDATE SET
+                     signed_out = excluded.signed_out,
+                     session_open = CASE WHEN excluded.signed_out = 1 THEN 0
+                                         ELSE session_open END",
                 params![key, i64::from(signed_out)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether an account is signed in to `tracker`: a claim noted it and
+    /// no session end since. No record means no.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn tracker_session_open(&self, tracker: &TrackerKey) -> Result<bool> {
+        let key = tracker.as_str().to_owned();
+        self.read(move |tx| {
+            let flag: Option<i64> = tx
+                .query_row(
+                    "SELECT session_open FROM tracker_state WHERE tracker = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(flag == Some(1))
+        })
+    }
+
+    /// Notes that no account is signed in to `tracker` any more, as when
+    /// its token is refused or runs out.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn close_tracker_session(&self, tracker: &TrackerKey) -> Result<()> {
+        let key = tracker.as_str().to_owned();
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE tracker_state SET session_open = 0 WHERE tracker = ?1",
+                [&key],
             )?;
             Ok(())
         })
