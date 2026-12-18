@@ -238,16 +238,30 @@ fn named(name: &str) -> Option<char> {
     })
 }
 
-/// Invisible format characters that could hide or reorder text: the
-/// bidirectional marks, embeddings, overrides and isolates, zero-width
-/// spaces and joiners other than U+200D (which joins emoji sequences),
-/// word joiners and invisible operators, the byte order mark, and tag
-/// characters.
+/// Invisible characters that could hide or reorder text, or make a name
+/// look blank:
+///
+/// - the bidirectional marks, embeddings, overrides and isolates;
+/// - zero-width spaces and joiners other than U+200D (which joins emoji
+///   sequences), word joiners, invisible operators and the byte order mark;
+/// - the soft hyphen, the combining grapheme joiner and the Mongolian
+///   vowel separator;
+/// - the Hangul fillers, which render as nothing and are used for blank
+///   names;
+/// - variation selectors 1 to 14. VS15 and VS16 (U+FE0E, U+FE0F) stay:
+///   they choose text or emoji presentation, and VS16 is part of many
+///   emoji, so dropping it would turn a red heart into a black one;
+/// - the interlinear annotation characters and the tag characters.
 #[must_use]
 pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{061c}'
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{180e}'
             | '\u{200b}'
             | '\u{200c}'
             | '\u{200e}'
@@ -255,7 +269,11 @@ pub fn is_invisible(c: char) -> bool {
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0d}'
             | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
             | '\u{e0000}'..='\u{e007f}'
     )
 }
@@ -266,7 +284,6 @@ pub const MAX_TITLE_CHARS: usize = 512;
 pub const MAX_GENRE_CHARS: usize = 64;
 /// Most genres, or synonyms, kept for one work.
 pub const MAX_LABELS: usize = 32;
-
 /// [`single_line`], cut to at most `max` characters.
 #[must_use]
 pub fn label(s: &str, max: usize) -> String {
@@ -392,6 +409,15 @@ mod tests {
     }
 
     #[test]
+    fn references_are_read_up_to_the_longest_name() {
+        // A body of `MAX_ENTITY + 1` bytes, `#` included, is the longest
+        // read; one byte more and the reference is kept as written.
+        assert_eq!(plain_text("&#0000000065;"), "A");
+        assert_eq!(plain_text("&#x00000041;x"), "Ax");
+        assert_eq!(plain_text("&#00000000065;"), "&#00000000065;");
+    }
+
+    #[test]
     fn a_lone_angle_bracket_is_text() {
         assert_eq!(plain_text("1 < 2 and 3 > 2"), "1 < 2 and 3 > 2");
         assert_eq!(plain_text("x <3 y"), "x <3 y");
@@ -417,6 +443,40 @@ mod tests {
         }
         for c in ['\u{200d}', 'a', '\u{2065}', '\u{2070}'] {
             assert!(!is_invisible(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn fillers_soft_hyphens_and_selectors_are_removed() {
+        for c in [
+            '\u{00ad}', '\u{034f}', '\u{115f}', '\u{1160}', '\u{180e}', '\u{3164}', '\u{ffa0}',
+            '\u{fe00}', '\u{fe0d}', '\u{fff9}', '\u{fffa}', '\u{fffb}',
+        ] {
+            assert!(is_invisible(c), "{c:?}");
+            assert_eq!(single_line(&format!("a{c}b")), "ab", "{c:?}");
+            assert_eq!(plain_text(&format!("a{c}b")), "ab", "{c:?}");
+        }
+        // A name made only of Hangul fillers is blank.
+        assert_eq!(label("\u{3164}\u{3164} \u{115f}", 16), "");
+        // Their neighbours are kept.
+        for c in ['\u{00ac}', '\u{00ae}', '\u{034e}', '\u{1161}', '\u{3165}', '\u{fff8}', '\u{fffc}'] {
+            assert!(!is_invisible(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn emoji_presentation_selectors_are_kept() {
+        // VS16 makes these emoji; VS15 asks for text. Both are kept, and
+        // so is the joiner in a joined sequence.
+        for s in [
+            "\u{2764}\u{fe0f}",
+            "\u{263a}\u{fe0f}",
+            "\u{2764}\u{fe0e}",
+            "1\u{fe0f}\u{20e3}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+        ] {
+            assert_eq!(single_line(s), s, "{s:?}");
+            assert_eq!(plain_text(s), s, "{s:?}");
         }
     }
 
