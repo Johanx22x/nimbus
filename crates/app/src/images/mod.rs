@@ -336,6 +336,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn images_waiting_for_a_turn_count_as_in_flight(cx: &mut TestAppContext) {
+        let cache = cx.new(|_| ImageCache::new(1024 * 1024));
+        let bytes: Arc<[u8]> = png(4, 4).into();
+        let n = MAX_DECODES + 3;
+        cache.update(cx, |cache, cx| {
+            for i in 0..n {
+                let input = ImageInput::Bytes(Arc::clone(&bytes));
+                cache.request(format!("cover-{i}"), || input, cx);
+            }
+            assert_eq!(cache.decoding(), MAX_DECODES);
+            assert_eq!(cache.in_flight(), n, "running and queued");
+        });
+        cx.run_until_parked();
+        cache.read_with(cx, |cache, _| assert_eq!(cache.in_flight(), 0));
+    }
+
+    #[gpui::test]
     fn loaders_run_off_the_ui_thread_and_their_errors_count_as_failures(cx: &mut TestAppContext) {
         let cache = cx.new(|_| ImageCache::new(1024 * 1024));
         let ok: Loader = Arc::new(|| Ok(png(3, 3)));

@@ -23,7 +23,7 @@ use storage::Store;
 use tracker::{AccessToken, PlannedMutation, UserId};
 
 use super::{
-    activity::{Download, Pass},
+    activity::{Download, Pass, Reach},
     model::{self, LocalSnapshot, RemoteSnapshot},
     scan,
     sync::{Ended, Engine, ListEdit, ListError, SyncStatus},
@@ -252,8 +252,43 @@ fn send_local(engine: &Engine, events: &Sender<Event>) {
     }
 }
 
+/// Tells the UI a pass ended even if it panicked, so the indicator never
+/// shows a pass running for ever after the worker died.
+struct PassGuard<'a> {
+    events: &'a Sender<Event>,
+    armed: bool,
+}
+
+impl<'a> PassGuard<'a> {
+    fn start(events: &'a Sender<Event>) -> Self {
+        let _ = events.send_blocking(Event::Pass(Pass::Started));
+        Self {
+            events,
+            armed: true,
+        }
+    }
+
+    fn end(mut self, pass: Pass) {
+        self.armed = false;
+        let _ = self.events.send_blocking(Event::Pass(pass));
+    }
+}
+
+impl Drop for PassGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.events.send_blocking(Event::Pass(Pass::Ended {
+                at: SystemTime::now(),
+                ok: false,
+                reach: Reach::NotTried,
+                retry_in: None,
+            }));
+        }
+    }
+}
+
 fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule) {
-    let _ = events.send_blocking(Event::Pass(Pass::Started));
+    let guard = PassGuard::start(events);
     let report = engine.cycle(SystemTime::now());
     // Ended well: the lists were read and nothing stopped the pass.
     let ok = report.remote.is_some() && report.status.last_error.is_none();
@@ -270,12 +305,12 @@ fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule
         tracing::info!("sync pass stopped: {e}");
     }
     let _ = events.send_blocking(Event::Status(report.status));
-    let _ = events.send_blocking(Event::Pass(Pass::Ended {
+    guard.end(Pass::Ended {
         at: SystemTime::now(),
         ok,
         reach: report.reach,
         retry_in: report.retry_in,
-    }));
+    });
     if let Some(delay) = report.retry_in {
         schedule.retry(Instant::now(), delay);
     }
@@ -629,6 +664,71 @@ impl Inline {
 mod tests {
     use super::*;
     use domain::progress::ChapterProgress;
+
+    fn passes(rx: &async_channel::Receiver<Event>) -> Vec<Pass> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let Event::Pass(p) = e {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_pass_is_told_as_it_starts_and_ends_and_says_how_it_went() {
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let mut engine = fixtures::engine(&f, true);
+        let (tx, rx) = async_channel::unbounded();
+        let mut schedule = Schedule::default();
+        run_pass(&mut engine, &tx, &mut schedule);
+        let first = rx.try_recv().expect("events");
+        assert!(
+            matches!(first, Event::Pass(Pass::Started)),
+            "the start comes first: {first:?}"
+        );
+        let ends = passes(&rx);
+        assert!(matches!(
+            ends.as_slice(),
+            [Pass::Ended {
+                ok: true,
+                reach: Reach::Answered,
+                retry_in: None,
+                ..
+            }]
+        ));
+
+        f.fake.set_offline(true);
+        run_pass(&mut engine, &tx, &mut schedule);
+        let all = passes(&rx);
+        assert!(matches!(
+            all.as_slice(),
+            [
+                Pass::Started,
+                Pass::Ended {
+                    ok: false,
+                    reach: Reach::Unreachable,
+                    retry_in: Some(_),
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_pass_that_panics_still_ends() {
+        let (tx, rx) = async_channel::unbounded();
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = PassGuard::start(&tx);
+            panic!("the engine broke");
+        }));
+        assert!(died.is_err());
+        assert!(matches!(
+            passes(&rx).as_slice(),
+            [Pass::Started, Pass::Ended { ok: false, .. }]
+        ));
+    }
 
     #[test]
     fn a_progress_change_waits_for_quiet_and_a_retry_never_delays_a_pass() {

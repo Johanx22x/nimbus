@@ -395,6 +395,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_read_tells_the_shared_connection_state() {
+        use crate::services::activity::{Connectivity, Network};
+        let fake = Arc::new(CatalogFake::new());
+        let key = fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
+        let net = Arc::new(Connectivity::default());
+        let shared = SharedSession::default();
+        let catalog = Catalog::new(fake.clone(), shared, inline_runner(), Arc::new(|| {}))
+            .reporting_to(Arc::clone(&net));
+        fake.fail_next(Error::Transport("offline".into()));
+        assert!(catalog.details(key).is_err());
+        assert_eq!(net.get(), Network::Offline, "a screen that failed offline");
+        catalog.details(key).unwrap();
+        assert_eq!(net.get(), Network::Online, "and the next read that works");
+        fake.fail_next(Error::Transport("offline".into()));
+        assert!(catalog.genres().is_err());
+        assert_eq!(net.get(), Network::Offline, "genres too");
+    }
+
+    #[test]
     fn adult_works_are_shown_only_when_the_account_says_yes() {
         assert_eq!(
             adult_content(Some(&session(Some(true)))),

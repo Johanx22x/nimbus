@@ -46,10 +46,11 @@ impl Reach {
     /// How far a call that failed with `e` got.
     #[must_use]
     pub fn of_error(e: &tracker::Error) -> Self {
-        if matches!(e, tracker::Error::Transport(_)) {
-            Self::Unreachable
-        } else {
-            Self::Answered
+        match e {
+            tracker::Error::Transport(_) => Self::Unreachable,
+            // Refused before anything was sent.
+            tracker::Error::Invalid(_) | tracker::Error::Unsupported(_) => Self::NotTried,
+            _ => Self::Answered,
         }
     }
 }
@@ -106,12 +107,28 @@ impl Connectivity {
 
     /// Records how a call went. Returns whether the state changed.
     pub fn report(&self, reach: Reach) -> bool {
-        let next = match reach {
-            Reach::NotTried => return false,
-            Reach::Answered => 1,
-            Reach::Unreachable => 2,
+        let changed = match reach {
+            Reach::NotTried => false,
+            Reach::Answered => self.state.swap(1, Ordering::AcqRel) != 1,
+            Reach::Unreachable => self.state.swap(2, Ordering::AcqRel) != 2,
         };
-        let changed = self.state.swap(next, Ordering::AcqRel) != next;
+        self.changed(changed)
+    }
+
+    /// An attempt to check the connection asked nothing, e.g. a sync pass
+    /// while signed out: an old "offline" is no longer known to hold, so
+    /// it goes back to unknown, and a stale offline never outlives the
+    /// attempt to check it. Online stays. Returns whether it changed.
+    pub fn forget_offline(&self) -> bool {
+        let changed = self
+            .state
+            .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        self.changed(changed)
+    }
+
+    /// Tells the listener of a change, if there was one.
+    fn changed(&self, changed: bool) -> bool {
         if changed {
             let on_change = self
                 .on_change
@@ -157,6 +174,16 @@ pub struct SyncActivity {
 }
 
 impl SyncActivity {
+    /// Forgets what belonged to the session that ended: the last good
+    /// sync and a pending retry are the old account's. A running pass is
+    /// still running.
+    pub fn session_ended(&mut self) {
+        *self = Self {
+            running: self.running,
+            ..Self::default()
+        };
+    }
+
     /// Takes one pass event.
     pub fn apply(&mut self, pass: Pass) {
         match pass {
@@ -191,6 +218,8 @@ pub struct Download {
     pub peers: u32,
     /// Whether the user paused it.
     pub paused: bool,
+    /// Time left at the current rate, when the engine knows it.
+    pub eta: Option<Duration>,
 }
 
 /// Why sync needs the user.
@@ -220,6 +249,8 @@ pub enum Activity {
         progress: f32,
         /// Bytes a second over all of them.
         rate: u64,
+        /// Time until the last one ends, when every one knows its own.
+        left: Option<Duration>,
     },
     /// Changes are on their way: a pass runs, or one is due.
     Syncing {
@@ -278,6 +309,11 @@ pub fn summarize(
             count: active.len(),
             progress: progress.clamp(0.0, 1.0),
             rate: active.iter().map(|d| d.rate).sum(),
+            left: active
+                .iter()
+                .map(|d| d.eta)
+                .collect::<Option<Vec<_>>>()
+                .and_then(|etas| etas.into_iter().max()),
         };
     }
     // A kept token the tracker could not check yet still has changes to
@@ -286,7 +322,8 @@ pub fn summarize(
         status.session,
         SessionState::SignedIn { .. } | SessionState::Unverified
     );
-    if sync.running || (signed_in && (status.pending > 0 || sync.retry_at.is_some())) {
+    // Nobody signed in: a pass only finds that out, so it is not syncing.
+    if signed_in && (sync.running || status.pending > 0 || sync.retry_at.is_some()) {
         return Activity::Syncing {
             pending: status.pending,
             running: sync.running,
@@ -322,6 +359,7 @@ mod tests {
             rate: 1000,
             peers: 3,
             paused,
+            eta: None,
         }
     }
 
@@ -396,6 +434,64 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_without_a_session_is_not_syncing() {
+        let running = SyncActivity {
+            running: true,
+            ..SyncActivity::default()
+        };
+        let mut out = signed_in(0);
+        out.session = SessionState::SignedOut;
+        assert!(matches!(
+            summarize(&out, &running, Network::Online, &[]),
+            Activity::Idle {
+                signed_in: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn downloads_tell_the_time_left_only_when_each_knows_its_own() {
+        let mut a = download(0.4, false);
+        a.eta = Some(Duration::from_mins(3));
+        let mut b = download(0.8, false);
+        b.eta = Some(Duration::from_mins(7));
+        let left = |d: &[Download]| match summarize(
+            &signed_in(0),
+            &SyncActivity::default(),
+            Network::Online,
+            d,
+        ) {
+            Activity::Downloading { left, .. } => left,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(left(&[a.clone(), b]), Some(Duration::from_mins(7)));
+        assert_eq!(left(&[a, download(0.1, false)]), None);
+    }
+
+    #[test]
+    fn an_ended_session_forgets_its_last_sync_and_retry() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut sync = SyncActivity::default();
+        sync.apply(Pass::Ended {
+            at,
+            ok: true,
+            reach: Reach::Answered,
+            retry_in: Some(Duration::from_mins(1)),
+        });
+        sync.apply(Pass::Started);
+        sync.session_ended();
+        assert_eq!(
+            sync,
+            SyncActivity {
+                running: true,
+                last_ok: None,
+                retry_at: None
+            }
+        );
+    }
+
+    #[test]
     fn a_pass_records_its_end_and_when_it_retries() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         let mut sync = SyncActivity::default();
@@ -441,7 +537,14 @@ mod tests {
         assert_eq!(net.get(), Network::Offline);
         assert!(net.report(Reach::Answered));
         assert_eq!(net.get(), Network::Online);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!net.forget_offline(), "online stays online");
+        assert_eq!(net.get(), Network::Online);
+        net.report(Reach::Unreachable);
+        assert!(!net.report(Reach::NotTried), "a call that asked nothing");
+        assert_eq!(net.get(), Network::Offline);
+        assert!(net.forget_offline(), "an unchecked offline is forgotten");
+        assert_eq!(net.get(), Network::Unknown);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -451,5 +554,7 @@ mod tests {
         let busy: Result<(), _> = Err(tracker::Error::RateLimited { retry_in: None });
         assert_eq!(Reach::of(&busy), Reach::Answered, "a refusal is an answer");
         assert_eq!(Reach::of(&Ok::<_, tracker::Error>(())), Reach::Answered);
+        let unsent: Result<(), _> = Err(tracker::Error::Unsupported("genres"));
+        assert_eq!(Reach::of(&unsent), Reach::NotTried, "nothing went out");
     }
 }

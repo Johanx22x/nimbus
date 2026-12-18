@@ -106,6 +106,7 @@ fn each_state_has_its_words(cx: &mut TestAppContext) {
             count: 2,
             progress: 0.62,
             rate: 4_100_000,
+            left: None,
         });
         assert_eq!(
             (downloading.title.as_ref(), downloading.sub.as_ref()),
@@ -368,6 +369,7 @@ fn downloads_show_once_a_source_reports_them(cx: &mut TestAppContext) {
                 rate: 2_900_000,
                 peers: 31,
                 paused: false,
+                eta: None,
             }]),
             cx,
         );

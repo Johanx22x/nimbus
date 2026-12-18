@@ -309,13 +309,20 @@ impl Services {
                 Changed::Status
             }
             Event::Ended(ended) => {
+                // The last good sync and a pending retry were the old
+                // session's.
+                self.sync_activity.session_ended();
                 Self::session_ended(ended, cx);
                 Changed::Upstream
             }
             Event::Pass(pass) => {
                 self.sync_activity.apply(pass);
                 if let activity::Pass::Ended { reach, .. } = pass {
-                    self.connectivity.report(reach);
+                    if reach == activity::Reach::NotTried {
+                        self.connectivity.forget_offline();
+                    } else {
+                        self.connectivity.report(reach);
+                    }
                 }
                 Changed::Status
             }
@@ -392,6 +399,18 @@ impl Services {
     #[must_use]
     pub fn connectivity(&self) -> &Arc<Connectivity> {
         &self.connectivity
+    }
+
+    /// Checks the connection with one small read-only catalogue read, for
+    /// "Try again" while nobody is signed in and a sync pass would ask
+    /// the tracker nothing. The read reports into [`Services::network`].
+    pub fn probe_network(&self) {
+        if let Some(catalog) = &self.catalog {
+            let reader = Arc::clone(catalog);
+            catalog.run(Box::new(move || {
+                let _ = reader.genres();
+            }));
+        }
     }
 
     /// The downloads, empty until the download engine exists.

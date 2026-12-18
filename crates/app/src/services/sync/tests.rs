@@ -594,6 +594,11 @@ fn a_transport_error_on_a_push_keeps_the_change_untried_and_retries() {
     f.fake
         .refuse_updates(RemoteId(10), Error::Transport("connection reset".into()));
     let report = e.cycle(now());
+    assert_eq!(
+        report.reach,
+        Reach::Unreachable,
+        "the lists were read, but the push could not reach the tracker"
+    );
     assert!(
         report.retry_in.is_some(),
         "a failure that may pass is retried"
