@@ -1522,6 +1522,23 @@ mod tests {
         gpui::Pixels,
         &mut gpui::VisualTestContext,
     ) {
+        framed_beside(cx, w, h, episodes, px(0.0))
+    }
+
+    /// [`framed`] with a panel `dock` wide on the right, as the docked
+    /// reader.
+    fn framed_beside(
+        cx: &mut TestAppContext,
+        w: f32,
+        h: f32,
+        episodes: u32,
+        dock: gpui::Pixels,
+    ) -> (
+        Entity<WorkView>,
+        gpui::Pixels,
+        gpui::Pixels,
+        &mut gpui::VisualTestContext,
+    ) {
         use std::sync::Arc;
 
         use gpui::AppContext as _;
@@ -1553,7 +1570,7 @@ mod tests {
         let screen = view.clone();
         let (_, cx) = cx.add_window_view(move |_, _| Beside {
             left,
-            right: px(0.0),
+            right: dock,
             screen: screen.into(),
         });
         cx.simulate_resize(gpui::size(px(w), px(h)));
@@ -1564,7 +1581,7 @@ mod tests {
         view.update(cx, |v, cx| v.open(key, "Library · Planning".into(), cx));
         draw(cx);
         draw(cx);
-        (view, left, px(w), cx)
+        (view, left, px(w) - dock, cx)
     }
 
     fn bounds(cx: &mut gpui::VisualTestContext, selector: &'static str) -> gpui::Bounds<Pixels> {
@@ -1651,5 +1668,29 @@ mod tests {
         });
         draw(cx);
         assert!(cx.debug_bounds("work-skeleton").is_some());
+    }
+
+    #[gpui::test]
+    fn beside_the_dock_at_the_minimum_window_the_page_still_fits(cx: &mut TestAppContext) {
+        let (_, dock) = crate::ui::layout::testing::docked(880.0);
+        let (_, left, right, cx) = framed_beside(cx, 880.0, 600.0, 24, dock);
+        let banner = bounds(cx, "work-banner");
+        assert!(
+            banner.left() >= left && banner.right() <= right,
+            "{banner:?}"
+        );
+        for selector in [
+            "work-top",
+            "work-info",
+            "work-title",
+            "work-group-0",
+            "work-back",
+        ] {
+            let b = bounds(cx, selector);
+            assert!(
+                b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
+                "{selector}: {b:?} outside {banner:?}"
+            );
+        }
     }
 }
