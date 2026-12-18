@@ -69,6 +69,8 @@ struct State {
     others: BTreeMap<u64, Account>,
     failures: VecDeque<Error>,
     refused: BTreeMap<RemoteId, Error>,
+    /// The next write is made, but its answer fails with this.
+    lost_answer: Option<Error>,
     offline: bool,
     list_failure: Option<Error>,
     writes: Vec<FakeWrite>,
@@ -207,6 +209,12 @@ impl FakeTracker {
     /// [`clear_refusals`](Self::clear_refusals). Other calls go through.
     pub fn refuse_updates(&self, media: RemoteId, error: Error) {
         self.lock().refused.insert(media, error);
+    }
+
+    /// Makes the next update happen, but fail on the way back with
+    /// `error`: the caller cannot tell it was written.
+    pub fn lose_next_answer(&self, error: Error) {
+        self.lock().lost_answer = Some(error);
     }
 
     /// Ends every [`refuse_updates`](Self::refuse_updates).
@@ -413,7 +421,11 @@ impl Tracker for FakeTracker {
             e.progress = p;
         }
         e.updated_at = Some(now);
-        Ok(e.clone())
+        let e = e.clone();
+        match s.lost_answer.take() {
+            Some(error) => Err(error),
+            None => Ok(e),
+        }
     }
 
     fn media_facts(

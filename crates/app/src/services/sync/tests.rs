@@ -2089,3 +2089,178 @@ fn a_sent_add_removed_on_the_site_does_not_come_back() {
     assert_eq!(shown_status(&report.remote.unwrap(), 40), None, "no ghost");
     assert_eq!(shown_status(&e.shown(), 40), None);
 }
+
+/// "Lantern Atlas" read to 3 here and sent, then reset to 0 on the
+/// tracker (a rewatch), and the user kept the tracker's reset.
+fn kept_reset(f: &Fixture, e: &mut Engine) -> Vec<ChapterId> {
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    e.cycle(now());
+    assert_eq!(update_counts(f), [3]);
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Repeating,
+        0,
+    ));
+    // Nothing is queued here, and still the reset asks: sending this
+    // device's 3 later would undo it.
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts.len(), 1, "{:?}", report.status);
+    assert_eq!(report.status.conflicts[0].device.progress, 3);
+    assert!(e.resolve_conflict(atlas(f), Keep::Tracker, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    chapters
+}
+
+#[test]
+fn reading_again_after_a_kept_reset_sends_nothing() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    let chapters = kept_reset(&f, &mut e);
+    e.record_progress(chapters[0], read(50)).unwrap();
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [3], "the old count was not sent back");
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    // And not later either.
+    e.cycle(now());
+    assert_eq!(update_counts(&f), [3]);
+}
+
+#[test]
+fn reading_on_after_a_kept_reset_asks() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    let chapters = kept_reset(&f, &mut e);
+    e.record_progress(chapters[3], read(60)).unwrap();
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [3], "nothing was sent");
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1);
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (4, 0));
+    // Kept this device: its 4 goes.
+    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
+    e.cycle(now());
+    assert_eq!(update_counts(&f), [3, 4]);
+}
+
+#[test]
+fn a_reset_on_the_tracker_with_nothing_read_here_is_followed() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.cycle(now());
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Repeating,
+        0,
+    ));
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    let link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_progress, Some(0));
+}
+
+#[test]
+fn a_write_whose_answer_was_lost_is_not_taken_for_a_change_on_the_tracker() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let status = |s| ProgressUpdate {
+        chapters: 1,
+        volumes: None,
+        status: Some(s),
+    };
+    f.store
+        .outbox_enqueue(
+            atlas(&f),
+            e.key(),
+            status(domain::tracker::ListStatus::Completed),
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    // Written, but the answer never came back.
+    f.fake.lose_next_answer(Error::Decode("cut off".into()));
+    let report = e.cycle(now());
+    // Read once more, the write is seen to have landed.
+    assert_eq!(report.status.pending, 0);
+    let has = |s: ListStatus| {
+        f.fake
+            .entries(MediaKind::Manga)
+            .iter()
+            .any(|x| x.media.id == RemoteId(10) && x.status == s)
+    };
+    assert!(has(ListStatus::Completed));
+    // A later change here goes without asking: the tracker's Completed
+    // was this device's own.
+    f.store
+        .outbox_enqueue(
+            atlas(&f),
+            e.key(),
+            status(domain::tracker::ListStatus::Paused),
+            Timestamp::from_system_time(now() + Duration::from_secs(1)),
+        )
+        .unwrap();
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    assert!(has(ListStatus::Paused));
+    assert_eq!(report.status.pending, 0);
+}
+
+/// "Lantern Atlas" read to 3 here while removed from the tracker.
+fn removed_while_reading(f: &Fixture, e: &mut Engine) {
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    f.fake.remove_entry(MediaKind::Manga, RemoteId(10));
+    let report = e.cycle(now());
+    assert_eq!(
+        f.fake.writes(),
+        Vec::<FakeWrite>::new(),
+        "nothing was added back"
+    );
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{:?}", report.status);
+    assert!(c[0].removed);
+    assert_eq!(c[0].device.progress, 3);
+    assert_eq!(report.status.pending, 1, "held");
+}
+
+#[test]
+fn keeping_a_removal_unlinks_the_work() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    removed_while_reading(&f, &mut e);
+    assert!(e.resolve_conflict(atlas(&f), Keep::Tracker, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(f.fake.writes(), Vec::<FakeWrite>::new());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    assert_eq!(f.store.link(atlas(&f), e.key()).unwrap(), None);
+}
+
+#[test]
+fn keeping_this_device_adds_a_removed_entry_back() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    removed_while_reading(&f, &mut e);
+    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(update_counts(&f), [3]);
+    let back = f.fake.entries(MediaKind::Manga);
+    assert!(
+        back.iter()
+            .any(|x| x.media.id == RemoteId(10) && x.progress.count == 3)
+    );
+}

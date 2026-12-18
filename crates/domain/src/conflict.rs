@@ -17,6 +17,8 @@ pub struct ConflictBase {
     pub progress: u32,
     /// The list status.
     pub status: ListStatus,
+    /// This device's own progress then, if known.
+    pub device: Option<u32>,
 }
 
 /// One side's values.
@@ -45,6 +47,11 @@ pub struct SyncConflict {
     pub progress: bool,
     /// Whether the status differs in a way that needs the user.
     pub status: bool,
+    /// The tracker no longer has the entry, while this device changed it:
+    /// [`Keep::Tracker`] keeps it removed and unlinks the work,
+    /// [`Keep::Device`] adds it back with this device's values. The
+    /// tracker side then repeats the base.
+    pub removed: bool,
 }
 
 /// The user's answer to a conflict.

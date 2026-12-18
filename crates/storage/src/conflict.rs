@@ -10,6 +10,8 @@
 //! again; another account's lists are dropped when the state changes
 //! hands.
 
+use std::collections::BTreeMap;
+
 use domain::conflict::{ConflictBase, ConflictSide, Keep, SyncConflict};
 use domain::ids::WorkId;
 use domain::outbox::ProgressUpdate;
@@ -25,7 +27,7 @@ use crate::tracker::owner_in;
 
 const COLUMNS: &str = "work_id, base_progress, base_status, local_progress, local_status, \
                        local_at, remote_progress, remote_status, remote_at, progress_differs, \
-                       status_differs";
+                       status_differs, base_device, removed";
 
 /// A stored row, as read.
 type Row = (
@@ -40,6 +42,8 @@ type Row = (
     Option<i64>,
     bool,
     bool,
+    Option<i64>,
+    bool,
 );
 
 fn status(s: &str) -> Result<ListStatus> {
@@ -48,12 +52,13 @@ fn status(s: &str) -> Result<ListStatus> {
 }
 
 fn from_row(r: Row) -> Result<SyncConflict> {
-    let (work, bp, bs, lp, ls, la, rp, rs, ra, progress, st) = r;
+    let (work, bp, bs, lp, ls, la, rp, rs, ra, progress, st, bd, removed) = r;
     Ok(SyncConflict {
         work: WorkId::from_raw(work),
         base: ConflictBase {
             progress: to_u32(bp, "base progress")?,
             status: status(&bs)?,
+            device: bd.map(|d| to_u32(d, "base device progress")).transpose()?,
         },
         device: ConflictSide {
             progress: to_u32(lp, "local progress")?,
@@ -67,6 +72,7 @@ fn from_row(r: Row) -> Result<SyncConflict> {
         },
         progress,
         status: st,
+        removed,
     })
 }
 
@@ -93,6 +99,8 @@ fn conflicts_in(
                 r.get(8)?,
                 r.get(9)?,
                 r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<Row>>>()?;
@@ -149,7 +157,7 @@ impl Store {
                 tx.execute(
                     &format!(
                         "INSERT INTO sync_conflicts (tracker, owner, {COLUMNS})
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
                     ),
                     params![
                         tracker.as_str(),
@@ -165,6 +173,8 @@ impl Store {
                         c.tracker.changed_at.map(Timestamp::as_millis),
                         c.progress,
                         c.status,
+                        c.base.device,
+                        c.removed,
                     ],
                 )?;
             }
@@ -177,6 +187,12 @@ impl Store {
     ///
     /// - The link's mirrored status and progress become the tracker's
     ///   values, so the next pass sees the tracker as unchanged.
+    ///   [`Keep::Tracker`] takes this device's progress as its side of
+    ///   the base, [`Keep::Device`] the tracker's.
+    /// - A work the tracker removed ([`SyncConflict::removed`]) is
+    ///   unlinked for [`Keep::Tracker`], and for [`Keep::Device`] loses
+    ///   its base and gets its values queued with the status, so the next
+    ///   pass adds it back.
     /// - [`Keep::Device`]: this device's values are queued through the
     ///   outbox, merged with the held rows, and the next pass sends them.
     /// - [`Keep::Tracker`]: the work's queued rows for this account are
@@ -210,30 +226,68 @@ impl Store {
                 "DELETE FROM sync_conflicts WHERE tracker = ?1 AND owner = ?2 AND work_id = ?3",
                 params![tracker.as_str(), owner.as_str(), work.raw()],
             )?;
-            tx.execute(
-                "UPDATE tracker_links SET status = ?3, remote_progress = ?4
-                 WHERE work_id = ?1 AND tracker = ?2",
-                params![
-                    work.raw(),
-                    tracker.as_str(),
-                    c.tracker.status.as_str(),
-                    c.tracker.progress
-                ],
-            )?;
-            match keep {
-                Keep::Device => {
+            let drop_held = |tx: &Transaction<'_>| {
+                tx.execute(
+                    "DELETE FROM outbox WHERE work_id = ?1 AND tracker = ?2 AND owner = ?3",
+                    params![work.raw(), tracker.as_str(), owner.as_str()],
+                )
+            };
+            match (keep, c.removed) {
+                (Keep::Tracker, true) => {
+                    drop_held(tx)?;
+                    tx.execute(
+                        "DELETE FROM tracker_links WHERE work_id = ?1 AND tracker = ?2",
+                        params![work.raw(), tracker.as_str()],
+                    )?;
+                }
+                (Keep::Device, true) => {
+                    // No base: the next pass adds the entry back.
+                    tx.execute(
+                        "UPDATE tracker_links SET status = NULL, remote_progress = NULL,
+                             synced_at = NULL, device_progress = NULL
+                         WHERE work_id = ?1 AND tracker = ?2",
+                        params![work.raw(), tracker.as_str()],
+                    )?;
                     let update = ProgressUpdate {
                         chapters: c.device.progress,
                         volumes: None,
-                        status: c.status.then_some(c.device.status),
+                        status: Some(c.device.status),
                     };
                     enqueue_in(tx, work, &tracker, Some(&owner), update, now)?;
                 }
-                Keep::Tracker => {
+                (keep, false) => {
+                    // The tracker's values become the base. This device's
+                    // side of it is its own progress when the user kept
+                    // the tracker, so only reading further counts as a
+                    // change; when the user kept this device, the
+                    // tracker's, so the device's values count as changed
+                    // and are sent.
+                    let device = match keep {
+                        Keep::Tracker => c.device.progress,
+                        Keep::Device => c.tracker.progress,
+                    };
                     tx.execute(
-                        "DELETE FROM outbox WHERE work_id = ?1 AND tracker = ?2 AND owner = ?3",
-                        params![work.raw(), tracker.as_str(), owner.as_str()],
+                        "UPDATE tracker_links SET status = ?3, remote_progress = ?4,
+                             device_progress = ?5
+                         WHERE work_id = ?1 AND tracker = ?2",
+                        params![
+                            work.raw(),
+                            tracker.as_str(),
+                            c.tracker.status.as_str(),
+                            c.tracker.progress,
+                            device,
+                        ],
                     )?;
+                    if keep == Keep::Device {
+                        let update = ProgressUpdate {
+                            chapters: c.device.progress,
+                            volumes: None,
+                            status: c.status.then_some(c.device.status),
+                        };
+                        enqueue_in(tx, work, &tracker, Some(&owner), update, now)?;
+                    } else {
+                        drop_held(tx)?;
+                    }
                 }
             }
             Ok(true)
@@ -287,6 +341,47 @@ impl Store {
                      lists = excluded.lists, saved_at = excluded.saved_at",
                 params![tracker.as_str(), owner.as_str(), lists, at.as_millis()],
             )?;
+            Ok(())
+        })
+    }
+
+    /// This device's side of the base of every work linked to `tracker`:
+    /// its own progress when the work last synced.
+    ///
+    /// # Errors
+    ///
+    /// Database errors, and a stored value out of range.
+    pub fn device_bases(&self, tracker: &TrackerKey) -> Result<BTreeMap<WorkId, u32>> {
+        self.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT work_id, device_progress FROM tracker_links
+                 WHERE tracker = ?1 AND device_progress IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([tracker.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
+            rows.into_iter()
+                .map(|(w, d)| Ok((WorkId::from_raw(w), to_u32(d, "device progress")?)))
+                .collect()
+        })
+    }
+
+    /// Sets this device's side of the base of linked works, as a pass
+    /// settled them. Works without a link to `tracker` are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn set_device_bases(&self, tracker: &TrackerKey, bases: Vec<(WorkId, u32)>) -> Result<()> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            for (work, device) in bases {
+                tx.execute(
+                    "UPDATE tracker_links SET device_progress = ?3
+                     WHERE work_id = ?1 AND tracker = ?2",
+                    params![work.raw(), tracker.as_str(), device],
+                )?;
+            }
             Ok(())
         })
     }
@@ -361,6 +456,7 @@ mod tests {
             base: ConflictBase {
                 progress: 10,
                 status: ListStatus::Current,
+                device: Some(10),
             },
             device: ConflictSide {
                 progress: 12,
@@ -374,6 +470,7 @@ mod tests {
             },
             progress: true,
             status: true,
+            removed: false,
         }
     }
 
@@ -535,5 +632,219 @@ mod tests {
             .unwrap();
         assert_eq!(store.clear_remote_lists(&key).unwrap(), 1);
         assert_eq!(store.remote_lists(&key).unwrap(), None);
+    }
+
+    fn link_of(store: &Store, key: &TrackerKey, work: WorkId) -> Option<TrackerLink> {
+        store.link(work, key).unwrap()
+    }
+
+    #[test]
+    fn the_devices_base_follows_the_answer() {
+        let (_dir, store, key, work) = setup();
+        store.set_device_bases(&key, vec![(work, 10)]).unwrap();
+        assert_eq!(store.device_bases(&key).unwrap().get(&work), Some(&10));
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        store
+            .resolve_sync_conflict(&key, work, Keep::Tracker, Timestamp::from_millis(400))
+            .unwrap();
+        // Kept the tracker: only reading past 12 here is a change.
+        assert_eq!(store.device_bases(&key).unwrap().get(&work), Some(&12));
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        store
+            .resolve_sync_conflict(&key, work, Keep::Device, Timestamp::from_millis(500))
+            .unwrap();
+        // Kept this device: its 12 counts as changed against the 0 taken.
+        assert_eq!(store.device_bases(&key).unwrap().get(&work), Some(&0));
+        assert_eq!(store.clear_link_state(&key).unwrap(), 1);
+        assert_eq!(store.device_bases(&key).unwrap().get(&work), None);
+    }
+
+    fn removed(work: WorkId) -> SyncConflict {
+        let mut c = conflict(work);
+        c.removed = true;
+        c.progress = false;
+        c.status = false;
+        c.tracker = ConflictSide {
+            progress: 0,
+            status: c.base.status,
+            changed_at: None,
+        };
+        c
+    }
+
+    #[test]
+    fn a_removal_kept_unlinks_the_work_and_drops_its_changes() {
+        let (dir, store, key, work) = setup();
+        store
+            .outbox_enqueue(
+                work,
+                &key,
+                ProgressUpdate {
+                    chapters: 12,
+                    volumes: None,
+                    status: None,
+                },
+                Timestamp::from_millis(300),
+            )
+            .unwrap();
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![removed(work)])
+            .unwrap();
+        drop(store);
+        let store = reopen(&dir);
+        assert_eq!(store.sync_conflicts(&key).unwrap(), [removed(work)]);
+        assert!(
+            store
+                .resolve_sync_conflict(&key, work, Keep::Tracker, Timestamp::from_millis(400))
+                .unwrap()
+        );
+        assert_eq!(link_of(&store, &key, work), None);
+        assert_eq!(queued(&store, &key), []);
+    }
+
+    #[test]
+    fn a_removal_overruled_queues_the_devices_values_without_a_base() {
+        let (_dir, store, key, work) = setup();
+        store.set_device_bases(&key, vec![(work, 10)]).unwrap();
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![removed(work)])
+            .unwrap();
+        assert!(
+            store
+                .resolve_sync_conflict(&key, work, Keep::Device, Timestamp::from_millis(400))
+                .unwrap()
+        );
+        let link = link_of(&store, &key, work).unwrap();
+        assert_eq!((link.status, link.remote_progress), (None, None));
+        assert_eq!(store.device_bases(&key).unwrap().get(&work), None);
+        assert_eq!(
+            queued(&store, &key),
+            [ProgressUpdate {
+                chapters: 12,
+                volumes: None,
+                status: Some(ListStatus::Paused),
+            }]
+        );
+    }
+
+    #[test]
+    fn keeping_the_tracker_never_drops_another_accounts_changes() {
+        let (_dir, store, key, work) = setup();
+        let row = |chapters| ProgressUpdate {
+            chapters,
+            volumes: None,
+            status: None,
+        };
+        // Account 8 queued a change while it owned the state.
+        store
+            .claim_tracker(&key, &account("8"), Timestamp::from_millis(4))
+            .unwrap();
+        store
+            .outbox_enqueue_for(
+                work,
+                &key,
+                Some(&account("8")),
+                row(20),
+                Timestamp::from_millis(5),
+            )
+            .unwrap();
+        store
+            .claim_tracker(&key, &account("7"), Timestamp::from_millis(6))
+            .unwrap();
+        store
+            .outbox_enqueue_for(
+                work,
+                &key,
+                Some(&account("7")),
+                row(12),
+                Timestamp::from_millis(7),
+            )
+            .unwrap();
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        assert!(
+            store
+                .resolve_sync_conflict(&key, work, Keep::Tracker, Timestamp::from_millis(8))
+                .unwrap()
+        );
+        assert_eq!(queued(&store, &key), [], "account 7's row is gone");
+        store
+            .claim_tracker(&key, &account("8"), Timestamp::from_millis(9))
+            .unwrap();
+        assert_eq!(queued(&store, &key), [row(20)], "account 8's row stays");
+    }
+
+    #[test]
+    fn the_last_lists_are_read_for_the_owner_only_whatever_is_stored() {
+        let (_dir, store, key, _) = setup();
+        store
+            .set_remote_lists(
+                &key,
+                &account("7"),
+                "seven".into(),
+                Timestamp::from_millis(5),
+            )
+            .unwrap();
+        // Another account's row left behind, as if the delete on a change
+        // of hands had never run.
+        let k = key.clone();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO remote_lists (tracker, owner, lists, saved_at)
+                     VALUES (?1, '8', 'eight', 6)",
+                    [k.as_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.remote_lists(&key).unwrap(),
+            Some((account("7"), "seven".into()))
+        );
+        let k = key.clone();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE tracker_state SET owner = '8' WHERE tracker = ?1",
+                    [k.as_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.remote_lists(&key).unwrap(),
+            Some((account("8"), "eight".into()))
+        );
+    }
+
+    #[test]
+    fn signing_out_leaves_no_lists_stored() {
+        let (_dir, store, key, _) = setup();
+        store
+            .set_remote_lists(
+                &key,
+                &account("7"),
+                "seven".into(),
+                Timestamp::from_millis(5),
+            )
+            .unwrap();
+        store.clear_remote_lists(&key).unwrap();
+        let k = key.clone();
+        let rows: i64 = store
+            .read(move |tx| {
+                Ok(tx.query_row(
+                    "SELECT count(*) FROM remote_lists WHERE tracker = ?1",
+                    [k.as_str()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }

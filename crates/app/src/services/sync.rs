@@ -1103,11 +1103,15 @@ impl Engine {
                         Base {
                             count: e.progress.count,
                             status: e.status,
+                            device: None,
                         },
                     )
                 })
                 .collect()
         });
+        // This device's side of the base: its own progress when each work
+        // last synced.
+        let device_bases = store.device_bases(key)?;
         let mut local = Vec::new();
         for (work, wk) in &by_work {
             let link = &links[work];
@@ -1118,19 +1122,27 @@ impl Engine {
                 .map(|(status, count)| Base {
                     count,
                     status: convert::to_remote_status(status),
+                    device: None,
                 });
             let base = waiting
                 .get(work)
                 .map(|c| Base {
                     count: c.base.progress,
                     status: convert::to_remote_status(c.base.status),
+                    device: c.base.device,
                 })
-                .or_else(|| seen.get(wk).copied())
-                .or(mirrored);
+                .or_else(|| {
+                    seen.get(wk).or(mirrored.as_ref()).map(|b| Base {
+                        device: device_bases.get(work).copied(),
+                        ..*b
+                    })
+                });
+            // This device's own reading: what it would send, and what can
+            // or cannot follow the tracker down.
             local.push(LocalEntry {
                 key: *wk,
                 progress: Progress {
-                    count: read.max(link.remote_progress.unwrap_or(0)),
+                    count: read,
                     volumes: 0,
                 },
                 status: link.status.map(convert::to_remote_status),
@@ -1224,7 +1236,9 @@ impl Engine {
             for id in &sent.done {
                 store.outbox_ack(outbox_id(id))?;
             }
-            for entry in sent.updated {
+            // What the tracker has now, written or only read: the base
+            // the next pass compares with.
+            for entry in sent.updated.into_iter().chain(sent.fresh) {
                 remote.upsert(entry);
             }
             conflicts.extend(sent.conflicts);
@@ -1293,6 +1307,17 @@ impl Engine {
                 )
             })
             .collect();
+        // Works still with changes queued keep this device's side of the
+        // base as it was, so those changes still count as the device's.
+        let still_queued: BTreeSet<WorkId> = store
+            .outbox_dequeue(key, usize::MAX >> 1)?
+            .into_iter()
+            .filter_map(|o| match o.target {
+                OutboxTarget::Work(w) => Some(w),
+                OutboxTarget::Remote { .. } => None,
+            })
+            .collect();
+        let mut device_now = Vec::new();
         for (work, wk) in &by_work {
             if held.iter().any(|c| c.work == *work) {
                 continue;
@@ -1303,8 +1328,13 @@ impl Engine {
                     store.set_link(fresh)?;
                     links_changed = true;
                 }
+                if !still_queued.contains(work) {
+                    let read = counted_read(store, *work, owner.as_ref(), None)?;
+                    device_now.push((*work, read));
+                }
             }
         }
+        store.set_device_bases(key, device_now)?;
 
         // The lists as they are now: shown at the next start before the
         // tracker answers, and the next pass's base.
@@ -1666,11 +1696,13 @@ fn domain_conflict(work: WorkId, c: &Conflict) -> SyncConflict {
         base: ConflictBase {
             progress: c.base.count,
             status: convert::to_domain_status(c.base.status),
+            device: c.base.device,
         },
         device: side(&c.local),
         tracker: side(&c.remote),
         progress: c.progress,
         status: c.status,
+        removed: c.removed,
     }
 }
 

@@ -348,7 +348,8 @@ impl Store {
         self.write(move |tx| {
             Ok(tx.execute(
                 "UPDATE tracker_links
-                 SET status = NULL, score = NULL, remote_progress = NULL, synced_at = NULL
+                 SET status = NULL, score = NULL, remote_progress = NULL, synced_at = NULL,
+                     device_progress = NULL
                  WHERE tracker = ?1",
                 [tracker.as_str()],
             )?)

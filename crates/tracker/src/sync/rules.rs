@@ -64,6 +64,51 @@ pub fn progress(base: u32, local: u32, remote: u32) -> Outcome<u32> {
     field(base, local, remote)
 }
 
+/// What the last sync saw of a work's progress, on both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressBase {
+    /// The tracker's progress.
+    pub tracker: u32,
+    /// This device's own progress then, if known.
+    pub device: Option<u32>,
+}
+
+/// Progress, three ways: this device's progress against its own base,
+/// the tracker's against its own. This device's reading never goes down,
+/// so the device changed only when it read further. Then as
+/// [`progress`], and two more cases where the user decides: the tracker
+/// went down below what this device has read, which the device cannot
+/// follow (a rewatch started on the tracker); and the device read further
+/// while the tracker stays below where the device already was (the
+/// tracker's rewatch the user kept), since sending the device's count
+/// would undo it. Without a device base,
+/// a queued change (`pending`) away from the tracker's base counts as
+/// the device's.
+#[must_use]
+pub fn device_progress(
+    base: ProgressBase,
+    device: u32,
+    pending: bool,
+    remote: u32,
+) -> Outcome<u32> {
+    let device_changed = match base.device {
+        Some(d) => device > d,
+        None => pending && device != base.tracker,
+    };
+    let tracker_changed = remote != base.tracker;
+    match (device_changed, tracker_changed) {
+        (true, false) if base.device.is_some_and(|d| d > base.tracker) => Outcome::Ask,
+        (true, false) => Outcome::Settled(device.max(remote)),
+        (false, true) if remote < base.tracker && device > remote => Outcome::Ask,
+        // Nothing moved, or only the tracker did.
+        (false, _) => Outcome::Settled(remote),
+        (true, true) if remote > base.tracker || remote == device => {
+            Outcome::Settled(device.max(remote))
+        }
+        (true, true) => Outcome::Ask,
+    }
+}
+
 /// The score: as [`field`].
 #[must_use]
 pub fn score(
@@ -186,6 +231,42 @@ mod tests {
         both_ways(progress, 10, 12, 0, Outcome::Ask);
         // Two different restarts.
         both_ways(progress, 10, 2, 0, Outcome::Ask);
+    }
+
+    #[test]
+    fn the_device_compares_with_its_own_base() {
+        let b = |tracker, device| ProgressBase {
+            tracker,
+            device: Some(device),
+        };
+        // Nothing moved.
+        assert_eq!(device_progress(b(3, 3), 3, true, 3), Outcome::Settled(3));
+        // The device read on.
+        assert_eq!(device_progress(b(3, 3), 5, true, 3), Outcome::Settled(5));
+        // The tracker went on; the device stays behind it.
+        assert_eq!(device_progress(b(3, 3), 3, false, 7), Outcome::Settled(7));
+        // Both went on.
+        assert_eq!(device_progress(b(3, 3), 5, true, 7), Outcome::Settled(7));
+        // A reset on the tracker the device cannot follow asks, with or
+        // without a change queued here.
+        assert_eq!(device_progress(b(3, 3), 3, false, 0), Outcome::Ask);
+        assert_eq!(device_progress(b(3, 3), 3, true, 0), Outcome::Ask);
+        assert_eq!(device_progress(b(3, 3), 4, true, 0), Outcome::Ask);
+        // The user kept the tracker's reset: reading on here still asks,
+        // and reading again what was read does not.
+        assert_eq!(device_progress(b(0, 3), 4, true, 0), Outcome::Ask);
+        assert_eq!(device_progress(b(0, 3), 3, true, 0), Outcome::Settled(0));
+        // A decrease the device is already at or below is taken.
+        assert_eq!(device_progress(b(9, 2), 2, false, 4), Outcome::Settled(4));
+        // Without a device base a queued change away from the base is
+        // the device's.
+        let old = ProgressBase {
+            tracker: 1,
+            device: None,
+        };
+        assert_eq!(device_progress(old, 3, true, 1), Outcome::Settled(3));
+        assert_eq!(device_progress(old, 3, true, 0), Outcome::Ask);
+        assert_eq!(device_progress(old, 3, false, 0), Outcome::Ask);
     }
 
     #[test]

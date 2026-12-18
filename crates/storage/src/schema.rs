@@ -204,6 +204,10 @@ CREATE INDEX outbox_owner ON outbox (tracker, owner);
 /// - `remote_lists` is the account's lists as the last pass read them,
 ///   encoded by the app: shown at start before the tracker answers, and
 ///   the base the next pass compares with. One row per account.
+/// - `tracker_links.device_progress` is this device's own progress when
+///   the work last synced: the device's side of the base.
+/// - `sync_conflicts.removed` marks a work the tracker no longer has
+///   while this device changed it.
 const V5: &str = r"
 CREATE TABLE sync_conflicts (
     tracker          TEXT NOT NULL,
@@ -212,6 +216,7 @@ CREATE TABLE sync_conflicts (
     base_progress    INTEGER NOT NULL CHECK (base_progress >= 0),
     base_status      TEXT NOT NULL CHECK (base_status IN
                          ('planning', 'current', 'completed', 'paused', 'dropped', 'repeating')),
+    base_device      INTEGER CHECK (base_device >= 0),
     local_progress   INTEGER NOT NULL CHECK (local_progress >= 0),
     local_status     TEXT NOT NULL CHECK (local_status IN
                          ('planning', 'current', 'completed', 'paused', 'dropped', 'repeating')),
@@ -222,6 +227,7 @@ CREATE TABLE sync_conflicts (
     remote_at        INTEGER,
     progress_differs INTEGER NOT NULL CHECK (progress_differs IN (0, 1)),
     status_differs   INTEGER NOT NULL CHECK (status_differs IN (0, 1)),
+    removed          INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1)),
     PRIMARY KEY (tracker, owner, work_id)
 ) STRICT;
 CREATE INDEX sync_conflicts_work ON sync_conflicts (work_id);
@@ -233,6 +239,8 @@ CREATE TABLE remote_lists (
     saved_at INTEGER NOT NULL,
     PRIMARY KEY (tracker, owner)
 ) STRICT;
+
+ALTER TABLE tracker_links ADD COLUMN device_progress INTEGER CHECK (device_progress >= 0);
 ";
 
 const LIST: &[M<'static>] = &[

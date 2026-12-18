@@ -72,10 +72,13 @@ pub struct OutboxChange {
 /// sides changed from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Base {
-    /// Episodes or chapters.
+    /// Episodes or chapters, on the tracker.
     pub count: u32,
     /// The list status.
     pub status: ListStatus,
+    /// This device's own progress at the last sync, if known: the device
+    /// changed only when it read further than this.
+    pub device: Option<u32>,
 }
 
 /// What the app holds for a work linked to the tracker.
@@ -172,6 +175,9 @@ pub struct Conflict {
     pub progress: bool,
     /// Whether the status needs the user.
     pub status: bool,
+    /// The tracker no longer has the entry, while this device changed
+    /// it: keep it removed, or add it back with this device's values.
+    pub removed: bool,
 }
 
 /// A change to send to the tracker.
@@ -322,7 +328,15 @@ fn decide(key: WorkKey, local: &LocalSide, r: Option<&ListEntry>) -> Decision {
         });
     };
     let (progress, status) = if let Some(base) = local.base {
-        let count = rules::progress(base.count, local.progress.count, r.progress.count);
+        let count = rules::device_progress(
+            rules::ProgressBase {
+                tracker: base.count,
+                device: base.device,
+            },
+            local.progress.count,
+            true,
+            r.progress.count,
+        );
         let around = rules::Around {
             base: base.count,
             local: local.progress.count,
@@ -390,6 +404,71 @@ fn conflict(
         },
         progress,
         status,
+        removed: false,
+    })
+}
+
+/// Whether this device changed the work since the last sync: read
+/// further, or set another status.
+fn device_changed(local: &LocalSide, base: Base) -> bool {
+    local.progress.count > base.device.unwrap_or(base.count)
+        || local.pending_status.is_some_and(|s| s != base.status)
+}
+
+/// The conflict of a work the tracker removed while this device changed
+/// it.
+fn removed(key: WorkKey, outbox_ids: &[u64], local: &LocalSide) -> Option<Conflict> {
+    let base = local.base.filter(|b| device_changed(local, *b))?;
+    Some(Conflict {
+        key,
+        outbox_ids: outbox_ids.to_vec(),
+        base,
+        local: Side {
+            count: local.progress.count,
+            status: local.pending_status.unwrap_or(base.status),
+            changed_at: Some(local.changed_at),
+        },
+        remote: Side {
+            count: 0,
+            status: base.status,
+            changed_at: None,
+        },
+        progress: false,
+        status: false,
+        removed: true,
+    })
+}
+
+/// The conflict a work with no change queued here comes to, if any: the
+/// tracker went down below what this device has read.
+fn unasked(key: WorkKey, l: &LocalEntry, r: &ListEntry) -> Option<Conflict> {
+    let base = l.base?;
+    let progress = rules::device_progress(
+        rules::ProgressBase {
+            tracker: base.count,
+            device: base.device,
+        },
+        l.progress.count,
+        false,
+        r.progress.count,
+    );
+    (progress == rules::Outcome::Ask).then(|| Conflict {
+        key,
+        outbox_ids: Vec::new(),
+        base,
+        local: Side {
+            count: l.progress.count,
+            status: base.status,
+            changed_at: None,
+        },
+        remote: Side {
+            count: r.progress.count,
+            status: r.status,
+            changed_at: r.updated_at,
+        },
+        progress: true,
+        status: false,
+        removed: false,
     })
 }
 
@@ -417,6 +496,11 @@ fn push_for(key: WorkKey, p: &Pending, l: Option<&LocalEntry>, r: Option<&ListEn
         changed_at: p.latest,
         base: l.and_then(|l| l.base),
     };
+    if r.is_none() && !p.adds && local.base.is_some() {
+        // Removed on the tracker since the last sync: asked about only
+        // if this device changed it too; else the removal stands.
+        return removed(key, &p.ids, &local).map_or(Planned::Settled, Planned::Ask);
+    }
     match decide(key, &local, r) {
         Decision::Nothing => Planned::Settled,
         Decision::Update(update) => Planned::Push(Push {
@@ -497,6 +581,11 @@ pub fn plan(input: Input<'_>, limits: Limits) -> Plan {
         }
     }
     for (key, r) in &remote {
+        if !pending.contains_key(key)
+            && let Some(c) = local.get(key).and_then(|l| unasked(*key, l, r))
+        {
+            out.conflicts.push(c);
+        }
         // A work waiting for the user keeps what it has.
         if out.conflicts.iter().any(|c| c.key == *key) {
             continue;
@@ -534,6 +623,9 @@ pub struct PushReport {
     /// the same fields meanwhile: only the user can settle them. Their
     /// rows are held.
     pub conflicts: Vec<Conflict>,
+    /// Entries read fresh before a push that sent nothing (skipped, or
+    /// held for the user): the tracker's state now, to keep as the base.
+    pub fresh: Vec<ListEntry>,
     /// The error that stopped the batch, if any.
     pub stopped_by: Option<Error>,
 }
@@ -543,9 +635,10 @@ enum Sent {
     /// The tracker took an update and returned the entry.
     Written(Box<ListEntry>),
     /// The fresh entry already had everything: nothing was sent.
-    Skipped(Pull),
-    /// The fresh entry changed the same fields: nothing was sent.
-    Asked(Conflict),
+    Skipped(Pull, Option<Box<ListEntry>>),
+    /// The fresh entry changed the same fields, or is gone: nothing was
+    /// sent.
+    Asked(Conflict, Option<Box<ListEntry>>),
 }
 
 /// One push. The entry is read fresh first and the update decided again
@@ -562,20 +655,43 @@ fn send(tracker: &dyn Tracker, token: &AccessToken, user: UserId, p: &Push) -> R
         && let Some(r) = fresh
     {
         // Added meanwhile, here or elsewhere: the entry stays as it is.
-        return Ok(Sent::Skipped(Pull {
-            key,
-            progress: r.progress,
-            status: Some(r.status),
-            remote_updated_at: r.updated_at,
-        }));
+        return Ok(Sent::Skipped(
+            Pull {
+                key,
+                progress: r.progress,
+                status: Some(r.status),
+                remote_updated_at: r.updated_at,
+            },
+            Some(Box::new(r)),
+        ));
+    }
+    // Gone from the tracker since the last sync, while this device
+    // changed it: removed there, or to be added back, is the user's call.
+    if fresh.is_none() && !p.adds && p.local.base.is_some() {
+        return Ok(match removed(key, &p.outbox_ids, &p.local) {
+            Some(c) => Sent::Asked(c, None),
+            // Not changed here since: the removal stands.
+            None => Sent::Skipped(
+                Pull {
+                    key,
+                    progress: p.local.progress,
+                    status: None,
+                    remote_updated_at: None,
+                },
+                None,
+            ),
+        });
     }
     match (decide(key, &p.local, fresh.as_ref()), fresh) {
-        (Decision::Update(update), _) => tracker
-            .update_entry(token, &update)
-            .map(|e| Sent::Written(Box::new(e))),
+        (Decision::Update(update), _) => match tracker.update_entry(token, &update) {
+            Ok(e) => Ok(Sent::Written(Box::new(e))),
+            Err(e) => landed(tracker, token, user, &update, &e)
+                .map(|entry| Sent::Written(Box::new(entry)))
+                .ok_or(e),
+        },
         (Decision::Ask { progress, status }, Some(r)) => {
             conflict(key, &p.outbox_ids, &p.local, &r, (progress, status))
-                .map(Sent::Asked)
+                .map(|c| Sent::Asked(c, Some(Box::new(r))))
                 .ok_or_else(|| Error::Decode("a conflict without a base".into()))
         }
         (Decision::Nothing, Some(r)) => {
@@ -585,16 +701,41 @@ fn send(tracker: &dyn Tracker, token: &AccessToken, user: UserId, p: &Push) -> R
                 .status
                 .is_none_or(|(_, at)| r.updated_at.is_some_and(|ru| ru >= at));
             let status = remote_wins.then_some(r.status);
-            Ok(Sent::Skipped(Pull {
-                key,
-                progress: p.local.progress.max(r.progress),
-                status,
-                remote_updated_at: status.and(r.updated_at),
-            }))
+            Ok(Sent::Skipped(
+                Pull {
+                    key,
+                    progress: p.local.progress.max(r.progress),
+                    status,
+                    remote_updated_at: status.and(r.updated_at),
+                },
+                Some(Box::new(r)),
+            ))
         }
         // `decide` always creates when there is no entry.
         (_, None) => Err(Error::Decode("nothing to create".into())),
     }
+}
+
+/// The entry `update` was meant to write, if a failed write landed after
+/// all: an answer lost on the way back, say. Read once more, except when
+/// the session is gone or the tracker asked to slow down. Without this,
+/// the next pass would take the write for a change made on the tracker.
+fn landed(
+    tracker: &dyn Tracker,
+    token: &AccessToken,
+    user: UserId,
+    update: &EntryUpdate,
+    error: &Error,
+) -> Option<ListEntry> {
+    if error.needs_login() || matches!(error, Error::RateLimited { .. }) {
+        return None;
+    }
+    let entry = tracker
+        .entry(token, user, update.kind, update.media)
+        .ok()??;
+    let wrote = update.status.is_none_or(|s| s == entry.status)
+        && update.progress.is_none_or(|p| p == entry.progress);
+    wrote.then_some(entry)
 }
 
 /// Sends a plan's pushes in order for `user`, each after a fresh read of
@@ -611,13 +752,19 @@ pub fn push(
     let mut report = PushReport::default();
     for (i, p) in pushes.iter().enumerate() {
         match send(tracker, token, user, p) {
-            Ok(Sent::Asked(c)) => report.conflicts.push(c),
+            Ok(Sent::Asked(c, fresh)) => {
+                report.conflicts.push(c);
+                report.fresh.extend(fresh.map(|e| *e));
+            }
             Ok(sent) => {
                 report.done.extend(&p.outbox_ids);
                 match sent {
                     Sent::Written(entry) => report.updated.push(*entry),
-                    Sent::Skipped(pull) => report.pull.push(pull),
-                    Sent::Asked(_) => {}
+                    Sent::Skipped(pull, fresh) => {
+                        report.pull.push(pull);
+                        report.fresh.extend(fresh.map(|e| *e));
+                    }
+                    Sent::Asked(..) => {}
                 }
             }
             Err(e) => {
@@ -692,7 +839,11 @@ mod tests {
             progress: prog(count, 0),
             status: Some(status),
             status_changed_at: Some(t(10)),
-            base: Some(Base { count, status }),
+            base: Some(Base {
+                count,
+                status,
+                device: Some(count),
+            }),
         }
     }
     fn remote(id: u64, count: u32, status: ListStatus, at: u64) -> ListEntry {
@@ -1307,7 +1458,8 @@ mod tests {
                 outbox_ids: vec![1],
                 base: Base {
                     count: 10,
-                    status: Current
+                    status: Current,
+                    device: Some(10),
                 },
                 local: Side {
                     count: 12,
@@ -1321,6 +1473,7 @@ mod tests {
                 },
                 progress: true,
                 status: false,
+                removed: false,
             }]
         );
         // Held: neither sent, nor dropped, nor deferred.
@@ -1402,5 +1555,131 @@ mod tests {
         assert_eq!(r.conflicts.len(), 1);
         assert_eq!(r.conflicts[0].outbox_ids, vec![1]);
         assert_eq!(r.conflicts[0].remote.changed_at, Some(t(400)));
+        // The tracker's entry as read comes back, to keep as the base.
+        assert_eq!(r.fresh, vec![remote(10, 4, Dropped, 400)]);
+    }
+
+    #[test]
+    fn a_skipped_push_brings_back_the_entry_it_read() {
+        let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
+        let p = run(
+            &[change(1, 10, 6, None, 300)],
+            &[synced(10, 4, Current)],
+            &[remote(10, 4, Current, 60)],
+        );
+        let ahead = Recorder {
+            existing: vec![remote(10, 8, Completed, 400)],
+            ..Recorder::default()
+        };
+        let r = push(&ahead, &token, UserId(1), &p.push);
+        assert_eq!(r.done, vec![1]);
+        assert_eq!(r.fresh, vec![remote(10, 8, Completed, 400)]);
+    }
+
+    /// The tracker reset the work to 0 (a rewatch); the user kept it, so
+    /// the base is the tracker's 0 and this device's own 3.
+    fn kept_reset(id: u64) -> LocalEntry {
+        LocalEntry {
+            base: Some(Base {
+                count: 0,
+                status: Repeating,
+                device: Some(3),
+            }),
+            ..synced(id, 3, Repeating)
+        }
+    }
+
+    #[test]
+    fn reading_again_after_a_kept_reset_sends_nothing() {
+        // Chapter 1 read again: this device's count stays at 3.
+        let p = run(
+            &[change(1, 10, 3, None, 300)],
+            &[kept_reset(10)],
+            &[remote(10, 0, Repeating, 200)],
+        );
+        assert_eq!(p.conflicts, vec![]);
+        assert_eq!(p.push, vec![]);
+        assert_eq!(p.settled, vec![1]);
+        // And with the tracker on to 3 meanwhile, nothing either.
+        let p = run(
+            &[change(1, 10, 3, None, 300)],
+            &[kept_reset(10)],
+            &[remote(10, 3, Repeating, 200)],
+        );
+        assert_eq!((p.push, p.conflicts), (vec![], vec![]));
+    }
+
+    #[test]
+    fn reading_on_after_a_kept_reset_asks() {
+        // Chapter 4, never read here: sending 4 would undo the rewatch.
+        let p = run(
+            &[change(1, 10, 4, None, 300)],
+            &[kept_reset(10)],
+            &[remote(10, 0, Repeating, 200)],
+        );
+        assert_eq!(p.push, vec![]);
+        assert_eq!(p.conflicts.len(), 1);
+        assert!(p.conflicts[0].progress);
+        assert_eq!(
+            (p.conflicts[0].local.count, p.conflicts[0].remote.count),
+            (4, 0)
+        );
+    }
+
+    #[test]
+    fn a_reset_with_nothing_queued_here_asks_too() {
+        let p = run(
+            &[],
+            &[synced(10, 3, Current)],
+            &[remote(10, 0, Repeating, 200)],
+        );
+        assert_eq!(p.pull, vec![]);
+        assert_eq!(p.conflicts.len(), 1);
+        assert_eq!(p.conflicts[0].outbox_ids, Vec::<u64>::new());
+        assert_eq!(
+            (p.conflicts[0].local.count, p.conflicts[0].remote.count),
+            (3, 0)
+        );
+    }
+
+    #[test]
+    fn an_entry_removed_on_the_tracker_while_changed_here_asks() {
+        let p = run(
+            &[change(1, 10, 6, None, 300)],
+            &[synced(10, 4, Current)],
+            &[],
+        );
+        assert_eq!(p.push, vec![]);
+        assert_eq!(p.conflicts.len(), 1);
+        let c = &p.conflicts[0];
+        assert!(c.removed && !c.progress && !c.status);
+        assert_eq!((c.outbox_ids.clone(), c.local.count), (vec![1], 6));
+    }
+
+    #[test]
+    fn an_entry_removed_on_the_tracker_and_untouched_here_stays_removed() {
+        // A change that reads nothing new: the removal stands.
+        let p = run(
+            &[change(1, 10, 4, None, 300)],
+            &[synced(10, 4, Current)],
+            &[],
+        );
+        assert_eq!((p.push, p.conflicts), (vec![], vec![]));
+        assert_eq!(p.settled, vec![1]);
+    }
+
+    #[test]
+    fn an_entry_removed_between_the_plan_and_the_push_asks() {
+        let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
+        let p = run(
+            &[change(1, 10, 6, None, 300)],
+            &[synced(10, 4, Current)],
+            &[remote(10, 4, Current, 60)],
+        );
+        let gone = Recorder::default();
+        let r = push(&gone, &token, UserId(1), &p.push);
+        assert_eq!(gone.calls.lock().unwrap().len(), 0, "nothing was created");
+        assert_eq!(r.conflicts.len(), 1);
+        assert!(r.conflicts[0].removed);
     }
 }
