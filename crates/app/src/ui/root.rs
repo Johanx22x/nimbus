@@ -1641,6 +1641,70 @@ mod tests {
         );
     }
 
+    /// A search that runs its calls only when the test says.
+    struct Queued {
+        inner: crate::services::search::FixedSearch,
+        jobs: std::sync::Mutex<Vec<crate::services::catalog::Job>>,
+    }
+
+    impl crate::services::search::SearchSource for Queued {
+        fn search(&self, query: &str) -> Vec<crate::services::search::RemoteHit> {
+            self.inner.search(query)
+        }
+
+        fn run(&self, job: crate::services::catalog::Job) {
+            self.jobs.lock().unwrap().push(job);
+        }
+    }
+
+    #[gpui::test]
+    fn the_tracker_search_runs_on_the_sources_runner(cx: &mut TestAppContext) {
+        use crate::{
+            services::{home::NoAiring, search::FixedSearch, upstream::Upstream},
+            ui::palette::DEBOUNCE,
+        };
+        let (root, _, cx) = palette_root(cx);
+        let catalogue = vec![
+            fake::entry(
+                RKind::Anime,
+                50,
+                "Kite Runner Days",
+                ListStatus::Planning,
+                0,
+            )
+            .media,
+        ];
+        let queued = Arc::new(Queued {
+            inner: FixedSearch::new(catalogue),
+            jobs: std::sync::Mutex::default(),
+        });
+        let source = queued.clone();
+        cx.update(|_, cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(NoAiring),
+                search: source,
+            });
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        let palette = root.read_with(cx, |r, _| r.palette().unwrap().clone());
+        assert!(palette.read_with(cx, |p, _| p.searching()), "still waiting");
+        assert_eq!(queued.inner.calls(), 0, "nothing ran on GPUI's pool");
+        let jobs = std::mem::take(&mut *queued.jobs.lock().unwrap());
+        assert_eq!(jobs.len(), 1);
+        for job in jobs {
+            job();
+        }
+        cx.run_until_parked();
+        assert!(
+            rows(&root, cx)
+                .iter()
+                .any(|r| r == "tracker Kite Runner Days")
+        );
+    }
+
     #[gpui::test]
     fn an_answer_to_an_older_query_is_dropped(cx: &mut TestAppContext) {
         let (root, _, cx) = palette_root(cx);

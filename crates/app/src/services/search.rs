@@ -50,6 +50,14 @@ impl RemoteHit {
 pub trait SearchSource: Send + Sync {
     /// Works matching `query`, best first.
     fn search(&self, query: &str) -> Vec<RemoteHit>;
+
+    /// Runs `job`, a call to [`SearchSource::search`], where this source
+    /// makes its blocking calls, so it never holds one of GPUI's shared
+    /// threads. The default runs it at once, for sources that answer
+    /// from memory.
+    fn run(&self, job: super::catalog::Job) {
+        job();
+    }
 }
 
 /// No tracker search: what the app uses without a tracker.
