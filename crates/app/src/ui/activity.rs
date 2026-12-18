@@ -287,7 +287,11 @@ pub struct TextTip(pub SharedString);
 impl Render for TextTip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
+        // A tooltip is drawn outside the window's root, so it does not
+        // inherit the root's text style: without its own family it falls
+        // back to GPUI's `.SystemUIFont`, which Linux does not have.
         div()
+            .font_family(theme.font_family.clone())
             .px(theme.spacing.sm)
             .py(theme.spacing.xs)
             .rounded(theme.radii.sm)
