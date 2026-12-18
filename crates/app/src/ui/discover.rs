@@ -398,8 +398,19 @@ fn header_height(width: Pixels, controls: usize, theme: &Theme) -> Pixels {
         - LIFT_ROOM
 }
 
-/// Draws the header over the list's top padding and the footer under its
-/// rows, so both scroll with the cards.
+/// What the row after the last cards says.
+#[derive(Clone, Copy, Debug)]
+enum Foot {
+    /// The next page is being read: a row of placeholders.
+    Loading,
+    /// The next page failed.
+    Failed(Failure),
+    /// The list stopped at [`MAX_ITEMS`].
+    Cap,
+}
+
+/// Draws the header over the list's top padding, so it scrolls with the
+/// cards.
 struct Overlay {
     view: WeakEntity<DiscoverView>,
     cb: ContentBox,
@@ -1607,40 +1618,56 @@ impl DiscoverView {
         )
     }
 
-    /// The row after the last cards: loading, retry, or the cap.
-    fn footer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// What the row after the last cards says, if there is one.
+    fn foot(&self) -> Option<Foot> {
         let feed = self.feed()?;
+        if feed.loading() {
+            return Some(Foot::Loading);
+        }
+        if let Some(f) = feed.failure() {
+            return Some(Foot::Failed(f));
+        }
+        (!feed.has_more() && feed.items().len() >= MAX_ITEMS).then_some(Foot::Cap)
+    }
+
+    /// The row after the last cards, `row_h` tall like every grid row: a
+    /// row of placeholders while the next page loads, else what stopped
+    /// the list. `first` numbers the placeholders after the cards.
+    fn footer(
+        foot: Foot,
+        grid: Grid,
+        row_h: Pixels,
+        first: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row = div().debug_selector(|| "discover-footer".into());
+        if let Foot::Loading = foot {
+            let cover_h = grid.cover_height();
+            let cards =
+                (first..first + grid.cols).map(|ix| Self::skeleton(ix, grid.card, cover_h, cx));
+            return pulsing(
+                row.child(grid_row(grid, row_h, cards)),
+                "discover-more-pulse",
+                cx,
+            );
+        }
         let theme = Theme::get(cx).clone();
-        let row = div()
-            .debug_selector(|| "discover-footer".into())
+        let row = row
             .h(FOOTER_H)
             .flex()
             .items_center()
             .justify_center()
             .gap(theme.spacing.md);
-        if feed.loading() {
-            return Some(
-                row.child(muted(cx.t("discover-loading-more"), cx))
-                    .into_any_element(),
-            );
+        if let Foot::Failed(f) = foot {
+            return row
+                .child(muted(cx.t(failure_text(f)), cx))
+                .when(f.retryable(), |d| d.child(Self::retry_button(cx)))
+                .into_any_element();
         }
-        if let Some(f) = feed.failure() {
-            let text = cx.t(failure_text(f));
-            return Some(
-                row.child(muted(text, cx))
-                    .when(f.retryable(), |d| d.child(Self::retry_button(cx)))
-                    .into_any_element(),
-            );
-        }
-        if !feed.has_more() && feed.items().len() >= MAX_ITEMS {
-            let mut args = FluentArgs::new();
-            args.set("count", MAX_ITEMS);
-            return Some(
-                row.child(muted(cx.t_args("discover-cap", &args), cx))
-                    .into_any_element(),
-            );
-        }
-        None
+        let mut args = FluentArgs::new();
+        args.set("count", MAX_ITEMS);
+        row.child(muted(cx.t_args("discover-cap", &args), cx))
+            .into_any_element()
     }
 
     /// The screen, laid out in the width it really has: the window less
@@ -1706,17 +1733,7 @@ impl DiscoverView {
                     .flex()
                     .flex_col()
                     .children(rows);
-                let skeletons = if cx.reduce_motion() {
-                    skeletons.into_any_element()
-                } else {
-                    skeletons
-                        .with_animation(
-                            "discover-pulse",
-                            gpui::Animation::new(PULSE).repeat(),
-                            |d, t| d.opacity(0.55 + 0.45 * (t * std::f32::consts::PI).sin()),
-                        )
-                        .into_any_element()
-                };
+                let skeletons = pulsing(skeletons, "discover-pulse", cx);
                 return self.with_state(cb, skeletons, cx);
             }
             FeedState::Empty => {
@@ -1773,12 +1790,14 @@ impl DiscoverView {
             cb,
             header: header_h,
         };
-        // The footer is one more row, not bottom padding: the list draws
-        // only the rows that start above its bottom padding, so a padded
-        // list would leave its last rows out while they scroll in.
+        // The footer is one more row, there only when it says something,
+        // not bottom padding: the list draws only the rows that start
+        // above its bottom padding, so a padded list would leave its last
+        // rows out while they scroll in.
+        let foot = self.foot();
         let list = uniform_list(
             "discover-grid",
-            card_rows + 1,
+            card_rows + usize::from(foot.is_some()),
             cx.processor(move |this, range: Range<usize>, window, cx| {
                 // The last row coming into view reads the next page, once
                 // this frame is drawn.
@@ -1790,9 +1809,8 @@ impl DiscoverView {
                 }
                 range
                     .map(|row| {
-                        if row == card_rows {
-                            let footer =
-                                this.footer(cx).unwrap_or_else(|| div().into_any_element());
+                        if let Some(foot) = foot.filter(|_| row == card_rows) {
+                            let footer = Self::footer(foot, grid, row_h, len, cx);
                             return page_row(cb, footer).h(row_h).into_any_element();
                         }
                         let items: Vec<_> = row_places(row, cols, len)
@@ -1828,6 +1846,17 @@ impl DiscoverView {
             .child(smooth_scroll(&self.smooth, list))
             .into_any_element()
     }
+}
+
+/// `el`, pulsing unless motion is reduced.
+fn pulsing(el: gpui::Div, id: &'static str, cx: &App) -> AnyElement {
+    if cx.reduce_motion() {
+        return el.into_any_element();
+    }
+    el.with_animation(id, gpui::Animation::new(PULSE).repeat(), |d, t| {
+        d.opacity(0.55 + 0.45 * (t * std::f32::consts::PI).sin())
+    })
+    .into_any_element()
 }
 
 /// One row of the grid: each card at its column's exact place, so a
@@ -3208,7 +3237,10 @@ mod tests {
         let f = fixture(None, cx);
         anime(&f, 1..=40);
         f.fake.set_genres(&[("Mystery", false)]);
-        f.fake.edit_card(2, |c| c.genres = vec!["Mystery".into()]);
+        // Enough of them that the narrowed list scrolls too.
+        for id in 2..=30 {
+            f.fake.edit_card(id, |c| c.genres = vec!["Mystery".into()]);
+        }
         let (view, _side, cx) = beside_sidebar(&f, 1280.0, 700.0, cx);
         scroll_by(&view, px(40.0), cx);
         let click = |cx: &mut VisualTestContext, selector: &'static str| {
@@ -3224,7 +3256,7 @@ mod tests {
         settle_in(cx);
         let after = cx.debug_bounds("discover-names").unwrap();
         assert!(after.top() > before.top(), "the list went back up");
-        assert_eq!(ids(&view, cx), [2]);
+        assert_eq!(ids(&view, cx), (2..=30).collect::<Vec<_>>());
         let open = view.read_with(cx, |v, cx| v.controls.names.read(cx).is_open());
         assert!(open, "still open to pick the next");
         // A scroll of the reader's own still closes it.
@@ -3337,5 +3369,27 @@ mod tests {
             let menu = v.controls.names.read(cx);
             assert_eq!(menu.label(), Some("Time Skip".into()));
         });
+    }
+
+    #[gpui::test]
+    fn the_grid_ends_with_its_last_cards_when_nothing_follows(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=24);
+        let (view, side, cx) = beside_sidebar(&f, 1280.0, 700.0, cx);
+        view.read_with(cx, |v, _| assert!(!v.feed().unwrap().has_more()));
+        let theme = cx.update(|_, cx| Theme::get(cx).clone());
+        let cb = ContentBox::new(px(1280.0) - side, px(1280.0), &theme);
+        let grid = Grid::covers(cb.width, CARD_MIN, &theme);
+        // Scrolled as far as it goes: no footer row, no empty row.
+        scroll_by(&view, px(100_000.0), cx);
+        assert!(cx.debug_bounds("discover-footer").is_none());
+        let last: &'static str = format!("discover-card-{}", 23).leak();
+        let last = cx.debug_bounds(last).expect("the last card");
+        let first = cx.debug_bounds("discover-card-0");
+        let row_h = CoverCard::height(grid.card, true, &theme) + theme.layout.grid_gap_y;
+        assert!(
+            px(700.0) - last.bottom() < row_h / 2.0,
+            "{last:?} {first:?}"
+        );
     }
 }
