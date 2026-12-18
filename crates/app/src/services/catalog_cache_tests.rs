@@ -577,3 +577,44 @@ fn different_filter_sets_never_share_a_key() {
     }
     assert_eq!(keys.len(), n, "every read its own key");
 }
+
+#[test]
+fn a_discover_text_search_is_never_kept() {
+    let (fake, _, dir, clock) = fixture();
+    let (c, _) = run(&fake, dir.path(), &clock, None);
+    let filters = DiscoverFilters {
+        search: Some("kite".into()),
+        ..DiscoverFilters::default()
+    };
+    let list = DiscoverList::Trending;
+    for _ in 0..2 {
+        c.browse(MediaKind::Anime, list, &filters, PageRequest::first(20))
+            .0
+            .unwrap();
+    }
+    assert_eq!(
+        c.requests().of(ReadKind::Search),
+        2,
+        "the tracker each time"
+    );
+    assert_eq!(c.requests().total(), 2, "{:?}", c.requests().all());
+    assert!(
+        c.peek_browse(
+            Some(MediaKind::Anime),
+            list,
+            &filters,
+            PageRequest::first(20)
+        )
+        .is_none()
+    );
+    // Nor written under the key it would have: the same filters without
+    // the text are read as before.
+    let plain = DiscoverFilters::default();
+    c.browse(MediaKind::Anime, list, &plain, PageRequest::first(20))
+        .0
+        .unwrap();
+    c.browse(MediaKind::Anime, list, &plain, PageRequest::first(20))
+        .0
+        .unwrap();
+    assert_eq!(c.requests().total(), 3, "the plain list kept");
+}

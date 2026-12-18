@@ -651,25 +651,30 @@ impl Catalog {
         filters: &DiscoverFilters,
         page: PageRequest,
     ) -> (Result<ResultPage<MediaCard>, Error>, ReadTag) {
+        let read = |token: Option<&AccessToken>, adult| {
+            self.tracker.browse(
+                token,
+                &BrowseQuery {
+                    kind,
+                    list,
+                    filters: filters.clone(),
+                    adult,
+                    page,
+                },
+            )
+        };
+        // A text search is always the tracker's answer now: never read
+        // from the disk nor written to it.
+        if filters.search.is_some() {
+            let (result, tag) = self.read(ReadKind::Search, read);
+            if let Ok(found) = &result {
+                self.expire_changed(&found.items, tag);
+            }
+            return (result, tag);
+        }
         let key = browse_key(kind, list, filters, page);
         let ttl = key.kind().ttl().unwrap_or(kept::ttl::DISCOVER_LIST);
-        self.cached(
-            &key,
-            |token, adult| {
-                self.tracker.browse(
-                    token,
-                    &BrowseQuery {
-                        kind,
-                        list,
-                        filters: filters.clone(),
-                        adult,
-                        page,
-                    },
-                )
-            },
-            |_, now| now + ttl.as_secs(),
-            |_| None,
-        )
+        self.cached(&key, read, |_, now| now + ttl.as_secs(), |_| None)
     }
 
     /// The page of a Discover list kept on disk ([`Catalog::browse`],
@@ -682,6 +687,9 @@ impl Catalog {
         filters: &DiscoverFilters,
         page: PageRequest,
     ) -> Option<Kept<ResultPage<MediaCard>>> {
+        if filters.search.is_some() {
+            return None;
+        }
         self.peek(&browse_key(kind, list, filters, page))
     }
 
