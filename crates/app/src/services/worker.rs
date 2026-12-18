@@ -251,6 +251,8 @@ pub(crate) fn run_scan(
     sync: Option<&mpsc::Sender<Command>>,
 ) {
     let _ = events.send_blocking(Event::Scanning(true));
+    // Sends `Scanning(false)` however the scan ends, a panic included.
+    let _done = ScanEnd(events);
     // What is stored already shows while the scan runs.
     if let Ok(local) = model::load_local(store, tracker) {
         let _ = events.send_blocking(Event::Local(Arc::new(local)));
@@ -268,9 +270,17 @@ pub(crate) fn run_scan(
     if let Ok(local) = model::load_local(store, tracker) {
         let _ = events.send_blocking(Event::Local(Arc::new(local)));
     }
-    let _ = events.send_blocking(Event::Scanning(false));
     if let Some(sync) = sync {
         let _ = sync.send(Command::ScanFinished);
+    }
+}
+
+/// Ends the "scanning" state when dropped.
+struct ScanEnd<'a>(&'a Sender<Event>);
+
+impl Drop for ScanEnd<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send_blocking(Event::Scanning(false));
     }
 }
 
@@ -397,5 +407,16 @@ mod tests {
             _ => None,
         });
         assert_eq!(f.fake.writes().len(), 1);
+    }
+
+    #[test]
+    fn a_scan_that_panics_still_ends_the_scanning_state() {
+        let (tx, rx) = async_channel::unbounded();
+        let result = std::panic::catch_unwind(|| {
+            let _done = ScanEnd(&tx);
+            panic!("a broken file");
+        });
+        assert!(result.is_err());
+        assert!(matches!(rx.try_recv(), Ok(Event::Scanning(false))));
     }
 }

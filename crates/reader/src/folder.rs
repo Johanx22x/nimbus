@@ -144,7 +144,7 @@ impl PageSource for FolderSource {
 /// Opens a page without following a link and without blocking on a FIFO
 /// or a device, so a file swapped after listing cannot hang the reader.
 #[cfg(unix)]
-fn open_page(path: &Path) -> io::Result<File> {
+pub(crate) fn open_page(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .read(true)
@@ -154,7 +154,7 @@ fn open_page(path: &Path) -> io::Result<File> {
 
 /// Elsewhere, a check just before opening is the best std offers.
 #[cfg(not(unix))]
-fn open_page(path: &Path) -> io::Result<File> {
+pub(crate) fn open_page(path: &Path) -> io::Result<File> {
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(io::Error::other("symbolic link"));
     }
