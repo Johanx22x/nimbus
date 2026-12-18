@@ -311,9 +311,15 @@ pub struct LibrarySettings {
 #[serde(default)]
 pub struct Performance {
     /// Minimum frame interval of an unfocused window, in milliseconds.
-    /// Absent means GPUI's default (about 30 fps); 0 means no cap.
+    /// Absent means GPUI's default (about 30 fps); 0 means no cap. Other
+    /// values are clamped to [`INACTIVE_FRAME_MS`].
     pub inactive_frame_interval_ms: Option<u32>,
 }
+
+/// The unfocused-window frame caps accepted, in milliseconds: from 250 fps,
+/// faster than common displays, down to one frame a second, so a typo
+/// cannot leave an unfocused window that never redraws.
+pub const INACTIVE_FRAME_MS: std::ops::RangeInclusive<u32> = 4..=1000;
 
 /// A window's size and position in logical pixels. Wayland does not let
 /// clients place windows, so the position only applies on X11.
@@ -354,7 +360,9 @@ impl Settings {
         match self.performance.inactive_frame_interval_ms {
             None => gpui_default,
             Some(0) => None,
-            Some(ms) => Some(Duration::from_millis(u64::from(ms))),
+            Some(ms) => Some(Duration::from_millis(u64::from(
+                ms.clamp(*INACTIVE_FRAME_MS.start(), *INACTIVE_FRAME_MS.end()),
+            ))),
         }
     }
 
@@ -654,6 +662,22 @@ mod tests {
             settings.inactive_frame_interval(gpui),
             Some(Duration::from_millis(8))
         );
+    }
+
+    #[test]
+    fn the_inactive_frame_cap_is_clamped() {
+        let cap = |ms| {
+            let mut settings = Settings::default();
+            settings.performance.inactive_frame_interval_ms = Some(ms);
+            settings.inactive_frame_interval(None)
+        };
+        let ms = |n| Some(Duration::from_millis(n));
+        assert_eq!(cap(1), ms(4));
+        assert_eq!(cap(4), ms(4));
+        assert_eq!(cap(1000), ms(1000));
+        // A huge value would mean an unfocused window never redraws.
+        assert_eq!(cap(1001), ms(1000));
+        assert_eq!(cap(u32::MAX), ms(1000));
     }
 
     #[test]
