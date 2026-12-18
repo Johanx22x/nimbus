@@ -448,6 +448,20 @@ impl ReaderView {
         self.pending_progress.filter(|p| self.reported != Some(*p))
     }
 
+    /// Asks for a docked width, as a resize would: a host that opens the
+    /// next chapter in a new view keeps the width the user chose.
+    pub fn set_dock_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.dock_width = clamp_dock(width, f32::INFINITY);
+        cx.notify();
+    }
+
+    /// Puts the mini card in `corner`, without the snap animation.
+    pub fn set_corner(&mut self, corner: Corner, cx: &mut Context<Self>) {
+        self.corner = corner;
+        self.snap = None;
+        cx.notify();
+    }
+
     /// Sets the largest image side the GPU takes, for a host that knows
     /// the device's limit. Pages decoded later follow it.
     pub fn set_texture_limit(&mut self, limit: u32) {
