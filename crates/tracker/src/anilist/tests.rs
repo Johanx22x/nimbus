@@ -138,7 +138,7 @@ fn the_viewer_carries_the_accounts_adult_option_when_it_says() {
 #[test]
 fn the_viewer_carries_the_accounts_title_language() {
     use crate::TitleLanguage::{English, Native, Romaji};
-    let cases: [(&str, Option<crate::TitleLanguage>); 10] = [
+    let cases: [(&str, Option<crate::TitleLanguage>); 12] = [
         (r#""ROMAJI""#, Some(Romaji)),
         (r#""ENGLISH""#, Some(English)),
         (r#""NATIVE""#, Some(Native)),
@@ -146,25 +146,21 @@ fn the_viewer_carries_the_accounts_title_language() {
         (r#""ROMAJI_STYLISED""#, Some(Romaji)),
         (r#""ENGLISH_STYLISED""#, Some(English)),
         (r#""NATIVE_STYLISED""#, Some(Native)),
-        // A value added later, or a wrong type, reads as unknown and the
-        // rest of the viewer still reads.
+        // A value added later, or one of another type, reads as unknown
+        // and the rest of the viewer still reads.
         (r#""KLINGON""#, None),
         (r#""romaji""#, None),
         ("null", None),
         ("7", None),
+        ("[\"NATIVE\"]", None),
+        ("{\"name\":\"NATIVE\"}", None),
     ];
     for (value, want) in cases {
         let body = format!(
             r#"{{"data":{{"Viewer":{{"id":1,"name":"A","options":{{"displayAdultContent":true,"titleLanguage":{value}}}}}}}}}"#
         );
         let (c, _server) = client(vec![Canned::json(200, &body)]);
-        let v = c.viewer(&token());
-        if value == "7" {
-            // A number where a name belongs is a malformed answer.
-            assert!(v.is_err(), "{value}");
-            continue;
-        }
-        let v = v.unwrap();
+        let v = c.viewer(&token()).unwrap();
         assert_eq!(v.title_language, want, "{value}");
         assert_eq!(v.display_adult, Some(true), "{value}");
     }

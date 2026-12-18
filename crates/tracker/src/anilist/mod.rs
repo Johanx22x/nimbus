@@ -291,9 +291,10 @@ struct WireViewer {
 #[serde(rename_all = "camelCase")]
 struct WireUserOptions {
     display_adult_content: Option<bool>,
-    /// Kept as text, so a value added later reads as unknown rather than
-    /// failing the whole viewer read.
-    title_language: Option<String>,
+    /// Kept as any JSON value, so a value added later, or one of another
+    /// type, reads as unknown rather than failing the whole viewer read
+    /// (and with it the sign-in).
+    title_language: Option<Value>,
 }
 
 /// The account's title language enum, by name. The stylised variants
@@ -579,7 +580,8 @@ impl Tracker for Client {
             title_language: v
                 .options
                 .and_then(|o| o.title_language)
-                .as_deref()
+                .as_ref()
+                .and_then(Value::as_str)
                 .and_then(parse_title_language),
         })
     }
