@@ -57,6 +57,9 @@ pub enum Error {
     },
     /// The backup before a list write failed, so the write was not made.
     Backup(String),
+    /// The work is marked adult, or not marked either way, and adult
+    /// works are hidden ([`crate::AdultContent::Exclude`]).
+    AdultHidden,
     /// The token belongs to another account than the one asked for.
     WrongAccount {
         /// The user the caller meant.
@@ -127,6 +130,7 @@ impl fmt::Display for Error {
                 None => write!(f, "the tracker did not store the list name {sent:?}"),
             },
             Self::Backup(m) => write!(f, "backup failed, nothing was changed: {m}"),
+            Self::AdultHidden => f.write_str("this work is hidden because it may be adult content"),
             Self::WrongAccount {
                 expected,
                 token_owner,

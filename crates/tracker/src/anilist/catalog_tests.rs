@@ -83,7 +83,12 @@ fn details_json() -> String {
 fn a_work_page_is_read_whole() {
     let (c, server) = client(vec![Canned::json(200, &details_json())]);
     let d = c
-        .media_details(Some(&token()), MediaKind::Anime, RemoteId(5))
+        .media_details(
+            Some(&token()),
+            MediaKind::Anime,
+            RemoteId(5),
+            AdultContent::Exclude,
+        )
         .unwrap();
     let body = sent(&server, 0);
     assert_eq!(body["query"], queries::MEDIA_DETAILS);
@@ -157,7 +162,7 @@ fn a_work_page_without_a_token_or_an_entry_has_none() {
         Canned::json(200, r#"{"data":{"Media":null}}"#),
     ]);
     let d = c
-        .media_details(None, MediaKind::Anime, RemoteId(5))
+        .media_details(None, MediaKind::Anime, RemoteId(5), AdultContent::Exclude)
         .unwrap();
     assert_eq!(d.list_entry, None);
     // Markup alone is no synopsis.
@@ -165,7 +170,7 @@ fn a_work_page_without_a_token_or_an_entry_has_none() {
     assert_eq!(d.banner, None);
     assert_eq!(server.requests()[0].header("authorization"), None);
     assert_eq!(
-        c.media_details(None, MediaKind::Anime, RemoteId(6)),
+        c.media_details(None, MediaKind::Anime, RemoteId(6), AdultContent::Exclude),
         Err(Error::NotFound)
     );
 }
@@ -197,7 +202,7 @@ fn unsafe_image_urls_and_odd_values_are_dropped() {
         &json!({ "data": { "Media": m } }).to_string(),
     )]);
     let d = c
-        .media_details(None, MediaKind::Anime, RemoteId(5))
+        .media_details(None, MediaKind::Anime, RemoteId(5), AdultContent::Exclude)
         .unwrap();
     assert_eq!(d.card.cover, crate::CoverImages::default());
     assert_eq!(d.banner, None);
@@ -276,8 +281,8 @@ fn search_pages_exclude_adult_works_by_default() {
         .unwrap();
     assert_eq!(p.page, 2);
     assert!(!p.has_next);
-    assert!(p.items[0].media.is_adult);
-    assert!(!p.items[1].media.is_adult);
+    assert_eq!(p.items[0].media.is_adult, Some(true));
+    assert_eq!(p.items[1].media.is_adult, Some(false));
     let vars = &sent(&server, 1)["variables"];
     assert!(vars.get("isAdult").is_none(), "{vars}");
     assert_eq!(vars["page"], 2);
@@ -579,9 +584,10 @@ fn the_schedule_is_read_and_marks_premieres_and_finales() {
                 "sort": ["TIME", "ID"] })
     );
     assert!(p.has_next);
-    // The adult work is left out; the one without a work is kept.
+    // The adult work, and the one without a work, are left out.
     let ids: Vec<u64> = p.items.iter().map(|e| e.media_id.0).collect();
-    assert_eq!(ids, [1, 2, 3, 5]);
+    assert_eq!(ids, [1, 2, 3]);
+    assert_eq!(p.skipped, 0);
     let e = &p.items;
     assert_eq!((e[0].episode, e[0].airing_at), (1, 1_900_000_000));
     assert!(e[0].is_premiere() && !e[0].is_finale());
@@ -591,7 +597,6 @@ fn the_schedule_is_read_and_marks_premieres_and_finales() {
         e[2].card.as_ref().unwrap().media.title.english.as_deref(),
         Some("Fiction 3")
     );
-    assert_eq!(e[3].card, None);
 }
 
 #[test]
@@ -610,7 +615,7 @@ fn adult_works_stay_in_the_schedule_when_included() {
         .airing(None, &airing(AiringScope::All, AdultContent::Include))
         .unwrap();
     assert_eq!(p.items.len(), 1);
-    assert!(p.items[0].card.as_ref().unwrap().media.is_adult);
+    assert_eq!(p.items[0].card.as_ref().unwrap().media.is_adult, Some(true));
     assert!(p.items[0].is_finale());
 }
 
@@ -661,11 +666,6 @@ fn bad_schedules_are_refused_before_sending() {
         c.airing(None, &with_range(10, max + 1)),
         Err(Error::Invalid("time range out of range"))
     );
-    let many = AiringScope::Media((0..=MAX_AIRING_MEDIA as u64).map(RemoteId).collect());
-    assert_eq!(
-        c.airing(None, &airing(many, AdultContent::Exclude)),
-        Err(Error::Invalid("too many works for one schedule"))
-    );
     let mut q = airing(AiringScope::All, AdultContent::Exclude);
     q.page.page = 0;
     assert_eq!(
@@ -695,20 +695,206 @@ fn a_schedule_from_the_epoch_and_to_the_last_second_is_allowed() {
 }
 
 #[test]
-fn negative_times_and_episodes_are_decode_errors() {
-    let (c, _s) = client(vec![
-        Canned::json(
-            200,
-            &page_json("airingSchedules", &[airing_json(1, -5, 1, None)], false),
+fn malformed_schedule_items_are_skipped_and_counted() {
+    let good = card_json(1, false, Some(3));
+    let items = [
+        airing_json(1, -5, 1, Some(&good)),
+        airing_json(1, 5, -1, Some(&good)),
+        json!({ "id": 1, "airingAt": "soon", "episode": 1, "mediaId": 1 }),
+        airing_json(
+            1,
+            1_900_000_000,
+            2,
+            Some(&json!({ "id": 1, "type": "PODCAST" })),
         ),
+        Value::Null,
+        airing_json(1, 1_900_000_000, 3, Some(&good)),
+    ];
+    let (c, _s) = client(vec![Canned::json(
+        200,
+        &page_json("airingSchedules", &items, false),
+    )]);
+    let p = c
+        .airing(None, &airing(AiringScope::All, AdultContent::Include))
+        .unwrap();
+    assert_eq!(p.items.len(), 1);
+    assert!(p.items[0].is_finale());
+    assert_eq!(p.skipped, 4);
+}
+
+#[test]
+fn malformed_cards_are_skipped_and_counted() {
+    let items = [
+        card_json(1, false, None),
+        json!({ "id": "one", "type": "ANIME", "isAdult": false }),
+        json!({ "id": 3, "type": "PODCAST", "isAdult": false }),
+        card_json(4, false, None),
+    ];
+    let (c, _s) = client(vec![Canned::json(200, &page_json("media", &items, true))]);
+    let p = c
+        .search_page(
+            None,
+            &search("a", AdultContent::Exclude, PageRequest::first(5)),
+        )
+        .unwrap();
+    let ids: Vec<u64> = p.items.iter().map(|c| c.media.id.0).collect();
+    assert_eq!(ids, [1, 4]);
+    assert_eq!(p.skipped, 2);
+    assert!(p.has_next);
+}
+
+#[test]
+fn a_bad_next_episode_is_no_next_episode() {
+    for next in [
+        json!({ "airingAt": -1, "episode": 2 }),
+        json!({ "airingAt": 1_900_000_000, "episode": -2 }),
+        json!({ "airingAt": 1_900_000_000, "episode": 5_000_000_000_i64 }),
+    ] {
+        let mut m = card_json(5, false, None);
+        m["nextAiringEpisode"] = next;
+        let (c, _s) = client(vec![Canned::json(200, &page_json("media", &[m], false))]);
+        let p = c
+            .search_page(
+                None,
+                &search("a", AdultContent::Exclude, PageRequest::first(5)),
+            )
+            .unwrap();
+        assert_eq!(p.skipped, 0);
+        assert_eq!(p.items[0].next_airing, None);
+    }
+}
+
+#[test]
+fn hidden_adult_content_fails_closed() {
+    // Unknown flag, and an adult work the query should not have returned.
+    let mut unknown = card_json(2, false, None);
+    unknown["isAdult"] = Value::Null;
+    let mut missing = card_json(3, false, None);
+    missing.as_object_mut().unwrap().remove("isAdult");
+    let cards = [
+        card_json(1, false, None),
+        unknown.clone(),
+        missing,
+        card_json(4, true, None),
+    ];
+    let schedule = [
+        airing_json(1, 1_900_000_000, 1, Some(&cards[0])),
+        airing_json(2, 1_900_000_001, 1, Some(&unknown)),
+        airing_json(4, 1_900_000_002, 1, Some(&cards[3])),
+        airing_json(9, 1_900_000_003, 1, None),
+    ];
+    let (c, _s) = client(vec![
+        Canned::json(200, &page_json("media", &cards, false)),
+        Canned::json(200, &page_json("media", &cards, false)),
+        Canned::json(200, &page_json("airingSchedules", &schedule, false)),
+        Canned::json(200, &page_json("airingSchedules", &schedule, false)),
+    ]);
+    let ids = |p: &crate::ResultPage<crate::MediaCard>| -> Vec<u64> {
+        p.items.iter().map(|c| c.media.id.0).collect()
+    };
+    let q = |adult| search("a", adult, PageRequest::first(5));
+    let p = c.search_page(None, &q(AdultContent::Exclude)).unwrap();
+    assert_eq!(ids(&p), [1]);
+    assert_eq!(p.skipped, 0);
+    let p = c.search_page(None, &q(AdultContent::Include)).unwrap();
+    assert_eq!(ids(&p), [1, 2, 3, 4]);
+    assert_eq!(p.items[1].media.is_adult, None);
+
+    let ep_ids = |p: &crate::ResultPage<crate::AiringEpisode>| -> Vec<u64> {
+        p.items.iter().map(|e| e.media_id.0).collect()
+    };
+    let p = c
+        .airing(None, &airing(AiringScope::All, AdultContent::Exclude))
+        .unwrap();
+    assert_eq!(ep_ids(&p), [1]);
+    let p = c
+        .airing(None, &airing(AiringScope::All, AdultContent::Include))
+        .unwrap();
+    assert_eq!(ep_ids(&p), [1, 2, 4, 9]);
+}
+
+#[test]
+fn a_hidden_adult_work_page_is_refused() {
+    let page = |m: Value| Canned::json(200, &json!({ "data": { "Media": m } }).to_string());
+    let mut unknown = card_json(2, false, None);
+    unknown["isAdult"] = Value::Null;
+    let (c, _s) = client(vec![
+        page(card_json(1, true, None)),
+        page(unknown),
+        page(card_json(1, true, None)),
+    ]);
+    let get = |adult| c.media_details(None, MediaKind::Anime, RemoteId(1), adult);
+    assert_eq!(get(AdultContent::Exclude), Err(Error::AdultHidden));
+    assert_eq!(get(AdultContent::Exclude), Err(Error::AdultHidden));
+    let d = get(AdultContent::Include).unwrap();
+    assert_eq!(d.card.media.is_adult, Some(true));
+}
+
+#[test]
+fn more_works_than_one_request_takes_are_chunked_and_merged_by_time() {
+    let ids: Vec<RemoteId> = (1..=MAX_AIRING_MEDIA as u64 + 1).map(RemoteId).collect();
+    let first = [
+        airing_json(1, 1_900_000_300, 1, Some(&card_json(1, false, None))),
+        airing_json(2, 1_900_000_100, 1, Some(&card_json(2, false, None))),
+    ];
+    let second = [airing_json(
+        10_001,
+        1_900_000_200,
+        1,
+        Some(&card_json(10_001, false, None)),
+    )];
+    let (c, server) = client(vec![
+        Canned::json(200, &page_json("airingSchedules", &first, false)),
+        Canned::json(200, &page_json("airingSchedules", &second, true)),
+    ]);
+    let p = c
+        .airing(
+            None,
+            &airing(AiringScope::Media(ids), AdultContent::Exclude),
+        )
+        .unwrap();
+    let got: Vec<u64> = p.items.iter().map(|e| e.media_id.0).collect();
+    assert_eq!(got, [2, 10_001, 1]);
+    assert!(p.has_next);
+    let sizes: Vec<usize> = (0..2)
+        .map(|i| {
+            sent(&server, i)["variables"]["mediaIds"]
+                .as_array()
+                .unwrap()
+                .len()
+        })
+        .collect();
+    assert_eq!(sizes, [MAX_AIRING_MEDIA, 1]);
+    assert_eq!(sent(&server, 1)["variables"]["mediaIds"], json!([10_001]));
+    assert_eq!(sent(&server, 1)["variables"]["page"], 1);
+}
+
+#[test]
+fn titles_and_genres_lose_invisible_characters() {
+    let mut m = card_json(1, false, None);
+    m["title"]["english"] = json!("\u{202e}Fic\u{200b}tion\n One ");
+    m["title"]["native"] = json!("\u{feff}");
+    m["genres"] = json!(["Dra\u{2066}ma", "\u{200f}", " Mys\ttery "]);
+    m["synonyms"] = json!(["Other\u{202a} Name", "\u{2060}"]);
+    let (c, _s) = client(vec![
+        Canned::json(200, &page_json("media", &[m], false)),
         Canned::json(
             200,
-            &page_json("airingSchedules", &[airing_json(1, 5, -1, None)], false),
+            r#"{"data":{"GenreCollection":["Ro\u202Emance","\u200B"]}}"#,
         ),
     ]);
-    let q = airing(AiringScope::All, AdultContent::Exclude);
-    assert!(matches!(c.airing(None, &q), Err(Error::Decode(_))));
-    assert!(matches!(c.airing(None, &q), Err(Error::Decode(_))));
+    let p = c
+        .search_page(
+            None,
+            &search("a", AdultContent::Exclude, PageRequest::first(5)),
+        )
+        .unwrap();
+    let card = &p.items[0];
+    assert_eq!(card.media.title.english.as_deref(), Some("Fiction One"));
+    assert_eq!(card.media.title.native, None);
+    assert_eq!(card.genres, ["Drama", "Mys tery"]);
+    assert_eq!(card.media.synonyms, ["Other Name"]);
+    assert_eq!(c.genres().unwrap(), ["Romance"]);
 }
 
 #[test]

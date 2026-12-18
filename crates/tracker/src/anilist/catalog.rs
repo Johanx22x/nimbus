@@ -11,9 +11,11 @@ use serde_json::{Map, Value, json};
 use super::{Client, MAX_SEARCH_LEN, WireEntry, WireFuzzyDate, WireMedia, kind_name, queries};
 use crate::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
-    DiscoverList, Error, ImageUrl, MediaCard, MediaDetails, MediaFormat, MediaKind, NextAiring,
-    PageRequest, ReleaseStatus, RemoteId, ResultPage, Rgb, SearchQuery, Season, TimeRange,
-    error::clean, text::plain_text,
+    DiscoverList, Error, ImageUrl, Media, MediaCard, MediaDetails, MediaFormat, MediaKind,
+    NextAiring, PageRequest, ReleaseStatus, RemoteId, ResultPage, Rgb, SearchQuery, Season,
+    TimeRange,
+    error::clean,
+    text::{plain_text, single_line},
 };
 
 /// The hosts image URLs may point to: the tracker's image host, the only
@@ -161,6 +163,12 @@ fn u32_field(v: i64, what: &str) -> Result<u32, Error> {
     u32::try_from(v).map_err(|_| Error::Decode(format!("{what} out of range")))
 }
 
+/// Whether a work may be shown under `adult`: when adult works are left
+/// out, only a work the tracker marks as not adult is kept.
+fn allowed(media: &Media, adult: AdultContent) -> bool {
+    adult == AdultContent::Include || media.is_adult == Some(false)
+}
+
 impl WireCard {
     fn into_card(self, expected: MediaKind) -> Result<MediaCard, Error> {
         let cover = self
@@ -171,14 +179,16 @@ impl WireCard {
                 medium: image(c.medium.as_deref()),
                 color: c.color.as_deref().and_then(Rgb::parse_hex),
             });
+        // A next episode that cannot be read is no next episode, rather
+        // than a reason to lose the whole card.
         let next_airing = match self.next_airing_episode {
             Some(WireNextAiring {
                 airing_at: Some(at),
                 episode: Some(ep),
-            }) => Some(NextAiring {
-                episode: u32_field(ep, "next episode")?,
-                airing_at: non_negative(at, "airing time")?,
-            }),
+            }) => match (u32::try_from(ep), u64::try_from(at)) {
+                (Ok(episode), Ok(airing_at)) => Some(NextAiring { episode, airing_at }),
+                _ => None,
+            },
             _ => None,
         };
         Ok(MediaCard {
@@ -192,6 +202,8 @@ impl WireCard {
                 .unwrap_or_default()
                 .into_iter()
                 .flatten()
+                .map(|g| single_line(&g))
+                .filter(|g| !g.is_empty())
                 .collect(),
             average_score: self
                 .weighted_score
@@ -203,28 +215,55 @@ impl WireCard {
     }
 }
 
-/// `data.Page` of a paginated response.
+/// `data.Page` of a paginated response. The items stay raw, so that one
+/// malformed item is skipped instead of failing the page.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct PageData<T> {
-    page: Option<WirePage<T>>,
+struct PageData {
+    page: Option<WirePage>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WirePage<T> {
+struct WirePage {
     page_info: Option<WirePageInfo>,
-    media: Option<Vec<Option<T>>>,
-    airing_schedules: Option<Vec<Option<T>>>,
+    media: Option<Vec<Value>>,
+    airing_schedules: Option<Vec<Value>>,
 }
 
-impl<T> WirePage<T> {
+impl WirePage {
     fn has_next(&self) -> bool {
         self.page_info
             .as_ref()
             .and_then(|p| p.has_next_page)
             .unwrap_or(false)
     }
+}
+
+/// Decodes each item with `f`, which returns `Ok(None)` for an item to
+/// leave out. Nulls are left out; items that fail are left out and
+/// counted.
+fn decode_items<T>(
+    items: Option<Vec<Value>>,
+    mut f: impl FnMut(Value) -> Result<Option<T>, Error>,
+) -> (Vec<T>, usize) {
+    let mut out = Vec::new();
+    let mut skipped = 0;
+    for v in items.unwrap_or_default() {
+        if v.is_null() {
+            continue;
+        }
+        match f(v) {
+            Ok(Some(t)) => out.push(t),
+            Ok(None) => {}
+            Err(_) => skipped += 1,
+        }
+    }
+    (out, skipped)
+}
+
+fn from_value<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, Error> {
+    serde_json::from_value(v).map_err(|e| Error::Decode(clean(&e.to_string())))
 }
 
 fn check_page(p: PageRequest) -> Result<(), Error> {
@@ -262,6 +301,7 @@ impl Client {
         token: Option<&AccessToken>,
         kind: MediaKind,
         id: RemoteId,
+        adult: AdultContent,
     ) -> Result<MediaDetails, Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
@@ -276,6 +316,9 @@ impl Client {
         let v = d.media.filter(|v| !v.is_null()).ok_or(Error::NotFound)?;
         let decode = |e: serde_json::Error| Error::Decode(clean(&e.to_string()));
         let card = WireCard::deserialize(&v).map_err(decode)?.into_card(kind)?;
+        if !allowed(&card.media, adult) {
+            return Err(Error::AdultHidden);
+        }
         let more = WireDetails::deserialize(&v).map_err(decode)?;
         let list_entry = match more.media_list_entry {
             Some(e) => e.into_entry(kind)?,
@@ -311,9 +354,8 @@ impl Client {
         vars.insert("search".into(), json!(text));
         sort_var(&mut vars, SORT_SEARCH);
         adult_var(&mut vars, q.adult);
-        self.media_page(token, q.kind, q.page, vars)
+        self.media_page(token, q.kind, q.page, q.adult, vars)
     }
-
     pub(super) fn read_browse(
         &self,
         token: Option<&AccessToken>,
@@ -379,7 +421,7 @@ impl Client {
             }
         }
         adult_var(&mut vars, q.adult);
-        self.media_page(token, q.kind, q.page, vars)
+        self.media_page(token, q.kind, q.page, q.adult, vars)
     }
 
     fn media_page(
@@ -387,24 +429,24 @@ impl Client {
         token: Option<&AccessToken>,
         kind: MediaKind,
         page: PageRequest,
+        adult: AdultContent,
         vars: Map<String, Value>,
     ) -> Result<ResultPage<MediaCard>, Error> {
-        let d: PageData<WireCard> = self.run(queries::MEDIA_PAGE, &Value::Object(vars), token)?;
+        let d: PageData = self.run(queries::MEDIA_PAGE, &Value::Object(vars), token)?;
         let Some(p) = d.page else {
             return Err(Error::Decode("no page in the response".into()));
         };
         let has_next = p.has_next();
-        let items = p
-            .media
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .map(|c| c.into_card(kind))
-            .collect::<Result<_, _>>()?;
+        // The query already filters; this is the second line of defence.
+        let (items, skipped) = decode_items(p.media, |v| {
+            let card = from_value::<WireCard>(v)?.into_card(kind)?;
+            Ok(allowed(&card.media, adult).then_some(card))
+        });
         Ok(ResultPage {
             items,
             page: page.page,
             has_next,
+            skipped,
         })
     }
 
@@ -415,7 +457,13 @@ impl Client {
             genres: Option<Vec<Option<String>>>,
         }
         let d: Data = self.run(queries::GENRES, &json!({}), None)?;
-        Ok(d.genres.unwrap_or_default().into_iter().flatten().collect())
+        Ok(d.genres
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .map(|g| single_line(&g))
+            .filter(|g| !g.is_empty())
+            .collect())
     }
 
     pub(super) fn read_airing(
@@ -440,38 +488,63 @@ impl Client {
         vars.insert("after".into(), json!(i64::try_from(start).unwrap_or(0) - 1));
         vars.insert("before".into(), json!(end));
         sort_var(&mut vars, SORT_AIRING);
-        if let AiringScope::Media(ids) = &q.scope {
-            if ids.is_empty() {
-                return Ok(ResultPage::empty(q.page.page));
-            }
-            if ids.len() > MAX_AIRING_MEDIA {
-                return Err(Error::Invalid("too many works for one schedule"));
-            }
-            let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
-            vars.insert("mediaIds".into(), json!(ids));
+        let AiringScope::Media(ids) = &q.scope else {
+            return self.airing_page(token, q, vars);
+        };
+        if ids.is_empty() {
+            return Ok(ResultPage::empty(q.page.page));
         }
-        let d: PageData<WireAiring> = self.run(queries::AIRING, &Value::Object(vars), token)?;
+        // More works than one request takes: the same page of each chunk,
+        // merged by time.
+        let mut merged = ResultPage::empty(q.page.page);
+        for chunk in ids.chunks(MAX_AIRING_MEDIA) {
+            let mut vars = vars.clone();
+            let ids: Vec<u64> = chunk.iter().map(|id| id.0).collect();
+            vars.insert("mediaIds".into(), json!(ids));
+            let p = self.airing_page(token, q, vars)?;
+            merged.items.extend(p.items);
+            merged.has_next |= p.has_next;
+            merged.skipped += p.skipped;
+        }
+        merged
+            .items
+            .sort_by_key(|e| (e.airing_at, e.media_id, e.episode));
+        Ok(merged)
+    }
+
+    fn airing_page(
+        &self,
+        token: Option<&AccessToken>,
+        q: &AiringQuery,
+        vars: Map<String, Value>,
+    ) -> Result<ResultPage<AiringEpisode>, Error> {
+        let d: PageData = self.run(queries::AIRING, &Value::Object(vars), token)?;
         let Some(p) = d.page else {
             return Err(Error::Decode("no page in the response".into()));
         };
         let has_next = p.has_next();
-        let mut items = Vec::new();
-        for a in p.airing_schedules.unwrap_or_default().into_iter().flatten() {
+        let (items, skipped) = decode_items(p.airing_schedules, |v| {
+            let a: WireAiring = from_value(v)?;
             let card = a.media.map(|m| m.into_card(MediaKind::Anime)).transpose()?;
-            if q.adult == AdultContent::Exclude && card.as_ref().is_some_and(|c| c.media.is_adult) {
-                continue;
+            // The schedule cannot be filtered at the source: without a
+            // work that says it is not adult, the episode is left out.
+            if q.adult == AdultContent::Exclude
+                && !card.as_ref().is_some_and(|c| allowed(&c.media, q.adult))
+            {
+                return Ok(None);
             }
-            items.push(AiringEpisode {
+            Ok(Some(AiringEpisode {
                 media_id: RemoteId(a.media_id),
                 episode: u32_field(a.episode, "episode")?,
                 airing_at: non_negative(a.airing_at, "airing time")?,
                 card,
-            });
-        }
+            }))
+        });
         Ok(ResultPage {
             items,
             page: q.page.page,
             has_next,
+            skipped,
         })
     }
 }

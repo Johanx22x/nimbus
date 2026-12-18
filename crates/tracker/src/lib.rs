@@ -136,13 +136,16 @@ pub trait Tracker: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] when there is no such work; [`Error::Unsupported`]
-    /// when the adapter has no catalogue reads.
+    /// - [`Error::NotFound`] when there is no such work.
+    /// - [`Error::AdultHidden`] when `adult` excludes it, or the tracker
+    ///   does not say whether it is adult.
+    /// - [`Error::Unsupported`] when the adapter has no catalogue reads.
     fn media_details(
         &self,
         _token: Option<&AccessToken>,
         _kind: MediaKind,
         _id: RemoteId,
+        _adult: AdultContent,
     ) -> Result<MediaDetails, Error> {
         Err(Error::Unsupported("work details"))
     }

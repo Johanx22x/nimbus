@@ -1042,7 +1042,12 @@ mod live {
         let trending = client.browse(None, &q).expect("trending");
         assert_eq!(trending.items.len(), 5);
         assert!(trending.has_next);
-        assert!(trending.items.iter().all(|c| !c.media.is_adult));
+        assert!(
+            trending
+                .items
+                .iter()
+                .all(|c| c.media.is_adult == Some(false))
+        );
         // Images on an unlisted host would be dropped silently: some cover
         // must survive, or the allowlist is out of date.
         assert!(
@@ -1060,15 +1065,28 @@ mod live {
             assert_eq!(c.media.start_year, Some(2020), "{:?}", c.media.id);
         }
 
-        let first = &trending.items[0];
-        let d = client
-            .media_details(None, MediaKind::Anime, first.media.id)
-            .expect("details");
-        assert_eq!(d.card.media.id, first.media.id);
-        assert_eq!(d.list_entry, None);
-        if let Some(s) = &d.synopsis {
-            assert!(!s.contains("<br") && !s.contains("<i>"), "markup left: {s}");
+        // The work pages of the trending works: at least one must have a
+        // synopsis, so the markup check below is never skipped.
+        let mut checked = 0;
+        for card in &trending.items {
+            let d = client
+                .media_details(None, MediaKind::Anime, card.media.id, AdultContent::Exclude)
+                .expect("details");
+            assert_eq!(d.card.media.id, card.media.id);
+            assert_eq!(d.list_entry, None);
+            let Some(s) = &d.synopsis else { continue };
+            assert!(
+                !s.contains("<br") && !s.contains("<i>") && !s.contains("</"),
+                "markup left: {s}"
+            );
+            assert!(
+                !s.contains("&lt;") && !s.contains("&amp;"),
+                "undecoded: {s}"
+            );
+            checked += 1;
+            break;
         }
+        assert_eq!(checked, 1, "no trending work has a synopsis");
 
         let search = client
             .search_page(

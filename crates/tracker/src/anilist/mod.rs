@@ -32,6 +32,7 @@ use crate::{
     Media, MediaKind, Progress, RemoteId, Score, Title, Tracker, UserId, Viewer,
     error::clean,
     http::{self, Http},
+    text::single_line,
 };
 
 /// [`Tracker::id`] of this adapter.
@@ -325,10 +326,13 @@ impl WireMedia {
                 )));
             }
         };
+        // Titles are shown as they are: made single-line and free of
+        // invisible or reordering characters first.
+        let line = |t: Option<String>| t.map(|t| single_line(&t)).filter(|t| !t.is_empty());
         let title = self.title.map_or_else(Title::default, |t| Title {
-            romaji: t.romaji,
-            english: t.english,
-            native: t.native,
+            romaji: line(t.romaji),
+            english: line(t.english),
+            native: line(t.native),
         });
         Ok(Media {
             id: RemoteId(self.id),
@@ -339,6 +343,8 @@ impl WireMedia {
                 .unwrap_or_default()
                 .into_iter()
                 .flatten()
+                .map(|s| single_line(&s))
+                .filter(|s| !s.is_empty())
                 .collect(),
             episodes: self.episodes,
             chapters: self.chapters,
@@ -347,7 +353,7 @@ impl WireMedia {
                 .start_date
                 .and_then(|d| d.year)
                 .and_then(|y| u16::try_from(y).ok()),
-            is_adult: self.is_adult.unwrap_or(false),
+            is_adult: self.is_adult,
         })
     }
 }
@@ -633,8 +639,9 @@ impl Tracker for Client {
         token: Option<&AccessToken>,
         kind: MediaKind,
         id: RemoteId,
+        adult: crate::AdultContent,
     ) -> Result<crate::MediaDetails, Error> {
-        self.read_details(token, kind, id)
+        self.read_details(token, kind, id, adult)
     }
 
     fn search_page(

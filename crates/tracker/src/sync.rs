@@ -478,7 +478,7 @@ mod tests {
                 chapters: None,
                 volumes: None,
                 start_year: None,
-                is_adult: false,
+                is_adult: Some(false),
             },
             status,
             progress: prog(count, 0),

@@ -80,8 +80,9 @@ pub struct Media {
     pub volumes: Option<u32>,
     /// Year it started, if known.
     pub start_year: Option<u16>,
-    /// Marked as adult content by the tracker.
-    pub is_adult: bool,
+    /// Marked as adult content by the tracker: `None` when it did not
+    /// say. Anything that hides adult works treats `None` as adult.
+    pub is_adult: Option<bool>,
 }
 
 /// Where a work sits in the user's list.

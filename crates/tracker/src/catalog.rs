@@ -183,7 +183,8 @@ pub struct MediaDetails {
 
 /// Whether results may include works the tracker marks as adult.
 ///
-/// The default excludes them. Whether and how the app lets the user change
+/// The default excludes them, and with them every work whose flag is
+/// unknown. Whether and how the app lets the user change
 /// this is an open decision (`docs/spikes/s4.md`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AdultContent {
@@ -224,12 +225,15 @@ impl PageRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultPage<T> {
     /// The results, in the order asked for. May be shorter than the page
-    /// size, e.g. when adult works were left out after the fact.
+    /// size, e.g. when adult works or malformed items were left out after
+    /// the fact.
     pub items: Vec<T>,
     /// The page number these are.
     pub page: u32,
     /// Whether a next page exists.
     pub has_next: bool,
+    /// Items of this page that could not be read and were left out.
+    pub skipped: usize,
 }
 
 impl<T> ResultPage<T> {
@@ -240,6 +244,7 @@ impl<T> ResultPage<T> {
             items: Vec::new(),
             page,
             has_next: false,
+            skipped: 0,
         }
     }
 }
@@ -316,7 +321,9 @@ pub enum AiringScope {
     /// Everything that airs.
     All,
     /// Only these works, e.g. the user's list from [`Self::from_list`].
-    /// Empty means no results.
+    /// Empty means no results. An adapter that takes fewer works per
+    /// request reads the same page of each chunk and merges them by time,
+    /// so the order holds within a page, not across pages.
     Media(Vec<RemoteId>),
 }
 
@@ -345,7 +352,8 @@ pub struct AiringQuery {
     /// Whose.
     pub scope: AiringScope,
     /// Adult works in or out. The schedule cannot be filtered at the
-    /// source, so they are left out of each page after it arrives.
+    /// source, so they are left out of each page after it arrives, with
+    /// every episode whose work is missing or has no adult flag.
     pub adult: AdultContent,
     /// Which page.
     pub page: PageRequest,
@@ -442,7 +450,7 @@ mod tests {
             chapters: None,
             volumes: None,
             start_year: None,
-            is_adult: false,
+            is_adult: Some(false),
         }
     }
 
