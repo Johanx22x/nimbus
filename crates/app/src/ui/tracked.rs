@@ -33,6 +33,10 @@ use crate::services::{
 /// Most works whose sections are kept.
 const KEPT_WORKS: usize = 16;
 
+/// Seconds after a failure that could pass (offline, a read that did not
+/// finish) before showing the page again reads it again.
+const RETRY_AFTER: u64 = 30;
+
 /// A view that keeps a [`Tracked`] and draws its sections.
 pub trait TrackedHost: EventEmitter<Navigate> + Sized + 'static {
     /// Its tracker part.
@@ -52,6 +56,8 @@ pub struct Tracked {
     /// policy or account is not shown under another.
     loaded: Option<ReadTag>,
     load: Option<Task<()>>,
+    /// When the page last failed to be read.
+    failed_at: Option<u64>,
     /// The tab under the header.
     tab: Tab,
     /// Whether spoiler tags are shown.
@@ -82,6 +88,7 @@ impl Tracked {
             state: PageState::Idle,
             loaded: None,
             load: None,
+            failed_at: None,
             tab: Tab::Overview,
             spoilers: false,
             rows: details::ROWS_STEP,
@@ -157,10 +164,11 @@ impl Tracked {
         &mut self.state
     }
 
-    /// Opens `key`, reading its page unless it is already shown. Returns
-    /// whether it is another work than the one open.
+    /// Opens `key`, as the user does by going to its page: reads its page
+    /// unless it is already shown, or failed in a way reading again would
+    /// not change (until the session does), or failed only just now.
+    /// Returns whether it is another work than the one open.
     pub fn open<V: TrackedHost>(&mut self, key: RemoteKey, cx: &mut Context<V>) -> bool {
-        let loaded = matches!(self.state, PageState::Ready(_) | PageState::Loading);
         let other = self.key != Some(key);
         if other {
             self.stop_reads();
@@ -168,13 +176,38 @@ impl Tracked {
             self.spoilers = false;
             self.rows = details::ROWS_STEP;
         }
-        if other || !loaded || self.stale(cx) {
+        if other || self.stale(cx) || self.state == PageState::Idle || self.may_retry() {
             self.key = Some(key);
             self.load(cx);
         } else {
             self.ensure_sections(cx);
         }
         other
+    }
+
+    /// Follows `key` when the lists or the library changed: opens it if
+    /// it is another work, reads it again under a new session, and
+    /// otherwise never asks the tracker for a page that failed.
+    pub fn follow<V: TrackedHost>(&mut self, key: RemoteKey, cx: &mut Context<V>) {
+        if self.key != Some(key) || self.state == PageState::Idle {
+            self.open(key, cx);
+        } else if self.stale(cx) {
+            self.load(cx);
+        } else {
+            self.ensure_sections(cx);
+        }
+    }
+
+    /// Whether the page failed in a way that may pass, long enough ago
+    /// to try again.
+    fn may_retry(&self) -> bool {
+        let PageState::Failed(why) = self.state else {
+            return false;
+        };
+        matches!(why, Failure::Offline | Failure::Other)
+            && self
+                .failed_at
+                .is_none_or(|at| self.now() >= at.saturating_add(RETRY_AFTER))
     }
 
     /// Closes the work open, if any: the page has nothing of the tracker
@@ -207,6 +240,9 @@ impl Tracked {
         }
         self.visible = visible;
         if visible {
+            if self.key.is_some() && self.may_retry() {
+                self.load(cx);
+            }
             self.ensure_sections(cx);
             cx.notify();
         } else {
@@ -473,6 +509,7 @@ impl Tracked {
                     if this.key == Some(key) {
                         tracing::warn!("a work page read did not finish");
                         this.state = PageState::Failed(Failure::Other);
+                        this.failed_at = Some(this.now());
                         v.tracked_changed(cx);
                         cx.notify();
                     }
@@ -489,6 +526,7 @@ impl Tracked {
                     Ok(details) => PageState::Ready(Box::new(details)),
                     Err(e) => {
                         tracing::info!("cannot read the work's page: {e}");
+                        this.failed_at = Some(this.now());
                         PageState::Failed(Failure::of(&e))
                     }
                 };

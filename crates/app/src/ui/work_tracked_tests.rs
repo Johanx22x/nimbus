@@ -20,7 +20,8 @@ use crate::services::{
 };
 use crate::ui::work_details::tests::{self as fixtures, Host, NOW};
 
-/// The lists: the airing anime (7 watched) and the manga (10 read).
+/// The lists: the airing anime (7 watched), the manga (10 read) and
+/// an anime the tracker may mark adult.
 fn lists() -> RemoteSnapshot {
     let mut anime = entries::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 7);
     anime.media.episodes = Some(12);
@@ -28,6 +29,7 @@ fn lists() -> RemoteSnapshot {
         entries: vec![
             anime,
             entries::entry(RKind::Manga, 2, "Ember Library", ListStatus::Current, 10),
+            entries::entry(RKind::Anime, 3, "Velvet Hour", ListStatus::Paused, 2),
         ],
         ..RemoteSnapshot::default()
     }
@@ -324,4 +326,40 @@ fn a_linked_manga_on_disk_keeps_its_chapters_under_the_tabs(cx: &mut TestAppCont
         .cx
         .update(|_, cx| cx.t("remote-work-tab-chapters").to_string());
     assert_eq!(label, "Chapters");
+}
+
+#[gpui::test]
+fn a_hidden_page_is_not_asked_for_again_when_the_lists_change(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    // The work is adult, and the session leaves adult works out.
+    fake.put_work(RKind::Anime, 3, "Velvet Hour", true);
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 1200.0),
+        listed(RKind::Anime, 3),
+    );
+    assert_eq!(fake.count("details"), 1);
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.tracked.state().clone()),
+        remote_work::PageState::Failed(remote_work::Failure::Hidden)
+    );
+    // A sync pull, a progress write: the lists change, again and again.
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    for _ in 0..3 {
+        services.update(rig.cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(lists())), cx)
+        });
+        rig.draw();
+    }
+    // Opened again, shown again: nothing a new read would change.
+    rig.view.update(rig.cx, |v, cx| {
+        v.open(listed(RKind::Anime, 3), "Library".into(), cx);
+        v.set_visible(false, cx);
+        v.set_visible(true, cx);
+    });
+    rig.draw();
+    assert_eq!(fake.count("details"), 1);
 }

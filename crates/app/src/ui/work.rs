@@ -421,7 +421,7 @@ impl WorkView {
             if *changed == Changed::Library {
                 this.refresh_item(cx);
                 this.reload(cx);
-                this.sync_tracked(cx);
+                this.sync_tracked(false, cx);
             }
             // A sign-in, sign-out or another account may change what the
             // tracker's part may show: read it again under the new session.
@@ -464,16 +464,19 @@ impl WorkView {
         self.back_label = back_label;
         self.refresh_item(cx);
         self.reload(cx);
-        self.sync_tracked(cx);
+        self.sync_tracked(true, cx);
         cx.notify();
     }
 
-    /// Opens the tracker's page of the work, when it has an entry there.
-    fn sync_tracked(&mut self, cx: &mut Context<Self>) {
+    /// Opens the tracker's page of the work, when it has an entry there:
+    /// as the user does when `navigated`, else as the lists or the library
+    /// changed, which never asks again for a page that failed.
+    fn sync_tracked(&mut self, navigated: bool, cx: &mut Context<Self>) {
         match self.item.as_ref().and_then(|i| i.remote) {
-            Some(remote) => {
+            Some(remote) if navigated => {
                 self.tracked.open(remote, cx);
             }
+            Some(remote) => self.tracked.follow(remote, cx),
             None => self.tracked.close(),
         }
     }

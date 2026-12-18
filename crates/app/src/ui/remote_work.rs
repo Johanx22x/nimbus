@@ -894,9 +894,21 @@ mod tests {
             open(&view, missing, cx),
             PageState::Failed(Failure::NotFound)
         );
+        // Opened again without asking again: the tracker has no such work.
+        let reopen = |key, cx: &mut TestAppContext| {
+            view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.state().clone())
+        };
+        assert_eq!(reopen(missing, cx), PageState::Failed(Failure::NotFound));
+        assert_eq!(fake.count("details"), 1);
+        view.update(cx, |v, _| v.set_now(1_000));
         fake.fail_next(Error::Transport("offline".into()));
         assert_eq!(open(&view, key, cx), PageState::Failed(Failure::Offline));
-        // Opening the same work again tries again.
+        // Opening the same work again tries again, once a while passed.
+        assert_eq!(reopen(key, cx), PageState::Failed(Failure::Offline));
+        assert_eq!(fake.count("details"), 2);
+        view.update(cx, |v, _| v.set_now(1_031));
         assert!(matches!(open(&view, key, cx), PageState::Ready(_)));
     }
 
