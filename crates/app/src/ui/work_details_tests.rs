@@ -42,8 +42,12 @@ fn person(id: u64, name: &str) -> Person {
 }
 
 fn card(id: u64, kind: MediaKind, title: &str) -> tracker::MediaCard {
+    card_of(id, kind, title, false)
+}
+
+fn card_of(id: u64, kind: MediaKind, title: &str, adult: bool) -> tracker::MediaCard {
     let fake = CatalogFake::new();
-    fake.put_work(kind, id, title, false);
+    fake.put_work(kind, id, title, adult);
     fake.details(id).card
 }
 
@@ -224,7 +228,7 @@ impl Rig<'_> {
 }
 
 /// The page over `fake` in a window `w` × `h`, with `open` open, its
-/// reads run on `runner`.
+/// reads run on `runner`, signed in without adult works.
 fn rig_with<'a>(
     cx: &'a mut TestAppContext,
     fake: &Arc<CatalogFake>,
@@ -233,10 +237,22 @@ fn rig_with<'a>(
     h: f32,
     open: RemoteKey,
 ) -> Rig<'a> {
-    crate::ui::library::tests::init(cx);
-    let services = cx.new(|_| Services::detached());
     let shared = SharedSession::default();
     shared.set(Some(session(None)));
+    rig_in(cx, fake, shared, runner, (w, h), open)
+}
+
+/// [`rig_with`] under a session the test changes.
+fn rig_in<'a>(
+    cx: &'a mut TestAppContext,
+    fake: &Arc<CatalogFake>,
+    shared: SharedSession,
+    runner: Runner,
+    (w, h): (f32, f32),
+    open: RemoteKey,
+) -> Rig<'a> {
+    crate::ui::library::tests::init(cx);
+    let services = cx.new(|_| Services::detached());
     let c = Arc::new(Catalog::new(fake.clone(), shared, runner, Arc::new(|| {})));
     services.update(cx, |s, _| s.set_catalog(c));
     let images = cx.new(|_| ImageCache::new(1024 * 1024));
@@ -524,6 +540,104 @@ fn sections_are_read_only_while_the_page_is_shown(cx: &mut TestAppContext) {
     assert_eq!(fake.count("facts"), 0);
     rig.view.update(rig.cx, |v, cx| v.set_visible(true, cx));
     assert_eq!(jobs.lock().unwrap().len(), 3, "facts, characters and staff");
+}
+
+/// A runner that holds its jobs until the test runs them.
+fn held() -> (Arc<Mutex<Vec<Job>>>, Runner) {
+    let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+    let q = jobs.clone();
+    (jobs, Arc::new(move |job| q.lock().unwrap().push(job)))
+}
+
+/// Runs the jobs held so far, not those they start.
+fn run_held(jobs: &Mutex<Vec<Job>>, rig: &mut Rig<'_>) -> usize {
+    let queued = std::mem::take(&mut *jobs.lock().unwrap());
+    let n = queued.len();
+    for job in queued {
+        job();
+    }
+    rig.draw();
+    n
+}
+
+/// The anime with one safe and one adult recommendation.
+fn fake_with_adult() -> Arc<CatalogFake> {
+    let fake = fake();
+    let mut p = page(MediaKind::Anime);
+    p.facts.recommendations = vec![
+        card(61, MediaKind::Anime, "Harbor Bells"),
+        card_of(71, MediaKind::Anime, "Velvet Hour", true),
+    ];
+    fake.put_page(1, p);
+    fake
+}
+
+fn recommended(rig: &mut Rig<'_>) -> Option<Vec<u64>> {
+    match rig.sections().facts {
+        Load::Ready(f) => Some(f.recommendations.iter().map(|c| c.media.id.0).collect()),
+        _ => None,
+    }
+}
+
+#[gpui::test]
+fn another_session_reads_the_sections_again(cx: &mut TestAppContext) {
+    let fake = fake_with_adult();
+    let shared = SharedSession::default();
+    shared.set(Some(session(Some(true))));
+    let anime = key(MediaKind::Anime, 1);
+    let mut rig = rig_in(
+        cx,
+        &fake,
+        shared.clone(),
+        inline_runner(),
+        (1600.0, 3200.0),
+        anime,
+    );
+    assert_eq!(recommended(&mut rig), Some(vec![61, 71]));
+    // The same account, now without adult works: nothing read before
+    // is kept.
+    shared.set(Some(session(None)));
+    rig.view
+        .update(rig.cx, |v, cx| v.open(anime, "Discover".into(), cx));
+    rig.draw();
+    assert_eq!(fake.count("facts"), 2, "read again");
+    assert_eq!(fake.count("characters"), 2);
+    assert_eq!(recommended(&mut rig), Some(vec![61]));
+}
+
+#[gpui::test]
+fn a_section_read_under_another_session_is_not_shown(cx: &mut TestAppContext) {
+    let fake = fake_with_adult();
+    let shared = SharedSession::default();
+    shared.set(Some(session(None)));
+    let (jobs, runner) = held();
+    let anime = key(MediaKind::Anime, 1);
+    let mut rig = rig_in(cx, &fake, shared.clone(), runner, (1600.0, 3200.0), anime);
+    assert_eq!(run_held(&jobs, &mut rig), 1, "the page");
+    // The sections are asked for without adult works; the session lets
+    // them in before the reads run.
+    shared.set(Some(session(Some(true))));
+    assert_eq!(run_held(&jobs, &mut rig), 3);
+    assert_eq!(fake.count("facts"), 1);
+    assert_eq!(rig.sections().facts, Load::Failed(Failure::Other));
+    assert!(!rig.has("work-recommendations"));
+}
+
+#[gpui::test]
+fn hiding_the_page_mid_read_reads_again_when_shown(cx: &mut TestAppContext) {
+    let fake = fake();
+    let (jobs, runner) = held();
+    let mut rig = rig_with(cx, &fake, runner, 1600.0, 3200.0, key(MediaKind::Anime, 1));
+    assert_eq!(run_held(&jobs, &mut rig), 1, "the page");
+    assert!(rig.has("work-loading-facts"));
+    // Hidden while the three reads are under way; they finish unseen.
+    rig.view.update(rig.cx, |v, cx| v.set_visible(false, cx));
+    assert_eq!(run_held(&jobs, &mut rig), 3);
+    assert_eq!(rig.sections().facts, Load::Idle, "not left loading");
+    rig.view.update(rig.cx, |v, cx| v.set_visible(true, cx));
+    assert_eq!(run_held(&jobs, &mut rig), 3, "asked for again");
+    assert!(!rig.has("work-loading-facts") && !rig.has("work-loading-characters"));
+    assert!(rig.has("work-related") && rig.has("work-character-0") && rig.has("work-staff-0"));
 }
 
 #[gpui::test]

@@ -76,7 +76,9 @@ struct State {
 /// What the work page's reads answer for one work.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkPage {
-    /// What [`Tracker::media_facts`] answers.
+    /// What [`Tracker::media_facts`] answers; while adult works are
+    /// excluded, it leaves out the related and recommended works not
+    /// marked as safe, as the real tracker does.
     pub facts: WorkFacts,
     /// Every character, in order; [`Tracker::characters`] pages them.
     pub characters: Vec<CharacterCredit>,
@@ -404,7 +406,16 @@ impl Tracker for FakeTracker {
         if page.adult && adult == AdultContent::Exclude {
             return Err(Error::AdultHidden);
         }
-        Ok(page.facts.clone())
+        let mut facts = page.facts.clone();
+        if adult == AdultContent::Exclude {
+            facts
+                .related
+                .retain(|r| r.card.media.is_adult == Some(false));
+            facts
+                .recommendations
+                .retain(|c| c.media.is_adult == Some(false));
+        }
+        Ok(facts)
     }
 
     fn characters(
