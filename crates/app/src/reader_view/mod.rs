@@ -298,6 +298,10 @@ pub struct ReaderView {
     /// Frames rendered and pages the strip drew in the last one.
     #[cfg(test)]
     stats: (usize, usize),
+    /// For each frame that drew the mini card, whether its area had been
+    /// measured, for tests.
+    #[cfg(test)]
+    cards_drawn: Vec<bool>,
 }
 
 impl EventEmitter<ReaderEvent> for ReaderView {}
@@ -378,6 +382,8 @@ impl ReaderView {
             snap: None,
             #[cfg(test)]
             stats: (0, 0),
+            #[cfg(test)]
+            cards_drawn: Vec::new(),
         };
         this.show_controls(cx);
         this.prefetch(cx);
@@ -760,6 +766,13 @@ impl ReaderView {
     #[must_use]
     pub fn fit_menu_open(&self) -> bool {
         self.fit_menu
+    }
+
+    /// For each frame that drew the mini card, whether it was placed in a
+    /// measured area.
+    #[cfg(test)]
+    pub(crate) fn cards_drawn(&self) -> &[bool] {
+        &self.cards_drawn
     }
 
     /// Whether the mini card's buttons show without the pointer: while
