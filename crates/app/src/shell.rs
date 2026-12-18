@@ -129,12 +129,16 @@ pub fn run() -> ExitCode {
         "running instance"
     );
 
+    let Ok(writer) = writer_lock() else {
+        return ExitCode::FAILURE;
+    };
+
     let store =
         SettingsStore::default_path().map_or_else(SettingsStore::memory, SettingsStore::load);
 
     application.run(move |cx: &mut App| {
         // The handoff must outlive the window: it owns the bus name.
-        cx.set_global(InstanceGuard(primary));
+        cx.set_global(InstanceGuard(primary, writer));
         cx.set_global(Prefs::new(store));
         prefs::apply(cx);
         let font = pick_font(FONT_PREFERENCE, &cx.text_system().all_font_names());
@@ -160,7 +164,8 @@ pub fn run() -> ExitCode {
             |dir| Covers::open(&dir, tracker::DEFAULT_IMAGE_HOSTS),
         );
         cx.set_global(covers);
-        let config = services_config(Prefs::settings(cx));
+        let locked = cx.global::<InstanceGuard>().1.is_some();
+        let config = services_config(Prefs::settings(cx), locked);
         let services = cx.new(|cx| Services::start(config, cx));
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
@@ -201,16 +206,40 @@ pub fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Takes the library's writer lock: one writer at a time. The instance
+/// check normally hands a second launch over; when it could not (no bus
+/// and no runtime directory, or a broken socket), the lock still keeps a
+/// second copy from writing the database. That copy stops and says why:
+/// the check found no instance to hand the request to. `Ok(None)` when
+/// the lock cannot be taken for another reason; the app then runs
+/// without the library database rather than write it unlocked.
+fn writer_lock() -> Result<Option<storage::WriterLock>, ()> {
+    match storage::WriterLock::acquire_default() {
+        Ok(lock) => Ok(Some(lock)),
+        Err(err @ storage::Error::InUse { .. }) => {
+            tracing::error!("{err}");
+            eprintln!("{}: {err}", product::BINARY);
+            Err(())
+        }
+        Err(err) => {
+            tracing::error!("cannot take the library lock, the library is unavailable: {err}");
+            Ok(None)
+        }
+    }
+}
+
 /// The real store, tracker adapter and keyring. The tracker is the one
 /// place the app picks an adapter; without a data directory for list
 /// backups there is no tracker, so no list edit can skip its backup.
-fn services_config(settings: &Settings) -> services::Config {
-    let store = match storage::Store::open_default() {
-        Ok(store) => Some(store),
-        Err(err) => {
+fn services_config(settings: &Settings, locked: bool) -> services::Config {
+    // Only the holder of the writer lock opens the database.
+    let store = match locked.then(storage::Store::open_default) {
+        Some(Ok(store)) => Some(store),
+        Some(Err(err)) => {
             tracing::error!("the library database cannot be opened: {err}");
             None
         }
+        None => None,
     };
     let backup_dir = tracker::backup::default_dir();
     let tracker = backup_dir.as_ref().map(|_| tracker::default_client());
@@ -261,8 +290,12 @@ fn event_channel() -> (instance::EventSink, async_channel::Receiver<InstanceEven
     (sink, events_rx)
 }
 
-/// Keeps the running instance's bus name and socket for the app's lifetime.
-struct InstanceGuard(#[allow(dead_code)] instance::PrimaryInstance);
+/// Keeps the running instance's bus name and socket, and the library's
+/// writer lock, for the app's lifetime.
+struct InstanceGuard(
+    #[allow(dead_code)] instance::PrimaryInstance,
+    Option<storage::WriterLock>,
+);
 
 impl gpui::Global for InstanceGuard {}
 
