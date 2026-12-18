@@ -25,9 +25,9 @@ pub mod settings;
 pub mod work;
 
 use gpui::{
-    App, ClickEvent, Div, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
-    relative,
+    App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, relative,
 };
 use tracker::ListStatus;
 
@@ -72,10 +72,68 @@ pub fn focus_key_bindings() -> Vec<gpui::KeyBinding> {
 }
 
 /// Handles [`FocusNext`] and [`FocusPrevious`] on `root`, the window's
-/// top element, so they work whatever has focus, or nothing.
+/// top element, so they work whatever has focus, or nothing. While a modal
+/// holds focus ([`hold_focus`]), they cycle through its controls only.
+///
+/// All of the app's Tab handling is here and in [`hold_focus`] /
+/// [`focus_trap`].
 pub fn with_focus_keys<E: InteractiveElement>(root: E) -> E {
-    root.on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
-        .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+    root.on_action(|_: &FocusNext, window, cx| step_focus(true, window, cx))
+        .on_action(|_: &FocusPrevious, window, cx| step_focus(false, window, cx))
+}
+
+/// The modals open now, the latest last: each is the focus handle its
+/// container tracks with [`focus_trap`].
+#[derive(Default)]
+struct Modals(Vec<FocusHandle>);
+
+impl gpui::Global for Modals {}
+
+/// Keeps Tab inside the modal `view` while it lives: `trap` is the handle
+/// its container tracks with [`focus_trap`]. Call it when the modal is
+/// made; it lets go when the view is dropped.
+pub fn hold_focus<V: 'static>(trap: &FocusHandle, cx: &mut gpui::Context<V>) {
+    cx.default_global::<Modals>().0.push(trap.clone());
+    let id = trap.clone();
+    cx.on_release(move |_, cx| {
+        cx.default_global::<Modals>().0.retain(|h| *h != id);
+    })
+    .detach();
+}
+
+/// The container of a modal: it tracks `trap` (see [`hold_focus`]), and a
+/// press on its background does not take focus from its controls.
+#[must_use]
+pub fn focus_trap(el: Stateful<Div>, trap: &FocusHandle) -> Stateful<Div> {
+    el.track_focus(trap)
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
+}
+
+/// Moves focus to the next or previous control, within the latest modal
+/// if one is open.
+fn step_focus(forward: bool, window: &mut Window, cx: &mut App) {
+    let step = |window: &mut Window, cx: &mut App| {
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+    };
+    let Some(trap) = cx.try_global::<Modals>().and_then(|m| m.0.last().cloned()) else {
+        step(window, cx);
+        return;
+    };
+    // Walk the window's tab order until it comes back inside the modal;
+    // bounded, in case the modal has no control at all.
+    for _ in 0..512 {
+        step(window, cx);
+        if trap.contains_focused(window, cx) && !trap.is_focused(window) {
+            return;
+        }
+    }
+    window.focus(&trap, cx);
 }
 
 /// The window's top element: the background, the base text style (15 px
@@ -468,6 +526,29 @@ pub fn media_switch(
     segmented(&options, selected, cx, move |ix, cx| {
         on_pick(MediaKind::ALL[ix], cx);
     })
+}
+
+/// A window root with a control outside a modal, as the app's root around
+/// a dialog, for focus tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use gpui::{AnyView, Context, FocusHandle, IntoElement, ParentElement, Render, Window};
+
+    use super::{InteractiveElement as _, Styled as _, chip, div, with_focus_keys};
+
+    pub(crate) struct Host {
+        pub(crate) focus: FocusHandle,
+        pub(crate) modal: AnyView,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            with_focus_keys(div().track_focus(&self.focus))
+                .size_full()
+                .child(chip("outside", "Outside".into(), false, cx, |_, _, _| {}))
+                .child(self.modal.clone())
+        }
+    }
 }
 
 #[cfg(test)]

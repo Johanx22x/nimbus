@@ -171,8 +171,14 @@ impl AppRoot {
         // A control that had focus can leave the screen (a cover card that
         // opened its work); the root takes focus back, so the window's keys
         // keep working.
-        cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx))
-            .detach();
+        // Inside a modal, its own box takes it.
+        cx.on_focus_lost(window, |this, window, cx| {
+            let target = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.focus.clone());
+            window.focus(&target, cx);
+        })
+        .detach();
         let mut this = Self {
             history: History::default(),
             focus,

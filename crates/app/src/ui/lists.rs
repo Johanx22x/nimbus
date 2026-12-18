@@ -91,6 +91,8 @@ pub struct ListDialog {
     hint: Option<SharedString>,
     task: Option<Task<()>>,
     scroll: SmoothScrollHandle,
+    /// Tracked by the dialog's box: Tab stays inside it.
+    trap: gpui::FocusHandle,
 }
 
 impl EventEmitter<DialogEvent> for ListDialog {}
@@ -217,6 +219,8 @@ impl ListDialog {
             OpenListDialog::AddTo { .. } => (Step::Pick, None),
         };
         let owner = services.read(cx).remote().owner;
+        let trap = cx.focus_handle();
+        super::hold_focus(&trap, cx);
         Self {
             services,
             owner,
@@ -226,6 +230,7 @@ impl ListDialog {
             hint: None,
             task: None,
             scroll: SmoothScrollHandle::new(),
+            trap,
         }
     }
 
@@ -519,8 +524,7 @@ impl Render for ListDialog {
             ),
             _ => None,
         };
-        let dialog = div()
-            .id("list-dialog")
+        let dialog = super::focus_trap(div().id("list-dialog"), &self.trap)
             .w(px(460.0))
             .max_h(px(620.0))
             .overflow_y_scroll()
@@ -626,6 +630,46 @@ mod tests {
                 lists: vec!["Weekend reads".into()],
             }]
         );
+    }
+
+    #[gpui::test]
+    fn tab_never_leaves_the_dialog(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        cx.update(|cx| cx.bind_keys(crate::ui::focus_key_bindings()));
+        let services = cx.new(|_| Services::detached());
+        let request = OpenListDialog::AddTo {
+            kind: MediaKind::Manga,
+            media: RemoteId(10),
+            current: Vec::new(),
+            available: vec!["Weekend reads".into()],
+        };
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let modal = cx.new(|cx| ListDialog::new(services.clone(), request, window, cx));
+            crate::ui::testing::Host {
+                focus,
+                modal: modal.into(),
+            }
+        });
+        cx.run_until_parked();
+        let dialog = host.read_with(cx, |h, _| h.modal.clone().downcast::<ListDialog>().unwrap());
+        let trap = dialog.read_with(cx, |d, _| d.trap.clone());
+        for keys in [
+            "tab",
+            "tab",
+            "tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+        ] {
+            cx.simulate_keystrokes(keys);
+            assert!(
+                cx.update(|window, cx| trap.contains_focused(window, cx)),
+                "{keys} left the dialog"
+            );
+        }
     }
 
     #[gpui::test]
