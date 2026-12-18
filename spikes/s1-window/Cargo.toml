@@ -20,11 +20,8 @@ gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] 
 image = { version = "0.25", default-features = false, features = ["png"] }
 env_logger = "0.11"
 
-# Recommended by GPUI's README for Linux. The EGL one turns a driver-specific
-# panic into an error, which matters on NVIDIA. Pinned to exact commits.
-[patch.crates-io]
-calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
-khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
+# GPUI's README suggests two git patches for Linux (calloop, khronos-egl).
+# This spike runs without them: see docs/spikes/s1.md, finding 4.
 
 [profile.release]
 debug = 1

@@ -12,6 +12,10 @@
 //!   --no-text    no titles under the covers
 //!   --font NAME  set the font family explicitly
 //!   --covers N   number of covers (default 500)
+//!   --no-images  same layout with plain colour blocks instead of images
+//!
+//! Interactive option:
+//!   --smooth     animate wheel scrolling (each notch eases in over ~40 ms)
 //!   --hz N       monitor refresh rate, for the missed-vsync count (default 165)
 //!
 //! Covers are generated here (gradients), so the spike uses no third-party
@@ -46,6 +50,8 @@ struct Opts {
     font: Option<String>,
     covers: usize,
     hz: f64,
+    images: bool,
+    smooth: bool,
 }
 
 struct Grid {
@@ -55,6 +61,16 @@ struct Grid {
     started: Instant,
     first_frame: Option<Duration>,
     bench: Option<Bench>,
+    smooth: Smooth,
+}
+
+/// Wheel smoothing without intercepting events: the list still applies each
+/// notch at once; every frame we show a position that eases towards it.
+#[derive(Default)]
+struct Smooth {
+    shown: f32,
+    target: f32,
+    last: Option<Instant>,
 }
 
 struct Bench {
@@ -69,6 +85,28 @@ impl Render for Grid {
         let now = Instant::now();
         if self.first_frame.is_none() {
             self.first_frame = Some(now - self.started);
+            println!("scale factor: {}", window.scale_factor());
+        }
+
+        if self.opts.smooth && self.bench.is_none() {
+            let handle = self.scroll.0.borrow().base_handle.clone();
+            let current = handle.offset().y.as_f32();
+            let sm = &mut self.smooth;
+            // Anything other than the value we set last frame is a new scroll.
+            if (current - sm.shown).abs() > 0.01 {
+                sm.target += current - sm.shown;
+            }
+            let dt = sm.last.map_or(0.0, |l| (now - l).as_secs_f32());
+            sm.last = Some(now);
+            // Frame-rate independent exponential ease, time constant 40 ms.
+            let k = 1.0 - (-dt / 0.040).exp();
+            sm.shown += (sm.target - sm.shown) * k;
+            if (sm.target - sm.shown).abs() < 0.5 {
+                sm.shown = sm.target;
+            } else {
+                window.request_animation_frame();
+            }
+            handle.set_offset(point(px(0.0), px(sm.shown)));
         }
 
         if let Some(bench) = self.bench.as_mut() {
@@ -79,7 +117,13 @@ impl Render for Grid {
             bench.last = Some(now);
 
             let rows = self.opts.covers.div_ceil(COLUMNS) as f32;
+            // If everything fits on screen there is nothing to scroll, and the
+            // numbers would describe a still image: refuse to report them.
             let max = rows * ROW_H - window.viewport_size().height.as_f32();
+            if max <= 0.0 {
+                eprintln!("bench: the content fits on screen; use more covers");
+                cx.quit();
+            }
             bench.offset += BENCH_SPEED;
             if bench.offset > max {
                 bench.offset = 0.0;
@@ -91,6 +135,7 @@ impl Render for Grid {
                 .set_offset(point(px(0.0), px(-bench.offset)));
 
             if now - start >= Duration::from_secs(BENCH_SECS) {
+                println!("scale factor at the end: {}", window.scale_factor());
                 report(
                     self.first_frame.unwrap_or_default(),
                     &bench.intervals,
@@ -103,6 +148,7 @@ impl Render for Grid {
 
         let covers = self.covers.clone();
         let text = self.opts.text;
+        let images = self.opts.images;
         let list = uniform_list(
             "covers",
             self.opts.covers.div_ceil(COLUMNS),
@@ -123,12 +169,20 @@ impl Render for Grid {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child(
+                                        .child(if images {
                                             img(cover.clone())
                                                 .w(px(COVER_W as f32))
                                                 .h(px(COVER_H as f32))
-                                                .rounded_md(),
-                                        )
+                                                .rounded_md()
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .w(px(COVER_W as f32))
+                                                .h(px(COVER_H as f32))
+                                                .rounded_md()
+                                                .bg(rgb(0x2a_3a4f + (ix as u32 * 0x0305) % 0x40))
+                                                .into_any_element()
+                                        })
                                         .when(text, |this| {
                                             this.child(
                                                 div()
@@ -294,7 +348,10 @@ fn hsv(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,gpui_renderer_wgpu=info"),
+    )
+    .init();
     let started = Instant::now();
     let args: Vec<String> = std::env::args().collect();
     let opts = Opts {
@@ -307,6 +364,8 @@ fn main() {
             .and_then(|i| args.get(i + 1).cloned()),
         covers: arg(&args, "--covers").unwrap_or(DEFAULT_COVERS),
         hz: arg(&args, "--hz").unwrap_or(165.0),
+        images: !args.iter().any(|a| a == "--no-images"),
+        smooth: args.iter().any(|a| a == "--smooth"),
     };
     let bench = opts.bench;
 
@@ -339,6 +398,7 @@ fn main() {
                     scroll: UniformListScrollHandle::new(),
                     started,
                     first_frame: None,
+                    smooth: Smooth::default(),
                     bench: bench.then(|| Bench {
                         start: None,
                         last: None,
