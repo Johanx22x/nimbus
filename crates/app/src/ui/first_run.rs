@@ -34,6 +34,8 @@ pub struct FirstRunView {
     account: Entity<Account>,
     folders: Entity<FoldersView>,
     login: Entity<LoginView>,
+    /// The screen's scroll, when the window is too short for a step.
+    scroll: gpui::ScrollHandle,
 }
 
 impl EventEmitter<Finished> for FirstRunView {}
@@ -53,6 +55,7 @@ impl FirstRunView {
             account,
             folders,
             login,
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -260,12 +263,16 @@ impl Render for FirstRunView {
             .text_color(c.text)
             .font_family(theme.font_family.clone())
             .text_size(theme.text.body)
-            .child(
+            .child(super::scrollbar::scrollbar(
+                "first-run-scroll",
+                &self.scroll,
                 div()
                     .id("first-run-scroll")
+                    .debug_selector(|| "first-run-scroll".into())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .child(
                         div()
                             .min_h_full()
@@ -278,7 +285,7 @@ impl Render for FirstRunView {
                             .justify_center()
                             .child(step_body),
                     ),
-            )
+            ))
             .child(footer)
     }
 }

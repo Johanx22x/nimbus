@@ -241,7 +241,7 @@ impl Select {
                 })
         });
         let selector = format!("{}-menu", self.id);
-        div()
+        let menu = div()
             .id("menu")
             .debug_selector(move || selector.clone())
             .occlude()
@@ -265,7 +265,8 @@ impl Select {
                     this.close(cx);
                 }
             }))
-            .children(rows)
+            .children(rows);
+        super::scrollbar::scrollbar(format!("{}-menu", self.id), &self.scroll, menu)
     }
 }
 

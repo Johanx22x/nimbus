@@ -7,8 +7,8 @@
 #![allow(clippy::float_cmp)]
 
 use gpui::{
-    Context, Modifiers, MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _,
-    TestAppContext, VisualTestContext, point, px, size,
+    AppContext as _, Context, Modifiers, MouseButton, ParentElement as _, Render,
+    StatefulInteractiveElement as _, TestAppContext, VisualTestContext, point, px, size,
 };
 
 use super::*;
@@ -281,4 +281,124 @@ fn the_wheel_over_the_bar_still_scrolls(cx: &mut TestAppContext) {
     });
     redraw(cx);
     assert_eq!(offset(&view, cx), px(-120.0));
+}
+
+/// A view holding a menu's trigger near the window's top.
+struct MenuHost {
+    menu: gpui::AnyView,
+}
+
+impl Render for MenuHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .pt(px(20.0))
+            .child(div().w(px(240.0)).child(self.menu.clone()))
+    }
+}
+
+/// A [`Select`](crate::ui::select::Select) of `options` options, opened
+/// in a window `w` × `h`.
+fn select_open(
+    cx: &mut TestAppContext,
+    options: usize,
+    (w, h): (f32, f32),
+) -> &mut VisualTestContext {
+    use crate::ui::select::Select;
+    crate::ui::library::tests::init(cx);
+    let names = (0..options)
+        .map(|n| SharedString::from(format!("Option {n}")))
+        .collect();
+    let select = cx.new(|cx| Select::new("many", names, Some(0), "Pick".into(), cx));
+    let menu: gpui::AnyView = select.clone().into();
+    let (_, cx) = cx.add_window_view(move |_, _| MenuHost { menu });
+    cx.simulate_resize(size(px(w), px(h)));
+    redraw(cx);
+    select.update(cx, Select::open);
+    redraw(cx);
+    redraw(cx);
+    assert!(cx.debug_bounds("many-menu").is_some(), "the menu is open");
+    cx
+}
+
+#[gpui::test]
+fn a_menu_of_many_options_has_a_bar(cx: &mut TestAppContext) {
+    let cx = select_open(cx, 40, (880.0, 600.0));
+    let menu = cx.debug_bounds("many-menu").unwrap();
+    let t = cx.debug_bounds("many-menu-scrollbar").expect("a bar");
+    assert!(t.right() <= menu.right() && t.left() >= menu.right() - px(HIT_W));
+    // Its end shows the last option.
+    cx.simulate_click(point(t.center().x, t.bottom() + px(2.0)), Modifiers::none());
+    redraw(cx);
+    let last = cx.debug_bounds("many-option-39").expect("drawn");
+    assert!(
+        last.bottom() <= menu.bottom() + px(0.5),
+        "{last:?} in {menu:?}"
+    );
+    assert!(
+        cx.debug_bounds("many-menu").is_some(),
+        "the press kept it open"
+    );
+}
+
+#[gpui::test]
+fn a_menu_of_many_options_has_a_bar_on_the_widest_window(cx: &mut TestAppContext) {
+    let cx = select_open(cx, 40, (2560.0, 1440.0));
+    assert!(cx.debug_bounds("many-menu-scrollbar").is_some());
+}
+
+#[gpui::test]
+fn a_menu_that_fits_has_none(cx: &mut TestAppContext) {
+    let cx = select_open(cx, 4, (880.0, 600.0));
+    assert!(cx.debug_bounds("many-menu-scrollbar").is_none());
+}
+
+/// A [`MultiSelect`](crate::ui::multi_select::MultiSelect) of one group
+/// of `options` options, opened.
+fn multi_open(cx: &mut TestAppContext, options: usize) -> &mut VisualTestContext {
+    use crate::ui::multi_select::{Group, Labels, MultiSelect};
+    crate::ui::library::tests::init(cx);
+    let group = Group {
+        title: "Genres".into(),
+        options: (0..options)
+            .map(|n| SharedString::from(format!("Genre {n}")))
+            .collect(),
+        labels: Vec::new(),
+        chosen: std::collections::HashSet::new(),
+        excluded: std::collections::HashSet::new(),
+    };
+    let labels = Labels {
+        placeholder: "Any".into(),
+        filter: "Filter".into(),
+        clear: "Clear".into(),
+        no_match: "No match".into(),
+        excluded: "not".into(),
+        ..Labels::default()
+    };
+    let multi = cx.new(|cx| MultiSelect::new("genres", vec![group], labels, cx));
+    let menu: gpui::AnyView = multi.clone().into();
+    let (_, cx) = cx.add_window_view(move |_, _| MenuHost { menu });
+    cx.simulate_resize(size(px(880.0), px(600.0)));
+    redraw(cx);
+    let trigger = cx.debug_bounds("genres").expect("the trigger");
+    cx.simulate_click(trigger.center(), Modifiers::none());
+    redraw(cx);
+    redraw(cx);
+    assert!(multi.read_with(cx, |m, _| m.is_open()));
+    cx
+}
+
+#[gpui::test]
+fn a_long_genre_menu_has_a_bar(cx: &mut TestAppContext) {
+    let cx = multi_open(cx, 60);
+    let rows = cx.debug_bounds("genres-rows-scrollbar").expect("a bar");
+    let menu = cx.debug_bounds("genres-menu").unwrap();
+    assert!(rows.right() <= menu.right(), "{rows:?} in {menu:?}");
+}
+
+#[gpui::test]
+fn a_short_genre_menu_has_none(cx: &mut TestAppContext) {
+    let cx = multi_open(cx, 3);
+    assert!(cx.debug_bounds("genres-menu").is_some());
+    assert!(cx.debug_bounds("genres-rows-scrollbar").is_none());
 }

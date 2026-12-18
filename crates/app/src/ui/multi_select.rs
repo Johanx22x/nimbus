@@ -535,6 +535,8 @@ impl MultiSelect {
         )
         .track_scroll(&self.list)
         .h(list_h);
+        let handle = self.list.0.borrow().base_handle.clone();
+        let rows = super::scrollbar::scrollbar(format!("{id}-rows"), &handle, rows);
         div()
             .id("menu")
             .debug_selector(move || menu_selector.clone())

@@ -977,22 +977,26 @@ impl ActivityIndicator {
                     }
                 }))
                 .child(Self::header(net, net_color, &theme, cx))
-                .child(smooth_scroll(
-                    &self.scroll,
-                    div()
-                        .id("activity-body")
-                        .debug_selector(|| "activity-body".into())
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(self.scroll.handle())
-                        .flex()
-                        .flex_col()
-                        .child(Self::card_element(card, &theme, cx))
-                        .when(conflicts > 0, |d| {
-                            d.child(Self::needs_you(conflicts, &theme, cx))
-                        })
-                        .child(Self::downloads(&downloads, &theme, cx)),
+                .child(super::scrollbar::scrollbar(
+                    "activity-body",
+                    self.scroll.handle(),
+                    smooth_scroll(
+                        &self.scroll,
+                        div()
+                            .id("activity-body")
+                            .debug_selector(|| "activity-body".into())
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(self.scroll.handle())
+                            .flex()
+                            .flex_col()
+                            .child(Self::card_element(card, &theme, cx))
+                            .when(conflicts > 0, |d| {
+                                d.child(Self::needs_you(conflicts, &theme, cx))
+                            })
+                            .child(Self::downloads(&downloads, &theme, cx)),
+                    ),
                 ))
                 .when_some(covers, |d, row| d.child(Self::covers(row, &theme, cx))),
         )

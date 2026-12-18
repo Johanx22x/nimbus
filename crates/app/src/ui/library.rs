@@ -656,9 +656,10 @@ impl LibraryView {
                     } else {
                         theme.spacing.xl
                     })
-                    .child(smooth_scroll(
-                        &self.lists_scroll,
-                        self.lists_panel(stacked, cx),
+                    .child(super::scrollbar::scrollbar(
+                        "library-lists",
+                        self.lists_scroll.handle(),
+                        smooth_scroll(&self.lists_scroll, self.lists_panel(stacked, cx)),
                     ))
                     .child(
                         div()
@@ -724,7 +725,11 @@ impl LibraryView {
                                             }
                                         },
                                     ))
-                                    .child(smooth_scroll(&self.smooth, grid))
+                                    .child(super::scrollbar::scrollbar(
+                                        "library-grid",
+                                        self.smooth.handle(),
+                                        smooth_scroll(&self.smooth, grid),
+                                    ))
                                     .into_any_element()
                             }),
                     ),

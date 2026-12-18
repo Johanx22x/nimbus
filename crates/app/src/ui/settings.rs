@@ -587,7 +587,11 @@ impl SettingsView {
             .child(page_row(cb, content));
         div()
             .size_full()
-            .child(smooth_scroll(&self.scroll, scroller))
+            .child(super::scrollbar::scrollbar(
+                "settings",
+                self.scroll.handle(),
+                smooth_scroll(&self.scroll, scroller),
+            ))
             .into_any_element()
     }
 }
