@@ -24,6 +24,7 @@ use super::{
 };
 use crate::{
     i18n::Translate,
+    scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Services,
         sync::{ListEdit, ListError},
@@ -89,6 +90,7 @@ pub struct ListDialog {
     field: Option<Entity<TextField>>,
     hint: Option<SharedString>,
     task: Option<Task<()>>,
+    scroll: SmoothScrollHandle,
 }
 
 impl EventEmitter<DialogEvent> for ListDialog {}
@@ -152,6 +154,7 @@ impl ListDialog {
             field,
             hint: None,
             task: None,
+            scroll: SmoothScrollHandle::new(),
         }
     }
 
@@ -445,11 +448,12 @@ impl Render for ListDialog {
             ),
             _ => None,
         };
-        div()
+        let dialog = div()
             .id("list-dialog")
             .w(px(460.0))
             .max_h(px(620.0))
             .overflow_y_scroll()
+            .track_scroll(self.scroll.handle())
             .p(px(22.0))
             .flex()
             .flex_col()
@@ -474,7 +478,8 @@ impl Render for ListDialog {
                     .gap(theme.spacing.sm)
                     .child(cancel)
                     .children(actions),
-            )
+            );
+        smooth_scroll(&self.scroll, dialog)
     }
 }
 
@@ -557,5 +562,25 @@ mod tests {
             assert!(d.hint.is_some());
             assert!(matches!(d.step, Step::Edit));
         });
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_a_long_dialog_smoothly(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let request = OpenListDialog::AddTo {
+            kind: MediaKind::Manga,
+            media: RemoteId(10),
+            current: Vec::new(),
+            available: (1..=30).map(|n| format!("Shelf {n}")).collect(),
+        };
+        let (dialog, cx) =
+            cx.add_window_view(|window, cx| ListDialog::new(services.clone(), request, window, cx));
+        let scroll = dialog.read_with(cx, |d, _| d.scroll.clone());
+        crate::scroll::testing::assert_wheel_is_eased(
+            cx,
+            &scroll,
+            gpui::point(px(230.0), px(300.0)),
+        );
     }
 }
