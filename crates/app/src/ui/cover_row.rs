@@ -36,6 +36,8 @@ pub struct CoverRow {
     scroll: SmoothScrollHandle,
     focus: Rc<RefCell<Vec<FocusHandle>>>,
     shown: Rc<Cell<Option<usize>>>,
+    /// The arrows drawn at the last frame: back, on.
+    drawn: Rc<Cell<(bool, bool)>>,
 }
 
 impl CoverRow {
@@ -60,6 +62,35 @@ impl CoverRow {
         handles[ix].clone()
     }
 
+    /// Which arrows the row needs where it stands: back unless at its
+    /// start, on unless at its end. Read from where a scroll ends, so an
+    /// arrow goes as soon as the scroll heading to its end starts.
+    fn ends(&self) -> (bool, bool) {
+        let x = self.scroll.target().x;
+        let max = self.scroll.handle().max_offset().x;
+        (x < px(-0.5), x > -max + px(0.5))
+    }
+
+    /// Scrolls card `ix` into view with its focus ring, `ring` wide,
+    /// around it, as little as it takes; within the row's scroll.
+    fn reveal(&self, ix: usize, ring: Pixels) {
+        let h = self.scroll.handle();
+        let Some(card) = h.bounds_for_item(ix) else {
+            // Not laid out yet: the container's own scroll will do.
+            h.scroll_to_item(ix);
+            return;
+        };
+        let view = h.bounds();
+        let x = reveal_x(
+            h.offset().x,
+            (card.left(), card.right()),
+            (view.left(), view.right()),
+            ring,
+        );
+        let max = h.max_offset().x.max(px(0.0));
+        h.set_offset(point(x.clamp(-max, px(0.0)), h.offset().y));
+    }
+
     /// The scroll handle, for tests.
     #[cfg(test)]
     #[must_use]
@@ -77,6 +108,25 @@ pub fn overflows(n: usize, card: Pixels, gap: Pixels, width: Pixels) -> bool {
     n > 0.0 && card * n + gap * (n - 1.0) > width + px(0.5)
 }
 
+/// The scroll offset from `x` that brings a card at `card` (left, right,
+/// unscrolled) into the view at `view` (left, right), `ring` clear of
+/// its edges, moving as little as it takes.
+#[must_use]
+pub fn reveal_x(
+    x: Pixels,
+    (left, right): (Pixels, Pixels),
+    (view_left, view_right): (Pixels, Pixels),
+    ring: Pixels,
+) -> Pixels {
+    if left + x - ring < view_left {
+        view_left + ring - left
+    } else if right + x + ring > view_right {
+        view_right - ring - right
+    } else {
+        x
+    }
+}
+
 /// Where a click on an arrow takes the row: a page of `view` further in
 /// `dir` (-1 back, 1 on), from `x` (the scroll offset, 0 or less) and no
 /// further than `max` (the most it scrolls, 0 or more).
@@ -88,8 +138,13 @@ pub fn paged(x: Pixels, view: Pixels, max: Pixels, dir: f32) -> Pixels {
     (x - step * dir).clamp(-max.max(px(0.0)), px(0.0))
 }
 
-/// The row `id` (its strip that scrolls is `{id}-strip`), `width` wide, of `cards`, each `card` wide and holding
-/// its focus handle from `row` ([`CoverRow::handle`]), `gap` apart.
+/// The row `id` (its strip that scrolls is `{id}-strip`), `width` wide,
+/// of `cards`, each `card` wide and holding its focus handle from `row`
+/// ([`CoverRow::handle`]), `gap` apart.
+///
+/// The strip reaches a focus ring past the row on both ends and pads its
+/// content by as much, so at rest the cards line up with the row and a
+/// card scrolled to either end keeps its whole ring in view.
 pub fn cover_row(
     id: impl Into<SharedString>,
     row: &CoverRow,
@@ -102,6 +157,8 @@ pub fn cover_row(
     let n = cards.len();
     let more = overflows(n, card, gap, width);
     let ring = super::FOCUS_RING;
+    let (back, on) = if more { row.ends() } else { (false, false) };
+    row.drawn.set((back, on));
     // Room for a card lifted under the pointer and for the focus ring,
     // inside the row that clips, laid back over by negative margins.
     let lift = px(6.0);
@@ -112,10 +169,30 @@ pub fn cover_row(
                 // Focus that came to a card since the last frame, by Tab,
                 // a key or a click, brings it into view.
                 let now = row.focus.borrow().iter().position(|h| h.is_focused(window));
-                if now.is_some() && now != row.shown.get() {
-                    row.scroll.handle().scroll_to_item(now.unwrap_or(0));
+                if let Some(ix) = now
+                    && now != row.shown.get()
+                {
+                    row.reveal(ix, ring);
                 }
                 row.shown.set(now);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_0()
+    };
+    // After the strip is laid out, at the scroll it stands at now: when
+    // that wants other arrows than this frame drew (a scroll by a key, a
+    // touchpad or an arrow, a scroll easing to its end, a new width),
+    // draw again.
+    let check = {
+        let row = row.clone();
+        canvas(
+            move |_, window, _| {
+                let wanted = if more { row.ends() } else { (false, false) };
+                if wanted != row.drawn.get() {
+                    window.request_animation_frame();
+                }
             },
             |_, (), _, _| {},
         )
@@ -156,7 +233,8 @@ pub fn cover_row(
             let to = at.saturating_add_signed(step).min(n.saturating_sub(1));
             if let Some(h) = handles.get(to) {
                 window.focus(h, cx);
-                keys.scroll.handle().scroll_to_item(to);
+                keys.reveal(to, ring);
+                keys.shown.set(Some(to));
                 cx.stop_propagation();
             }
         })
@@ -170,11 +248,13 @@ pub fn cover_row(
         .w(width)
         .max_w_full()
         .child(follow)
-        .child(smooth_scroll(&row.scroll, strip));
-    if more {
-        out = out
-            .child(arrow(&id, "back", row, card, theme))
-            .child(arrow(&id, "on", row, card, theme));
+        .child(smooth_scroll(&row.scroll, strip))
+        .child(check);
+    if back {
+        out = out.child(arrow(&id, "back", row, card, theme));
+    }
+    if on {
+        out = out.child(arrow(&id, "on", row, card, theme));
     }
     out.into_any_element()
 }
@@ -245,6 +325,23 @@ mod tests {
         assert!(!overflows(4, card, gap, px(642.0)));
         assert!(overflows(4, card, gap, px(641.0)));
         assert!(!overflows(0, card, gap, px(0.0)));
+    }
+
+    #[test]
+    fn a_card_is_revealed_with_its_ring_moving_as_little_as_it_takes() {
+        let (view, ring) = ((px(0.0), px(500.0)), px(2.0));
+        // In view with its ring: stays.
+        assert_eq!(reveal_x(px(0.0), (px(2.0), px(152.0)), view, ring), px(0.0));
+        // Past the right end: its ring ends at the view's edge.
+        assert_eq!(
+            reveal_x(px(0.0), (px(400.0), px(550.0)), view, ring),
+            px(-52.0)
+        );
+        // Past the left end, scrolled: its ring starts at the view's edge.
+        assert_eq!(
+            reveal_x(px(-300.0), (px(200.0), px(350.0)), view, ring),
+            px(-198.0)
+        );
     }
 
     #[test]

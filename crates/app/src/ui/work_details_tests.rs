@@ -1168,9 +1168,18 @@ fn one_row_to_the_end(rig: &mut Rig<'_>, section: &str, row: &CoverRow) {
         last.right() > strip.right(),
         "the last card starts out of view"
     );
+    // At rest the cards line up with the row's left edge.
+    assert!(
+        (first.left() - strip.left()).abs() < px(0.01),
+        "{first:?} {strip:?}"
+    );
     assert!(
         named(rig, format!("{section}-row-on")).is_some(),
         "an arrow says there is more"
+    );
+    assert!(
+        named(rig, format!("{section}-row-back")).is_none(),
+        "nothing before the start"
     );
     let h = rig.cx.update(|_, cx| row.handle(0, cx));
     rig.cx.update(|window, cx| h.focus(window, cx));
@@ -1181,14 +1190,18 @@ fn one_row_to_the_end(rig: &mut Rig<'_>, section: &str, row: &CoverRow) {
     }
     let last_focus = rig.cx.update(|_, cx| row.handle(13, cx));
     assert!(rig.cx.update(|window, _| last_focus.is_focused(window)));
-    let strip = named(rig, format!("{section}-row")).expect("the row");
     let last = named(rig, format!("{section}-13")).expect("the last card");
-    // In view of the row's strip, which reaches a focus ring past it.
-    let slack = crate::ui::FOCUS_RING + px(0.5);
+    // In view with its whole focus ring, inside the strip that scrolls.
+    let focus_ring = crate::ui::FOCUS_RING;
+    let strip = named(rig, format!("{section}-row-strip")).expect("the strip");
     assert!(
-        last.left() >= strip.left() - slack && last.right() <= strip.right() + slack,
-        "{section}: {last:?} in view of {strip:?}"
+        last.left() - focus_ring >= strip.left() - px(0.01)
+            && last.right() + focus_ring <= strip.right() + px(0.01),
+        "{section}: {last:?} and its ring in view of {strip:?}"
     );
+    // At the end, the arrow on is gone and the one back is there.
+    assert!(named(rig, format!("{section}-row-on")).is_none());
+    assert!(named(rig, format!("{section}-row-back")).is_some());
 }
 
 #[gpui::test]
@@ -1247,9 +1260,17 @@ fn the_arrows_page_the_row_to_its_end_and_back(cx: &mut TestAppContext) {
     let row = rig
         .view
         .update(rig.cx, |v, _| v.tracked().related_row().clone());
-    for _ in 0..20 {
+    assert!(
+        !rig.has("work-related-row-back"),
+        "nothing before the start"
+    );
+    let mut clicks = 0;
+    while rig.has("work-related-row-on") {
         rig.click("work-related-row-on");
+        clicks += 1;
+        assert!(clicks < 20, "the arrow on goes at the end");
     }
+    assert!(clicks > 1, "the row takes more than one page");
     let strip = rig.bounds("work-related-row").expect("the row");
     let last = rig.bounds("work-related-13").expect("the last card");
     assert!(
@@ -1257,9 +1278,13 @@ fn the_arrows_page_the_row_to_its_end_and_back(cx: &mut TestAppContext) {
         "{last:?} in {strip:?}"
     );
     assert_eq!(row.scroll().offset().x, -row.scroll().max_offset().x);
-    for _ in 0..20 {
+    let mut clicks = 0;
+    while rig.has("work-related-row-back") {
         rig.click("work-related-row-back");
+        clicks += 1;
+        assert!(clicks < 20, "the arrow back goes at the start");
     }
+    assert!(rig.has("work-related-row-on"));
     assert_eq!(row.scroll().offset().x, px(0.0));
     let first = rig.bounds("work-related-0").expect("the first card");
     assert!(first.left() >= strip.left() - px(0.5));
