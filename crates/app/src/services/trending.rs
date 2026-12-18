@@ -772,4 +772,64 @@ mod tests {
         assert!(jobs.lock().unwrap().is_empty(), "fresh: nothing read");
         assert_eq!(catalog.requests().total(), 0);
     }
+
+    #[gpui::test]
+    fn a_stale_kept_list_is_replaced_by_the_first_page_read_again(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "One", false);
+        fake.put_work(RKind::Manga, 10, "Ten", false);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = || {
+            crate::services::catalog_cache::DiskCache::new(
+                storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+            )
+        };
+        let t0 = std::time::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let last = Catalog::new(
+            fake.clone(),
+            SharedSession::default(),
+            inline_runner(),
+            Arc::new(|| {}),
+        )
+        .keeping_in(disk())
+        .with_clock(Arc::new(move || t0));
+        let first = PageRequest::first(PER_PAGE);
+        last.browse_mixed(DiscoverList::Trending, &DiscoverFilters::default(), first)
+            .0
+            .unwrap();
+        drop(last);
+        // Work 10 left the list since.
+        fake.edit_card(10, |c| c.media.is_adult = Some(true));
+
+        let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let queue = jobs.clone();
+        let runner: Runner = Arc::new(move |job| queue.lock().unwrap().push(job));
+        let later = t0 + Duration::from_mins(20);
+        let catalog = Arc::new(
+            Catalog::new(
+                fake.clone(),
+                SharedSession::default(),
+                runner,
+                Arc::new(|| {}),
+            )
+            .keeping_in(disk())
+            .with_clock(Arc::new(move || later)),
+        );
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(Arc::clone(&catalog)));
+        let trending = cx.new(|cx| Trending::new(services.clone(), cx));
+        trending.update(cx, Trending::want);
+        let ids = |cx: &mut TestAppContext| {
+            trending.read_with(cx, |t, cx| {
+                t.cards(cx).iter().map(|c| c.media.id.0).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(ids(cx), [1, 10], "the kept list, at once");
+        assert_eq!(jobs.lock().unwrap().len(), 1, "stale: read again");
+        for job in std::mem::take(&mut *jobs.lock().unwrap()) {
+            job();
+        }
+        cx.run_until_parked();
+        assert_eq!(ids(cx), [1], "replaced, not added to");
+    }
 }

@@ -621,6 +621,50 @@ fn a_discover_text_search_is_never_kept() {
 }
 
 #[test]
+fn an_answer_to_a_refused_token_is_kept_as_anonymous() {
+    let (fake, key, dir, clock) = fixture();
+    let (c, shared) = run(&fake, dir.path(), &clock, Some(session_of(7, Some(true))));
+    fake.fail_next(Error::Unauthorized);
+    let (_, used) = c.details_tagged(key);
+    assert_eq!(used.viewer, None, "read anonymously");
+    assert!(c.peek_details(key).is_none(), "not the account's");
+    shared.set(None);
+    assert!(c.peek_details(key).is_some_and(|k| k.fresh), "anonymous");
+}
+
+#[test]
+fn an_episode_that_aired_makes_a_check_read_the_page_whatever_its_version() {
+    let (fake, key, dir, clock) = fixture();
+    fake.edit_card(1, |card| {
+        card.next_airing = Some(NextAiring {
+            episode: 3,
+            airing_at: T0 + 600,
+        });
+    });
+    let (c, _) = run(&fake, dir.path(), &clock, None);
+    c.details_tagged(key).0.unwrap();
+    clock.advance(Duration::from_mins(12));
+    // Same version on the tracker, but the episode aired.
+    let done = c.revalidate_details(&[key]);
+    assert_eq!((done.unchanged, done.refetched), (0, 1));
+    assert_eq!(c.requests().of(ReadKind::WorkPage), 2);
+}
+
+#[test]
+fn a_check_answered_for_another_session_changes_nothing() {
+    let (fake, key, dir, clock) = fixture();
+    let (c, _) = run(&fake, dir.path(), &clock, Some(session_of(7, Some(true))));
+    c.details_tagged(key).0.unwrap();
+    clock.advance(Duration::from_hours(2));
+    // The token is refused: the versions come back anonymous.
+    fake.fail_next(Error::Unauthorized);
+    let done = c.revalidate_details(&[key]);
+    assert_eq!(done.version_requests, 1);
+    assert_eq!((done.checked, done.unchanged, done.refetched), (0, 0, 0));
+    assert!(c.peek_details(key).is_some_and(|k| !k.fresh), "still stale");
+}
+
+#[test]
 fn one_check_reads_at_most_ten_changed_pages() {
     let fake = Arc::new(CatalogFake::new());
     let keys: Vec<RemoteKey> = (1..=25)
@@ -765,4 +809,22 @@ fn a_seed_dropped_unrun_lets_the_schedule_be_fetched() {
         2,
         "the request was let go: asked again"
     );
+}
+
+#[test]
+fn the_screens_are_woken_for_an_episode_twelve_hours_on_but_not_later() {
+    let (fake, _, dir, clock) = fixture();
+    let at_horizon = fake.put_work(MediaKind::Anime, 2, "Harbour Lights", false);
+    let past_it = fake.put_work(MediaKind::Anime, 3, "Paper Cranes", false);
+    fake.put_airing(2, 1, T0 + 12 * 3600);
+    fake.put_airing(3, 1, T0 + 12 * 3600 + 1);
+    let (c, asked) = schedule_run(&fake, dir.path(), &clock);
+    for _ in 0..2 {
+        c.airing_view(&ScheduleScope::Works(vec![at_horizon]), day());
+    }
+    assert_eq!(*lock(&asked), [T0 + 12 * 3600 + 60], "at the horizon");
+    for _ in 0..2 {
+        c.airing_view(&ScheduleScope::Works(vec![past_it]), day());
+    }
+    assert_eq!(lock(&asked).len(), 1, "a second past it waits");
 }

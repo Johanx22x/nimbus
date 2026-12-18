@@ -1241,6 +1241,96 @@ fn the_page_is_read_again_when_its_next_episode_airs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_lists_of_another_account_never_mark_a_kept_page(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    last_run(&fake, dir.path(), &clock);
+    let (jobs, runner) = held();
+    let c = kept_catalog(&fake, dir.path(), runner, &clock);
+    let mut theirs = lists_with_one();
+    theirs.owner = Some(tracker::UserId(4242));
+    let mut rig = rig_over(
+        cx,
+        c,
+        Some(theirs),
+        (1600.0, 3200.0),
+        key(MediaKind::Anime, 1),
+    );
+    assert!(matches!(
+        rig.view.read_with(rig.cx, |v, _| v.state().clone()),
+        PageState::Ready(_)
+    ));
+    assert!(!rig.has("remote-work-status"), "not this account's lists");
+    run_held(&jobs, &mut rig);
+    assert!(!rig.has("remote-work-status"));
+}
+
+#[gpui::test]
+fn a_stale_page_read_again_unchanged_draws_nothing_new(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    // The page as kept and as read again are the same: no entry on it.
+    fake.edit_work(1, |d| d.list_entry = None);
+    last_run(&fake, dir.path(), &clock);
+    *clock.lock().unwrap() += std::time::Duration::from_hours(8 * 24);
+    let (jobs, runner) = held();
+    let c = kept_catalog(&fake, dir.path(), runner, &clock);
+    let mut rig = rig_over(cx, c, None, (1600.0, 3200.0), key(MediaKind::Anime, 1));
+    let notified = Arc::new(Mutex::new(0usize));
+    let n = Arc::clone(&notified);
+    let view = rig.view.clone();
+    let _watch = rig
+        .cx
+        .update(|_, cx| cx.observe(&view, move |_, _| *n.lock().unwrap() += 1));
+    let calls = fake.calls().len();
+    while run_held(&jobs, &mut rig) > 0 {}
+    assert_eq!(fake.count("characters"), 2, "{:?}", fake.calls());
+    assert!(fake.calls().len() > calls, "read again");
+    assert_eq!(*notified.lock().unwrap(), 0, "the same: no redraw");
+    // The first page of credits, read again, replaces the kept one.
+    assert_eq!(
+        rig.sections().characters.items.len(),
+        usize::from(crate::ui::work_details::CREDITS_PER_PAGE)
+    );
+}
+
+#[gpui::test]
+fn a_failed_read_again_keeps_the_sections_drawn(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    last_run(&fake, dir.path(), &clock);
+    *clock.lock().unwrap() += std::time::Duration::from_hours(8 * 24);
+    let (jobs, runner) = held();
+    let c = kept_catalog(&fake, dir.path(), runner, &clock);
+    let mut rig = rig_over(
+        cx,
+        Arc::clone(&c),
+        None,
+        (1600.0, 3200.0),
+        key(MediaKind::Anime, 1),
+    );
+    assert!(rig.has("work-character-0"));
+    // Nothing on disk to fall back on, and the sections' reads fail
+    // (they go before the page's).
+    c.clear_cache().unwrap();
+    for _ in 0..3 {
+        fake.fail_next(Error::Transport("offline".into()));
+    }
+    while run_held(&jobs, &mut rig) > 0 {}
+    assert_eq!(fake.count("characters"), 2, "read again, and failed");
+    assert!(matches!(
+        rig.view.read_with(rig.cx, |v, _| v.state().clone()),
+        PageState::Ready(_)
+    ));
+    assert!(rig.has("work-character-0") && rig.has("work-staff-0"));
+    assert!(!rig.has("work-failed-characters") && !rig.has("work-failed-facts"));
+    assert_eq!(rig.sections().characters.state, Load::Ready(()));
+}
+
+#[gpui::test]
 fn a_page_that_still_names_an_aired_episode_is_read_again_a_few_times(cx: &mut TestAppContext) {
     let fake = fake();
     let dir = tempfile::tempdir().unwrap();
