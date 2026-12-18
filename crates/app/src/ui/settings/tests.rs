@@ -75,7 +75,7 @@ fn reader_defaults_are_saved(cx: &mut TestAppContext) {
     assert!(!cx.update(|_, cx| Prefs::settings(cx).reader.rtl));
     click(cx, "reader-mode-webtoon");
     click(cx, "reader-rtl");
-    click(cx, "reader-fit-width");
+    click(cx, "settings-fit-width");
     assert_eq!(
         cx.update(|_, cx| Prefs::settings(cx).reader),
         ReaderSettings {
