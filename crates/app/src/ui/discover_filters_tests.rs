@@ -575,12 +575,120 @@ fn a_large_studio_shows_its_works_while_the_rest_come_in(cx: &mut TestAppContext
         first.last().and_then(|b| b.filters.ids.as_ref()).map(Vec::len),
         Some(100)
     );
-    // The rest, then the list again with all of them.
+    let shown = ids(&view, cx);
+    assert_ne!(shown.len(), 0);
+    // The rest come in: the list keeps the cards it shows, in place, and
+    // is not read again from the top.
     for _ in 0..4 {
         run(cx);
     }
     let caption = view.read_with(cx, |v, cx| v.caption(cx).to_string());
     assert!(!caption.contains("Loading"), "{caption}");
+    assert_eq!(ids(&view, cx), shown);
+    let narrowed: Vec<usize> = f
+        .fake
+        .browses()
+        .iter()
+        .filter_map(|b| b.filters.ids.as_ref().map(Vec::len))
+        .collect();
+    assert!(narrowed.iter().all(|n| *n == 100), "{narrowed:?}");
+    // Read on to its end, it goes on with the fifty that came since.
+    for _ in 0..20 {
+        view.update(cx, DiscoverView::load_more);
+        run(cx);
+    }
     let last = f.fake.browses().pop().unwrap();
-    assert_eq!(last.filters.ids.map(|v| v.len()), Some(150));
+    assert_eq!(last.filters.ids.map(|v| v.len()), Some(50));
+    let all = ids(&view, cx);
+    assert_eq!(&all[..shown.len()], shown.as_slice(), "in place");
+    let mut unique = all.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!((all.len(), unique.len()), (150, 150));
+}
+
+#[gpui::test]
+fn a_studio_page_that_fails_offers_a_retry_in_the_caption(cx: &mut TestAppContext) {
+    let f = fixture(None, cx);
+    let pages: Vec<Vec<u64>> = (0..5).map(|p| (p * 25 + 1..=p * 25 + 25).collect()).collect();
+    for id in 1..=125 {
+        f.fake
+            .put_work(RemoteKind::Anime, id, &format!("Show {id}"), false);
+    }
+    f.fake.put_studio(StudioId(4), pages);
+    f.fake.fail_studio_page(5);
+    let (view, _, cx) = beside_sidebar(&f, 1600.0, 1000.0, cx);
+    view.update(cx, |v, cx| {
+        v.show_filtered(MediaKind::Anime, &DiscoverLink::Studio(studio()), cx);
+    });
+    settle_in(cx);
+    let caption = view.read_with(cx, |v, cx| v.caption(cx).to_string());
+    assert!(caption.contains("Not all of the studio's works"), "{caption}");
+    assert!(!caption.contains("Loading"), "{caption}");
+    assert_ne!(ids(&view, cx).len(), 0, "the cards so far stay");
+    click(cx, "discover-studio-retry");
+    settle_in(cx);
+    let caption = view.read_with(cx, |v, cx| v.caption(cx).to_string());
+    assert!(!caption.contains("Not all") && !caption.contains("Loading"), "{caption}");
+    assert!(!drawn(cx, "discover-studio-retry"));
+    assert_eq!(f.fake.studio_reads().iter().filter(|(_, p)| *p == 5).count(), 2);
+}
+
+#[gpui::test]
+fn a_rate_limited_studio_page_is_read_again_after_the_wait(cx: &mut TestAppContext) {
+    let f = fixture(None, cx);
+    anime(&f, 1..=2);
+    f.fake.put_studio(StudioId(4), vec![vec![1], vec![2]]);
+    f.fake.fail_studio_page_with(
+        2,
+        tracker::Error::RateLimited {
+            retry_in: Some(Duration::from_secs(5)),
+        },
+    );
+    let view = headless(&f, cx);
+    view.update(cx, |v, cx| {
+        v.show_filtered(MediaKind::Anime, &DiscoverLink::Studio(studio()), cx);
+    });
+    show(&view, cx);
+    settle(cx);
+    view.read_with(cx, |v, _| assert!(!v.studio_failed(), "it waits by itself"));
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    settle(cx);
+    assert_eq!(f.fake.studio_reads().iter().filter(|(_, p)| *p == 2).count(), 2);
+    assert!(view.read_with(cx, |v, _| v.lists.studio(StudioId(4)).unwrap().complete()));
+}
+
+#[gpui::test]
+fn changing_filters_does_not_restart_a_studios_collection(cx: &mut TestAppContext) {
+    use crate::services::catalog::Job;
+    let jobs: Arc<std::sync::Mutex<Vec<Job>>> = Arc::default();
+    let queue = jobs.clone();
+    let f = fixture_on(
+        None,
+        Arc::new(move |job| queue.lock().unwrap().push(job)),
+        cx,
+    );
+    anime(&f, 1..=2);
+    f.fake.put_studio(StudioId(4), vec![vec![1], vec![2]]);
+    let view = headless(&f, cx);
+    view.update(cx, |v, cx| {
+        v.show_filtered(MediaKind::Anime, &DiscoverLink::Studio(studio()), cx);
+    });
+    show(&view, cx);
+    settle(cx);
+    // The first page is being read; the filters change meanwhile.
+    for sort in [DiscoverSort::Score, DiscoverSort::Popularity] {
+        view.update(cx, |v, cx| v.set_sort(sort, cx));
+        settle(cx);
+    }
+    view.update(cx, |v, cx| v.update_filters(|f| f.formats = vec![MediaFormat::Tv], cx));
+    settle(cx);
+    let studio_jobs = |f: &Fixture| f.fake.studio_reads().len();
+    let next: Vec<Job> = std::mem::take(&mut *jobs.lock().unwrap());
+    for job in next {
+        job();
+    }
+    cx.run_until_parked();
+    assert_eq!(studio_jobs(&f), 1, "one read of the first page, not one per change");
 }

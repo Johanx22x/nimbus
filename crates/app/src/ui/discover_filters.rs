@@ -1954,6 +1954,37 @@ fn clear_all(width: Pixels, cx: &mut Context<DiscoverView>) -> AnyElement {
     focusable(el, &theme).into_any_element()
 }
 
+impl DiscoverView {
+    /// The caption's quiet Retry, while a studio's works stopped coming.
+    pub(super) fn studio_retry(cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let el = div()
+            .id("discover-studio-retry")
+            .debug_selector(|| "discover-studio-retry".into())
+            .flex_none()
+            .px(theme.spacing.xs)
+            .rounded(theme.radii.sm)
+            .text_size(theme.text.caption)
+            .font_weight(theme.weights.semibold)
+            .text_color(c.text)
+            .underline()
+            .text_decoration_color(c.border_strong)
+            .cursor_pointer()
+            .hover(move |s| s.text_color(c.accent).text_decoration_color(c.accent))
+            .on_click(cx.listener(|this, _, _, cx| this.retry_studio(cx)))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    this.retry_studio(cx);
+                    cx.stop_propagation();
+                }
+            }));
+        focusable(el, &theme)
+            .child(cx.t("discover-studio-retry"))
+            .into_any_element()
+    }
+}
+
 fn action_reset(cx: &mut Context<DiscoverView>) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;

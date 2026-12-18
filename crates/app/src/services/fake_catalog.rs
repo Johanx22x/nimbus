@@ -61,6 +61,8 @@ struct State {
     studio_pages: Vec<(tracker::StudioId, Vec<Vec<RemoteId>>)>,
     /// Every page of a studio's works asked for, in order.
     studio_reads: Vec<(tracker::StudioId, u32)>,
+    /// Pages of a studio's works that fail once, and how.
+    studio_failures: Vec<(u32, Error)>,
 }
 
 /// The fake. Share it behind an [`Arc`].
@@ -242,6 +244,16 @@ impl CatalogFake {
             .map(|p| p.into_iter().map(RemoteId).collect())
             .collect();
         lock(&self.state).studio_pages.push((studio, pages));
+    }
+
+    /// Page `page` of a studio's works fails once, unreachable.
+    pub(crate) fn fail_studio_page(&self, page: u32) {
+        self.fail_studio_page_with(page, Error::Transport("unreachable".into()));
+    }
+
+    /// Page `page` of a studio's works fails once with `e`.
+    pub(crate) fn fail_studio_page_with(&self, page: u32, e: Error) {
+        lock(&self.state).studio_failures.push((page, e));
     }
 
     /// Every page of a studio's works asked for: the studio and the page.
@@ -496,6 +508,9 @@ impl Tracker for CatalogFake {
     ) -> Result<ResultPage<RemoteId>, Error> {
         let mut s = self.call("studio", token, AdultContent::Exclude)?;
         s.studio_reads.push((studio, page.page));
+        if let Some(ix) = s.studio_failures.iter().position(|(p, _)| *p == page.page) {
+            return Err(s.studio_failures.remove(ix).1);
+        }
         let pages = s
             .studio_pages
             .iter()

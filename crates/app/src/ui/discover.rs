@@ -69,7 +69,8 @@ use crate::{
         convert,
         discover::{
             self, Discover, Failure, Feed, FeedKey, FeedState, Filters, MAX_ITEMS,
-            MAX_SEARCH_CHARS, Request, STATUSES, StudioPick, StudioRequest, seasons_at,
+            MAX_SEARCH_CHARS, Request, STATUSES, StudioPick, StudioRequest, StudioWorks,
+            seasons_at,
         },
         library::Item,
         trending::{Trending, TrendingState},
@@ -284,6 +285,8 @@ pub struct DiscoverView {
     chips_open: bool,
     /// The read of a studio's works under way.
     studio_read: Option<(StudioRequest, Task<()>)>,
+    /// Collects a studio's works again once the tracker's wait is over.
+    studio_resume: Option<Task<()>>,
     /// Where each slider's track was drawn, for a press on it.
     tracks: Rc<std::cell::RefCell<HashMap<filters::Slider, Bounds<Pixels>>>>,
 }
@@ -547,6 +550,7 @@ impl DiscoverView {
             panel_open: false,
             chips_open: false,
             studio_read: None,
+            studio_resume: None,
             tracks: Rc::default(),
         };
         this.reindex(cx);
@@ -1198,13 +1202,11 @@ impl DiscoverView {
     }
 
     /// Drops the read under way, if any: its list reads afresh when it
-    /// shows again.
+    /// shows again. A studio's works go on being collected: they depend
+    /// on the studio alone, not on the list shown.
     fn drop_read(&mut self) {
         if let Some((key, _task)) = self.read.take() {
             self.lists.abandon(&key);
-        }
-        if let Some((r, _task)) = self.studio_read.take() {
-            self.lists.abandon_studio(r.studio);
         }
     }
 
@@ -1255,6 +1257,11 @@ impl DiscoverView {
             && let Some(r) = self.lists.studio_request(studio.id)
         {
             self.run_studio(r, cx);
+        }
+        // A studio's list read to the end of its works goes on with the
+        // ones that came since.
+        if self.read.is_none() && self.feed().is_some_and(Feed::goes_on) {
+            self.load_more(cx);
         }
         if self.genres == Vocab::Unread {
             self.read_vocab(Which::Genres, cx);
@@ -1371,12 +1378,54 @@ impl DiscoverView {
                     this.studio_read = None;
                 }
                 if this.lists.finish_studio(r.studio, r.generation, answer) {
+                    this.arm_studio_resume(r.studio, cx);
                     this.ensure(cx);
                     cx.notify();
                 }
             });
         });
         self.studio_read = Some((r, task));
+    }
+
+    /// After the tracker asked to wait, collects `studio`'s works again
+    /// once the wait is over.
+    fn arm_studio_resume(&mut self, studio: tracker::StudioId, cx: &mut Context<Self>) {
+        let Some(wait) = self.lists.studio(studio).and_then(StudioWorks::resume_in) else {
+            return;
+        };
+        self.studio_resume = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.studio_resume = None;
+                if this.lists.resume_studio(studio) {
+                    this.ensure(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Collects the shown studio's works again after a failure, from the
+    /// page that failed: the caption's Retry.
+    pub fn retry_studio(&mut self, cx: &mut Context<Self>) {
+        let Some(studio) = self.filters().studio.map(|s| s.id) else {
+            return;
+        };
+        self.studio_resume = None;
+        if self.lists.resume_studio(studio) {
+            self.ensure(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the shown studio's works stopped coming on a failure that
+    /// waits for a retry.
+    pub(crate) fn studio_failed(&self) -> bool {
+        self.filters().studio.is_some_and(|s| {
+            self.lists
+                .studio(s.id)
+                .is_some_and(|w| w.failure().is_some() && w.resume_in().is_none())
+        })
     }
 
     /// Reads the genres or the tags, once; a failure reads again after a
@@ -1629,7 +1678,9 @@ impl DiscoverView {
             discover::Presence::Hide => parts.push(cx.t("discover-caption-hide-listed")),
             discover::Presence::Only => parts.push(cx.t("discover-caption-only-listed")),
         }
-        if let Some(studio) = &f.studio
+        if self.studio_failed() {
+            parts.push(cx.t("discover-caption-studio-failed"));
+        } else if let Some(studio) = &f.studio
             && self.lists.studio(studio.id).is_none_or(|w| !w.complete())
         {
             parts.push(cx.t("discover-caption-studio-loading"));
@@ -1707,6 +1758,9 @@ impl DiscoverView {
                             .text_color(theme.colors.text_muted)
                             .child(caption),
                     )
+                    .when(self.studio_failed(), |row| {
+                        row.child(Self::studio_retry(cx))
+                    })
                     .child(
                         div()
                             .flex()

@@ -33,6 +33,7 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::BuildHasher,
+    ops::Range,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -853,8 +854,15 @@ pub struct Feed {
     /// often it comes back.
     hidden: HashSet<RemoteId>,
     used: u64,
-    /// How many of the studio's works its first page was narrowed to.
-    studio_ids: Option<usize>,
+    /// For a studio's list, the studio's works (by their place in
+    /// [`StudioWorks::ids`]) the pages being read are narrowed to. The
+    /// works come in while the list is read: once these run out, the
+    /// list goes on with the ones that came since, after the cards it
+    /// shows, rather than reading again from the top.
+    studio_span: Option<Range<usize>>,
+    /// A studio's list read to the end of the works collected so far,
+    /// waiting for more of them.
+    awaiting_studio: bool,
 }
 
 impl Feed {
@@ -867,7 +875,8 @@ impl Feed {
             failure: None,
             hidden: HashSet::new(),
             used,
-            studio_ids: None,
+            studio_span: None,
+            awaiting_studio: false,
         }
     }
 
@@ -898,10 +907,23 @@ impl Feed {
         self.pending.is_some()
     }
 
-    /// Whether another page may be read.
+    /// Whether another page may be read, or more of a studio's works
+    /// are on their way.
     #[must_use]
     pub fn has_more(&self) -> bool {
-        self.next.is_some()
+        self.next.is_some() || self.awaiting_studio
+    }
+
+    /// Whether a studio's list has cards and the first page of the works
+    /// that came since to read: read it at once, as the list was read to
+    /// its end.
+    #[must_use]
+    pub fn goes_on(&self) -> bool {
+        self.studio_span.as_ref().is_some_and(|s| s.start > 0)
+            && !self.items.is_empty()
+            && self.pending.is_none()
+            && self.failure.is_none()
+            && self.next.is_some_and(|p| p.page == 1)
     }
 
     /// Why the last read failed, until the next one starts.
@@ -925,6 +947,7 @@ impl Feed {
         match (self.failure, self.pending, self.next) {
             (Some(f), None, _) => FeedState::Failed(f),
             (_, Some(_), _) | (None, None, Some(_)) => FeedState::Loading,
+            (None, None, None) if self.awaiting_studio => FeedState::Loading,
             (None, None, None) => FeedState::Empty,
         }
     }
@@ -965,6 +988,11 @@ pub const MAX_STUDIO_PAGES: u32 = 120;
 /// while the rest come in.
 pub const STUDIO_FIRST_READ: usize = 100;
 
+/// How long to wait to read on after the tracker asked to, when it did
+/// not say; and the least wait, whatever it said.
+pub const STUDIO_RESUME: Duration = Duration::from_secs(30);
+const STUDIO_RESUME_MIN: Duration = Duration::from_secs(1);
+
 /// The works of one studio, collected page by page: each once, in the
 /// tracker's order, at most [`MAX_STUDIO_WORKS`].
 #[derive(Clone, Debug)]
@@ -975,6 +1003,9 @@ pub struct StudioWorks {
     next: Option<PageRequest>,
     pending: Option<u64>,
     failure: Option<Failure>,
+    /// After a failure the tracker set a wait for: when to go on by
+    /// itself.
+    resume_in: Option<Duration>,
 }
 
 impl Default for StudioWorks {
@@ -986,6 +1017,7 @@ impl Default for StudioWorks {
             next: Some(PageRequest::first(STUDIO_PER_PAGE)),
             pending: None,
             failure: None,
+            resume_in: None,
         }
     }
 }
@@ -1007,6 +1039,14 @@ impl StudioWorks {
     #[must_use]
     pub fn failure(&self) -> Option<Failure> {
         self.failure
+    }
+
+    /// After a rate limit, how long to wait before reading on: see
+    /// [`Discover::resume_studio`]. `None` for any other failure, which
+    /// waits for a retry.
+    #[must_use]
+    pub fn resume_in(&self) -> Option<Duration> {
+        self.resume_in.filter(|_| self.failure.is_some())
     }
 
     /// Whether a list may be read from what is collected: all of it, or
@@ -1112,14 +1152,6 @@ impl Discover {
         })
     }
 
-    /// Forgets the read of `studio`'s works under way: its answer will
-    /// be dropped, and the next [`Discover::studio_request`] asks again.
-    pub fn abandon_studio(&mut self, studio: StudioId) {
-        if let Some(w) = self.studios.get_mut(&studio) {
-            w.pending = None;
-        }
-    }
-
     /// Takes a page of a studio's works. Its lists are read once enough
     /// are in ([`StudioWorks::readable`]); once all are, the lists read
     /// with fewer are dropped, so the one shown is read again with all
@@ -1143,19 +1175,66 @@ impl Discover {
             Err(e) => {
                 tracing::info!("cannot read a studio's works: {e}");
                 works.failure = Some(Failure::of(&e));
+                works.resume_in = match e {
+                    Error::RateLimited { retry_in } => {
+                        Some(retry_in.unwrap_or(STUDIO_RESUME).max(STUDIO_RESUME_MIN))
+                    }
+                    _ => None,
+                };
             }
             Ok(page) => {
                 let Some(asked) = asked else { return true };
-                if works.take(&page, asked) && works.complete() {
-                    let have = works.ids.len();
-                    self.feeds.retain(|k, f| {
-                        k.filters.studio.as_ref().is_none_or(|s| s.id != studio)
-                            || f.studio_ids.is_none_or(|n| n >= have)
-                    });
+                works.take(&page, asked);
+            }
+        }
+        self.go_on(studio);
+        true
+    }
+
+    /// Lets the collection of `studio`'s works that failed go on: the
+    /// next [`Discover::studio_request`] reads the page that failed.
+    /// Returns whether it had failed.
+    pub fn resume_studio(&mut self, studio: StudioId) -> bool {
+        let Some(w) = self.studios.get_mut(&studio) else {
+            return false;
+        };
+        w.resume_in = None;
+        let failed = w.failure.take().is_some();
+        if failed {
+            for (k, f) in &mut self.feeds {
+                if k.filters.studio.as_ref().is_some_and(|s| s.id == studio) {
+                    f.failure = None;
                 }
             }
         }
-        true
+        failed
+    }
+
+    /// Moves `studio`'s lists read to the end of its works collected so
+    /// far on to the ones that came since; marks those with none yet as
+    /// waiting for more.
+    fn go_on(&mut self, studio: StudioId) {
+        let Some(w) = self.studios.get(&studio) else {
+            return;
+        };
+        let (have, complete) = (w.ids.len(), w.complete());
+        for (k, f) in &mut self.feeds {
+            if k.filters.studio.as_ref().is_none_or(|s| s.id != studio) {
+                continue;
+            }
+            let Some(span) = f.studio_span.clone() else {
+                continue;
+            };
+            if f.next.is_some() || f.pending.is_some() {
+                f.awaiting_studio = false;
+            } else if span.end < have && f.items.len() < MAX_ITEMS {
+                f.studio_span = Some(span.end..have);
+                f.next = Some(PageRequest::first(PER_PAGE));
+                f.awaiting_studio = false;
+            } else {
+                f.awaiting_studio = !complete;
+            }
+        }
     }
 
     /// The list `filters` show on `tab`, as it would be sent now: the key
@@ -1382,13 +1461,8 @@ impl Discover {
         // A studio whose works failed reads them again first
         // ([`Discover::studio_request`]); the list follows.
         if let Some(s) = &key.filters.studio
-            && let Some(w) = self.studios.get_mut(&s.id)
-            && w.failure.is_some()
+            && self.resume_studio(s.id)
         {
-            w.failure = None;
-            if let Some(feed) = self.feeds.get_mut(key) {
-                feed.failure = None;
-            }
             return None;
         }
         let feed = self.feeds.get_mut(key)?;
@@ -1419,24 +1493,21 @@ impl Discover {
         };
         let feed = self.feeds.get(key)?;
         let page = feed.next?;
-        // Every page of a list goes with the works its first went with,
-        // so the pages follow on while more of the studio's come in.
-        let works = works.map(|ids| match feed.studio_ids {
-            Some(n) if page.page > 1 => &ids[..n.min(ids.len())],
-            _ => ids,
-        });
+        // Every page goes with the works its span stands for, so the
+        // pages follow on while more of the studio's come in.
+        let span = works.map(|ids| feed.studio_span.clone().unwrap_or(0..ids.len()));
+        let narrowed = works
+            .zip(span.clone())
+            .map(|(ids, span)| &ids[span.start.min(ids.len())..span.end.min(ids.len())]);
         let query = self
             .seasons
-            .map(|s| query_with(key, s, &self.vocabulary, adult, works));
-        let studio_ids = works.map(<[RemoteId]>::len);
+            .map(|s| query_with(key, s, &self.vocabulary, adult, narrowed));
         let feed = self.feeds.get_mut(key)?;
         let Some((list, filters)) = query else {
             feed.failure = Some(Failure::Other);
             return None;
         };
-        if page.page == 1 {
-            feed.studio_ids = studio_ids;
-        }
+        feed.studio_span = span;
         self.generation += 1;
         feed.pending = Some(self.generation);
         Some(Request {
@@ -1488,6 +1559,10 @@ impl Discover {
                     .filter(|_| feed.items.len() < MAX_ITEMS)
                     .map(PageRequest::next);
             }
+        }
+        if let Some(s) = &key.filters.studio {
+            let id = s.id;
+            self.go_on(id);
         }
         true
     }
@@ -2579,15 +2654,83 @@ mod tests {
         assert!(d.finish(&k, first.generation, ok(page(1..21, 1, true))));
         let second = d.more(&k).expect("the next page");
         assert_eq!(second.filters.ids.as_ref().map(Vec::len), Some(120));
-        // Once all are in, the list read with fewer goes, and is read
-        // again with all of them.
+        // Read to the end of those, it goes on after its cards with the
+        // works that came since, not from the top.
+        assert!(d.finish(&k, second.generation, ok(page(21..41, 2, false))));
+        assert!(d.feed(&k).unwrap().goes_on());
+        let rest = d.more(&k).expect("the works that came since");
+        assert_eq!(rest.page.page, 1);
+        assert_eq!(
+            rest.filters.ids,
+            Some((121..=130).map(RemoteId).collect::<Vec<_>>())
+        );
+        assert!(d.finish(&k, rest.generation, ok(page(41..44, 1, false))));
+        // Read to the end of all collected, it waits for more.
+        let feed = d.feed(&k).unwrap();
+        assert!(feed.has_more() && !feed.goes_on());
+        assert_eq!(feed.state(), FeedState::Ready);
+        // The last of them: kept, and read on with.
         let r = d.studio_request(studio).unwrap();
         assert!(d.finish_studio(studio, r.generation, Ok(ids_page(131..=131, 5, false))));
         assert!(d.studio(studio).unwrap().complete());
         assert!(d.studio_request(studio).is_none(), "nothing left to read");
-        let again = d.open(&k).expect("read afresh");
-        assert_eq!(again.page.page, 1);
-        assert_eq!(again.filters.ids.map(|v| v.len()), Some(131));
+        assert!(d.open(&k).is_none(), "nothing read from the top");
+        let feed = d.feed(&k).unwrap();
+        assert_eq!(feed.items().len(), 43);
+        assert!(feed.goes_on());
+        let last = d.more(&k).expect("the last");
+        assert_eq!(last.filters.ids, Some(vec![RemoteId(131)]));
+        assert!(d.finish(&k, last.generation, ok(page(44..45, 1, false))));
+        let feed = d.feed(&k).unwrap();
+        let shown: Vec<u64> = feed.items().iter().map(|c| c.media.id.0).collect();
+        assert_eq!(
+            shown,
+            (1..45).collect::<Vec<_>>(),
+            "in order, after the first"
+        );
+        assert!(!feed.has_more());
+    }
+
+    #[test]
+    fn a_failure_after_the_list_started_stops_it_until_a_retry_or_the_wait() {
+        let mut d = discover();
+        let studio = StudioId(4);
+        let k = studio_key();
+        let r = d.studio_request(studio).unwrap();
+        assert!(d.finish_studio(studio, r.generation, Ok(ids_page(1..=100, 1, true))));
+        let first = d.open(&k).unwrap();
+        assert!(d.finish(&k, first.generation, ok(page(1..21, 1, false))));
+        // The next page of works fails: the list keeps its cards.
+        let r = d.studio_request(studio).unwrap();
+        assert!(d.finish_studio(studio, r.generation, Err(Error::Transport("down".into()))));
+        let w = d.studio(studio).unwrap();
+        assert!(w.failure().is_some() && w.resume_in().is_none());
+        assert!(d.studio_request(studio).is_none(), "not until a retry");
+        assert_eq!(d.feed(&k).unwrap().items().len(), 20);
+        assert!(d.resume_studio(studio));
+        assert!(!d.resume_studio(studio), "once");
+        let r = d.studio_request(studio).expect("the page that failed");
+        assert_eq!(r.page.page, 2);
+        // A rate limit says how long to wait; nothing shorter than a second.
+        assert!(d.finish_studio(
+            studio,
+            r.generation,
+            Err(Error::RateLimited {
+                retry_in: Some(Duration::from_secs(7))
+            })
+        ));
+        assert_eq!(
+            d.studio(studio).unwrap().resume_in(),
+            Some(Duration::from_secs(7))
+        );
+        assert!(d.resume_studio(studio));
+        let r = d.studio_request(studio).unwrap();
+        assert!(d.finish_studio(
+            studio,
+            r.generation,
+            Err(Error::RateLimited { retry_in: None })
+        ));
+        assert_eq!(d.studio(studio).unwrap().resume_in(), Some(STUDIO_RESUME));
     }
 
     #[test]
