@@ -47,10 +47,13 @@ last sync saw on the tracker:
 | Only one side changed the field | That side's value, no question |
 | Both changed it to the same value | Nothing to decide |
 | Progress: both went up | The higher, by itself |
-| Progress: one went down (a reset, a rewatch) | **Ask** |
+| Progress: the tracker went down (a reset, a rewatch) below what this device read | **Ask**, even with nothing queued here |
+| Progress: this device read on while the tracker stays below what this device had read (a reset the user kept) | **Ask** |
 | Status that only follows the progress: reaching the last episode or chapter makes Completed; the first progress on a planned work makes Watching or Reading | By itself |
 | Status changed to different values on both sides | **Ask** |
 | Score different on both sides | **Ask** |
+| The tracker removed the entry and this device changed it since | **Ask**: "Removed on the tracker" against this device's values |
+| The tracker removed the entry and this device did not change it | It stays removed |
 
 For the status row: reaching the end is a fact, so Completed wins over a
 status the other side chose when the merged progress reached the known
@@ -58,10 +61,16 @@ length. "Started" is only the default for a first episode, so it gives
 way to a status the other side chose. Without a known length, Completed
 is a choice like any other.
 
-**The base.** A work waiting for an answer keeps the base its conflict
-was found against. Otherwise the base is the work's entry in the lists
-the last pass kept (below), and before any were kept, the status and
-progress its link mirrors. With none of them (a work linked just now,
+**The base** has two sides. The tracker's is the value the last sync
+saw there. This device's is its own progress then, kept on the link
+(`device_progress`) and set at the end of every pass for each work with
+nothing left queued. This device's reading never goes down, so it
+changed only when it read further than its side of the base: reading a
+chapter again after a reset is not a change. A work waiting for an
+answer keeps the base its conflict was found against. Otherwise the
+tracker's side is the work's entry in the lists the last pass kept
+(below), and before any were kept, the status and progress its link
+mirrors. With none of them (a work linked just now,
 the state of an account that signed out) nobody can tell who changed
 what, and the old rule applies.
 
@@ -85,7 +94,16 @@ synced.
 Settling one is one transaction: the link takes the tracker's values as
 its base; *Keep this device* queues this device's values through the
 normal outbox, which the next pass sends; *Keep the tracker* drops the
-work's held rows.
+work's held rows and takes this device's progress as its side of the
+base. For a removed entry, *Keep the tracker* also unlinks the work, and
+*Keep this device* clears its base so the next pass adds it back.
+
+The planner reads every entry fresh before writing it, and a push that
+sends nothing keeps that fresh entry as the next base. The tracker has
+no conditional write, though: a change made there between the fresh
+read and the write is overwritten. The fresh read narrows that window to
+one request; it does not close it. A write whose answer is lost is read
+once more, so it is not taken for a change made on the tracker.
 
 **One account.** Conflicts are read, replaced and settled only for the
 account that owns the sync state now, and shown only while it is
@@ -126,7 +144,15 @@ and image addresses are checked again against the adapter's hosts.
   no pass can reach yet.
 - A start shows the lists of the last pass immediately; they can be as
   old as that pass.
-- Database version 5 adds two tables.
+- Database version 5 adds two tables, and this device's side of the
+  base to the links. The folder is private to the user (0700) and the
+  database files 0600, tightened on every open. The lists kept leave
+  out each entry's notes and other details: no screen needs them on
+  the first frame.
+- After the user keeps a tracker's reset, reading on past where this
+  device was asks again, chapter by chapter, until the tracker catches
+  up: the device counts the highest chapter read and has no rewatch of
+  its own to send.
 
 ## What would reopen it
 
