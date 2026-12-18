@@ -5,19 +5,24 @@
 //! the options that opens under it, as the prototype's filter selects and
 //! `.menu`.
 //!
-//! The menu floats over the screen and snaps inside the window. It works
+//! The menu floats over the screen, under the trigger or above it when
+//! there is no room below, and closes when the trigger moves, as when the
+//! screen under it scrolls. It works
 //! from the keyboard: Enter, Space or the arrows open it; the arrows,
 //! Home and End move through it; Enter or Space picks; Escape closes it
 //! without a change, as does a click outside it.
 
 use gpui::{
-    Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    Anchor, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div,
-    prelude::FluentBuilder as _, px, relative,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, anchored, canvas,
+    deferred, div, point, prelude::FluentBuilder as _, px, relative,
 };
 
 use crate::theme::Theme;
+
+/// The tallest the menu gets before it scrolls.
+const MENU_MAX: Pixels = px(320.0);
 
 /// What a select reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +42,8 @@ pub struct Select {
     highlighted: usize,
     trigger: Bounds<Pixels>,
     focus: FocusHandle,
+    /// The menu's scroll, to keep the highlighted option in view.
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<SelectEvent> for Select {}
@@ -68,6 +75,7 @@ impl Select {
             highlighted: selected.unwrap_or(0),
             trigger: Bounds::default(),
             focus: cx.focus_handle().tab_stop(true),
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -104,6 +112,7 @@ impl Select {
         }
         self.open = true;
         self.highlighted = self.selected.unwrap_or(0);
+        self.scroll.scroll_to_item(self.highlighted);
         cx.notify();
     }
 
@@ -137,10 +146,10 @@ impl Select {
             (false, "enter" | "space" | "down" | "up") => self.open(cx),
             (true, "escape") => self.close(cx),
             (true, "enter" | "space") => self.pick(self.highlighted, cx),
-            (true, "down") => self.highlight(self.highlighted.saturating_add(1).min(last), cx),
-            (true, "up") => self.highlight(self.highlighted.saturating_sub(1), cx),
-            (true, "home") => self.highlight(0, cx),
-            (true, "end") => self.highlight(last, cx),
+            (true, "down") => self.step_to(self.highlighted.saturating_add(1).min(last), cx),
+            (true, "up") => self.step_to(self.highlighted.saturating_sub(1), cx),
+            (true, "home") => self.step_to(0, cx),
+            (true, "end") => self.step_to(last, cx),
             // Tab leaves the select; the menu goes with it.
             (true, "tab") => {
                 self.close(cx);
@@ -153,6 +162,27 @@ impl Select {
 
     fn highlight(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.highlighted = ix;
+        cx.notify();
+    }
+
+    /// Highlights `ix` from the keyboard, scrolling it into view.
+    fn step_to(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.scroll.scroll_to_item(ix);
+        self.highlight(ix, cx);
+    }
+
+    /// Notes the trigger drawn at `bounds`. An open menu closes when the
+    /// trigger moves, as the screen under it scrolls: left in place it
+    /// would float over whatever came there instead.
+    fn place(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        if self.trigger == bounds {
+            return;
+        }
+        let placed = self.trigger != Bounds::default();
+        self.trigger = bounds;
+        if self.open && placed {
+            self.open = false;
+        }
         cx.notify();
     }
 
@@ -198,10 +228,10 @@ impl Select {
             .id("menu")
             .debug_selector(move || selector.clone())
             .occlude()
-            .mt(theme.spacing.xs)
             .min_w(self.trigger.size.width.max(px(160.0)))
-            .max_h(px(320.0))
+            .max_h(MENU_MAX)
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p(px(6.0))
             .flex()
             .flex_col()
@@ -283,12 +313,7 @@ impl Render for Select {
                         canvas(
                             move |bounds, _, cx| {
                                 cx.defer(move |cx| {
-                                    view.update(cx, |this, cx| {
-                                        if this.trigger != bounds {
-                                            this.trigger = bounds;
-                                            cx.notify();
-                                        }
-                                    });
+                                    view.update(cx, |this, cx| this.place(bounds, cx));
                                 });
                             },
                             |_, (), _, _| {},
@@ -300,10 +325,11 @@ impl Render for Select {
             .when(open, |d| {
                 d.child(
                     deferred(
-                        // Under the trigger, where it was last drawn.
+                        // Under the trigger, where it was last drawn, or
+                        // above it when the window has no room below.
                         anchored()
-                            .position(self.trigger.bottom_left())
-                            .snap_to_window_with_margin(px(8.0))
+                            .attach(self.trigger, Anchor::BottomLeft)
+                            .offset(point(px(0.0), theme.spacing.xs))
                             .child(self.menu(cx)),
                     )
                     .with_priority(1),
@@ -314,7 +340,9 @@ impl Render for Select {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, size};
+    use gpui::{
+        AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point, size,
+    };
 
     use super::*;
 
@@ -411,5 +439,90 @@ mod tests {
             select.read_with(cx, |s, _| (s.selected(), s.is_open())),
             (Some(2), false)
         );
+    }
+
+    /// A select `top` down a window.
+    struct Host {
+        select: Entity<Select>,
+        top: Pixels,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .pt(self.top)
+                .child(div().w(px(240.0)).child(self.select.clone()))
+        }
+    }
+
+    fn hosted(
+        options: usize,
+        top: f32,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Host>, Entity<Select>, &mut VisualTestContext) {
+        crate::ui::library::tests::init(cx);
+        let options = (0..options)
+            .map(|n| SharedString::from(format!("Option {n}")))
+            .collect();
+        let (host, cx) = cx.add_window_view(move |_, cx| Host {
+            select: cx.new(|cx| Select::new("many", options, Some(0), "Pick".into(), cx)),
+            top: px(top),
+        });
+        cx.simulate_resize(size(px(600.0), px(500.0)));
+        cx.run_until_parked();
+        let select = host.read_with(cx, |h, _| h.select.clone());
+        cx.update(|window, cx| window.focus(&select.read(cx).focus_handle(cx), cx));
+        (host, select, cx)
+    }
+
+    #[gpui::test]
+    fn the_highlighted_option_stays_in_view(cx: &mut TestAppContext) {
+        let (_, _, cx) = hosted(30, 20.0, cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let menu = cx.debug_bounds("many-menu").expect("the menu is drawn");
+        let shown = |cx: &mut VisualTestContext, s: &'static str| {
+            cx.debug_bounds(s)
+                .is_some_and(|b| b.top() >= menu.top() && b.bottom() <= menu.bottom() + px(0.5))
+        };
+        assert!(
+            !shown(cx, "many-option-29"),
+            "the last option starts below the fold"
+        );
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert!(shown(cx, "many-option-29"), "end scrolls to it");
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        assert!(shown(cx, "many-option-0"));
+    }
+
+    #[gpui::test]
+    fn the_menu_opens_upward_with_no_room_below(cx: &mut TestAppContext) {
+        let (_, _, cx) = hosted(6, 420.0, cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("many").expect("the trigger is drawn");
+        let menu = cx.debug_bounds("many-menu").expect("the menu is drawn");
+        assert!(menu.bottom() <= trigger.top(), "{menu:?} above {trigger:?}");
+    }
+
+    #[gpui::test]
+    fn the_menu_closes_when_its_trigger_moves(cx: &mut TestAppContext) {
+        let (host, select, cx) = hosted(6, 20.0, cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(select.read_with(cx, |s, _| s.is_open()));
+        // A redraw in place keeps it open.
+        host.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(select.read_with(cx, |s, _| s.is_open()));
+        host.update(cx, |h, cx| {
+            h.top = px(120.0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!select.read_with(cx, |s, _| s.is_open()));
     }
 }
