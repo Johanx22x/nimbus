@@ -155,7 +155,7 @@ fn every_screen_with_titles_redraws_when_the_language_changes(cx: &mut TestAppCo
                 cx.new(|cx| DiscoverView::new(s.clone(), i.clone(), cx)),
                 cx.new(|cx| WorkView::new(s.clone(), i.clone(), cx)),
                 cx.new(|cx| RemoteWorkView::new(s.clone(), i.clone(), cx)),
-                cx.new(|cx| Palette::new(&s, window, cx)),
+                cx.new(|cx| Palette::new(&s, i.clone(), window, cx)),
             )
         });
     // Hidden screens catch up when shown; these two are on screen.
@@ -337,7 +337,8 @@ fn palette_hits_on_screen_are_titled_again(cx: &mut TestAppContext) {
     let shared = SharedSession::default();
     let services = services(&shared, cx);
     let s = services.clone();
-    let (palette, cx) = cx.add_window_view(|window, cx| Palette::new(&s, window, cx));
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let (palette, cx) = cx.add_window_view(|window, cx| Palette::new(&s, images, window, cx));
     cx.run_until_parked();
     cx.simulate_input("lantern");
     cx.run_until_parked();
