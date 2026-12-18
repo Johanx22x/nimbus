@@ -52,9 +52,10 @@ Two things on the device are not the same kind of data:
 ## Decision
 
 The per-tracker state records its owner (`tracker_state.owner`), and
-every outbox row records the account it was queued for. When a session
+every outbox row records the account it was queued for. At sign-in,
+before the reply and before any pass, and again whenever a session
 opens, before anything is read or sent, the engine claims the state for
-the session's account in one transaction:
+the account in one transaction:
 
 | The state's owner | What happens |
 |---|---|
@@ -78,6 +79,13 @@ Then:
   count; finishing it again does. So the second account's list gets
   progress only for works on its list and for what it reads after
   signing in.
+- **Reading belongs to whoever is signed in when it happens**, never only
+  to the owner on record. While an account is signed in, its reading is
+  queued for it, and only once the state is claimed for it: if the claim
+  failed, nothing is queued until a pass claims it. While nobody is
+  signed in, reading belongs to the first account on the device (the
+  adopter rule), and only the chapter finished counts, unless the owner
+  on record is that first account.
 - **An update is tagged with the account it was worked out for.** If
   another account takes over between working it out and writing it, it
   is held for the first one. An update worked out before any account

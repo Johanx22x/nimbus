@@ -111,7 +111,7 @@ pub struct Account {
     problem: Option<Problem>,
     pending: Option<PendingLogin>,
     /// A pasted code waiting for the user's confirmation.
-    held: Option<AccessToken>,
+    held: Option<(AccessToken, tracker::Viewer)>,
     timeout: Option<Task<()>>,
     task: Option<Task<()>>,
 }
@@ -295,16 +295,17 @@ impl Account {
         };
         let asked = cx
             .background_executor()
-            .spawn(async move { tracker.viewer(&token).map(|v| (v.name, token)) });
+            .spawn(async move { tracker.viewer(&token).map(|v| (v, token)) });
         self.task = Some(cx.spawn(async move |this, cx| {
             let answer = asked.await;
             let _ = this.update(cx, |this, cx| match answer {
-                Ok((name, token)) if confirm => {
-                    this.held = Some(token);
+                Ok((viewer, token)) if confirm => {
+                    let name = viewer.name.clone();
+                    this.held = Some((token, viewer));
                     this.arm_timeout(cx);
                     this.set(Phase::Confirm { name }, None, cx);
                 }
-                Ok((name, token)) => this.save(token, name, cx),
+                Ok((viewer, token)) => this.save(token, viewer, cx),
                 Err(e) => {
                     let problem = if e.needs_login() {
                         Problem::Refused
@@ -322,17 +323,17 @@ impl Account {
 
     /// Signs in with the pasted code after its account was shown.
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
-        let (Phase::Confirm { name }, Some(token)) = (&self.phase, self.held.take()) else {
+        let (Phase::Confirm { .. }, Some((token, viewer))) = (&self.phase, self.held.take()) else {
             return;
         };
-        let name = name.clone();
         self.timeout = None;
-        self.save(token, name, cx);
+        self.save(token, viewer, cx);
     }
 
-    fn save(&mut self, token: AccessToken, name: String, cx: &mut Context<Self>) {
+    fn save(&mut self, token: AccessToken, viewer: tracker::Viewer, cx: &mut Context<Self>) {
         let services = self.services.clone();
-        let Some(reply) = services.read(cx).sign_in(token) else {
+        let name = viewer.name.clone();
+        let Some(reply) = services.read(cx).sign_in(token, viewer) else {
             return self.set(Phase::Idle, Some(Problem::Unavailable), cx);
         };
         self.task = Some(cx.spawn(async move |this, cx| {

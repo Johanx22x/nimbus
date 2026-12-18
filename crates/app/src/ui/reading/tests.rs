@@ -856,7 +856,8 @@ fn opening_a_chapter_the_last_account_finished_reads_nothing_for_the_next(cx: &m
         tracker::ListStatus::Planning,
         0,
     ));
-    let _in = services.read_with(app.cx, |s, _| s.sign_in(fixtures::token()));
+    let viewer = tracker::Tracker::viewer(app.fake.as_ref(), &fixtures::token()).unwrap();
+    let _in = services.read_with(app.cx, |s, _| s.sign_in(fixtures::token(), viewer));
     app.pump();
     app.worker.pass();
     app.draw();

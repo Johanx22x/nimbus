@@ -102,11 +102,12 @@ fn lock(
 fn write_progress(
     store: &Store,
     key: Option<&TrackerKey>,
+    signed: &session::SignedInAccount,
     chapter: ChapterId,
     progress: ChapterProgress,
 ) -> bool {
     let written = match key {
-        Some(key) => sync::record_progress(store, key, chapter, progress),
+        Some(key) => sync::record_progress(store, key, signed, chapter, progress),
         None => store
             .record_reading_progress(chapter, progress, None)
             .map(|_| false),
@@ -128,6 +129,8 @@ pub struct Services {
     store: Option<Store>,
     tracker: Option<Arc<dyn Tracker>>,
     tracker_key: Option<TrackerKey>,
+    /// Who is signed in, as the sync worker says, for progress writes.
+    signed: session::SignedInAccount,
     sync: Option<mpsc::Sender<Command>>,
     events: Option<async_channel::Sender<Event>>,
     /// Whether scans run on their own thread; screen tests run them inline.
@@ -157,6 +160,7 @@ impl Services {
             store: None,
             tracker: None,
             tracker_key: None,
+            signed: session::SignedInAccount::default(),
             sync: None,
             events: None,
             threaded: true,
@@ -260,6 +264,7 @@ impl Services {
         this.tracker = Some(tracker.clone());
         let mut engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
         engine.share_session(shared);
+        this.signed = engine.signed_in_account();
         let (tx, commands) = mpsc::channel();
         this.sync = Some(tx);
         (this, Some((engine, commands, events)))
@@ -416,12 +421,13 @@ impl Services {
         let id = self.next_write.fetch_add(1, Ordering::Relaxed);
         lock(&self.in_flight).insert(id, (chapter, progress));
         let key = self.tracker_key.clone();
+        let signed = self.signed.clone();
         let in_flight = Arc::clone(&self.in_flight);
         let sync = self.sync.clone();
         let events = self.events.clone();
         cx.background_executor()
             .spawn(async move {
-                let queued = write_progress(&store, key.as_ref(), chapter, progress);
+                let queued = write_progress(&store, key.as_ref(), &signed, chapter, progress);
                 lock(&in_flight).remove(&id);
                 let told = sync
                     .as_ref()
@@ -454,17 +460,28 @@ impl Services {
     /// pass sends what was queued.
     pub fn save_progress_now(&self, chapter: ChapterId, progress: ChapterProgress) {
         if let Some(store) = &self.store {
-            write_progress(store, self.tracker_key.as_ref(), chapter, progress);
+            write_progress(
+                store,
+                self.tracker_key.as_ref(),
+                &self.signed,
+                chapter,
+                progress,
+            );
         }
     }
 
-    /// Keeps a new, already checked token in the secret store. The reply
+    /// Keeps a new token, already checked to belong to `viewer`, in the
+    /// secret store; the sync state is `viewer`'s from then on. The reply
     /// says where it went. `None` without a tracker or a library database.
     /// Call [`Services::sync_now`] after it.
     #[must_use]
-    pub fn sign_in(&self, token: AccessToken) -> Option<Receiver<sync::SignedIn>> {
+    pub fn sign_in(
+        &self,
+        token: AccessToken,
+        viewer: tracker::Viewer,
+    ) -> Option<Receiver<sync::SignedIn>> {
         let (tx, rx) = async_channel::bounded(1);
-        self.send(Command::SignIn(token, tx)).then_some(rx)
+        self.send(Command::SignIn(token, viewer, tx)).then_some(rx)
     }
 
     /// Removes the token from the secret store and ends the session.
