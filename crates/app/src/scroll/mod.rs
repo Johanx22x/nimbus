@@ -11,9 +11,13 @@
 //! smooth_scroll(&scroll, div().id("list").overflow_y_scroll().track_scroll(scroll.handle()))
 //! ```
 //!
-//! The wrapper intercepts wheel events in the capture phase, before the
-//! container sees them, and drives the container's [`ScrollHandle`] frame
-//! by frame. Touchpad and touch input pass through untouched, and so do
+//! The container applies a notch at once, as GPUI does; the wrapper then
+//! puts the offset back and eases towards it, driving the container's
+//! [`ScrollHandle`] frame by frame. With nested wrappers, the innermost one
+//! that can still move in that direction takes the notch, and the outer
+//! ones undo their containers' moves. (A plain container nested inside a
+//! wrapper still moves together with it, as in GPUI itself.)
+//! Touchpad and touch input pass through untouched, and so do
 //! wheel notches when the system asks for reduced motion.
 
 pub mod easing;
@@ -97,6 +101,12 @@ impl ScrollClock {
 
 impl Global for ScrollClock {}
 
+/// Whether a wrapper has taken the wheel event being dispatched. Reset in
+/// the capture phase, set by the innermost wrapper that can move.
+struct WheelClaim(bool);
+
+impl Global for WheelClaim {}
+
 /// A [`ScrollHandle`] plus the easing state that drives it. Clone it into
 /// the view that owns the scroll container; clones share their state.
 #[derive(Clone, Default)]
@@ -108,6 +118,9 @@ pub struct SmoothScrollHandle {
 #[derive(Default)]
 struct EaseState {
     axes: Option<[AxisEase; 2]>,
+    /// The offset when the current wheel event reached this wrapper, before
+    /// its container applied it.
+    before: Option<Point<Pixels>>,
     /// The offset this wrapper wrote last. Anything else found on the handle
     /// was set by someone else, and the motion yields to it.
     written: Option<Point<Pixels>>,
@@ -235,17 +248,40 @@ impl Element for SmoothScroll {
         let view = window.current_view();
         let line_height = window.line_height();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture
-                || !hitbox.should_handle_scroll(window)
-                || !motion.smooths(event)
-            {
+            if !hitbox.should_handle_scroll(window) || !motion.smooths(event) {
                 return;
             }
-            let now = ScrollClock::now(cx);
-            if push(&smooth, event.delta, line_height, motion.settle, now) {
-                // Handled here: the container must not apply it again.
-                cx.stop_propagation();
-                cx.notify(view);
+            match phase {
+                // Capture runs outermost first, before any container moves:
+                // note where this one stands and open the claim for the
+                // event.
+                DispatchPhase::Capture => {
+                    smooth.state.borrow_mut().before = Some(smooth.handle.offset());
+                    cx.set_global(WheelClaim(false));
+                }
+                // Bubble runs innermost first, each wrapper after its own
+                // container applied the notch at once. The innermost one
+                // that can still move takes it and eases it instead; the
+                // ones around it undo what their containers did.
+                DispatchPhase::Bubble => {
+                    let Some(before) = smooth.state.borrow_mut().before.take() else {
+                        return;
+                    };
+                    if smooth.handle.offset() == before {
+                        // The container does not scroll this way.
+                        return;
+                    }
+                    // GPUI does not clamp here, so this undoes the whole move.
+                    smooth.handle.set_offset(before);
+                    if cx.try_global::<WheelClaim>().is_some_and(|claim| claim.0) {
+                        return;
+                    }
+                    let now = ScrollClock::now(cx);
+                    if push(&smooth, event.delta, line_height, motion.settle, now) {
+                        cx.set_global(WheelClaim(true));
+                        cx.notify(view);
+                    }
+                }
             }
         });
         self.child.paint(window, cx);
@@ -253,7 +289,7 @@ impl Element for SmoothScroll {
 }
 
 /// Adds one event to the motion. Returns false when the view is already at
-/// the bound in that direction, so the event can reach an outer view.
+/// the bound in that direction, so an outer view can take the event.
 fn push(
     smooth: &SmoothScrollHandle,
     delta: ScrollDelta,

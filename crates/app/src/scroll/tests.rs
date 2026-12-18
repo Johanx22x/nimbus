@@ -178,3 +178,68 @@ fn the_target_stops_at_the_top(cx: &mut TestAppContext) {
     }
     assert_eq!(rig.offset(), 0.0);
 }
+
+/// A smoothed list whose first row is a smaller smoothed list.
+struct Nested {
+    outer: SmoothScrollHandle,
+    inner: SmoothScrollHandle,
+}
+
+impl Render for Nested {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let inner = div()
+            .id("inner")
+            .h(px(300.0))
+            .flex_none()
+            .overflow_y_scroll()
+            .track_scroll(self.inner.handle())
+            .children((0..40).map(|_| div().h(px(ROW)).flex_none()));
+        let outer = div()
+            .id("outer")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(self.outer.handle())
+            .child(smooth_scroll(&self.inner, inner))
+            .children((0..ROWS).map(|_| div().h(px(ROW)).flex_none()));
+        div().size_full().child(smooth_scroll(&self.outer, outer))
+    }
+}
+
+#[gpui::test]
+fn the_innermost_view_that_can_move_takes_the_notch(cx: &mut TestAppContext) {
+    let mut rig = Rig::new(cx, ScrollMotion::default());
+    let outer = SmoothScrollHandle::new();
+    let inner = SmoothScrollHandle::new();
+    let (o, i) = (outer.clone(), inner.clone());
+    let (_, vcx) = cx.add_window_view(move |_, _| Nested { outer: o, inner: i });
+    rig.cx = vcx.clone();
+    rig.draw();
+    let line = rig.line_height();
+    let y = |handle: &SmoothScrollHandle| handle.handle().offset().y.as_f32();
+
+    // The pointer is over the inner list: it moves, eased; the outer stays.
+    rig.wheel(notch());
+    rig.tick();
+    let first = y(&inner);
+    assert!(first < 0.0 && first > -line, "inner first frame at {first}");
+    for _ in 0..60 {
+        rig.tick();
+    }
+    assert_eq!(y(&inner), -line);
+    assert_eq!(y(&outer), 0.0);
+
+    // At its bottom, the next notch goes to the outer list.
+    let inner_max = inner.handle().max_offset().y.as_f32();
+    rig.wheel(ScrollDelta::Lines(point(0.0, -10_000.0)));
+    for _ in 0..60 {
+        rig.tick();
+    }
+    assert_eq!(y(&inner), -inner_max);
+    assert_eq!(y(&outer), 0.0, "the outer list moved with the inner one");
+    rig.wheel(notch());
+    for _ in 0..60 {
+        rig.tick();
+    }
+    assert_eq!(y(&inner), -inner_max);
+    assert_eq!(y(&outer), -line);
+}
