@@ -11,5 +11,21 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+# Only the decoders the reader needs; AVIF decoding would need a C library
+# (see docs/third-party.md).
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
+quick-xml = "0.42.0"
+rbook = { version = "0.7.13", default-features = false, features = ["threadsafe"] }
+thiserror = "2.0.21"
+# Stored and deflate only, the same backend rbook uses: other methods are
+# refused with a typed error.
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3"
+
 [lints]
 workspace = true

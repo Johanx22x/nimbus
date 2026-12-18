@@ -24,9 +24,11 @@ spike has proposed a change that the maintainer has not decided yet.
 | rusqlite, SQLite | MIT; SQLite is public domain | Storage | planned (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations | planned (M1) |
 | cynic | MPL-2.0 | GraphQL client | planned; under review: S4 proposes hand-written queries instead (docs/spikes/s4.md, decision G) |
-| image, fast_image_resize | MIT OR Apache-2.0 | Image decoding and thumbnails | planned (M1) |
-| zip | MIT | CBZ archives | planned (M1) |
-| rbook | Apache-2.0 | EPUB | planned (M1) |
+| image, fast_image_resize | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) and downscaling | in use (`reader`) |
+| zip | MIT | CBZ and EPUB archives | in use (`reader`) |
+| rbook | Apache-2.0 | EPUB package parsing | in use (`reader`) |
+| quick-xml | MIT | Scanning EPUB page markup for images | in use (`reader`) |
+| thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`) |
 | keyring-core | MIT OR Apache-2.0 | Token storage | planned; under review: S4 proposes oo7 (decision D) |
 | oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak) | under review (S4, decision D) |
 | directories, toml, serde | MIT OR Apache-2.0 | Paths, config | planned (M1) |

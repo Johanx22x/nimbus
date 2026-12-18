@@ -1,0 +1,158 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Folders of images, and `reader::open` choosing the format.
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::{EpubStyle, epub, png, stored, zip};
+use reader::{BookLimits, Direction, FolderSource, PageSource, ReaderError};
+
+fn write(dir: &Path, name: &str, data: &[u8]) {
+    fs::write(dir.join(name), data).unwrap();
+}
+
+#[test]
+fn folder_pages_come_in_natural_order() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["10.jpg", "2.png", "1.webp", "cover.gif"] {
+        write(dir.path(), name, &png(1, 1));
+    }
+    write(dir.path(), "notes.txt", b"not a page");
+    write(dir.path(), ".thumb.png", &png(1, 1));
+    write(dir.path(), "bonus.cbz", &zip(&[stored("x.png", png(1, 1))]));
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    write(&dir.path().join("sub"), "0.png", &png(1, 1));
+
+    let source = FolderSource::open(dir.path(), BookLimits::default()).unwrap();
+    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["1.webp", "2.png", "10.jpg", "cover.gif"]);
+    assert_eq!(source.read_page(0).unwrap(), png(1, 1));
+}
+
+#[test]
+fn symlinks_in_a_folder_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "secret.png", &png(1, 1));
+    write(dir.path(), "1.png", &png(1, 1));
+    std::os::unix::fs::symlink(outside.path().join("secret.png"), dir.path().join("2.png"))
+        .unwrap();
+    let err = FolderSource::open(dir.path(), BookLimits::default()).expect_err("link followed");
+    assert!(
+        matches!(err, ReaderError::Symlink { ref name } if name == "2.png"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_page_swapped_for_a_link_after_listing_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "1.png", &png(1, 1));
+    let source = FolderSource::open(dir.path(), BookLimits::default()).unwrap();
+    fs::remove_file(dir.path().join("1.png")).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", dir.path().join("1.png")).unwrap();
+    assert!(matches!(
+        source.read_page(0),
+        Err(ReaderError::Symlink { .. })
+    ));
+}
+
+#[test]
+fn non_utf8_names_are_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "1.png", &png(1, 1));
+    let bad = OsStr::from_bytes(b"p\xff.png");
+    fs::write(dir.path().join(bad), png(1, 1)).unwrap();
+    assert!(matches!(
+        FolderSource::open(dir.path(), BookLimits::default()),
+        Err(ReaderError::NonUtf8Name { .. })
+    ));
+}
+
+#[test]
+fn folder_entry_count_and_file_size_are_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..5 {
+        write(dir.path(), &format!("{i}.png"), &png(1, 1));
+    }
+    let few = BookLimits {
+        max_entries: 4,
+        ..BookLimits::default()
+    };
+    assert!(matches!(
+        FolderSource::open(dir.path(), few),
+        Err(ReaderError::TooManyEntries { limit: 4, .. })
+    ));
+    let small = BookLimits {
+        max_entry_size: 10,
+        ..BookLimits::default()
+    };
+    assert!(matches!(
+        FolderSource::open(dir.path(), small),
+        Err(ReaderError::EntryTooLarge { limit: 10, .. })
+    ));
+}
+
+#[test]
+fn a_file_grown_after_listing_is_capped_on_read() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "1.png", &[0; 10]);
+    let limits = BookLimits {
+        max_entry_size: 100,
+        ..BookLimits::default()
+    };
+    let source = FolderSource::open(dir.path(), limits).unwrap();
+    write(dir.path(), "1.png", &[0; 500]);
+    assert!(matches!(
+        source.read_page(0),
+        Err(ReaderError::EntryTooLarge { size: 101, .. })
+    ));
+}
+
+#[test]
+fn empty_folder_has_no_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        FolderSource::open(dir.path(), BookLimits::default()),
+        Err(ReaderError::NoPages)
+    ));
+}
+
+#[test]
+fn open_picks_the_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path().join("book.cbz");
+    fs::write(
+        &book,
+        zip(&[stored("a.png", png(1, 1)), stored("b.png", png(1, 1))]),
+    )
+    .unwrap();
+    assert_eq!(reader::open(&book, BookLimits::default()).unwrap().len(), 2);
+
+    // An EPUB is recognised by its first entry, whatever its extension.
+    let ebook = dir.path().join("book.zip");
+    fs::write(&ebook, epub(EpubStyle::FixedXhtml, &[png(1, 1)], true)).unwrap();
+    let source = reader::open(&ebook, BookLimits::default()).unwrap();
+    assert_eq!(source.direction(), Some(Direction::RightToLeft));
+
+    let pages = dir.path().join("pages");
+    fs::create_dir(&pages).unwrap();
+    write(&pages, "1.png", &png(1, 1));
+    assert_eq!(
+        reader::open(&pages, BookLimits::default()).unwrap().len(),
+        1
+    );
+
+    let text = dir.path().join("x.cbz");
+    fs::write(&text, b"plain text").unwrap();
+    assert!(matches!(
+        reader::open(&text, BookLimits::default()),
+        Err(ReaderError::MalformedArchive(_))
+    ));
+}

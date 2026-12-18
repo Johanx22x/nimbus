@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The page-source trait shared by every book format.
+
+use crate::ReaderError;
+
+/// One page of a book, in reading order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    /// The page's name inside the book: an entry path in an archive or
+    /// a file name in a folder. For display and debugging only.
+    pub name: String,
+    /// The size the book declares for the page bytes, if known.
+    pub size: Option<u64>,
+}
+
+/// The direction pages turn, when the book states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// Left to right.
+    LeftToRight,
+    /// Right to left, the usual order for manga.
+    RightToLeft,
+}
+
+/// A book whose pages can be listed and read.
+///
+/// Implementations are cheap to share between threads: page reads take
+/// `&self`, so a prefetch thread and the UI thread can use one source.
+pub trait PageSource: Send + Sync {
+    /// The pages in reading order. Never empty: opening a book without
+    /// pages fails with [`ReaderError::NoPages`].
+    fn pages(&self) -> &[Page];
+
+    /// Reads the encoded bytes of page `index`, within the size limits the
+    /// source was opened with.
+    ///
+    /// # Errors
+    ///
+    /// [`ReaderError::PageOutOfRange`] for a bad index; I/O, size and
+    /// archive errors otherwise.
+    fn read_page(&self, index: usize) -> Result<Vec<u8>, ReaderError>;
+
+    /// The page direction the book declares, if any.
+    fn direction(&self) -> Option<Direction> {
+        None
+    }
+
+    /// The number of pages.
+    fn len(&self) -> usize {
+        self.pages().len()
+    }
+
+    /// Whether the book has no pages; always false for an opened source.
+    fn is_empty(&self) -> bool {
+        self.pages().is_empty()
+    }
+}
+
+/// File extensions that hold page images, in lowercase.
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "avif"];
+
+/// Whether `name` looks like a page image, by extension.
+pub(crate) fn is_image_name(name: &str) -> bool {
+    extension(name).is_some_and(|ext| IMAGE_EXTENSIONS.contains(&ext.as_str()))
+}
+
+/// The lowercase extension of the last path component, if any.
+pub(crate) fn extension(name: &str) -> Option<String> {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let (stem, ext) = file.rsplit_once('.')?;
+    (!stem.is_empty()).then(|| ext.to_ascii_lowercase())
+}
+
+/// Whether `name` is a hidden or metadata file that is never a page,
+/// such as `.DS_Store` or anything under `__MACOSX/`.
+pub(crate) fn is_hidden(name: &str) -> bool {
+    name.split(['/', '\\'])
+        .any(|part| part.starts_with('.') || part == "__MACOSX")
+}
+
+/// Checks a page index against the page count.
+pub(crate) fn check_index(index: usize, count: usize) -> Result<(), ReaderError> {
+    if index < count {
+        Ok(())
+    } else {
+        Err(ReaderError::PageOutOfRange { index, count })
+    }
+}
