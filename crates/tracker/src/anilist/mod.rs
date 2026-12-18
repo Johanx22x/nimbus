@@ -16,6 +16,7 @@
 //!   degraded; the client follows `X-RateLimit-*` and `Retry-After`.
 //!   <https://docs.anilist.co/guide/rate-limiting>
 
+pub mod catalog;
 mod lists;
 pub mod queries;
 #[cfg(test)]
@@ -627,6 +628,43 @@ impl Tracker for Client {
         self.save(token, update.kind, vars)
     }
 
+    fn media_details(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+    ) -> Result<crate::MediaDetails, Error> {
+        self.read_details(token, kind, id)
+    }
+
+    fn search_page(
+        &self,
+        token: Option<&AccessToken>,
+        query: &crate::SearchQuery,
+    ) -> Result<crate::ResultPage<crate::MediaCard>, Error> {
+        self.read_search_page(token, query)
+    }
+
+    fn browse(
+        &self,
+        token: Option<&AccessToken>,
+        query: &crate::BrowseQuery,
+    ) -> Result<crate::ResultPage<crate::MediaCard>, Error> {
+        self.read_browse(token, query)
+    }
+
+    fn genres(&self) -> Result<Vec<String>, Error> {
+        self.read_genres()
+    }
+
+    fn airing(
+        &self,
+        token: Option<&AccessToken>,
+        query: &crate::AiringQuery,
+    ) -> Result<crate::ResultPage<crate::AiringEpisode>, Error> {
+        self.read_airing(token, query)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             custom_lists: true,
@@ -789,6 +827,8 @@ fn saved_entry(kind: MediaKind, data: Value) -> Result<ListEntry, Error> {
         .ok_or_else(|| Error::Decode("the saved entry has no media".into()))
 }
 
+#[cfg(test)]
+mod catalog_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]

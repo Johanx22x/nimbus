@@ -1,0 +1,538 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Read-only views of the tracker's catalogue: a work's page, search,
+//! Discover lists and the airing schedule. Every adapter maps its API to
+//! these types.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::{
+    ListEntry, ListStatus, Media, MediaKind, PartialDate, RemoteId,
+    image::{CoverImages, ImageUrl},
+};
+
+/// How a work was released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaFormat {
+    /// Television series.
+    Tv,
+    /// Television series with short episodes.
+    TvShort,
+    /// Film.
+    Movie,
+    /// Special episode.
+    Special,
+    /// Released straight to video.
+    Ova,
+    /// Released online.
+    Ona,
+    /// Music video.
+    Music,
+    /// Comic.
+    Manga,
+    /// Light novel.
+    Novel,
+    /// Single-chapter comic.
+    OneShot,
+}
+
+impl MediaFormat {
+    /// Which list the format belongs to.
+    #[must_use]
+    pub fn kind(self) -> MediaKind {
+        match self {
+            Self::Tv
+            | Self::TvShort
+            | Self::Movie
+            | Self::Special
+            | Self::Ova
+            | Self::Ona
+            | Self::Music => MediaKind::Anime,
+            Self::Manga | Self::Novel | Self::OneShot => MediaKind::Manga,
+        }
+    }
+}
+
+/// Where a work is in its release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReleaseStatus {
+    /// Complete.
+    Finished,
+    /// Still coming out.
+    Releasing,
+    /// Announced, not out yet.
+    NotYetReleased,
+    /// Stopped for good before it finished.
+    Cancelled,
+    /// Paused, expected to resume.
+    Hiatus,
+}
+
+/// A quarter of the anime year.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Season {
+    /// December to February.
+    Winter,
+    /// March to May.
+    Spring,
+    /// June to August.
+    Summer,
+    /// September to November.
+    Fall,
+}
+
+/// A season of a given year. December belongs to the next year's winter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SeasonYear {
+    /// The season.
+    pub season: Season,
+    /// The year the season is counted in.
+    pub year: u16,
+}
+
+impl SeasonYear {
+    /// The season that `month` (1 to 12) of `year` falls in; `None` for a
+    /// month outside 1..=12 or a year that overflows.
+    #[must_use]
+    pub fn of_month(year: u16, month: u8) -> Option<Self> {
+        let (season, year) = match month {
+            1 | 2 => (Season::Winter, year),
+            12 => (Season::Winter, year.checked_add(1)?),
+            3..=5 => (Season::Spring, year),
+            6..=8 => (Season::Summer, year),
+            9..=11 => (Season::Fall, year),
+            _ => return None,
+        };
+        Some(Self { season, year })
+    }
+
+    /// The season `t` falls in, by the UTC calendar.
+    #[must_use]
+    pub fn at(t: SystemTime) -> Option<Self> {
+        let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let (year, month) = civil_year_month(secs / 86_400);
+        Self::of_month(u16::try_from(year).ok()?, month)
+    }
+}
+
+/// Year and month of a day count since 1970-01-01 (proleptic Gregorian).
+fn civil_year_month(days: u64) -> (u64, u8) {
+    // Shifted so the year starts on 1 March: the leap day is last.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    #[expect(clippy::cast_possible_truncation, reason = "month is 1 to 12")]
+    (year, month as u8)
+}
+
+/// The next episode to air.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NextAiring {
+    /// Its number.
+    pub episode: u32,
+    /// When it airs, in seconds since the Unix epoch (UTC).
+    pub airing_at: u64,
+}
+
+/// What a card in a grid or a result list shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaCard {
+    /// Id, kind, titles, counts, start year and the adult flag.
+    pub media: Media,
+    /// How it was released, if known.
+    pub format: Option<MediaFormat>,
+    /// Where it is in its release, if known.
+    pub status: Option<ReleaseStatus>,
+    /// The season it started in (anime), if known.
+    pub season: Option<Season>,
+    /// The year of that season, if known.
+    pub season_year: Option<u16>,
+    /// Genre names, as the tracker writes them.
+    pub genres: Vec<String>,
+    /// Average score of the tracker's users, 0 to 100.
+    pub average_score: Option<u8>,
+    /// Cover images.
+    pub cover: CoverImages,
+    /// The next episode, while the work is airing.
+    pub next_airing: Option<NextAiring>,
+}
+
+/// Everything a work's page shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaDetails {
+    /// What its card shows.
+    pub card: MediaCard,
+    /// The synopsis as plain text; the tracker's markup is removed.
+    pub synopsis: Option<String>,
+    /// A wide banner image, if the tracker has one.
+    pub banner: Option<ImageUrl>,
+    /// When it started.
+    pub started: Option<PartialDate>,
+    /// When it ended.
+    pub ended: Option<PartialDate>,
+    /// The logged-in user's entry for it; `None` without a token or when
+    /// it is not in their list.
+    pub list_entry: Option<ListEntry>,
+}
+
+/// Whether results may include works the tracker marks as adult.
+///
+/// The default excludes them. Whether and how the app lets the user change
+/// this is an open decision (`docs/spikes/s4.md`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AdultContent {
+    /// Leave adult works out.
+    #[default]
+    Exclude,
+    /// Include them; each result still says whether it is adult.
+    Include,
+}
+
+/// Which page of results to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageRequest {
+    /// 1 for the first page.
+    pub page: u32,
+    /// Results per page, from 1 to the adapter's maximum.
+    pub per_page: u8,
+}
+
+impl PageRequest {
+    /// The first page of `per_page` results.
+    #[must_use]
+    pub fn first(per_page: u8) -> Self {
+        Self { page: 1, per_page }
+    }
+
+    /// The page after this one.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self {
+            page: self.page.saturating_add(1),
+            ..self
+        }
+    }
+}
+
+/// One page of results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultPage<T> {
+    /// The results, in the order asked for. May be shorter than the page
+    /// size, e.g. when adult works were left out after the fact.
+    pub items: Vec<T>,
+    /// The page number these are.
+    pub page: u32,
+    /// Whether a next page exists.
+    pub has_next: bool,
+}
+
+impl<T> ResultPage<T> {
+    /// No results and no next page.
+    #[must_use]
+    pub fn empty(page: u32) -> Self {
+        Self {
+            items: Vec::new(),
+            page,
+            has_next: false,
+        }
+    }
+}
+
+/// A text search, for the command palette and Discover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchQuery {
+    /// Anime or manga.
+    pub kind: MediaKind,
+    /// What to look for, in any title.
+    pub text: String,
+    /// Adult works in or out.
+    pub adult: AdultContent,
+    /// Which page.
+    pub page: PageRequest,
+}
+
+/// The ready-made lists on Discover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiscoverList {
+    /// Most active now.
+    Trending,
+    /// Most popular in a season (anime). Use [`SeasonYear::at`] for the
+    /// current one.
+    PopularInSeason(SeasonYear),
+    /// Announced, not out yet, most awaited first.
+    Upcoming,
+    /// Best scored of all time.
+    AllTimeTop,
+}
+
+/// Narrows a Discover list. Fields left `None` do not filter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct DiscoverFilters {
+    /// Only this format; it must belong to the query's kind.
+    pub format: Option<MediaFormat>,
+    /// Only works with this genre, one of [`crate::Tracker::genres`].
+    pub genre: Option<String>,
+    /// Only works that started this year, or with [`Self::season`], whose
+    /// season is in this year.
+    pub year: Option<u16>,
+    /// Only works of this season (anime; needs [`Self::year`]).
+    pub season: Option<Season>,
+}
+
+/// A Discover list, filtered and paginated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseQuery {
+    /// Anime or manga.
+    pub kind: MediaKind,
+    /// Which list.
+    pub list: DiscoverList,
+    /// What narrows it.
+    pub filters: DiscoverFilters,
+    /// Adult works in or out.
+    pub adult: AdultContent,
+    /// Which page.
+    pub page: PageRequest,
+}
+
+/// A span of time: from `start` included to `end` excluded, in seconds
+/// since the Unix epoch (UTC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TimeRange {
+    /// First second included.
+    pub start: u64,
+    /// First second after the range.
+    pub end: u64,
+}
+
+/// Whose works an airing schedule covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiringScope {
+    /// Everything that airs.
+    All,
+    /// Only these works, e.g. the user's list from [`Self::from_list`].
+    /// Empty means no results.
+    Media(Vec<RemoteId>),
+}
+
+impl AiringScope {
+    /// The anime of the user's list, leaving out the completed and the
+    /// dropped ones.
+    #[must_use]
+    pub fn from_list(entries: &[ListEntry]) -> Self {
+        let mut ids: Vec<RemoteId> = entries
+            .iter()
+            .filter(|e| e.media.kind == MediaKind::Anime)
+            .filter(|e| !matches!(e.status, ListStatus::Completed | ListStatus::Dropped))
+            .map(|e| e.media.id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Self::Media(ids)
+    }
+}
+
+/// An airing schedule request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiringQuery {
+    /// When.
+    pub range: TimeRange,
+    /// Whose.
+    pub scope: AiringScope,
+    /// Adult works in or out. The schedule cannot be filtered at the
+    /// source, so they are left out of each page after it arrives.
+    pub adult: AdultContent,
+    /// Which page.
+    pub page: PageRequest,
+}
+
+/// One episode in the airing schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiringEpisode {
+    /// The work.
+    pub media_id: RemoteId,
+    /// The episode's number.
+    pub episode: u32,
+    /// When it airs, in seconds since the Unix epoch (UTC).
+    pub airing_at: u64,
+    /// What the work's card shows; `None` if the tracker sent no work.
+    pub card: Option<MediaCard>,
+}
+
+impl AiringEpisode {
+    /// The first episode.
+    #[must_use]
+    pub fn is_premiere(&self) -> bool {
+        self.episode == 1
+    }
+
+    /// The last episode, when the episode count is known.
+    #[must_use]
+    pub fn is_finale(&self) -> bool {
+        self.card
+            .as_ref()
+            .and_then(|c| c.media.episodes)
+            .is_some_and(|n| n > 0 && n == self.episode)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{Progress, Title};
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn seasons_follow_the_months_and_december_is_next_winter() {
+        let s = |y, m| SeasonYear::of_month(y, m).map(|s| (s.season, s.year));
+        assert_eq!(s(2031, 1), Some((Season::Winter, 2031)));
+        assert_eq!(s(2031, 2), Some((Season::Winter, 2031)));
+        assert_eq!(s(2031, 3), Some((Season::Spring, 2031)));
+        assert_eq!(s(2031, 5), Some((Season::Spring, 2031)));
+        assert_eq!(s(2031, 6), Some((Season::Summer, 2031)));
+        assert_eq!(s(2031, 8), Some((Season::Summer, 2031)));
+        assert_eq!(s(2031, 9), Some((Season::Fall, 2031)));
+        assert_eq!(s(2031, 11), Some((Season::Fall, 2031)));
+        assert_eq!(s(2031, 12), Some((Season::Winter, 2032)));
+        assert_eq!(s(2031, 0), None);
+        assert_eq!(s(2031, 13), None);
+        assert_eq!(s(u16::MAX, 12), None);
+    }
+
+    #[test]
+    fn the_season_of_a_moment_uses_the_utc_calendar() {
+        let s = |t| SeasonYear::at(at(t)).map(|s| (s.season, s.year));
+        assert_eq!(s(0), Some((Season::Winter, 1970)));
+        // 2026-02-28T23:59:59Z and the next second, 2026-03-01.
+        assert_eq!(s(1_772_323_199), Some((Season::Winter, 2026)));
+        assert_eq!(s(1_772_323_200), Some((Season::Spring, 2026)));
+        // 2028-02-29 (a leap day) and 2028-12-01.
+        assert_eq!(s(1_835_395_200), Some((Season::Winter, 2028)));
+        assert_eq!(s(1_859_241_600), Some((Season::Winter, 2029)));
+        // 2026-11-30T23:59:59Z.
+        assert_eq!(s(1_796_083_199), Some((Season::Fall, 2026)));
+        assert_eq!(SeasonYear::at(UNIX_EPOCH - Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn formats_know_their_kind() {
+        assert_eq!(MediaFormat::Ona.kind(), MediaKind::Anime);
+        assert_eq!(MediaFormat::Music.kind(), MediaKind::Anime);
+        assert_eq!(MediaFormat::OneShot.kind(), MediaKind::Manga);
+        assert_eq!(MediaFormat::Novel.kind(), MediaKind::Manga);
+    }
+
+    fn media(id: u64, kind: MediaKind, episodes: Option<u32>) -> Media {
+        Media {
+            id: RemoteId(id),
+            kind,
+            title: Title::default(),
+            synonyms: Vec::new(),
+            episodes,
+            chapters: None,
+            volumes: None,
+            start_year: None,
+            is_adult: false,
+        }
+    }
+
+    fn card(episodes: Option<u32>) -> MediaCard {
+        MediaCard {
+            media: media(7, MediaKind::Anime, episodes),
+            format: None,
+            status: None,
+            season: None,
+            season_year: None,
+            genres: Vec::new(),
+            average_score: None,
+            cover: CoverImages::default(),
+            next_airing: None,
+        }
+    }
+
+    #[test]
+    fn premieres_and_finales_are_marked() {
+        let ep = |episode, episodes| AiringEpisode {
+            media_id: RemoteId(7),
+            episode,
+            airing_at: 0,
+            card: Some(card(episodes)),
+        };
+        assert!(ep(1, Some(12)).is_premiere());
+        assert!(!ep(1, Some(12)).is_finale());
+        assert!(ep(12, Some(12)).is_finale());
+        assert!(!ep(12, Some(12)).is_premiere());
+        assert!(!ep(11, Some(12)).is_finale());
+        // A single-episode work: both.
+        assert!(ep(1, Some(1)).is_premiere() && ep(1, Some(1)).is_finale());
+        // Unknown count, or no card: never a finale.
+        assert!(!ep(12, None).is_finale());
+        let mut bare = ep(12, Some(12));
+        bare.card = None;
+        assert!(!bare.is_finale());
+        assert!(!ep(0, Some(0)).is_finale());
+    }
+
+    #[test]
+    fn the_list_scope_keeps_unfinished_anime_once() {
+        let entry = |id, kind, status| ListEntry {
+            entry_id: None,
+            media: media(id, kind, None),
+            status,
+            progress: Progress::default(),
+            score: None,
+            updated_at: None,
+            custom_lists: Vec::new(),
+            hidden_from_status_lists: false,
+            details: crate::EntryDetails::default(),
+        };
+        let entries = [
+            entry(3, MediaKind::Anime, ListStatus::Current),
+            entry(1, MediaKind::Anime, ListStatus::Planning),
+            entry(2, MediaKind::Anime, ListStatus::Completed),
+            entry(4, MediaKind::Anime, ListStatus::Dropped),
+            entry(5, MediaKind::Manga, ListStatus::Current),
+            entry(6, MediaKind::Anime, ListStatus::Paused),
+            entry(7, MediaKind::Anime, ListStatus::Repeating),
+            entry(3, MediaKind::Anime, ListStatus::Current),
+        ];
+        assert_eq!(
+            AiringScope::from_list(&entries),
+            AiringScope::Media(vec![RemoteId(1), RemoteId(3), RemoteId(6), RemoteId(7)])
+        );
+    }
+
+    #[test]
+    fn pages_count_from_one() {
+        let p = PageRequest::first(20);
+        assert_eq!(
+            p,
+            PageRequest {
+                page: 1,
+                per_page: 20
+            }
+        );
+        assert_eq!(p.next().page, 2);
+        assert_eq!(
+            PageRequest {
+                page: u32::MAX,
+                per_page: 1
+            }
+            .next()
+            .page,
+            u32::MAX
+        );
+        let e: ResultPage<()> = ResultPage::empty(3);
+        assert!(e.items.is_empty() && !e.has_next && e.page == 3);
+    }
+}

@@ -13,6 +13,20 @@ macro_rules! media_fields {
     };
 }
 
+/// The fields read for a work's card: [`media_fields`] and what a grid
+/// or result list shows. `weightedScore` is the average score: its old
+/// name `averageScore` is deprecated in favour of it.
+macro_rules! card_fields {
+    () => {
+        concat!(
+            media_fields!(),
+            " format status season seasonYear weightedScore genres ",
+            "coverImage { extraLarge large medium color } ",
+            "nextAiringEpisode { airingAt episode }"
+        )
+    };
+}
+
 /// The fields read for every list entry.
 macro_rules! entry_fields {
     () => {
@@ -99,6 +113,52 @@ pub const LIST_OPTIONS: &str = concat!(
     " } }"
 );
 
+/// Everything a work's page shows, with the logged-in user's entry
+/// (`null` without a token or when the work is not in the list). The
+/// description is asked for without HTML, but still carries some; the
+/// adapter turns it into plain text.
+pub const MEDIA_DETAILS: &str = concat!(
+    "query MediaDetails($id: Int!, $type: MediaType!) { Media(id: $id, type: $type) { ",
+    card_fields!(),
+    " description(asHtml: false) bannerImage ",
+    "startDate { year month day } endDate { year month day } ",
+    "mediaListEntry { ",
+    entry_fields!(),
+    " } } }"
+);
+
+/// One page of works: a text search or a Discover list. Every filter is
+/// optional; a variable left out of the request does not filter. Both
+/// date bounds are exclusive, like the airing time bounds (measured).
+pub const MEDIA_PAGE: &str = concat!(
+    "query MediaPage($page: Int!, $perPage: Int!, $type: MediaType!, $search: String, ",
+    "$sort: [MediaSort], $format: MediaFormat, $status: MediaStatus, $genre: String, ",
+    "$season: MediaSeason, $seasonYear: Int, $startAfter: FuzzyDateInt, ",
+    "$startBefore: FuzzyDateInt, $isAdult: Boolean) { ",
+    "Page(page: $page, perPage: $perPage) { pageInfo { hasNextPage } ",
+    "media(type: $type, search: $search, sort: $sort, format: $format, status: $status, ",
+    "genre: $genre, season: $season, seasonYear: $seasonYear, ",
+    "startDate_greater: $startAfter, startDate_lesser: $startBefore, isAdult: $isAdult) { ",
+    card_fields!(),
+    " } } }"
+);
+
+/// One page of the episodes airing strictly between `$after` and
+/// `$before`, optionally only for some works.
+pub const AIRING: &str = concat!(
+    "query Airing($page: Int!, $perPage: Int!, $after: Int!, $before: Int!, ",
+    "$mediaIds: [Int], $sort: [AiringSort]) { ",
+    "Page(page: $page, perPage: $perPage) { pageInfo { hasNextPage } ",
+    "airingSchedules(airingAt_greater: $after, airingAt_lesser: $before, ",
+    "mediaId_in: $mediaIds, sort: $sort) { ",
+    "id airingAt episode mediaId media { ",
+    card_fields!(),
+    " } } } }"
+);
+
+/// Every genre name the tracker filters by.
+pub const GENRES: &str = "query Genres { GenreCollection }";
+
 // The mutations below are never run against the live API in tests: the
 // schema check validates them by introspection only.
 
@@ -132,13 +192,17 @@ pub const DELETE_ENTRY: &str =
     "mutation DeleteEntry($id: Int!) { DeleteMediaListEntry(id: $id) { deleted } }";
 
 /// Every operation, with its name, for the schema check.
-pub const ALL: [(&str, &str); 10] = [
+pub const ALL: [(&str, &str); 14] = [
     ("VIEWER", VIEWER),
     ("LIST", LIST),
     ("MEDIA", MEDIA),
     ("SEARCH", SEARCH),
     ("ENTRY", ENTRY),
     ("LIST_OPTIONS", LIST_OPTIONS),
+    ("MEDIA_DETAILS", MEDIA_DETAILS),
+    ("MEDIA_PAGE", MEDIA_PAGE),
+    ("AIRING", AIRING),
+    ("GENRES", GENRES),
     ("SAVE_ENTRY", SAVE_ENTRY),
     ("SET_LIST_OPTIONS", SET_LIST_OPTIONS),
     ("DELETE_CUSTOM_LIST", DELETE_CUSTOM_LIST),

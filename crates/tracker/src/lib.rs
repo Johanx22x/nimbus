@@ -11,6 +11,9 @@
 //!   when there is none, and says which.
 //! - [`sync`] decides, without I/O, what to push and what to pull.
 //! - [`limiter`] paces requests by the server's rate-limit headers.
+//! - [`catalog`] holds the read-only views: a work's page, search,
+//!   Discover and the airing schedule. Their image URLs are checked
+//!   [`image::ImageUrl`]s, and their text is plain ([`text`]).
 //!
 //! Security baseline (docs/process.md): tokens live only in
 //! [`AccessToken`]; HTTP is HTTPS-only, never follows redirects, and has
@@ -18,6 +21,7 @@
 
 pub mod anilist;
 pub mod backup;
+pub mod catalog;
 pub mod editor;
 mod error;
 mod http;
@@ -32,6 +36,11 @@ mod test_server;
 pub mod text;
 pub mod token;
 
+pub use catalog::{
+    AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters,
+    DiscoverList, MediaCard, MediaDetails, MediaFormat, NextAiring, PageRequest, ReleaseStatus,
+    ResultPage, SearchQuery, Season, SeasonYear, TimeRange,
+};
 pub use editor::{ListOp, PlannedMutation};
 pub use error::{Error, UnexpectedChange};
 pub use image::{CoverImages, ImageUrl, Rgb};
@@ -121,6 +130,73 @@ pub trait Tracker: Send + Sync {
     ///
     /// See [`Error`].
     fn update_entry(&self, token: &AccessToken, update: &EntryUpdate) -> Result<ListEntry, Error>;
+
+    /// Everything a work's page shows. With a token, it includes the
+    /// user's own entry.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] when there is no such work; [`Error::Unsupported`]
+    /// when the adapter has no catalogue reads.
+    fn media_details(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        _id: RemoteId,
+    ) -> Result<MediaDetails, Error> {
+        Err(Error::Unsupported("work details"))
+    }
+
+    /// One page of a text search, best match first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an empty or overlong text or a bad page; see
+    /// [`Error`].
+    fn search_page(
+        &self,
+        _token: Option<&AccessToken>,
+        _query: &SearchQuery,
+    ) -> Result<ResultPage<MediaCard>, Error> {
+        Err(Error::Unsupported("search"))
+    }
+
+    /// One page of a Discover list.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for filters that do not fit together or a bad
+    /// page; see [`Error`].
+    fn browse(
+        &self,
+        _token: Option<&AccessToken>,
+        _query: &BrowseQuery,
+    ) -> Result<ResultPage<MediaCard>, Error> {
+        Err(Error::Unsupported("Discover"))
+    }
+
+    /// The genre names [`DiscoverFilters::genre`] accepts.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn genres(&self) -> Result<Vec<String>, Error> {
+        Err(Error::Unsupported("genres"))
+    }
+
+    /// One page of the episodes airing in a time range, earliest first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an empty or out-of-range time range or a bad
+    /// page; see [`Error`].
+    fn airing(
+        &self,
+        _token: Option<&AccessToken>,
+        _query: &AiringQuery,
+    ) -> Result<ResultPage<AiringEpisode>, Error> {
+        Err(Error::Unsupported("the airing schedule"))
+    }
 
     /// What this adapter supports beyond the calls above. The calls below
     /// return [`Error::Unsupported`] when their capability is off.

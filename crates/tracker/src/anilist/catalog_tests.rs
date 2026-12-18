@@ -1,0 +1,724 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Catalogue reads against the local fake server. No live calls; every
+//! title, text and id here is fictional.
+
+use serde_json::{Value, json};
+
+use super::{catalog::*, *};
+use crate::{
+    AdultContent, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters, DiscoverList, ImageUrl,
+    MediaFormat, PageRequest, ReleaseStatus, Rgb, SearchQuery, Season, SeasonYear, TimeRange,
+    http::tests::{FakeClock, test_settings},
+    test_server::{Canned, FakeServer},
+};
+
+fn client(responses: Vec<Canned>) -> (Client, FakeServer) {
+    let server = FakeServer::start(responses);
+    let http = Http::new(&server.url(), 30, test_settings(FakeClock::new()));
+    (Client::with_http(http), server)
+}
+
+fn token() -> AccessToken {
+    AccessToken::parse("FICTIONAL-token-for-catalogue-tests").unwrap()
+}
+
+fn sent(server: &FakeServer, i: usize) -> Value {
+    serde_json::from_str(&server.requests()[i].body).unwrap()
+}
+
+fn img(path: &str) -> String {
+    format!("https://{}/fictional/{path}", IMAGE_HOSTS[0])
+}
+
+fn card_json(id: u64, adult: bool, episodes: Option<u32>) -> Value {
+    json!({
+        "id": id, "type": "ANIME", "isAdult": adult,
+        "title": { "romaji": format!("Kyokou {id}"), "english": format!("Fiction {id}"), "native": null },
+        "synonyms": [], "episodes": episodes, "chapters": null, "volumes": null,
+        "startDate": { "year": 2031 },
+        "format": "TV", "status": "RELEASING", "season": "SPRING", "seasonYear": 2031,
+        "weightedScore": 77, "genres": ["Drama", null, "Mystery"],
+        "coverImage": {
+            "extraLarge": img("xl.jpg"), "large": img("l.jpg"), "medium": img("m.jpg"),
+            "color": "#a1b2c3"
+        },
+        "nextAiringEpisode": { "airingAt": 1_900_000_000, "episode": 4 }
+    })
+}
+
+fn page_json(root: &str, items: &[Value], has_next: bool) -> String {
+    json!({ "data": { "Page": { "pageInfo": { "hasNextPage": has_next }, root: items } } })
+        .to_string()
+}
+
+// --- Work page --------------------------------------------------------------
+
+fn details_json() -> String {
+    let mut m = card_json(5, false, Some(12));
+    let o = m.as_object_mut().unwrap();
+    o.insert(
+        "description".into(),
+        json!("A <i>made-up</i> tale &amp; more.<br>\n<br>\n<script>x()</script>(Source: none)"),
+    );
+    o.insert("bannerImage".into(), json!(img("banner.jpg")));
+    o.insert(
+        "startDate".into(),
+        json!({ "year": 2031, "month": 4, "day": null }),
+    );
+    o.insert(
+        "endDate".into(),
+        json!({ "year": null, "month": null, "day": null }),
+    );
+    o.insert(
+        "mediaListEntry".into(),
+        json!({ "id": 900, "status": "CURRENT", "progress": 3, "score": 80,
+                "media": { "id": 5, "type": "ANIME" } }),
+    );
+    json!({ "data": { "Media": m } }).to_string()
+}
+
+#[test]
+fn a_work_page_is_read_whole() {
+    let (c, server) = client(vec![Canned::json(200, &details_json())]);
+    let d = c
+        .media_details(Some(&token()), MediaKind::Anime, RemoteId(5))
+        .unwrap();
+    let body = sent(&server, 0);
+    assert_eq!(body["query"], queries::MEDIA_DETAILS);
+    assert_eq!(body["variables"], json!({ "id": 5, "type": "ANIME" }));
+    assert_eq!(
+        server.requests()[0].header("authorization").as_deref(),
+        Some("Bearer FICTIONAL-token-for-catalogue-tests")
+    );
+
+    assert_eq!(
+        d.synopsis.as_deref(),
+        Some("A made-up tale & more.\n\n(Source: none)")
+    );
+    assert_eq!(
+        d.banner.as_ref().map(ImageUrl::as_str),
+        Some(img("banner.jpg").as_str())
+    );
+    assert_eq!(
+        d.started,
+        Some(crate::PartialDate {
+            year: Some(2031),
+            month: Some(4),
+            day: None
+        })
+    );
+    assert_eq!(d.ended, None);
+    let entry = d.list_entry.unwrap();
+    assert_eq!(entry.status, ListStatus::Current);
+    assert_eq!(entry.progress.count, 3);
+
+    let card = d.card;
+    assert_eq!(card.media.id, RemoteId(5));
+    assert_eq!(card.media.title.english.as_deref(), Some("Fiction 5"));
+    assert_eq!(card.media.episodes, Some(12));
+    assert_eq!(card.format, Some(MediaFormat::Tv));
+    assert_eq!(card.status, Some(ReleaseStatus::Releasing));
+    assert_eq!(card.season, Some(Season::Spring));
+    assert_eq!(card.season_year, Some(2031));
+    assert_eq!(card.genres, ["Drama", "Mystery"]);
+    assert_eq!(card.average_score, Some(77));
+    assert_eq!(
+        card.cover.extra_large.as_ref().map(ImageUrl::as_str),
+        Some(img("xl.jpg").as_str())
+    );
+    assert_eq!(
+        card.cover.large.as_ref().map(ImageUrl::path),
+        Some("/fictional/l.jpg")
+    );
+    assert_eq!(
+        card.cover.medium.as_ref().map(ImageUrl::path),
+        Some("/fictional/m.jpg")
+    );
+    assert_eq!(card.cover.color, Some(Rgb(0xa1, 0xb2, 0xc3)));
+    assert_eq!(
+        card.next_airing,
+        Some(crate::NextAiring {
+            episode: 4,
+            airing_at: 1_900_000_000
+        })
+    );
+}
+
+#[test]
+fn a_work_page_without_a_token_or_an_entry_has_none() {
+    let mut m = card_json(5, false, None);
+    let o = m.as_object_mut().unwrap();
+    o.insert("description".into(), json!("<br>"));
+    o.insert("mediaListEntry".into(), Value::Null);
+    let (c, server) = client(vec![
+        Canned::json(200, &json!({ "data": { "Media": m } }).to_string()),
+        Canned::json(200, r#"{"data":{"Media":null}}"#),
+    ]);
+    let d = c
+        .media_details(None, MediaKind::Anime, RemoteId(5))
+        .unwrap();
+    assert_eq!(d.list_entry, None);
+    // Markup alone is no synopsis.
+    assert_eq!(d.synopsis, None);
+    assert_eq!(d.banner, None);
+    assert_eq!(server.requests()[0].header("authorization"), None);
+    assert_eq!(
+        c.media_details(None, MediaKind::Anime, RemoteId(6)),
+        Err(Error::NotFound)
+    );
+}
+
+#[test]
+fn unsafe_image_urls_and_odd_values_are_dropped() {
+    let mut m = card_json(5, false, None);
+    let o = m.as_object_mut().unwrap();
+    o.insert(
+        "coverImage".into(),
+        json!({
+            "extraLarge": format!("http://{}/a.jpg", IMAGE_HOSTS[0]),
+            "large": "https://elsewhere.example.test/a.jpg",
+            "medium": format!("https://{}@elsewhere.example.test/a.jpg", IMAGE_HOSTS[0]),
+            "color": "red"
+        }),
+    );
+    o.insert("bannerImage".into(), json!("javascript:alert(1)"));
+    o.insert("format".into(), json!("HOLOGRAM"));
+    o.insert("status".into(), json!("SOMEDAY"));
+    o.insert("season".into(), json!(null));
+    o.insert("weightedScore".into(), json!(101));
+    o.insert(
+        "nextAiringEpisode".into(),
+        json!({ "airingAt": null, "episode": 2 }),
+    );
+    let (c, _s) = client(vec![Canned::json(
+        200,
+        &json!({ "data": { "Media": m } }).to_string(),
+    )]);
+    let d = c
+        .media_details(None, MediaKind::Anime, RemoteId(5))
+        .unwrap();
+    assert_eq!(d.card.cover, crate::CoverImages::default());
+    assert_eq!(d.banner, None);
+    assert_eq!(d.card.format, None);
+    assert_eq!(d.card.status, None);
+    assert_eq!(d.card.season, None);
+    assert_eq!(d.card.average_score, None);
+    assert_eq!(d.card.next_airing, None);
+}
+
+#[test]
+fn the_image_allowlist_is_the_measured_host() {
+    assert_eq!(IMAGE_HOSTS.len(), 1);
+    assert!(IMAGE_HOSTS.iter().all(|h| *h == h.to_ascii_lowercase()));
+    assert!(ImageUrl::parse(&img("a.png"), IMAGE_HOSTS).is_some());
+}
+
+// --- Search -----------------------------------------------------------------
+
+fn search(text: &str, adult: AdultContent, page: PageRequest) -> SearchQuery {
+    SearchQuery {
+        kind: MediaKind::Anime,
+        text: text.into(),
+        adult,
+        page,
+    }
+}
+
+#[test]
+fn search_pages_exclude_adult_works_by_default() {
+    let (c, server) = client(vec![
+        Canned::json(200, &page_json("media", &[card_json(1, false, None)], true)),
+        Canned::json(
+            200,
+            &page_json(
+                "media",
+                &[card_json(2, true, None), card_json(3, false, None)],
+                false,
+            ),
+        ),
+    ]);
+    let p = c
+        .search_page(
+            None,
+            &search(
+                "  kyokou  ",
+                AdultContent::default(),
+                PageRequest::first(20),
+            ),
+        )
+        .unwrap();
+    assert_eq!(p.page, 1);
+    assert!(p.has_next);
+    assert_eq!(p.items[0].media.id, RemoteId(1));
+    let body = sent(&server, 0);
+    assert_eq!(body["query"], queries::MEDIA_PAGE);
+    assert_eq!(
+        body["variables"],
+        json!({ "page": 1, "perPage": 20, "type": "ANIME", "search": "kyokou",
+                "sort": ["SEARCH_MATCH", "ID"], "isAdult": false })
+    );
+
+    // Included: the filter is left out, and each result carries its flag.
+    let p = c
+        .search_page(
+            Some(&token()),
+            &search(
+                "kyokou",
+                AdultContent::Include,
+                PageRequest {
+                    page: 2,
+                    per_page: 50,
+                },
+            ),
+        )
+        .unwrap();
+    assert_eq!(p.page, 2);
+    assert!(!p.has_next);
+    assert!(p.items[0].media.is_adult);
+    assert!(!p.items[1].media.is_adult);
+    let vars = &sent(&server, 1)["variables"];
+    assert!(vars.get("isAdult").is_none(), "{vars}");
+    assert_eq!(vars["page"], 2);
+}
+
+#[test]
+fn bad_searches_are_refused_before_sending() {
+    let (c, server) = client(vec![]);
+    let ok = PageRequest::first(10);
+    let long = "x".repeat(MAX_SEARCH_LEN + 1);
+    for (q, why) in [
+        (search("   ", AdultContent::Exclude, ok), "empty search"),
+        (
+            search(&long, AdultContent::Exclude, ok),
+            "search text too long",
+        ),
+        (
+            search(
+                "a",
+                AdultContent::Exclude,
+                PageRequest {
+                    page: 0,
+                    per_page: 10,
+                },
+            ),
+            "page numbers start at 1",
+        ),
+        (
+            search(
+                "a",
+                AdultContent::Exclude,
+                PageRequest {
+                    page: u32::MAX,
+                    per_page: 10,
+                },
+            ),
+            "page numbers start at 1",
+        ),
+        (
+            search("a", AdultContent::Exclude, PageRequest::first(0)),
+            "page size out of range",
+        ),
+        (
+            search(
+                "a",
+                AdultContent::Exclude,
+                PageRequest::first(MAX_PER_PAGE + 1),
+            ),
+            "page size out of range",
+        ),
+    ] {
+        assert_eq!(c.search_page(None, &q), Err(Error::Invalid(why)));
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn a_page_without_its_page_is_a_decode_error() {
+    let (c, _s) = client(vec![
+        Canned::json(200, r#"{"data":{"Page":null}}"#),
+        Canned::json(200, r#"{"data":{"Page":{"media":[null]}}}"#),
+    ]);
+    let q = search("a", AdultContent::Exclude, PageRequest::first(5));
+    assert!(matches!(c.search_page(None, &q), Err(Error::Decode(_))));
+    // No page info means no next page; null items are skipped.
+    let p = c.search_page(None, &q).unwrap();
+    assert!(p.items.is_empty() && !p.has_next);
+}
+
+// --- Discover ---------------------------------------------------------------
+
+fn browse(kind: MediaKind, list: DiscoverList, filters: DiscoverFilters) -> BrowseQuery {
+    BrowseQuery {
+        kind,
+        list,
+        filters,
+        adult: AdultContent::Exclude,
+        page: PageRequest::first(30),
+    }
+}
+
+/// The variables `q` sends, after the page, kind and adult ones.
+fn browse_vars(q: &BrowseQuery) -> Value {
+    let (c, server) = client(vec![Canned::json(200, &page_json("media", &[], false))]);
+    c.browse(None, q).unwrap();
+    let body = sent(&server, 0);
+    assert_eq!(body["query"], queries::MEDIA_PAGE);
+    let mut vars = body["variables"].as_object().unwrap().clone();
+    assert_eq!(vars.remove("page"), Some(json!(1)));
+    assert_eq!(vars.remove("perPage"), Some(json!(30)));
+    assert_eq!(vars.remove("isAdult"), Some(json!(false)));
+    vars.remove("type");
+    Value::Object(vars)
+}
+
+#[test]
+fn each_discover_list_sends_its_order() {
+    let none = DiscoverFilters::default;
+    let anime = MediaKind::Anime;
+    assert_eq!(
+        browse_vars(&browse(anime, DiscoverList::Trending, none())),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"] })
+    );
+    let spring = SeasonYear {
+        season: Season::Spring,
+        year: 2031,
+    };
+    assert_eq!(
+        browse_vars(&browse(
+            anime,
+            DiscoverList::PopularInSeason(spring),
+            none()
+        )),
+        json!({ "sort": ["POPULARITY_DESC", "ID"], "season": "SPRING", "seasonYear": 2031 })
+    );
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Manga, DiscoverList::Upcoming, none())),
+        json!({ "sort": ["POPULARITY_DESC", "ID"], "status": "NOT_YET_RELEASED" })
+    );
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Manga, DiscoverList::AllTimeTop, none())),
+        json!({ "sort": ["SCORE_DESC", "POPULARITY_DESC", "ID"] })
+    );
+}
+
+#[test]
+fn discover_filters_are_sent() {
+    let f = DiscoverFilters {
+        format: Some(MediaFormat::OneShot),
+        genre: Some("Slice of Life".into()),
+        year: Some(2031),
+        season: None,
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Manga, DiscoverList::AllTimeTop, f)),
+        json!({ "sort": ["SCORE_DESC", "POPULARITY_DESC", "ID"], "format": "ONE_SHOT",
+                "genre": "Slice of Life", "startAfter": 20_309_999, "startBefore": 20_319_999 })
+    );
+    // A season and its year replace the start-date bounds.
+    let f = DiscoverFilters {
+        format: Some(MediaFormat::Movie),
+        year: Some(2031),
+        season: Some(Season::Fall),
+        genre: None,
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Anime, DiscoverList::Trending, f)),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"], "format": "MOVIE",
+                "season": "FALL", "seasonYear": 2031 })
+    );
+}
+
+#[test]
+fn filters_that_do_not_fit_are_refused_before_sending() {
+    let (c, server) = client(vec![]);
+    let winter = SeasonYear {
+        season: Season::Winter,
+        year: 2031,
+    };
+    let cases = [
+        (
+            MediaKind::Anime,
+            DiscoverList::PopularInSeason(winter),
+            DiscoverFilters {
+                year: Some(2030),
+                ..DiscoverFilters::default()
+            },
+            "the seasonal list sets its own season",
+        ),
+        (
+            MediaKind::Manga,
+            DiscoverList::PopularInSeason(winter),
+            DiscoverFilters::default(),
+            "seasons are for anime",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Trending,
+            DiscoverFilters {
+                season: Some(Season::Summer),
+                ..DiscoverFilters::default()
+            },
+            "a season needs a year",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Trending,
+            DiscoverFilters {
+                format: Some(MediaFormat::Novel),
+                ..DiscoverFilters::default()
+            },
+            "the format belongs to the other kind",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Trending,
+            DiscoverFilters {
+                year: Some(0),
+                ..DiscoverFilters::default()
+            },
+            "year out of range",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Trending,
+            DiscoverFilters {
+                genre: Some(" ".into()),
+                ..DiscoverFilters::default()
+            },
+            "bad genre name",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Trending,
+            DiscoverFilters {
+                genre: Some("a\nb".into()),
+                ..DiscoverFilters::default()
+            },
+            "bad genre name",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Trending,
+            DiscoverFilters {
+                genre: Some("g".repeat(MAX_GENRE_LEN + 1)),
+                ..DiscoverFilters::default()
+            },
+            "bad genre name",
+        ),
+    ];
+    for (kind, list, filters, why) in cases {
+        let q = browse(kind, list, filters);
+        assert_eq!(c.browse(None, &q), Err(Error::Invalid(why)), "{q:?}");
+    }
+    let mut q = browse(
+        MediaKind::Anime,
+        DiscoverList::Trending,
+        DiscoverFilters::default(),
+    );
+    q.page.per_page = 0;
+    assert_eq!(
+        c.browse(None, &q),
+        Err(Error::Invalid("page size out of range"))
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn genres_are_read_without_a_token() {
+    let (c, server) = client(vec![Canned::json(
+        200,
+        r#"{"data":{"GenreCollection":["Drama",null,"Mystery"]}}"#,
+    )]);
+    assert_eq!(c.genres().unwrap(), ["Drama", "Mystery"]);
+    assert_eq!(sent(&server, 0)["query"], queries::GENRES);
+    assert_eq!(server.requests()[0].header("authorization"), None);
+}
+
+// --- Airing schedule --------------------------------------------------------
+
+fn airing_json(id: u64, at: i64, episode: i64, card: Option<&Value>) -> Value {
+    json!({ "id": 7000 + id, "airingAt": at, "episode": episode, "mediaId": id, "media": card })
+}
+
+fn airing(scope: AiringScope, adult: AdultContent) -> AiringQuery {
+    AiringQuery {
+        range: TimeRange {
+            start: 1_900_000_000,
+            end: 1_900_604_800,
+        },
+        scope,
+        adult,
+        page: PageRequest::first(50),
+    }
+}
+
+#[test]
+fn the_schedule_is_read_and_marks_premieres_and_finales() {
+    let items = [
+        airing_json(1, 1_900_000_000, 1, Some(&card_json(1, false, Some(12)))),
+        airing_json(2, 1_900_000_100, 12, Some(&card_json(2, false, Some(12)))),
+        airing_json(3, 1_900_000_200, 5, Some(&card_json(3, false, None))),
+        airing_json(4, 1_900_000_300, 2, Some(&card_json(4, true, Some(2)))),
+        airing_json(5, 1_900_000_400, 3, None),
+    ];
+    let (c, server) = client(vec![Canned::json(
+        200,
+        &page_json("airingSchedules", &items, true),
+    )]);
+    let p = c
+        .airing(None, &airing(AiringScope::All, AdultContent::Exclude))
+        .unwrap();
+    let body = sent(&server, 0);
+    assert_eq!(body["query"], queries::AIRING);
+    // The range is half-open; the tracker's bounds are both exclusive.
+    assert_eq!(
+        body["variables"],
+        json!({ "page": 1, "perPage": 50, "after": 1_899_999_999, "before": 1_900_604_800,
+                "sort": ["TIME", "ID"] })
+    );
+    assert!(p.has_next);
+    // The adult work is left out; the one without a work is kept.
+    let ids: Vec<u64> = p.items.iter().map(|e| e.media_id.0).collect();
+    assert_eq!(ids, [1, 2, 3, 5]);
+    let e = &p.items;
+    assert_eq!((e[0].episode, e[0].airing_at), (1, 1_900_000_000));
+    assert!(e[0].is_premiere() && !e[0].is_finale());
+    assert!(e[1].is_finale() && !e[1].is_premiere());
+    assert!(!e[2].is_finale());
+    assert_eq!(
+        e[2].card.as_ref().unwrap().media.title.english.as_deref(),
+        Some("Fiction 3")
+    );
+    assert_eq!(e[3].card, None);
+}
+
+#[test]
+fn adult_works_stay_in_the_schedule_when_included() {
+    let items = [airing_json(
+        4,
+        1_900_000_300,
+        2,
+        Some(&card_json(4, true, Some(2))),
+    )];
+    let (c, _s) = client(vec![Canned::json(
+        200,
+        &page_json("airingSchedules", &items, false),
+    )]);
+    let p = c
+        .airing(None, &airing(AiringScope::All, AdultContent::Include))
+        .unwrap();
+    assert_eq!(p.items.len(), 1);
+    assert!(p.items[0].card.as_ref().unwrap().media.is_adult);
+    assert!(p.items[0].is_finale());
+}
+
+#[test]
+fn the_list_schedule_sends_the_works() {
+    let (c, server) = client(vec![Canned::json(
+        200,
+        &page_json("airingSchedules", &[], false),
+    )]);
+    let scope = AiringScope::Media(vec![RemoteId(30), RemoteId(10)]);
+    let p = c
+        .airing(Some(&token()), &airing(scope, AdultContent::Exclude))
+        .unwrap();
+    assert_eq!(p.items.len(), 0);
+    assert_eq!(sent(&server, 0)["variables"]["mediaIds"], json!([30, 10]));
+}
+
+#[test]
+fn an_empty_list_schedule_sends_nothing() {
+    let (c, server) = client(vec![]);
+    let p = c
+        .airing(
+            None,
+            &airing(AiringScope::Media(vec![]), AdultContent::Exclude),
+        )
+        .unwrap();
+    assert_eq!(p, crate::ResultPage::empty(1));
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn bad_schedules_are_refused_before_sending() {
+    let (c, server) = client(vec![]);
+    let with_range = |start, end| AiringQuery {
+        range: TimeRange { start, end },
+        ..airing(AiringScope::All, AdultContent::Exclude)
+    };
+    let max = u64::try_from(i32::MAX).unwrap();
+    assert_eq!(
+        c.airing(None, &with_range(10, 10)),
+        Err(Error::Invalid("empty time range"))
+    );
+    assert_eq!(
+        c.airing(None, &with_range(20, 10)),
+        Err(Error::Invalid("empty time range"))
+    );
+    assert_eq!(
+        c.airing(None, &with_range(10, max + 1)),
+        Err(Error::Invalid("time range out of range"))
+    );
+    let many = AiringScope::Media((0..=MAX_AIRING_MEDIA as u64).map(RemoteId).collect());
+    assert_eq!(
+        c.airing(None, &airing(many, AdultContent::Exclude)),
+        Err(Error::Invalid("too many works for one schedule"))
+    );
+    let mut q = airing(AiringScope::All, AdultContent::Exclude);
+    q.page.page = 0;
+    assert_eq!(
+        c.airing(None, &q),
+        Err(Error::Invalid("page numbers start at 1"))
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn a_schedule_from_the_epoch_and_to_the_last_second_is_allowed() {
+    let (c, server) = client(vec![Canned::json(
+        200,
+        &page_json("airingSchedules", &[], false),
+    )]);
+    let max = u64::try_from(i32::MAX).unwrap();
+    let q = AiringQuery {
+        range: TimeRange { start: 0, end: max },
+        ..airing(AiringScope::All, AdultContent::Exclude)
+    };
+    c.airing(None, &q).unwrap();
+    let vars = &sent(&server, 0)["variables"];
+    assert_eq!(
+        (vars["after"].clone(), vars["before"].clone()),
+        (json!(-1), json!(max))
+    );
+}
+
+#[test]
+fn negative_times_and_episodes_are_decode_errors() {
+    let (c, _s) = client(vec![
+        Canned::json(
+            200,
+            &page_json("airingSchedules", &[airing_json(1, -5, 1, None)], false),
+        ),
+        Canned::json(
+            200,
+            &page_json("airingSchedules", &[airing_json(1, 5, -1, None)], false),
+        ),
+    ]);
+    let q = airing(AiringScope::All, AdultContent::Exclude);
+    assert!(matches!(c.airing(None, &q), Err(Error::Decode(_))));
+    assert!(matches!(c.airing(None, &q), Err(Error::Decode(_))));
+}
+
+#[test]
+fn the_enum_tables_have_no_duplicates() {
+    fn unique<T: PartialEq>(t: &[(&str, T)]) -> bool {
+        t.iter()
+            .enumerate()
+            .all(|(i, (n, v))| t.iter().skip(i + 1).all(|(n2, v2)| n != n2 && v != v2))
+    }
+    assert!(unique(&FORMATS));
+    assert!(unique(&RELEASE_STATUSES));
+    assert!(unique(&SEASONS));
+}
