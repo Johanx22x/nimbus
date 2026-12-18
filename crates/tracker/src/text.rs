@@ -251,7 +251,10 @@ fn named(name: &str) -> Option<char> {
 ///   nothing and are used for blank names;
 /// - the shorthand format controls and the musical symbol beam and slur
 ///   controls;
-/// - the interlinear annotation characters and the tag characters.
+/// - the interlinear annotation characters, the tag characters, and the
+///   default-ignorable code points reserved around the tags and the
+///   variation selectors (U+E0080 to U+E00FF, U+E01F0 to U+E0FFF), which
+///   later versions of Unicode may fill with more invisible characters.
 ///
 /// The joiner and the variation selectors are not here: they are removed
 /// only when nothing visible comes before them ([`is_modifier`]).
@@ -281,6 +284,8 @@ pub fn is_invisible(c: char) -> bool {
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0080}'..='\u{e00ff}'
+            | '\u{e01f0}'..='\u{e0fff}'
     )
 }
 
@@ -521,6 +526,11 @@ mod tests {
             '\u{1bca3}',
             '\u{1d173}',
             '\u{1d17a}',
+            '\u{e0080}',
+            '\u{e00ff}',
+            '\u{e01f0}',
+            '\u{e0200}',
+            '\u{e0fff}',
         ] {
             assert!(is_invisible(c), "{c:?}");
             assert_eq!(single_line(&format!("a{c}b")), "ab", "{c:?}");
@@ -542,6 +552,7 @@ mod tests {
             '\u{1bca4}',
             '\u{1d17b}',
             '\u{2800}',
+            '\u{e1000}',
         ] {
             assert!(!is_invisible(c), "{c:?}");
         }
@@ -589,6 +600,7 @@ mod tests {
             "",
             " ",
             "\u{3164}",
+            "\u{e0200}",
             "\u{2800}\u{2800}",
             "\u{200d}\u{fe0f}",
             "\u{115f} \u{7}",

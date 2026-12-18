@@ -679,6 +679,9 @@ mod tests {
         assert_eq!(one, "Untitled list");
         let missing = cx.update(|cx| list_label_in(&names, "\u{202e}New", cx));
         assert_eq!(missing, "New");
+        // A reserved default-ignorable code point shows nothing either.
+        let reserved = cx.update(|cx| list_labels(&["\u{e0200}".to_owned()], cx));
+        assert_eq!(reserved, ["Untitled list"]);
         cx.update(|cx| cx.set_global(crate::i18n::I18n::new("es")));
         let es = cx.update(|cx| list_labels(&names[2..3], cx));
         assert_eq!(es, ["Lista sin título"]);
