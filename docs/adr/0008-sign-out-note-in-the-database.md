@@ -65,9 +65,10 @@ the secret store has really removed it.
   preferences only.
 - If the removal and the note both fail, the token will load on the
   next start. The app cannot prevent that, so it says so.
-- The login and account messages distinguish a removed token, a pending removal,
-  a device where nothing was stored, and a sign-out the database could
-  not note (`crates/app/src/account.rs`).
+- A sign-out that removed the token shows no message. Three outcomes
+  each get their own: a pending removal, a device where nothing was
+  stored, and a sign-out the database could not note
+  (`crates/app/src/account.rs`).
 
 ## What would reopen it
 
