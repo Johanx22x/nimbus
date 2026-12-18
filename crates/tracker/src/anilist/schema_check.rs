@@ -32,6 +32,7 @@ pub(super) const INTROSPECTION: &str = "query Introspect { __schema {
   queryType { name } mutationType { name }
   types { name kind
     enumValues(includeDeprecated: true) { name isDeprecated }
+    inputFields { name }
     fields(includeDeprecated: true) { name isDeprecated
       args { name defaultValue type { ...T } } type { ...T } } } } }
 fragment T on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } }";
@@ -120,6 +121,8 @@ struct WireType {
     #[serde(rename = "enumValues")]
     enum_values: Option<Vec<WireEnumValue>>,
     fields: Option<Vec<WireField>>,
+    #[serde(rename = "inputFields", default)]
+    input_fields: Option<Vec<WireName>>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +155,7 @@ struct TypeDef {
     fields: BTreeMap<String, Field>,
     /// Name to "is deprecated".
     enum_values: BTreeMap<String, bool>,
+    input_fields: BTreeSet<String>,
 }
 
 pub(super) struct Schema {
@@ -194,12 +198,19 @@ impl Schema {
                 .into_iter()
                 .map(|v| (v.name, v.is_deprecated))
                 .collect();
+            let input_fields = t
+                .input_fields
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.name)
+                .collect();
             types.insert(
                 t.name,
                 TypeDef {
                     kind: t.kind,
                     fields,
                     enum_values,
+                    input_fields,
                 },
             );
         }
@@ -208,6 +219,13 @@ impl Schema {
             mutation: wire.mutation_type.map(|m| m.name),
             types,
         })
+    }
+
+    /// Whether an input object type has this field.
+    pub(super) fn has_input_field(&self, ty: &str, field: &str) -> bool {
+        self.types
+            .get(ty)
+            .is_some_and(|t| t.input_fields.contains(field))
     }
 
     /// The values of an enum type, deprecated ones excluded.
@@ -783,6 +801,11 @@ mod live {
         if have != want {
             failures.push(format!("MediaListStatus is now {have:?}"));
         }
+        // SET_CUSTOM_LISTS sends `{ customLists: [...] }` in a variable,
+        // which the operation check cannot see.
+        if !schema.has_input_field("MediaListOptionsInput", "customLists") {
+            failures.push("MediaListOptionsInput has no customLists".into());
+        }
         let kinds = schema.enum_values("MediaType");
         if !(kinds.contains("ANIME") && kinds.contains("MANGA")) {
             failures.push(format!("MediaType is now {kinds:?}"));
@@ -811,6 +834,16 @@ mod live {
             .expect("media by id");
         assert_eq!(again.id, first.id);
         assert_eq!(again.title, first.title);
+        // Without a token there is no list, so the entry lookup must say
+        // "not in the list" with a null, not an error.
+        let v: serde_json::Value = client
+            .run(
+                queries::ENTRY,
+                &json!({ "mediaId": first.id.0, "type": "MANGA" }),
+                None,
+            )
+            .expect("entry lookup");
+        assert_eq!(v["Media"]["mediaListEntry"], serde_json::Value::Null);
     }
 
     #[test]

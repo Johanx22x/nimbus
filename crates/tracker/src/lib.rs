@@ -30,8 +30,8 @@ pub mod token;
 
 pub use error::Error;
 pub use model::{
-    EntryUpdate, ListEntry, ListStatus, Media, MediaKind, Progress, RemoteId, Score, Title, UserId,
-    Viewer,
+    Capabilities, EntryId, EntryUpdate, ListEntry, ListStatus, MAX_LIST_NAME, Media, MediaKind,
+    Progress, RemoteId, Score, Title, UserId, Viewer, valid_list_name,
 };
 pub use token::AccessToken;
 
@@ -114,4 +114,115 @@ pub trait Tracker: Send + Sync {
     ///
     /// See [`Error`].
     fn update_entry(&self, token: &AccessToken, update: &EntryUpdate) -> Result<ListEntry, Error>;
+
+    /// What this adapter supports beyond the calls above. The calls below
+    /// return [`Error::Unsupported`] when their capability is off.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    /// One entry of the user's list, read fresh; `None` if the work is not
+    /// in the list.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn entry(
+        &self,
+        token: &AccessToken,
+        user: UserId,
+        kind: MediaKind,
+        media: RemoteId,
+    ) -> Result<Option<ListEntry>, Error>;
+
+    /// Removes a work from the user's list. `Ok(false)` if it was not
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without [`Capabilities::remove_entries`].
+    fn remove_entry(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        _kind: MediaKind,
+        _media: RemoteId,
+    ) -> Result<bool, Error> {
+        Err(Error::Unsupported("removing entries"))
+    }
+
+    /// The names of the user's own lists of one kind, read fresh.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without [`Capabilities::custom_lists`].
+    fn custom_lists(&self, _token: &AccessToken, _kind: MediaKind) -> Result<Vec<String>, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Creates a custom list. Returns the names as the tracker now has
+    /// them. An existing name is not an error.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name [`valid_list_name`] refuses.
+    fn create_custom_list(
+        &self,
+        _token: &AccessToken,
+        _kind: MediaKind,
+        _name: &str,
+    ) -> Result<Vec<String>, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Renames a custom list, keeping its entries. May take one request
+    /// per entry; when it stops on an error, calling it again resumes.
+    /// Returns the names as the tracker now has them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] when neither name exists; [`Error::Invalid`]
+    /// when `to` is not a valid name.
+    fn rename_custom_list(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        _kind: MediaKind,
+        _from: &str,
+        _to: &str,
+    ) -> Result<Vec<String>, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Deletes a custom list; its entries stay in the user's list.
+    /// `Ok(false)` if there was no such list.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn delete_custom_list(
+        &self,
+        _token: &AccessToken,
+        _kind: MediaKind,
+        _name: &str,
+    ) -> Result<bool, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
+
+    /// Sets the custom lists a work is in, replacing its earlier set. A
+    /// work not yet in the user's list is added as planned.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a name [`valid_list_name`] refuses.
+    fn set_entry_lists(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        _kind: MediaKind,
+        _media: RemoteId,
+        _lists: &[String],
+    ) -> Result<ListEntry, Error> {
+        Err(Error::Unsupported("custom lists"))
+    }
 }

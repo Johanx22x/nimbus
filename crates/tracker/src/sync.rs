@@ -29,6 +29,7 @@ use std::{collections::BTreeMap, time::SystemTime};
 
 use crate::{
     AccessToken, EntryUpdate, Error, ListEntry, ListStatus, MediaKind, Progress, RemoteId, Tracker,
+    UserId,
 };
 
 /// A work, as both sides know it.
@@ -98,6 +99,15 @@ pub struct Input<'a> {
     pub remote: &'a [ListEntry],
 }
 
+/// The local side a push was decided from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalSide {
+    /// Local progress: the latest change's, never below the stored one.
+    pub progress: Progress,
+    /// Local status with the time it was set, if any.
+    pub status: Option<(ListStatus, SystemTime)>,
+}
+
 /// A change to send to the tracker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Push {
@@ -107,6 +117,12 @@ pub struct Push {
     pub outbox_ids: Vec<u64>,
     /// The oldest of those changes, which orders the batch.
     pub oldest_change: SystemTime,
+    /// What the update was decided from, so [`push`] can decide again.
+    pub local: LocalSide,
+    /// The work was not in the remote list given to [`plan`]. [`push`]
+    /// reads the entry first and creates it only if it is really missing,
+    /// so an incomplete list can never overwrite an entry.
+    pub creates: bool,
 }
 
 /// A change to apply locally.
@@ -114,11 +130,12 @@ pub struct Push {
 pub struct Pull {
     /// The work.
     pub key: WorkKey,
-    /// New local progress; never below the old one.
+    /// New local progress; never below the stored one.
     pub progress: Progress,
     /// New local status, when the remote one wins.
     pub status: Option<ListStatus>,
-    /// The remote entry's timestamp, to store as the status time.
+    /// The remote entry's timestamp, to store as the status time. Set only
+    /// together with `status`.
     pub remote_updated_at: Option<SystemTime>,
 }
 
@@ -141,30 +158,27 @@ struct Pending {
     oldest: SystemTime,
     /// Progress of the latest change: the user's latest intent.
     progress: Progress,
-    latest_at: SystemTime,
     /// Status of the latest change that set one, with its time.
     status: Option<(ListStatus, SystemTime)>,
 }
 
 fn merge_outbox(outbox: &[OutboxChange]) -> BTreeMap<WorkKey, Pending> {
+    // In change order, ties broken by outbox id, so the result does not
+    // depend on the order of the input.
+    let mut changes: Vec<&OutboxChange> = outbox.iter().collect();
+    changes.sort_by_key(|c| (c.changed_at, c.outbox_id));
     let mut out: BTreeMap<WorkKey, Pending> = BTreeMap::new();
-    for c in outbox {
+    for c in changes {
         let p = out.entry(c.key).or_insert_with(|| Pending {
             ids: Vec::new(),
             oldest: c.changed_at,
             progress: c.progress,
-            latest_at: c.changed_at,
             status: None,
         });
         p.ids.push(c.outbox_id);
-        p.oldest = p.oldest.min(c.changed_at);
-        if c.changed_at >= p.latest_at {
-            p.latest_at = c.changed_at;
-            p.progress = c.progress;
-        }
-        if let Some(s) = c.status
-            && p.status.is_none_or(|(_, at)| c.changed_at >= at)
-        {
+        // Later in the sorted order means later or equal in time.
+        p.progress = c.progress;
+        if let Some(s) = c.status {
             p.status = Some((s, c.changed_at));
         }
     }
@@ -181,8 +195,38 @@ fn local_status(p: Option<&Pending>, l: Option<&LocalEntry>) -> Option<(ListStat
         .or_else(|| l.and_then(|l| l.status.zip(l.status_changed_at)))
 }
 
-/// The push for one work with pending changes; `None` when the remote
-/// entry already has everything (rules 1 and 2).
+/// The update one work needs, given the local side and the remote entry;
+/// `None` when the remote entry already has everything (rules 1 and 2).
+fn decide(key: WorkKey, local: LocalSide, r: Option<&ListEntry>) -> Option<EntryUpdate> {
+    let Some(r) = r else {
+        return Some(EntryUpdate {
+            entry: None,
+            kind: key.kind,
+            media: key.id,
+            // A new entry needs a status; a work with progress is being
+            // watched or read.
+            status: Some(local.status.map_or(ListStatus::Current, |(s, _)| s)),
+            progress: Some(local.progress),
+        });
+    };
+    let merged = local.progress.max(r.progress);
+    let status = match local.status {
+        Some((s, at)) if r.updated_at.is_none_or(|ru| at > ru) => s,
+        _ => r.status,
+    };
+    if merged == r.progress && status == r.status {
+        return None;
+    }
+    Some(EntryUpdate {
+        entry: r.entry_id,
+        kind: key.kind,
+        media: key.id,
+        status: (status != r.status).then_some(status),
+        progress: (merged != r.progress).then_some(merged),
+    })
+}
+
+/// The push for one work with pending changes.
 fn push_for(
     key: WorkKey,
     p: &Pending,
@@ -191,72 +235,45 @@ fn push_for(
 ) -> Option<Push> {
     // The latest change's progress, never below what is stored locally
     // (the outbox may be behind the local state).
-    let local_progress = l.map_or(p.progress, |l| l.progress.max(p.progress));
-    let local_status = local_status(Some(p), l);
-    let update = match r {
-        None => EntryUpdate {
-            kind: key.kind,
-            media: key.id,
-            // A new entry needs a status; a work with progress is being
-            // watched or read.
-            status: Some(local_status.map_or(ListStatus::Current, |(s, _)| s)),
-            progress: Some(local_progress),
-        },
-        Some(r) => {
-            let merged = local_progress.max(r.progress);
-            let status = match local_status {
-                Some((s, at)) if r.updated_at.is_none_or(|ru| at > ru) => s,
-                _ => r.status,
-            };
-            if merged == r.progress && status == r.status {
-                return None;
-            }
-            EntryUpdate {
-                kind: key.kind,
-                media: key.id,
-                status: (status != r.status).then_some(status),
-                progress: (merged != r.progress).then_some(merged),
-            }
-        }
+    let local = LocalSide {
+        progress: l.map_or(p.progress, |l| l.progress.max(p.progress)),
+        status: local_status(Some(p), l),
     };
     Some(Push {
-        update,
+        update: decide(key, local, r)?,
         outbox_ids: p.ids.clone(),
         oldest_change: p.oldest,
+        local,
+        creates: r.is_none(),
     })
 }
 
-/// The pull for one remote entry; `None` when local already matches.
+/// The pull for one remote entry; `None` when the stored entry already
+/// matches.
 fn pull_for(
     key: WorkKey,
     r: &ListEntry,
     l: Option<&LocalEntry>,
     p: Option<&Pending>,
 ) -> Option<Pull> {
-    // What the app holds now: the stored entry, raised by any pending
-    // change (the outbox may be ahead of the stored entry, or alone).
-    let local_progress = match (l, p) {
-        (Some(l), Some(p)) => Some(l.progress.max(p.progress)),
-        (Some(l), None) => Some(l.progress),
-        (None, Some(p)) => Some(p.progress),
-        (None, None) => None,
-    };
-    let progress = local_progress.map_or(r.progress, |lp| lp.max(r.progress));
+    // Compared with the stored entry, so the caller raises it even when a
+    // pending change already reached the same value remotely.
+    let stored = l.map(|l| l.progress);
+    let mut progress = r.progress;
+    for lp in [stored, p.map(|p| p.progress)].into_iter().flatten() {
+        progress = progress.max(lp);
+    }
     // The remote status wins unless a local status is newer.
-    let local_status = local_status(p, l);
-    let remote_wins = match local_status {
+    let remote_wins = match local_status(p, l) {
         Some((_, at)) => r.updated_at.is_some_and(|ru| ru >= at),
         None => true,
     };
-    let current = local_status
-        .map(|(s, _)| s)
-        .or_else(|| l.and_then(|l| l.status));
-    let status = (remote_wins && current != Some(r.status)).then_some(r.status);
-    (local_progress != Some(progress) || status.is_some()).then_some(Pull {
+    let status = (remote_wins && l.and_then(|l| l.status) != Some(r.status)).then_some(r.status);
+    (stored != Some(progress) || status.is_some()).then_some(Pull {
         key,
         progress,
         status,
-        remote_updated_at: r.updated_at,
+        remote_updated_at: status.and(r.updated_at),
     })
 }
 
@@ -323,13 +340,41 @@ pub struct PushReport {
     pub stopped_by: Option<Error>,
 }
 
-/// Sends a plan's pushes in order. Stops at the first error, so a lost
-/// session or a rate limit does not burn through the rest of the batch;
-/// everything not sent is reported as remaining.
-pub fn push(tracker: &dyn Tracker, token: &AccessToken, pushes: &[Push]) -> PushReport {
+/// One push: a create first reads the entry, and is decided again against
+/// it if the work turns out to be in the list after all.
+fn send(
+    tracker: &dyn Tracker,
+    token: &AccessToken,
+    user: UserId,
+    p: &Push,
+) -> Result<ListEntry, Error> {
+    if p.creates {
+        let key = WorkKey {
+            kind: p.update.kind,
+            id: p.update.media,
+        };
+        if let Some(existing) = tracker.entry(token, user, key.kind, key.id)? {
+            return match decide(key, p.local, Some(&existing)) {
+                None => Ok(existing),
+                Some(update) => tracker.update_entry(token, &update),
+            };
+        }
+    }
+    tracker.update_entry(token, &p.update)
+}
+
+/// Sends a plan's pushes in order for `user`. Stops at the first error, so
+/// a lost session or a rate limit does not burn through the rest of the
+/// batch; everything not sent is reported as remaining.
+pub fn push(
+    tracker: &dyn Tracker,
+    token: &AccessToken,
+    user: UserId,
+    pushes: &[Push],
+) -> PushReport {
     let mut report = PushReport::default();
     for (i, p) in pushes.iter().enumerate() {
-        match tracker.update_entry(token, &p.update) {
+        match send(tracker, token, user, p) {
             Ok(entry) => {
                 report.done.extend(&p.outbox_ids);
                 report.updated.push(entry);
@@ -354,7 +399,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{LoginFlow, Media, Title, UserId, Viewer};
+    use crate::{EntryId, LoginFlow, Media, Title, Viewer};
 
     fn t(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs)
@@ -393,6 +438,7 @@ mod tests {
     }
     fn remote(id: u64, count: u32, status: ListStatus, at: u64) -> ListEntry {
         ListEntry {
+            entry_id: Some(EntryId(id + 1000)),
             media: Media {
                 id: RemoteId(id),
                 kind: MediaKind::Manga,
@@ -411,6 +457,8 @@ mod tests {
             progress: prog(count, 0),
             score: None,
             updated_at: Some(t(at)),
+            custom_lists: vec![],
+            hidden_from_status_lists: false,
         }
     }
     fn run(outbox: &[OutboxChange], local: &[LocalEntry], remote: &[ListEntry]) -> Plan {
@@ -437,12 +485,14 @@ mod tests {
         assert_eq!(
             p.push[0].update,
             EntryUpdate {
+                entry: Some(EntryId(1010)),
                 kind: MediaKind::Manga,
                 media: RemoteId(10),
                 status: None,
                 progress: Some(prog(5, 0)),
             }
         );
+        assert!(!p.push[0].creates);
         assert_eq!(p.push[0].outbox_ids, vec![1]);
         assert!(p.pull.is_empty(), "{:?}", p.pull);
     }
@@ -495,6 +545,37 @@ mod tests {
             p.pull[0].status, None,
             "the local status must not be undone"
         );
+        assert_eq!(
+            p.pull[0].remote_updated_at, None,
+            "the status time belongs to the status"
+        );
+    }
+
+    #[test]
+    fn outbox_ties_do_not_depend_on_input_order() {
+        let a = change(1, 10, 4, Some(Paused), 100);
+        let b = change(2, 10, 6, Some(Completed), 100);
+        let forward = run(&[a.clone(), b.clone()], &[], &[]);
+        let backward = run(&[b, a], &[], &[]);
+        assert_eq!(forward, backward);
+        // The higher outbox id is the later change.
+        assert_eq!(forward.push[0].update.status, Some(Completed));
+        assert_eq!(forward.push[0].update.progress, Some(prog(6, 0)));
+    }
+
+    #[test]
+    fn a_stale_stored_entry_is_raised_when_the_outbox_settles() {
+        // The change reached the tracker already, but the stored entry is
+        // behind it.
+        let p = run(
+            &[change(1, 10, 7, None, 100)],
+            &[local(10, 5, Some(Current), Some(50))],
+            &[remote(10, 7, Current, 120)],
+        );
+        assert_eq!(p.settled, vec![1]);
+        assert_eq!(p.push, Vec::<Push>::new());
+        assert_eq!(p.pull.len(), 1);
+        assert_eq!(p.pull[0].progress, prog(7, 0));
     }
 
     #[test]
@@ -547,6 +628,7 @@ mod tests {
         );
         assert_eq!(p.push[0].update.status, Some(Current));
         assert_eq!(p.push[0].update.progress, Some(prog(2, 0)));
+        assert!(p.push[0].creates);
         let p = run(&[change(1, 10, 0, Some(Planning), 100)], &[], &[]);
         assert_eq!(p.push[0].update.status, Some(Planning));
     }
@@ -602,10 +684,13 @@ mod tests {
         assert_eq!(p.deferred, vec![1]);
     }
 
-    /// A tracker that records updates and can fail on the n-th one.
+    /// A tracker that records updates, can fail on the n-th one, and holds
+    /// entries that `entry` returns.
+    #[derive(Default)]
     struct Recorder {
         fail_at: Option<usize>,
         calls: Mutex<Vec<EntryUpdate>>,
+        existing: Vec<ListEntry>,
     }
 
     impl Tracker for Recorder {
@@ -643,6 +728,15 @@ mod tests {
         ) -> Result<Vec<Media>, Error> {
             Ok(vec![])
         }
+        fn entry(
+            &self,
+            _: &AccessToken,
+            _: UserId,
+            _: MediaKind,
+            media: RemoteId,
+        ) -> Result<Option<ListEntry>, Error> {
+            Ok(self.existing.iter().find(|e| e.media.id == media).cloned())
+        }
         fn update_entry(&self, _: &AccessToken, u: &EntryUpdate) -> Result<ListEntry, Error> {
             let mut calls = self.calls.lock().unwrap();
             if self.fail_at == Some(calls.len()) {
@@ -664,23 +758,62 @@ mod tests {
         let p = run(&outbox, &[], &[]);
         let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
 
-        let ok = Recorder {
-            fail_at: None,
-            calls: Mutex::new(vec![]),
-        };
-        let r = push(&ok, &token, &p.push);
+        let ok = Recorder::default();
+        let r = push(&ok, &token, UserId(1), &p.push);
         assert_eq!(r.done, vec![0, 1, 2]);
         assert_eq!(r.updated.len(), 3);
         assert!(r.remaining.is_empty() && r.stopped_by.is_none());
 
         let failing = Recorder {
             fail_at: Some(1),
-            calls: Mutex::new(vec![]),
+            ..Recorder::default()
         };
-        let r = push(&failing, &token, &p.push);
+        let r = push(&failing, &token, UserId(1), &p.push);
         assert_eq!(r.done, vec![0]);
         assert_eq!(r.remaining, vec![1, 2]);
         assert_eq!(r.stopped_by, Some(Error::Unauthorized));
         assert_eq!(failing.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_create_never_overwrites_an_entry_missing_from_the_list() {
+        // The work is in the user's list but not in the list given to plan
+        // (e.g. only in a hidden custom list): completed, 120 of 120.
+        let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
+        let mut done = remote(10, 120, Completed, 500);
+        done.hidden_from_status_lists = true;
+        let p = run(&[change(1, 10, 3, None, 100)], &[], &[]);
+        assert!(p.push[0].creates);
+
+        let t1 = Recorder {
+            existing: vec![done.clone()],
+            ..Recorder::default()
+        };
+        let r = push(&t1, &token, UserId(1), &p.push);
+        assert_eq!(t1.calls.lock().unwrap().len(), 0, "nothing to send");
+        assert_eq!(r.done, vec![1]);
+        assert_eq!(r.updated, vec![done.clone()]);
+
+        // Local is ahead of the found entry: an update of that entry, not
+        // a create with a default status.
+        let mut behind = done;
+        behind.progress = prog(2, 0);
+        behind.status = Current;
+        let t2 = Recorder {
+            existing: vec![behind],
+            ..Recorder::default()
+        };
+        push(&t2, &token, UserId(1), &p.push);
+        let calls = t2.calls.lock().unwrap();
+        assert_eq!(
+            calls[0],
+            EntryUpdate {
+                entry: Some(EntryId(1010)),
+                kind: MediaKind::Manga,
+                media: RemoteId(10),
+                status: None,
+                progress: Some(prog(3, 0)),
+            }
+        );
     }
 }

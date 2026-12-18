@@ -19,6 +19,10 @@ pub enum MediaKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RemoteId(pub u64);
 
+/// A list entry's own id on the tracker, distinct from the work's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EntryId(pub u64);
+
 /// A user's id on the tracker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UserId(pub u64);
@@ -135,6 +139,8 @@ impl Score {
 /// One work in the user's list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListEntry {
+    /// The entry's own id, when the tracker has one.
+    pub entry_id: Option<EntryId>,
     /// The work, with its remote id and titles.
     pub media: Media,
     /// Where it sits in the list.
@@ -145,12 +151,19 @@ pub struct ListEntry {
     pub score: Option<Score>,
     /// When the tracker last saw a change to this entry.
     pub updated_at: Option<SystemTime>,
+    /// The user's own lists this entry is in, by name.
+    pub custom_lists: Vec<String>,
+    /// Shown only in the user's own lists, not in the status lists.
+    pub hidden_from_status_lists: bool,
 }
 
 /// A change to one entry of the user's list. Fields left `None` are not
 /// changed; an entry that does not exist yet is created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryUpdate {
+    /// The entry's own id, when known; `None` creates or finds the entry
+    /// by work.
+    pub entry: Option<EntryId>,
     /// Anime or manga.
     pub kind: MediaKind,
     /// The work.
@@ -159,4 +172,26 @@ pub struct EntryUpdate {
     pub status: Option<ListStatus>,
     /// New progress.
     pub progress: Option<Progress>,
+}
+
+/// What an adapter supports beyond lists, progress and status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    /// The user's own named lists: list, create, rename, delete, and
+    /// membership of entries.
+    pub custom_lists: bool,
+    /// Removing an entry from the user's list.
+    pub remove_entries: bool,
+}
+
+/// Longest custom list name accepted, in characters.
+pub const MAX_LIST_NAME: usize = 64;
+
+/// Checks a custom list name: trimmed, 1 to [`MAX_LIST_NAME`] characters,
+/// no control characters. Returns the trimmed name.
+#[must_use]
+pub fn valid_list_name(name: &str) -> Option<&str> {
+    let n = name.trim();
+    (!n.is_empty() && n.chars().count() <= MAX_LIST_NAME && !n.chars().any(char::is_control))
+        .then_some(n)
 }

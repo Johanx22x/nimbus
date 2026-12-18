@@ -162,7 +162,7 @@ fn media_is_mapped() {
 }
 
 #[test]
-fn list_skips_custom_lists_and_null_media() {
+fn list_reads_every_group_once_and_skips_null_media() {
     let entry = |id: u64, status: &str, progress: u32, score: f64, updated: i64| {
         json!({
             "status": status, "progress": progress, "progressVolumes": 2,
@@ -176,13 +176,28 @@ fn list_skips_custom_lists_and_null_media() {
             { "status": "CURRENT", "progress": 1, "media": null },
             null,
         ]},
-        { "isCustomList": true, "entries": [ entry(1, "CURRENT", 12, 85.0, 1_900_000_000) ] },
+        { "isCustomList": true, "entries": [
+            entry(1, "CURRENT", 12, 85.0, 1_900_000_000),
+            // Hidden from the status lists: only here.
+            {
+                "id": 5003, "status": "COMPLETED", "progress": 120, "progressVolumes": 12,
+                "hiddenFromStatusLists": true,
+                "customLists": { "Shelf A": true, "Shelf B": false },
+                "media": media_json(3, "MANGA")
+            },
+        ]},
         null,
     ]}}})
     .to_string();
     let (c, server) = client(vec![Canned::json(200, &body)]);
     let list = c.list(&token(), UserId(42), MediaKind::Manga).unwrap();
-    assert_eq!(list.len(), 2);
+    assert_eq!(list.len(), 3, "{list:?}");
+    let hidden = &list[2];
+    assert_eq!(hidden.media.id, RemoteId(3));
+    assert_eq!(hidden.entry_id, Some(EntryId(5003)));
+    assert_eq!(hidden.status, ListStatus::Completed);
+    assert!(hidden.hidden_from_status_lists);
+    assert_eq!(hidden.custom_lists, vec!["Shelf A".to_owned()]);
     assert_eq!(list[0].media.id, RemoteId(1));
     assert_eq!(list[0].status, ListStatus::Current);
     assert_eq!(
@@ -264,6 +279,7 @@ fn update_sends_only_what_changes() {
         .update_entry(
             &token(),
             &EntryUpdate {
+                entry: None,
                 kind: MediaKind::Manga,
                 media: RemoteId(9),
                 status: Some(ListStatus::Current),
@@ -295,6 +311,7 @@ fn update_sends_only_what_changes() {
         .update_entry(
             &token(),
             &EntryUpdate {
+                entry: None,
                 kind: MediaKind::Anime,
                 media: RemoteId(9),
                 status: None,
@@ -314,6 +331,7 @@ fn update_sends_only_what_changes() {
     c.update_entry(
         &token(),
         &EntryUpdate {
+            entry: None,
             kind: MediaKind::Anime,
             media: RemoteId(9),
             status: Some(ListStatus::Dropped),
@@ -327,6 +345,7 @@ fn update_sends_only_what_changes() {
     );
 
     let nothing = EntryUpdate {
+        entry: None,
         kind: MediaKind::Anime,
         media: RemoteId(9),
         status: None,
@@ -354,4 +373,347 @@ fn every_status_round_trips() {
     for name in STATUS_NAMES {
         assert_eq!(status_name(parse_status(name).unwrap()), name);
     }
+}
+
+fn saved_json(id: u64, lists: &[&str]) -> String {
+    let map: serde_json::Map<String, Value> = lists
+        .iter()
+        .map(|l| ((*l).to_owned(), json!(true)))
+        .collect();
+    json!({ "data": { "SaveMediaListEntry": {
+        "id": 9000 + id, "status": "PLANNING", "progress": 0, "customLists": map,
+        "media": media_json(id, "MANGA")
+    }}})
+    .to_string()
+}
+
+fn names_json(root: &str, anime: &[&str], manga: &[&str]) -> String {
+    json!({ "data": { root: { "mediaListOptions": {
+        "animeList": { "customLists": anime },
+        "mangaList": { "customLists": manga },
+    }}}})
+    .to_string()
+}
+
+fn entry_json(id: u64, lists: &[&str]) -> String {
+    let map: serde_json::Map<String, Value> = lists
+        .iter()
+        .map(|l| ((*l).to_owned(), json!(true)))
+        .collect();
+    json!({ "data": { "Media": { "mediaListEntry": {
+        "id": 9000 + id, "status": "CURRENT", "progress": 4, "customLists": map,
+        "media": media_json(id, "MANGA")
+    }}}})
+    .to_string()
+}
+
+const NOT_IN_LIST: &str = r#"{"data":{"Media":{"mediaListEntry":null}}}"#;
+
+#[test]
+fn the_entry_of_a_work_not_in_the_list_is_none() {
+    let (c, server) = client(vec![
+        Canned::json(200, NOT_IN_LIST),
+        Canned::json(200, &entry_json(4, &["Shelf A"])),
+        Canned::json(
+            404,
+            r#"{"errors":[{"message":"Not Found.","status":404}],"data":{"Media":null}}"#,
+        ),
+    ]);
+    assert_eq!(
+        c.entry(&token(), UserId(42), MediaKind::Manga, RemoteId(4)),
+        Ok(None)
+    );
+    let e = c
+        .entry(&token(), UserId(42), MediaKind::Manga, RemoteId(4))
+        .unwrap()
+        .unwrap();
+    assert_eq!(e.entry_id, Some(EntryId(9004)));
+    // An unknown work is an error, not "not in the list".
+    assert_eq!(
+        c.entry(&token(), UserId(42), MediaKind::Manga, RemoteId(4)),
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        sent(&server, 0)["variables"],
+        json!({ "mediaId": 4, "type": "MANGA" })
+    );
+}
+
+#[test]
+fn custom_list_names_are_read_per_kind() {
+    let (c, _s) = client(vec![
+        Canned::json(
+            200,
+            &names_json("Viewer", &["Watch Later"], &["Shelf A", "Shelf B"]),
+        ),
+        Canned::json(
+            200,
+            &names_json("Viewer", &["Watch Later"], &["Shelf A", "Shelf B"]),
+        ),
+    ]);
+    assert_eq!(
+        c.custom_lists(&token(), MediaKind::Manga).unwrap(),
+        vec!["Shelf A".to_owned(), "Shelf B".to_owned()]
+    );
+    assert_eq!(
+        c.custom_lists(&token(), MediaKind::Anime).unwrap(),
+        vec!["Watch Later".to_owned()]
+    );
+}
+
+#[test]
+fn create_keeps_a_list_made_on_the_site_meanwhile() {
+    // The app last saw only "Shelf A"; meanwhile the user made "Made On
+    // Site" on the tracker's site. The fresh read right before the write
+    // must carry it into the new set.
+    let (c, server) = client(vec![
+        Canned::json(
+            200,
+            &names_json("Viewer", &[], &["Shelf A", "Made On Site"]),
+        ),
+        Canned::json(
+            200,
+            &names_json("UpdateUser", &[], &["Shelf A", "Made On Site", "Shelf New"]),
+        ),
+    ]);
+    let names = c
+        .create_custom_list(&token(), MediaKind::Manga, "  Shelf New ")
+        .unwrap();
+    assert_eq!(names.len(), 3);
+    assert_eq!(sent(&server, 0)["query"], queries::CUSTOM_LISTS);
+    let write = sent(&server, 1);
+    assert_eq!(write["query"], queries::SET_CUSTOM_LISTS);
+    assert_eq!(
+        write["variables"],
+        json!({ "manga": { "customLists": ["Shelf A", "Made On Site", "Shelf New"] } }),
+        "only the manga options are sent, with every fresh name"
+    );
+}
+
+#[test]
+fn create_does_not_write_an_existing_name_or_a_bad_one() {
+    let (c, server) = client(vec![Canned::json(
+        200,
+        &names_json("Viewer", &[], &["Shelf A"]),
+    )]);
+    assert_eq!(
+        c.create_custom_list(&token(), MediaKind::Manga, "Shelf A")
+            .unwrap(),
+        vec!["Shelf A".to_owned()]
+    );
+    for bad in ["", "   ", "a\nb", &"x".repeat(crate::MAX_LIST_NAME + 1)] {
+        assert_eq!(
+            c.create_custom_list(&token(), MediaKind::Manga, bad),
+            Err(Error::Invalid("not a valid list name"))
+        );
+    }
+    assert_eq!(server.requests().len(), 1, "only the read was sent");
+}
+
+#[test]
+fn a_write_the_tracker_did_not_keep_is_an_error() {
+    let (c, _s) = client(vec![
+        Canned::json(200, &names_json("Viewer", &[], &["Shelf A"])),
+        Canned::json(200, &names_json("UpdateUser", &[], &["Shelf A"])),
+    ]);
+    assert!(matches!(
+        c.create_custom_list(&token(), MediaKind::Manga, "Shelf New"),
+        Err(Error::Decode(_))
+    ));
+}
+
+#[test]
+fn rename_moves_entries_then_deletes_the_old_list() {
+    let list = json!({ "data": { "MediaListCollection": { "lists": [
+        { "entries": [
+            { "id": 9001, "status": "CURRENT", "progress": 1,
+              "customLists": { "Old": true, "Other": true }, "media": media_json(1, "MANGA") },
+            { "id": 9002, "status": "CURRENT", "progress": 1,
+              "customLists": { "Old": false }, "media": media_json(2, "MANGA") },
+        ]},
+    ]}}})
+    .to_string();
+    let (c, server) = client(vec![
+        // Fresh read: "Made On Site" appeared meanwhile.
+        Canned::json(
+            200,
+            &names_json("Viewer", &[], &["Old", "Other", "Made On Site"]),
+        ),
+        Canned::json(
+            200,
+            &names_json("UpdateUser", &[], &["Old", "Other", "Made On Site", "New"]),
+        ),
+        Canned::json(200, &list),
+        Canned::json(200, &saved_json(1, &["New", "Old", "Other"])),
+        Canned::json(200, r#"{"data":{"DeleteCustomList":{"deleted":true}}}"#),
+        Canned::json(
+            200,
+            &names_json("Viewer", &[], &["Other", "Made On Site", "New"]),
+        ),
+    ]);
+    let names = c
+        .rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New")
+        .unwrap();
+    assert_eq!(names, vec!["Other", "Made On Site", "New"]);
+    let reqs: Vec<Value> = (0..6).map(|i| sent(&server, i)).collect();
+    assert_eq!(
+        reqs[1]["variables"],
+        json!({ "manga": { "customLists": ["Old", "Other", "Made On Site", "New"] } })
+    );
+    // Only the entry that was in "Old" is touched, by its own id.
+    assert_eq!(reqs[3]["query"], queries::SAVE_ENTRY);
+    assert_eq!(
+        reqs[3]["variables"],
+        json!({ "id": 9001, "mediaId": 1, "customLists": ["Old", "Other", "New"] })
+    );
+    assert_eq!(reqs[4]["query"], queries::DELETE_CUSTOM_LIST);
+    assert_eq!(
+        reqs[4]["variables"],
+        json!({ "name": "Old", "type": "MANGA" })
+    );
+}
+
+#[test]
+fn rename_resumes_and_refuses_unknown_lists() {
+    // "New" exists already (an earlier rename stopped): no set write.
+    let empty_list = r#"{"data":{"MediaListCollection":{"lists":[]}}}"#;
+    let (c, server) = client(vec![
+        Canned::json(200, &names_json("Viewer", &[], &["Old", "New"])),
+        Canned::json(200, empty_list),
+        Canned::json(200, r#"{"data":{"DeleteCustomList":{"deleted":true}}}"#),
+        Canned::json(200, &names_json("Viewer", &[], &["New"])),
+        Canned::json(200, &names_json("Viewer", &[], &["Other"])),
+    ]);
+    c.rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New")
+        .unwrap();
+    let queries_sent: Vec<Value> = (0..4).map(|i| sent(&server, i)["query"].clone()).collect();
+    assert!(!queries_sent.contains(&json!(queries::SET_CUSTOM_LISTS)));
+    assert_eq!(
+        c.rename_custom_list(&token(), UserId(42), MediaKind::Manga, "Old", "New"),
+        Err(Error::NotFound)
+    );
+    assert_eq!(server.requests().len(), 5);
+}
+
+#[test]
+fn delete_list_and_remove_entry() {
+    let (c, server) = client(vec![
+        Canned::json(200, r#"{"data":{"DeleteCustomList":{"deleted":true}}}"#),
+        Canned::json(200, &entry_json(4, &[])),
+        Canned::json(200, r#"{"data":{"DeleteMediaListEntry":{"deleted":true}}}"#),
+        Canned::json(200, NOT_IN_LIST),
+    ]);
+    assert_eq!(
+        c.delete_custom_list(&token(), MediaKind::Anime, "Watch Later"),
+        Ok(true)
+    );
+    assert_eq!(
+        sent(&server, 0)["variables"],
+        json!({ "name": "Watch Later", "type": "ANIME" })
+    );
+    assert_eq!(
+        c.remove_entry(&token(), UserId(42), MediaKind::Manga, RemoteId(4)),
+        Ok(true)
+    );
+    assert_eq!(sent(&server, 2)["query"], queries::DELETE_ENTRY);
+    assert_eq!(sent(&server, 2)["variables"], json!({ "id": 9004 }));
+    // Not in the list: nothing to delete, and no delete is sent.
+    assert_eq!(
+        c.remove_entry(&token(), UserId(42), MediaKind::Manga, RemoteId(4)),
+        Ok(false)
+    );
+    assert_eq!(server.requests().len(), 4);
+}
+
+#[test]
+fn set_entry_lists_updates_or_adds_as_planned() {
+    let (c, server) = client(vec![
+        Canned::json(200, &entry_json(4, &["Shelf A"])),
+        Canned::json(200, &saved_json(4, &["Shelf B"])),
+        Canned::json(200, NOT_IN_LIST),
+        Canned::json(200, &saved_json(5, &["Shelf A"])),
+        Canned::json(200, &entry_json(6, &[])),
+        Canned::json(200, &saved_json(6, &[])),
+    ]);
+    let lists = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let e = c
+        .set_entry_lists(
+            &token(),
+            UserId(42),
+            MediaKind::Manga,
+            RemoteId(4),
+            &lists(&["Shelf B"]),
+        )
+        .unwrap();
+    assert_eq!(e.custom_lists, lists(&["Shelf B"]));
+    assert_eq!(
+        sent(&server, 1)["variables"],
+        json!({ "id": 9004, "mediaId": 4, "customLists": ["Shelf B"] })
+    );
+    c.set_entry_lists(
+        &token(),
+        UserId(42),
+        MediaKind::Manga,
+        RemoteId(5),
+        &lists(&["Shelf A", " Shelf A "]),
+    )
+    .unwrap();
+    assert_eq!(
+        sent(&server, 3)["variables"],
+        json!({ "mediaId": 5, "status": "PLANNING", "customLists": ["Shelf A"] })
+    );
+    // The tracker answered with other lists than asked: an error.
+    assert!(matches!(
+        c.set_entry_lists(
+            &token(),
+            UserId(42),
+            MediaKind::Manga,
+            RemoteId(6),
+            &lists(&["Shelf A"])
+        ),
+        Err(Error::Decode(_))
+    ));
+}
+
+#[test]
+fn update_sends_the_entry_id_when_known() {
+    let (c, server) = client(vec![Canned::json(200, &saved_json(9, &[]))]);
+    c.update_entry(
+        &token(),
+        &EntryUpdate {
+            entry: Some(EntryId(77)),
+            kind: MediaKind::Manga,
+            media: RemoteId(9),
+            status: Some(ListStatus::Planning),
+            progress: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sent(&server, 0)["variables"],
+        json!({ "id": 77, "mediaId": 9, "status": "PLANNING" })
+    );
+}
+
+#[test]
+fn capabilities_are_declared() {
+    let (c, _s) = client(vec![]);
+    let caps = c.capabilities();
+    assert!(caps.custom_lists && caps.remove_entries);
+}
+
+#[test]
+fn both_custom_list_shapes_are_read() {
+    assert_eq!(
+        enabled_lists(Some(json!({ "B": true, "A": true, "C": false }))),
+        vec!["A".to_owned(), "B".to_owned()]
+    );
+    assert_eq!(
+        enabled_lists(Some(json!([
+            { "name": "B", "enabled": true },
+            { "name": "C", "enabled": false }
+        ]))),
+        vec!["B".to_owned()]
+    );
+    assert_eq!(enabled_lists(Some(Value::Null)), Vec::<String>::new());
 }

@@ -39,6 +39,9 @@ pub enum Error {
     /// The request was refused before it was sent, e.g. no client id
     /// configured or a search text that is too long.
     Invalid(&'static str),
+    /// The adapter does not support this call; see
+    /// [`crate::Capabilities`].
+    Unsupported(&'static str),
 }
 
 impl Error {
@@ -76,6 +79,7 @@ impl fmt::Display for Error {
             Self::Transport(m) => write!(f, "network error: {m}"),
             Self::Decode(m) => write!(f, "unexpected response from the tracker: {m}"),
             Self::Invalid(m) => write!(f, "request refused: {m}"),
+            Self::Unsupported(what) => write!(f, "this tracker does not support {what}"),
         }
     }
 }

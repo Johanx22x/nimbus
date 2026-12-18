@@ -17,13 +17,20 @@ macro_rules! media_fields {
 macro_rules! entry_fields {
     () => {
         concat!(
-            "status progress progressVolumes score(format: POINT_100) updatedAt media { ",
+            "id status progress progressVolumes score(format: POINT_100) updatedAt ",
+            "hiddenFromStatusLists customLists media { ",
             media_fields!(),
             " }"
         )
     };
 }
 
+/// The selection of the custom list names, both kinds.
+macro_rules! custom_list_fields {
+    () => {
+        "mediaListOptions { animeList { customLists } mangaList { customLists } }"
+    };
+}
 /// Who the token belongs to.
 pub const VIEWER: &str = "query Viewer { Viewer { id name } }";
 
@@ -52,20 +59,65 @@ pub const SEARCH: &str = concat!(
     " } } }"
 );
 
-/// Creates or changes one list entry. Never run against the live API in
-/// tests: the schema check validates it by introspection only.
+/// The logged-in user's entry for one work, `null` when the work is not
+/// in the list. Through `Media.mediaListEntry` rather than `MediaList`:
+/// a missing entry is then `null`, not an error status (measured: a
+/// `MediaList` lookup for an unknown user answers HTTP 500).
+pub const ENTRY: &str = concat!(
+    "query Entry($mediaId: Int!, $type: MediaType!) { ",
+    "Media(id: $mediaId, type: $type) { mediaListEntry { ",
+    entry_fields!(),
+    " } } }"
+);
+
+/// The names of the user's custom lists, both kinds.
+pub const CUSTOM_LISTS: &str = concat!(
+    "query CustomLists { Viewer { ",
+    custom_list_fields!(),
+    " } }"
+);
+
+// The mutations below are never run against the live API in tests: the
+// schema check validates them by introspection only.
+
+/// Creates or changes one list entry. Variables that are left out are not
+/// changed.
 pub const SAVE_ENTRY: &str = concat!(
-    "mutation Save($mediaId: Int!, $status: MediaListStatus, $progress: Int, $progressVolumes: Int) { ",
-    "SaveMediaListEntry(mediaId: $mediaId, status: $status, progress: $progress, progressVolumes: $progressVolumes) { ",
+    "mutation Save($id: Int, $mediaId: Int!, $status: MediaListStatus, $progress: Int, ",
+    "$progressVolumes: Int, $customLists: [String]) { ",
+    "SaveMediaListEntry(id: $id, mediaId: $mediaId, status: $status, progress: $progress, ",
+    "progressVolumes: $progressVolumes, customLists: $customLists) { ",
     entry_fields!(),
     " } }"
 );
 
+/// Replaces the set of custom list names of one kind: only the variable of
+/// that kind is sent. Always preceded by a fresh read of the names.
+pub const SET_CUSTOM_LISTS: &str = concat!(
+    "mutation SetLists($anime: MediaListOptionsInput, $manga: MediaListOptionsInput) { ",
+    "UpdateUser(animeListOptions: $anime, mangaListOptions: $manga) { ",
+    custom_list_fields!(),
+    " } }"
+);
+
+/// Deletes one custom list; its entries stay in the user's list.
+pub const DELETE_CUSTOM_LIST: &str = "mutation DeleteList($name: String!, $type: MediaType!) { \
+    DeleteCustomList(customList: $name, type: $type) { deleted } }";
+
+/// Removes one entry from the user's list, by the entry's own id.
+pub const DELETE_ENTRY: &str =
+    "mutation DeleteEntry($id: Int!) { DeleteMediaListEntry(id: $id) { deleted } }";
+
 /// Every operation, with its name, for the schema check.
-pub const ALL: [(&str, &str); 5] = [
+pub const ALL: [(&str, &str); 10] = [
     ("VIEWER", VIEWER),
     ("LIST", LIST),
     ("MEDIA", MEDIA),
     ("SEARCH", SEARCH),
+    ("ENTRY", ENTRY),
+    ("CUSTOM_LISTS", CUSTOM_LISTS),
     ("SAVE_ENTRY", SAVE_ENTRY),
+    ("SET_CUSTOM_LISTS", SET_CUSTOM_LISTS),
+    ("DELETE_CUSTOM_LIST", DELETE_CUSTOM_LIST),
+    ("DELETE_ENTRY", DELETE_ENTRY),
 ];
