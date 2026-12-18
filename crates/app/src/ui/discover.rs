@@ -3300,8 +3300,13 @@ mod tests {
         let (view, cx) = windowed(&f, cx);
         view.update(cx, |v, cx| v.set_visible(true, cx));
         cx.run_until_parked();
+        // Typed into the field, as a reader would.
+        let field = view.read_with(cx, |v, _| v.controls.search.clone());
+        cx.update(|window, cx| window.focus(&field.read(cx).focus_handle(cx), cx));
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(SEARCH_DEBOUNCE);
+        cx.run_until_parked();
         view.update(cx, |v, cx| {
-            v.set_search("kite", cx);
             v.set_sort(DiscoverSort::Score, cx);
             v.update_filters(|f| f.year = Some(2026), cx);
             v.set_tab(MediaKind::Manga, cx);
@@ -3310,6 +3315,7 @@ mod tests {
         });
         view.read_with(cx, |v, cx| {
             assert_eq!(v.caption(cx), "Top rated · “kite” · 2026");
+            assert_eq!(v.controls.search.read(cx).text(), "kite");
         });
         view.update(cx, DiscoverView::show_trending);
         settle_in(cx);
@@ -3346,6 +3352,29 @@ mod tests {
         view.update(cx, |v, cx| v.set_title_order(TitleOrder::Romaji, cx));
         settle(cx);
         assert_eq!(f.fake.count("browse"), reads + 1, "only the score list");
+    }
+
+    #[gpui::test]
+    fn clearing_a_list_narrowed_only_by_a_search_reads_again(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=3);
+        f.fake.put_work(RemoteKind::Anime, 4, "Kite Season", false);
+        let view = headless(&f, cx);
+        // Searched before anything was read: only that list is in memory.
+        view.update(cx, |v, cx| v.set_search("kite", cx));
+        show(&view, cx);
+        settle(cx);
+        assert_eq!(ids(&view, cx), [4]);
+        let reads = f.fake.count("browse");
+        view.update(cx, DiscoverView::clear_filters);
+        settle(cx);
+        view.read_with(cx, |v, _| assert_eq!(v.filters(), Filters::default()));
+        assert_eq!(
+            f.fake.count("browse"),
+            reads + 1,
+            "the trending list is read"
+        );
+        assert_eq!(ids(&view, cx), [1, 2, 3, 4]);
     }
 
     #[gpui::test]
