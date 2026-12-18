@@ -157,7 +157,7 @@ nav-home = Home
 nav-schedule = Schedule
 nav-search = Search
 nav-search-keys = Ctrl K
-spotlight-airs-today = Episode { $episode } airs today { $time }
+spotlight-airs-today = Episode { $episode } airs today at { $time }
 spotlight-behind = { $count ->
     [one] You are one episode behind
    *[other] You are { $count } episodes behind
@@ -205,4 +205,5 @@ palette-tracker = From the tracker
 palette-goto = Go to
 palette-nothing = Nothing matches.
 palette-searching = Searching the tracker…
+palette-not-in-lists = Not in your lists yet
 palette-keys = ↑ ↓ move · Enter opens · Esc closes

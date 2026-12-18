@@ -135,8 +135,13 @@ fn chip_for(item: &Item, airings: &[Airing], now: SystemTime, tz: &TimeZone) -> 
             .filter(|a| a.at <= now)
             .map(|a| a.episode)
             .max();
+        // Only a show being watched can be behind; a planned one is not.
         if let Some(latest) = aired
             && latest > item.progress
+            && matches!(
+                item.status,
+                ListStatus::Current | ListStatus::Repeating | ListStatus::Paused
+            )
         {
             return Chip::Behind(latest - item.progress);
         }
@@ -253,6 +258,25 @@ pub fn week_span(now: SystemTime, tz: &TimeZone) -> Option<(SystemTime, SystemTi
     let today = local_date(now, tz)?;
     let end = today.checked_add(jiff::Span::new().days(7)).ok()?;
     Some((day_start(today, tz)?, day_start(end, tz)?))
+}
+
+/// How long until what Home shows goes out of date: the next local
+/// midnight, or the next airing after `now` if that comes first.
+#[must_use]
+pub fn next_refresh(
+    airings: &[Airing],
+    now: SystemTime,
+    tz: &TimeZone,
+) -> Option<std::time::Duration> {
+    let tomorrow = local_date(now, tz)?.tomorrow().ok()?;
+    let midnight = day_start(tomorrow, tz)?;
+    let next = airings
+        .iter()
+        .map(|a| a.at)
+        .filter(|at| *at > now)
+        .min()
+        .map_or(midnight, |at| at.min(midnight));
+    next.duration_since(now).ok()
 }
 
 /// Seven days from today, with the episodes of the user's works on each.
@@ -479,6 +503,49 @@ mod tests {
         let west = TimeZone::fixed(jiff::tz::offset(-10));
         let slides = spotlight(&items, &airings, noon(), &west);
         assert!(matches!(slides[0].chip, Chip::AirsToday { episode: 4, .. }));
+    }
+
+    #[test]
+    fn a_planned_show_is_never_behind() {
+        let items = vec![
+            anime(1, "Someday", ListStatus::Planning, 0),
+            anime(2, "On Hold", ListStatus::Paused, 1),
+        ];
+        let aired = |id, episode| Airing {
+            work: key(id),
+            episode,
+            at: noon() - HOUR,
+        };
+        let slides = spotlight(&items, &[aired(1, 3), aired(2, 3)], noon(), &TimeZone::UTC);
+        assert_eq!(titles(&slides), ["On Hold"]);
+        assert_eq!(slides[0].chip, Chip::Behind(2));
+    }
+
+    #[test]
+    fn home_refreshes_at_midnight_or_the_next_airing() {
+        let tz = TimeZone::UTC;
+        assert_eq!(next_refresh(&[], noon(), &tz), Some(HOUR * 12));
+        let at = |h| Airing {
+            work: key(1),
+            episode: 1,
+            at: noon() + HOUR * h,
+        };
+        assert_eq!(next_refresh(&[at(30), at(3)], noon(), &tz), Some(HOUR * 3));
+        assert_eq!(next_refresh(&[at(20)], noon(), &tz), Some(HOUR * 12));
+    }
+
+    #[test]
+    fn the_week_spans_a_daylight_saving_change() {
+        // Central European time; summer time starts on 28 March 2027.
+        let tz = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        // 2027-03-25, a Thursday, 12:00 UTC.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_hours(499_284 + 99 * 24);
+        let (from, until) = week_span(now, &tz).unwrap();
+        assert_eq!(until.duration_since(from).unwrap(), HOUR * (7 * 24 - 1));
+        let days = week(&[], &[], now, &tz);
+        assert_eq!(days.len(), 7);
+        assert_eq!(days[0].date, jiff::civil::date(2027, 3, 25));
+        assert_eq!(days[6].date, jiff::civil::date(2027, 3, 31));
     }
 
     #[test]

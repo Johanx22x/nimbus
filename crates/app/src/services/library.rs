@@ -10,7 +10,11 @@
 //! so nothing on disk is ever hidden; an entry with no local work is
 //! "tracker only".
 
-use std::{path::PathBuf, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::SystemTime,
+};
 
 use tracker::{ListEntry, ListStatus, sync::WorkKey as RemoteKey};
 
@@ -140,7 +144,13 @@ fn entry_total(e: &ListEntry) -> Option<u32> {
 pub fn items(local: &LocalSnapshot, remote: &RemoteSnapshot, tab: MediaKind) -> Vec<Item> {
     let kind = convert::tab_kind(tab);
     let mut out = Vec::new();
-    let mut linked = Vec::new();
+    let mut linked = HashSet::new();
+    // By id, so joining stays linear in a library of thousands. The first
+    // entry for an id wins, as a search from the front would find.
+    let mut by_id: HashMap<tracker::RemoteId, &ListEntry> = HashMap::new();
+    for e in remote.entries.iter().filter(|e| e.media.kind == kind) {
+        by_id.entry(e.media.id).or_insert(e);
+    }
     for w in local
         .works
         .iter()
@@ -150,12 +160,7 @@ pub fn items(local: &LocalSnapshot, remote: &RemoteSnapshot, tab: MediaKind) -> 
             .link
             .as_ref()
             .and_then(|l| convert::to_remote_id(&l.remote_id));
-        let entry = remote_id.and_then(|id| {
-            remote
-                .entries
-                .iter()
-                .find(|e| e.media.kind == kind && e.media.id == id)
-        });
+        let entry = remote_id.and_then(|id| by_id.get(&id).copied());
         let read = w
             .progress
             .highest_completed
@@ -167,7 +172,7 @@ pub fn items(local: &LocalSnapshot, remote: &RemoteSnapshot, tab: MediaKind) -> 
             .map(convert::to_remote_status);
         let local_activity = w.progress.updated_at.map(convert::to_system_time);
         if let Some(id) = remote_id {
-            linked.push(id);
+            linked.insert(id);
         }
         out.push(Item {
             key: WorkKey::Local(w.work.id),

@@ -35,9 +35,9 @@ pub struct Settings {
     pub home: HomeSettings,
 }
 
-/// A section of Home.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// A section of Home. The settings file names sections by
+/// [`HomeSection::key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HomeSection {
     /// The Spotlight carousel.
     Spotlight,
@@ -45,25 +45,41 @@ pub enum HomeSection {
     ThisWeek,
     /// What is new in the library folders.
     RecentlyAdded,
-    /// A section this version does not know, from a newer one's file.
-    #[serde(other)]
-    Unknown,
 }
 
 impl HomeSection {
     /// Every section, in the default order.
     pub const ALL: [Self; 3] = [Self::Spotlight, Self::ThisWeek, Self::RecentlyAdded];
+
+    /// The section's name in the settings file.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Spotlight => "spotlight",
+            Self::ThisWeek => "this_week",
+            Self::RecentlyAdded => "recently_added",
+        }
+    }
+
+    /// The section a name in the settings file stands for, if this
+    /// version knows it.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.key() == key)
+    }
 }
 
-/// Home's layout. Sections missing from `order` follow in the default
-/// order, so a section added later shows up without a migration.
+/// Home's layout, by section name. Sections missing from `order` follow
+/// in the default order, so a section added later shows up without a
+/// migration; names this version does not know are kept as they are, so
+/// a newer version finds its sections where it left them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HomeSettings {
-    /// Sections in the order the user put them.
-    pub order: Vec<HomeSection>,
-    /// Sections the user hid.
-    pub hidden: Vec<HomeSection>,
+    /// Section names in the order the user put them.
+    pub order: Vec<String>,
+    /// Names of the sections the user hid.
+    pub hidden: Vec<String>,
 }
 
 impl HomeSettings {
@@ -71,35 +87,51 @@ impl HomeSettings {
     #[must_use]
     pub fn layout(&self) -> Vec<(HomeSection, bool)> {
         let mut out: Vec<HomeSection> = Vec::new();
-        for s in self.order.iter().chain(&HomeSection::ALL) {
-            if *s != HomeSection::Unknown && !out.contains(s) {
-                out.push(*s);
+        let saved = self.order.iter().filter_map(|k| HomeSection::from_key(k));
+        for s in saved.chain(HomeSection::ALL) {
+            if !out.contains(&s) {
+                out.push(s);
             }
         }
         out.into_iter()
-            .map(|s| (s, !self.hidden.contains(&s)))
+            .map(|s| (s, !self.hidden.iter().any(|h| h == s.key())))
             .collect()
     }
 
     /// Shows a hidden section, or hides a shown one.
     pub fn toggle(&mut self, section: HomeSection) {
-        if let Some(at) = self.hidden.iter().position(|s| *s == section) {
-            self.hidden.remove(at);
+        let key = section.key();
+        if self.hidden.iter().any(|h| h == key) {
+            self.hidden.retain(|h| h != key);
         } else {
-            self.hidden.push(section);
+            self.hidden.push(key.to_owned());
         }
     }
 
-    /// Moves `section` one place up (`by` -1) or down (`by` 1), if it can.
+    /// Moves `section` one place up (`by` -1) or down (`by` 1) among the
+    /// known sections, if it can. Unknown names keep their places.
     pub fn shift(&mut self, section: HomeSection, by: isize) {
-        let mut order: Vec<HomeSection> = self.layout().into_iter().map(|(s, _)| s).collect();
-        let Some(at) = order.iter().position(|s| *s == section) else {
+        let mut known: Vec<HomeSection> = self.layout().into_iter().map(|(s, _)| s).collect();
+        let Some(at) = known.iter().position(|s| *s == section) else {
             return;
         };
-        let Some(to) = at.checked_add_signed(by).filter(|to| *to < order.len()) else {
+        let Some(to) = at.checked_add_signed(by).filter(|to| *to < known.len()) else {
             return;
         };
-        order.swap(at, to);
+        known.swap(at, to);
+        // Known names fill the slots known names held; unknown ones stay.
+        let mut next = known.into_iter();
+        let mut order: Vec<String> = Vec::new();
+        for key in &self.order {
+            if HomeSection::from_key(key).is_some() {
+                if let Some(s) = next.next() {
+                    order.push(s.key().to_owned());
+                }
+            } else if !order.contains(key) {
+                order.push(key.clone());
+            }
+        }
+        order.extend(next.map(|s| s.key().to_owned()));
         self.order = order;
     }
 }
@@ -339,6 +371,35 @@ mod tests {
         );
         home.toggle(HomeSection::Spotlight);
         assert!(home.layout().iter().all(|(_, shown)| *shown));
+    }
+
+    #[test]
+    fn a_duplicated_hidden_section_shows_again_with_one_toggle() {
+        let mut home: HomeSettings =
+            toml::from_str("hidden = [\"spotlight\", \"spotlight\"]\n").unwrap();
+        assert!(!home.layout()[0].1);
+        home.toggle(HomeSection::Spotlight);
+        assert!(home.layout()[0].1);
+    }
+
+    #[test]
+    fn unknown_sections_survive_edits_and_the_file() {
+        let text = "order = [\"from_the_future\", \"this_week\"]\nhidden = [\"also_new\"]\n";
+        let mut home: HomeSettings = toml::from_str(text).unwrap();
+        home.shift(HomeSection::ThisWeek, 1);
+        home.toggle(HomeSection::RecentlyAdded);
+        let saved = toml::to_string(&home).unwrap();
+        let back: HomeSettings = toml::from_str(&saved).unwrap();
+        assert_eq!(back.order[0], "from_the_future");
+        assert!(back.hidden.contains(&"also_new".to_owned()));
+        assert_eq!(
+            back.layout(),
+            [
+                (HomeSection::Spotlight, true),
+                (HomeSection::ThisWeek, true),
+                (HomeSection::RecentlyAdded, false)
+            ]
+        );
     }
 
     #[test]

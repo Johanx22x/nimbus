@@ -205,4 +205,5 @@ palette-tracker = Del tracker
 palette-goto = Ir a
 palette-nothing = No hay coincidencias.
 palette-searching = Buscando en el tracker…
+palette-not-in-lists = Aún no está en tus listas
 palette-keys = ↑ ↓ mover · Intro abre · Esc cierra

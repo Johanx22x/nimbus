@@ -78,6 +78,13 @@ pub struct HomeView {
     recent: Vec<Item>,
     carousel: Carousel,
     customizing: bool,
+    /// Home is the screen on top.
+    visible: bool,
+    /// The window is focused.
+    active: bool,
+    /// Rebuilds at the next local midnight or airing time.
+    refresh: Option<Task<()>>,
+    rebuilds: usize,
     scroll: SmoothScrollHandle,
 }
 
@@ -87,11 +94,19 @@ fn motion(cx: &App) -> bool {
     !cx.reduce_motion()
 }
 
+fn spotlight_shown(cx: &App) -> bool {
+    Prefs::settings(cx)
+        .home
+        .layout()
+        .contains(&(HomeSection::Spotlight, true))
+}
+
 impl HomeView {
     /// Home over `services`, drawing art through `images`.
     pub fn new(
         services: Entity<Services>,
         images: Entity<ImageCache>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
@@ -103,8 +118,13 @@ impl HomeView {
         })
         .detach();
         cx.observe_global::<Prefs>(|this, cx| {
-            this.sync_motion(cx);
+            this.sync_playing(cx);
             cx.notify();
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.active = window.is_window_active();
+            this.sync_playing(cx);
         })
         .detach();
         let mut this = Self {
@@ -125,6 +145,10 @@ impl HomeView {
                 fade_timer: None,
             },
             customizing: false,
+            visible: true,
+            active: window.is_window_active(),
+            refresh: None,
+            rebuilds: 0,
             scroll: SmoothScrollHandle::new(),
         };
         this.rebuild(cx);
@@ -132,6 +156,7 @@ impl HomeView {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.rebuilds += 1;
         let s = self.services.read(cx);
         let items: Vec<Item> = MediaKind::ALL
             .into_iter()
@@ -150,6 +175,16 @@ impl HomeView {
         self.slides = home::spotlight(&items, &airings, now, &tz);
         self.days = home::week(&items, &airings, now, &tz);
         self.recent = home::recently_added(&items, RECENT);
+        // Days and chips change at midnight and as episodes air.
+        self.refresh = home::next_refresh(&airings, now, &tz).map(|wait| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.rebuild(cx);
+                    cx.notify();
+                });
+            })
+        });
         // Keep showing the same work if it is still there.
         let index = old
             .and_then(|k| self.slides.iter().position(|s| s.item.key == k))
@@ -157,6 +192,7 @@ impl HomeView {
         if index != self.carousel.index || self.carousel.timer.is_none() {
             self.carousel.index = index;
             self.carousel.previous = None;
+            self.carousel.since = None;
             self.carousel.elapsed = Duration::ZERO;
             self.schedule(cx);
         }
@@ -186,14 +222,37 @@ impl HomeView {
         self.customizing
     }
 
-    fn playing(&self, cx: &App) -> bool {
-        motion(cx) && !self.carousel.hovered && self.slides.len() > 1
+    /// How many times Home picked its works again, for tests.
+    #[must_use]
+    pub fn rebuilds(&self) -> usize {
+        self.rebuilds
     }
 
-    /// Starts the timer for what is left of the current slide's time.
+    /// Whether the Spotlight's timer runs: Home on top in a focused
+    /// window, the Spotlight shown and not under the pointer, motion
+    /// allowed, and more than one slide.
+    fn playing(&self, cx: &App) -> bool {
+        self.visible
+            && self.active
+            && motion(cx)
+            && spotlight_shown(cx)
+            && !self.carousel.hovered
+            && self.slides.len() > 1
+    }
+
+    /// Adds the time since the slide last resumed to its elapsed time.
+    fn bank(&mut self, cx: &mut Context<Self>) {
+        if let Some(since) = self.carousel.since.take() {
+            let now = cx.background_executor().now();
+            self.carousel.elapsed += now.saturating_duration_since(since);
+        }
+    }
+
+    /// Starts the timer for what is left of the current slide's time, or
+    /// stops it when the Spotlight should hold still.
     fn schedule(&mut self, cx: &mut Context<Self>) {
+        self.bank(cx);
         self.carousel.timer = None;
-        self.carousel.since = None;
         self.carousel.runs += 1;
         if !self.playing(cx) {
             return;
@@ -237,6 +296,7 @@ impl HomeView {
             }
             self.carousel.index = index;
         }
+        self.carousel.since = None;
         self.carousel.elapsed = Duration::ZERO;
         self.schedule(cx);
         cx.notify();
@@ -248,20 +308,31 @@ impl HomeView {
             return;
         }
         self.carousel.hovered = hovered;
-        if let Some(since) = self.carousel.since.take() {
-            let now = cx.background_executor().now();
-            self.carousel.elapsed += now.saturating_duration_since(since);
+        self.schedule(cx);
+        cx.notify();
+    }
+
+    /// Home came on top or went behind another screen. A hidden Home gets
+    /// no unhover event, so the pointer counts as gone.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if !visible {
+            self.carousel.hovered = false;
         }
         self.schedule(cx);
         cx.notify();
     }
 
-    /// Follows a change of the system's reduce-motion setting.
-    fn sync_motion(&mut self, cx: &mut Context<Self>) {
+    /// Starts or stops the timer after something `playing` reads changed.
+    fn sync_playing(&mut self, cx: &mut Context<Self>) {
         let running = self.carousel.timer.is_some();
         if running != self.playing(cx) {
             if !motion(cx) {
                 self.carousel.previous = None;
+                self.carousel.since = None;
                 self.carousel.elapsed = Duration::ZERO;
             }
             self.schedule(cx);
@@ -324,7 +395,7 @@ fn weekday(day: Weekday, cx: &App) -> SharedString {
 /// The ids and label of a section's row in the customize dialog.
 fn section_ids(s: HomeSection) -> (&'static str, &'static str, &'static str, &'static str) {
     match s {
-        HomeSection::Spotlight | HomeSection::Unknown => (
+        HomeSection::Spotlight => (
             "home-section-spotlight",
             "home-toggle-spotlight",
             "home-up-spotlight",
@@ -881,7 +952,6 @@ impl Render for HomeView {
                 HomeSection::Spotlight => self.spotlight(cx),
                 HomeSection::ThisWeek => Some(self.this_week(cx)),
                 HomeSection::RecentlyAdded => self.recently_added(cx),
-                HomeSection::Unknown => None,
             };
             sections.extend(element);
         }
@@ -958,7 +1028,10 @@ mod tests {
         let services = cx.new(|_| Services::detached());
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(n))), cx));
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
-        let (view, cx) = cx.add_window_view(|_, cx| HomeView::new(services, images, cx));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| HomeView::new(services, images, window, cx));
+        // The Spotlight plays only in a focused window.
+        cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         (view, cx)
     }
@@ -1086,5 +1159,83 @@ mod tests {
         assert!(!view.read_with(cx, |v, _| v.customizing()));
         assert!(cx.debug_bounds("spotlight").is_none(), "hidden");
         assert!(cx.debug_bounds("home-week-open").is_some());
+    }
+
+    #[gpui::test]
+    fn an_unfocused_window_holds_the_spotlight(cx: &mut TestAppContext) {
+        let (view, cx) = home(cx, 6);
+        wait(cx, Duration::from_secs(2));
+        cx.deactivate_window();
+        wait(cx, INTERVAL * 3);
+        assert_eq!(index(&view, cx), 0, "no autoplay while unfocused");
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        wait(cx, Duration::from_secs(5));
+        assert_eq!(index(&view, cx), 1, "it resumes with the time it had left");
+    }
+
+    #[gpui::test]
+    fn a_hidden_spotlight_does_not_play(cx: &mut TestAppContext) {
+        let (view, cx) = home(cx, 6);
+        cx.update(|_, cx| Prefs::update(cx, |s| s.home.toggle(HomeSection::Spotlight)));
+        cx.run_until_parked();
+        wait(cx, INTERVAL * 3);
+        assert_eq!(index(&view, cx), 0);
+    }
+
+    #[gpui::test]
+    fn leaving_home_banks_the_slide_time_and_forgets_the_pointer(cx: &mut TestAppContext) {
+        let (view, cx) = home(cx, 6);
+        wait(cx, Duration::from_secs(3));
+        let spot = cx.debug_bounds("spotlight").unwrap();
+        cx.simulate_mouse_move(spot.center(), None, Modifiers::none());
+        view.update(cx, |v, cx| v.set_visible(false, cx));
+        wait(cx, INTERVAL * 2);
+        assert_eq!(index(&view, cx), 0, "hidden: still");
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        wait(cx, Duration::from_secs(4));
+        assert_eq!(index(&view, cx), 1, "shown again: the rest of its time");
+    }
+
+    #[gpui::test]
+    fn home_picks_its_works_again_when_an_episode_airs(cx: &mut TestAppContext) {
+        use crate::services::{
+            home::{Airing, FixedAiring},
+            search::NoSearch,
+        };
+        init(cx);
+        let soon = SystemTime::now() + Duration::from_secs(60);
+        let airing = FixedAiring(vec![Airing {
+            work: tracker::sync::WorkKey {
+                kind: RKind::Anime,
+                id: tracker::RemoteId(1),
+            },
+            episode: 2,
+            at: soon,
+        }]);
+        cx.update(|cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(airing),
+                search: Arc::new(NoSearch),
+            });
+        });
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(2))), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| HomeView::new(services, images, window, cx));
+        cx.run_until_parked();
+        let before = view.read_with(cx, |v, _| v.rebuilds());
+        wait(cx, Duration::from_secs(59));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.rebuilds()),
+            before,
+            "not before"
+        );
+        wait(cx, Duration::from_secs(2));
+        assert!(
+            view.read_with(cx, |v, _| v.rebuilds()) > before,
+            "a rebuild was due when the episode aired"
+        );
     }
 }

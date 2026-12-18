@@ -43,7 +43,10 @@ impl RemoteHit {
 /// Where tracker search results come from.
 ///
 /// A call may block on the network: the palette makes it off the UI
-/// thread, after the typing has paused.
+/// thread, after the typing has paused, and drops the answer if the
+/// query changed meanwhile. An implementation must give up after a few
+/// seconds (a request timeout) rather than wait forever: a call that
+/// never returns holds a background thread for the rest of the session.
 pub trait SearchSource: Send + Sync {
     /// Works matching `query`, best first.
     fn search(&self, query: &str) -> Vec<RemoteHit>;
@@ -91,7 +94,12 @@ impl SearchSource for FixedSearch {
         let mut hits: Vec<(u32, &Media)> = self
             .catalogue
             .iter()
-            .filter_map(|m| best(&want, media_names(m)).map(|s| (s, m)))
+            .filter_map(|m| {
+                media_names(m)
+                    .filter_map(|n| score(&want, &normalise(n)))
+                    .max()
+                    .map(|s| (s, m))
+            })
             .collect();
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
         hits.into_iter()
@@ -127,7 +135,11 @@ pub fn score(query: &str, name: &str) -> Option<u32> {
     if name.starts_with(query) {
         return Some(shorter(900));
     }
-    if name.split(' ').any(|w| w.starts_with(query)) || name.contains(&format!(" {query}")) {
+    // At the start of any word: a match right after a space.
+    if name
+        .match_indices(query)
+        .any(|(at, _)| name.as_bytes().get(at.wrapping_sub(1)) == Some(&b' '))
+    {
         return Some(shorter(700));
     }
     if let Some(at) = name.find(query) {
@@ -148,11 +160,6 @@ pub fn score(query: &str, name: &str) -> Option<u32> {
     Some(300u32.saturating_sub(gaps.min(299)))
 }
 
-/// The best score of any of `names` against a normalised query.
-fn best<'a>(query: &str, names: impl Iterator<Item = &'a str>) -> Option<u32> {
-    names.filter_map(|n| score(query, &normalise(n))).max()
-}
-
 /// The names an item is known by: its title, and the tracker's titles and
 /// synonyms when it has an entry.
 fn item_names(item: &Item) -> impl Iterator<Item = &str> {
@@ -160,21 +167,62 @@ fn item_names(item: &Item) -> impl Iterator<Item = &str> {
         .chain(item.entry.iter().flat_map(|e| media_names(&e.media)))
 }
 
-/// The items matching `query`, best first; ties go to the most recent
-/// activity, then the title. An empty query matches nothing.
-#[must_use]
-pub fn rank<'a>(items: &'a [Item], query: &str) -> Vec<&'a Item> {
-    let want = normalise(query);
-    let mut hits: Vec<(u32, &Item)> = items
-        .iter()
-        .filter_map(|i| best(&want, item_names(i)).map(|s| (s, i)))
-        .collect();
-    hits.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.activity.cmp(&a.1.activity))
-            .then_with(|| a.1.title.cmp(&b.1.title))
-    });
-    hits.into_iter().map(|(_, i)| i).collect()
+/// The library prepared for searching: every item with its names
+/// normalised once, so a keystroke only compares strings.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryIndex {
+    items: Vec<Item>,
+    names: Vec<Vec<String>>,
+}
+
+impl LibraryIndex {
+    /// Indexes `items`.
+    #[must_use]
+    pub fn new(items: Vec<Item>) -> Self {
+        let names = items
+            .iter()
+            .map(|i| {
+                let mut n: Vec<String> = item_names(i).map(normalise).collect();
+                n.sort();
+                n.dedup();
+                n
+            })
+            .collect();
+        Self { items, names }
+    }
+
+    /// The items, in the order indices refer to.
+    #[must_use]
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// The indices of the items matching `query`, best first; ties go to
+    /// the most recent activity, then the title. An empty query matches
+    /// nothing.
+    #[must_use]
+    pub fn rank(&self, query: &str) -> Vec<usize> {
+        let want = normalise(query);
+        let mut hits: Vec<(u32, usize)> = self
+            .names
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, names)| {
+                names
+                    .iter()
+                    .filter_map(|n| score(&want, n))
+                    .max()
+                    .map(|s| (s, ix))
+            })
+            .collect();
+        let items = &self.items;
+        hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| items[b.1].activity.cmp(&items[a.1].activity))
+                .then_with(|| items[a.1].title.cmp(&items[b.1].title))
+        });
+        hits.into_iter().map(|(_, ix)| ix).collect()
+    }
 }
 
 /// Whether a label matches `query`, for the palette's commands.
@@ -213,19 +261,24 @@ mod tests {
         library::items(&LocalSnapshot::default(), &remote, MediaKind::Anime)
     }
 
-    fn titles(v: &[&Item]) -> Vec<String> {
-        v.iter().map(|i| i.title.clone()).collect()
+    fn rank(items: &[Item], query: &str) -> Vec<String> {
+        let index = LibraryIndex::new(items.to_vec());
+        index
+            .rank(query)
+            .into_iter()
+            .map(|ix| index.items()[ix].title.clone())
+            .collect()
     }
 
     #[test]
     fn prefixes_beat_words_beat_letters_in_order() {
         let all = items();
         assert_eq!(
-            titles(&rank(&all, "kit")),
+            rank(&all, "kit"),
             ["Kite Season", "Kitchen Tales", "Skies of Kites"]
         );
         // Letters in order, with gaps: k-t-s.
-        assert_eq!(titles(&rank(&all, "kts"))[0], "Kite Season");
+        assert_eq!(rank(&all, "kts")[0], "Kite Season");
         assert_eq!(rank(&all, "zzz").len(), 0);
         assert_eq!(rank(&all, "").len(), 0);
     }
@@ -233,9 +286,9 @@ mod tests {
     #[test]
     fn synonyms_and_other_titles_match_with_the_shared_normalisation() {
         let all = items();
-        assert_eq!(titles(&rank(&all, "ORCHARD of")), ["Glass Orchard"]);
-        assert_eq!(titles(&rank(&all, "kaju-en")), ["Glass Orchard"]);
-        assert_eq!(titles(&rank(&all, "quiet   station!")), ["Quiet Station"]);
+        assert_eq!(rank(&all, "ORCHARD of"), ["Glass Orchard"]);
+        assert_eq!(rank(&all, "kaju-en"), ["Glass Orchard"]);
+        assert_eq!(rank(&all, "quiet   station!"), ["Quiet Station"]);
     }
 
     #[test]
