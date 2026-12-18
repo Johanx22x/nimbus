@@ -834,6 +834,15 @@ impl Tracker for Client {
         self.read_episodes(token, id)
     }
 
+    fn media_versions(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        ids: &[RemoteId],
+    ) -> Result<Vec<(RemoteId, u64)>, Error> {
+        self.read_versions(token, kind, ids)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             custom_lists: true,

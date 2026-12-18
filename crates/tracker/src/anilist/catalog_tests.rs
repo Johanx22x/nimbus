@@ -77,6 +77,7 @@ fn details_json() -> String {
         json!({ "id": 900, "status": "CURRENT", "progress": 3, "score": 80,
                 "media": { "id": 5, "type": "ANIME" } }),
     );
+    o.insert("updatedAt".into(), json!(1_900_000_500));
     json!({ "data": { "Media": m } }).to_string()
 }
 
@@ -142,6 +143,12 @@ fn a_work_page_is_read_whole() {
         })
     );
     assert_eq!(d.ended, None);
+    assert_eq!(d.updated_at, Some(1_900_000_500));
+    // A copy of the page written out leaves the user's entry behind.
+    let kept: crate::MediaDetails =
+        serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+    assert_eq!(kept.list_entry, None);
+    assert_eq!(kept.card, d.card);
     let entry = d.list_entry.unwrap();
     assert_eq!(entry.status, ListStatus::Current);
     assert_eq!(entry.progress.count, 3);

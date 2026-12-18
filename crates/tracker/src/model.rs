@@ -21,7 +21,9 @@ pub enum MediaKind {
 
 /// A work's id on the tracker. Unique within a [`MediaKind`]; some
 /// trackers number anime and manga separately.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct RemoteId(pub u64);
 
 /// A list entry's own id on the tracker, distinct from the work's id.
@@ -92,7 +94,7 @@ pub enum TitleForm {
 }
 
 /// A work's title in the forms trackers commonly hold.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Title {
     /// Romanised original title.
     pub romaji: Option<String>,
@@ -151,7 +153,7 @@ impl Title {
 }
 
 /// A work as the tracker describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Media {
     /// Id on the tracker.
     pub id: RemoteId,

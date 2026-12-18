@@ -129,6 +129,7 @@ impl CatalogFake {
             started: None,
             ended: None,
             list_entry: None,
+            updated_at: Some(1),
         });
         RemoteKey {
             kind,
@@ -385,6 +386,20 @@ impl Tracker for CatalogFake {
             return Err(Error::AdultHidden);
         }
         Ok(found.clone())
+    }
+
+    fn media_versions(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        ids: &[RemoteId],
+    ) -> Result<Vec<(RemoteId, u64)>, Error> {
+        let s = self.call("versions", token, AdultContent::Exclude)?;
+        Ok(s.works
+            .iter()
+            .filter(|w| w.card.media.kind == kind && ids.contains(&w.card.media.id))
+            .filter_map(|w| Some((w.card.media.id, w.updated_at?)))
+            .collect())
     }
 
     fn media_facts(

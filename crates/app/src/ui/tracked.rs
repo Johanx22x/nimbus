@@ -7,6 +7,12 @@
 //! Each work's sections are kept in memory under the session they were
 //! read with, so coming back to a work or a tab draws at once.
 //!
+//! What the last run kept on disk ([`Catalog::peek_details`] and its
+//! kin) is drawn at once, before the read; the read then replaces it
+//! only if the tracker's answer differs. The kept page has no list
+//! entry, so the user's entry comes from the lists already synced. When
+//! the next episode airs, the page and its episodes are read again.
+//!
 //! Both the tracker's own work page ([`RemoteWorkView`](super::remote_work::RemoteWorkView))
 //! and the page of a work in the user's lists ([`WorkView`](super::work::WorkView))
 //! keep one, and draw it with the same components. Everything here
@@ -33,10 +39,19 @@ use super::{
 use crate::services::{
     Services,
     catalog::{Catalog, ReadTag},
+    catalog_cache::{
+        Kept,
+        ttl::{AIRED_GRACE, AIRED_RECHECK},
+    },
 };
 
 /// Most works whose sections are kept.
 const KEPT_WORKS: usize = 16;
+
+/// Reads again, a little further apart each time, while the tracker
+/// still names an episode whose time has passed as the next: 5, 10, 20
+/// and 40 minutes after it.
+const MAX_AIRED_RETRIES: u32 = 4;
 
 /// Seconds after a failure that could pass (offline, a read that did not
 /// finish) before showing the page again reads it again.
@@ -94,6 +109,11 @@ pub struct Tracked {
     sections_tag: Option<ReadTag>,
     /// The section reads under way, for the open work.
     reads: Vec<Task<()>>,
+    /// Reads the page again when its next episode airs.
+    airing_timer: Option<Task<()>>,
+    /// Reads again since the next episode's time passed with the tracker
+    /// still naming it, at most [`MAX_AIRED_RETRIES`].
+    aired_retries: u32,
     /// Now, for tests; the clock otherwise.
     now: Option<u64>,
     /// The rows of related works and of recommendations.
@@ -140,6 +160,8 @@ impl Tracked {
             recent: VecDeque::new(),
             sections_tag: None,
             reads: Vec::new(),
+            airing_timer: None,
+            aired_retries: 0,
             now: None,
             related_row: CoverRow::new(),
             recommended_row: CoverRow::new(),
@@ -236,6 +258,7 @@ impl Tracked {
         let other = self.key != Some(key);
         if other {
             self.stop_reads();
+            self.aired_retries = 0;
             self.tab = self.first_tab;
             self.spoilers = false;
             self.synopsis_open = false;
@@ -282,6 +305,7 @@ impl Tracked {
     /// to show. The sections read are kept.
     pub fn close(&mut self) {
         self.stop_reads();
+        self.airing_timer = None;
         self.load = None;
         self.key = None;
         self.state = PageState::Idle;
@@ -497,6 +521,7 @@ impl Tracked {
             self.read_part(
                 key,
                 Part::Facts,
+                move |c: &Catalog| c.peek_facts(key),
                 move |c: &Catalog| c.facts_tagged(key),
                 |s| s.facts = Load::Loading,
                 |s, r| s.facts = r.map_or_else(Load::Failed, |f| Load::Ready(Arc::new(f))),
@@ -513,6 +538,7 @@ impl Tracked {
             self.read_part(
                 key,
                 Part::Episodes,
+                move |c: &Catalog| c.peek_episodes(key),
                 move |c: &Catalog| c.episodes_tagged(key),
                 |s| s.episodes = Load::Loading,
                 |s, r| s.episodes = r.map_or_else(Load::Failed, |e| Load::Ready(Arc::new(e))),
@@ -536,6 +562,7 @@ impl Tracked {
             self.read_part(
                 key,
                 part,
+                move |c: &Catalog| c.peek_staff(key, at),
                 move |c: &Catalog| c.staff_tagged(key, at),
                 |s| s.staff.state = Load::Loading,
                 |s, r| fill(&mut s.staff, r),
@@ -545,6 +572,7 @@ impl Tracked {
             self.read_part(
                 key,
                 part,
+                move |c: &Catalog| c.peek_characters(key, at),
                 move |c: &Catalog| c.characters_tagged(key, at),
                 |s| s.characters.state = Load::Loading,
                 |s, r| fill(&mut s.characters, r),
@@ -553,15 +581,19 @@ impl Tracked {
         }
     }
 
-    /// Runs `read` on the catalogue's runner and hands its answer to
-    /// `apply`, if it was read under the session the kept sections were.
+    /// Hands `apply` what the disk kept for the section (`peek`), if
+    /// anything; unless that is fresh, runs `read` on the catalogue's
+    /// runner and hands its answer to `apply`, if it was read under the
+    /// session the kept sections were. The page is told only of a change.
+    #[allow(clippy::too_many_arguments)] // One read, its peek and its two steps.
     fn read_part<V: TrackedHost, T: Send + 'static>(
         &mut self,
         key: RemoteKey,
         part: Part,
+        peek: impl FnOnce(&Catalog) -> Option<Kept<T>>,
         read: impl FnOnce(&Catalog) -> (Result<T, Error>, ReadTag) + Send + 'static,
         mark: impl FnOnce(&mut Sections),
-        apply: impl FnOnce(&mut Sections, Result<T, Failure>) + 'static,
+        apply: impl Fn(&mut Sections, Result<T, Failure>) + 'static,
         cx: &mut Context<V>,
     ) {
         let Some(catalog) = self.services.read(cx).catalog().cloned() else {
@@ -570,7 +602,18 @@ impl Tracked {
         let Some(s) = self.sections.get_mut(&key) else {
             return;
         };
-        mark(s);
+        let kept = (Some(catalog.tag()) == self.sections_tag)
+            .then(|| peek(&catalog))
+            .flatten();
+        match kept {
+            Some(k) => {
+                apply(s, Ok(k.value));
+                if k.fresh {
+                    return;
+                }
+            }
+            None => mark(s),
+        }
         let (tx, rx) = async_channel::bounded(1);
         let reader = Arc::clone(&catalog);
         catalog.run(Box::new(move || {
@@ -593,9 +636,16 @@ impl Tracked {
                     }
                 };
                 if let Some(s) = this.sections.get_mut(&key) {
+                    let before = s.clone();
+                    // A failure to read again leaves what is drawn.
+                    if result.is_err() && before.ready(part) {
+                        return;
+                    }
                     apply(s, result);
-                    v.tracked_changed(Some(part), cx);
-                    cx.notify();
+                    if *s != before {
+                        v.tracked_changed(Some(part), cx);
+                        cx.notify();
+                    }
                 }
             });
         }));
@@ -614,9 +664,26 @@ impl Tracked {
             self.state = PageState::Failed(Failure::Unavailable);
             return;
         };
-        self.state = PageState::Loading;
         // What it is read under now; the read says what it used.
-        self.loaded = Some(catalog.tag());
+        let tag = catalog.tag();
+        // The page drawn stays while the read runs, if it is this work's
+        // under this session; a page of another session never does.
+        let showing = self.loaded == Some(tag)
+            && matches!(&self.state, PageState::Ready(d) if same_work(d, key));
+        self.loaded = Some(tag);
+        if !showing {
+            // What the last run kept, drawn at once; the read below
+            // replaces it only if the tracker's answer differs.
+            match catalog.peek_details(key) {
+                Some(k) => {
+                    let d = self.with_list_entry(k.value, tag, cx);
+                    self.state = PageState::Ready(Box::new(d));
+                    self.details_ready(tag, cx);
+                    self.follow_airing(cx);
+                }
+                None => self.state = PageState::Loading,
+            }
+        }
         // A blocking read: on the catalogue's own runner, not GPUI's pool.
         let (tx, rx) = async_channel::bounded(1);
         let reader = Arc::clone(&catalog);
@@ -646,16 +713,26 @@ impl Tracked {
                     return;
                 }
                 this.loaded = Some(tag);
-                this.state = match result {
-                    Ok(details) => PageState::Ready(Box::new(details)),
+                let state = match result {
+                    Ok(details) => {
+                        PageState::Ready(Box::new(this.with_list_entry(details, tag, cx)))
+                    }
                     Err(e) => {
                         tracing::info!("cannot read the work's page: {e}");
                         this.failed_at = Some(this.now());
                         PageState::Failed(Failure::of(&e))
                     }
                 };
+                // The same page as drawn: nothing to tell.
+                if state == this.state {
+                    this.follow_airing(cx);
+                    this.ensure_sections(cx);
+                    return;
+                }
+                this.state = state;
                 if matches!(this.state, PageState::Ready(_)) {
                     this.details_ready(tag, cx);
+                    this.follow_airing(cx);
                 }
                 v.tracked_changed(None, cx);
                 cx.notify();
@@ -664,10 +741,88 @@ impl Tracked {
     }
 }
 
-/// Adds a page of credits to `list`, or marks it failed.
+/// Whether `d` is the page of `key`.
+fn same_work(d: &MediaDetails, key: RemoteKey) -> bool {
+    d.card.media.kind == key.kind && d.card.media.id == key.id
+}
+
+impl Tracked {
+    /// `d` with the user's entry from the synced lists when it has none:
+    /// a page kept on disk is kept without it. Only the lists of the
+    /// account `tag` was read under.
+    fn with_list_entry(&self, mut d: MediaDetails, tag: ReadTag, cx: &gpui::App) -> MediaDetails {
+        if d.list_entry.is_some() || tag.viewer.is_none() {
+            return d;
+        }
+        let remote = self.services.read(cx).remote();
+        if remote.owner != tag.viewer {
+            return d;
+        }
+        d.list_entry = remote
+            .entries
+            .iter()
+            .find(|e| e.media.kind == d.card.media.kind && e.media.id == d.card.media.id)
+            .cloned();
+        d
+    }
+
+    /// Reads the page and its episodes again a minute after the next
+    /// episode airs, while the page is open; and while the tracker still
+    /// names it once its time passed, again after a growing wait, at
+    /// most [`MAX_AIRED_RETRIES`] times.
+    fn follow_airing<V: TrackedHost>(&mut self, cx: &mut Context<V>) {
+        let (Some(key), Some(d)) = (self.key, self.details()) else {
+            self.airing_timer = None;
+            return;
+        };
+        let Some(next) = d.card.next_airing else {
+            self.airing_timer = None;
+            return;
+        };
+        let now = self.now();
+        let due = next.airing_at.saturating_add(AIRED_GRACE.as_secs());
+        let (wait, retry) = if due > now {
+            self.aired_retries = 0;
+            (due - now, false)
+        } else if self.aired_retries < MAX_AIRED_RETRIES {
+            // A second past the catalogue's own recheck, so the read asks.
+            let step = AIRED_RECHECK.as_secs() << self.aired_retries;
+            (step + 1, true)
+        } else {
+            self.airing_timer = None;
+            return;
+        };
+        let wait = std::time::Duration::from_secs(wait);
+        self.airing_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |v: &mut V, cx| {
+                let this = v.tracked();
+                if this.key != Some(key) {
+                    return;
+                }
+                this.airing_timer = None;
+                if retry {
+                    this.aired_retries += 1;
+                }
+                if let Some(s) = this.sections.get_mut(&key)
+                    && matches!(s.episodes, Load::Ready(_) | Load::Failed(_))
+                {
+                    s.episodes = Load::Idle;
+                }
+                this.load(cx);
+            });
+        }));
+    }
+}
+
+/// Adds a page of credits to `list`, or marks it failed. The first page
+/// starts the list again: read again, it replaces what was drawn.
 fn fill<T>(list: &mut details::Paged<T>, r: Result<tracker::Credits<T>, Failure>) {
     match r {
         Ok(c) => {
+            if c.page.page <= 1 {
+                list.items.clear();
+            }
             list.items.extend(c.page.items);
             list.total = c.total.or(list.total);
             list.next = c.page.has_next.then(|| c.page.page.saturating_add(1));

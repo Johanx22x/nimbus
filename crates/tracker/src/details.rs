@@ -10,7 +10,7 @@
 use crate::{ImageUrl, MediaCard, ResultPage, catalog::SeasonYear};
 
 /// What a work was adapted from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SourceMaterial {
     /// Made for this release.
     Original,
@@ -45,7 +45,7 @@ pub enum SourceMaterial {
 }
 
 /// What a ranking counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RankKind {
     /// Best scored.
     Rated,
@@ -54,7 +54,7 @@ pub enum RankKind {
 }
 
 /// Over which works a ranking runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RankScope {
     /// Every work.
     AllTime,
@@ -66,7 +66,7 @@ pub enum RankScope {
 
 /// A place in one of the tracker's rankings, such as "#75 highest rated
 /// all time".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Ranking {
     /// The place, from 1.
     pub rank: u32,
@@ -77,7 +77,7 @@ pub struct Ranking {
 }
 
 /// A descriptive tag, with how well it fits the work.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WorkTag {
     /// Its name.
     pub name: String,
@@ -88,7 +88,7 @@ pub struct WorkTag {
 }
 
 /// How a related work relates to this one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Relation {
     /// An adaptation of this work.
     Adaptation,
@@ -119,7 +119,7 @@ pub enum Relation {
 }
 
 /// A work related to this one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RelatedWork {
     /// How it relates.
     pub relation: Relation,
@@ -128,7 +128,7 @@ pub struct RelatedWork {
 }
 
 /// A trailer, on one of the video hosts the adapter knows.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Trailer {
     /// The page that plays it, for the browser: always `https`, on a
     /// host the adapter lists, with an id of plain characters.
@@ -138,7 +138,7 @@ pub struct Trailer {
 }
 
 /// The facts, tags and links of a work's page.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkFacts {
     /// Minutes per episode (anime).
     pub duration: Option<u32>,
@@ -167,7 +167,7 @@ pub struct WorkFacts {
 }
 
 /// A character's or a person's name and picture.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Person {
     /// The tracker's id.
     pub id: u64,
@@ -180,7 +180,7 @@ pub struct Person {
 }
 
 /// How big a character's part is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CharacterRole {
     /// A main character.
     Main,
@@ -191,7 +191,7 @@ pub enum CharacterRole {
 }
 
 /// Who voices a character.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct VoiceCredit {
     /// The actor.
     pub actor: Person,
@@ -200,7 +200,7 @@ pub struct VoiceCredit {
 }
 
 /// A character of a work.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct CharacterCredit {
     /// The character.
     pub character: Person,
@@ -211,7 +211,7 @@ pub struct CharacterCredit {
 }
 
 /// A member of a work's staff.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct StaffCredit {
     /// The person.
     pub person: Person,
@@ -220,7 +220,7 @@ pub struct StaffCredit {
 }
 
 /// One page of a work's characters or staff.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Credits<T> {
     /// The page.
     pub page: ResultPage<T>,
@@ -229,7 +229,7 @@ pub struct Credits<T> {
 }
 
 /// One episode of a work, as far as the tracker knows it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct EpisodeInfo {
     /// Its number, from 1.
     pub number: u32,

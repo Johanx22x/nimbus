@@ -251,10 +251,27 @@ fn rig_in<'a>(
     (w, h): (f32, f32),
     open: RemoteKey,
 ) -> Rig<'a> {
+    let c = Arc::new(Catalog::new(fake.clone(), shared, runner, Arc::new(|| {})));
+    rig_over(cx, c, None, (w, h), open)
+}
+
+/// The page over `catalog` in a window `w` × `h`, with `open` open, and
+/// the lists `lists` synced, if any.
+fn rig_over(
+    cx: &mut TestAppContext,
+    catalog: Arc<Catalog>,
+    lists: Option<crate::services::model::RemoteSnapshot>,
+    (w, h): (f32, f32),
+    open: RemoteKey,
+) -> Rig<'_> {
     crate::ui::library::tests::init(cx);
     let services = cx.new(|_| Services::detached());
-    let c = Arc::new(Catalog::new(fake.clone(), shared, runner, Arc::new(|| {})));
-    services.update(cx, |s, _| s.set_catalog(c));
+    services.update(cx, |s, cx| {
+        s.set_catalog(catalog);
+        if let Some(lists) = lists {
+            s.apply(crate::services::worker::Event::Remote(Arc::new(lists)), cx);
+        }
+    });
     let images = cx.new(|_| ImageCache::new(1024 * 1024));
     let view = cx.new(|cx| {
         let mut v = RemoteWorkView::new(services, images, cx);
@@ -1278,6 +1295,312 @@ fn a_click_on_a_card_half_out_of_view_brings_it_in_with_its_ring(cx: &mut TestAp
     assert!(
         card.left() - focus_ring >= strip.left() - px(0.01),
         "{card:?} and its ring in view of {strip:?}"
+    );
+}
+
+/// A catalogue over `fake` keeping its answers in `dir`, its clock at
+/// `clock`, signed in as the tests' account.
+fn kept_catalog(
+    fake: &Arc<CatalogFake>,
+    dir: &std::path::Path,
+    runner: Runner,
+    clock: &Arc<Mutex<std::time::SystemTime>>,
+) -> Arc<Catalog> {
+    let shared = SharedSession::default();
+    shared.set(Some(session(None)));
+    let disk = crate::services::catalog_cache::DiskCache::new(
+        storage::CatalogCache::open(dir, storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+    );
+    let clock = Arc::clone(clock);
+    Arc::new(
+        Catalog::new(fake.clone(), shared, runner, Arc::new(|| {}))
+            .keeping_in(disk)
+            .with_clock(Arc::new(move || *clock.lock().unwrap()))
+            .with_pace(std::time::Duration::ZERO),
+    )
+}
+
+fn at(secs: u64) -> Arc<Mutex<std::time::SystemTime>> {
+    Arc::new(Mutex::new(
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+    ))
+}
+
+/// The lists of the tests' account, with work 1 in them.
+fn lists_with_one() -> crate::services::model::RemoteSnapshot {
+    crate::services::model::RemoteSnapshot {
+        entries: vec![tracker::fake::entry(
+            MediaKind::Anime,
+            1,
+            "Kite Season",
+            ListStatus::Current,
+            3,
+        )],
+        owner: Some(session(None).viewer.id),
+        ..Default::default()
+    }
+}
+
+/// What the last run read, kept on disk.
+fn last_run(
+    fake: &Arc<CatalogFake>,
+    dir: &std::path::Path,
+    clock: &Arc<Mutex<std::time::SystemTime>>,
+) {
+    let c = kept_catalog(fake, dir, inline_runner(), clock);
+    let k = key(MediaKind::Anime, 1);
+    let page = tracker::PageRequest::first(crate::ui::work_details::CREDITS_PER_PAGE);
+    c.details_tagged(k).0.unwrap();
+    c.facts_tagged(k).0.unwrap();
+    c.characters_tagged(k, page).0.unwrap();
+    c.staff_tagged(k, page).0.unwrap();
+}
+
+#[gpui::test]
+fn a_page_kept_from_the_last_run_draws_on_the_first_frame(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    last_run(&fake, dir.path(), &clock);
+    let calls = fake.calls().len();
+
+    let (jobs, runner) = held();
+    let c = kept_catalog(&fake, dir.path(), runner, &clock);
+    let mut rig = rig_over(
+        cx,
+        Arc::clone(&c),
+        Some(lists_with_one()),
+        (1600.0, 3200.0),
+        key(MediaKind::Anime, 1),
+    );
+    // Nothing has run, yet the page and its sections are drawn.
+    assert!(matches!(
+        rig.view.read_with(rig.cx, |v, _| v.state().clone()),
+        PageState::Ready(_)
+    ));
+    assert!(rig.has("work-related") && rig.has("work-character-0") && rig.has("work-staff-0"));
+    // The user's entry comes from the synced lists, not the disk.
+    assert!(rig.has("remote-work-status"));
+    // Fresh: only the page's own read and the lists' check of kept
+    // pages are asked, and neither asks the tracker anything.
+    assert_eq!(run_held(&jobs, &mut rig), 2);
+    assert_eq!(run_held(&jobs, &mut rig), 0);
+    assert_eq!(c.requests().total(), 0, "{:?}", c.requests().all());
+    assert_eq!(fake.calls().len(), calls);
+    assert!(rig.has("remote-work-status"));
+}
+
+#[gpui::test]
+fn a_stale_kept_page_is_drawn_then_replaced_by_the_new_one(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    last_run(&fake, dir.path(), &clock);
+    *clock.lock().unwrap() += std::time::Duration::from_hours(2);
+    fake.edit_work(1, |d| d.synopsis = Some("A new synopsis.".into()));
+
+    let (jobs, runner) = held();
+    let c = kept_catalog(&fake, dir.path(), runner, &clock);
+    let mut rig = rig_over(cx, c, None, (1600.0, 3200.0), key(MediaKind::Anime, 1));
+    let synopsis = |rig: &mut Rig<'_>| {
+        rig.view.read_with(rig.cx, |v, _| match v.state() {
+            PageState::Ready(d) => d.synopsis.clone(),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        synopsis(&mut rig).as_deref(),
+        Some("The story of Kite Season.")
+    );
+    run_held(&jobs, &mut rig);
+    assert_eq!(synopsis(&mut rig).as_deref(), Some("A new synopsis."));
+}
+
+#[gpui::test]
+fn the_page_is_read_again_when_its_next_episode_airs(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    let c = kept_catalog(&fake, dir.path(), inline_runner(), &clock);
+    let mut rig = rig_over(cx, c, None, (1600.0, 3200.0), key(MediaKind::Anime, 1));
+    assert_eq!(fake.count("details"), 1);
+    // Episode 9 airs two days and five hours on; a minute later the page
+    // is read again, and says what airs next.
+    let wait = std::time::Duration::from_mins(2 * 24 * 60 + 5 * 60 + 1);
+    fake.edit_work(1, |d| {
+        d.card.next_airing = Some(NextAiring {
+            episode: 10,
+            airing_at: NOW + 9 * 86_400 + 5 * 3600,
+        });
+    });
+    *clock.lock().unwrap() += wait;
+    rig.cx.executor().advance_clock(wait);
+    rig.draw();
+    assert_eq!(fake.count("details"), 2);
+    let next = rig.view.read_with(rig.cx, |v, _| match v.state() {
+        PageState::Ready(d) => d.card.next_airing.map(|n| n.episode),
+        _ => None,
+    });
+    assert_eq!(next, Some(10));
+}
+
+#[gpui::test]
+fn the_lists_of_another_account_never_mark_a_kept_page(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    last_run(&fake, dir.path(), &clock);
+    let (jobs, runner) = held();
+    let c = kept_catalog(&fake, dir.path(), runner, &clock);
+    let mut theirs = lists_with_one();
+    theirs.owner = Some(tracker::UserId(4242));
+    let mut rig = rig_over(
+        cx,
+        c,
+        Some(theirs),
+        (1600.0, 3200.0),
+        key(MediaKind::Anime, 1),
+    );
+    assert!(matches!(
+        rig.view.read_with(rig.cx, |v, _| v.state().clone()),
+        PageState::Ready(_)
+    ));
+    assert!(!rig.has("remote-work-status"), "not this account's lists");
+    run_held(&jobs, &mut rig);
+    assert!(!rig.has("remote-work-status"));
+}
+
+#[gpui::test]
+fn a_stale_page_read_again_unchanged_draws_nothing_new(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    // The page as kept and as read again are the same: no entry on it.
+    fake.edit_work(1, |d| d.list_entry = None);
+    last_run(&fake, dir.path(), &clock);
+    *clock.lock().unwrap() += std::time::Duration::from_hours(8 * 24);
+    let (jobs, runner) = held();
+    let c = kept_catalog(&fake, dir.path(), runner, &clock);
+    let mut rig = rig_over(cx, c, None, (1600.0, 3200.0), key(MediaKind::Anime, 1));
+    let notified = Arc::new(Mutex::new(0usize));
+    let n = Arc::clone(&notified);
+    let view = rig.view.clone();
+    let _watch = rig
+        .cx
+        .update(|_, cx| cx.observe(&view, move |_, _| *n.lock().unwrap() += 1));
+    let calls = fake.calls().len();
+    while run_held(&jobs, &mut rig) > 0 {}
+    assert_eq!(fake.count("characters"), 2, "{:?}", fake.calls());
+    assert!(fake.calls().len() > calls, "read again");
+    assert_eq!(*notified.lock().unwrap(), 0, "the same: no redraw");
+    // The first page of credits, read again, replaces the kept one.
+    assert_eq!(
+        rig.sections().characters.items.len(),
+        usize::from(crate::ui::work_details::CREDITS_PER_PAGE)
+    );
+}
+
+#[gpui::test]
+fn a_failed_read_again_keeps_the_sections_drawn(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    last_run(&fake, dir.path(), &clock);
+    *clock.lock().unwrap() += std::time::Duration::from_hours(8 * 24);
+    let (jobs, runner) = held();
+    let c = kept_catalog(&fake, dir.path(), runner, &clock);
+    let mut rig = rig_over(
+        cx,
+        Arc::clone(&c),
+        None,
+        (1600.0, 3200.0),
+        key(MediaKind::Anime, 1),
+    );
+    assert!(rig.has("work-character-0"));
+    // Nothing on disk to fall back on, and the sections' reads fail
+    // (they go before the page's).
+    c.clear_cache().unwrap();
+    for _ in 0..3 {
+        fake.fail_next(Error::Transport("offline".into()));
+    }
+    while run_held(&jobs, &mut rig) > 0 {}
+    assert_eq!(fake.count("characters"), 2, "read again, and failed");
+    assert!(matches!(
+        rig.view.read_with(rig.cx, |v, _| v.state().clone()),
+        PageState::Ready(_)
+    ));
+    assert!(rig.has("work-character-0") && rig.has("work-staff-0"));
+    assert!(!rig.has("work-failed-characters") && !rig.has("work-failed-facts"));
+    assert_eq!(rig.sections().characters.state, Load::Ready(()));
+}
+
+#[gpui::test]
+fn a_page_that_still_names_an_aired_episode_is_read_again_a_few_times(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    let c = kept_catalog(&fake, dir.path(), inline_runner(), &clock);
+    let mut rig = rig_over(cx, c, None, (1600.0, 3200.0), key(MediaKind::Anime, 1));
+    assert_eq!(fake.count("details"), 1);
+    let airs = NOW + 2 * 86_400 + 5 * 3600;
+    let mut now = NOW;
+    let mut step = |rig: &mut Rig<'_>, by: u64| {
+        now += by;
+        *clock.lock().unwrap() = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now);
+        rig.view.update(rig.cx, |v, _| v.set_now(now));
+        rig.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(by));
+        rig.draw();
+    };
+    // The tracker keeps naming episode 9 as next, long after it aired.
+    step(&mut rig, airs + 60 - NOW);
+    assert_eq!(fake.count("details"), 2, "a minute after it airs");
+    // Then 5, 10, 20 and 40 minutes on (and a second, past the
+    // catalogue's own recheck).
+    for (i, wait) in [301, 601, 1201, 2401].into_iter().enumerate() {
+        step(&mut rig, wait - 1);
+        assert_eq!(fake.count("details"), 2 + i, "not yet");
+        step(&mut rig, 1);
+        assert_eq!(fake.count("details"), 3 + i, "retry {i}");
+    }
+    // And no more.
+    step(&mut rig, 6 * 3600);
+    assert_eq!(fake.count("details"), 6);
+}
+
+#[gpui::test]
+fn a_section_kept_for_another_session_is_not_drawn_on_this_page(cx: &mut TestAppContext) {
+    let fake = fake();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = at(NOW);
+    // The account's episodes, kept by the last run.
+    let k = key(MediaKind::Anime, 1);
+    kept_catalog(&fake, dir.path(), inline_runner(), &clock)
+        .episodes_tagged(k)
+        .0
+        .unwrap();
+    // This run opens the page signed out.
+    let shared = SharedSession::default();
+    let disk = crate::services::catalog_cache::DiskCache::new(
+        storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+    );
+    let at_now = Arc::clone(&clock);
+    let (jobs, runner) = held();
+    let c = Arc::new(
+        Catalog::new(fake.clone(), shared.clone(), runner, Arc::new(|| {}))
+            .keeping_in(disk)
+            .with_clock(Arc::new(move || *at_now.lock().unwrap())),
+    );
+    let mut rig = rig_over(cx, c, None, (1600.0, 3200.0), k);
+    while run_held(&jobs, &mut rig) > 0 {}
+    // The account signs in; before the page reads itself again, its
+    // episodes are asked for.
+    shared.set(Some(session(None)));
+    rig.click("work-tab-episodes");
+    assert!(
+        !matches!(rig.sections().episodes, Load::Ready(_)),
+        "the account's kept episodes are not this page's"
     );
 }
 

@@ -49,6 +49,7 @@
 //! 6. **Everything else.** Unmatched scanned items are new records;
 //!    unmatched records are marked missing, never deleted.
 
+mod catalog_cache;
 mod codec;
 mod error;
 mod library;
@@ -60,6 +61,7 @@ mod search;
 mod store;
 mod tracker;
 
+pub use catalog_cache::{Cached, CatalogCache, DEFAULT_MAX_BYTES as CATALOG_CACHE_MAX_BYTES};
 pub use error::{Error, Result};
 pub use library::ScanReport;
 pub use lock::WriterLock;

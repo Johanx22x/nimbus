@@ -799,3 +799,96 @@ fn reached_with_the_keyboard_a_chip_not_applied_says_why(cx: &mut TestAppContext
     assert!(drawn(cx, "discover-more-filters-hint"));
     assert!(!drawn(cx, "discover-chip-remove-0-hint"), "one at a time");
 }
+
+#[gpui::test]
+fn a_studio_collected_by_the_last_run_is_not_read_again(cx: &mut TestAppContext) {
+    use crate::services::{
+        catalog::{Catalog, inline_runner},
+        catalog_cache::DiskCache,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let kept = |f: &Fixture| {
+        let disk = DiskCache::new(
+            storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+        );
+        Arc::new(
+            Catalog::new(f.fake.clone(), f.shared.clone(), inline_runner(), Arc::new(|| {}))
+                .keeping_in(disk),
+        )
+    };
+    let f = fixture(None, cx);
+    anime(&f, 1..=6);
+    f.fake.put_studio(StudioId(4), vec![vec![2, 4], vec![4, 6]]);
+    let open = |f: &Fixture, cx: &mut TestAppContext| {
+        let view = headless(f, cx);
+        view.update(cx, |v, cx| {
+            v.show_filtered(MediaKind::Anime, &DiscoverLink::Studio(studio()), cx);
+        });
+        show(&view, cx);
+        settle(cx);
+        view
+    };
+    // The last run collects the studio's works, to the end.
+    f.services.update(cx, |s, _| s.set_catalog(kept(&f)));
+    drop(open(&f, cx));
+    assert_eq!(f.fake.studio_reads().len(), 2);
+    // The last run ends: its catalogue, and the file's lock, go.
+    let plain = Catalog::new(f.fake.clone(), f.shared.clone(), inline_runner(), Arc::new(|| {}));
+    f.services.update(cx, |s, _| s.set_catalog(Arc::new(plain)));
+
+    // This run, with other filters too: the kept works, no page read.
+    f.services.update(cx, |s, _| s.set_catalog(kept(&f)));
+    let view = open(&f, cx);
+    let mut shown = ids(&view, cx);
+    shown.sort_unstable();
+    assert_eq!(shown, [2, 4, 6]);
+    view.update(cx, |v, cx| v.update_filters(|f| f.formats = vec![MediaFormat::Tv], cx));
+    settle(cx);
+    assert_eq!(f.fake.studio_reads().len(), 2, "no page read again");
+    let sent = last_sent(&f);
+    assert_eq!(sent.formats, [MediaFormat::Tv]);
+    assert_eq!(sent.ids, Some(vec![RemoteId(2), RemoteId(4), RemoteId(6)]));
+}
+
+#[gpui::test]
+fn a_studio_collected_only_in_part_is_read_again_by_the_next_run(cx: &mut TestAppContext) {
+    use crate::services::{
+        catalog::{Catalog, inline_runner},
+        catalog_cache::DiskCache,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let kept = |f: &Fixture| {
+        let disk = DiskCache::new(
+            storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+        );
+        Arc::new(
+            Catalog::new(f.fake.clone(), f.shared.clone(), inline_runner(), Arc::new(|| {}))
+                .keeping_in(disk),
+        )
+    };
+    let f = fixture(None, cx);
+    anime(&f, 1..=6);
+    f.fake.put_studio(StudioId(4), vec![vec![2, 4], vec![4, 6]]);
+    let open = |f: &Fixture, cx: &mut TestAppContext| {
+        let view = headless(f, cx);
+        view.update(cx, |v, cx| {
+            v.show_filtered(MediaKind::Anime, &DiscoverLink::Studio(studio()), cx);
+        });
+        show(&view, cx);
+        settle(cx);
+        view
+    };
+    f.fake.fail_studio_page(2);
+    f.services.update(cx, |s, _| s.set_catalog(kept(&f)));
+    drop(open(&f, cx));
+    assert_eq!(f.fake.studio_reads().len(), 2, "the second page failed");
+    let plain = Catalog::new(f.fake.clone(), f.shared.clone(), inline_runner(), Arc::new(|| {}));
+    f.services.update(cx, |s, _| s.set_catalog(Arc::new(plain)));
+    f.services.update(cx, |s, _| s.set_catalog(kept(&f)));
+    drop(open(&f, cx));
+    assert_eq!(
+        f.fake.studio_reads().len(),
+        4,
+        "not kept: both pages read again"
+    );
+}

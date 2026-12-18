@@ -8,6 +8,9 @@
 pub mod activity;
 pub mod airing;
 pub mod catalog;
+pub mod catalog_cache;
+#[cfg(test)]
+mod catalog_cache_tests;
 pub mod convert;
 pub mod covers;
 pub mod discover;
@@ -153,6 +156,8 @@ pub struct Services {
     downloads: Vec<Download>,
     /// Set while a connection check runs, so only one runs at a time.
     probing: Arc<AtomicBool>,
+    /// Set while kept work pages are checked, so only one check runs.
+    revalidating: Arc<AtomicBool>,
     /// The session the sync worker opened, shared with the catalogue: the
     /// one source of the account's title language.
     session: SharedSession,
@@ -244,6 +249,7 @@ impl Services {
             connectivity: Arc::default(),
             downloads: Vec::new(),
             probing: Arc::default(),
+            revalidating: Arc::default(),
             session: SharedSession::default(),
             adding: BTreeMap::new(),
             add_failed: BTreeMap::new(),
@@ -255,7 +261,8 @@ impl Services {
     pub fn start(config: Config, cx: &mut Context<Self>) -> Self {
         let folders = config.folders.clone();
         let debounce = config.debounce;
-        let (mut this, worker) = Self::prepare(config, catalog::thread_runner(), cx);
+        let disk = catalog_cache::DiskCache::open_default();
+        let (mut this, worker) = Self::prepare(config, catalog::thread_runner(), disk, cx);
         if let Some(catalog) = &this.catalog {
             set_sources(catalog, cx);
         }
@@ -288,7 +295,12 @@ impl Services {
         cx: &mut Context<Self>,
     ) -> (Self, Option<worker::Inline>) {
         let folders = config.folders.clone();
-        let (mut this, worker) = Self::prepare(config, catalog::inline_runner(), cx);
+        let (mut this, worker) = Self::prepare(
+            config,
+            catalog::inline_runner(),
+            catalog_cache::DiskCache::default(),
+            cx,
+        );
         this.threaded = false;
         this.rescan(folders);
         let inline =
@@ -300,6 +312,7 @@ impl Services {
     fn prepare(
         config: Config,
         runner: Runner,
+        disk: catalog_cache::DiskCache,
         cx: &mut Context<Self>,
     ) -> (
         Self,
@@ -331,7 +344,8 @@ impl Services {
             });
             this.catalog = Some(Arc::new(
                 Catalog::new(Arc::clone(tracker), shared.clone(), runner, notify)
-                    .reporting_to(Arc::clone(&this.connectivity)),
+                    .reporting_to(Arc::clone(&this.connectivity))
+                    .keeping_in(disk),
             ));
         }
         let Some(store) = config.store else {
@@ -365,6 +379,7 @@ impl Services {
                 // before any screen reads it.
                 self.remote = remote;
                 self.show_adding();
+                self.revalidate_list_pages();
                 Changed::Library
             }
             Event::Status(status) => {
@@ -386,6 +401,9 @@ impl Services {
                 self.sync_activity.session_ended();
                 self.adding.clear();
                 self.add_failed.clear();
+                if ended.account_gone {
+                    self.forget_accounts();
+                }
                 Self::session_ended(ended, cx);
                 Changed::Upstream
             }
@@ -547,8 +565,86 @@ impl Services {
         let reader = Arc::clone(catalog);
         catalog.run(Box::new(move || {
             let _done = done;
-            let _ = reader.genres();
+            reader.probe();
         }));
+    }
+
+    /// Checks, in the background, the kept pages of the works in the
+    /// lists that are no longer fresh, fifty to a request
+    /// ([`Catalog::revalidate_details`]): opening one later then needs
+    /// no read. One check at a time.
+    fn revalidate_list_pages(&self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        // Nothing kept, nothing to check.
+        if !catalog.keeps_on_disk()
+            || self.remote.entries.is_empty()
+            || self.revalidating.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let done = ProbeDone(Arc::clone(&self.revalidating));
+        let keys: Vec<tracker::sync::WorkKey> = self
+            .remote
+            .entries
+            .iter()
+            .map(|e| tracker::sync::WorkKey {
+                kind: e.media.kind,
+                id: e.media.id,
+            })
+            .collect();
+        let reader = Arc::clone(catalog);
+        catalog.run(Box::new(move || {
+            let _done = done;
+            let r = reader.revalidate_details(&keys);
+            if r.checked > 0 {
+                tracing::debug!(
+                    checked = r.checked,
+                    unchanged = r.unchanged,
+                    refetched = r.refetched,
+                    "kept work pages checked"
+                );
+            }
+        }));
+    }
+
+    /// Drops, in the background, what the catalogue's disk cache keeps
+    /// for accounts: one that signed out, or that another replaced,
+    /// leaves no trace of which works it looked at or follows.
+    fn forget_accounts(&self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        let reader = Arc::clone(catalog);
+        catalog.run(Box::new(move || reader.forget_accounts()));
+    }
+
+    /// The bytes the catalogue's disk cache takes; 0 without one.
+    #[must_use]
+    pub fn catalog_cache_size(&self) -> u64 {
+        self.catalog.as_ref().map_or(0, |c| c.cache_size())
+    }
+
+    /// Empties the catalogue's disk cache, in the background, and tells
+    /// the screens when it is done ([`Changed::Status`]).
+    pub fn clear_catalog_cache(&self, cx: &mut Context<Self>) {
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            if let Err(e) = catalog.clear_cache() {
+                tracing::warn!("cannot empty the catalogue cache: {e}");
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |_, cx| {
+                cx.emit(Changed::Status);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The downloads, empty until the download engine exists.
@@ -1011,6 +1107,48 @@ mod tests {
         session::{Fixed, SessionState},
         sync::tests as fixtures,
     };
+
+    #[gpui::test]
+    fn an_account_gone_takes_its_kept_answers_with_it(cx: &mut TestAppContext) {
+        use crate::services::{
+            catalog::{Catalog, inline_runner, tests::session_of},
+            catalog_cache::DiskCache,
+            fake_catalog,
+            session::SharedSession,
+        };
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(tracker::MediaKind::Anime, 1, "Kite Season", false);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(
+            storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+        );
+        let shared = SharedSession::default();
+        shared.set(Some(session_of(7, Some(true))));
+        let catalog = Arc::new(
+            Catalog::new(
+                fake.clone(),
+                shared.clone(),
+                inline_runner(),
+                Arc::new(|| {}),
+            )
+            .keeping_in(disk),
+        );
+        catalog.details_tagged(key).0.unwrap();
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(Arc::clone(&catalog)));
+        let ended = |account_gone| {
+            worker::Event::Ended(sync::Ended {
+                account_gone,
+                adult: false,
+            })
+        };
+        // Only the token went: the account's answers stay for it.
+        services.update(cx, |s, cx| s.apply(ended(false), cx));
+        assert!(catalog.peek_details(key).is_some());
+        services.update(cx, |s, cx| s.apply(ended(true), cx));
+        cx.run_until_parked();
+        assert!(catalog.peek_details(key).is_none(), "signed out: gone");
+    }
 
     #[gpui::test]
     fn a_scan_counts_skipped_files_and_a_removed_folder_keeps_its_data(cx: &mut TestAppContext) {

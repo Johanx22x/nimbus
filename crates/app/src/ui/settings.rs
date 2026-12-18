@@ -188,6 +188,7 @@ impl SettingsView {
         let has_tracker = services.tracker().is_some();
         let status = services.status().clone();
         let sync = self.services.clone();
+        let cache = self.catalog_cache(cx);
         let mut pending = FluentArgs::new();
         pending.set("count", status.pending);
         let mut rows = vec![
@@ -259,7 +260,45 @@ impl SettingsView {
                         ))),
                 )
             })
+            .children(cache)
             .into_any_element()
+    }
+
+    /// The saved tracker data: how much there is, and a button that
+    /// empties it. `None` without a tracker.
+    fn catalog_cache(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let theme = Theme::get(cx).clone();
+        let services = self.services.read(cx);
+        services.catalog()?;
+        let bytes = services.catalog_cache_size();
+        let mut args = FluentArgs::new();
+        args.set("megabytes", megabytes(bytes));
+        let entity = self.services.clone();
+        let size = row(
+            div()
+                .debug_selector(|| "settings-cache-size".into())
+                .child(cx.t_args("settings-cache-size", &args)),
+            Some(cx.t("settings-cache-hint")),
+            None,
+            cx,
+        )
+        .into_any_element();
+        Some(
+            div()
+                .debug_selector(|| "settings-cache".into())
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.md)
+                .child(Self::subtitle(cx.t("settings-cache"), cx))
+                .child(panel(vec![size], cx))
+                .child(div().flex().child(ghost_button(
+                    "settings-cache-clear",
+                    cx.t("settings-cache-clear"),
+                    cx,
+                    move |_, _, cx| entity.update(cx, |s, cx| s.clear_catalog_cache(cx)),
+                )))
+                .into_any_element(),
+        )
     }
 
     fn reader(cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -551,6 +590,13 @@ impl SettingsView {
             .child(smooth_scroll(&self.scroll, scroller))
             .into_any_element()
     }
+}
+
+/// `bytes` in megabytes, to one decimal: the size the cache row shows.
+fn megabytes(bytes: u64) -> String {
+    #[expect(clippy::cast_precision_loss, reason = "a size to one decimal")]
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    format!("{mb:.1}")
 }
 
 /// The section list's width beside the section.
