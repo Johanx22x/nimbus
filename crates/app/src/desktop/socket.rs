@@ -128,16 +128,49 @@ pub fn try_serve(paths: &SocketPaths, sink: EventSink) -> io::Result<Option<Sock
 }
 
 fn accept_loop(listener: &UnixListener, stop: &AtomicBool, sink: &EventSink) {
+    let mut failures = 0;
     for stream in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let Ok(stream) = stream else { continue };
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(err) => {
+                if let Some(delay) = accept_delay(&err, failures) {
+                    if failures == 0 {
+                        tracing::warn!("instance socket: accept failed ({err}); backing off");
+                    }
+                    failures += 1;
+                    thread::sleep(delay);
+                }
+                continue;
+            }
+        };
+        failures = 0;
         if let Err(err) = serve_one(stream, sink) {
             tracing::warn!("instance socket: refused a message: {err}");
         }
     }
 }
+
+/// How long to wait after `accept` failed `failures` times in a row with
+/// `err`. `None` means try again at once: the call was interrupted, or the
+/// client gave up before we took it. Anything else (no file descriptors
+/// left, above all) will not clear up by itself in a busy loop, so the
+/// wait doubles from 10 ms up to a second.
+fn accept_delay(err: &io::Error, failures: u32) -> Option<Duration> {
+    match err.kind() {
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => None,
+        _ => Some(
+            ACCEPT_BACKOFF_MIN
+                .saturating_mul(1 << failures.min(7))
+                .min(ACCEPT_BACKOFF_MAX),
+        ),
+    }
+}
+
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(10);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 fn serve_one(mut stream: UnixStream, sink: &EventSink) -> io::Result<()> {
     let peer = rustix::net::sockopt::socket_peercred(&stream)?;
@@ -260,6 +293,20 @@ fn prepare_dir(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failing_accept_backs_off_instead_of_spinning() {
+        let emfile = io::Error::from_raw_os_error(24);
+        let delays: Vec<_> = (0..10)
+            .map(|n| accept_delay(&emfile, n).expect("EMFILE must back off"))
+            .collect();
+        assert_eq!(delays[0], ACCEPT_BACKOFF_MIN);
+        assert!(delays.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(delays[9], ACCEPT_BACKOFF_MAX);
+        for kind in [io::ErrorKind::Interrupted, io::ErrorKind::ConnectionAborted] {
+            assert_eq!(accept_delay(&io::Error::from(kind), 3), None);
+        }
+    }
+
     use std::sync::mpsc;
 
     use super::*;
