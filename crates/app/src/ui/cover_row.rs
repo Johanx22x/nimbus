@@ -3,9 +3,11 @@
 
 //! A single row of cards that scrolls sideways and never wraps: a
 //! touchpad or Shift+wheel scrolls it (the wheel alone still scrolls the
-//! page), arrow buttons at its ends page through it while there is more
-//! than fits, and keyboard focus moves along it with Tab or the Left and
-//! Right keys, the focused card scrolled into view.
+//! page), and arrow buttons at its ends page through it while there is
+//! more that way. The row is one stop for Tab, which enters at the card
+//! focused last (the first one at first) and leaves the row with the
+//! next press; the Left and Right keys move along it. A focused card is
+//! scrolled into view with its focus ring.
 //!
 //! The row's state lives in [`CoverRow`], kept by the page across frames.
 
@@ -15,13 +17,14 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement as _, Styled,
-    canvas, div, point, px,
+    AnyElement, App, Bounds, ElementId, EntityId, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, canvas, div, point, px,
 };
 
 use super::icons::{Icon, icon};
 use crate::{
+    i18n::Translate as _,
     scroll::{SmoothScrollHandle, smooth_scroll},
     theme::Theme,
 };
@@ -30,12 +33,18 @@ use crate::{
 const ARROW: Pixels = px(36.0);
 
 /// What a row keeps between frames: where it is scrolled to, a focus
-/// handle per card, and which card had focus at the last frame.
+/// handle per card, which card had focus at the last frame and which one
+/// Tab enters at.
 #[derive(Clone, Default)]
 pub struct CoverRow {
     scroll: SmoothScrollHandle,
     focus: Rc<RefCell<Vec<FocusHandle>>>,
     shown: Rc<Cell<Option<usize>>>,
+    /// The card Tab enters the row at: the one focused last.
+    current: Rc<Cell<usize>>,
+    /// The handles of the cards before a [`CoverRow::reset`]: if one of
+    /// them still holds focus, the next frame takes it away.
+    stale: Rc<RefCell<Vec<FocusHandle>>>,
     /// The arrows drawn at the last frame: back, on.
     drawn: Rc<Cell<(bool, bool)>>,
 }
@@ -47,26 +56,47 @@ impl CoverRow {
         Self::default()
     }
 
-    /// Back to the start, for another work's cards.
+    /// Back to the start, for another work's cards: scrolled to the
+    /// start, new focus handles, and the old cards' focus let go.
     pub fn reset(&self) {
         self.scroll.handle().set_offset(point(px(0.0), px(0.0)));
         self.shown.set(None);
+        self.current.set(0);
+        let old = std::mem::take(&mut *self.focus.borrow_mut());
+        self.stale.borrow_mut().extend(old);
     }
 
-    /// The focus handle of card `ix`, for the card to track.
+    /// The focus handle of card `ix`, for the card to track. Only the
+    /// card Tab enters at is a tab stop.
     pub fn handle(&self, ix: usize, cx: &mut App) -> FocusHandle {
         let mut handles = self.focus.borrow_mut();
         while handles.len() <= ix {
-            handles.push(cx.focus_handle().tab_stop(true));
+            handles.push(cx.focus_handle());
         }
-        handles[ix].clone()
+        handles[ix].clone().tab_stop(ix == self.current.get())
+    }
+
+    /// Makes card `ix` the one Tab enters the row at.
+    fn enter_at(&self, ix: usize) {
+        let handles = self.focus.borrow();
+        if let Some(old) = handles.get(self.current.get()) {
+            let _ = old.clone().tab_stop(false);
+        }
+        if let Some(new) = handles.get(ix) {
+            let _ = new.clone().tab_stop(true);
+        }
+        self.current.set(ix);
     }
 
     /// Which arrows the row needs where it stands: back unless at its
     /// start, on unless at its end. Read from where a scroll ends, so an
     /// arrow goes as soon as the scroll heading to its end starts.
     fn ends(&self) -> (bool, bool) {
-        let x = self.scroll.target().x;
+        self.ends_at(self.scroll.target().x)
+    }
+
+    /// [`CoverRow::ends`] at the scroll offset `x`.
+    fn ends_at(&self, x: Pixels) -> (bool, bool) {
         let max = self.scroll.handle().max_offset().x;
         (x < px(-0.5), x > -max + px(0.5))
     }
@@ -89,6 +119,28 @@ impl CoverRow {
         );
         let max = h.max_offset().x.max(px(0.0));
         h.set_offset(point(x.clamp(-max, px(0.0)), h.offset().y));
+    }
+
+    /// At the start of a frame: lets go of focus a card of the cards
+    /// before a reset still holds, and brings a card that took focus
+    /// since the last frame, by Tab, a key or a click, into view.
+    fn follow(&self, ring: Pixels, window: &mut Window, cx: &mut App) {
+        let stale = std::mem::take(&mut *self.stale.borrow_mut());
+        if stale.iter().any(|h| h.is_focused(window)) {
+            window.blur(cx);
+        }
+        let now = self
+            .focus
+            .borrow()
+            .iter()
+            .position(|h| h.is_focused(window));
+        if let Some(ix) = now
+            && now != self.shown.get()
+        {
+            self.reveal(ix, ring);
+            self.enter_at(ix);
+        }
+        self.shown.set(now);
     }
 
     /// The scroll handle, for tests.
@@ -140,7 +192,8 @@ pub fn paged(x: Pixels, view: Pixels, max: Pixels, dir: f32) -> Pixels {
 
 /// The row `id` (its strip that scrolls is `{id}-strip`), `width` wide,
 /// of `cards`, each `card` wide and holding its focus handle from `row`
-/// ([`CoverRow::handle`]), `gap` apart.
+/// ([`CoverRow::handle`]), `gap` apart, in the view `view` (redrawn when
+/// an arrow is clicked).
 ///
 /// The strip reaches a focus ring past the row on both ends and pads its
 /// content by as much, so at rest the cards line up with the row and a
@@ -150,10 +203,10 @@ pub fn cover_row(
     row: &CoverRow,
     cards: Vec<AnyElement>,
     (card, gap, width): (Pixels, Pixels, Pixels),
+    view: EntityId,
     cx: &App,
 ) -> AnyElement {
     let id: SharedString = id.into();
-    let theme = Theme::get(cx);
     let n = cards.len();
     let more = overflows(n, card, gap, width);
     let ring = super::FOCUS_RING;
@@ -162,43 +215,7 @@ pub fn cover_row(
     // Room for a card lifted under the pointer and for the focus ring,
     // inside the row that clips, laid back over by negative margins.
     let lift = px(6.0);
-    let follow = {
-        let row = row.clone();
-        canvas(
-            move |_, window, _| {
-                // Focus that came to a card since the last frame, by Tab,
-                // a key or a click, brings it into view.
-                let now = row.focus.borrow().iter().position(|h| h.is_focused(window));
-                if let Some(ix) = now
-                    && now != row.shown.get()
-                {
-                    row.reveal(ix, ring);
-                }
-                row.shown.set(now);
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .size_0()
-    };
-    // After the strip is laid out, at the scroll it stands at now: when
-    // that wants other arrows than this frame drew (a scroll by a key, a
-    // touchpad or an arrow, a scroll easing to its end, a new width),
-    // draw again.
-    let check = {
-        let row = row.clone();
-        canvas(
-            move |_, window, _| {
-                let wanted = if more { row.ends() } else { (false, false) };
-                if wanted != row.drawn.get() {
-                    window.request_animation_frame();
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .size_0()
-    };
+    let (follow, check) = watchers(row, ring, more);
     let keys = row.clone();
     let strip = div()
         .id(ElementId::Name(id.clone()))
@@ -226,13 +243,17 @@ pub fn cover_row(
             if event.keystroke.modifiers.modified() {
                 return;
             }
-            let handles = keys.focus.borrow();
-            let Some(at) = handles.iter().position(|h| h.is_focused(window)) else {
-                return;
+            let to = {
+                let handles = keys.focus.borrow();
+                let Some(at) = handles.iter().position(|h| h.is_focused(window)) else {
+                    return;
+                };
+                at.saturating_add_signed(step).min(n.saturating_sub(1))
             };
-            let to = at.saturating_add_signed(step).min(n.saturating_sub(1));
-            if let Some(h) = handles.get(to) {
-                window.focus(h, cx);
+            let handle = keys.focus.borrow().get(to).cloned();
+            if let Some(h) = handle {
+                keys.enter_at(to);
+                window.focus(&h, cx);
                 keys.reveal(to, ring);
                 keys.shown.set(Some(to));
                 cx.stop_propagation();
@@ -250,67 +271,122 @@ pub fn cover_row(
         .child(follow)
         .child(smooth_scroll(&row.scroll, strip))
         .child(check);
+    let place = Arrow {
+        id: &id,
+        row,
+        card,
+        view,
+    };
     if back {
-        out = out.child(arrow(&id, "back", row, card, theme));
+        out = out.child(place.button(Side::Back, cx));
     }
     if on {
-        out = out.child(arrow(&id, "on", row, card, theme));
+        out = out.child(place.button(Side::On, cx));
     }
     out.into_any_element()
 }
 
-/// The arrow at the `side` ("back" or "on") end of the row `id`: pages
-/// the row that way.
-fn arrow(
-    id: &str,
-    side: &'static str,
-    row: &CoverRow,
-    card: Pixels,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    let c = theme.colors;
-    let dir = if side == "back" { -1.0 } else { 1.0 };
-    let scroll = row.scroll.clone();
-    let selector = format!("{id}-{side}");
-    let el = div()
-        .id(ElementId::Name(selector.clone().into()))
-        .debug_selector(move || selector.clone())
+/// The row's two watchers, drawn before and after its strip: the first
+/// lets go of stale focus and brings a newly focused card into view; the
+/// second, once the strip is laid out at the scroll it stands at now,
+/// draws the row again when that wants other arrows than this frame drew
+/// (a scroll by a key, a touchpad or an arrow, a scroll easing to its
+/// end, a new width).
+fn watchers(row: &CoverRow, ring: Pixels, more: bool) -> (impl IntoElement, impl IntoElement) {
+    let follow = {
+        let row = row.clone();
+        canvas(
+            move |_, window, cx| row.follow(ring, window, cx),
+            |_, (), _, _| {},
+        )
         .absolute()
-        // Level with the middle of the covers (2:3, so 0.75 of the card's
-        // width down).
-        .top(card * 0.75 - ARROW / 2.0)
-        .size(ARROW)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .border_1()
-        .border_color(c.glass_border)
-        .bg(c.glass)
-        .shadow(theme.shadows.control.clone())
-        .cursor_pointer()
-        .hover(move |s| s.bg(c.glass_hover).border_color(c.glass_border_hover))
-        .on_click(move |_, window, _| {
-            let h = scroll.handle();
-            let view: Bounds<Pixels> = h.bounds();
-            let x = paged(h.offset().x, view.size.width, h.max_offset().x, dir);
-            h.set_offset(point(x, h.offset().y));
-            window.refresh();
-        })
-        .child(icon(
-            if dir < 0.0 {
-                Icon::ChevronLeft
-            } else {
-                Icon::ChevronRight
+        .size_0()
+    };
+    let check = {
+        let row = row.clone();
+        canvas(
+            move |_, window, _| {
+                // Where the strip stands now, not where an easing heads:
+                // a scroll the strip itself applied in its layout (to a
+                // card not laid out before) is not in the easing yet.
+                let at = row.scroll.handle().offset().x;
+                let wanted = if more {
+                    row.ends_at(at)
+                } else {
+                    (false, false)
+                };
+                if wanted != row.drawn.get() {
+                    window.request_animation_frame();
+                }
             },
-            18.0,
-            c.text,
-        ));
-    // Inside the row's ends, over the first and last card in view.
-    if dir < 0.0 {
-        el.left(theme.spacing.sm)
-    } else {
-        el.right(theme.spacing.sm)
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_0()
+    };
+    (follow, check)
+}
+
+/// Which end of a row an arrow is at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Back,
+    On,
+}
+
+/// What an arrow needs of its row.
+struct Arrow<'a> {
+    id: &'a str,
+    row: &'a CoverRow,
+    card: Pixels,
+    view: EntityId,
+}
+
+impl Arrow<'_> {
+    /// The arrow at the `side` end of the row: pages the row that way.
+    /// Not a tab stop: the keys move along the row themselves.
+    fn button(&self, side: Side, cx: &App) -> gpui::Stateful<gpui::Div> {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let (dir, name, label, chevron) = match side {
+            Side::Back => (-1.0, "back", "cover-row-back", Icon::ChevronLeft),
+            Side::On => (1.0, "on", "cover-row-on", Icon::ChevronRight),
+        };
+        let scroll = self.row.scroll.clone();
+        let view = self.view;
+        let selector = format!("{}-{name}", self.id);
+        let el = div()
+            .id(ElementId::Name(selector.clone().into()))
+            .debug_selector(move || selector.clone())
+            .absolute()
+            // Level with the middle of the covers (2:3, so 0.75 of the
+            // card's width down).
+            .top(self.card * 0.75 - ARROW / 2.0)
+            .size(ARROW)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(c.glass_border)
+            .bg(c.glass)
+            .shadow(theme.shadows.control.clone())
+            .cursor_pointer()
+            .hover(move |s| s.bg(c.glass_hover).border_color(c.glass_border_hover))
+            .tooltip(super::activity::tooltip(cx.t(label)))
+            .on_click(move |_, _, cx| {
+                let h = scroll.handle();
+                let bounds: Bounds<Pixels> = h.bounds();
+                let x = paged(h.offset().x, bounds.size.width, h.max_offset().x, dir);
+                h.set_offset(point(x, h.offset().y));
+                cx.notify(view);
+            })
+            .child(icon(chevron, 18.0, c.text));
+        // Inside the row's ends, over the first and last card in view.
+        match side {
+            Side::Back => el.left(theme.spacing.sm),
+            Side::On => el.right(theme.spacing.sm),
+        }
     }
 }
 

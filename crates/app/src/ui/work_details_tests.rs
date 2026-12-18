@@ -1297,3 +1297,167 @@ fn the_arrows_page_the_row_to_its_end_and_back(cx: &mut TestAppContext) {
     let first = rig.bounds("work-related-0").expect("the first card");
     assert!(first.left() >= strip.left() - px(0.5));
 }
+
+/// The page over [`fake_with_many`] `w` × `h`, with its related works'
+/// row.
+fn many_rig(cx: &mut TestAppContext, w: f32, h: f32) -> (Rig<'_>, CoverRow) {
+    let fake = fake_with_many();
+    let rig = rig_with(cx, &fake, inline_runner(), w, h, key(MediaKind::Anime, 1));
+    let row = rig
+        .view
+        .update(rig.cx, |v, _| v.tracked().related_row().clone());
+    (rig, row)
+}
+
+/// The related card `ix` that has focus, if one does.
+fn focused_card(rig: &mut Rig<'_>, row: &CoverRow) -> Option<usize> {
+    (0..14).find(|&ix| {
+        let h = rig.cx.update(|_, cx| row.handle(ix, cx));
+        rig.cx.update(|window, _| h.is_focused(window))
+    })
+}
+
+#[gpui::test]
+fn another_work_starts_its_row_at_the_start_and_unfocused(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    let eighth = rig.cx.update(|_, cx| row.handle(8, cx));
+    rig.cx.update(|window, cx| eighth.focus(window, cx));
+    rig.draw();
+    assert!(
+        row.scroll().offset().x < px(0.0),
+        "the eighth card was brought in"
+    );
+    rig.view.update(rig.cx, |v, cx| {
+        v.open(key(MediaKind::Manga, 2), "Discover".into(), cx);
+    });
+    rig.draw();
+    rig.draw();
+    assert_eq!(row.scroll().offset().x, px(0.0));
+    assert!(
+        !rig.cx.update(|window, _| eighth.is_focused(window)),
+        "the old card let go"
+    );
+    assert_eq!(focused_card(&mut rig, &row), None);
+}
+
+#[gpui::test]
+fn the_row_is_one_tab_stop_that_comes_back_to_the_card_focused_last(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    let first = rig.cx.update(|_, cx| row.handle(0, cx));
+    rig.cx.update(|window, cx| first.focus(window, cx));
+    rig.draw();
+    for _ in 0..3 {
+        rig.cx.simulate_keystrokes("right");
+        rig.draw();
+    }
+    assert_eq!(focused_card(&mut rig, &row), Some(3));
+    // One Tab leaves the row, whatever card it was on.
+    rig.cx.update(gpui::Window::focus_next);
+    rig.draw();
+    assert_eq!(focused_card(&mut rig, &row), None, "Tab left the row");
+    // And one back comes in at the card focused last.
+    rig.cx.update(gpui::Window::focus_prev);
+    rig.draw();
+    assert_eq!(focused_card(&mut rig, &row), Some(3));
+}
+
+#[gpui::test]
+fn a_click_on_a_card_half_out_of_view_brings_it_in_with_its_ring(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    // The first card half out past the row's start.
+    let card = rig.bounds("work-related-0").expect("the first card");
+    row.scroll()
+        .set_offset(gpui::point(-card.size.width / 2.0, px(0.0)));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    let strip = rig.bounds("work-related-row-strip").expect("the strip");
+    let card = rig.bounds("work-related-0").expect("the first card");
+    assert!(card.left() < strip.left(), "{card:?} starts out of view");
+    let at = gpui::point(card.right() - px(10.0), card.top() + px(20.0));
+    rig.cx.simulate_click(at, gpui::Modifiers::none());
+    rig.draw();
+    assert_eq!(focused_card(&mut rig, &row), Some(0));
+    let card = rig.bounds("work-related-0").expect("the card");
+    let focus_ring = crate::ui::FOCUS_RING;
+    assert!(
+        card.left() - focus_ring >= strip.left() - px(0.01),
+        "{card:?} and its ring in view of {strip:?}"
+    );
+}
+
+#[gpui::test]
+fn the_arrows_follow_a_scroll_made_in_the_strips_own_layout(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    assert!(!rig.has("work-related-row-back"));
+    // A scroll the strip applies while it lays out, after the frame chose
+    // its arrows: one frame draws the old ones...
+    row.scroll().scroll_to_item(13);
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(row.scroll().offset().x < px(0.0), "the strip scrolled");
+    assert!(!rig.has("work-related-row-back"), "drawn before the scroll");
+    // ...and asks for the next, which draws the right ones, with nothing
+    // else notifying the page.
+    let frames = rig.cx.update(gpui::Window::simulate_next_frame);
+    assert!(frames > 0, "a frame was asked for");
+    rig.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(rig.has("work-related-row-back"));
+}
+
+/// Scrolls the page so the related row is in view, high in the window,
+/// and gives the row's centre and the page's scroll handle.
+fn row_in_view(rig: &mut Rig<'_>) -> (gpui::Point<Pixels>, gpui::ScrollHandle) {
+    let page = rig.view.read_with(rig.cx, |v, _| v.scroll_handle());
+    let strip = rig.bounds("work-related-row-strip").expect("the strip");
+    page.set_offset(gpui::point(px(0.0), -(strip.top() - px(150.0))));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    let strip = rig.bounds("work-related-row-strip").expect("the strip");
+    assert!(
+        page.max_offset().y > -page.offset().y + px(100.0),
+        "the page can still scroll down, so a stray move would show"
+    );
+    (strip.center(), page)
+}
+
+#[gpui::test]
+fn a_sideways_swipe_over_the_row_scrolls_the_row_not_the_page(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 900.0);
+    let (at, page) = row_in_view(&mut rig);
+    let before = page.offset().y;
+    rig.cx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-60.0), px(0.0))),
+        ..Default::default()
+    });
+    rig.draw();
+    assert!(row.scroll().offset().x < px(0.0), "the row scrolled");
+    assert_eq!(page.offset().y, before, "the page stayed");
+}
+
+#[gpui::test]
+fn with_reduced_motion_shift_and_the_wheel_scroll_only_the_row(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 900.0);
+    rig.cx.update(|_, cx| {
+        cx.set_global(crate::scroll::ScrollMotion {
+            wheel: false,
+            ..crate::scroll::ScrollMotion::default()
+        });
+    });
+    let (at, page) = row_in_view(&mut rig);
+    let before = page.offset().y;
+    // Shift and the wheel: the platform sends the notch sideways.
+    rig.cx.simulate_event(gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Lines(gpui::point(-1.0, 0.0)),
+        modifiers: gpui::Modifiers::shift(),
+        ..Default::default()
+    });
+    rig.draw();
+    assert!(row.scroll().offset().x < px(0.0), "the row scrolled");
+    assert_eq!(page.offset().y, before, "the page stayed");
+}

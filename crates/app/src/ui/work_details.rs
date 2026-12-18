@@ -1340,7 +1340,14 @@ fn cover_section<V: TrackedHost>(
             super::focusable(el, &theme).into_any_element()
         })
         .collect();
-    let strip = cover_row::cover_row(format!("{selector}-row"), row, items, (w, gap, width), cx);
+    let strip = cover_row::cover_row(
+        format!("{selector}-row"),
+        row,
+        items,
+        (w, gap, width),
+        cx.entity_id(),
+        cx,
+    );
     section(selector, heading_row(title, None, cx), strip)
 }
 
