@@ -864,9 +864,14 @@ impl Services {
             .map(|s| s.viewer.id)
     }
 
-    /// The entry the lists hold for a work, if they hold one.
+    /// The entry the lists hold for a work, if they hold one and they are
+    /// the lists of the account signed in now: lists kept from another
+    /// account never mark a work as listed.
     #[must_use]
     pub fn listed(&self, key: WorkKey) -> Option<&ListEntry> {
+        if self.remote.owner.is_none() || self.remote.owner != self.account() {
+            return None;
+        }
         self.remote
             .entries
             .iter()
