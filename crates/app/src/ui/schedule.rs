@@ -1370,6 +1370,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_first_run_keeps_the_schedule_hidden(cx: &mut TestAppContext) {
+        use crate::{settings::FirstRunStep, ui::root::AppRoot};
+        init(cx);
+        cx.update(|cx| Prefs::update(cx, |s| s.first_run = Some(FirstRunStep::Folders)));
+        let source = Arc::new(Switch::default());
+        let global = source.clone();
+        cx.update(|cx| cx.set_global(Schedules(global)));
+        let services = cx.new(|_| Services::detached());
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        root.update(cx, |r, cx| r.navigate(Route::Schedule, cx));
+        cx.run_until_parked();
+        assert_eq!(source.calls.lock().unwrap().len(), 0, "under the first run");
+    }
+
+    #[gpui::test]
     fn a_failure_is_quiet_and_retry_asks_again(cx: &mut TestAppContext) {
         let mut r = rig(cx, Err(ScheduleError::Offline));
         r.cx.run_until_parked();

@@ -165,13 +165,122 @@ settings-language = Idioma
 choice-system = Predeterminado del sistema
 language-en = English
 language-es = Español
+settings-tracker = Tracker
+settings-library = Carpetas de la biblioteca
+settings-reader = Lector
+settings-player = Reproductor
+settings-feeds = Fuentes
+settings-appearance = Apariencia
+settings-about = Acerca de y licencias
+settings-later = Más adelante
+settings-sync = Sincronización
+settings-pending = { $count ->
+    [0] Ningún cambio pendiente
+    [one] 1 cambio pendiente
+   *[other] { $count } cambios pendientes
+}
+settings-refused = { $count ->
+    [one] 1 cambio que el tracker rechazó
+   *[other] { $count } cambios que el tracker rechazó
+}
+settings-last-error = Último error de sincronización: { $detail }
+settings-sync-now = Sincronizar ahora
+settings-player-note = Aún no hay nada que ajustar. La reproducción llega en una versión posterior.
+settings-feeds-note = Las fuentes que añadas tú llegan en una versión posterior.
+reader-settings-note = Lo predeterminado para los libros que abras. Cada libro puede cambiarlo.
+reader-mode = Disposición
+reader-mode-single = Una página
+reader-mode-spread = Doble página
+reader-mode-webtoon = Tira webtoon
+reader-direction = Orden de páginas
+reader-ltr = De izquierda a derecha
+reader-rtl = De derecha a izquierda
+reader-fit = Ajuste
+reader-fit-page = Página entera
+reader-fit-width = Ancho
+reader-fit-height = Alto
+about-version = { -app-name } { $version }
+about-licence = Software libre bajo la Licencia Pública General de GNU, versión 3 o posterior.
+about-no-sources = { -app-name } no incluye fuentes de contenido. Lee los archivos y las fuentes que añadas tú.
+about-third-party = Software de terceros
+about-third-party-note = { -app-name } está hecho con estas bibliotecas, bajo sus propias licencias.
+
+## Library folders
+
+folders-none = Aún no hay carpetas. Añade las carpetas donde están tus libros.
+folders-pick = Añadir carpeta…
+folders-picker-accept = Añadir
+folders-rescan = Volver a buscar
+folders-type-note = O escribe la ruta de una carpeta:
+folders-path-placeholder = ~/Libros
+folders-add = Añadir
+folders-remove = Quitar
+folders-remove-confirm = Quitar de la biblioteca
+folders-remove-warning = { $path } deja de revisarse y sus obras salen de la biblioteca. Su progreso de lectura y los cambios sin sincronizar se conservan: vuelve a añadir la carpeta para recuperarlos. Los archivos se quedan en el disco.
+folders-error-not-absolute = Escribe una ruta completa, que empiece por / o ~/.
+folders-error-not-a-folder = Ahí no hay ninguna carpeta.
+folders-error-already-added = Esa carpeta ya está en la lista.
+folders-error-root = El disco entero es demasiado para revisar. Elige la carpeta donde están tus libros.
+folders-error-overlaps = Esa carpeta está dentro de una de la lista, o contiene una. Cada libro aparecería dos veces.
+folders-error-not-utf8 = El nombre de esa carpeta tiene caracteres que los ajustes no pueden guardar. Cámbiale el nombre y vuelve a añadirla.
+folders-error-no-picker = El selector de carpetas del sistema no está disponible. Escribe la ruta abajo.
+folders-skipped = { $count ->
+    [one] Se omitió 1 archivo: no es un capítulo o no se pudo leer.
+   *[other] Se omitieron { $count } archivos: no son capítulos o no se pudieron leer.
+}
+
+## First run
+
+first-run-welcome = Te damos la bienvenida a { -app-name }
+first-run-welcome-body = Lee manga y mira anime desde tus propios archivos, con tu tracker de listas al día. Se configura en un minuto.
+first-run-start = Empezar
+first-run-folders = Tu biblioteca
+first-run-folders-body = Añade las carpetas donde están tus libros. Puedes cambiarlas luego en Ajustes.
+first-run-tracker = Tu tracker
+first-run-tracker-body = Conecta tu tracker de listas para mantener tu progreso sincronizado. Es opcional.
+first-run-done = Todo listo
+first-run-done-body = Se está revisando tu biblioteca. Los archivos nuevos aparecen solos.
+first-run-continue = Continuar
+first-run-skip = Ahora no
+first-run-finish = Abrir la biblioteca
 
 ## Login
 
 login-title = Cuenta del tracker
-login-idle = No hay ningún inicio de sesión en curso.
-login-link-received = Ha llegado un enlace de inicio de sesión. Se comprobará cuando el inicio de sesión del tracker esté hecho.
-login-discard = Descartar
+login-signed-out = Sin conectar. Al conectar se abre la página de tu tracker en el navegador.
+login-expired = Tu sesión ha caducado. Vuelve a conectar para seguir sincronizando.
+login-unverified = Sesión iniciada, pero no se pudo contactar con tu tracker para comprobarla.
+login-connect = Conectar
+login-use-code = Usar un código
+login-open-again = Abrir la página otra vez
+login-waiting = Termina de iniciar sesión en el navegador. Vuelve aquí solo. Si no, pega el código o la dirección que te muestre.
+login-waiting-code = Copia el código que muestra tu tracker y pégalo aquí.
+login-paste-placeholder = Código o dirección
+login-paste-submit = Iniciar sesión
+login-checking = Comprobando con tu tracker…
+login-confirm-question = ¿Iniciar sesión como { $name }?
+login-saving = Guardando tu sesión…
+login-signing-out = Cerrando sesión…
+login-signed-in = Sesión iniciada como { $name }
+login-memory-only = No hay un llavero del sistema disponible, así que esta sesión dura hasta que cierres la aplicación.
+login-not-saved = No se guardó; puede que al volver a abrir se cargue una sesión anterior.
+login-sign-out = Cerrar sesión
+login-error-unavailable = No se puede iniciar sesión: no se pudo abrir la base de datos de la biblioteca o el tracker.
+login-error-no-client = Esta versión no puede iniciar sesión de esta forma.
+login-error-random = No se pudo empezar a iniciar sesión. Inténtalo de nuevo.
+login-error-timeout = El inicio de sesión tardó demasiado. Empieza otra vez.
+login-error-not-pending = Llegó un enlace de inicio de sesión, pero aquí no se había empezado ninguno. Se ignoró.
+login-error-denied = Tu tracker no permitió el inicio de sesión.
+login-error-state = Este enlace no es del inicio de sesión empezado aquí. Se ignoró.
+login-error-bad-code = Ese código no es válido.
+login-error-bad-link = Esa dirección de inicio de sesión no es válida.
+login-error-refused = Tu tracker no aceptó este inicio de sesión. Empieza otra vez.
+login-error-offline = No se puede contactar con tu tracker. Inténtalo más tarde.
+login-error-other = No funcionó: { $detail }
+login-error-sign-out = No se pudo contactar con el llavero del sistema, así que la sesión guardada puede seguir ahí. Por ahora tienes la sesión cerrada.
+login-error-sign-out-forgotten = Tampoco se pudo anotar en la base de datos de la biblioteca, así que la app volverá a iniciar sesión la próxima vez que la abras.
+login-error-nothing-stored = Sesión cerrada. No hay ningún llavero del sistema en marcha, así que no se guardó nada en este dispositivo.
+login-error-sign-in-not-kept = Sesión iniciada por ahora, pero la app no pudo registrarlo: se cerrará la próxima vez que la abras.
 
 ## Notices
 

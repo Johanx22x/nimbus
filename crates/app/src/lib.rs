@@ -11,14 +11,17 @@
 //! - **reader**: hands page bytes to [`images::ImageCache`] with
 //!   [`images::ImageInput::Bytes`]; the reader screen ([`ui::reader`])
 //!   then draws them.
-//! - **tracker**: takes login redirects from [`links::LinkInbox`] and
-//!   parses them with [`desktop::uri::AppUri::expose`].
+//! - **tracker**: [`account::Account`] takes login redirects from
+//!   [`links::LinkInbox`] and checks them with the tracker crate's login
+//!   functions.
 //! - **design**: the approved tokens replace the placeholders in
 //!   [`theme::Theme`].
 
+pub mod account;
 pub mod desktop;
 pub mod i18n;
 pub mod images;
+pub mod licences;
 pub mod links;
 pub mod nav;
 pub mod prefs;
