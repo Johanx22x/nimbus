@@ -1,0 +1,294 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Adding a work that is not in the lists from its page: through the
+//! outbox and the sync worker, shown at once, rolled back when refused.
+
+use std::{sync::Arc, time::Duration};
+
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use tracker::{Error, ListStatus, MediaKind, RemoteId, fake::FakeWrite, sync::WorkKey};
+
+use super::*;
+use crate::{
+    nav,
+    services::{
+        Config,
+        catalog::{Catalog, inline_runner, tests::session},
+        fake_catalog,
+        library::{self as lib},
+        session::{Fixed, SharedSession},
+        sync::{self, tests as fixtures},
+        worker::Inline,
+    },
+};
+
+/// The page over services with the sync worker run by hand, signed in or
+/// not, open on the anime 40, which no list holds.
+struct Rig<'a> {
+    f: fixtures::Fixture,
+    view: Entity<RemoteWorkView>,
+    services: Entity<Services>,
+    worker: Inline,
+    key: WorkKey,
+    cx: &'a mut VisualTestContext,
+}
+
+fn rig(cx: &mut TestAppContext, signed_in: bool) -> Rig<'_> {
+    crate::ui::library::tests::init(cx);
+    let f = fixtures::fixture();
+    let config = Config {
+        store: Some(f.store.clone()),
+        tracker: Some(f.fake.clone()),
+        tokens: Box::new(Fixed(signed_in.then(fixtures::token))),
+        folders: Vec::new(),
+        backup_dir: f.backups.clone(),
+        debounce: Duration::ZERO,
+    };
+    let mut worker = None;
+    let services = cx.new(|cx| {
+        let (s, w) = Services::start_inline(config, cx);
+        worker = w;
+        s
+    });
+    let mut worker = worker.expect("a tracker is configured");
+    let pages = fake_catalog::shared();
+    let key = pages.put_work(MediaKind::Anime, 40, "Paper Harbour", false);
+    let shared = SharedSession::default();
+    shared.set(Some(session(Some(false))));
+    let catalog = Arc::new(Catalog::new(
+        pages,
+        shared,
+        inline_runner(),
+        Arc::new(|| {}),
+    ));
+    services.update(cx, |s, _| s.set_catalog(catalog));
+    worker.pump();
+    worker.pass();
+    cx.run_until_parked();
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let s = services.clone();
+    let view = cx.new(|cx| RemoteWorkView::new(s, images, cx));
+    let screen = view.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| crate::ui::layout::testing::Beside {
+        left: px(0.0),
+        right: px(0.0),
+        screen: screen.into(),
+    });
+    cx.simulate_resize(gpui::size(px(1400.0), px(900.0)));
+    view.update(cx, |v, cx| v.open(key, "Discover".into(), cx));
+    cx.run_until_parked();
+    let mut r = Rig {
+        f,
+        view,
+        services,
+        worker,
+        key,
+        cx,
+    };
+    r.draw();
+    r
+}
+
+impl Rig<'_> {
+    fn draw(&mut self) {
+        self.cx.run_until_parked();
+        self.cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn shown(&mut self, selector: &'static str) -> bool {
+        self.cx.debug_bounds(selector).is_some()
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let at = self
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+            .center();
+        self.cx.simulate_click(at, Modifiers::none());
+        self.draw();
+    }
+
+    /// Lets the worker take what the page asked and answer it.
+    fn worker_answers(&mut self) {
+        self.worker.pump();
+        self.draw();
+    }
+
+    fn pass(&mut self) {
+        self.worker.pass();
+        self.draw();
+    }
+
+    fn adds(&self) -> Vec<domain::outbox::OutboxEntry> {
+        let key = sync::tracker_key(self.f.fake.as_ref());
+        self.f
+            .store
+            .outbox_dequeue(&key, 10)
+            .unwrap()
+            .into_iter()
+            .filter(|o| o.adds)
+            .collect()
+    }
+
+    /// The status the Library, Home and the palette list the work under.
+    fn listed_as(&self) -> Option<ListStatus> {
+        let key = self.key;
+        self.services.read_with(self.cx, |s, _| {
+            lib::items(s.local(), s.remote(), nav::MediaKind::Anime)
+                .into_iter()
+                .find(|i| i.remote == Some(key))
+                .map(|i| i.status)
+        })
+    }
+}
+
+#[gpui::test]
+fn adding_queues_one_planning_change_and_the_lists_show_it_at_once(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    assert!(r.shown("remote-work-not-listed"));
+    assert_eq!(r.listed_as(), None);
+    let writes = r.f.fake.writes().len();
+
+    r.click("remote-work-add-planning");
+    // Before the worker has even seen it: the page and the lists.
+    assert!(r.shown("remote-work-status"), "In lists · Planning");
+    assert!(!r.shown("remote-work-not-listed"));
+    assert!(
+        !r.shown("remote-work-add-planning"),
+        "nothing more to click"
+    );
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning));
+
+    r.worker_answers();
+    let adds = r.adds();
+    assert_eq!(adds.len(), 1, "{adds:?}");
+    assert_eq!(
+        adds[0].update.status,
+        Some(domain::tracker::ListStatus::Planning)
+    );
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning));
+
+    r.pass();
+    assert_eq!(r.adds().len(), 0, "sent");
+    let sent: Vec<_> = r.f.fake.writes()[writes..].to_vec();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [FakeWrite::UpdateEntry(u)]
+                if u.media == RemoteId(40) && u.status == Some(ListStatus::Planning)
+        ),
+        "{sent:?}"
+    );
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning));
+    assert!(r.shown("remote-work-status"));
+}
+
+#[gpui::test]
+fn asking_twice_before_the_worker_answers_queues_one_add(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    // As a double click: the second ask comes before any redraw.
+    r.view.update(r.cx, |v, cx| {
+        v.add(ListStatus::Planning, cx);
+        v.add(ListStatus::Planning, cx);
+    });
+    r.worker_answers();
+    r.view.update(r.cx, |v, cx| v.add(ListStatus::Planning, cx));
+    r.worker_answers();
+    assert_eq!(r.adds().len(), 1);
+    let entries = r.services.read_with(r.cx, |s, _| {
+        s.remote()
+            .entries
+            .iter()
+            .filter(|e| e.media.id == RemoteId(40))
+            .count()
+    });
+    assert_eq!(entries, 1, "shown once");
+}
+
+#[gpui::test]
+fn the_menu_adds_with_another_status(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    let select = r.view.read_with(r.cx, |v, _| v.add_as.clone());
+    // The first option: Watching.
+    select.update(r.cx, |s, cx| s.pick(0, cx));
+    r.draw();
+    assert_eq!(r.listed_as(), Some(ListStatus::Current));
+    r.worker_answers();
+    assert_eq!(
+        r.adds()[0].update.status,
+        Some(domain::tracker::ListStatus::Current)
+    );
+}
+
+#[gpui::test]
+fn offline_the_add_waits_and_goes_once_the_tracker_answers(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    r.f.fake.set_offline(true);
+    r.click("remote-work-add-planning");
+    r.worker_answers();
+    r.pass();
+    assert_eq!(r.adds().len(), 1, "kept for later");
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning), "still shown");
+    assert!(r.shown("remote-work-status"));
+    r.f.fake.set_offline(false);
+    r.pass();
+    assert_eq!(r.adds().len(), 0);
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning));
+}
+
+#[gpui::test]
+fn a_refused_add_comes_off_the_lists_and_the_page_says_why(cx: &mut TestAppContext) {
+    let mut r = rig(cx, true);
+    r.f.fake.refuse_updates(
+        RemoteId(40),
+        Error::Server {
+            status: 400,
+            message: "refused".into(),
+        },
+    );
+    r.click("remote-work-add-planning");
+    r.worker_answers();
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning));
+    r.pass();
+    assert_eq!(r.listed_as(), None, "rolled back");
+    assert_eq!(r.adds().len(), 0);
+    assert!(r.shown("remote-work-not-listed"));
+    assert!(r.shown("remote-work-add-failure:Refused"));
+    // It can be tried again, which clears the message.
+    r.f.fake.clear_refusals();
+    r.click("remote-work-add-planning");
+    assert!(!r.shown("remote-work-add-failure:Refused"));
+    r.worker_answers();
+    r.pass();
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning));
+}
+
+#[gpui::test]
+fn signed_out_the_action_is_disabled_with_the_reason(cx: &mut TestAppContext) {
+    let mut r = rig(cx, false);
+    assert!(r.shown("remote-work-not-listed"));
+    assert!(!r.shown("remote-work-add-planning"));
+    assert!(r.shown("remote-work-add-disabled"));
+    assert!(r.shown("remote-work-add-reason"));
+    r.click("remote-work-add-disabled");
+    r.view.update(r.cx, |v, cx| v.add(ListStatus::Planning, cx));
+    r.worker_answers();
+    r.pass();
+    assert_eq!(r.adds().len(), 0, "nothing queued");
+    assert_eq!(r.listed_as(), None);
+}
+
+#[gpui::test]
+fn an_adult_work_offers_no_add_for_an_account_without_adult_works(cx: &mut TestAppContext) {
+    let r = rig(cx, true);
+    let media = tracker::Media {
+        is_adult: None,
+        ..tracker::fake::entry(MediaKind::Anime, 41, "Unknown", ListStatus::Planning, 0).media
+    };
+    let blocked = r.services.read_with(r.cx, |s, _| s.can_add(&media));
+    assert_eq!(blocked, Err(AddBlocked::Hidden));
+}

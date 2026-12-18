@@ -14,25 +14,31 @@
 //! session it was read with, so coming back to a work or a tab draws at
 //! once.
 //!
-//! There is no "Add to list" here yet: the list editor only changes the
-//! lists of works that already have an entry, and adding one is a write
-//! this page should not make without its own review step.
+//! A work not in the lists can be added from the header: "Add to
+//! Planning", or another status from the menu beside it. The add goes
+//! through the outbox ([`Services::add_to_list`]), so it shows in the
+//! lists at once, waits offline and is sent by the sync worker; if the
+//! tracker refuses it, it comes off the lists again and the header says
+//! so. Signed out, or before the account is confirmed, the action is
+//! shown disabled with the reason.
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use tracker::{
-    Error, MediaDetails, MediaKind as RemoteKind, ReleaseStatus, TitleLanguage,
-    sync::WorkKey as RemoteKey,
+    Error, ListEntry, ListStatus, MediaDetails, MediaKind as RemoteKind, ReleaseStatus,
+    TitleLanguage, sync::WorkKey as RemoteKey,
 };
 
 use super::{
-    Back, BadgeOn, Navigate, cover, kind_badge,
+    Back, BadgeOn, ButtonKind, Navigate, action_button, cover, kind_badge,
     layout::{self, ContentBox, page_row},
-    muted, primary_button, status_badge,
+    muted, primary_button,
+    select::{Select, SelectEvent},
+    status_badge,
     tracked::{Tracked, TrackedHost},
     work_details::{self as details, Main, Part, Sections, Tab},
     work_header::{self, Header},
@@ -41,7 +47,7 @@ use crate::{
     i18n::Translate,
     images::ImageCache,
     scroll::{SmoothScrollHandle, smooth_scroll},
-    services::{Changed, Services, convert, covers},
+    services::{AddBlocked, AddFailure, Changed, Services, convert, covers, sync::ListAdd},
     theme::Theme,
 };
 
@@ -104,6 +110,25 @@ pub struct RemoteWorkView {
     scroll: SmoothScrollHandle,
     /// The work's page and its sections.
     tracked: Tracked,
+    /// The menu of the other statuses a work can be added with.
+    add_as: Entity<Select>,
+}
+
+/// The statuses the menu beside "Add to Planning" offers, in its order.
+const ADD_AS: [ListStatus; 4] = [
+    ListStatus::Current,
+    ListStatus::Completed,
+    ListStatus::Paused,
+    ListStatus::Dropped,
+];
+
+/// The menu's labels for works of `kind`.
+fn add_as_options(kind: RemoteKind, cx: &App) -> Vec<SharedString> {
+    let tab = convert::remote_tab(kind);
+    ADD_AS
+        .iter()
+        .map(|s| super::library::status_label(*s, tab, cx))
+        .collect()
 }
 
 impl EventEmitter<Back> for RemoteWorkView {}
@@ -143,13 +168,78 @@ impl RemoteWorkView {
             }
         })
         .detach();
+        let add_as = cx.new(|cx| {
+            Select::new(
+                "remote-work-add-as",
+                add_as_options(RemoteKind::Anime, cx),
+                None,
+                cx.t("remote-work-add-as"),
+                cx,
+            )
+            .compact()
+        });
+        cx.subscribe(&add_as, |this, select, SelectEvent::Picked(ix), cx| {
+            select.update(cx, |s, cx| s.set_selected(None, cx));
+            if let Some(status) = ADD_AS.get(*ix).copied() {
+                this.add(status, cx);
+            }
+        })
+        .detach();
         Self {
             images,
             back_label: SharedString::default(),
             scroll: SmoothScrollHandle::new(),
             tracked: Tracked::new(services.clone(), cx),
             services,
+            add_as,
         }
+    }
+
+    /// Adds the open work to the lists with `status`, if it may be added.
+    pub fn add(&mut self, status: ListStatus, cx: &mut Context<Self>) {
+        let PageState::Ready(d) = self.tracked.state() else {
+            return;
+        };
+        let key = RemoteKey {
+            kind: d.card.media.kind,
+            id: d.card.media.id,
+        };
+        let media = d.card.media.clone();
+        let cover = covers::best(&d.card.cover);
+        let banner = d.banner.clone();
+        let listed = d.list_entry.is_some();
+        self.services.update(cx, |s, cx| {
+            if listed || s.listed(key).is_some() {
+                return;
+            }
+            if let Ok(owner) = s.can_add(&media) {
+                s.add_to_list(
+                    &ListAdd {
+                        media,
+                        status,
+                        cover,
+                        banner,
+                        owner,
+                    },
+                    cx,
+                );
+            }
+        });
+        cx.notify();
+    }
+
+    /// The work's entry in the lists: as the lists hold it now, which
+    /// follows an add at once, else as the page read it.
+    fn entry(&self, d: &MediaDetails, cx: &App) -> Option<ListEntry> {
+        let key = RemoteKey {
+            kind: d.card.media.kind,
+            id: d.card.media.id,
+        };
+        self.services
+            .read(cx)
+            .listed(key)
+            .or(d.list_entry.as_ref())
+            .cloned()
     }
 
     /// Tells the page whether it is on screen. Hidden, it stops its
@@ -214,6 +304,11 @@ impl RemoteWorkView {
     pub fn open(&mut self, key: RemoteKey, back_label: SharedString, cx: &mut Context<Self>) {
         self.back_label = back_label;
         self.tracked.open(key, cx);
+        let options = add_as_options(key.kind, cx);
+        self.add_as.update(cx, |s, cx| {
+            s.close(cx);
+            s.set_options(options, cx);
+        });
         cx.notify();
     }
 
@@ -373,6 +468,7 @@ impl RemoteWorkView {
         language: TitleLanguage,
         header: Header,
         synopsis: Option<AnyElement>,
+        lists: Lists,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx).clone();
@@ -385,7 +481,7 @@ impl RemoteWorkView {
             .others_in(language)
             .collect::<Vec<_>>()
             .join(" · ");
-        let status = match &d.list_entry {
+        let status = match &lists.entry {
             Some(e) => {
                 let total = match d.card.media.kind {
                     RemoteKind::Anime => d.card.media.episodes,
@@ -420,6 +516,7 @@ impl RemoteWorkView {
                 .child(cx.t("remote-work-not-in-lists"))
                 .into_any_element(),
         };
+        let listed = lists.entry.is_some();
         div()
             .flex()
             .flex_col()
@@ -448,9 +545,96 @@ impl RemoteWorkView {
                         .child(others),
                 )
             })
-            .child(div().flex().child(status))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(theme.spacing.sm)
+                    .child(status)
+                    .when(!listed, |row| row.children(lists.add)),
+            )
+            .when_some(lists.note, ParentElement::child)
             .children(synopsis)
             .into_any_element()
+    }
+
+    /// The add action for a work not in the lists: "Add to Planning" and
+    /// the menu of other statuses, or, when it cannot be added now, the
+    /// button disabled and why. `None` when there is nothing to offer.
+    fn add_action(&self, d: &MediaDetails, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::get(cx).clone();
+        let label = cx.t("remote-work-add-planning");
+        match self.services.read(cx).can_add(&d.card.media) {
+            Ok(_) => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.md)
+                    .child(primary_button(
+                        "remote-work-add-planning",
+                        label,
+                        cx,
+                        cx.listener(|this, _, _, cx| this.add(ListStatus::Planning, cx)),
+                    ))
+                    .child(self.add_as.clone())
+                    .into_any_element(),
+            ),
+            Err(AddBlocked::Unavailable | AddBlocked::Hidden) => None,
+            Err(blocked @ (AddBlocked::SignedOut | AddBlocked::Unconfirmed)) => {
+                let reason = cx.t(match blocked {
+                    AddBlocked::Unconfirmed => "remote-work-add-unconfirmed",
+                    _ => "remote-work-add-signed-out",
+                });
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme.spacing.md)
+                        .child(
+                            action_button(
+                                "remote-work-add-disabled",
+                                label,
+                                ButtonKind::Secondary,
+                                cx,
+                            )
+                            .debug_selector(|| "remote-work-add-disabled".into())
+                            .opacity(0.5)
+                            .cursor_default(),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "remote-work-add-reason".into())
+                                .child(muted(reason, cx)),
+                        )
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    /// Why the last add of the work did not happen, if it did not.
+    fn add_note(&self, d: &MediaDetails, cx: &App) -> Option<AnyElement> {
+        let key = RemoteKey {
+            kind: d.card.media.kind,
+            id: d.card.media.id,
+        };
+        let failure = self.services.read(cx).add_failure(key)?;
+        let message = match failure {
+            AddFailure::Refused => "remote-work-add-refused",
+            AddFailure::SignedOut => "remote-work-add-signed-out",
+            AddFailure::Hidden => "remote-work-add-hidden",
+            AddFailure::Failed => "remote-work-add-failed",
+        };
+        let theme = Theme::get(cx);
+        Some(
+            div()
+                .debug_selector(move || format!("remote-work-add-failure:{failure:?}"))
+                .text_size(theme.text.small)
+                .text_color(theme.colors.error)
+                .child(cx.t(message))
+                .into_any_element(),
+        )
     }
 
     /// The page for `d` in `cb`.
@@ -485,7 +669,21 @@ impl RemoteWorkView {
             let width = details::synopsis_width(cb.width, header);
             details::synopsis(text, width, &self.tracked, window, cx)
         });
-        let info = Self::info(d, title, language, header, synopsis, cx);
+        let entry = self.entry(d, cx);
+        let lists = Lists {
+            add: if entry.is_none() {
+                self.add_action(d, cx)
+            } else {
+                None
+            },
+            note: if entry.is_none() {
+                self.add_note(d, cx)
+            } else {
+                None
+            },
+            entry,
+        };
+        let info = Self::info(d, title, language, header, synopsis, lists, cx);
         let t = &self.tracked;
         let tabs = details::tabs(t.tab(), d.card.media.kind, cx);
         let none = Sections::default();
@@ -567,6 +765,14 @@ impl RemoteWorkView {
             }
         }
     }
+}
+
+/// The header's line about the lists: the work's entry, or the add
+/// action and why the last add did not happen.
+struct Lists {
+    entry: Option<ListEntry>,
+    add: Option<AnyElement>,
+    note: Option<AnyElement>,
 }
 
 /// What the header shows: the banner's art, the cover and the details.
@@ -668,10 +874,14 @@ impl Render for RemoteWorkView {
 }
 
 #[cfg(test)]
+#[path = "remote_work_add_tests.rs"]
+mod add_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::TestAppContext;
     use tracker::MediaKind;
 
     use super::*;

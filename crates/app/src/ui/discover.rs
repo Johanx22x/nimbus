@@ -66,12 +66,13 @@ use crate::{
     services::{
         Changed, Services,
         catalog::ReadTag,
-        convert,
+        convert, covers,
         discover::{
             self, Discover, Failure, Feed, FeedKey, FeedState, Filters, MAX_ITEMS,
             MAX_SEARCH_CHARS, Request, seasons_at,
         },
         library::Item,
+        sync::ListAdd,
         trending::{Trending, TrendingState},
     },
     theme::Theme,
@@ -1642,8 +1643,7 @@ impl DiscoverView {
         let score = card
             .average_score
             .map(|s| SharedString::from(format!("{s}%")));
-        // No "Add to list" on hover: it would write to the tracker, which
-        // goes through the list dialog's reviewed path.
+        let quick = self.quick_add(ix, card, status.is_some(), cx);
         cover::CoverCard::new(
             ("discover-card", ix),
             format!("discover-card-{ix}"),
@@ -1655,10 +1655,65 @@ impl DiscoverView {
         .rank(rank)
         .score(score)
         .status(status, self.tab)
+        .quick(quick)
         .focus(focus)
         .render(cx)
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
         .into_any_element()
+    }
+
+    /// The card's quick action, as the prototype's: "Add to list" puts a
+    /// work not in the lists in Planning, through the outbox
+    /// ([`Services::add_to_list`]); a listed one says it is in the lists.
+    /// Nothing when the work cannot be added now: its page says why.
+    fn quick_add(
+        &self,
+        ix: usize,
+        card: &MediaCard,
+        listed: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let base = div()
+            .h(px(36.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme.radii.md)
+            .bg(c.overlay_strong)
+            .text_color(c.text)
+            .text_size(theme.text.caption)
+            .font_weight(theme.weights.strong);
+        if listed {
+            return Some(
+                base.debug_selector(move || format!("discover-card-{ix}-in-lists"))
+                    .child(cx.t("discover-in-lists"))
+                    .into_any_element(),
+            );
+        }
+        let owner = self.services.read(cx).can_add(&card.media).ok()?;
+        let add = ListAdd {
+            media: card.media.clone(),
+            status: tracker::ListStatus::Planning,
+            cover: covers::best(&card.cover),
+            banner: None,
+            owner,
+        };
+        let services = self.services.clone();
+        Some(
+            base.id(("discover-card-add", ix))
+                .debug_selector(move || format!("discover-card-{ix}-add"))
+                .cursor_pointer()
+                .hover(move |s| s.bg(c.overlay))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    services.update(cx, |s, cx| s.add_to_list(&add, cx));
+                })
+                .child(cx.t("discover-add-to-list"))
+                .into_any_element(),
+        )
     }
 
     fn skeleton(ix: usize, width: Pixels, cover_h: Pixels, cx: &App) -> AnyElement {
@@ -3882,6 +3937,96 @@ mod tests {
         assert!(
             px(700.0) - last.bottom() < row_h / 2.0,
             "{last:?} {first:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_cards_quick_action_adds_the_work_to_planning(cx: &mut TestAppContext) {
+        use crate::services::{
+            Config,
+            session::Fixed,
+            sync::{self, tests as fixtures},
+        };
+        crate::ui::library::tests::init(cx);
+        let sf = fixtures::fixture();
+        let config = Config {
+            store: Some(sf.store.clone()),
+            tracker: Some(sf.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: sf.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.expect("a tracker is configured");
+        worker.pump();
+        worker.pass();
+        let fake = fake_catalog::shared();
+        let shared = SharedSession::default();
+        shared.set(Some(session(Some(false))));
+        let catalog = Arc::new(Catalog::new(
+            fake.clone(),
+            shared.clone(),
+            inline_runner(),
+            Arc::new(|| {}),
+        ));
+        services.update(cx, |s, _| s.set_catalog(catalog));
+        // Kite Season (12) is being watched; 40 is in no list.
+        fake.put_work(RemoteKind::Anime, 12, "Kite Season", false);
+        fake.put_work(RemoteKind::Anime, 40, "Paper Harbour", false);
+        let f = Fixture {
+            fake,
+            shared,
+            services: services.clone(),
+            images: cx.new(|_| ImageCache::new(1024 * 1024)),
+        };
+        let (view, cx) = windowed(&f, cx);
+        let opened = Rc::new(Cell::new(0));
+        let count = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, _: &Navigate, _| count.set(count.get() + 1))
+                .detach();
+        });
+        cx.simulate_resize(gpui::size(px(1100.0), px(1000.0)));
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(cx);
+        let ix = |id: u64, cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| {
+                v.cards().iter().position(|c| c.media.id == RemoteId(id))
+            })
+            .unwrap()
+        };
+        let (listed, free) = (ix(12, cx), ix(40, cx));
+        let sel =
+            |ix: usize, what: &str| -> &'static str { format!("discover-card-{ix}-{what}").leak() };
+        assert!(cx.debug_bounds(sel(listed, "in-lists")).is_some());
+        assert!(cx.debug_bounds(sel(listed, "add")).is_none());
+        let add = cx.debug_bounds(sel(free, "add")).expect("the quick action");
+        cx.simulate_click(add.center(), gpui::Modifiers::none());
+        draw(cx);
+        assert_eq!(opened.get(), 0, "the click does not open the work");
+        assert!(cx.debug_bounds(sel(free, "in-lists")).is_some());
+        assert!(cx.debug_bounds(sel(free, "status")).is_some());
+        worker.pump();
+        let key = sync::tracker_key(sf.fake.as_ref());
+        let rows = sf.store.outbox_dequeue(&key, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].adds);
+        assert_eq!(
+            rows[0].update.status,
+            Some(domain::tracker::ListStatus::Planning)
         );
     }
 }
