@@ -363,7 +363,7 @@ impl WorkView {
                     .bg(c.surface_raised)
                     .text_size(theme.text.small)
                     .child(div().size(px(9.0)).rounded(px(3.0)).bg(swatch(ix)))
-                    .child(name.clone())
+                    .child(tracker::text::list_label(name))
             }))
             .when_some(add, |d, request| {
                 d.child(

@@ -194,7 +194,7 @@ impl LibraryView {
     pub fn back_label(&self, cx: &gpui::App) -> SharedString {
         let list = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
-            ListSel::Custom(name) => name.into(),
+            ListSel::Custom(name) => tracker::text::list_label(&name).into(),
         };
         let mut args = FluentArgs::new();
         args.set("list", list.to_string());
@@ -295,7 +295,7 @@ impl LibraryView {
                 let n = library::count(&self.items, &sel);
                 self.list_row(
                     format!("list-custom-{i}").into(),
-                    name.clone().into(),
+                    tracker::text::list_label(name).into(),
                     n,
                     sel,
                     Some(swatch(i)),
@@ -376,7 +376,7 @@ impl Render for LibraryView {
 
         let list_name = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
-            ListSel::Custom(n) => n.into(),
+            ListSel::Custom(n) => tracker::text::list_label(&n).into(),
         };
         let mut args = FluentArgs::new();
         args.set("count", count);
@@ -649,6 +649,29 @@ pub(crate) mod tests {
         });
         view.read_with(cx, |v, cx| {
             assert_eq!(titles(v), ["Glass Orchard"]);
+            assert_eq!(v.back_label(cx), "Library · Weekend reads");
+        });
+    }
+
+    #[gpui::test]
+    fn custom_list_names_are_shown_without_hidden_characters(cx: &mut TestAppContext) {
+        init(cx);
+        // Made on the tracker's site, so never checked by Teno.
+        let raw = "\u{202e}Weekend\u{200b} reads\u{3164}";
+        let mut snap = remote();
+        snap.entries[2].custom_lists = vec![raw.into()];
+        snap.custom_lists = [(RKind::Manga, vec![raw.into()])].into();
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Manga, ListSel::Custom(raw.into()), cx);
+        });
+        view.read_with(cx, |v, cx| {
+            // The list is still found by its name as the tracker has it.
+            assert_eq!(v.visible().len(), 1);
             assert_eq!(v.back_label(cx), "Library · Weekend reads");
         });
     }

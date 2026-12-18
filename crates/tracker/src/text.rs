@@ -284,6 +284,20 @@ pub const MAX_TITLE_CHARS: usize = 512;
 pub const MAX_GENRE_CHARS: usize = 64;
 /// Most genres, or synonyms, kept for one work.
 pub const MAX_LABELS: usize = 32;
+/// Longest account name kept, in characters; the rest is cut.
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// A custom list name as it is shown: [`label`] at
+/// [`MAX_LIST_NAME`](crate::MAX_LIST_NAME).
+///
+/// Only for display. A list's name is also how the tracker finds it, so
+/// the name as read is what writes send back; changing it here would
+/// rename the list on the next write.
+#[must_use]
+pub fn list_label(name: &str) -> String {
+    label(name, crate::MAX_LIST_NAME)
+}
+
 /// [`single_line`], cut to at most `max` characters.
 #[must_use]
 pub fn label(s: &str, max: usize) -> String {
@@ -359,7 +373,7 @@ fn tidy(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_INPUT, is_invisible, label, plain_text, single_line};
+    use super::{MAX_INPUT, is_invisible, label, list_label, plain_text, single_line};
 
     #[test]
     fn breaks_are_kept_and_tags_dropped() {
@@ -459,7 +473,9 @@ mod tests {
         // A name made only of Hangul fillers is blank.
         assert_eq!(label("\u{3164}\u{3164} \u{115f}", 16), "");
         // Their neighbours are kept.
-        for c in ['\u{00ac}', '\u{00ae}', '\u{034e}', '\u{1161}', '\u{3165}', '\u{fff8}', '\u{fffc}'] {
+        for c in [
+            '\u{00ac}', '\u{00ae}', '\u{034e}', '\u{1161}', '\u{3165}', '\u{fff8}', '\u{fffc}',
+        ] {
             assert!(!is_invisible(c), "{c:?}");
         }
     }
@@ -558,6 +574,13 @@ mod tests {
         assert_eq!(label("äöü", 2), "äö");
         assert_eq!(label("short", 64), "short");
     }
+
+    #[test]
+    fn list_names_are_shown_on_one_line_within_the_name_cap() {
+        assert_eq!(list_label("\u{202e}Shelf\u{200f}\n A\u{7}"), "Shelf A");
+        let long = "x".repeat(crate::MAX_LIST_NAME + 5);
+        assert_eq!(list_label(&long).chars().count(), crate::MAX_LIST_NAME);
+    }
 }
 
 /// Properties of the sanitiser over generated input: markup, references,
@@ -566,17 +589,71 @@ mod tests {
 mod properties {
     use proptest::prelude::*;
 
-    use super::{MAX_ENTITY, MAX_INPUT, convert, is_invisible, label, plain_text, single_line, tidy};
+    use super::{
+        MAX_ENTITY, MAX_INPUT, convert, is_invisible, label, plain_text, single_line, tidy,
+    };
 
     /// Pieces the converter branches on, and characters it must remove.
     const PIECES: &[&str] = &[
-        "<", ">", "/", "<br>", "<br/>", "<p>", "</p>", "<div>", "</div>", "<b>", "</b>",
-        "<a href=\"x\">", "<script>", "</script>", "<style>", "</style>", "<!--", "-->", "<!x",
-        "&", ";", "#", "&amp;", "&lt;", "&gt;", "&nbsp;", "&#38;", "&#x26;", "&#x202E;",
-        "&#27;", "&#xFEFF;", "&#1114112;", "&hellip;", "&bogus;", "\n", "\r\n", " ", "\t",
-        "\u{0}", "\u{1b}", "\u{85}", "\u{2028}", "\u{202e}", "\u{2066}", "\u{200b}",
-        "\u{200d}", "\u{feff}", "\u{ad}", "\u{3164}", "\u{115f}", "\u{fe00}", "\u{fe0f}",
-        "\u{fffa}", "\u{e0041}", "a", "Kite", "é", "語", "\u{2764}",
+        "<",
+        ">",
+        "/",
+        "<br>",
+        "<br/>",
+        "<p>",
+        "</p>",
+        "<div>",
+        "</div>",
+        "<b>",
+        "</b>",
+        "<a href=\"x\">",
+        "<script>",
+        "</script>",
+        "<style>",
+        "</style>",
+        "<!--",
+        "-->",
+        "<!x",
+        "&",
+        ";",
+        "#",
+        "&amp;",
+        "&lt;",
+        "&gt;",
+        "&nbsp;",
+        "&#38;",
+        "&#x26;",
+        "&#x202E;",
+        "&#27;",
+        "&#xFEFF;",
+        "&#1114112;",
+        "&hellip;",
+        "&bogus;",
+        "\n",
+        "\r\n",
+        " ",
+        "\t",
+        "\u{0}",
+        "\u{1b}",
+        "\u{85}",
+        "\u{2028}",
+        "\u{202e}",
+        "\u{2066}",
+        "\u{200b}",
+        "\u{200d}",
+        "\u{feff}",
+        "\u{ad}",
+        "\u{3164}",
+        "\u{115f}",
+        "\u{fe00}",
+        "\u{fe0f}",
+        "\u{fffa}",
+        "\u{e0041}",
+        "a",
+        "Kite",
+        "é",
+        "語",
+        "\u{2764}",
     ];
 
     fn markup() -> impl Strategy<Value = String> {

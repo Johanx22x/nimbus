@@ -320,7 +320,7 @@ impl ListDialog {
                     .gap(px(2.0))
                     .child(note(cx.t("list-pick-note")))
                     .children(free.into_iter().enumerate().map(|(i, name)| {
-                        let label = name.clone();
+                        let label = tracker::text::list_label(&name);
                         div()
                             .id(("pick", i))
                             .min_h(px(40.0))

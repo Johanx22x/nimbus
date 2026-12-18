@@ -32,7 +32,7 @@ use crate::{
     Media, MediaKind, Progress, RemoteId, Score, Title, Tracker, UserId, Viewer,
     error::clean,
     http::{self, Http},
-    text::{MAX_LABELS, MAX_TITLE_CHARS, label},
+    text::{MAX_LABELS, MAX_NAME_CHARS, MAX_TITLE_CHARS, label},
 };
 
 /// [`Tracker::id`] of this adapter.
@@ -517,7 +517,7 @@ impl Tracker for Client {
         let v = d.viewer.ok_or(Error::Unauthorized)?;
         Ok(Viewer {
             id: UserId(v.id),
-            name: v.name,
+            name: label(&v.name, MAX_NAME_CHARS),
             display_adult: v.options.and_then(|o| o.display_adult_content),
         })
     }
