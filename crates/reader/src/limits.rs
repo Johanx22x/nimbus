@@ -21,6 +21,9 @@ pub struct BookLimits {
     /// Entries up to this size skip the ratio check: they cannot do harm,
     /// and tiny text files compress far better than images.
     pub ratio_check_min_size: u64,
+    /// Most bytes the central directory of an archive may declare. It is
+    /// held in memory whole; 10,000 entries with long names take ~1 MiB.
+    pub max_directory_size: u64,
     /// Most bytes one EPUB text document (package, page markup) may hold;
     /// the package files together may hold twice this.
     pub max_document_size: u64,
@@ -34,6 +37,7 @@ impl Default for BookLimits {
             max_entry_size: 64 * 1024 * 1024,
             max_compression_ratio: 100,
             ratio_check_min_size: 1024 * 1024,
+            max_directory_size: 16 * 1024 * 1024,
             max_document_size: 4 * 1024 * 1024,
         }
     }

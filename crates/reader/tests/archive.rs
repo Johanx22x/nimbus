@@ -198,6 +198,41 @@ fn hundred_thousand_entries_are_refused_fast() {
     assert!(started.elapsed().as_secs() < 5);
 }
 
+/// A lone end of central directory record declaring `entries` and `size`.
+fn eocd_only(entries: u16, size: u32) -> Vec<u8> {
+    let mut bytes = b"PK\x05\x06\0\0\0\0".to_vec();
+    bytes.extend_from_slice(&entries.to_le_bytes());
+    bytes.extend_from_slice(&entries.to_le_bytes());
+    bytes.extend_from_slice(&size.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn the_declared_entry_count_is_checked_before_parsing() {
+    let err = open(eocd_only(50_000, 46 * 50_000)).expect_err("opened");
+    assert!(
+        matches!(
+            err,
+            ReaderError::TooManyEntries {
+                count: 50_000,
+                limit: 10_000
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn the_declared_directory_size_is_checked_before_parsing() {
+    let err = open(eocd_only(10, 100 << 20)).expect_err("opened");
+    assert!(
+        matches!(err, ReaderError::DirectoryTooLarge { size, limit } if size == 100 << 20 && limit == 16 << 20),
+        "{err:?}"
+    );
+}
+
 #[test]
 fn invalid_utf8_under_the_utf8_flag_is_refused() {
     // A non-ASCII name sets the UTF-8 flag; then break its bytes.

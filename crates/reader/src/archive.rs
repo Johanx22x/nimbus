@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -52,7 +52,16 @@ impl GuardedZip {
         Self::new(Box::new(BufReader::new(file)), limits)
     }
 
-    pub(crate) fn new(reader: Box<dyn ReadSeek>, limits: BookLimits) -> Result<Self, ReaderError> {
+    pub(crate) fn new(
+        mut reader: Box<dyn ReadSeek>,
+        limits: BookLimits,
+    ) -> Result<Self, ReaderError> {
+        // The ZIP library holds the whole central directory in memory, so
+        // its declared size and entry count are checked before parsing.
+        if let Some(directory) = directory_info(&mut reader)? {
+            check_directory(directory, limits)?;
+        }
+        reader.seek(SeekFrom::Start(0))?;
         let archive = ZipArchive::new(reader).map_err(|e| from_zip(e, ""))?;
         let count = archive.len() as u64;
         if count > limits.max_entries {
@@ -169,6 +178,76 @@ impl GuardedZip {
         }
         Ok(bytes)
     }
+}
+
+/// What the end of central directory record declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectoryInfo {
+    pub(crate) entries: u64,
+    pub(crate) size: u64,
+}
+
+fn check_directory(directory: DirectoryInfo, limits: BookLimits) -> Result<(), ReaderError> {
+    if directory.entries > limits.max_entries {
+        return Err(ReaderError::TooManyEntries {
+            count: directory.entries,
+            limit: limits.max_entries,
+        });
+    }
+    if directory.size > limits.max_directory_size {
+        return Err(ReaderError::DirectoryTooLarge {
+            size: directory.size,
+            limit: limits.max_directory_size,
+        });
+    }
+    Ok(())
+}
+
+/// The end of central directory record: 22 bytes plus a comment of up to
+/// 65,535 (APPNOTE 4.3.16).
+const EOCD_SEARCH: u64 = 22 + 0xffff;
+
+/// Reads the entry count and central directory size that the last end of
+/// central directory record declares, following the ZIP64 record when
+/// the classic fields are saturated. `None` when no record is found: the
+/// ZIP library then reports the archive as malformed.
+///
+/// A hostile file can declare less than its directory holds, but the ZIP
+/// library reads only the declared count, so its memory stays bounded.
+pub(crate) fn directory_info(reader: &mut dyn ReadSeek) -> io::Result<Option<DirectoryInfo>> {
+    let len = reader.seek(SeekFrom::End(0))?;
+    let start = len.saturating_sub(EOCD_SEARCH);
+    reader.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    reader.take(EOCD_SEARCH).read_to_end(&mut tail)?;
+    let Some(at) = tail
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+        .filter(|&at| at + 22 <= tail.len())
+    else {
+        return Ok(None);
+    };
+    let le16 = |b: &[u8]| u64::from(u16::from_le_bytes([b[0], b[1]]));
+    let le32 = |b: &[u8]| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let le64 = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8]));
+    let mut info = DirectoryInfo {
+        entries: le16(&tail[at + 10..]),
+        size: le32(&tail[at + 12..]),
+    };
+    let saturated = info.entries == 0xffff || info.size == 0xffff_ffff;
+    // The ZIP64 locator sits right before the classic record.
+    if saturated && at >= 20 && &tail[at - 20..at - 16] == b"PK\x06\x07" {
+        let record = le64(&tail[at - 12..]);
+        let mut zip64 = [0u8; 56];
+        reader.seek(SeekFrom::Start(record))?;
+        if reader.read_exact(&mut zip64).is_ok() && &zip64[..4] == b"PK\x06\x06" {
+            info = DirectoryInfo {
+                entries: le64(&zip64[32..]),
+                size: le64(&zip64[40..]),
+            };
+        }
+    }
+    Ok(Some(info))
 }
 
 /// Refuses a name that the UTF-8 flag marks as UTF-8 but is not. Names
@@ -292,6 +371,34 @@ mod tests {
         for name in ["a/b.png", "a..b.png", "..a/b.png", "ch1/p1.jpg"] {
             assert!(check_path(name).is_ok(), "{name:?} refused");
         }
+    }
+
+    fn zip_with(entries: usize) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options =
+            zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 0..entries {
+            writer.start_file(format!("{i}"), options).unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn directory_info_reads_classic_and_zip64_records() {
+        for entries in [3, 70_000] {
+            let bytes = zip_with(entries);
+            let info = directory_info(&mut io::Cursor::new(bytes))
+                .unwrap()
+                .unwrap();
+            assert_eq!(info.entries, entries as u64);
+            assert!(info.size >= 46 * entries as u64, "{info:?}");
+        }
+        assert_eq!(
+            directory_info(&mut io::Cursor::new(b"PK".to_vec())).unwrap(),
+            None
+        );
     }
 
     #[test]

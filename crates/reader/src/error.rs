@@ -49,6 +49,15 @@ pub enum ReaderError {
         limit: u64,
     },
 
+    /// The archive's central directory is larger than allowed.
+    #[error("central directory of {size} bytes exceeds the limit of {limit}")]
+    DirectoryTooLarge {
+        /// The declared directory size.
+        size: u64,
+        /// The configured limit.
+        limit: u64,
+    },
+
     /// The declared uncompressed sizes add up to more than allowed.
     #[error("total uncompressed size {total} bytes exceeds the limit of {limit}")]
     TotalSizeTooLarge {
