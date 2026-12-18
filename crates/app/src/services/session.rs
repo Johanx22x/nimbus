@@ -176,3 +176,33 @@ impl SharedSession {
             .filter(|s| !matches!(s.token.expiry(now), Expiry::Expired { .. }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use tracker::{UserId, Viewer};
+
+    use super::*;
+
+    #[test]
+    fn a_shared_session_is_not_handed_out_past_its_token_expiry() {
+        // A token that states it ends at 1 700 000 100 s.
+        let token =
+            AccessToken::parse("eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjE3MDAwMDAxMDB9.c2ln").unwrap();
+        let shared = SharedSession::default();
+        shared.set(Some(Session {
+            token,
+            viewer: Viewer {
+                id: UserId(7),
+                name: "example-reader".into(),
+                display_adult: Some(true),
+            },
+        }));
+        let at = |s| UNIX_EPOCH + Duration::from_secs(s);
+        assert!(shared.get(at(1_700_000_100 - 60)).is_some());
+        assert!(shared.get(at(1_700_000_100)).is_none(), "expired");
+        shared.set(None);
+        assert!(shared.get(at(0)).is_none());
+    }
+}
