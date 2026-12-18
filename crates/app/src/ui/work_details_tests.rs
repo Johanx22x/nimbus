@@ -393,6 +393,26 @@ fn view_all_opens_the_characters_tab_and_more_pages_follow(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn show_more_asks_once_while_a_page_is_loading(cx: &mut TestAppContext) {
+    let fake = fake();
+    let (jobs, runner) = held();
+    let mut rig = rig_with(cx, &fake, runner, 1600.0, 3200.0, key(MediaKind::Anime, 1));
+    run_held(&jobs, &mut rig);
+    run_held(&jobs, &mut rig);
+    rig.click("work-view-all-characters");
+    rig.click("work-more-characters");
+    assert_eq!(rig.sections().characters.state, Load::Loading);
+    assert!(rig.has("work-loading-characters") && !rig.has("work-more-characters"));
+    // Asked for again while that page is under way: nothing new.
+    rig.view
+        .update(rig.cx, |v, cx| v.more(Part::Characters, cx));
+    assert_eq!(jobs.lock().unwrap().len(), 1);
+    assert_eq!(run_held(&jobs, &mut rig), 1);
+    assert_eq!(fake.count("characters"), 2);
+    assert_eq!(rig.sections().characters.items.len(), 30);
+}
+
+#[gpui::test]
 fn spoiler_tags_show_only_when_asked_for(cx: &mut TestAppContext) {
     let (mut rig, _) = rig(cx, 1600.0, 3200.0, key(MediaKind::Anime, 1));
     assert!(rig.has("work-tag-0") && !rig.has("work-tag-spoiler-2"));
@@ -400,6 +420,9 @@ fn spoiler_tags_show_only_when_asked_for(cx: &mut TestAppContext) {
     assert!(rig.has("work-tag-spoiler-2"), "the cached view redraws");
     rig.click("work-spoilers");
     assert!(!rig.has("work-tag-spoiler-2"));
+    let c = crate::theme::Theme::shelf_dark("sans-serif".into()).colors;
+    assert_eq!(tag_colors(true, &c), (c.error, c.error));
+    assert_ne!(tag_colors(false, &c).0, c.error);
 }
 
 #[gpui::test]

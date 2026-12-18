@@ -16,7 +16,7 @@ use std::{collections::HashMap, sync::Arc, time::SystemTime};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, Rgba,
     SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 use jiff::{Timestamp, tz::TimeZone};
@@ -832,6 +832,15 @@ pub fn side_panel(
         .into_any_element()
 }
 
+/// A tag's text and bar colours: a spoiler is drawn in the error colour.
+fn tag_colors(spoiler: bool, c: &crate::theme::Colors) -> (Rgba, Rgba) {
+    if spoiler {
+        (c.error, c.error)
+    } else {
+        (c.text_sub, c.accent)
+    }
+}
+
 fn tags_panel(tags: &[WorkTag], spoilers: bool, cx: &mut Context<RemoteWorkView>) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
@@ -855,11 +864,7 @@ fn tags_panel(tags: &[WorkTag], spoilers: bool, cx: &mut Context<RemoteWorkView>
         .into_iter()
         .enumerate()
         .map(|(i, t)| {
-            let (fg, bar) = if t.spoiler {
-                (c.error, c.error)
-            } else {
-                (c.text_sub, c.accent)
-            };
+            let (fg, bar) = tag_colors(t.spoiler, &c);
             let pct = f32::from(t.percent.min(100)) / 100.0;
             let spoiler = t.spoiler;
             div()
