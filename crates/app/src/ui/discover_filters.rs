@@ -90,6 +90,7 @@ const PRESENCE_H: Pixels = px(44.0);
 /// The panel's foot: the line above it, the gap under it, and Reset.
 const FOOT_TOP: Pixels = px(14.0);
 const RESET_H: Pixels = px(36.0);
+const RESET_PAD_X: Pixels = px(14.0);
 
 /// The badge on the sliders button.
 const BADGE: Pixels = px(18.0);
@@ -588,8 +589,11 @@ fn note_line_h(theme: &Theme) -> Pixels {
 }
 
 /// The note's width inside the panel: the foot less its icon and Reset.
-fn note_width(inner: Pixels, reset: Pixels) -> Pixels {
-    (inner - px(15.0) - reset - px(24.0)).max(px(120.0))
+/// `reset` is Reset's text width; the icon and Reset sit beside the
+/// note, a medium gap apart.
+fn note_width(inner: Pixels, reset: Pixels, theme: &Theme) -> Pixels {
+    let reset = reset + RESET_PAD_X * 2.0 + px(2.0);
+    (inner - px(15.0) - reset - theme.spacing.md * 2.0).max(px(1.0))
 }
 
 impl PanelPlan {
@@ -621,9 +625,15 @@ impl PanelPlan {
             .map(|s| cx.t(super::super::work_details::source_label(*s)))
             .collect();
         let source_rows = flow(&widths(source_labels), span2, OPTION_GAP);
-        let reset = option_width(&cx.t("discover-reset-advanced"), window, theme);
+        let reset = text_width(
+            &cx.t("discover-reset-advanced"),
+            theme.text.caption,
+            theme.weights.semibold,
+            window,
+            theme,
+        );
         let note = cx.t("discover-advanced-note");
-        let note_lines = note_lines(&note, note_width(inner, reset), window, theme);
+        let note_lines = note_lines(&note, note_width(inner, reset, theme), window, theme);
         #[allow(clippy::cast_precision_loss)] // A few lines.
         let foot = (note_line_h(theme) * note_lines as f32).max(RESET_H);
         let country = chip_cell_h(country_rows.len());
@@ -1782,7 +1792,13 @@ impl DiscoverView {
                             .text_size(theme.text.caption)
                             .line_height(relative(theme.line.base))
                             .text_color(c.text_muted)
-                            .child(cx.t("discover-advanced-note")),
+                            // Its own height, as the text wraps: what the
+                            // planned one is checked against.
+                            .child(
+                                div()
+                                    .debug_selector(|| "discover-advanced-note".into())
+                                    .child(cx.t("discover-advanced-note")),
+                            ),
                     )
                     .child(reset),
             )
@@ -2005,7 +2021,7 @@ fn action_reset(cx: &mut Context<DiscoverView>) -> AnyElement {
         .debug_selector(|| "discover-reset-advanced".into())
         .flex_none()
         .h(RESET_H)
-        .px(px(14.0))
+        .px(RESET_PAD_X)
         .flex()
         .items_center()
         .rounded(theme.radii.md)

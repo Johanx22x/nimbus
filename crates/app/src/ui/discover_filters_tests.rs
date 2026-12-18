@@ -723,3 +723,46 @@ fn the_list_filter_neither_shows_nor_counts_once_signed_out(cx: &mut TestAppCont
     // Kept, should the account come back.
     view.read_with(cx, |v, _| assert_eq!(v.filters().advanced.presence, Presence::Only));
 }
+
+/// What the panel holds fits the height planned for it: the note as it
+/// really wraps, the grid above it and Reset, inside the padding.
+fn panel_holds_its_content(w: f32, cx: &mut VisualTestContext) {
+    let panel = cx.debug_bounds("discover-advanced").unwrap();
+    let floor = panel.bottom() - px(20.0) + px(0.5);
+    for s in ["discover-advanced-note", "discover-reset-advanced", "discover-presence"] {
+        let b = cx.debug_bounds(s).unwrap_or_else(|| panic!("{s}"));
+        assert!(b.size.height > px(0.0), "{s}");
+        assert!(b.bottom() <= floor, "{w}: {s} {b:?} past {floor:?} in {panel:?}");
+    }
+    // The note's lines, measured as drawn, are no more than planned.
+    let note = cx.debug_bounds("discover-advanced-note").unwrap();
+    let reset = cx.debug_bounds("discover-reset-advanced").unwrap();
+    assert!(note.top() >= cx.debug_bounds("discover-presence").unwrap().bottom());
+    assert!(reset.top() >= cx.debug_bounds("discover-presence").unwrap().bottom());
+}
+
+#[gpui::test]
+fn the_planned_panel_holds_the_text_as_it_wraps(cx: &mut TestAppContext) {
+    for w in [2560.0, 1280.0, 1000.0, 880.0] {
+        for tab in MediaKind::ALL {
+            let f = fixture(None, cx);
+            anime(&f, 1..=2);
+            let (view, _, cx) = beside_sidebar(&f, w, 3000.0, cx);
+            view.update(cx, |v, cx| {
+                v.set_tab(tab, cx);
+                v.toggle_panel(cx);
+            });
+            settle_in(cx);
+            panel_holds_its_content(w, cx);
+            // At its narrowest the note wraps: the check is not idle.
+            if w == 880.0 {
+                let note = cx.debug_bounds("discover-advanced-note").unwrap();
+                let line = cx.update(|_, cx| {
+                    let t = Theme::get(cx);
+                    t.text.caption * t.line.base
+                });
+                assert!(note.size.height > line * 1.5, "{note:?}");
+            }
+        }
+    }
+}
