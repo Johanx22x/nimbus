@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::SystemTime};
 
 use domain::{
     ids::ChapterId,
@@ -24,7 +24,7 @@ use super::*;
 use crate::services::session::Fixed;
 
 pub(crate) struct Fixture {
-    pub _dir: tempfile::TempDir,
+    pub dir: tempfile::TempDir,
     pub store: Store,
     pub fake: Arc<FakeTracker>,
     pub backups: PathBuf,
@@ -105,7 +105,7 @@ pub(crate) fn fixture() -> Fixture {
     fake.set_custom_lists(MediaKind::Manga, &["Weekend reads"]);
     Fixture {
         backups: dir.path().join("backups"),
-        _dir: dir,
+        dir,
         store,
         fake,
     }
@@ -387,17 +387,153 @@ fn progress_lowered_on_the_tracker_is_not_pushed_back() {
     assert_eq!(report.status.pending, 0);
 }
 
+/// A second connection to the fixture's database, to break it on purpose.
+fn sql(f: &Fixture, batch: &str) {
+    rusqlite::Connection::open(f.dir.path().join("db.sqlite3"))
+        .unwrap()
+        .execute_batch(batch)
+        .unwrap();
+}
+
 #[test]
 fn reading_stores_the_progress_and_its_update_together() {
     let f = fixture();
     let mut e = engine(&f, true);
     e.cycle(now());
     let chapters = chapters_of(&f.store, "Lantern Atlas");
+    sql(
+        &f,
+        "CREATE TRIGGER refuse BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'x'); END;",
+    );
+    assert!(e.record_progress(chapters[1], read(20)).is_err());
+    assert_eq!(
+        f.store.progress(chapters[1]).unwrap(),
+        None,
+        "no progress without its update"
+    );
+    sql(&f, "DROP TRIGGER refuse;");
     assert!(e.record_progress(chapters[1], read(20)).unwrap());
     assert!(f.store.progress(chapters[1]).unwrap().is_some());
+    assert_eq!(
+        f.store.outbox_dequeue(e.key(), 10).unwrap()[0]
+            .update
+            .chapters,
+        2
+    );
+}
+
+#[test]
+fn progress_is_recorded_even_when_its_update_cannot_be_worked_out() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    // Links can no longer be read.
+    sql(
+        &f,
+        "ALTER TABLE tracker_links RENAME TO tracker_links_gone;",
+    );
+    assert!(!e.record_progress(chapters[1], read(20)).unwrap());
+    assert!(f.store.progress(chapters[1]).unwrap().is_some());
+}
+
+#[test]
+fn the_catch_up_is_queued_before_the_link_is_stored() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    // Storing the link fails, as a crash right there would.
+    sql(
+        &f,
+        "CREATE TRIGGER refuse BEFORE INSERT ON tracker_links BEGIN SELECT RAISE(ABORT, 'x'); END;",
+    );
+    e.cycle(now());
     let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].update.chapters, 2);
+    assert_eq!(rows.len(), 1, "the catch-up survived");
+    assert_eq!(rows[0].update.chapters, 3);
+}
+
+#[test]
+fn given_up_changes_never_crowd_out_new_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("db.sqlite3")).unwrap();
+    let title = |n: u32| format!("Shelf Work {n:02}");
+    let works = (1..=22)
+        .map(|n| ScannedWork {
+            path: PathBuf::from(title(n)),
+            title: title(n),
+            kind: Kind::Manga,
+            chapters: vec![chapter(&title(n), 1)],
+        })
+        .collect();
+    store
+        .upsert_library(
+            ScannedLibrary {
+                folder: dir.path().join("library"),
+                works,
+            },
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+    let fake = Arc::new(FakeTracker::new(Viewer {
+        id: OWNER,
+        name: "example-reader".into(),
+    }));
+    for n in 1..=22 {
+        fake.put_entry(fake::entry(
+            MediaKind::Manga,
+            u64::from(n),
+            &title(n),
+            ListStatus::Current,
+            0,
+        ));
+    }
+    let mut e = Engine::new(
+        store.clone(),
+        fake.clone(),
+        Box::new(Fixed(Some(token()))),
+        dir.path().join("backups"),
+    );
+    e.cycle(now());
+    let ids: BTreeMap<String, WorkId> = store
+        .works(None)
+        .unwrap()
+        .into_iter()
+        .map(|w| (w.title, w.id))
+        .collect();
+    // Twenty-one old changes the tracker refused for good.
+    for n in 1..=21 {
+        let update = domain::outbox::ProgressUpdate {
+            chapters: 1,
+            volumes: None,
+            status: None,
+        };
+        let id = store
+            .outbox_enqueue(ids[&title(n)], e.key(), update, Timestamp::from_millis(2))
+            .unwrap()
+            .id;
+        for _ in 0..MAX_ATTEMPTS {
+            store.outbox_fail(id, "refused").unwrap();
+        }
+    }
+    // And one new change.
+    let last = store.chapters(ids[&title(22)]).unwrap()[0].id;
+    assert!(e.record_progress(last, read(50)).unwrap());
+    let report = e.cycle(now());
+    let sent: Vec<_> = fake
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            FakeWrite::UpdateEntry(u) => Some(u.media),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [RemoteId(22)]);
+    assert_eq!(report.status.refused, 21);
+    assert_eq!(report.retry_in, None, "nothing is left waiting for a timer");
 }
 
 #[test]
