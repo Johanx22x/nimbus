@@ -265,6 +265,11 @@ pub(crate) fn run_scan(
     let _ = events.send_blocking(Event::Scanning(true));
     // Sends `Scanning(false)` however the scan ends, a panic included.
     let _done = ScanEnd(events);
+    #[cfg(test)]
+    assert!(
+        !tests::PANIC_IN_SCAN.with(std::cell::Cell::get),
+        "a scan that breaks"
+    );
     // What is stored already shows while the scan runs.
     if let Ok(local) = model::load_local(store, tracker) {
         let _ = events.send_blocking(Event::Local(Arc::new(local)));
@@ -421,14 +426,29 @@ mod tests {
         assert_eq!(f.fake.writes().len(), 1);
     }
 
+    thread_local! {
+        /// Makes `run_scan` panic on this thread.
+        pub(super) static PANIC_IN_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn a_scan_that_panics_still_ends_the_scanning_state() {
+        let f = crate::services::sync::tests::fixture();
         let (tx, rx) = async_channel::unbounded();
-        let result = std::panic::catch_unwind(|| {
-            let _done = ScanEnd(&tx);
-            panic!("a broken file");
-        });
-        assert!(result.is_err());
-        assert!(matches!(rx.try_recv(), Ok(Event::Scanning(false))));
+        PANIC_IN_SCAN.with(|p| p.set(true));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_scan(&f.store, None, &[], &tx, None);
+        }));
+        PANIC_IN_SCAN.with(|p| p.set(false));
+        assert!(result.is_err(), "the hook made the scan panic");
+        let mut events = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
+        }
+        assert!(matches!(events.first(), Some(Event::Scanning(true))));
+        assert!(
+            matches!(events.last(), Some(Event::Scanning(false))),
+            "{events:?}"
+        );
     }
 }
