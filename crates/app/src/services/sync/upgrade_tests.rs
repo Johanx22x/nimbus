@@ -241,7 +241,8 @@ fn v3_db(path: &std::path::Path) {
     conn.execute_batch(V1).unwrap();
     conn.execute_batch(V2).unwrap();
     conn.execute_batch(V3).unwrap();
-    conn.execute_batch("PRAGMA user_version = 3; BEGIN;").unwrap();
+    conn.execute_batch("PRAGMA user_version = 3; BEGIN;")
+        .unwrap();
     conn.execute(
         "INSERT INTO folders (id, path) VALUES (1, ?1)",
         [b"/lib".to_vec()],
