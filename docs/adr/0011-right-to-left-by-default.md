@@ -18,6 +18,13 @@ images carry no direction the reader uses. The reader needs a direction
 for every book, and getting it wrong on the first page turn is the
 first thing a reader notices.
 
+## Criteria
+
+1. A book that states its direction is read that way.
+2. Most of what the app opens, manga without a declared direction,
+   reads correctly without the user doing anything.
+3. A user who mostly reads left to right can change it once.
+
 ## Decision
 
 - **A book that declares a direction keeps it.** The EPUB reader reads

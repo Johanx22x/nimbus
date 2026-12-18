@@ -18,6 +18,12 @@ starts. If the app put a date in a different season than the tracker
 does, "this season" would show last season's works for part of the
 year, or ask for a season that has not started.
 
+## Criteria
+
+1. A date falls in the same season the tracker puts it in, so a season
+   query returns what its label says.
+2. One mapping, tested at the year boundary.
+
 ## Decision
 
 - Seasons follow the tracker's own calendar: December counts as **Winter

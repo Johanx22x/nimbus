@@ -9,6 +9,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
   `m1/account-bound`; the details below may change with that work.
 - **Date:** 2026-12-18
 - **Type:** Two-way door: one lock taken at start-up
+- **Note:** ADR 0007 is reserved for the account-bound sync ADR ("sync
+  state belongs to one account"), written on `m1/account-bound`.
 
 ## Context
 
@@ -23,6 +25,13 @@ When neither works (no bus and no runtime directory, or a socket that
 cannot be created), the app logs a warning and runs anyway, and then
 opens the store (`crates/app/src/shell.rs`). In those cases a second
 database writer is possible.
+
+## Criteria
+
+1. Never two writers on one library database, whatever the bus or
+   runtime directory do.
+2. A crash never leaves a lock that blocks the next start.
+3. Link handoff to the running instance keeps working as it does now.
 
 ## Decision
 
