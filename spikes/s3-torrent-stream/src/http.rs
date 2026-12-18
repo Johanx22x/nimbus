@@ -33,12 +33,19 @@ use tokio::{
 
 /// Largest request head we accept, request line plus headers.
 const MAX_HEAD: usize = 8 * 1024;
-/// Time a client gets to send its request head.
-const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
-/// Concurrent connections across all routes. mpv uses one at a time, plus a
-/// short overlap after a seek. Must stay well below the session's blocking
-/// permits (librqbit default: 8), see docs/spikes/s3.md.
-pub const MAX_CONNECTIONS: usize = 4;
+/// Time a client gets to send its request head. mpv sends it at once.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(2);
+/// Connections still sending their head. Kept apart from the stream cap,
+/// so idle connections without the token cannot starve playback.
+pub const MAX_PENDING: usize = 64;
+/// Responses streaming a body, across all routes; each holds a librqbit
+/// stream. mpv uses one at a time, plus a short overlap after a seek. Must
+/// stay well below the session's blocking permits (librqbit default: 8),
+/// see docs/spikes/s3.md. Only taken once Host and token match.
+pub const MAX_STREAMS: usize = 4;
+/// Default time a single write to the client may take. A client that stops
+/// reading (a full socket buffer) is dropped, releasing its stream.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 trait StreamIo: AsyncRead + AsyncSeek + Send + Unpin {}
 impl<T: AsyncRead + AsyncSeek + Send + Unpin> StreamIo for T {}
@@ -54,7 +61,9 @@ struct Route {
 struct Shared {
     routes: Mutex<HashMap<String, Route>>,
     port: u16,
-    conn_permits: Arc<Semaphore>,
+    pending_permits: Arc<Semaphore>,
+    stream_permits: Arc<Semaphore>,
+    write_timeout: Duration,
     /// Requests being served right now (each holds one librqbit stream).
     active: AtomicUsize,
     rejected: AtomicUsize,
@@ -83,13 +92,15 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl StreamServer {
-    pub async fn start() -> anyhow::Result<Self> {
+    pub async fn start(write_timeout: Duration) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
             routes: Mutex::new(HashMap::new()),
             port: addr.port(),
-            conn_permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            pending_permits: Arc::new(Semaphore::new(MAX_PENDING)),
+            stream_permits: Arc::new(Semaphore::new(MAX_STREAMS)),
+            write_timeout,
             active: AtomicUsize::new(0),
             rejected: AtomicUsize::new(0),
         });
@@ -106,17 +117,15 @@ impl StreamServer {
                         if !peer.ip().is_loopback() {
                             continue;
                         }
-                        let Ok(permit) = s.conn_permits.clone().try_acquire_owned() else {
+                        // Too many heads in flight: close without a word.
+                        let Ok(pending) = s.pending_permits.clone().try_acquire_owned() else {
                             s.rejected.fetch_add(1, Ordering::Relaxed);
-                            let mut sock = sock;
-                            let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                             continue;
                         };
                         let s = s.clone();
                         let rx = rx.clone();
                         tokio::spawn(async move {
-                            let _permit = permit;
-                            let _ = handle(s, sock, rx).await;
+                            let _ = handle(s, sock, rx, pending).await;
                         });
                     }
                 }
@@ -169,6 +178,10 @@ impl StreamServer {
         {
             let _ = r.closed.send(true);
         }
+    }
+
+    pub fn write_timeout(&self) -> Duration {
+        self.shared.write_timeout
     }
 
     pub fn active(&self) -> usize {
@@ -284,6 +297,7 @@ async fn handle(
     s: Arc<Shared>,
     mut sock: TcpStream,
     shutdown: watch::Receiver<bool>,
+    pending: tokio::sync::OwnedSemaphorePermit,
 ) -> anyhow::Result<()> {
     let req = match tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut sock)).await {
         Ok(Ok(Some(r))) => r,
@@ -322,6 +336,13 @@ async fn handle(
             return Ok(());
         }
     };
+    // The request is valid and carries the token: trade the pending slot for
+    // a stream slot.
+    drop(pending);
+    let Ok(_stream_permit) = s.stream_permits.clone().try_acquire_owned() else {
+        s.rejected.fetch_add(1, Ordering::Relaxed);
+        return reply(&mut sock, "503 Service Unavailable").await;
+    };
     let body_len = end_incl - start + 1;
     let mut head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Length: {body_len}\r\nConnection: close\r\nCache-Control: no-store\r\n"
@@ -332,7 +353,7 @@ async fn handle(
         ));
     }
     head.push_str("\r\n");
-    sock.write_all(head.as_bytes()).await?;
+    tokio::time::timeout(s.write_timeout, sock.write_all(head.as_bytes())).await??;
     if req.method == "HEAD" {
         return Ok(());
     }
@@ -342,7 +363,7 @@ async fn handle(
     // initialised), so the whole body is raced against route removal.
     let mut closed2 = closed.clone();
     let r = tokio::select! {
-        r = serve_body(torrent, file_id, start, body_len, sock, shutdown, closed) => r,
+        r = serve_body((torrent, file_id), (start, body_len), sock, shutdown, closed, s.write_timeout) => r,
         _ = closed2.changed() => Ok(()),
     };
     s.active.fetch_sub(1, Ordering::Relaxed);
@@ -350,13 +371,12 @@ async fn handle(
 }
 
 async fn serve_body(
-    torrent: Arc<ManagedTorrent>,
-    file_id: usize,
-    start: u64,
-    body_len: u64,
+    (torrent, file_id): (Arc<ManagedTorrent>, usize),
+    (start, body_len): (u64, u64),
     sock: TcpStream,
     mut shutdown: watch::Receiver<bool>,
     mut closed: watch::Receiver<bool>,
+    write_timeout: Duration,
 ) -> anyhow::Result<()> {
     let stream = torrent.stream(file_id).await?;
     let mut stream: Pin<Box<dyn StreamIo>> = Box::pin(stream);
@@ -378,7 +398,16 @@ async fn serve_body(
         if n == 0 {
             return Ok(());
         }
-        wr.write_all(&buf[..n]).await?;
+        // The write is raced too: a client that stops reading fills the
+        // socket buffer, and an unbounded write would hold its slot and its
+        // librqbit stream forever.
+        tokio::select! {
+            r = tokio::time::timeout(write_timeout, wr.write_all(&buf[..n])) => {
+                r.map_err(|_| anyhow::anyhow!("client stopped reading"))??
+            }
+            _ = shutdown.changed() => return Ok(()),
+            _ = closed.changed() => return Ok(()),
+        }
     }
 }
 

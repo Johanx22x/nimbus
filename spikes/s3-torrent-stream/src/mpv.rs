@@ -52,6 +52,10 @@ impl Mpv {
             .arg("--keep-open=yes")
             // The ytdl hook would hand our URL to an external downloader.
             .arg("--ytdl=no")
+            // Do not follow references inside the file (playlists, ordered
+            // chapters, archives): mpv sniffs content, so a torrent's
+            // ".mkv" could be a playlist pointing at any host.
+            .arg("--access-references=no")
             .arg("--title=teno s3 bench")
             .arg("--geometry=960x540")
             .arg(format!("--input-ipc-server={}", sock.display()))
@@ -125,7 +129,10 @@ impl Mpv {
             .await
             .context("mpv reply timeout")??;
         if v.get("error").and_then(Value::as_str) != Some("success") {
-            bail!("mpv error for {args}: {v}");
+            // Only the command name: its arguments can hold a tokenised URL.
+            let name = args.get(0).and_then(Value::as_str).unwrap_or("?");
+            let err = v.get("error").and_then(Value::as_str).unwrap_or("?");
+            bail!("mpv command {name} failed: {err}");
         }
         Ok(v.get("data").cloned().unwrap_or(Value::Null))
     }

@@ -82,7 +82,12 @@ pub async fn session(dir: &Path, o: EngineOpts) -> anyhow::Result<Arc<Session>> 
 
 /// Child process: seeds both encodes and prints one JSON line with its
 /// address and the .torrent paths, then seeds until stdin closes.
-pub async fn run_seeder(work: &Path, upload_bps: u32, piece_kib: u32) -> anyhow::Result<()> {
+pub async fn run_seeder(
+    work: &Path,
+    upload_bps: u32,
+    piece_kib: u32,
+    seconds: u32,
+) -> anyhow::Result<()> {
     let media = work.join("media");
     let sess = session(
         &work.join("seed-state"),
@@ -97,7 +102,7 @@ pub async fn run_seeder(work: &Path, upload_bps: u32, piece_kib: u32) -> anyhow:
     .await?;
     let mut torrents = vec![];
     for e in &crate::media::ENCODES {
-        let dir = crate::media::torrent_dir(&media, e.label);
+        let dir = crate::media::torrent_dir(&media, e.label, seconds);
         let (res, handle) = sess
             .create_and_serve_torrent(
                 &dir,
@@ -136,13 +141,19 @@ pub struct Seeder {
     pub torrents: Vec<(String, PathBuf, String)>,
 }
 
-pub async fn spawn_seeder(work: &Path, upload_bps: u32, piece_kib: u32) -> anyhow::Result<Seeder> {
+pub async fn spawn_seeder(
+    work: &Path,
+    upload_bps: u32,
+    piece_kib: u32,
+    seconds: u32,
+) -> anyhow::Result<Seeder> {
     let exe = std::env::current_exe()?;
     let mut child = tokio::process::Command::new(exe)
         .arg("seed")
         .arg(work)
         .arg(upload_bps.to_string())
         .arg(piece_kib.to_string())
+        .arg(seconds.to_string())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -243,4 +254,35 @@ pub fn pick_video<B: AsRef<[u8]>>(
     let (i, len) = found.context("no video file")?;
     anyhow::ensure!(len > 0 && len < 256 << 30, "implausible video size {len}");
     Ok((i, len))
+}
+
+/// mpv detects formats by content, not by our Content-Type or the name, so
+/// a torrent's ".mkv" could hold a playlist that sends mpv to any host.
+/// Accept only Matroska/WebM (EBML magic) or MP4 (`ftyp` box), read from
+/// the verified first piece, before the URL is given to mpv.
+pub async fn check_container(
+    torrent: Arc<librqbit::ManagedTorrent>,
+    file_id: usize,
+) -> anyhow::Result<&'static str> {
+    use tokio::io::AsyncReadExt;
+    let stream = torrent.stream(file_id).await?;
+    let mut stream = Box::pin(stream);
+    let mut head = [0u8; 12];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        stream.read_exact(&mut head),
+    )
+    .await
+    .context("timeout reading the file header")??;
+    container_of(&head).context("not a Matroska, WebM or MP4 file")
+}
+
+pub fn container_of(head: &[u8; 12]) -> Option<&'static str> {
+    if head[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+        Some("matroska")
+    } else if &head[4..8] == b"ftyp" {
+        Some("mp4")
+    } else {
+        None
+    }
 }

@@ -33,9 +33,12 @@ pub const ENCODES: [Encode; 2] = [
 ];
 
 /// Directory of one torrent: `episode.mkv` plus `bonus.bin`, an unrelated
-/// file that `only_files` must leave alone.
-pub fn torrent_dir(media: &Path, label: &str) -> PathBuf {
-    media.join(format!("clip-{label}"))
+/// file that `only_files` must leave alone. Each clip length has its own
+/// folder, so a marker can never vouch for a file of another length.
+pub fn torrent_dir(media: &Path, label: &str, seconds: u32) -> PathBuf {
+    media
+        .join(format!("{seconds}s"))
+        .join(format!("clip-{label}"))
 }
 
 fn write_srt(path: &Path, seconds: u32) -> anyhow::Result<()> {
@@ -61,9 +64,11 @@ pub fn ensure(media: &Path, seconds: u32) -> anyhow::Result<()> {
     let srt = media.join("subs.srt");
     write_srt(&srt, seconds)?;
     for e in &ENCODES {
-        let dir = torrent_dir(media, e.label);
+        let dir = torrent_dir(media, e.label, seconds);
         let out = dir.join("episode.mkv");
-        let done = media.join(format!(".done-{}-{seconds}", e.label));
+        let done = media
+            .join(format!("{seconds}s"))
+            .join(format!(".done-{}", e.label));
         if done.exists() {
             continue;
         }

@@ -40,7 +40,12 @@ struct Opts {
 
 fn parse_opts(args: &[String]) -> anyhow::Result<Opts> {
     let mut o = Opts {
-        work: std::env::temp_dir().join("teno-s3-spike"),
+        // $XDG_RUNTIME_DIR is private to the user; /tmp is shared, so a
+        // folder there is only used after the ownership check below.
+        work: std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("teno-s3-spike"),
         rate_mb: 5.0,
         piece_kib: 2048,
         seconds: 300,
@@ -64,7 +69,32 @@ fn parse_opts(args: &[String]) -> anyhow::Result<Opts> {
             other => anyhow::bail!("unknown option {other}"),
         }
     }
+    private_dir(&o.work)?;
     Ok(o)
+}
+
+/// Creates `dir` with mode 0700, or accepts it only if it is a real
+/// directory (not a symlink) owned by us and closed to group and others.
+/// Everything the spike writes, and librqbit later deletes, is under it.
+fn private_dir(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+    }
+    let md = std::fs::symlink_metadata(dir)?;
+    // /proc/self belongs to the effective uid of this process.
+    let me = std::fs::metadata("/proc/self")?.uid();
+    anyhow::ensure!(
+        md.file_type().is_dir() && md.uid() == me && md.mode() & 0o077 == 0,
+        "refusing work folder {}: it must be a directory owned by us with mode 0700",
+        dir.display()
+    );
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -89,14 +119,22 @@ fn main() -> anyhow::Result<()> {
                 match cmd.as_str() {
                     "seed" => {
                         let work = PathBuf::from(&rest[0]);
-                        engine::run_seeder(&work, rest[1].parse()?, rest[2].parse()?).await
+                        private_dir(&work)?;
+                        engine::run_seeder(
+                            &work,
+                            rest[1].parse()?,
+                            rest[2].parse()?,
+                            rest[3].parse()?,
+                        )
+                        .await
                     }
                     "bench" => bench(parse_opts(&rest)?).await,
                     "hostile" => hostile::run(&parse_opts(&rest)?.work).await,
                     "probe-listen" => probe_listen(&parse_opts(&rest)?.work).await,
                     "permits" => permits(parse_opts(&rest)?).await,
+                    "playlist-trap" => playlist_trap(&parse_opts(&rest)?.work).await,
                     other => anyhow::bail!(
-                        "unknown command {other}; use bench, hostile, probe-listen or permits"
+                        "unknown command {other}; use bench, hostile, probe-listen, permits or playlist-trap"
                     ),
                 }
             })
@@ -184,6 +222,7 @@ async fn add(
         AddTorrent::TorrentFileBytes(bytes.into())
     };
     let (handle, file_id, len) = engine::add_video(&l.sess, add, seeder.addr, &out).await?;
+    engine::check_container(handle.clone(), file_id).await?;
     let url = server.add_route(handle.clone(), file_id, len, "video.mkv")?;
     Ok(Added {
         handle,
@@ -278,7 +317,7 @@ async fn bench(o: Opts) -> anyhow::Result<()> {
     let _ = std::fs::remove_dir_all(&run);
     std::fs::create_dir_all(&run)?;
 
-    let seeder = engine::spawn_seeder(&o.work, rate, o.piece_kib).await?;
+    let seeder = engine::spawn_seeder(&o.work, rate, o.piece_kib, o.seconds).await?;
     let seeder_pid = seeder.child.id().unwrap_or(0);
     let out = run.join("leech");
     let sess = engine::session(
@@ -296,7 +335,7 @@ async fn bench(o: Opts) -> anyhow::Result<()> {
         api: librqbit::Api::new(sess.clone(), None),
         sess,
     };
-    let server = StreamServer::start().await?;
+    let server = StreamServer::start(http::WRITE_TIMEOUT).await?;
 
     println!("# S3 bench");
     println!();
@@ -352,6 +391,7 @@ async fn bench(o: Opts) -> anyhow::Result<()> {
     let listen_playing = listeners(me);
 
     probe_http(&server, &hi.url).await?;
+    probe_stalled_readers(&hi).await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     // 2. Seeks to far positions that are not downloaded yet.
@@ -682,20 +722,63 @@ async fn probe_http(server: &StreamServer, url: &str) -> anyhow::Result<()> {
             if r.is_ok() { "**accepted**" } else { "refused" }
         );
     }
-    // Idle connections beyond the cap get 503 while the first ones sit
-    // there without sending a request.
+    // Idle connections without a request no longer take stream slots.
     let mut idle = vec![];
-    for _ in 0..http::MAX_CONNECTIONS {
+    for _ in 0..16 {
         idle.push(tokio::net::TcpStream::connect(addr).await?);
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     println!(
-        "| connection number {} while {} idle ones are open (mpv's own may be among them) | {} |",
-        http::MAX_CONNECTIONS + 1,
-        http::MAX_CONNECTIONS,
+        "| valid request while 16 idle connections are open | {} |",
         raw(addr, get(path, "Range: bytes=0-0\r\n")).await
     );
     drop(idle);
+    Ok(())
+}
+
+/// Clients that send a valid request and never read: they must hold no
+/// slot past the write timeout. Runs on a second server with a short
+/// timeout, so the player's own server is not disturbed.
+async fn probe_stalled_readers(hi: &Added) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let server = StreamServer::start(Duration::from_secs(2)).await?;
+    let url = server.add_route(hi.handle.clone(), hi.file_id, hi.len, "video.mkv")?;
+    let addr = server.addr();
+    let path = url
+        .strip_prefix(&format!("http://{addr}"))
+        .context("url")?
+        .to_owned();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    let mut stalled = vec![];
+    for _ in 0..http::MAX_STREAMS {
+        let mut c = tokio::net::TcpStream::connect(addr).await?;
+        c.write_all(req.as_bytes()).await?;
+        stalled.push(c);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let active = server.active();
+    let extra = raw(addr, req.clone().into_bytes()).await;
+    let t = Instant::now();
+    while server.active() > 0 && t.elapsed() < Duration::from_secs(30) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    println!(
+        "| {} valid GETs that never read: streams open | {active} |",
+        http::MAX_STREAMS
+    );
+    println!("| one more valid GET meanwhile | {extra} |");
+    println!(
+        "| streams still open {:.1} s later (write timeout {} s) | {} |",
+        t.elapsed().as_secs_f64(),
+        server.write_timeout().as_secs(),
+        server.active()
+    );
+    println!(
+        "| valid GET after they were dropped | {} |",
+        raw(addr, req.into_bytes()).await
+    );
+    drop(stalled);
+    server.shutdown().await;
     Ok(())
 }
 
@@ -732,7 +815,8 @@ async fn probe_listen(work: &Path) -> anyhow::Result<()> {
 /// disk writes need one too. What happens with as many streams as permits?
 async fn permits(o: Opts) -> anyhow::Result<()> {
     media::ensure(&o.work.join("media"), o.seconds)?;
-    let seeder = engine::spawn_seeder(&o.work, (o.rate_mb * 1e6) as u32, o.piece_kib).await?;
+    let seeder =
+        engine::spawn_seeder(&o.work, (o.rate_mb * 1e6) as u32, o.piece_kib, o.seconds).await?;
     let permits = 8usize;
     for streams in [permits - 1, permits] {
         println!();
@@ -822,6 +906,91 @@ async fn permits_round(
         }
     }
     println!("streams that got their byte within 20 s: {done} of {streams}");
+    sess.stop().await;
+    Ok(())
+}
+
+/// A torrent whose "episode.mkv" is really a playlist pointing at a canary
+/// listener. Does mpv follow it, and do our defences stop it?
+async fn playlist_trap(work: &Path) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = work.join("trap");
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("media").join("clip");
+    std::fs::create_dir_all(&dir)?;
+    let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let caddr = canary.local_addr()?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h2 = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((_c, _)) = canary.accept().await {
+            h2.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    std::fs::write(
+        dir.join("episode.mkv"),
+        format!("#EXTM3U\n#EXTINF:-1,x\nhttp://{caddr}/leak.mkv\n"),
+    )?;
+    let sess = engine::session(
+        &root.join("state"),
+        EngineOpts {
+            listen: Listen::None,
+            upload_bps: None,
+            request_window: None,
+            blocking_permits: None,
+            lsd: false,
+        },
+    )
+    .await?;
+    let (_, handle) = sess
+        .create_and_serve_torrent(&dir, librqbit::CreateTorrentOptions::default())
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    handle.wait_until_initialized().await?;
+    let check = engine::check_container(handle.clone(), 0).await;
+    println!(
+        "- our header check: {}",
+        match &check {
+            Ok(k) => format!("accepted as {k}"),
+            Err(e) => format!("rejected ({e})"),
+        }
+    );
+    let server = StreamServer::start(http::WRITE_TIMEOUT).await?;
+    let len = handle.with_metadata(|m| m.file_infos[0].len)?;
+    let url = server.add_route(handle.clone(), 0, len, "video.mkv")?;
+    for (name, extra) in [
+        (
+            "mpv without --access-references=no",
+            vec!["--access-references=yes".to_owned()],
+        ),
+        ("mpv as the spike runs it (--access-references=no)", vec![]),
+    ] {
+        let before = hits.load(Ordering::Relaxed);
+        let mpv = Mpv::spawn(&root, &extra).await?;
+        let mut ev = mpv.events();
+        mpv.command(json!(["loadfile", url, "replace"])).await?;
+        let mut seen = vec![];
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) {
+            if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_millis(200), ev.recv()).await
+                && let Some(e) = v.get("event").and_then(Value::as_str)
+            {
+                let r = v.get("reason").and_then(Value::as_str).unwrap_or("");
+                seen.push(if r.is_empty() {
+                    e.to_owned()
+                } else {
+                    format!("{e}({r})")
+                });
+            }
+        }
+        let _ = mpv.quit().await;
+        println!(
+            "- {name}: connections to the canary {}, mpv events {:?}",
+            hits.load(Ordering::Relaxed) - before,
+            seen
+        );
+    }
+    server.shutdown().await;
     sess.stop().await;
     Ok(())
 }
