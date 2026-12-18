@@ -63,7 +63,7 @@ pub fn remote_state<V: 'static>(
         cache.request(
             key,
             move || {
-                let load: Loader = Arc::new(move || fetcher.fetch(&url));
+                let load: Loader = Arc::new(move || shrink(&fetcher.fetch(&url)?));
                 ImageInput::Load(load)
             },
             cx,
@@ -80,11 +80,17 @@ pub const COVER_BOX: (u32, u32) = (420, 630);
 fn first_page(path: &Path) -> Result<Vec<u8>, String> {
     let book = reader::open(path, reader::BookLimits::default()).map_err(|e| e.to_string())?;
     let bytes = book.read_page(0).map_err(|e| e.to_string())?;
+    shrink(&bytes)
+}
+
+/// Decodes `bytes` within the reader's limits and shrinks the image to
+/// fit [`COVER_BOX`], as PNG bytes for the image cache.
+fn shrink(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let target = reader::TargetSize {
         max_width: COVER_BOX.0,
         max_height: COVER_BOX.1,
     };
-    let page = reader::decode(&bytes, Some(target), &reader::ImageLimits::default())
+    let page = reader::decode(bytes, Some(target), &reader::ImageLimits::default())
         .map_err(|e| e.to_string())?;
     let image = image::RgbaImage::from_raw(page.width, page.height, page.rgba)
         .ok_or("the page has the wrong size")?;
@@ -293,14 +299,33 @@ mod tests {
 
     #[gpui::test]
     fn a_tracker_cover_is_decoded_into_the_cache(cx: &mut gpui::TestAppContext) {
-        let png = crate::images::decode::tests::png(4, 6);
+        let png = crate::images::decode::tests::png(1200, 1800);
         let state = state_with(Some(Fixed(Ok(png))), cx);
-        assert!(matches!(state, Some(ImageState::Ready(_))), "{state:?}");
+        let Some(ImageState::Ready(image)) = state else {
+            panic!("{state:?}");
+        };
+        let size = image.size(0);
+        assert_eq!(
+            (size.width.0, size.height.0),
+            (420, 630),
+            "shrunk into the cover box"
+        );
     }
 
     #[gpui::test]
     fn without_a_downloader_tracker_covers_are_generated(cx: &mut gpui::TestAppContext) {
         assert!(state_with(None, cx).is_none());
+    }
+
+    #[test]
+    fn a_tracker_cover_is_shrunk_into_the_box() {
+        let big = image::RgbaImage::from_pixel(1200, 1800, image::Rgba([10, 200, 10, 255]));
+        let mut bytes = Vec::new();
+        big.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let png = shrink(&bytes).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), COVER_BOX);
     }
 
     #[test]

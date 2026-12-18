@@ -31,29 +31,55 @@ pub trait CoverFetch: Send + Sync {
 /// The real downloads: through the fetcher's disk cache.
 pub struct DiskCovers(fetch::Fetcher);
 
+/// Why reading a cover failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadError {
+    /// The cached file was gone when it was opened.
+    Missing,
+    /// Anything else: the download, the server's answer, the disk.
+    Other(String),
+}
+
 impl DiskCovers {
-    fn read(&self, url: &ImageUrl) -> Result<Vec<u8>, String> {
-        let image = self.0.fetch(url.as_str()).map_err(|e| e.to_string())?;
-        let file = std::fs::File::open(&image.path).map_err(|e| e.to_string())?;
+    fn read(&self, url: &ImageUrl) -> Result<Vec<u8>, ReadError> {
+        let other = |e: &dyn std::fmt::Display| ReadError::Other(e.to_string());
+        let image = self.0.fetch(url.as_str()).map_err(|e| other(&e))?;
+        let file = std::fs::File::open(&image.path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ReadError::Missing
+            } else {
+                other(&e)
+            }
+        })?;
         let mut bytes = Vec::new();
         file.take(fetch::DEFAULT_MAX_BODY + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| other(&e))?;
         if bytes.len() as u64 > fetch::DEFAULT_MAX_BODY {
-            return Err("the cached cover is too large".into());
+            return Err(ReadError::Other("the cached cover is too large".into()));
         }
         Ok(bytes)
     }
 }
 
+/// Runs `read`, once more only if the cached file was missing: a prune
+/// may remove it between the fetch and the read, and the next fetch
+/// downloads it again. A refusal, an error status or a timeout is not
+/// tried again.
+fn retry_missing(mut read: impl FnMut() -> Result<Vec<u8>, ReadError>) -> Result<Vec<u8>, String> {
+    let first = match read() {
+        Err(ReadError::Missing) => read(),
+        other => other,
+    };
+    first.map_err(|e| match e {
+        ReadError::Missing => "the cached cover disappeared".to_owned(),
+        ReadError::Other(why) => why,
+    })
+}
+
 impl CoverFetch for DiskCovers {
     fn fetch(&self, url: &ImageUrl) -> Result<Vec<u8>, String> {
-        match self.read(url) {
-            // A prune may remove the file between the fetch and the read:
-            // the next fetch downloads it again.
-            Err(_) => self.read(url),
-            ok => ok,
-        }
+        retry_missing(|| self.read(url))
     }
 }
 
@@ -158,18 +184,73 @@ pub fn best(cover: &CoverImages) -> Option<ImageUrl> {
 mod tests {
     use super::*;
 
+    /// Linux's close-on-exec open flag.
+    const O_CLOEXEC: u32 = 0o2_000_000;
+
+    /// The open-file flags of the descriptor on `path`, from `/proc`.
+    fn fd_flags(path: &Path) -> Option<u32> {
+        for fd in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
+            if std::fs::read_link(fd.path()).ok().as_deref() == Some(path) {
+                let info = std::fs::read_to_string(format!(
+                    "/proc/self/fdinfo/{}",
+                    fd.file_name().to_str()?
+                ))
+                .ok()?;
+                let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
+                return u32::from_str_radix(flags.trim(), 8).ok();
+            }
+        }
+        None
+    }
+
     #[test]
     fn a_second_instance_without_the_cache_lock_draws_generated_art() {
         let dir = tempfile::tempdir().unwrap();
         let first = Covers::open(dir.path(), &["img.example.test"]);
         assert_eq!(first.mode(), CoverMode::Disk);
         assert!(first.fetch.is_some());
+        // The lock is not inherited by programs this process runs.
+        let flags = fd_flags(&dir.path().join("lock")).expect("the lock is open");
+        assert_ne!(flags & O_CLOEXEC, 0, "flags {flags:o}");
         let second = Covers::open(dir.path(), &["img.example.test"]);
         assert_eq!(second.mode(), CoverMode::GeneratedCacheInUse);
         assert!(second.fetch.is_none());
         drop(first);
-        let third = Covers::open(dir.path(), &["img.example.test"]);
+        // Another test may be starting a program: between its fork and
+        // exec the child holds a copy of every descriptor, the lock's
+        // included, so allow it a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let third = loop {
+            let c = Covers::open(dir.path(), &["img.example.test"]);
+            if c.mode() == CoverMode::Disk || std::time::Instant::now() > deadline {
+                break c;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert_eq!(third.mode(), CoverMode::Disk, "the lock goes with it");
+    }
+
+    #[test]
+    fn only_a_missing_cached_file_is_read_again() {
+        let calls = std::cell::Cell::new(0);
+        let missing_once = retry_missing(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(ReadError::Missing)
+            } else {
+                Ok(vec![1])
+            }
+        });
+        assert_eq!(missing_once, Ok(vec![1]));
+        assert_eq!(calls.get(), 2);
+
+        calls.set(0);
+        let refused = retry_missing(|| {
+            calls.set(calls.get() + 1);
+            Err(ReadError::Other("the image server answered 404".into()))
+        });
+        assert_eq!(refused, Err("the image server answered 404".into()));
+        assert_eq!(calls.get(), 1, "a 404 is not asked again");
     }
 
     #[test]

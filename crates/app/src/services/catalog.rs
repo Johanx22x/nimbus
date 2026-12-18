@@ -26,7 +26,7 @@ use std::{
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
     DiscoverFilters, DiscoverList, Error, ImageUrl, MediaCard, MediaDetails, MediaKind,
-    PageRequest, ResultPage, SearchQuery, TimeRange, Tracker, sync::WorkKey as RemoteKey,
+    PageRequest, ResultPage, SearchQuery, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -74,6 +74,42 @@ pub fn adult_content(session: Option<&Session>) -> AdultContent {
         Some(s) if s.viewer.display_adult == Some(true) => AdultContent::Include,
         _ => AdultContent::Exclude,
     }
+}
+
+/// What a read was made under: the adult policy it carried and whose
+/// token went with it. Anything cached from a read is kept only while
+/// the session still gives the same tag, so nothing one account (or a
+/// signed-in policy) could see outlives a sign-out or a switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReadTag {
+    /// The adult policy sent.
+    pub adult: AdultContent,
+    /// The account whose token went with it; `None` for an anonymous read.
+    pub viewer: Option<UserId>,
+}
+
+impl ReadTag {
+    fn of(session: Option<&Session>) -> Self {
+        Self {
+            adult: adult_content(session),
+            viewer: session.map(|s| s.viewer.id),
+        }
+    }
+
+    /// An anonymous read: no token, adult works excluded.
+    #[must_use]
+    pub fn anonymous() -> Self {
+        Self::of(None)
+    }
+}
+
+/// Every episode an airing read found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiringFetch {
+    /// The episodes, in the tracker's order.
+    pub episodes: Vec<AiringEpisode>,
+    /// False when the read stopped at [`MAX_AIRING_PAGES`] with more to go.
+    pub complete: bool,
 }
 
 /// Results a search asks for, per kind.
@@ -138,35 +174,40 @@ impl Catalog {
         }
     }
 
+    /// Runs `job` on the catalogue's runner, for a blocking read a
+    /// screen makes: never on the UI thread, nor on GPUI's shared pool.
+    pub fn run(&self, job: Job) {
+        (self.runner)(job);
+    }
+
     /// The adult content policy for the session as it is now.
     #[must_use]
     pub fn adult(&self) -> AdultContent {
-        adult_content(self.session.get(SystemTime::now()).as_ref())
+        self.tag().adult
     }
 
-    /// Runs `read` with the session's token and policy. If the tracker
-    /// refuses the token, runs it once more anonymously, with adult works
-    /// excluded: the account's setting cannot be trusted without it.
+    /// The tag a read made now would carry.
+    #[must_use]
+    pub fn tag(&self) -> ReadTag {
+        ReadTag::of(self.session.get(SystemTime::now()).as_ref())
+    }
+
+    /// Runs `read` with the session's token and policy, and says which it
+    /// used. If the tracker refuses the token, runs it once more
+    /// anonymously, with adult works excluded: the account's setting
+    /// cannot be trusted without it.
     fn read<T>(
         &self,
         read: impl Fn(Option<&AccessToken>, AdultContent) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        self.read_policy(read).map(|(t, _)| t)
-    }
-
-    /// [`Catalog::read`], also returning the policy the answer was read
-    /// with.
-    fn read_policy<T>(
-        &self,
-        read: impl Fn(Option<&AccessToken>, AdultContent) -> Result<T, Error>,
-    ) -> Result<(T, AdultContent), Error> {
+    ) -> (Result<T, Error>, ReadTag) {
         let session = self.session.get(SystemTime::now());
-        let adult = adult_content(session.as_ref());
-        match read(session.as_ref().map(|s| &s.token), adult) {
+        let tag = ReadTag::of(session.as_ref());
+        match read(session.as_ref().map(|s| &s.token), tag.adult) {
             Err(e) if e.needs_login() && session.is_some() => {
-                read(None, AdultContent::Exclude).map(|t| (t, AdultContent::Exclude))
+                let anonymous = ReadTag::anonymous();
+                (read(None, anonymous.adult), anonymous)
             }
-            other => other.map(|t| (t, adult)),
+            other => (other, tag),
         }
     }
 
@@ -177,6 +218,12 @@ impl Catalog {
     /// The tracker's: [`Error::AdultHidden`] when the policy hides it,
     /// [`Error::NotFound`], [`Error::Unsupported`] and the transient ones.
     pub fn details(&self, key: RemoteKey) -> Result<MediaDetails, Error> {
+        self.details_tagged(key).0
+    }
+
+    /// [`Catalog::details`], with the tag the read was made under, for a
+    /// page that must not outlive the policy it was loaded with.
+    pub fn details_tagged(&self, key: RemoteKey) -> (Result<MediaDetails, Error>, ReadTag) {
         self.read(|token, adult| self.tracker.media_details(token, key.kind, key.id, adult))
     }
 
@@ -186,7 +233,7 @@ impl Catalog {
     ///
     /// The tracker's.
     pub fn search(&self, kind: MediaKind, text: &str) -> Result<ResultPage<MediaCard>, Error> {
-        self.read(|token, adult| {
+        let (result, _) = self.read(|token, adult| {
             self.tracker.search_page(
                 token,
                 &SearchQuery {
@@ -196,7 +243,8 @@ impl Catalog {
                     page: PageRequest::first(SEARCH_PER_PAGE),
                 },
             )
-        })
+        });
+        result
     }
 
     /// One page of a Discover list, with the adult content policy it was
@@ -213,7 +261,7 @@ impl Catalog {
         filters: &DiscoverFilters,
         page: PageRequest,
     ) -> Result<(ResultPage<MediaCard>, AdultContent), Error> {
-        self.read_policy(|token, adult| {
+        let (result, tag) = self.read(|token, adult| {
             self.tracker.browse(
                 token,
                 &BrowseQuery {
@@ -224,7 +272,8 @@ impl Catalog {
                     page,
                 },
             )
-        })
+        });
+        result.map(|page| (page, tag.adult))
     }
 
     /// The genre names a Discover list can be narrowed by.
@@ -247,10 +296,20 @@ impl Catalog {
         scope: &AiringScope,
         range: TimeRange,
     ) -> Result<Vec<AiringEpisode>, Error> {
+        self.airing_fetch(scope, range).0.map(|f| f.episodes)
+    }
+
+    /// [`Catalog::airing_episodes`], saying whether the read was complete
+    /// and which tag it was made under.
+    pub fn airing_fetch(
+        &self,
+        scope: &AiringScope,
+        range: TimeRange,
+    ) -> (Result<AiringFetch, Error>, ReadTag) {
         self.read(|token, adult| {
             let mut page = PageRequest::first(AIRING_PER_PAGE);
             let mut all = Vec::new();
-            loop {
+            let complete = loop {
                 let got = self.tracker.airing(
                     token,
                     &AiringQuery {
@@ -262,15 +321,18 @@ impl Catalog {
                 )?;
                 all.extend(got.items);
                 if !got.has_next {
-                    break;
+                    break true;
                 }
                 if page.page >= MAX_AIRING_PAGES {
                     tracing::info!("the airing schedule was cut at {MAX_AIRING_PAGES} pages");
-                    break;
+                    break false;
                 }
                 page = page.next();
-            }
-            Ok(all)
+            };
+            Ok(AiringFetch {
+                episodes: all,
+                complete,
+            })
         })
     }
 
@@ -310,10 +372,15 @@ pub(crate) mod tests {
     };
 
     pub(crate) fn session(display_adult: Option<bool>) -> Session {
+        session_of(7, display_adult)
+    }
+
+    /// A session of the account `id`.
+    pub(crate) fn session_of(id: u64, display_adult: Option<bool>) -> Session {
         Session {
             token: fixtures::token(),
             viewer: Viewer {
-                id: UserId(7),
+                id: UserId(id),
                 name: "example-reader".into(),
                 display_adult,
             },
@@ -440,7 +507,6 @@ pub(crate) mod tests {
             let shared = SharedSession::default();
             engine.share_session(shared.clone());
             engine.cycle(SystemTime::now());
-            engine.publish_session();
             adult_content(shared.get(SystemTime::now()).as_ref())
         };
         assert_eq!(policy(Ok(Some(true)), true), AdultContent::Include);
