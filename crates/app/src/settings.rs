@@ -33,9 +33,10 @@ pub struct Settings {
     pub library: LibrarySettings,
     /// Reader defaults.
     pub reader: ReaderSettings,
-    /// What earlier builds kept about the tracker session. Read, never
-    /// written: the note it held now lives in the library database.
-    #[serde(skip_serializing)]
+    /// What earlier builds kept about the tracker session. Its note now
+    /// lives in the library database; the file keeps it only until it is
+    /// carried over.
+    #[serde(skip_serializing_if = "TrackerSettings::is_default")]
     pub tracker: TrackerSettings,
     /// The first-run step to show, while the first run is not finished.
     /// `None` once it is, and for files from before it existed.
@@ -152,6 +153,14 @@ pub struct TrackerSettings {
     /// A sign-out the secret store could not finish. Carried into the
     /// database once at start, then dropped from the file.
     pub signed_out: bool,
+}
+
+impl TrackerSettings {
+    /// Whether there is nothing to write.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The steps of the first run, in order.

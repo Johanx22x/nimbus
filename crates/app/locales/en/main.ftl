@@ -280,6 +280,7 @@ login-error-other = It did not work: { $detail }
 login-error-sign-out = The system keyring could not be reached, so the saved sign-in may remain. You are signed out for now.
 login-error-sign-out-forgotten = The library database could not note it either, so the app will sign in again at the next start.
 login-error-nothing-stored = Signed out. No system keyring is running, so nothing was stored on this device.
+login-error-sign-in-not-kept = Signed in for now, but the app could not record it: you will be signed out at the next start.
 
 ## Notices
 

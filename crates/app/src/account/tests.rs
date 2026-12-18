@@ -49,6 +49,18 @@ fn restart_with(
     carry_signed_out: bool,
     cx: &mut TestAppContext,
 ) -> Harness {
+    restart_hooked(f, secrets, carry_signed_out, |_| {}, cx)
+}
+
+/// As [`restart_with`], running `before_pass` once the services are up
+/// and before their first pass.
+fn restart_hooked(
+    f: Fixture,
+    secrets: FakeSecrets,
+    carry_signed_out: bool,
+    before_pass: impl FnOnce(&Fixture),
+    cx: &mut TestAppContext,
+) -> Harness {
     let config = Config {
         store: Some(f.store.clone()),
         tracker: Some(f.fake.clone()),
@@ -67,6 +79,7 @@ fn restart_with(
     let inbox = cx.new(|_| LinkInbox::default());
     let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
     let mut worker = worker.expect("a tracker is configured");
+    before_pass(&f);
     // The start-up pass: signed out, nothing stored yet.
     worker.pump();
     worker.pass();
@@ -724,11 +737,116 @@ fn an_old_settings_note_is_carried_into_the_database_once(cx: &mut TestAppContex
         "and the removal it stood for is retried, and done"
     );
     assert!(!noted(&h.f), "done, so the note goes");
-    // The file stops holding it at its next save.
+    // Any save keeps it until the start drops it, as the shell does
+    // once it was carried.
     settings_at(&path).save().unwrap();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("signed_out")
+    );
+    let mut settings = settings_at(&path);
+    settings.update(|s| s.tracker = crate::settings::TrackerSettings::default());
+    settings.save().unwrap();
     assert!(
         !std::fs::read_to_string(&path)
             .unwrap()
             .contains("signed_out")
+    );
+}
+
+/// Runs `sql` on the fixture's database through a second connection.
+fn break_db(f: &Fixture, sql: &str) {
+    rusqlite::Connection::open(f.dir.path().join("db.sqlite3"))
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+const REFUSE_NOTES: &str = "CREATE TRIGGER refuse_notes BEFORE INSERT ON tracker_state
+     BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+
+#[gpui::test]
+fn a_failed_carry_over_still_keeps_the_token_out_and_the_file_keeps_its_note(
+    cx: &mut TestAppContext,
+) {
+    let f = fixture();
+    break_db(&f, REFUSE_NOTES);
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(crate::services::sync::tests::token());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, "[tracker]\nsigned_out = true\n").unwrap();
+    let h = start_at(f, secrets, &path, cx);
+    assert!(!h.services.read_with(cx, |s, _| s.carried_sign_out()));
+    assert!(!loaded(&h, cx), "the token does not load in this run");
+    // Something else saves the settings: the note stays in the file.
+    settings_at(&path).save().unwrap();
+    assert!(settings_at(&path).get().tracker.signed_out);
+}
+
+#[gpui::test]
+fn an_unreadable_note_loads_nothing_and_removes_nothing(cx: &mut TestAppContext) {
+    let f = fixture();
+    break_db(&f, "DROP TABLE tracker_state");
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(crate::services::sync::tests::token());
+    let mut h = restart(f, secrets, cx);
+    assert!(!loaded(&h, cx), "nothing loads while the note is unknown");
+    assert!(h.secrets.state().token.is_some(), "and nothing is removed");
+    assert_eq!(h.secrets.state().deletes, 0);
+    // The note can be read again, and says nothing: the token loads.
+    break_db(
+        &h.f,
+        "CREATE TABLE tracker_state (tracker TEXT PRIMARY KEY, signed_out INTEGER NOT NULL) STRICT",
+    );
+    h.worker.pass();
+    cx.run_until_parked();
+    assert!(loaded(&h, cx));
+}
+
+#[gpui::test]
+fn a_sign_in_the_database_cannot_record_says_so_and_holds_for_this_run(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    // An earlier sign-out's note, which the database will not let go.
+    let key = crate::services::sync::tracker_key(h.f.fake.as_ref());
+    h.f.store.set_signed_out(&key, true).unwrap();
+    break_db(
+        &h.f,
+        "CREATE TRIGGER keep_notes BEFORE UPDATE ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    signed_in(&mut h, cx);
+    assert_eq!(problem(&h, cx), Some(Problem::SignInNotKept));
+    // Later passes, even one that loads the token again, do not take
+    // this run's own leftover for a sign-out.
+    h.services.read_with(cx, |s, _| s.sync_now());
+    settle(&mut h, cx);
+    assert!(loaded(&h, cx));
+    assert!(h.secrets.state().token.is_some());
+}
+
+#[gpui::test]
+fn a_sign_out_in_another_instance_keeps_the_token_out_here(cx: &mut TestAppContext) {
+    let f = fixture();
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(crate::services::sync::tests::token());
+    let h = restart_hooked(
+        f,
+        secrets,
+        false,
+        |f| {
+            // The other instance signs out after this one started.
+            let db = f.dir.path().join("db.sqlite3");
+            let other = storage::Store::open(&db).unwrap();
+            let key = crate::services::sync::tracker_key(f.fake.as_ref());
+            other.set_signed_out(&key, true).unwrap();
+        },
+        cx,
+    );
+    assert!(!loaded(&h, cx));
+    assert!(
+        h.secrets.state().token.is_none(),
+        "and its removal is done here"
     );
 }

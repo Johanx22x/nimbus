@@ -26,7 +26,7 @@ use async_channel::Receiver;
 use domain::{ids::ChapterId, progress::ChapterProgress, tracker::TrackerKey};
 use gpui::{Context, EventEmitter, Task};
 use storage::Store;
-use tracker::{AccessToken, PlannedMutation, Tracker, UserId, secret::StoreStatus};
+use tracker::{AccessToken, PlannedMutation, Tracker, UserId};
 
 use model::{LocalSnapshot, RemoteSnapshot};
 use session::TokenSource;
@@ -190,7 +190,11 @@ impl Services {
         }
         this.tracker_key = Some(key);
         this.tracker = Some(tracker.clone());
-        let engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
+        let mut engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
+        if config.carry_signed_out {
+            // Even if the database refused the note.
+            engine = engine.with_carried_sign_out();
+        }
         let (tx, commands) = mpsc::channel();
         this.sync = Some(tx);
         (this, Some((engine, commands, events)))
@@ -288,7 +292,7 @@ impl Services {
     /// says where it went. `None` without a tracker or a library database.
     /// Call [`Services::sync_now`] after it.
     #[must_use]
-    pub fn sign_in(&self, token: AccessToken) -> Option<Receiver<StoreStatus>> {
+    pub fn sign_in(&self, token: AccessToken) -> Option<Receiver<sync::SignedIn>> {
         let (tx, rx) = async_channel::bounded(1);
         self.send(Command::SignIn(token, tx)).then_some(rx)
     }

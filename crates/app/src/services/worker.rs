@@ -23,7 +23,7 @@ use domain::{
     tracker::TrackerKey,
 };
 use storage::Store;
-use tracker::{AccessToken, PlannedMutation, UserId, secret::StoreStatus};
+use tracker::{AccessToken, PlannedMutation, UserId};
 
 use super::{
     model::{self, LocalSnapshot, RemoteSnapshot},
@@ -56,7 +56,7 @@ pub enum Command {
         Sender<Result<(), ListError>>,
     ),
     /// Keep a new, already checked token; replies with where it went.
-    SignIn(AccessToken, Sender<StoreStatus>),
+    SignIn(AccessToken, Sender<super::sync::SignedIn>),
     /// Remove the token and end the session.
     SignOut(Sender<super::sync::SignOut>),
 }

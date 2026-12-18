@@ -280,6 +280,7 @@ login-error-other = No funcionó: { $detail }
 login-error-sign-out = No se pudo contactar con el llavero del sistema, así que la sesión guardada puede seguir ahí. Por ahora tienes la sesión cerrada.
 login-error-sign-out-forgotten = Tampoco se pudo anotar en la base de datos de la biblioteca, así que la app volverá a iniciar sesión la próxima vez que la abras.
 login-error-nothing-stored = Sesión cerrada. No hay ningún llavero del sistema en marcha, así que no se guardó nada en este dispositivo.
+login-error-sign-in-not-kept = Sesión iniciada por ahora, pero la app no pudo registrarlo: se cerrará la próxima vez que la abras.
 
 ## Notices
 

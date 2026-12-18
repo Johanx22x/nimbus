@@ -32,7 +32,11 @@ use tracker::{
 use crate::{
     desktop::uri::UriTarget,
     links::{LinkEvent, LinkInbox},
-    services::{Services, session::SessionState, sync::SignOut},
+    services::{
+        Services,
+        session::SessionState,
+        sync::{SignOut, SignedIn},
+    },
 };
 
 /// Where the sign-in stands.
@@ -91,6 +95,9 @@ pub enum Problem {
     /// As [`Problem::SignOutIncomplete`], and the library database could
     /// not note it either: the next start will load the token again.
     SignOutForgotten,
+    /// Signed in, but the library database could not clear an earlier
+    /// sign-out note: the next start signs out again.
+    SignInNotKept,
     /// Signed out with no secret service running: nothing was stored on
     /// this device.
     NothingStored,
@@ -331,9 +338,10 @@ impl Account {
         self.task = Some(cx.spawn(async move |this, cx| {
             let stored = reply.recv().await;
             let _ = this.update(cx, |this, cx| match stored {
-                Ok(stored) => {
+                Ok(SignedIn { stored, kept }) => {
                     services.read(cx).sync_now();
-                    this.set(Phase::Done { name, stored }, None, cx);
+                    let problem = (!kept).then_some(Problem::SignInNotKept);
+                    this.set(Phase::Done { name, stored }, problem, cx);
                 }
                 Err(_) => this.set(Phase::Idle, Some(Problem::Unavailable), cx),
             });
@@ -400,6 +408,7 @@ pub fn problem_text(problem: &Problem, cx: &App) -> gpui::SharedString {
         }
         Problem::SignOutIncomplete => "login-error-sign-out",
         Problem::NothingStored => "login-error-nothing-stored",
+        Problem::SignInNotKept => "login-error-sign-in-not-kept",
         Problem::SignOutForgotten => {
             return format!(
                 "{} {}",

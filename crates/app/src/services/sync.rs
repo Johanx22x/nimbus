@@ -172,6 +172,10 @@ fn digest(token: &AccessToken) -> TokenDigest {
 }
 
 /// The engine. Owned by the worker thread.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the sign-out flags are read and set one at a time, each documented"
+)]
 pub struct Engine {
     store: Store,
     tracker: Arc<dyn Tracker>,
@@ -185,11 +189,27 @@ pub struct Engine {
     /// A sign-out whose token the store has not removed yet: retried at
     /// every pass until it works.
     delete_pending: bool,
+    /// The sign-out note could not be read: nothing loads, and nothing is
+    /// removed, until a later pass reads it.
+    note_unread: bool,
+    /// A sign-in here could not clear the note: until it is cleared, the
+    /// note is this run's own leftover, not another instance's sign-out.
+    clear_pending: bool,
     /// The last token the tracker refused: not sent again until another
     /// is stored or the user asks for a sync.
     refused: Option<TokenDigest>,
     backup_dir: PathBuf,
     remote: RemoteSnapshot,
+}
+
+/// How a sign-in was kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedIn {
+    /// Where the token went.
+    pub stored: StoreStatus,
+    /// Whether the database cleared an earlier sign-out note; if not, the
+    /// next start signs out again.
+    pub kept: bool,
 }
 
 /// How a sign-out went. The session ends in every case.
@@ -310,11 +330,15 @@ impl Engine {
     ) -> Self {
         let key = tracker_key(tracker.as_ref());
         // A sign-out an earlier run could not finish: its token must not
-        // load. If the note cannot be read, nothing loads either.
-        let noted = store.signed_out(&key).unwrap_or_else(|e| {
-            tracing::error!("cannot read the sign-out note: {e}");
-            true
-        });
+        // load. If the note cannot be read, nothing loads either, but
+        // nothing is removed until it says so.
+        let (noted, unread) = match store.signed_out(&key) {
+            Ok(noted) => (noted, false),
+            Err(e) => {
+                tracing::error!("cannot read the sign-out note: {e}");
+                (false, true)
+            }
+        };
         Self {
             store,
             tracker,
@@ -322,8 +346,10 @@ impl Engine {
             tokens,
             session: None,
             state: SessionState::Unknown,
-            signed_out: noted,
+            signed_out: noted || unread,
             delete_pending: noted,
+            note_unread: unread,
+            clear_pending: false,
             refused: None,
             backup_dir,
             remote: RemoteSnapshot::default(),
@@ -356,13 +382,58 @@ impl Engine {
 
     /// Keeps a new, already checked token in the secret store and drops
     /// the old session, so the next pass uses it.
-    pub fn sign_in(&mut self, token: &AccessToken) -> StoreStatus {
-        let status = self.tokens.save(token);
-        self.note_sign_out(false);
+    pub fn sign_in(&mut self, token: &AccessToken) -> SignedIn {
+        let stored = self.tokens.save(token);
+        let kept = self.note_sign_out(false);
+        self.clear_pending = !kept;
         self.signed_out = false;
         self.delete_pending = false;
+        self.note_unread = false;
         self.reset_session();
-        status
+        SignedIn { stored, kept }
+    }
+
+    /// Starts signed out, from a sign-out noted in an old settings file:
+    /// whether or not the database took the note, its token must not load
+    /// and is removed.
+    #[must_use]
+    pub fn with_carried_sign_out(mut self) -> Self {
+        self.signed_out = true;
+        self.delete_pending = true;
+        self.note_unread = false;
+        self
+    }
+
+    /// Reads the sign-out note again before a token is loaded: another
+    /// instance may have signed out, or an earlier read may have failed.
+    fn reread_note(&mut self) {
+        if self.clear_pending {
+            if self.note_sign_out(false) {
+                self.clear_pending = false;
+            }
+            return;
+        }
+        if self.signed_out && !self.note_unread {
+            return;
+        }
+        match self.store.signed_out(&self.key) {
+            Ok(true) => {
+                self.signed_out = true;
+                self.delete_pending = true;
+                self.note_unread = false;
+            }
+            Ok(false) => {
+                if self.note_unread {
+                    self.signed_out = false;
+                    self.note_unread = false;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("cannot read the sign-out note: {e}");
+                self.signed_out = true;
+                self.note_unread = true;
+            }
+        }
     }
 
     /// Removes the token from the secret store and ends the session. The
@@ -370,6 +441,8 @@ impl Engine {
     /// notes it first, so a token left behind never loads again.
     pub fn sign_out(&mut self) -> SignOut {
         let noted = self.note_sign_out(true);
+        self.clear_pending = false;
+        self.note_unread = false;
         let removed = self.delete_token();
         self.signed_out = true;
         self.delete_pending = removed.is_err();
@@ -466,6 +539,7 @@ impl Engine {
             self.state = SessionState::Expired;
             return Err(Box::new(self.signed_out_report(None, None)));
         }
+        self.reread_note();
         if self.signed_out {
             if self.delete_pending && self.delete_token().is_ok() && self.note_sign_out(false) {
                 self.delete_pending = false;
