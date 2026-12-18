@@ -135,18 +135,24 @@ activity-library-local = Library on this device
 
 ## Work detail
 
+work-back-tooltip = Back to { $place } (Alt+←)
+work-chapter-range = Chapters { $first }–{ $last }
+work-episode-range = Episodes { $first }–{ $last }
+work-no-volume = Without a volume
+work-row-on-disk = On disk
+work-stat-read = chapters read
+work-stat-watched = episodes watched
+work-stat-on-disk = { $count ->
+    [one] chapter on disk
+   *[other] chapters on disk
+}
+work-by-volume = By volume
+work-all-chapters = All chapters
 work-missing = This work is no longer in the library.
 work-continue = Continue · { $line }
-work-status = Status: { $status }
 work-score = Score: { $score }
 work-in-lists = In lists
 work-add-to-list = ＋ Add to list
-work-read = { $done } / { $total } chapters read
-work-watched = { $done } / { $total } episodes watched
-work-on-disk = { $count ->
-    [one] 1 chapter on disk
-   *[other] { $count } chapters on disk
-}
 work-chapters = Chapters
 work-episodes = Episodes
 work-chapter = Chapter { $number }
@@ -219,9 +225,12 @@ reader-open-failed = This chapter cannot be opened. The file may have moved or b
 ## Reader view
 
 reader-close = Close
-reader-close-glyph = ×
-reader-dock = Dock
-reader-mini = Mini
+reader-dock = Dock beside the app
+reader-mini = Shrink to a corner
+reader-next = Next
+reader-previous = Previous
+reader-next-page = Next page
+reader-mini-page = p. { $page }/{ $count }
 reader-expand = Full view
 reader-mode-single = Single
 reader-mode-spread = Two pages
@@ -229,10 +238,8 @@ reader-mode-webtoon = Strip
 reader-fit-width = Fit width
 reader-fit-height = Fit height
 reader-fit-original = Original
-reader-left-glyph = ‹
-reader-right-glyph = ›
-reader-page-of = { $page } / { $count }
-reader-pages-of = { $first }–{ $last } / { $count }
+reader-page-of = Page { $page } of { $count }
+reader-pages-of = Pages { $first }–{ $last } of { $count }
 reader-loading = Loading page…
 reader-error-title = Page { $number } cannot be shown
 reader-error-missing = The book has no such page.

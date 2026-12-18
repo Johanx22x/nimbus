@@ -135,18 +135,24 @@ activity-library-local = Biblioteca en este dispositivo
 
 ## Work detail
 
+work-back-tooltip = Volver a { $place } (Alt+←)
+work-chapter-range = Capítulos { $first }–{ $last }
+work-episode-range = Episodios { $first }–{ $last }
+work-no-volume = Sin tomo
+work-row-on-disk = En disco
+work-stat-read = capítulos leídos
+work-stat-watched = episodios vistos
+work-stat-on-disk = { $count ->
+    [one] capítulo en disco
+   *[other] capítulos en disco
+}
+work-by-volume = Por tomo
+work-all-chapters = Todos los capítulos
 work-missing = Esta obra ya no está en la biblioteca.
 work-continue = Continuar · { $line }
-work-status = Estado: { $status }
 work-score = Nota: { $score }
 work-in-lists = En listas
 work-add-to-list = ＋ Añadir a una lista
-work-read = { $done } / { $total } capítulos leídos
-work-watched = { $done } / { $total } episodios vistos
-work-on-disk = { $count ->
-    [one] 1 capítulo en disco
-   *[other] { $count } capítulos en disco
-}
 work-chapters = Capítulos
 work-episodes = Episodios
 work-chapter = Capítulo { $number }
@@ -219,9 +225,12 @@ reader-open-failed = No se puede abrir este capítulo. Puede que el archivo se h
 ## Reader view
 
 reader-close = Cerrar
-reader-close-glyph = ×
-reader-dock = Acoplar
-reader-mini = Mini
+reader-dock = Acoplar junto a la app
+reader-mini = Encoger a una esquina
+reader-next = Siguiente
+reader-previous = Anterior
+reader-next-page = Página siguiente
+reader-mini-page = p. { $page }/{ $count }
 reader-expand = Vista completa
 reader-mode-single = Una página
 reader-mode-spread = Dos páginas
@@ -229,10 +238,8 @@ reader-mode-webtoon = Tira
 reader-fit-width = Ajustar al ancho
 reader-fit-height = Ajustar al alto
 reader-fit-original = Original
-reader-left-glyph = ‹
-reader-right-glyph = ›
-reader-page-of = { $page } / { $count }
-reader-pages-of = { $first }–{ $last } / { $count }
+reader-page-of = Página { $page } de { $count }
+reader-pages-of = Páginas { $first }–{ $last } de { $count }
 reader-loading = Cargando página…
 reader-error-title = No se puede mostrar la página { $number }
 reader-error-missing = El libro no tiene esa página.

@@ -3,26 +3,31 @@
 
 //! The work page: banner, cover, title and metadata; Continue, status and
 //! score; the lists it is in, with "Add to list"; and the chapters by
-//! volume (or the episodes), each read, current or unread. The back
-//! button names the screen it returns to; alt+left and the mouse's back
-//! button do the same through the root.
+//! volume (or the episodes, twelve to a card), each read, current or
+//! unread, in a grid of cards as wide as the prototype's. The back button
+//! names the screen it returns to; alt+left and the mouse's back button
+//! do the same through the root.
 
 use std::{collections::BTreeMap, rc::Rc};
 
 use domain::ids::WorkId;
 use fluent_bundle::FluentArgs;
 use gpui::{
-    Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
-    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
+    AnyElement, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use tracker::MediaKind as RemoteKind;
 
 use super::{
-    Back, Navigate, ReadChapter, cover, kind_badge,
-    library::{progress_line, status_label, swatch},
+    Back, BadgeOn, ButtonKind, Navigate, ReadChapter, action_button, cover,
+    icons::{Icon, icon},
+    kind_badge,
+    layout::{self, ContentBox, Grid, page_row},
+    library::{progress_line, swatch},
     lists::OpenListDialog,
-    primary_button,
+    status_badge,
+    work_header::{self, Header},
 };
 use crate::{
     i18n::Translate,
@@ -45,19 +50,41 @@ const MAX_EPISODE_ROWS: u32 = 500;
 /// are fixed so the rows can be drawn only near the viewport.
 const ROW_H: f32 = 44.0;
 
+/// Rows to a card when nothing groups them, as episodes or chapters
+/// without a volume: a season's worth.
+pub const CHUNK: usize = 12;
+
+/// The narrowest a card of rows gets in the grid (`.vols`, `minmax(340px,
+/// 1fr)`).
+pub const GROUP_MIN: f32 = 340.0;
+
+/// Space between the cards, both ways.
+pub const GROUP_GAP: f32 = 16.0;
+
+/// Skeleton rows shown while the chapters load.
+const SKELETON_ROWS: usize = 4;
+
 /// The page's children before the groups, whose bounds the scroll handle
 /// records: banner, header and the section's title.
 const GROUPS_CHILD: usize = 3;
 
 /// The rows of each group that fall within `from..to`, in pixels down the
-/// column of groups. Each group is a heading and its rows, `ROW_H` each,
-/// with `gap` between groups.
+/// grid of groups. Groups go `cols` to a grid row; each is a heading and
+/// its rows, `ROW_H` each, and a grid row is as tall as its tallest
+/// group, with `gap` between grid rows.
 #[must_use]
-pub fn rows_in_view(lens: &[usize], gap: f32, from: f32, to: f32) -> Vec<std::ops::Range<usize>> {
+pub fn rows_in_view(
+    lens: &[usize],
+    cols: usize,
+    gap: f32,
+    from: f32,
+    to: f32,
+) -> Vec<std::ops::Range<usize>> {
     let mut top = 0.0;
-    lens.iter()
-        .map(|&len| {
-            let rows_top = top + ROW_H;
+    let mut out = Vec::with_capacity(lens.len());
+    for line in lens.chunks(cols.max(1)) {
+        let rows_top = top + ROW_H;
+        for &len in line {
             #[expect(
                 clippy::cast_precision_loss,
                 clippy::cast_possible_truncation,
@@ -69,12 +96,14 @@ pub fn rows_in_view(lens: &[usize], gap: f32, from: f32, to: f32) -> Vec<std::op
                 let end = ((to - rows_top) / ROW_H).ceil().clamp(0.0, len as f32) as usize;
                 first..end.max(first)
             };
-            #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
-            let height = ROW_H * (len as f32 + 1.0);
-            top += height + gap;
-            range
-        })
-        .collect()
+            out.push(range);
+        }
+        let tallest = line.iter().copied().max().unwrap_or(0);
+        #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+        let height = ROW_H * (tallest as f32 + 1.0);
+        top += height + gap;
+    }
+    out
 }
 
 /// Where a chapter or episode stands.
@@ -99,6 +128,8 @@ pub struct Row {
     pub page: Option<u32>,
     /// The chapter on disk the row opens, if it is one.
     pub chapter: Option<domain::ids::ChapterId>,
+    /// Its number, for the title of a card of numbered rows.
+    pub number: Option<String>,
 }
 
 /// "Chapter 12", "Volume 3", or the file's name: how a chapter on disk is
@@ -125,7 +156,7 @@ pub fn chapter_label(r: &ChapterRow, cx: &gpui::App) -> SharedString {
     }
 }
 
-/// Rows grouped under a heading: a volume, or one group for everything.
+/// Rows grouped under a heading: a volume, or a run of rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     /// The heading.
@@ -142,16 +173,48 @@ pub fn read_on_tracker(number: Option<domain::library::Number>, tracker_progress
     number.is_some_and(|n| n.floor() > 0 && n.floor() <= tracker_progress)
 }
 
-/// Groups chapters by volume. A chapter counts as read when it was read
+/// `rows` in cards of [`CHUNK`], each titled by the run it holds with
+/// `range` ("Chapters 1–12"): by the rows' numbers when both ends have
+/// one, else by their places.
+fn chunked(rows: Vec<Row>, range: &str, cx: &gpui::App) -> Vec<Group> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    let mut rows = rows.into_iter().peekable();
+    while rows.peek().is_some() {
+        let part: Vec<Row> = rows.by_ref().take(CHUNK).collect();
+        let first = part.first().and_then(|r| r.number.clone());
+        let last = part.last().and_then(|r| r.number.clone());
+        let (first, last) = match (first, last) {
+            (Some(a), Some(b)) => (a, b),
+            _ => ((start + 1).to_string(), (start + part.len()).to_string()),
+        };
+        let mut args = FluentArgs::new();
+        args.set("first", first);
+        args.set("last", last);
+        start += part.len();
+        groups.push(Group {
+            title: cx.t_args(range, &args),
+            rows: part,
+        });
+    }
+    groups
+}
+
+/// Groups chapters by volume, or, without `by_volume` or when none has a
+/// volume, in runs of [`CHUNK`]. A chapter counts as read when it was read
 /// to the end here, or its number is within `tracker_progress`.
-pub fn chapter_groups(rows: &[ChapterRow], tracker_progress: u32, cx: &gpui::App) -> Vec<Group> {
+pub fn chapter_groups(
+    rows: &[ChapterRow],
+    tracker_progress: u32,
+    by_volume: bool,
+    cx: &gpui::App,
+) -> Vec<Group> {
     let current = rows
         .iter()
         .filter(|r| r.progress.is_some_and(|p| !p.completed))
         .max_by_key(|r| r.progress.map(|p| p.updated_at))
         .map(|r| r.chapter.id);
-    let mut groups: BTreeMap<Option<u32>, Vec<Row>> = BTreeMap::new();
-    for r in rows {
+    let row_of = |r: &ChapterRow| {
         let number = r.chapter.number;
         let done =
             r.progress.is_some_and(|p| p.completed) || read_on_tracker(number, tracker_progress);
@@ -162,16 +225,23 @@ pub fn chapter_groups(rows: &[ChapterRow], tracker_progress: u32, cx: &gpui::App
         } else {
             RowState::Unread
         };
-        let label = chapter_label(r, cx);
+        Row {
+            label: chapter_label(r, cx),
+            state,
+            chapter: Some(r.chapter.id),
+            page: (state == RowState::Current).then(|| r.progress.map_or(0, |p| p.page) + 1),
+            number: number.map(|n| n.to_string()),
+        }
+    };
+    if !by_volume || rows.iter().all(|r| r.volume.is_none()) {
+        return chunked(rows.iter().map(row_of).collect(), "work-chapter-range", cx);
+    }
+    let mut groups: BTreeMap<Option<u32>, Vec<Row>> = BTreeMap::new();
+    for r in rows {
         groups
             .entry(r.volume.map(domain::library::Number::thousandths))
             .or_default()
-            .push(Row {
-                label,
-                state,
-                chapter: Some(r.chapter.id),
-                page: (state == RowState::Current).then(|| r.progress.map_or(0, |p| p.page) + 1),
-            });
+            .push(row_of(r));
     }
     // Chapters without a volume come last.
     let mut ordered: Vec<_> = groups.into_iter().collect();
@@ -188,14 +258,22 @@ pub fn chapter_groups(rows: &[ChapterRow], tracker_progress: u32, cx: &gpui::App
                     );
                     cx.t_args("work-volume", &args)
                 }
-                None => cx.t("work-chapters"),
+                None => cx.t("work-no-volume"),
             };
             Group { title, rows }
         })
         .collect()
 }
 
-/// Episodes 1 to `total`, the first `watched` done.
+/// Whether any of `rows` has a volume: then the page offers both ways of
+/// grouping them.
+#[must_use]
+pub fn has_volumes(rows: &[ChapterRow]) -> bool {
+    rows.iter().any(|r| r.volume.is_some())
+}
+
+/// Episodes 1 to `total`, the first `watched` done, in cards of
+/// [`CHUNK`].
 pub fn episode_groups(total: u32, watched: u32, cx: &gpui::App) -> Vec<Group> {
     let rows = (1..=total.min(MAX_EPISODE_ROWS))
         .map(|n| {
@@ -213,13 +291,11 @@ pub fn episode_groups(total: u32, watched: u32, cx: &gpui::App) -> Vec<Group> {
                 state,
                 chapter: None,
                 page: None,
+                number: Some(n.to_string()),
             }
         })
         .collect();
-    vec![Group {
-        title: cx.t("work-episodes"),
-        rows,
-    }]
+    chunked(rows, "work-episode-range", cx)
 }
 
 /// The space `rows` rows take, drawn as nothing.
@@ -229,13 +305,18 @@ fn spacer(rows: usize) -> gpui::Div {
     div().h(h).flex_none()
 }
 
-/// The work page.
+/// The page.
 pub struct WorkView {
     services: Entity<Services>,
     images: Entity<ImageCache>,
     key: Option<WorkKey>,
     back_label: SharedString,
     chapters: Vec<ChapterRow>,
+    /// The chapters of a local work are being read: the list shows a
+    /// skeleton, not "nothing to show".
+    loading: bool,
+    /// Chapters by volume (the default), or all in runs.
+    by_volume: bool,
     /// The work open, from the library: worked out when it changes, not
     /// on every frame.
     item: Option<Item>,
@@ -246,6 +327,8 @@ pub struct WorkView {
     /// groups every frame drew them for, for tests.
     drawn: Vec<std::ops::Range<usize>>,
     drawn_spans: Vec<(f32, f32)>,
+    /// Cards to a grid row in the last frame, for tests.
+    drawn_cols: usize,
     /// A new work was opened: the layout the scroll handle recorded is
     /// the last work's, so the next frame must not trust it.
     layout_stale: bool,
@@ -280,10 +363,13 @@ impl WorkView {
             key: None,
             back_label: SharedString::default(),
             chapters: Vec::new(),
+            loading: false,
+            by_volume: true,
             item: None,
             groups: None,
             drawn: Vec::new(),
             drawn_spans: Vec::new(),
+            drawn_cols: 1,
             layout_stale: false,
             scroll: SmoothScrollHandle::new(),
             load: None,
@@ -295,6 +381,7 @@ impl WorkView {
         if self.key != Some(key) {
             self.key = Some(key);
             self.chapters.clear();
+            self.by_volume = true;
             self.scroll.handle().set_offset(gpui::Point::default());
             self.layout_stale = true;
         }
@@ -316,24 +403,44 @@ impl WorkView {
         &self.chapters
     }
 
+    /// Whether the chapters are being read, for tests.
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Groups the chapters by volume, or all in runs.
+    pub fn set_by_volume(&mut self, by_volume: bool, cx: &mut Context<Self>) {
+        if self.by_volume != by_volume {
+            self.by_volume = by_volume;
+            self.groups = None;
+            cx.notify();
+        }
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
         let (Some(WorkKey::Local(id)), Some(store)) =
             (self.key, self.services.read(cx).store().cloned())
         else {
+            self.loading = false;
             return;
         };
+        self.loading = true;
         let read = cx
             .background_executor()
             .spawn(async move { model::load_chapters(&store, id) });
         self.load = Some(cx.spawn(async move |this, cx| {
             let rows = read.await;
             let _ = this.update(cx, |this, cx| {
+                if this.key != Some(WorkKey::Local(id)) {
+                    return;
+                }
+                this.loading = false;
                 match rows {
-                    Ok(rows) if this.key == Some(WorkKey::Local(id)) => {
+                    Ok(rows) => {
                         this.chapters = rows;
                         this.groups = None;
                     }
-                    Ok(_) => {}
                     Err(e) => tracing::warn!("cannot read the chapters: {e}"),
                 }
                 cx.notify();
@@ -351,7 +458,7 @@ impl WorkView {
     }
 
     /// The rows of `item`, grouped; built again only when the work, its
-    /// chapters or the language changed.
+    /// chapters, the grouping or the language changed.
     fn groups(&mut self, item: &Item, cx: &gpui::App) -> Rc<Vec<Group>> {
         let language = cx.global::<crate::i18n::I18n>().language();
         if let Some((built_in, groups)) = &self.groups
@@ -360,7 +467,7 @@ impl WorkView {
             return Rc::clone(groups);
         }
         let groups = Rc::new(if item.local.is_some() {
-            chapter_groups(&self.chapters, item.progress, cx)
+            chapter_groups(&self.chapters, item.progress, self.by_volume, cx)
         } else if item.tab == MediaKind::Anime {
             item.total
                 .map_or_default(|t| episode_groups(t, item.progress, cx))
@@ -371,7 +478,7 @@ impl WorkView {
         groups
     }
 
-    /// Where the viewport falls within the column of groups, from the last
+    /// Where the viewport falls within the grid of groups, from the last
     /// frame's layout, widened by a viewport each way so a frame of
     /// scrolling never shows a gap. Before the first layout of a work, the
     /// window from the top: the page opens at the top, and the groups
@@ -426,17 +533,22 @@ impl WorkView {
         parts.join(" · ").into()
     }
 
-    fn pill(label: SharedString, cx: &gpui::App) -> impl IntoElement {
+    /// A read-only fact beside the status badge, such as the score.
+    fn fact(label: SharedString, cx: &gpui::App) -> impl IntoElement {
         let theme = Theme::get(cx);
         div()
-            .h(theme.layout.control)
-            .px(theme.spacing.lg)
+            .debug_selector(|| "work-score".into())
+            .h(px(24.0))
+            .px(theme.spacing.sm)
             .flex()
+            .flex_none()
             .items_center()
-            .rounded(theme.radii.lg)
-            .border_1()
-            .border_color(theme.colors.border_strong)
-            .text_size(theme.text.body)
+            .rounded(theme.radii.pill)
+            .bg(theme.colors.surface_raised)
+            .text_size(theme.text.small)
+            .font_weight(theme.weights.bold)
+            .text_color(theme.colors.text_sub)
+            .whitespace_nowrap()
             .child(label)
     }
 
@@ -465,7 +577,7 @@ impl WorkView {
             .gap(theme.spacing.sm)
             .child(
                 div()
-                    .text_size(theme.text.small)
+                    .text_size(theme.text.caption)
                     .text_color(c.text_muted)
                     .child(cx.t("work-in-lists")),
             )
@@ -478,14 +590,14 @@ impl WorkView {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .rounded(px(8.0))
+                    .rounded(theme.radii.chip)
                     .bg(c.surface_raised)
-                    .text_size(theme.text.small)
+                    .text_size(theme.text.caption)
                     .child(div().size(px(9.0)).rounded(px(3.0)).bg(swatch(ix)))
                     .child(label)
             }))
             .when_some(add, |d, request| {
-                d.child(
+                d.child(super::focusable(
                     div()
                         .id("work-add-to-list")
                         .debug_selector(|| "work-add-to-list".into())
@@ -493,24 +605,28 @@ impl WorkView {
                         .px(px(11.0))
                         .flex()
                         .items_center()
-                        .rounded(px(8.0))
+                        .rounded(theme.radii.chip)
                         .border_1()
                         .border_dashed()
                         .border_color(c.border_strong)
                         .text_color(c.accent)
-                        .text_size(theme.text.small)
+                        .text_size(theme.text.caption)
                         .cursor_pointer()
+                        .hover(move |s| s.bg(c.surface).border_color(c.accent))
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(request.clone())))
                         .child(cx.t("work-add-to-list")),
-                )
+                    &theme,
+                ))
             })
     }
 
-    /// One volume's rows; only those in `shown` are drawn, with space kept
-    /// for the rest. With `opener`, chapter rows open the reader.
+    /// One card of rows, `width` wide; only those in `shown` are drawn,
+    /// with space kept for the rest. With `opener`, chapter rows open the
+    /// reader.
     fn group_box(
         group: &Group,
         ix: usize,
+        width: Pixels,
         shown: std::ops::Range<usize>,
         opener: Option<&(WeakEntity<Self>, WorkId)>,
         cx: &gpui::App,
@@ -525,56 +641,103 @@ impl WorkView {
         let mut args = FluentArgs::new();
         args.set("done", done);
         args.set("total", group.rows.len());
+        let last = group.rows.len().checked_sub(1);
         div()
             .id(("group", ix))
+            .debug_selector(move || format!("work-group-{ix}"))
+            .w(width)
+            .flex_none()
             .flex()
             .flex_col()
             .rounded(theme.radii.xl)
             .bg(c.surface)
-            .overflow_hidden()
-            .child(
-                div()
-                    .h(px(ROW_H))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .px(theme.spacing.lg)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::BOLD)
-                            .child(group.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.text.small)
-                            .text_color(c.text_muted)
-                            .child(cx.t_args("work-read-of", &args)),
-                    ),
-            )
+            .child(Self::group_heading(
+                group.title.clone(),
+                cx.t_args("work-read-of", &args),
+                cx,
+            ))
             .child(spacer(shown.start))
             .children(
                 group.rows[shown.clone()]
                     .iter()
                     .zip(shown.clone())
-                    .map(|(row, j)| Self::row(row, ix * 100_000 + j, opener, cx)),
+                    .map(|(row, j)| Self::row(row, ix * 100_000 + j, Some(j) == last, opener, cx)),
             )
             .child(spacer(group.rows.len() - shown.end))
     }
 
-    /// One chapter or episode row. With `opener`, it opens the reader.
+    fn group_heading(title: SharedString, count: SharedString, cx: &gpui::App) -> gpui::Div {
+        let theme = Theme::get(cx);
+        div()
+            .h(px(ROW_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(theme.spacing.md)
+            .px(theme.spacing.lg)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(theme.weights.bold)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(theme.text.small)
+                    .text_color(theme.colors.text_muted)
+                    .child(count),
+            )
+    }
+
+    /// The state ring of a row: full green when done, half the accent
+    /// when current, an empty ring when unread.
+    fn ring(state: RowState, cx: &gpui::App) -> impl IntoElement {
+        let c = Theme::get(cx).colors;
+        let (border, fill) = match state {
+            RowState::Done => (c.success, Some(c.success)),
+            RowState::Current => (c.accent, None),
+            RowState::Unread => (c.unread_ring, None),
+        };
+        div()
+            .size(px(18.0))
+            .flex_none()
+            .relative()
+            .rounded_full()
+            .border_2()
+            .border_color(border)
+            .when_some(fill, gpui::Styled::bg)
+            .when(state == RowState::Current, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(gpui::relative(0.5))
+                        .rounded_l_full()
+                        .bg(c.accent),
+                )
+            })
+    }
+
+    /// One chapter or episode row; the `last` of its card rounds its
+    /// foot. With `opener`, it opens the reader.
     fn row(
         row: &Row,
         id: usize,
+        last: bool,
         opener: Option<&(WeakEntity<Self>, WorkId)>,
         cx: &gpui::App,
     ) -> impl IntoElement {
         let theme = Theme::get(cx);
         let c = theme.colors;
-        let (ring, fill, text) = match row.state {
-            RowState::Done => (c.success, Some(c.success), c.text_muted),
-            RowState::Current => (c.accent, None, c.text),
-            RowState::Unread => (gpui::rgb(0x0055_5c63), None, c.text),
+        let text = if row.state == RowState::Done {
+            c.text_muted
+        } else {
+            c.text
         };
         let right: Option<(SharedString, gpui::Rgba)> = match row.state {
             RowState::Current => row.page.map(|p| {
@@ -582,6 +745,9 @@ impl WorkView {
                 a.set("page", p);
                 (cx.t_args("work-page", &a), c.accent)
             }),
+            RowState::Unread if row.chapter.is_some() => {
+                Some((cx.t("work-row-on-disk"), c.text_muted))
+            }
             _ => None,
         };
         let open = opener.cloned().zip(row.chapter);
@@ -596,6 +762,7 @@ impl WorkView {
             .gap(theme.spacing.md)
             .border_t_1()
             .border_color(c.border)
+            .when(last, |d| d.rounded_b(theme.radii.xl))
             .text_size(theme.text.body)
             .text_color(text)
             .when_some(open, |d, ((view, work), chapter)| {
@@ -610,222 +777,329 @@ impl WorkView {
                         });
                     })
             })
-            .child(
-                div()
-                    .size(px(18.0))
-                    .flex_none()
-                    .rounded_full()
-                    .border_2()
-                    .border_color(ring)
-                    .when_some(fill, gpui::Styled::bg)
-                    .when(row.state == RowState::Current, |d| {
-                        d.child(
-                            div()
-                                .size_full()
-                                .rounded_full()
-                                .border_4()
-                                .border_color(c.accent)
-                                .opacity(0.35),
-                        )
-                    }),
-            )
+            .child(Self::ring(row.state, cx))
             // One line, so every row has the same height.
             .child(div().flex_1().min_w_0().truncate().child(row.label.clone()))
             .when_some(right, |d, (t, color)| {
-                d.child(div().text_size(theme.text.small).text_color(color).child(t))
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(theme.text.small)
+                        .text_color(color)
+                        .child(t),
+                )
             })
     }
 
-    fn info(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
-        let key = item.key;
-        let can_continue = item.local.is_some() && item.tab == MediaKind::Manga;
-        let anime = item.tab == MediaKind::Anime;
+    /// A figure of the stats line: `value` in bold ink, then `label`.
+    fn stat(value: SharedString, label: SharedString, cx: &gpui::App) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .flex()
+            .flex_none()
+            .gap(theme.spacing.xs)
+            .child(
+                div()
+                    .font_weight(theme.weights.bold)
+                    .text_color(theme.colors.text)
+                    .child(value),
+            )
+            .child(label)
+    }
 
-        let mut read_args = FluentArgs::new();
-        read_args.set("done", item.progress);
-        read_args.set(
-            "total",
-            item.total.map_or_else(|| "?".to_owned(), |t| t.to_string()),
+    fn stats(item: &Item, cx: &gpui::App) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let anime = item.tab == MediaKind::Anime;
+        let total = item.total.map_or_else(|| "?".to_owned(), |t| t.to_string());
+        let read = Self::stat(
+            format!("{} / {total}", item.progress).into(),
+            cx.t(if anime {
+                "work-stat-watched"
+            } else {
+                "work-stat-read"
+            }),
+            cx,
         );
-        let read_line = cx.t_args(if anime { "work-watched" } else { "work-read" }, &read_args);
-        let disk_line = item.local.as_ref().map(|w| {
+        let disk = item.local.as_ref().map(|w| {
             let mut a = FluentArgs::new();
             a.set("count", w.progress.chapters_total);
-            cx.t_args("work-on-disk", &a)
+            Self::stat(
+                w.progress.chapters_total.to_string().into(),
+                cx.t_args("work-stat-on-disk", &a),
+                cx,
+            )
         });
+        let folder: Option<SharedString> = item
+            .local
+            .as_ref()
+            .map(|w| w.work.path.display().to_string().into());
+        div()
+            .debug_selector(|| "work-stats".into())
+            .flex()
+            .flex_wrap()
+            .gap_x(theme.spacing.xl)
+            .gap_y(theme.spacing.xs)
+            .pt(px(14.0))
+            .border_t_1()
+            .border_color(c.border)
+            .text_size(theme.text.caption)
+            .text_color(c.text_muted)
+            .child(read)
+            .children(disk)
+            .when_some(folder, |d, path| {
+                d.child(
+                    div()
+                        .id("work-folder")
+                        .min_w_0()
+                        .max_w(px(360.0))
+                        .truncate()
+                        .tooltip(super::activity::tooltip(path.clone()))
+                        .child(path),
+                )
+            })
+    }
 
+    fn info(&self, item: &Item, header: Header, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let key = item.key;
+        let can_continue = item.local.is_some() && item.tab == MediaKind::Manga;
         let status = item.entry.as_ref().map(|_| {
-            let mut a = FluentArgs::new();
-            a.set(
-                "status",
-                status_label(item.status, item.tab, cx).to_string(),
-            );
-            cx.t_args("work-status", &a)
+            status_badge(item.status, item.tab, BadgeOn::Surface, cx)
+                .debug_selector(|| "work-status".into())
         });
         let score = item.entry.as_ref().and_then(|e| e.score).map(|s| {
             let mut a = FluentArgs::new();
             a.set("score", s.points());
             cx.t_args("work-score", &a)
         });
-
-        div()
-            .flex_1()
-            .min_w_0()
-            .pt(px(70.0))
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.md)
-            .child(
+        let continue_button = can_continue.then(|| {
+            let mut a = FluentArgs::new();
+            a.set("line", progress_line(item, cx).to_string());
+            action_button(
+                "work-continue",
                 div()
                     .flex()
                     .items_center()
                     .gap(theme.spacing.sm)
-                    .child(kind_badge(item.tab, cx))
-                    .child(super::muted(Self::meta(item, cx), cx)),
+                    .child(icon(Icon::Play, 16.0, theme.colors.on_accent))
+                    .child(cx.t_args("work-continue", &a)),
+                ButtonKind::Primary,
+                cx,
             )
+            .debug_selector(|| "work-continue".into())
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(Navigate(Route::Reader(key)));
+            }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.md)
+            .child(work_header::kind_line(
+                kind_badge(item.tab, cx),
+                Self::meta(item, cx),
+                cx,
+            ))
             .child(
-                div()
-                    .text_size(theme.text.display)
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .line_height(gpui::relative(1.1))
-                    .child(item.title.clone()),
+                work_header::title(item.title.clone().into(), header.title, cx)
+                    .debug_selector(|| "work-title".into()),
             )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap(theme.spacing.md)
                     .mt(theme.spacing.xs)
-                    .when(can_continue, |d| {
-                        let mut a = FluentArgs::new();
-                        a.set("line", progress_line(item, cx).to_string());
-                        d.child(primary_button(
-                            "work-continue",
-                            cx.t_args("work-continue", &a),
-                            cx,
-                            cx.listener(move |_, _, _, cx| {
-                                cx.emit(Navigate(Route::Reader(key)));
-                            }),
-                        ))
-                    })
-                    .when_some(status, |d, s| d.child(Self::pill(s, cx)))
-                    .when_some(score, |d, s| d.child(Self::pill(s, cx))),
+                    .children(continue_button)
+                    .children(status)
+                    .when_some(score, |d, s| d.child(Self::fact(s, cx))),
             )
             .when(item.remote.is_some(), |d| d.child(self.lists_row(item, cx)))
-            .child(
-                div()
-                    .flex()
-                    .gap(theme.spacing.xl)
-                    .pt(px(14.0))
-                    .border_t_1()
-                    .border_color(c.border)
-                    .text_size(theme.text.small)
-                    .text_color(c.text_muted)
-                    .child(read_line)
-                    .when_some(disk_line, gpui::ParentElement::child),
-            )
+            .child(Self::stats(item, cx))
+            .into_any_element()
     }
 
-    /// The section's title, then its groups: two children of the page, so
-    /// the scroll handle records where the groups start
+    /// The section's heading row, then its cards: two children of the
+    /// page, so the scroll handle records where the groups start
     /// ([`GROUPS_CHILD`]).
     fn chapters_section(
+        &self,
         item: &Item,
+        width: Pixels,
         groups: &[Group],
         shown: &[std::ops::Range<usize>],
         opener: Option<&(WeakEntity<Self>, WorkId)>,
-        cx: &gpui::App,
-    ) -> [gpui::AnyElement; 2] {
-        let theme = Theme::get(cx);
-        let side = theme.spacing.xl + px(16.0);
-        let title = div()
-            .px(side)
-            .mt(px(34.0))
-            .text_size(theme.text.title)
-            .font_weight(FontWeight::EXTRA_BOLD)
-            .child(cx.t(if item.tab == MediaKind::Anime {
-                "work-episodes"
-            } else {
-                "work-chapters"
-            }))
-            .into_any_element();
-        let body =
-            div()
-                .debug_selector(|| "work-groups".into())
-                .px(side)
-                .mt(px(14.0))
-                .child(if groups.is_empty() {
-                    super::muted(
-                        cx.t(
-                            if item.local.is_none()
-                                && item.remote.map(|r| r.kind) == Some(RemoteKind::Manga)
-                            {
-                                "work-nothing-on-disk"
-                            } else {
-                                "work-no-episodes"
-                            },
-                        ),
-                        cx,
-                    )
-                    .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme.spacing.lg)
-                        .children(
-                            groups.iter().zip(shown).enumerate().map(|(i, (g, rows))| {
-                                Self::group_box(g, i, rows.clone(), opener, cx)
-                            }),
-                        )
-                        .into_any_element()
-                });
-        [title, body.into_any_element()]
-    }
-
-    fn back_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::get(cx);
-        div()
-            .id("work-back")
-            .debug_selector(|| "work-back".into())
-            .h(px(40.0))
-            .pl(px(10.0))
-            .pr(px(14.0))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .rounded(theme.radii.pill)
-            .bg(theme.colors.overlay)
-            .text_size(theme.text.body)
-            .cursor_pointer()
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(Back)))
-            .child("‹")
-            .child(self.back_label.clone())
-    }
-}
-
-impl Render for WorkView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
         let theme = Theme::get(cx).clone();
+        let switch = item.local.is_some() && has_volumes(&self.chapters);
+        let by_volume = self.by_volume;
+        let heading = div()
+            .mt(theme.layout.section_gap)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .child(
+                work_header::section_heading(
+                    cx.t(if item.tab == MediaKind::Anime {
+                        "work-episodes"
+                    } else {
+                        "work-chapters"
+                    }),
+                    cx,
+                )
+                .flex_1(),
+            )
+            .when(switch, |d| {
+                d.child(super::chip(
+                    "work-by-volume",
+                    cx.t("work-by-volume"),
+                    by_volume,
+                    cx,
+                    cx.listener(|this, _, _, cx| this.set_by_volume(true, cx)),
+                ))
+                .child(super::chip(
+                    "work-all-chapters",
+                    cx.t("work-all-chapters"),
+                    !by_volume,
+                    cx,
+                    cx.listener(|this, _, _, cx| this.set_by_volume(false, cx)),
+                ))
+            })
+            .into_any_element();
+        let grid = Grid::fit(width, px(GROUP_MIN), px(GROUP_GAP));
+        let body = div()
+            .debug_selector(|| "work-groups".into())
+            .flex()
+            .flex_col()
+            .gap(px(GROUP_GAP));
+        let body = if groups.is_empty() && self.loading {
+            body.child(Self::skeleton(grid.card, cx))
+        } else if groups.is_empty() {
+            body.child(super::muted(
+                cx.t(
+                    if item.local.is_none()
+                        && item.remote.map(|r| r.kind) == Some(RemoteKind::Manga)
+                    {
+                        "work-nothing-on-disk"
+                    } else {
+                        "work-no-episodes"
+                    },
+                ),
+                cx,
+            ))
+        } else {
+            let mut lines = Vec::new();
+            for (n, line) in groups.chunks(grid.cols).enumerate() {
+                let first = n * grid.cols;
+                lines.push(div().flex().items_start().gap(px(GROUP_GAP)).children(
+                    line.iter().enumerate().map(|(k, g)| {
+                        let i = first + k;
+                        Self::group_box(g, i, grid.card, shown[i].clone(), opener, cx)
+                    }),
+                ));
+            }
+            body.children(lines)
+        };
+        [heading, body.into_any_element()]
+    }
+
+    /// A card of grey bars where the chapters will be, while they load.
+    fn skeleton(width: Pixels, cx: &gpui::App) -> impl IntoElement {
+        let theme = Theme::get(cx);
         let c = theme.colors;
+        div()
+            .debug_selector(|| "work-skeleton".into())
+            .w(width)
+            .flex()
+            .flex_col()
+            .rounded(theme.radii.xl)
+            .bg(c.surface)
+            .child(
+                div()
+                    .h(px(ROW_H))
+                    .px(theme.spacing.lg)
+                    .flex()
+                    .items_center()
+                    .child(work_header::skeleton_bar(px(110.0), px(12.0), cx).bg(c.surface_raised)),
+            )
+            .children((0..SKELETON_ROWS).map(|i| {
+                div()
+                    .h(px(ROW_H))
+                    .px(theme.spacing.lg)
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.md)
+                    .border_t_1()
+                    .border_color(c.border)
+                    .child(div().size(px(18.0)).rounded_full().bg(c.surface_raised))
+                    .child(
+                        work_header::skeleton_bar(
+                            px(if i % 2 == 0 { 120.0 } else { 96.0 }),
+                            px(12.0),
+                            cx,
+                        )
+                        .bg(c.surface_raised),
+                    )
+            }))
+    }
+
+    fn back_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on_click = cx.listener(|_, _, _, cx| cx.emit(Back));
+        work_header::back_button(
+            "work-back",
+            work_header::short_label(&self.back_label),
+            &self.back_label,
+            cx,
+            on_click,
+        )
+        .into_any_element()
+    }
+
+    /// The page laid out in `area`, the width the screen really has.
+    fn page(&mut self, area: Pixels, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let cb = ContentBox::in_window(area, window, &theme);
+        let header = Header::at(cb.width, &theme);
+        let page = div()
+            .id("work-page")
+            .debug_selector(|| "work-page".into())
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(self.scroll.handle())
+            .flex()
+            .flex_col()
+            .pt(theme.layout.page_top)
+            .pb(theme.layout.page_bottom);
         let Some(item) = self.item.clone() else {
-            // Nothing to show, but the way back is always there.
+            // Nothing to show, but the frame and the way back are there.
+            let back = self.back_button(cx);
+            let page = page
+                .child(page_row(
+                    cb,
+                    work_header::banner_band(div().into_any_element(), back, cx),
+                ))
+                .child(page_row(
+                    cb,
+                    div()
+                        .debug_selector(|| "work-missing".into())
+                        .pt(theme.spacing.xl)
+                        .flex()
+                        .justify_center()
+                        .child(super::muted(cx.t("work-missing"), cx)),
+                ));
             return div()
-                .p(theme.spacing.xl)
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(theme.spacing.lg)
-                .child(self.back_button(cx))
-                .child(super::muted(cx.t("work-missing"), cx))
+                .size_full()
+                .child(smooth_scroll(&self.scroll, page))
                 .into_any_element();
         };
         // The page draws its own cover beside the banner: the wash alone.
-        let banner_art = cover::item_banner_wash(&item, &self.images, px(0.0), cx);
+        let banner_art =
+            cover::item_banner_wash(&item, &self.images, work_header::banner_radius(&theme), cx);
         let cover_art = cover::item_cover(&item, &self.images, true, theme.radii.md, cx);
-        let side = theme.spacing.xl + px(16.0);
 
         // A manga's chapters on disk open in the reader.
         let opener = match item.key {
@@ -835,8 +1109,10 @@ impl Render for WorkView {
         let groups = self.groups(&item, cx);
         let (from, to) = self.groups_in_view(window);
         let lens: Vec<usize> = groups.iter().map(|g| g.rows.len()).collect();
-        let shown = rows_in_view(&lens, theme.spacing.lg.as_f32(), from, to);
+        let cols = Grid::fit(cb.width, px(GROUP_MIN), px(GROUP_GAP)).cols;
+        let shown = rows_in_view(&lens, cols, GROUP_GAP, from, to);
         self.drawn.clone_from(&shown);
+        self.drawn_cols = cols;
         if cfg!(test) {
             self.drawn_spans.push((from, to));
         }
@@ -845,64 +1121,31 @@ impl Render for WorkView {
             self.layout_stale = false;
             window.request_animation_frame();
         }
-        let content = div()
-            .id("work-page")
-            .debug_selector(|| "work-page".into())
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(self.scroll.handle())
-            .flex()
-            .flex_col()
-            .pb(px(60.0))
-            .child(
-                div()
-                    .relative()
-                    .h(theme.layout.banner)
-                    .flex_none()
-                    .overflow_hidden()
-                    .child(banner_art)
-                    .child(div().absolute().inset_0().bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(gpui::rgba(0x1113_1633), 0.0),
-                        linear_color_stop(c.background, 1.0),
-                    )))
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(18.0))
-                            .left(side)
-                            .child(self.back_button(cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .px(side)
-                    .flex()
-                    .gap(px(30.0))
-                    .mt(px(-150.0))
-                    .child(
-                        div()
-                            .w(theme.layout.detail_cover)
-                            .h(theme.layout.detail_cover * 1.5)
-                            .flex_none()
-                            .rounded(theme.radii.md)
-                            .overflow_hidden()
-                            .shadow_lg()
-                            .child(cover_art),
-                    )
-                    .child(self.info(&item, cx)),
-            )
-            .children(Self::chapters_section(
-                &item,
-                &groups,
-                &shown,
-                opener.as_ref(),
-                cx,
-            ));
+        let back = self.back_button(cx);
+        let info = self.info(&item, header, cx);
+        let [heading, body] =
+            self.chapters_section(&item, cb.width, &groups, &shown, opener.as_ref(), cx);
+        let page = page
+            .child(page_row(cb, work_header::banner_band(banner_art, back, cx)))
+            .child(page_row(cb, work_header::top(header, cover_art, info, cx)))
+            .child(page_row(cb, heading))
+            // The gap goes on the row, so the row starts where the groups do.
+            .child(page_row(cb, body).mt(px(14.0)));
         div()
             .size_full()
-            .child(smooth_scroll(&self.scroll, content))
+            .child(smooth_scroll(&self.scroll, page))
             .into_any_element()
+    }
+}
+
+impl Render for WorkView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Laid out in the width the screen really has: the window less the
+        // sidebar and any docked reader.
+        let view = cx.entity();
+        layout::measured(move |size, window, cx| {
+            view.update(cx, |this, cx| this.page(size.width, window, cx))
+        })
     }
 }
 
@@ -956,9 +1199,9 @@ mod tests {
             row(4, Some(2), 4, None),
             row(5, None, 5, None),
         ];
-        let groups = cx.update(|cx| chapter_groups(&rows, 2, cx));
+        let groups = cx.update(|cx| chapter_groups(&rows, 2, true, cx));
         let titles: Vec<_> = groups.iter().map(|g| g.title.to_string()).collect();
-        assert_eq!(titles, ["Volume 1", "Volume 2", "Chapters"]);
+        assert_eq!(titles, ["Volume 1", "Volume 2", "Without a volume"]);
         let states: Vec<_> = groups
             .iter()
             .flat_map(|g| g.rows.iter().map(|r| r.state))
@@ -975,6 +1218,49 @@ mod tests {
         let groups = cx.update(|cx| episode_groups(4, 2, cx));
         let states: Vec<_> = groups[0].rows.iter().map(|r| r.state).collect();
         assert_eq!(states, [Done, Done, Current, Unread]);
+    }
+
+    #[gpui::test]
+    fn episodes_come_twelve_to_a_card_titled_by_their_run(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let groups = cx.update(|cx| episode_groups(26, 0, cx));
+        let titles: Vec<_> = groups.iter().map(|g| g.title.to_string()).collect();
+        assert_eq!(
+            titles,
+            ["Episodes 1–12", "Episodes 13–24", "Episodes 25–26"]
+        );
+        assert!(groups.iter().all(|g| g.rows.len() <= CHUNK));
+    }
+
+    #[gpui::test]
+    fn all_chapters_puts_them_in_runs_and_volumes_alone_keep_volumes(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let rows: Vec<_> = (1..=14)
+            .map(|n| row(i64::from(n), Some(1 + (n - 1) / 7), n, None))
+            .collect();
+        let by_volume = cx.update(|cx| chapter_groups(&rows, 0, true, cx));
+        let titles: Vec<_> = by_volume.iter().map(|g| g.title.to_string()).collect();
+        assert_eq!(titles, ["Volume 1", "Volume 2"]);
+        let all = cx.update(|cx| chapter_groups(&rows, 0, false, cx));
+        let titles: Vec<_> = all.iter().map(|g| g.title.to_string()).collect();
+        assert_eq!(titles, ["Chapters 1–12", "Chapters 13–14"]);
+        // Without any volume, runs either way.
+        let loose: Vec<_> = (1..=3).map(|n| row(i64::from(n), None, n, None)).collect();
+        let groups = cx.update(|cx| chapter_groups(&loose, 0, true, cx));
+        assert_eq!(groups[0].title, "Chapters 1–3");
+        assert!(!has_volumes(&loose) && has_volumes(&rows));
+    }
+
+    #[test]
+    fn a_grid_row_is_as_tall_as_its_tallest_card() {
+        // Two to a row: 3 and 10 rows, then a card of 5 under them.
+        let lens = [3, 10, 5];
+        let second_row = 11.0 * ROW_H + 16.0;
+        let all = rows_in_view(&lens, 2, 16.0, 0.0, 1.0e6);
+        assert_eq!(all, [0..3, 0..10, 0..5]);
+        // Just the top of the second grid row.
+        let top = rows_in_view(&lens, 2, 16.0, second_row, second_row + 2.0 * ROW_H);
+        assert_eq!(top, [3..3, 10..10, 0..1]);
     }
 
     #[gpui::test]
@@ -1019,17 +1305,17 @@ mod tests {
         // Two groups of 100 rows, 16 px apart: the second group's heading
         // starts at 101 rows plus the gap.
         let lens = [100, 100];
-        assert_eq!(rows_in_view(&lens, 16.0, 0.0, 440.0), [0..9, 0..0]);
-        assert_eq!(rows_in_view(&lens, 16.0, 440.0, 880.0), [9..19, 0..0]);
+        assert_eq!(rows_in_view(&lens, 1, 16.0, 0.0, 440.0), [0..9, 0..0]);
+        assert_eq!(rows_in_view(&lens, 1, 16.0, 440.0, 880.0), [9..19, 0..0]);
         let second = 101.0 * ROW_H + 16.0 + ROW_H;
         assert_eq!(
-            rows_in_view(&lens, 16.0, second - 10.0, second + 100.0),
+            rows_in_view(&lens, 1, 16.0, second - 10.0, second + 100.0),
             [100..100, 0..3]
         );
         // Far above or below the column: nothing.
-        assert_eq!(rows_in_view(&lens, 16.0, -900.0, -100.0), [0..0, 0..0]);
+        assert_eq!(rows_in_view(&lens, 1, 16.0, -900.0, -100.0), [0..0, 0..0]);
         assert_eq!(
-            rows_in_view(&lens, 16.0, 1.0e6, 2.0e6),
+            rows_in_view(&lens, 1, 16.0, 1.0e6, 2.0e6),
             [100..100, 100..100]
         );
     }
@@ -1087,25 +1373,27 @@ mod tests {
     fn a_long_episode_list_draws_only_what_is_near_the_viewport(cx: &mut TestAppContext) {
         let (view, _, cx) = long_page(cx, 500);
         let drawn = view.read_with(cx, |v, _| v.drawn.clone());
-        assert_eq!(drawn.len(), 1);
-        assert_eq!(drawn[0].start, 0);
-        assert!(
-            !drawn[0].is_empty() && drawn[0].len() < 100,
-            "drew {:?} of 500",
-            drawn[0]
-        );
+        assert_eq!(drawn.len(), 500usize.div_ceil(CHUNK));
+        assert_eq!(drawn[0], 0..CHUNK);
+        let count: usize = drawn.iter().map(ExactSizeIterator::len).sum();
+        assert!(count > 0 && count < 200, "drew {count} of 500: {drawn:?}");
         // The page is as tall as with every row drawn.
         let scroll = view.read_with(cx, |v, _| v.scroll.clone());
         let max = scroll.handle().max_offset().y;
         let tall = max + scroll.handle().bounds().size.height;
-        assert!(tall > px(501.0 * ROW_H), "{tall:?}");
+        let cols = view.read_with(cx, |v, _| v.drawn_cols);
+        let grid_rows = 500usize.div_ceil(CHUNK).div_ceil(cols);
+        #[expect(clippy::cast_precision_loss, reason = "small counts")]
+        let grid = (grid_rows * (CHUNK + 1)) as f32 * ROW_H;
+        assert!(tall > px(grid), "{tall:?}");
         // At the bottom, the last rows are drawn.
         scroll.handle().set_offset(gpui::point(px(0.0), -max));
         view.update(cx, |_, cx| cx.notify());
         draw(cx);
         let drawn = view.read_with(cx, |v, _| v.drawn.clone());
-        assert_eq!(drawn[0].end, 500, "{drawn:?}");
-        assert!(drawn[0].start > 400, "{drawn:?}");
+        let last = drawn.last().expect("groups");
+        assert_eq!(last.end, 500 % CHUNK, "{drawn:?}");
+        assert!(drawn[0].is_empty(), "the top is not drawn: {drawn:?}");
     }
 
     /// The span down the groups that the frame just drawn should cover:
@@ -1179,11 +1467,17 @@ mod tests {
                 )
             })
         };
-        assert_eq!(title(&view, cx), ("Episodes".into(), "Episode 1".into()));
+        assert_eq!(
+            title(&view, cx),
+            ("Episodes 1–3".into(), "Episode 1".into())
+        );
         cx.update(|_, cx| cx.set_global(crate::i18n::I18n::new("es")));
         view.update(cx, |_, cx| cx.notify());
         draw(cx);
-        assert_eq!(title(&view, cx), ("Episodios".into(), "Episodio 1".into()));
+        assert_eq!(
+            title(&view, cx),
+            ("Episodios 1–3".into(), "Episodio 1".into())
+        );
     }
 
     #[gpui::test]
@@ -1214,5 +1508,176 @@ mod tests {
             assert_eq!(groups[0].rows[6].state, RowState::Done);
             assert_eq!(groups[0].rows[7].state, RowState::Current);
         });
+    }
+
+    /// A listed anime of `episodes` episodes open beside a sidebar, in a
+    /// window `w` × `h`. Returns the screen's left and right edges.
+    fn framed(
+        cx: &mut TestAppContext,
+        w: f32,
+        h: f32,
+        episodes: u32,
+    ) -> (
+        Entity<WorkView>,
+        gpui::Pixels,
+        gpui::Pixels,
+        &mut gpui::VisualTestContext,
+    ) {
+        framed_beside(cx, w, h, episodes, px(0.0))
+    }
+
+    /// [`framed`] with a panel `dock` wide on the right, as the docked
+    /// reader.
+    fn framed_beside(
+        cx: &mut TestAppContext,
+        w: f32,
+        h: f32,
+        episodes: u32,
+        dock: gpui::Pixels,
+    ) -> (
+        Entity<WorkView>,
+        gpui::Pixels,
+        gpui::Pixels,
+        &mut gpui::VisualTestContext,
+    ) {
+        use std::sync::Arc;
+
+        use gpui::AppContext as _;
+        use tracker::{ListStatus, MediaKind as RKind, fake, sync::WorkKey as RemoteKey};
+
+        use crate::{
+            services::{model::RemoteSnapshot, worker::Event},
+            ui::layout::testing::Beside,
+        };
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let mut entry = fake::entry(
+            RKind::Anime,
+            4,
+            "A title long enough to wrap over two lines of the header",
+            ListStatus::Planning,
+            0,
+        );
+        entry.media.episodes = Some(episodes);
+        let remote = RemoteSnapshot {
+            entries: vec![entry],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let view = cx.new(|cx| WorkView::new(services, images, cx));
+        let theme = Theme::shelf_dark("sans-serif".into());
+        let left = crate::ui::sidebar::width_at(px(w), &theme);
+        let screen = view.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Beside {
+            left,
+            right: dock,
+            screen: screen.into(),
+        });
+        cx.simulate_resize(gpui::size(px(w), px(h)));
+        let key = WorkKey::Remote(RemoteKey {
+            kind: RKind::Anime,
+            id: tracker::RemoteId(4),
+        });
+        view.update(cx, |v, cx| v.open(key, "Library · Planning".into(), cx));
+        draw(cx);
+        draw(cx);
+        (view, left, px(w) - dock, cx)
+    }
+
+    fn bounds(cx: &mut gpui::VisualTestContext, selector: &'static str) -> gpui::Bounds<Pixels> {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+    }
+
+    #[gpui::test]
+    fn on_a_wide_window_the_page_is_centred_in_the_content_box(cx: &mut TestAppContext) {
+        let (_, left, right, cx) = framed(cx, 2560.0, 1440.0, 24);
+        let banner = bounds(cx, "work-banner");
+        // The box: 1500 wide, the same margin each side of it.
+        assert!(
+            (banner.size.width - px(1500.0)).abs() < px(1.0),
+            "{banner:?}"
+        );
+        let margins = (banner.left() - left, right - banner.right());
+        assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
+        for selector in [
+            "work-top",
+            "work-groups",
+            "work-info",
+            "work-group-0",
+            "work-group-1",
+        ] {
+            let b = bounds(cx, selector);
+            assert!(
+                b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
+                "{selector}: {b:?} outside {banner:?}"
+            );
+        }
+        // The cards keep the prototype's width instead of filling the box.
+        let card = bounds(cx, "work-group-0");
+        assert!(card.size.width < px(400.0), "{card:?}");
+        let info = bounds(cx, "work-info");
+        assert!(
+            info.size.width <= px(work_header::INFO_MAX) + px(0.5),
+            "{info:?}"
+        );
+        // The status is the coloured badge, and there is one heading.
+        assert!(cx.debug_bounds("work-status").is_some());
+    }
+
+    #[gpui::test]
+    fn at_the_minimum_window_nothing_runs_past_the_screen(cx: &mut TestAppContext) {
+        let (_, left, right, cx) = framed(cx, 880.0, 600.0, 24);
+        let banner = bounds(cx, "work-banner");
+        assert!(
+            banner.left() >= left && banner.right() <= right,
+            "{banner:?}"
+        );
+        for selector in [
+            "work-top",
+            "work-cover",
+            "work-info",
+            "work-title",
+            "work-stats",
+            "work-groups",
+            "work-group-0",
+            "work-back",
+        ] {
+            let b = bounds(cx, selector);
+            assert!(
+                b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
+                "{selector}: {b:?} outside {banner:?}"
+            );
+        }
+        // The cover shrinks, and the details stay beside it.
+        let cover = bounds(cx, "work-cover");
+        assert_eq!(cover.size.width, px(work_header::NARROW_COVER));
+        let info = bounds(cx, "work-info");
+        assert!(info.left() > cover.right(), "{info:?} {cover:?}");
+    }
+
+    #[gpui::test]
+    fn beside_the_dock_at_the_minimum_window_the_page_still_fits(cx: &mut TestAppContext) {
+        let (_, dock) = crate::ui::layout::testing::docked(880.0);
+        let (_, left, right, cx) = framed_beside(cx, 880.0, 600.0, 24, dock);
+        let banner = bounds(cx, "work-banner");
+        assert!(
+            banner.left() >= left && banner.right() <= right,
+            "{banner:?}"
+        );
+        for selector in [
+            "work-top",
+            "work-info",
+            "work-title",
+            "work-group-0",
+            "work-back",
+        ] {
+            let b = bounds(cx, selector);
+            assert!(
+                b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
+                "{selector}: {b:?} outside {banner:?}"
+            );
+        }
     }
 }

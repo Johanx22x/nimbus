@@ -887,3 +887,69 @@ fn opening_a_chapter_the_last_account_finished_reads_nothing_for_the_next(cx: &m
         0
     );
 }
+
+#[gpui::test]
+fn the_mini_card_never_covers_the_sidebar(cx: &mut TestAppContext) {
+    use crate::reader_view::Corner;
+    let mut app = app(cx);
+    app.continue_reading();
+    app.present(Presentation::Mini);
+    let view = app.view().unwrap();
+    view.update(app.cx, |v, cx| v.set_corner(Corner::BottomLeft, cx));
+    app.draw();
+    app.draw();
+    let card = app.cx.debug_bounds("mini-card").expect("the card");
+    let chip = app
+        .cx
+        .debug_bounds("activity-chip")
+        .or_else(|| app.cx.debug_bounds("activity-mark"))
+        .expect("the activity indicator");
+    let sidebar = app.cx.update(|window, cx| {
+        crate::ui::sidebar::sidebar_width(window, crate::theme::Theme::get(cx))
+    });
+    assert!(card.left() >= sidebar, "{card:?} over the sidebar");
+    assert!(card.left() > chip.right(), "{card:?} covers {chip:?}");
+}
+
+#[gpui::test]
+fn a_local_works_page_shows_a_skeleton_until_its_chapters_are_read(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    let key = WorkKey::Local(app.work);
+    app.root
+        .update(app.cx, |r, cx| r.navigate(Route::Work(key), cx));
+    // One frame, before the background read of the chapters has run.
+    app.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let page = app
+        .root
+        .read_with(app.cx, |r, cx| r.work_view().read(cx).is_loading());
+    assert!(page, "the page did not say it is reading");
+    assert!(app.cx.debug_bounds("work-skeleton").is_some());
+    app.draw();
+    let work = app.root.read_with(app.cx, |r, _| r.work_view().clone());
+    assert!(!work.read_with(app.cx, |w, _| w.is_loading()));
+    assert!(!work.read_with(app.cx, |w, _| w.chapters().is_empty()));
+    assert!(app.cx.debug_bounds("work-skeleton").is_none());
+}
+
+#[gpui::test]
+fn the_mini_card_is_never_placed_before_its_area_is_measured(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    // A new reader, its area beside the sidebar not measured yet.
+    app.present(Presentation::Mini);
+    let view = app.view().unwrap();
+    let frames = view.read_with(app.cx, |v, _| v.cards_drawn().to_vec());
+    assert!(!frames.is_empty(), "the card was never drawn");
+    assert!(
+        frames.iter().all(|measured| *measured),
+        "a frame placed the card from the window, not its area: {frames:?}"
+    );
+    let width = app.cx.update(|window, _| window.viewport_size().width);
+    let card = app
+        .cx
+        .debug_bounds("mini-card")
+        .expect("drawn once measured");
+    assert!(card.right() <= width, "{card:?}");
+}

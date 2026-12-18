@@ -73,6 +73,22 @@ pub struct Colors {
     pub download: Rgba,
     /// Behind a dialog.
     pub backdrop: Rgba,
+    /// Glass over a banner: the back button's fill (the prototype's
+    /// `.backb`, a little denser as GPUI has no backdrop blur).
+    pub glass: Rgba,
+    /// [`Colors::glass`] under the pointer.
+    pub glass_hover: Rgba,
+    /// The outline of a glass button.
+    pub glass_border: Rgba,
+    /// [`Colors::glass_border`] under the pointer.
+    pub glass_border_hover: Rgba,
+    /// The top of the shade over a work page's banner; it fades down to
+    /// the background.
+    pub banner_shade: Rgba,
+    /// The ring of a chapter or episode not started yet.
+    pub unread_ring: Rgba,
+    /// Behind the reader's pages, in every presentation (`.layer`).
+    pub reader: Rgba,
     /// The anime kind badge: text and fill.
     pub anime: (Rgba, Rgba),
     /// The manga kind badge: text and fill.
@@ -238,6 +254,8 @@ pub struct Shadows {
     pub dialog: Vec<BoxShadow>,
     /// The cover on a work page and the mini player.
     pub hero: Vec<BoxShadow>,
+    /// A glass control over artwork: the back button.
+    pub control: Vec<BoxShadow>,
 }
 
 /// Durations of the motion in the prototype. GPUI has no transitions;
@@ -391,6 +409,13 @@ impl Theme {
                 offline_fill: rgb(0x001d_1912),
                 download: rgb(0x009c_c9f5),
                 backdrop: rgba(0x0000_008c),
+                glass: rgba(0x1011_14b8),
+                glass_hover: rgba(0x1011_14d1),
+                glass_border: rgba(0xffff_ff24),
+                glass_border_hover: rgba(0xffff_ff3d),
+                banner_shade: rgba(0x1113_1633),
+                reader: rgb(0x000b_0c0e),
+                unread_ring: rgb(0x0055_5c63),
                 anime: (rgb(0x009c_c9f5), rgb(0x0015_263a)),
                 manga: (rgb(0x00f6_c27a), rgb(0x002e_2615)),
                 status: StatusColors {
@@ -451,6 +476,7 @@ impl Theme {
                 popover: vec![layer(2.0, 6.0, 0.35), layer(16.0, 40.0, 0.6)],
                 dialog: vec![layer(4.0, 12.0, 0.35), layer(30.0, 80.0, 0.6)],
                 hero: vec![layer(4.0, 10.0, 0.35), layer(20.0, 50.0, 0.55)],
+                control: vec![layer(4.0, 16.0, 0.28)],
             },
             motion: Motion {
                 fast: Duration::from_millis(180),

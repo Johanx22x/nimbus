@@ -670,7 +670,7 @@ impl Render for AppRoot {
         let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
         // Docked, a column after the screen; full or mini, over everything
         // but dialogs and the palette.
-        let reader = self.reading.update(cx, Reading::layer);
+        let reader = self.reading.update(cx, |r, cx| r.layer(window, cx));
         let screen = self.screen(cx);
         div()
             .id("root")
