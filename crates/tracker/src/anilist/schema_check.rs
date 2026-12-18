@@ -1131,6 +1131,47 @@ mod live {
 
     #[test]
     #[ignore = "live API; set TRACKER_LIVE_TESTS=1"]
+    fn live_discover_filters_decode() {
+        use crate::{AdultContent, BrowseQuery, DiscoverFilters, DiscoverList, PageRequest};
+        if !enabled() {
+            return;
+        }
+        let client = Client::new(ClientIds::default());
+        let genres = client.genres().expect("genres");
+        let tags = client.tags().expect("tags");
+        assert!(tags.iter().any(|t| !t.adult), "no tag allowed to everyone");
+        // Several genres, a tag, a status, a search and a sort of its own.
+        let tag = tags.iter().find(|t| !t.adult).map(|t| t.name.clone());
+        let narrowed = BrowseQuery {
+            kind: MediaKind::Anime,
+            list: DiscoverList::Browse,
+            filters: DiscoverFilters {
+                sort: Some(crate::DiscoverSort::Newest),
+                status: Some(crate::ReleaseStatus::Finished),
+                genres: genres
+                    .iter()
+                    .filter(|g| !g.adult_only)
+                    .take(1)
+                    .map(|g| g.name.clone())
+                    .collect(),
+                tags: tag.into_iter().collect(),
+                ..DiscoverFilters::default()
+            },
+            adult: AdultContent::Exclude,
+            page: PageRequest::first(5),
+        };
+        client.browse(None, &narrowed).expect("a narrowed list");
+        let mut searched = narrowed.clone();
+        searched.filters = DiscoverFilters {
+            sort: Some(crate::DiscoverSort::Relevance),
+            search: Some("a".into()),
+            ..DiscoverFilters::default()
+        };
+        client.browse(None, &searched).expect("a searched list");
+    }
+
+    #[test]
+    #[ignore = "live API; set TRACKER_LIVE_TESTS=1"]
     fn live_public_reads_decode() {
         if !enabled() {
             return;

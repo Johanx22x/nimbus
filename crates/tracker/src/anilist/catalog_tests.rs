@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use super::{catalog::*, *};
 use crate::{
-    AdultContent, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters, DiscoverList, ImageUrl,
-    MediaFormat, PageRequest, ReleaseStatus, Rgb, SearchQuery, Season, SeasonYear, TimeRange,
+    AdultContent, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters, DiscoverList,
+    DiscoverSort, ImageUrl, MediaFormat, PageRequest, ReleaseStatus, Rgb, SearchQuery, Season,
+    SeasonYear, TimeRange,
     http::tests::{FakeClock, test_settings},
     test_server::{Canned, FakeServer},
 };
@@ -438,26 +439,118 @@ fn each_discover_list_sends_its_order() {
 fn discover_filters_are_sent() {
     let f = DiscoverFilters {
         format: Some(MediaFormat::OneShot),
-        genre: Some("Slice of Life".into()),
+        genres: vec!["Slice of Life".into(), "Drama".into()],
+        tags: vec!["Time Skip".into()],
         year: Some(2031),
-        season: None,
+        ..DiscoverFilters::default()
     };
     assert_eq!(
         browse_vars(&browse(MediaKind::Manga, DiscoverList::AllTimeTop, f)),
         json!({ "sort": ["SCORE_DESC", "POPULARITY_DESC", "ID"], "format": "ONE_SHOT",
-                "genre": "Slice of Life", "startAfter": 20_309_999, "startBefore": 20_319_999 })
+                "genres": ["Slice of Life", "Drama"], "tags": ["Time Skip"],
+                "startAfter": 20_309_999, "startBefore": 20_319_999 })
     );
     // A season and its year replace the start-date bounds.
     let f = DiscoverFilters {
         format: Some(MediaFormat::Movie),
         year: Some(2031),
         season: Some(Season::Fall),
-        genre: None,
+        ..DiscoverFilters::default()
     };
     assert_eq!(
         browse_vars(&browse(MediaKind::Anime, DiscoverList::Trending, f)),
         json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"], "format": "MOVIE",
                 "season": "FALL", "seasonYear": 2031 })
+    );
+}
+
+#[test]
+fn the_browse_list_takes_its_sort_status_and_search_from_the_filters() {
+    let anime = MediaKind::Anime;
+    let with = |sort, search: Option<&str>, status| DiscoverFilters {
+        sort,
+        search: search.map(str::to_owned),
+        status,
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(anime, DiscoverList::Browse, with(None, None, None))),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"] }),
+        "trending by default"
+    );
+    for (sort, sent) in [
+        (
+            DiscoverSort::Trending,
+            json!(["TRENDING_DESC", "POPULARITY_DESC", "ID"]),
+        ),
+        (DiscoverSort::Popularity, json!(["POPULARITY_DESC", "ID"])),
+        (
+            DiscoverSort::Score,
+            json!(["SCORE_DESC", "POPULARITY_DESC", "ID"]),
+        ),
+        (DiscoverSort::Newest, json!(["START_DATE_DESC", "ID"])),
+        (DiscoverSort::Title, json!(["TITLE_ROMAJI", "ID"])),
+    ] {
+        assert_eq!(
+            browse_vars(&browse(
+                anime,
+                DiscoverList::Browse,
+                with(Some(sort), None, None)
+            )),
+            json!({ "sort": sent }),
+            "{sort:?}"
+        );
+    }
+    assert_eq!(
+        browse_vars(&browse(
+            anime,
+            DiscoverList::Browse,
+            with(
+                Some(DiscoverSort::Relevance),
+                Some("  kite  "),
+                Some(ReleaseStatus::Releasing)
+            )
+        )),
+        json!({ "sort": ["SEARCH_MATCH", "ID"], "search": "kite", "status": "RELEASING" })
+    );
+    // A list's own order gives way to the one asked for.
+    assert_eq!(
+        browse_vars(&browse(
+            MediaKind::Manga,
+            DiscoverList::Upcoming,
+            with(Some(DiscoverSort::Title), None, None)
+        )),
+        json!({ "sort": ["TITLE_ROMAJI", "ID"], "status": "NOT_YET_RELEASED" })
+    );
+}
+
+#[test]
+fn tags_are_read_once_each_and_unknown_flags_count_as_adult() {
+    let body = json!({ "data": { "MediaTagCollection": [
+        { "name": "Time Skip", "category": "Setting-Time", "isAdult": false },
+        { "name": "Time Skip", "category": "Other", "isAdult": false },
+        { "name": "Fictional Adult Tag", "category": "Sexual Content", "isAdult": true },
+        { "name": "No Flag", "category": null, "isAdult": null },
+        { "name": "Bad\u{7}Name", "category": "Theme", "isAdult": false },
+        { "name": null, "category": "Theme", "isAdult": false },
+        null
+    ] } })
+    .to_string();
+    let (c, server) = client(vec![Canned::json(200, &body)]);
+    let tags = c.tags().unwrap();
+    assert_eq!(sent(&server, 0)["query"], queries::TAGS);
+    assert_eq!(server.requests()[0].header("authorization"), None);
+    let got: Vec<_> = tags
+        .iter()
+        .map(|t| (t.name.as_str(), t.category.as_deref(), t.adult))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Time Skip", Some("Setting-Time"), false),
+            ("Fictional Adult Tag", Some("Sexual Content"), true),
+            ("No Flag", None, true),
+        ]
     );
 }
 
@@ -515,7 +608,7 @@ fn filters_that_do_not_fit_are_refused_before_sending() {
             MediaKind::Anime,
             DiscoverList::Trending,
             DiscoverFilters {
-                genre: Some(" ".into()),
+                genres: vec![" ".into()],
                 ..DiscoverFilters::default()
             },
             "bad genre name",
@@ -524,7 +617,7 @@ fn filters_that_do_not_fit_are_refused_before_sending() {
             MediaKind::Anime,
             DiscoverList::Trending,
             DiscoverFilters {
-                genre: Some("a\nb".into()),
+                genres: vec!["a\nb".into()],
                 ..DiscoverFilters::default()
             },
             "bad genre name",
@@ -533,7 +626,7 @@ fn filters_that_do_not_fit_are_refused_before_sending() {
             MediaKind::Anime,
             DiscoverList::Trending,
             DiscoverFilters {
-                genre: Some("g".repeat(MAX_GENRE_LEN + 1)),
+                genres: vec!["g".repeat(MAX_GENRE_LEN + 1)],
                 ..DiscoverFilters::default()
             },
             "bad genre name",
@@ -554,6 +647,94 @@ fn filters_that_do_not_fit_are_refused_before_sending() {
         Err(Error::Invalid("page size out of range"))
     );
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn bad_names_searches_and_sorts_are_refused_before_sending() {
+    let (c, server) = client(vec![]);
+    let cases = [
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                tags: vec!["a\tb".into()],
+                ..DiscoverFilters::default()
+            },
+            "bad tag name",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                tags: (0..=MAX_FILTER_NAMES).map(|n| format!("Tag {n}")).collect(),
+                ..DiscoverFilters::default()
+            },
+            "too many genres or tags",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                genres: vec!["hentai".into()],
+                ..DiscoverFilters::default()
+            },
+            "an adult-only genre while adult works are out",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                sort: Some(DiscoverSort::Relevance),
+                ..DiscoverFilters::default()
+            },
+            "sorting by relevance needs a search",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                search: Some("   ".into()),
+                ..DiscoverFilters::default()
+            },
+            "empty search",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                search: Some("s".repeat(MAX_SEARCH_LEN + 1)),
+                ..DiscoverFilters::default()
+            },
+            "search text too long",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Upcoming,
+            DiscoverFilters {
+                status: Some(ReleaseStatus::Finished),
+                ..DiscoverFilters::default()
+            },
+            "the upcoming list sets its own status",
+        ),
+    ];
+    for (kind, list, filters, why) in cases {
+        let q = browse(kind, list, filters);
+        assert_eq!(c.browse(None, &q), Err(Error::Invalid(why)), "{q:?}");
+    }
+    // The account allows adult works: an adult-only genre may go.
+    let mut q = browse(
+        MediaKind::Anime,
+        DiscoverList::Browse,
+        DiscoverFilters {
+            genres: vec!["Hentai".into()],
+            ..DiscoverFilters::default()
+        },
+    );
+    q.adult = AdultContent::Include;
+    assert!(server.requests().is_empty());
+    let (c, server) = client(vec![Canned::json(200, &page_json("media", &[], false))]);
+    c.browse(None, &q).unwrap();
+    assert_eq!(sent(&server, 0)["variables"]["genres"], json!(["Hentai"]));
 }
 
 #[test]

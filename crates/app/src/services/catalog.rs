@@ -26,7 +26,7 @@ use std::{
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
     DiscoverFilters, DiscoverList, Error, Genre, MediaCard, MediaDetails, MediaKind, PageRequest,
-    ResultPage, SearchQuery, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
+    ResultPage, SearchQuery, Tag, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -295,6 +295,17 @@ impl Catalog {
     /// The tracker's.
     pub fn genres(&self) -> Result<Vec<Genre>, Error> {
         let result = self.tracker.genres();
+        self.connectivity.report(Reach::of(&result));
+        result
+    }
+
+    /// The tags a Discover list can be narrowed by, adult ones marked.
+    ///
+    /// # Errors
+    ///
+    /// The tracker's.
+    pub fn tags(&self) -> Result<Vec<Tag>, Error> {
+        let result = self.tracker.tags();
         self.connectivity.report(Reach::of(&result));
         result
     }

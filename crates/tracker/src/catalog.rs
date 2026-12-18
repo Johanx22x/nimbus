@@ -275,15 +275,46 @@ pub enum DiscoverList {
     Upcoming,
     /// Best scored of all time.
     AllTimeTop,
+    /// Every work the filters let through, in [`DiscoverFilters::sort`]
+    /// order: trending first when it is unset.
+    Browse,
 }
 
-/// Narrows a Discover list. Fields left `None` do not filter.
+/// The order of a Discover list, set apart from the list itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DiscoverSort {
+    /// Most active now.
+    #[default]
+    Trending,
+    /// Most users have it in their lists.
+    Popularity,
+    /// Best scored.
+    Score,
+    /// Started most recently.
+    Newest,
+    /// By title, A to Z.
+    Title,
+    /// Best match for [`DiscoverFilters::search`] first; needs a search.
+    Relevance,
+}
+
+/// Narrows a Discover list. Fields left `None` or empty do not filter.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct DiscoverFilters {
+    /// The order; `None` keeps the list's own.
+    pub sort: Option<DiscoverSort>,
+    /// Only works whose titles match this text, trimmed and not empty.
+    pub search: Option<String>,
     /// Only this format; it must belong to the query's kind.
     pub format: Option<MediaFormat>,
-    /// Only works with this genre, one of [`crate::Tracker::genres`].
-    pub genre: Option<String>,
+    /// Only works where they are in their release.
+    pub status: Option<ReleaseStatus>,
+    /// Only works with these genres, each one of [`crate::Tracker::genres`],
+    /// matched as the tracker matches a list of genres.
+    pub genres: Vec<String>,
+    /// Only works with these tags, each one of [`crate::Tracker::tags`],
+    /// matched as the tracker matches a list of tags.
+    pub tags: Vec<String>,
     /// Only works that started this year, or with [`Self::season`], whose
     /// season is in this year.
     pub year: Option<u16>,
@@ -309,11 +340,24 @@ pub struct BrowseQuery {
 /// A genre a Discover list can be narrowed by.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Genre {
-    /// Its name, as [`DiscoverFilters::genre`] takes it.
+    /// Its name, as [`DiscoverFilters::genres`] takes it.
     pub name: String,
     /// Every work in it is adult: a filter for it shows nothing while
     /// adult works are excluded.
     pub adult_only: bool,
+}
+
+/// A tag a Discover list can be narrowed by: finer than a genre, as
+/// "Time Skip" or "Female Protagonist".
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Tag {
+    /// Its name, as [`DiscoverFilters::tags`] takes it.
+    pub name: String,
+    /// The group the tracker files it under, if any.
+    pub category: Option<String>,
+    /// The tag marks adult works: it is never offered, nor sent, while
+    /// adult works are excluded.
+    pub adult: bool,
 }
 
 /// A span of time: from `start` included to `end` excluded, in seconds

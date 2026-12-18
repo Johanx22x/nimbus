@@ -135,12 +135,12 @@ pub const MEDIA_DETAILS: &str = concat!(
 /// date bounds are exclusive, like the airing time bounds (measured).
 pub const MEDIA_PAGE: &str = concat!(
     "query MediaPage($page: Int!, $perPage: Int!, $type: MediaType!, $search: String, ",
-    "$sort: [MediaSort], $format: MediaFormat, $status: MediaStatus, $genre: String, ",
-    "$season: MediaSeason, $seasonYear: Int, $startAfter: FuzzyDateInt, ",
+    "$sort: [MediaSort], $format: MediaFormat, $status: MediaStatus, $genres: [String], ",
+    "$tags: [String], $season: MediaSeason, $seasonYear: Int, $startAfter: FuzzyDateInt, ",
     "$startBefore: FuzzyDateInt, $isAdult: Boolean) { ",
     "Page(page: $page, perPage: $perPage) { pageInfo { hasNextPage } ",
     "media(type: $type, search: $search, sort: $sort, format: $format, status: $status, ",
-    "genre: $genre, season: $season, seasonYear: $seasonYear, ",
+    "genre_in: $genres, tag_in: $tags, season: $season, seasonYear: $seasonYear, ",
     "startDate_greater: $startAfter, startDate_lesser: $startBefore, isAdult: $isAdult) { ",
     card_fields!(),
     " } } }"
@@ -161,6 +161,9 @@ pub const AIRING: &str = concat!(
 
 /// Every genre name the tracker filters by.
 pub const GENRES: &str = "query Genres { GenreCollection }";
+
+/// Every tag the tracker filters by, with its group and adult flag.
+pub const TAGS: &str = "query Tags { MediaTagCollection { name category isAdult } }";
 
 // The mutations below are never run against the live API in tests: the
 // schema check validates them by introspection only.
@@ -195,7 +198,7 @@ pub const DELETE_ENTRY: &str =
     "mutation DeleteEntry($id: Int!) { DeleteMediaListEntry(id: $id) { deleted } }";
 
 /// Every operation, with its name, for the schema check.
-pub const ALL: [(&str, &str); 14] = [
+pub const ALL: [(&str, &str); 15] = [
     ("VIEWER", VIEWER),
     ("LIST", LIST),
     ("MEDIA", MEDIA),
@@ -206,6 +209,7 @@ pub const ALL: [(&str, &str); 14] = [
     ("MEDIA_PAGE", MEDIA_PAGE),
     ("AIRING", AIRING),
     ("GENRES", GENRES),
+    ("TAGS", TAGS),
     ("SAVE_ENTRY", SAVE_ENTRY),
     ("SET_LIST_OPTIONS", SET_LIST_OPTIONS),
     ("DELETE_CUSTOM_LIST", DELETE_CUSTOM_LIST),

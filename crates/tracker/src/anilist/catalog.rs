@@ -11,9 +11,9 @@ use serde_json::{Map, Value, json};
 use super::{Client, MAX_SEARCH_LEN, WireEntry, WireFuzzyDate, WireMedia, kind_name, queries};
 use crate::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
-    DiscoverList, Error, Genre, ImageUrl, Media, MediaCard, MediaDetails, MediaFormat, MediaKind,
-    NextAiring, PageRequest, ReleaseStatus, RemoteId, ResultPage, Rgb, SearchQuery, Season,
-    TimeRange,
+    DiscoverList, DiscoverSort, Error, Genre, ImageUrl, Media, MediaCard, MediaDetails,
+    MediaFormat, MediaKind, NextAiring, PageRequest, ReleaseStatus, RemoteId, ResultPage, Rgb,
+    SearchQuery, Season, Tag, TimeRange,
     error::clean,
     text::{MAX_GENRE_CHARS, MAX_LABELS, label, plain_text},
 };
@@ -36,6 +36,12 @@ pub const MAX_GENRE_LEN: usize = 64;
 
 /// Most genres kept from the tracker's list (it had 19 when measured).
 pub const MAX_GENRES: usize = 100;
+
+/// Most tags kept from the tracker's list.
+pub const MAX_TAGS: usize = 2_000;
+
+/// Most genres, and most tags, one Discover read narrows by.
+pub const MAX_FILTER_NAMES: usize = 20;
 
 /// The tracker's genres whose works are all adult (measured 2026-12-18:
 /// the tracker files its adult works under this genre alone).
@@ -78,15 +84,54 @@ const SORT_SEARCH: &[&str] = &["SEARCH_MATCH", "ID"];
 const SORT_TRENDING: &[&str] = &["TRENDING_DESC", "POPULARITY_DESC", "ID"];
 const SORT_POPULAR: &[&str] = &["POPULARITY_DESC", "ID"];
 const SORT_TOP: &[&str] = &["SCORE_DESC", "POPULARITY_DESC", "ID"];
+const SORT_NEWEST: &[&str] = &["START_DATE_DESC", "ID"];
+const SORT_TITLE: &[&str] = &["TITLE_ROMAJI", "ID"];
 const SORT_AIRING: &[&str] = &["TIME", "ID"];
 
 /// Every `MediaSort` value sent, for the schema check.
 #[cfg(test)]
-pub(crate) const MEDIA_SORTS_USED: [&[&str]; 4] =
-    [SORT_SEARCH, SORT_TRENDING, SORT_POPULAR, SORT_TOP];
+pub(crate) const MEDIA_SORTS_USED: [&[&str]; 6] = [
+    SORT_SEARCH,
+    SORT_TRENDING,
+    SORT_POPULAR,
+    SORT_TOP,
+    SORT_NEWEST,
+    SORT_TITLE,
+];
 /// Every `AiringSort` value sent, for the schema check.
 #[cfg(test)]
 pub(crate) const AIRING_SORTS_USED: &[&str] = SORT_AIRING;
+
+/// The `MediaSort` values of `sort`.
+fn sort_of(sort: DiscoverSort) -> &'static [&'static str] {
+    match sort {
+        DiscoverSort::Trending => SORT_TRENDING,
+        DiscoverSort::Popularity => SORT_POPULAR,
+        DiscoverSort::Score => SORT_TOP,
+        DiscoverSort::Newest => SORT_NEWEST,
+        DiscoverSort::Title => SORT_TITLE,
+        DiscoverSort::Relevance => SORT_SEARCH,
+    }
+}
+
+/// A genre or tag name as sent: one the tracker could have listed.
+fn filter_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.chars().count() <= MAX_GENRE_LEN
+        && !name.chars().any(char::is_control)
+}
+
+/// The search text as sent: trimmed, not empty, not too long.
+fn search_text(text: &str) -> Result<&str, Error> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Error::Invalid("empty search"));
+    }
+    if text.chars().count() > MAX_SEARCH_LEN {
+        return Err(Error::Invalid("search text too long"));
+    }
+    Ok(text)
+}
 
 fn name_of<T: PartialEq + Copy>(table: &[(&'static str, T)], v: T) -> &'static str {
     table.iter().find(|(_, t)| *t == v).map_or("", |(n, _)| n)
@@ -353,13 +398,7 @@ impl Client {
         q: &SearchQuery,
     ) -> Result<ResultPage<MediaCard>, Error> {
         check_page(q.page)?;
-        let text = q.text.trim();
-        if text.is_empty() {
-            return Err(Error::Invalid("empty search"));
-        }
-        if text.chars().count() > MAX_SEARCH_LEN {
-            return Err(Error::Invalid("search text too long"));
-        }
+        let text = search_text(&q.text)?;
         let mut vars = page_vars(q.page, q.kind);
         vars.insert("search".into(), json!(text));
         sort_var(&mut vars, SORT_SEARCH);
@@ -375,20 +414,38 @@ impl Client {
         let mut vars = page_vars(q.page, q.kind);
         let f = &q.filters;
         let mut season = f.season.map(|s| (s, f.year));
-        match q.list {
-            DiscoverList::Trending => sort_var(&mut vars, SORT_TRENDING),
+        let mut status = f.status;
+        let list_sort = match q.list {
+            DiscoverList::Trending | DiscoverList::Browse => DiscoverSort::Trending,
             DiscoverList::PopularInSeason(sy) => {
                 if f.season.is_some() || f.year.is_some() {
                     return Err(Error::Invalid("the seasonal list sets its own season"));
                 }
                 season = Some((sy.season, Some(sy.year)));
-                sort_var(&mut vars, SORT_POPULAR);
+                DiscoverSort::Popularity
             }
             DiscoverList::Upcoming => {
-                vars.insert("status".into(), json!("NOT_YET_RELEASED"));
-                sort_var(&mut vars, SORT_POPULAR);
+                if status.is_some_and(|s| s != ReleaseStatus::NotYetReleased) {
+                    return Err(Error::Invalid("the upcoming list sets its own status"));
+                }
+                status = Some(ReleaseStatus::NotYetReleased);
+                DiscoverSort::Popularity
             }
-            DiscoverList::AllTimeTop => sort_var(&mut vars, SORT_TOP),
+            DiscoverList::AllTimeTop => DiscoverSort::Score,
+        };
+        let sort = f.sort.unwrap_or(list_sort);
+        match &f.search {
+            Some(text) => {
+                vars.insert("search".into(), json!(search_text(text)?));
+            }
+            None if sort == DiscoverSort::Relevance => {
+                return Err(Error::Invalid("sorting by relevance needs a search"));
+            }
+            None => {}
+        }
+        sort_var(&mut vars, sort_of(sort));
+        if let Some(status) = status {
+            vars.insert("status".into(), json!(name_of(&RELEASE_STATUSES, status)));
         }
         if let Some(format) = f.format {
             if format.kind() != q.kind {
@@ -396,14 +453,31 @@ impl Client {
             }
             vars.insert("format".into(), json!(name_of(&FORMATS, format)));
         }
-        if let Some(genre) = &f.genre {
-            if genre.trim().is_empty()
-                || genre.chars().count() > MAX_GENRE_LEN
-                || genre.chars().any(char::is_control)
-            {
-                return Err(Error::Invalid("bad genre name"));
+        for (names, var, bad) in [
+            (&f.genres, "genres", "bad genre name"),
+            (&f.tags, "tags", "bad tag name"),
+        ] {
+            if names.is_empty() {
+                continue;
             }
-            vars.insert("genre".into(), json!(genre));
+            if names.len() > MAX_FILTER_NAMES {
+                return Err(Error::Invalid("too many genres or tags"));
+            }
+            if !names.iter().all(|n| filter_name(n)) {
+                return Err(Error::Invalid(bad));
+            }
+            vars.insert(var.into(), json!(names));
+        }
+        // Adult works are out: a genre that holds nothing else is never
+        // asked for, whatever the caller sent.
+        if q.adult == AdultContent::Exclude
+            && f.genres
+                .iter()
+                .any(|g| ADULT_ONLY_GENRES.iter().any(|a| a.eq_ignore_ascii_case(g)))
+        {
+            return Err(Error::Invalid(
+                "an adult-only genre while adult works are out",
+            ));
         }
         if let Some(y) = f.year.or(season.and_then(|(_, y)| y))
             && !(1..=9999).contains(&y)
@@ -485,6 +559,52 @@ impl Client {
                     .any(|a| a.eq_ignore_ascii_case(&name)),
                 name,
             })
+            .collect())
+    }
+
+    pub(super) fn read_tags(&self) -> Result<Vec<Tag>, Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireTag {
+            name: Option<String>,
+            category: Option<String>,
+            is_adult: Option<bool>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            #[serde(rename = "MediaTagCollection")]
+            tags: Option<Vec<Option<WireTag>>>,
+        }
+        let d: Data = self.run(queries::TAGS, &json!({}), None)?;
+        let mut seen = std::collections::HashSet::new();
+        Ok(d.tags
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                // As with genres: a name that could not be sent back as
+                // it came is left out, not changed.
+                let name = t.name?;
+                if name.chars().any(char::is_control) {
+                    return None;
+                }
+                let name = label(&name, MAX_GENRE_CHARS + 1);
+                if name.is_empty() || name.chars().count() > MAX_GENRE_LEN {
+                    return None;
+                }
+                let category = t
+                    .category
+                    .map(|c| label(&c, MAX_GENRE_CHARS))
+                    .filter(|c| !c.is_empty());
+                Some(Tag {
+                    name,
+                    category,
+                    // Unknown is adult: it stays out while adult works do.
+                    adult: t.is_adult != Some(false),
+                })
+            })
+            .filter(|t| seen.insert(t.name.clone()))
+            .take(MAX_TAGS)
             .collect())
     }
 

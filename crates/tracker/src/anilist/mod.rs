@@ -706,6 +706,10 @@ impl Tracker for Client {
         self.read_genres()
     }
 
+    fn tags(&self) -> Result<Vec<crate::Tag>, Error> {
+        self.read_tags()
+    }
+
     fn airing(
         &self,
         token: Option<&AccessToken>,
