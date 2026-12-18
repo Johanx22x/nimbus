@@ -62,7 +62,7 @@ pub fn button(
     } else {
         (theme.colors.surface, theme.colors.text)
     };
-    let hover = theme.colors.surface_hover;
+    let hover = theme.colors.surface_raised;
     div()
         .id(id.into())
         .px(theme.spacing.md)

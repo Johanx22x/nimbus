@@ -681,7 +681,7 @@ impl AppRoot {
             .justify_between()
             .px(theme.spacing.lg)
             .py(theme.spacing.sm)
-            .bg(theme.colors.surface_hover)
+            .bg(theme.colors.surface_raised)
             .text_color(theme.colors.text)
             .child(cx.t_args("notice-link-rejected", &args))
             .child(button(
@@ -816,7 +816,8 @@ impl Render for AppRoot {
             .bg(theme.colors.background)
             .text_color(theme.colors.text)
             .font_family(theme.font_family.clone())
-            .text_size(theme.text.body)
+            .text_size(theme.text.base)
+            .line_height(gpui::relative(theme.line.base))
             .child(self.sidebar(cx))
             .child(
                 div()

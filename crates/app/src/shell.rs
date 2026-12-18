@@ -26,7 +26,7 @@ use crate::{
         session::LazyKeyring,
     },
     settings::{Settings, SettingsStore, WindowGeometry},
-    theme::{FONT_PREFERENCE, Theme, pick_font},
+    theme::Theme,
     ui::{palette::TogglePalette, reading::CloseReading, root::AppRoot},
 };
 
@@ -141,9 +141,13 @@ pub fn run() -> ExitCode {
         cx.set_global(InstanceGuard(primary, writer));
         cx.set_global(Prefs::new(store));
         prefs::apply(cx);
-        let font = pick_font(FONT_PREFERENCE, &cx.text_system().all_font_names());
-        tracing::info!("UI font: {font}");
-        cx.set_global(Theme::shelf_dark(font));
+        let theme = Theme::for_installed(&cx.text_system().all_font_names());
+        tracing::info!(
+            "UI font: {}, titles: {}",
+            theme.font_family,
+            theme.display_family
+        );
+        cx.set_global(theme);
         cx.bind_keys(key_bindings());
         cx.on_action(|_: &Quit, cx| quit(cx));
 

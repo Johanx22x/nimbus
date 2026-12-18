@@ -659,7 +659,7 @@ impl Reading {
                 .justify_between()
                 .px(theme.spacing.lg)
                 .py(theme.spacing.sm)
-                .bg(theme.colors.surface_hover)
+                .bg(theme.colors.surface_raised)
                 .text_color(theme.colors.text)
                 .child(cx.t("reader-open-failed"))
                 .child(

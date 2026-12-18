@@ -719,7 +719,7 @@ impl HomeView {
                             .p(theme.spacing.sm)
                             .rounded(theme.radii.sm)
                             .bg(c.surface_raised)
-                            .hover(move |s| s.bg(c.surface_hover))
+                            .hover(move |s| s.bg(c.surface_raised))
                             .cursor_pointer()
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
                             .child(
