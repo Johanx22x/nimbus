@@ -408,3 +408,361 @@ fn the_lists_strings_are_in_every_language(cx: &mut TestAppContext) {
     }
     assert_ne!(en[3], es[3], "translated, not copied");
 }
+
+#[gpui::test]
+fn the_first_frame_of_the_tab_already_shows_the_next_episode(cx: &mut TestAppContext) {
+    use crate::{
+        services::catalog::inline_runner,
+        ui::work_details::{
+            Tab,
+            tests::{NOW, fake, key, page as work_page, rig_with},
+        },
+    };
+    let fake = fake();
+    let mut p = work_page(tracker::MediaKind::Anime);
+    p.episodes = (1..=1131)
+        .map(|n| tracker::EpisodeInfo {
+            number: n,
+            title: None,
+            airing_at: Some(NOW - 86_400 * u64::from(1231 - n)),
+        })
+        .collect();
+    fake.put_page(1, p);
+    fake.edit_work(1, |d| {
+        d.card.media.episodes = None;
+        d.card.next_airing = None;
+        if let Some(e) = d.list_entry.as_mut() {
+            e.progress.count = 1080;
+        }
+    });
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        1600.0,
+        900.0,
+        key(tracker::MediaKind::Anime, 1),
+    );
+    rig.view
+        .update(rig.cx, |v, cx| v.pick_tab(Tab::Episodes, cx));
+    rig.draw();
+    let frames = rig.view.read_with(rig.cx, |v, _| v.nav().frames());
+    let &(top, from, to) = frames.first().expect("the list was drawn");
+    // Episode 1081 is the 1081st row: drawn, and inside the viewport, in
+    // that very frame.
+    assert!((from..to).contains(&1080), "drew {from}..{to}");
+    let view = page(&mut rig);
+    let y = px(top + 1080.0 * ROW_H);
+    assert!(
+        y >= view.top() && y + px(ROW_H) <= view.bottom(),
+        "{y:?} in {view:?}"
+    );
+    assert!(frames.len() <= 2, "settled at once: {frames:?}");
+}
+
+/// A row numbered `n`, shown as `shown`.
+fn numbered(n: Option<u32>, shown: &str) -> Item {
+    Item::Row(Row {
+        number: n,
+        shown: shown.to_owned().into(),
+        title: SharedString::default(),
+        date: None,
+        state: State::Open,
+        note: None,
+        chapter: None,
+    })
+}
+
+fn hovered_row(rig: &mut Rig<'_>) -> Option<u32> {
+    let items = rig.view.read_with(rig.cx, |v, _| v.nav().items());
+    let f = rig
+        .view
+        .read_with(rig.cx, |v, _| v.nav().bar().borrow().hovered())?;
+    row_at(&items, f).and_then(|r| r.number)
+}
+
+/// The episode under the viewport's middle.
+fn centred_row(rig: &mut Rig<'_>) -> Option<u32> {
+    let view = page(rig);
+    row_under(rig, view.top() + view.size.height / 2.0)
+}
+
+#[gpui::test]
+fn a_drag_begun_with_the_lists_top_on_screen_stays_under_the_pointer(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 565, 1131, (1600.0, 900.0));
+    set_offset(&mut rig, 0.0);
+    let g = geometry(&mut rig);
+    let view = page(&mut rig);
+    assert!(
+        g.track.top() > view.top() + px(100.0),
+        "the list's top is on screen: {g:?}"
+    );
+    let x = g.track.center().x;
+    let y = g.track.top() + g.track.size.height * 0.3;
+    rig.cx
+        .simulate_mouse_down(point(x, y), MouseButton::Left, Modifiers::none());
+    rig.draw();
+    let pressed = hovered_row(&mut rig).expect("named");
+    assert_eq!(
+        centred_row(&mut rig),
+        Some(pressed),
+        "brought to the middle"
+    );
+    // The page scrolled, so the track is not where it was: the drag still
+    // goes by the track it began on.
+    assert_ne!(geometry(&mut rig).track, g.track);
+    let grab = rig
+        .view
+        .read_with(rig.cx, |v, _| v.nav().bar().borrow().grab())
+        .expect("held");
+    assert_eq!(grab.geometry.track, g.track);
+    // Not moving does not move it.
+    for _ in 0..2 {
+        rig.cx
+            .simulate_mouse_move(point(x, y), MouseButton::Left, Modifiers::none());
+        rig.draw();
+        assert_eq!(hovered_row(&mut rig), Some(pressed));
+        assert_eq!(centred_row(&mut rig), Some(pressed));
+    }
+    // Moving by 20 px moves by 20 px of the track it began on.
+    let to = y + px(20.0);
+    rig.cx
+        .simulate_mouse_move(point(x, to), MouseButton::Left, Modifiers::none());
+    rig.draw();
+    let items = rig.view.read_with(rig.cx, |v, _| v.nav().items());
+    let want = row_at(&items, g.fraction(to)).and_then(|r| r.number);
+    assert!(want > Some(pressed));
+    assert_eq!(hovered_row(&mut rig), want, "the bubble names it");
+    assert_eq!(centred_row(&mut rig), want, "and the list shows it");
+    rig.cx
+        .simulate_mouse_up(point(x, to), MouseButton::Left, Modifiers::none());
+    rig.draw();
+    assert!(
+        rig.view
+            .read_with(rig.cx, |v, _| v.nav().bar().borrow().grab())
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn a_move_without_the_button_ends_a_drag(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 565, 1131, (1600.0, 900.0));
+    let g = geometry(&mut rig);
+    let at = g.track.center();
+    rig.cx
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    rig.draw();
+    assert!(
+        rig.view
+            .read_with(rig.cx, |v, _| v.nav().bar().borrow().dragging())
+    );
+    // The button came up outside the window.
+    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    rig.draw();
+    assert!(
+        !rig.view
+            .read_with(rig.cx, |v, _| v.nav().bar().borrow().dragging())
+    );
+}
+
+#[gpui::test]
+fn scrolling_the_page_does_not_build_the_rows_again(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 565, 1131, (1600.0, 900.0));
+    let builds = rig.view.read_with(rig.cx, |v, _| v.nav().builds());
+    let items = rig.view.read_with(rig.cx, |v, _| v.nav().items());
+    let before = rig.view.read_with(rig.cx, |v, _| v.nav().drawn());
+    set_offset(&mut rig, -3000.0);
+    set_offset(&mut rig, -9000.0);
+    assert_ne!(rig.view.read_with(rig.cx, |v, _| v.nav().drawn()), before);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.nav().builds()), builds);
+    let now = rig.view.read_with(rig.cx, |v, _| v.nav().items());
+    assert!(Rc::ptr_eq(&items, &now), "the same rows");
+    // A change of language does build them again.
+    rig.cx
+        .update(|_, cx| cx.set_global(crate::i18n::I18n::new("es")));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.nav().builds()),
+        builds + 1
+    );
+}
+
+#[gpui::test]
+fn a_change_of_rows_puts_out_the_lit_one(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 1123, 1131, (1600.0, 900.0));
+    jump(&mut rig, "500");
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.nav().flash()),
+        Some(499)
+    );
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.nav().flash()),
+        Some(499),
+        "kept while the same"
+    );
+    rig.cx
+        .update(|_, cx| cx.set_global(crate::i18n::I18n::new("es")));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.nav().flash()), None);
+}
+
+#[gpui::test]
+fn the_pointer_leaving_the_window_lets_go_of_the_track(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 565, 1131, (1600.0, 900.0));
+    let at = geometry(&mut rig).track.center();
+    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    rig.draw();
+    assert!(rig.has("scrollbar-bubble"));
+    rig.cx.simulate_event(gpui::MouseExitEvent {
+        position: at,
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    });
+    rig.draw();
+    assert!(!rig.has("scrollbar-bubble"));
+    assert_eq!(
+        rig.view
+            .read_with(rig.cx, |v, _| v.nav().bar().borrow().hovered()),
+        None
+    );
+}
+
+#[gpui::test]
+fn a_scroll_that_moves_the_track_from_under_a_still_pointer_lets_go(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 565, 1131, (1600.0, 900.0));
+    set_offset(&mut rig, 0.0);
+    let list_top = geometry(&mut rig).track.top();
+    let view = page(&mut rig);
+    // Scrolled so the list fills the viewport, the pointer near its top.
+    set_offset(&mut rig, -(list_top - view.top()).as_f32() - 400.0);
+    let g = geometry(&mut rig);
+    let at = point(g.track.center().x, view.top() + px(30.0));
+    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    rig.draw();
+    assert!(rig.has("scrollbar-bubble"));
+    // Back up, the list's top is far below the pointer, which stayed.
+    set_offset(&mut rig, 0.0);
+    assert!(!rig.has("scrollbar-bubble"));
+    assert_eq!(
+        rig.view
+            .read_with(rig.cx, |v, _| v.nav().bar().borrow().hovered()),
+        None
+    );
+    assert_eq!(
+        geometry(&mut rig).track.size.width,
+        px(scrollbar::IDLE_TRACK)
+    );
+}
+
+#[gpui::test]
+fn a_list_that_comes_to_fit_forgets_its_scrollbar(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 10, 30, (880.0, 600.0));
+    assert_eq!(drawn(&mut rig).0, Some(Tier::Bar));
+    let at = geometry(&mut rig).track.center();
+    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    rig.draw();
+    assert!(
+        rig.view
+            .read_with(rig.cx, |v, _| v.nav().bar().borrow().hovered())
+            .is_some()
+    );
+    rig.cx.simulate_resize(gpui::size(px(2560.0), px(1440.0)));
+    rig.draw();
+    rig.draw();
+    assert_eq!(drawn(&mut rig), (Some(Tier::Plain), [false; 4]));
+    let bar = rig.view.read_with(rig.cx, |v, _| {
+        let b = v.nav().bar().borrow();
+        (b.hovered(), b.drawn(), b.dragging())
+    });
+    assert_eq!(bar, (None, None, false));
+}
+
+#[gpui::test]
+fn home_shows_the_lists_column_heads(cx: &mut TestAppContext) {
+    let mut rig = runner_at(cx, 565, 1131, (1600.0, 900.0));
+    let focus = rig.view.read_with(rig.cx, |v, _| v.nav().focus().clone());
+    rig.cx.update(|window, cx| window.focus(&focus, cx));
+    rig.cx.simulate_keystrokes("home");
+    rig.draw();
+    rig.draw();
+    let view = page(&mut rig);
+    let first = row_bounds(&mut rig, 1).expect("episode 1");
+    assert!(
+        (first.top() - view.top() - px(HEAD_H)).abs() <= px(1.0),
+        "{first:?}"
+    );
+    let list = rig.bounds("work-list").expect("the list");
+    assert!(
+        (list.top() - view.top()).abs() <= px(1.0),
+        "the heads at the top: {list:?}"
+    );
+}
+
+#[test]
+fn the_bubble_names_the_row_beside_a_heading() {
+    let items = vec![
+        Item::Heading("Volume 1".into()),
+        numbered(Some(1), "1"),
+        Item::Heading("Volume 2".into()),
+        numbered(Some(2), "2"),
+        Item::Heading("Without a volume".into()),
+    ];
+    // On a heading: the row after it.
+    assert_eq!(row_at(&items, 0.0).and_then(|r| r.number), Some(1));
+    assert_eq!(row_at(&items, 0.45).and_then(|r| r.number), Some(2));
+    // On the last heading, nothing after it: the row before.
+    assert_eq!(row_at(&items, 0.99).and_then(|r| r.number), Some(2));
+    assert!(row_at(&[], 0.5).is_none());
+}
+
+#[test]
+fn a_jump_lands_on_the_row_there_is() {
+    let items = vec![
+        numbered(Some(1), "1"),
+        numbered(Some(2), "2"),
+        numbered(None, "2.5"),
+        numbered(Some(4), "4"),
+        numbered(Some(5), "5"),
+    ];
+    let to = |t: &str| jump_target(&items, t).map(|(ix, s)| (ix, s.to_string()));
+    // 3 is missing: the next one, and the field says so.
+    assert_eq!(to("3"), Some((3, "4".into())));
+    // The recap between 2 and 4 is reached by what it shows.
+    assert_eq!(to("2.5"), Some((2, "2.5".into())));
+    assert_eq!(to(" 5 "), Some((4, "5".into())));
+    assert_eq!(to("99"), Some((4, "5".into())));
+    assert_eq!(to("0"), Some((0, "1".into())));
+    assert_eq!(to("7.5"), None);
+    assert_eq!(to(""), None);
+    assert_eq!(to("-1"), None);
+}
+
+#[test]
+fn runs_without_numbers_are_named_by_their_place() {
+    let mut items: Vec<Item> = (1..=100)
+        .map(|n| numbered(Some(n), &n.to_string()))
+        .collect();
+    items.extend((0..30).map(|_| numbered(None, "")));
+    let labels: Vec<String> = ranges(&items)
+        .into_iter()
+        .map(|(_, l)| l.to_string())
+        .collect();
+    assert_eq!(labels, ["1\u{2013}100", "101\u{2013}130"]);
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn the_reveal_never_scrolls_above_the_page() {
+    let view = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: gpui::size(px(800.0), px(900.0)),
+    };
+    // A row high on the page is left where it is.
+    assert_eq!(reveal_offset(view, 100.0), 0.0);
+    // One far down is brought to a third of the way down.
+    assert_eq!(reveal_offset(view, 5300.0), 300.0 - 5300.0);
+}

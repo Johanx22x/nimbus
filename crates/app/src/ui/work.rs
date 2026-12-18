@@ -284,7 +284,7 @@ impl WorkView {
         })
         .detach();
         let scroll = SmoothScrollHandle::new();
-        let tracked = Tracked::new(services.clone(), scroll.handle().clone(), cx);
+        let tracked = Tracked::new(services.clone(), scroll.clone(), cx);
         Self {
             services,
             images,

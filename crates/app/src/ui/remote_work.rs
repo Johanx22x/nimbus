@@ -146,7 +146,7 @@ impl RemoteWorkView {
         Self {
             images,
             back_label: SharedString::default(),
-            tracked: Tracked::new(services.clone(), scroll.handle().clone(), cx),
+            tracked: Tracked::new(services.clone(), scroll.clone(), cx),
             scroll,
             services,
         }

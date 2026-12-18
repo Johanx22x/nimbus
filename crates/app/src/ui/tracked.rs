@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{Context, Entity, EventEmitter, Pixels, ScrollHandle, Task, Window};
+use gpui::{Context, Entity, EventEmitter, Pixels, Task, Window};
 use tracker::{Error, MediaDetails, MediaKind as RemoteKind, sync::WorkKey as RemoteKey};
 
 use super::{
@@ -109,7 +109,7 @@ impl Tracked {
     #[must_use]
     pub fn new<V: TrackedHost>(
         services: Entity<Services>,
-        scroll: ScrollHandle,
+        scroll: crate::scroll::SmoothScrollHandle,
         cx: &mut Context<V>,
     ) -> Self {
         Self {

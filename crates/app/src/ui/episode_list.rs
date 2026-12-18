@@ -26,9 +26,10 @@ use std::{
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EntityId, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Pixels, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, div, point, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Bounds, Context, Element, ElementId, Entity, EntityId,
+    FocusHandle, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement,
+    KeyDownEvent, LayoutId, ParentElement, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Style, Styled, Window, div, point, prelude::FluentBuilder as _, px,
 };
 use tracker::MediaKind as RemoteKind;
 
@@ -42,6 +43,7 @@ use super::{
 };
 use crate::{
     i18n::Translate,
+    scroll::SmoothScrollHandle,
     theme::{Theme, with_alpha},
 };
 
@@ -231,19 +233,32 @@ pub fn ranges(items: &[Item]) -> Vec<(usize, SharedString)> {
         .collect()
 }
 
-/// The row a jump to `typed` lands on: the first numbered at or past
-/// it, the number clamped to the list's. `None` when `typed` is not a
-/// number or no row has one.
+/// The row a jump to `typed` lands on, and what its first column shows:
+/// the row showing just that ("12.5", a recap between two numbers), or
+/// else the first numbered at or past the number, clamped to the list's.
+/// `None` when `typed` is neither or no row has a number.
 #[must_use]
-pub fn jump_target(items: &[Item], typed: &str) -> Option<(usize, u32)> {
-    let wanted: u32 = typed.trim().parse().ok()?;
+pub fn jump_target(items: &[Item], typed: &str) -> Option<(usize, SharedString)> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return None;
+    }
+    if let Some(ix) = items
+        .iter()
+        .position(|i| i.row().is_some_and(|r| r.shown == typed))
+    {
+        return Some((ix, SharedString::from(typed.to_owned())));
+    }
+    let wanted: u32 = typed.parse().ok()?;
     let numbers = || items.iter().filter_map(|i| i.row()?.number);
     let (lo, hi) = (numbers().min()?, numbers().max()?);
     let n = wanted.clamp(lo, hi);
-    let ix = items
-        .iter()
-        .position(|i| i.row().and_then(|r| r.number).is_some_and(|m| m >= n))?;
-    Some((ix, n))
+    let (ix, row) = items.iter().enumerate().find_map(|(ix, i)| {
+        i.row()
+            .filter(|r| r.number.is_some_and(|m| m >= n))
+            .map(|r| (ix, r))
+    })?;
+    Some((ix, row.shown.clone()))
 }
 
 /// Where a jump puts its row.
@@ -259,6 +274,13 @@ pub enum Align {
 /// [`Tracked`](super::tracked::Tracked).
 pub struct EpisodeNav {
     scroll: ScrollHandle,
+    /// The same scroll, to set the offset before the rows are placed.
+    smooth: SmoothScrollHandle,
+    /// Where the rows were laid out this frame, for the reveal.
+    layout: Rc<Cell<Option<LayoutId>>>,
+    /// Every frame's painted rows top and rows drawn, for tests.
+    #[cfg(test)]
+    frames: FrameLog,
     field: Entity<TextField>,
     range: Entity<Select>,
     focus: FocusHandle,
@@ -270,6 +292,10 @@ pub struct EpisodeNav {
     items: RefCell<Rc<Vec<Item>>>,
     /// The row a jump went to, lit until the next one.
     flash: Cell<Option<usize>>,
+    /// The items built last, and a hash of what they were built from.
+    built: RefCell<Option<(u64, Rc<Vec<Item>>)>>,
+    /// How many times they were built, for tests.
+    builds: Cell<usize>,
     /// The menu's labels, as set last.
     labels: RefCell<Vec<SharedString>>,
     /// The rows drawn last, and the tier, for tests.
@@ -279,7 +305,7 @@ pub struct EpisodeNav {
 
 impl EpisodeNav {
     /// The tools of a list on a page scrolled by `scroll`, drawn by `V`.
-    pub fn new<V: TrackedHost>(scroll: ScrollHandle, cx: &mut Context<V>) -> Self {
+    pub fn new<V: TrackedHost>(smooth: SmoothScrollHandle, cx: &mut Context<V>) -> Self {
         let size = Theme::get(cx).text.body;
         let field = cx
             .new(|cx| TextField::new(SharedString::default(), JUMP_CHARS, cx).bare(px(38.0), size));
@@ -302,7 +328,11 @@ impl EpisodeNav {
         )
         .detach();
         Self {
-            scroll,
+            scroll: smooth.handle().clone(),
+            smooth,
+            layout: Rc::default(),
+            #[cfg(test)]
+            frames: Rc::default(),
             field,
             range,
             focus: cx.focus_handle().tab_stop(true),
@@ -310,6 +340,8 @@ impl EpisodeNav {
             at: Rc::default(),
             items: RefCell::default(),
             flash: Cell::new(None),
+            built: RefCell::default(),
+            builds: Cell::new(0),
             labels: RefCell::default(),
             drawn: Cell::new((0, 0)),
             tier: Cell::new(None),
@@ -354,6 +386,27 @@ impl EpisodeNav {
         self.flash.get()
     }
 
+    /// The items for what hashes to `key`: those built last when it is the
+    /// same, else `build`'s. Formatting every row's title and date is too
+    /// slow to do for each frame of a long list.
+    pub fn items_for(&self, key: u64, build: impl FnOnce() -> Vec<Item>) -> Rc<Vec<Item>> {
+        if let Some((built, items)) = &*self.built.borrow()
+            && *built == key
+        {
+            return Rc::clone(items);
+        }
+        let items = Rc::new(build());
+        self.builds.set(self.builds.get() + 1);
+        self.built.replace(Some((key, Rc::clone(&items))));
+        items
+    }
+
+    /// How many times [`Self::items_for`] built the items.
+    #[must_use]
+    pub fn builds(&self) -> usize {
+        self.builds.get()
+    }
+
     /// The items the last frame drew from.
     #[must_use]
     pub fn items(&self) -> Rc<Vec<Item>> {
@@ -364,6 +417,30 @@ impl EpisodeNav {
     #[must_use]
     pub fn drawn(&self) -> (usize, usize) {
         self.drawn.get()
+    }
+
+    /// Takes `items` to draw in a viewport `view_h` tall, and returns
+    /// their tier. New items put out the lit row and the pointer's place;
+    /// rows drawn without the scrollbar forget it.
+    fn take(&self, items: &Rc<Vec<Item>>, view_h: Pixels) -> Tier {
+        if !Rc::ptr_eq(&self.items.borrow(), items) {
+            self.flash.set(None);
+            self.bar.borrow_mut().reset();
+        }
+        *self.items.borrow_mut() = Rc::clone(items);
+        let rows = items.iter().filter(|i| i.row().is_some()).count();
+        let tier = tier(rows, items.len(), view_h.as_f32());
+        self.tier.set(Some(tier));
+        if tier == Tier::Plain {
+            self.bar.borrow_mut().clear();
+        }
+        tier
+    }
+
+    /// Every frame's painted top of the rows, and the rows it drew.
+    #[cfg(test)]
+    pub fn frames(&self) -> Vec<(f32, usize, usize)> {
+        self.frames.borrow().clone()
     }
 
     /// The tier the last frame drew, if it drew the list.
@@ -407,12 +484,11 @@ impl EpisodeNav {
     /// does nothing.
     pub fn jump(&self, typed: &str, cx: &mut App) {
         let items = self.items();
-        let Some((ix, n)) = jump_target(&items, typed) else {
+        let Some((ix, shown)) = jump_target(&items, typed) else {
             return;
         };
         self.go_to(ix, Align::Third, true);
-        let shown = n.to_string();
-        if typed.trim() != shown {
+        if typed.trim() != shown.as_ref() {
             self.field.update(cx, |f, cx| {
                 f.clear(cx);
                 f.insert(&shown, cx);
@@ -492,29 +568,10 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
     let items = Rc::clone(&l.items);
-    if *nav.items.borrow() != items {
-        nav.flash.set(None);
-        nav.bar.borrow_mut().reset();
-    }
-    *nav.items.borrow_mut() = Rc::clone(&items);
     let len = items.len();
-    let rows = items.iter().filter(|i| i.row().is_some()).count();
-    let tier = tier(rows, len, l.view_h.as_f32());
-    nav.tier.set(Some(tier));
+    let tier = nav.take(&items, l.view_h);
     let next = next_index(&items);
-    // The rows near the viewport: a viewport's worth each way, so a frame
-    // of eased scrolling never shows a gap.
-    let per_view = (l.view_h.as_f32() / ROW_H).ceil();
-    let (from, to) = match nav.rows_top() {
-        Some(top) => {
-            let view = nav.scroll.bounds();
-            let shown = top + nav.scroll.offset().y.as_f32();
-            let first = ((view.top().as_f32() - shown) / ROW_H).floor() - per_view;
-            let last = ((view.bottom().as_f32() - shown) / ROW_H).ceil() + per_view;
-            (clamp_ix(first, len), clamp_ix(last, len))
-        }
-        None => (0, clamp_ix(3.0 * per_view, len)),
-    };
+    let (from, to) = rows_near(nav, l, next, len);
     let (from, to) = (from, to.max(from));
     nav.drawn.set((from, to));
     let dated = items
@@ -534,7 +591,20 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         })
         .collect();
     let view = cx.entity_id();
-    let measure = measure(nav, l, next, view);
+    if let Some(ix) = next {
+        reveal(nav, l, px_of(ix), view);
+    }
+    let measure = Measure {
+        at: Rc::clone(&nav.at),
+        layout: Rc::clone(&nav.layout),
+        handle: nav.scroll.clone(),
+        reveal: Rc::clone(&l.reveal),
+        settling: l.settling,
+        view_h: l.view_h,
+        view,
+        #[cfg(test)]
+        log: (Rc::clone(&nav.frames), from, to),
+    };
     let mut body = div()
         .debug_selector(|| "work-list-rows".into())
         .relative()
@@ -588,6 +658,33 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
     Parts { tools, list }
 }
 
+/// The rows to draw of `len`: those near the viewport, a viewport's
+/// worth each way; on the frame that reveals `next`, those around it.
+fn rows_near(nav: &EpisodeNav, l: &List, next: Option<usize>, len: usize) -> (usize, usize) {
+    // A viewport's worth each way, so a frame of eased scrolling never
+    // shows a gap.
+    let per_view = (l.view_h.as_f32() / ROW_H).ceil();
+    // The frame that brings the next row into view sets the offset before
+    // the rows are placed (see `reveal`): it draws the rows around it.
+    let revealing = l.reveal.get() && !l.settling && nav.scroll.bounds().size.height > px(0.0);
+    let around = next.filter(|_| revealing);
+    match (around, nav.rows_top()) {
+        #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+        (Some(ix), _) => (
+            clamp_ix(ix as f32 - 2.0 * per_view, len),
+            clamp_ix(ix as f32 + 2.0 * per_view, len),
+        ),
+        (None, Some(top)) => {
+            let view = nav.scroll.bounds();
+            let shown = top + nav.scroll.offset().y.as_f32();
+            let first = ((view.top().as_f32() - shown) / ROW_H).floor() - per_view;
+            let last = ((view.bottom().as_f32() - shown) / ROW_H).ceil() + per_view;
+            (clamp_ix(first, len), clamp_ix(last, len))
+        }
+        (None, None) => (0, clamp_ix(3.0 * per_view, len)),
+    }
+}
+
 /// `at`, a row count worked out in floats, as an index within `len`.
 fn clamp_ix(at: f32, len: usize) -> usize {
     #[expect(
@@ -622,61 +719,132 @@ fn sync_range<V: 'static>(nav: &EpisodeNav, items: &[Item], from: usize, cx: &mu
     }
 }
 
-/// A measure under the rows: records where they were painted, and brings
-/// the next row into view once, a third of the way down. While the
-/// header still `settling`, it waits; scrolled meanwhile, it does not move
-/// the page at all.
-fn measure(nav: &EpisodeNav, l: &List, next: Option<usize>, view: EntityId) -> AnyElement {
-    let at = Rc::clone(&nav.at);
-    let handle = nav.scroll.clone();
-    let reveal = Rc::clone(&l.reveal);
-    let settling = l.settling;
-    let row_y = next.map(px_of);
-    gpui::canvas(
-        move |bounds, _, cx| {
-            let offset = handle.offset().y.as_f32();
-            let last = at.replace(Some((bounds.top().as_f32(), offset)));
-            if settling {
-                if last.is_some_and(|(_, o)| (o - offset).abs() > 0.5) {
-                    reveal.set(false);
-                }
-                return;
-            }
-            if let Some(y) = row_y {
-                reveal_row(&handle, &reveal, (bounds.top(), y), view, cx);
-            }
-        },
-        |_, (), _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_0()
-    .into_any_element()
+/// Each frame's painted top of the rows, and the rows it drew.
+#[cfg(test)]
+type FrameLog = Rc<RefCell<Vec<(f32, usize, usize)>>>;
+
+/// A point at the top of the rows: records where they were painted and,
+/// for the reveal, where they were laid out. While the header is still
+/// `settling` and the page is scrolled meanwhile, the reveal is dropped:
+/// the page is left where it was put.
+struct Measure {
+    at: Rc<Cell<Option<(f32, f32)>>>,
+    layout: Rc<Cell<Option<LayoutId>>>,
+    handle: ScrollHandle,
+    reveal: Rc<Cell<bool>>,
+    settling: bool,
+    /// The viewport height the frame was built for, and the view that
+    /// built it: drawn again when the page's viewport turns out another.
+    view_h: Pixels,
+    view: EntityId,
+    #[cfg(test)]
+    log: (FrameLog, usize, usize),
 }
 
-/// Scrolls `handle`, once `pending` asks for it, so that a row `row_y`
-/// below `top` (where the list was painted) sits a third of the way
-/// down the viewport. `view_id` is drawn again with the new offset.
-pub fn reveal_row(
-    handle: &ScrollHandle,
-    pending: &Cell<bool>,
-    (top, row_y): (Pixels, f32),
-    view_id: EntityId,
-    cx: &mut App,
-) {
-    let view = handle.bounds();
-    if !pending.get() || view.size.height <= px(0.0) {
+impl Element for Measure {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = px(0.0).into();
+        style.size.height = px(0.0).into();
+        style.flex_shrink = 0.0;
+        let id = window.request_layout(style, [], cx);
+        self.layout.set(Some(id));
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        (): &mut (),
+        _: &mut Window,
+        cx: &mut App,
+    ) {
+        // The tier and the rows drawn go by the viewport's height, known
+        // from the frame before: after a resize, build again for the new.
+        let h = self.handle.bounds().size.height;
+        if h > px(0.0) && (h - self.view_h).abs() > px(0.5) {
+            cx.notify(self.view);
+        }
+        let offset = self.handle.offset().y.as_f32();
+        let last = self.at.replace(Some((bounds.top().as_f32(), offset)));
+        #[cfg(test)]
+        self.log
+            .0
+            .borrow_mut()
+            .push((bounds.top().as_f32(), self.log.1, self.log.2));
+        if self.settling && last.is_some_and(|(_, o)| (o - offset).abs() > 0.5) {
+            self.reveal.set(false);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        (): &mut (),
+        (): &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+/// Brings the row `row_y` below the top of the rows into view, a third of
+/// the way down, once `l.reveal` asks for it and the header is settled.
+/// It runs before the page places its content, from where the rows were
+/// laid out, so the frame that opens the list already shows that row.
+fn reveal(nav: &EpisodeNav, l: &List, row_y: f32, view_id: EntityId) {
+    if !l.reveal.get() || l.settling {
         return;
     }
-    pending.set(false);
-    let offset = handle.offset();
-    let row = top.as_f32() + row_y;
+    let (layout, pending) = (Rc::clone(&nav.layout), Rc::clone(&l.reveal));
+    nav.smooth.before_prepaint(move |handle, window, cx| {
+        let view = handle.bounds();
+        let Some(id) = layout.take() else {
+            return;
+        };
+        if !pending.get() {
+            return;
+        }
+        if view.size.height <= px(0.0) {
+            // The page has not been drawn yet: once it has.
+            cx.notify(view_id);
+            return;
+        }
+        pending.set(false);
+        // Laid out, not yet scrolled: where the rows are at offset 0.
+        let top = window.layout_bounds(id).top().as_f32();
+        let offset = handle.offset();
+        let y = reveal_offset(view, top + row_y);
+        handle.set_offset(point(offset.x, px(y)));
+    });
+}
+
+/// The page offset that puts a row at `row` down the unscrolled page a
+/// third of the way down `view`; never above the page's top.
+fn reveal_offset(view: Bounds<Pixels>, row: f32) -> f32 {
     let want = view.top().as_f32() + view.size.height.as_f32() / 3.0;
-    let y = (offset.y.as_f32() - (row - want)).min(0.0);
-    handle.set_offset(point(offset.x, px(y)));
-    // A cached view draws its last frame again unless it is notified.
-    cx.notify(view_id);
+    (want - row).min(0.0)
 }
 
 /// The scrollbar: the list's progress filled in, a tick at the next row,

@@ -1728,7 +1728,7 @@ fn trailer<V: TrackedHost>(
 }
 
 /// Where an episode or chapter stands for the user.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowState {
     /// Watched or read.
     Done,
@@ -1741,7 +1741,7 @@ pub enum RowState {
 }
 
 /// One row of the Episodes (or Chapters) tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Row {
     /// Its number.
     pub number: u32,
@@ -1882,7 +1882,6 @@ fn episode_info(
     (airing, titles)
 }
 
-/// The Episodes (or Chapters) tab.
 /// The Episodes (or Chapters) tab, for a viewport `view_h` tall until
 /// the page's scroll knows its own.
 pub fn episodes_tab<V: TrackedHost>(
@@ -1936,7 +1935,16 @@ pub fn episodes_tab<V: TrackedHost>(
         .text_color(c.text_muted)
         .child(summary)
         .into_any_element();
-    let items = Rc::new(all.iter().map(|r| list_item(r, kind, cx)).collect());
+    let key = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::hash::DefaultHasher::new();
+        (&all, kind, cx.global::<crate::i18n::I18n>().language()).hash(&mut h);
+        h.finish()
+    };
+    let items = m
+        .tracked
+        .nav()
+        .items_for(key, || all.iter().map(|r| list_item(r, kind, cx)).collect());
     let view_h = match m.scroll.bounds().size.height {
         h if h > px(0.0) => h,
         _ => view_h,
