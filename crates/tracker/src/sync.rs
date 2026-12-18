@@ -107,8 +107,13 @@ pub struct Input<'a> {
 pub struct LocalSide {
     /// Local progress: the latest change's, never below the stored one.
     pub progress: Progress,
-    /// Local status with the time it was set, if any.
+    /// Local status with the time it was set, if any. An add's status is
+    /// never here: see [`LocalSide::add_status`].
     pub status: Option<(ListStatus, SystemTime)>,
+    /// The status of the latest add ([`OutboxChange::adds`]), with its
+    /// time. It is used only to create an entry the tracker does not
+    /// have: when the list or the fresh read holds one, it is ignored.
+    pub add_status: Option<(ListStatus, SystemTime)>,
 }
 
 /// A change to send to the tracker.
@@ -165,8 +170,11 @@ struct Pending {
     oldest: SystemTime,
     /// Progress of the latest change: the user's latest intent.
     progress: Progress,
-    /// Status of the latest change that set one, with its time.
+    /// Status of the latest change that set one, with its time; adds
+    /// left out.
     status: Option<(ListStatus, SystemTime)>,
+    /// Status of the latest add, with its time.
+    add_status: Option<(ListStatus, SystemTime)>,
     /// Every change is an add.
     adds: bool,
 }
@@ -183,6 +191,7 @@ fn merge_outbox(outbox: &[OutboxChange]) -> BTreeMap<WorkKey, Pending> {
             oldest: c.changed_at,
             progress: c.progress,
             status: None,
+            add_status: None,
             adds: true,
         });
         p.ids.push(c.outbox_id);
@@ -190,7 +199,11 @@ fn merge_outbox(outbox: &[OutboxChange]) -> BTreeMap<WorkKey, Pending> {
         // Later in the sorted order means later or equal in time.
         p.progress = c.progress;
         if let Some(s) = c.status {
-            p.status = Some((s, c.changed_at));
+            if c.adds {
+                p.add_status = Some((s, c.changed_at));
+            } else {
+                p.status = Some((s, c.changed_at));
+            }
         }
     }
     for p in out.values_mut() {
@@ -214,13 +227,19 @@ fn decide(key: WorkKey, local: LocalSide, r: Option<&ListEntry>) -> Option<Entry
             entry: None,
             kind: key.kind,
             media: key.id,
-            // A new entry needs a status; a work with progress is being
-            // watched or read.
-            status: Some(local.status.map_or(ListStatus::Current, |(s, _)| s)),
+            // A new entry needs a status: the one set, else the add's;
+            // a work with progress is being watched or read.
+            status: Some(
+                local
+                    .status
+                    .or(local.add_status)
+                    .map_or(ListStatus::Current, |(s, _)| s),
+            ),
             progress: Some(local.progress),
         });
     };
     let merged = local.progress.max(r.progress);
+    // An add's status never applies to an entry the tracker has.
     let status = match local.status {
         Some((s, at)) if r.updated_at.is_none_or(|ru| at > ru) => s,
         _ => r.status,
@@ -254,6 +273,7 @@ fn push_for(
     let local = LocalSide {
         progress: l.map_or(p.progress, |l| l.progress.max(p.progress)),
         status: local_status(Some(p), l),
+        add_status: p.add_status,
     };
     Some(Push {
         update: decide(key, local, r)?,
@@ -721,14 +741,68 @@ mod tests {
             assert_eq!(p.push.len(), 0, "{at}");
             assert_eq!(p.settled, vec![1]);
         }
-        // With a progress change for the same work it is a normal push.
+        // With a progress change for the same work it is a normal push,
+        // of the progress only: the add's status, newer than the site's,
+        // still never applies.
         let p = run(
             &[add(1, 10, Planning, 100), change(2, 10, 6, None, 110)],
             &[],
             &[remote(10, 4, Current, 50)],
         );
         assert_eq!(p.push.len(), 1);
-        assert!(!p.push[0].adds);
+        let push = &p.push[0];
+        assert!(!push.adds && !push.creates);
+        assert_eq!(push.outbox_ids, vec![1, 2]);
+        assert_eq!(
+            push.update,
+            EntryUpdate {
+                entry: Some(EntryId(1010)),
+                kind: MediaKind::Manga,
+                media: RemoteId(10),
+                status: None,
+                progress: Some(prog(6, 0)),
+            }
+        );
+        // Nothing to raise: settled without a write.
+        let p = run(
+            &[add(1, 10, Planning, 100), change(2, 10, 3, None, 110)],
+            &[],
+            &[remote(10, 4, Current, 50)],
+        );
+        assert_eq!(p.push.len(), 0);
+        assert_eq!(p.settled, vec![1, 2]);
+        assert_eq!(p.pull.len(), 1);
+        assert_eq!(p.pull[0].status, Some(Current), "the site's status is kept");
+    }
+
+    #[test]
+    fn an_add_merged_with_progress_keeps_the_status_the_fresh_read_finds() {
+        let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
+        // Planned as a create: the list did not show the work.
+        let p = run(
+            &[add(1, 10, Planning, 100), change(2, 10, 6, None, 110)],
+            &[],
+            &[],
+        );
+        assert!(p.push[0].creates && !p.push[0].adds);
+        assert_eq!(p.push[0].update.status, Some(Planning));
+        // Meanwhile it was set to Current on the site.
+        let t = Recorder {
+            existing: vec![remote(10, 4, Current, 50)],
+            ..Recorder::default()
+        };
+        push(&t, &token, UserId(1), &p.push);
+        let calls = t.calls.lock().unwrap();
+        assert_eq!(
+            calls[..],
+            [EntryUpdate {
+                entry: Some(EntryId(1010)),
+                kind: MediaKind::Manga,
+                media: RemoteId(10),
+                status: None,
+                progress: Some(prog(6, 0)),
+            }]
+        );
     }
 
     #[test]
