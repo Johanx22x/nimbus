@@ -1064,3 +1064,13 @@ fn ureq_a_stalled_body_times_out_then_the_stale_copy_is_served() {
     assert_eq!(heads.len(), 3);
     assert!(heads[2].contains("if-none-match: \"v1\""), "{}", heads[2]);
 }
+
+#[test]
+fn an_unbounded_total_timeout_does_not_panic() {
+    let rig = Rig::new([ok(png(100))]);
+    let f = rig.fetcher_with(Limits {
+        total_timeout: Duration::MAX,
+        ..Limits::new([HOST])
+    });
+    f.fetch(URL).unwrap();
+}

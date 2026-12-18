@@ -95,6 +95,12 @@ pub(crate) struct Cache {
     log: File,
     /// Lines in the log, header excluded.
     log_lines: usize,
+    /// An append failed and may have left part of a line: the next append
+    /// compacts first, so nothing is glued onto it.
+    torn: bool,
+    /// Test hook: the next append writes only this many bytes and fails.
+    #[cfg(test)]
+    tear_next: Option<usize>,
     /// Entries whose content hash was checked (or written) in this session.
     hashed: HashSet<Key>,
     /// Held for the cache's lifetime; the `flock` goes with it.
@@ -137,6 +143,9 @@ impl Cache {
         Ok(Self {
             dir: dir.to_owned(),
             log_lines: entries.len(),
+            torn: false,
+            #[cfg(test)]
+            tear_next: None,
             entries,
             log,
             hashed: HashSet::new(),
@@ -261,8 +270,15 @@ impl Cache {
 
     /// Adds one line to the log, compacting it when it has grown.
     fn append(&mut self, line: &str) -> io::Result<()> {
-        // One write on an O_APPEND file: a crash tears at most this line.
-        self.log.write_all(line.as_bytes())?;
+        // The in-memory state already holds the change, so a compaction
+        // also writes what the torn line was meant to say.
+        if self.torn {
+            self.compact()?;
+        }
+        if let Err(e) = self.write_line(line) {
+            self.torn = true;
+            return Err(e);
+        }
         self.log_lines += 1;
         if self.log_lines > 2 * self.entries.len() + COMPACT_SLACK {
             self.compact()?;
@@ -270,10 +286,22 @@ impl Cache {
         Ok(())
     }
 
+    /// One write on an `O_APPEND` file: a crash or a full disk tears at most
+    /// this line.
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(n) = self.tear_next.take() {
+            self.log.write_all(&line.as_bytes()[..n])?;
+            return Err(io::Error::other("append torn by a test"));
+        }
+        self.log.write_all(line.as_bytes())
+    }
+
     /// Rewrites the log with one line per live entry.
     fn compact(&mut self) -> io::Result<()> {
         self.log = write_log(&self.dir, &self.entries)?;
         self.log_lines = self.entries.len();
+        self.torn = false;
         Ok(())
     }
 
@@ -314,12 +342,28 @@ fn write_log(dir: &Path, entries: &HashMap<Key, Entry>) -> io::Result<File> {
     for k in keys {
         text.push_str(&put_line(k, &entries[k]));
     }
-    let path = dir.join(INDEX);
     let mut tmp = TempFile::new(dir)?;
     tmp.file.write_all(text.as_bytes())?;
     tmp.sync()?;
-    tmp.rename(&path)?;
-    OpenOptions::new().append(true).open(&path)
+    // Opened before the rename: if this fails, the old log is still in
+    // place and still the one appended to.
+    let log = open_append(&tmp.path)?;
+    tmp.rename(&dir.join(INDEX))?;
+    Ok(log)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: the next [`open_append`] on this thread fails.
+    static FAIL_OPEN_APPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn open_append(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    if FAIL_OPEN_APPEND.with(|f| f.replace(false)) {
+        return Err(io::Error::other("open failed for a test"));
+    }
+    OpenOptions::new().append(true).open(path)
 }
 
 fn put_line(k: &str, e: &Entry) -> String {
@@ -518,5 +562,66 @@ impl Sink {
 
     pub fn finish(self) -> (TempFile, String) {
         (self.tmp, hex(&self.hasher.finalize()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    fn entry(size: u64) -> Entry {
+        Entry {
+            size,
+            sha256: "0".repeat(64),
+            media: MediaType::Png,
+            accessed: 1000,
+            validated: 1000,
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        }
+    }
+
+    /// Commits a file of `size` bytes under `name`'s key.
+    fn add(cache: &mut Cache, name: &str, size: usize) -> Key {
+        let k = key(name);
+        let mut tmp = TempFile::new(&cache.dir()).unwrap();
+        tmp.file.write_all(&vec![0; size]).unwrap();
+        cache.commit(&k, tmp, entry(size as u64)).unwrap();
+        k
+    }
+
+    #[test]
+    fn after_a_torn_append_the_next_change_is_not_glued_onto_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let a = add(&mut cache, "a", 100);
+        let b = add(&mut cache, "b", 100);
+        // A full disk cuts the revalidation line inside its etag.
+        cache.tear_next = Some(put_line(&a, &entry(100)).len() - 8);
+        cache
+            .revalidated(&a, 1000 + 8 * DAY, Some("\"v2\"".into()), None)
+            .unwrap_err();
+        cache.touch(&b, 4242).unwrap();
+        drop(cache);
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.entry(&b).unwrap().accessed, 4242);
+        let a = cache.entry(&a).unwrap();
+        assert_eq!(a.validated, 1000 + 8 * DAY);
+        assert_eq!(a.etag.as_deref(), Some("\"v2\""));
+    }
+
+    #[test]
+    fn a_failed_compaction_keeps_appending_to_the_live_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let a = add(&mut cache, "a", 100);
+        FAIL_OPEN_APPEND.with(|f| f.set(true));
+        cache.compact().unwrap_err();
+        cache.touch(&a, 777).unwrap();
+        drop(cache);
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.entry(&a).unwrap().accessed, 777);
     }
 }

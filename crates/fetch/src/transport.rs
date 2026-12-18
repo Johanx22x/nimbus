@@ -25,8 +25,9 @@ use crate::{Limits, error::Error};
 /// What the fetcher asks for.
 pub(crate) struct Request<'a> {
     pub url: &'a str,
-    /// The whole call, body included, must end by then.
-    pub deadline: Instant,
+    /// The whole call, body included, must end by then; `None` when the
+    /// total timeout is too large to be a point in time.
+    pub deadline: Option<Instant>,
     pub if_none_match: Option<&'a str>,
     pub if_modified_since: Option<&'a str>,
 }
@@ -80,12 +81,12 @@ impl Ureq {
             .https_only(https_only)
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_resolve(Some(limits.connect_timeout))
-            .timeout_connect(Some(limits.connect_timeout))
-            .timeout_per_read(Some(limits.read_timeout))
-            .timeout_per_write(Some(limits.read_timeout))
+            .timeout_resolve(Some(cap(limits.connect_timeout)))
+            .timeout_connect(Some(cap(limits.connect_timeout)))
+            .timeout_per_read(Some(cap(limits.read_timeout)))
+            .timeout_per_write(Some(cap(limits.read_timeout)))
             // Each call also gets what is left of the fetch's deadline.
-            .timeout_global(Some(limits.total_timeout))
+            .timeout_global(Some(cap(limits.total_timeout)))
             .max_response_header_size(64 * 1024)
             .user_agent(user_agent())
             .build();
@@ -97,17 +98,15 @@ impl Ureq {
 
 impl Transport for Ureq {
     fn get(&self, req: &Request<'_>) -> Result<Response, Error> {
-        let left = req.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(Error::Timeout);
+        let mut r = self.agent.get(req.url);
+        if let Some(deadline) = req.deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::Timeout);
+            }
+            r = r.config().timeout_global(Some(left)).build();
         }
-        let mut r = self
-            .agent
-            .get(req.url)
-            .config()
-            .timeout_global(Some(left))
-            .build()
-            .header("Accept", "image/jpeg, image/png, image/webp, image/gif");
+        let mut r = r.header("Accept", "image/jpeg, image/png, image/webp, image/gif");
         if let Some(v) = req.if_none_match {
             r = r.header("If-None-Match", v);
         }
@@ -131,6 +130,14 @@ impl Transport for Ureq {
             body: Box::new(TimeoutReader(resp.into_body().into_reader())),
         })
     }
+}
+
+/// ureq adds its timeouts to an `Instant`, which panics on overflow; no
+/// timeout needs to be longer than this.
+const MAX_TIMEOUT: std::time::Duration = std::time::Duration::from_hours(24 * 365);
+
+fn cap(d: std::time::Duration) -> std::time::Duration {
+    d.min(MAX_TIMEOUT)
 }
 
 /// Body read errors come back as `Other` wrapping a ureq timeout; this
@@ -217,7 +224,7 @@ mod tests {
     fn get(t: &Ureq, url: &str) -> Result<Response, Error> {
         t.get(&Request {
             url,
-            deadline: Instant::now() + Duration::from_secs(30),
+            deadline: Some(Instant::now() + Duration::from_secs(30)),
             if_none_match: None,
             if_modified_since: None,
         })
@@ -260,7 +267,7 @@ mod tests {
         let r = plain(&Limits::default())
             .get(&Request {
                 url: &server.url("/a.png"),
-                deadline: Instant::now() + Duration::from_secs(30),
+                deadline: Some(Instant::now() + Duration::from_secs(30)),
                 if_none_match: Some("\"v1\""),
                 if_modified_since: Some("Tue, 01 Dec 2026 00:00:00 GMT"),
             })
@@ -364,7 +371,7 @@ mod tests {
         let mut r = t
             .get(&Request {
                 url: &server.url("/a.png"),
-                deadline: started + Duration::from_millis(500),
+                deadline: Some(started + Duration::from_millis(500)),
                 if_none_match: None,
                 if_modified_since: None,
             })
@@ -382,7 +389,7 @@ mod tests {
         let e = plain(&Limits::default())
             .get(&Request {
                 url: &format!("http://127.0.0.1:{port}/a.png"),
-                deadline: Instant::now(),
+                deadline: Some(Instant::now()),
                 if_none_match: None,
                 if_modified_since: None,
             })
@@ -411,6 +418,28 @@ mod tests {
                 Some(Duration::from_millis(8910)),
             )
         );
+    }
+
+    #[test]
+    fn huge_timeouts_do_not_overflow() {
+        let server = Server::start(vec![reply(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )]);
+        let limits = Limits {
+            connect_timeout: Duration::MAX,
+            read_timeout: Duration::MAX,
+            total_timeout: Duration::MAX,
+            ..Limits::default()
+        };
+        let r = plain(&limits)
+            .get(&Request {
+                url: &server.url("/a.png"),
+                deadline: None,
+                if_none_match: None,
+                if_modified_since: None,
+            })
+            .unwrap();
+        assert_eq!(r.status, 200);
     }
 
     #[test]

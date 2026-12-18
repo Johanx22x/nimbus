@@ -92,7 +92,7 @@ pub(crate) fn follow(
     if location.is_empty() {
         return Err(Error::BadRedirect);
     }
-    let absolute = resolve(&current.url, location);
+    let absolute = resolve(&current.url, location).ok_or(Error::BadRedirect)?;
     let next = check(&absolute, allowed_hosts, scheme).map_err(|e| match e {
         Error::HostNotAllowed(_) => Error::RedirectToOtherHost,
         Error::InvalidUrl => Error::BadRedirect,
@@ -138,8 +138,10 @@ fn split(s: &str) -> Parts<'_> {
     }
 }
 
-/// RFC 3986, section 5.2.2, for an absolute `base`.
-fn resolve(base: &str, reference: &str) -> String {
+/// RFC 3986, section 5.2.2, for an absolute `base`. `None` when the result
+/// has no authority but a path starting with `//`, which would read back
+/// as an authority (section 5.2.4 leaves this case to the caller).
+fn resolve(base: &str, reference: &str) -> Option<String> {
     let b = split(base);
     let r = split(reference);
     let (scheme, authority, path, query);
@@ -169,6 +171,9 @@ fn resolve(base: &str, reference: &str) -> String {
             }
         }
     }
+    if authority.is_none() && path.starts_with("//") {
+        return None;
+    }
     let mut out = format!("{scheme}:");
     if let Some(a) = authority {
         out.push_str("//");
@@ -179,7 +184,7 @@ fn resolve(base: &str, reference: &str) -> String {
         out.push('?');
         out.push_str(q);
     }
-    out
+    Some(out)
 }
 
 /// RFC 3986, section 5.2.3.
@@ -381,7 +386,7 @@ mod tests {
             ("g/./h", "https://a/b/c/g/h"),
             ("g/../h", "https://a/b/c/h"),
         ] {
-            assert_eq!(resolve(base, r), want, "{r:?}");
+            assert_eq!(resolve(base, r).as_deref(), Some(want), "{r:?}");
         }
     }
 
@@ -404,6 +409,18 @@ mod tests {
         let o = ok("https://img.example.test/a.png");
         let e = follow("http://img.example.test/a.png", &o, &o, &hosts(), HTTPS).unwrap_err();
         assert!(matches!(e, Error::NotHttps), "{e:?}");
+    }
+
+    #[test]
+    fn a_path_that_would_read_as_an_authority_is_a_bad_redirect() {
+        let o = ok("https://img.example.test/a.png");
+        for loc in [
+            "https:/..//img.example.test/x.png",
+            "https:/.//img.example.test/x.png",
+        ] {
+            let e = follow(loc, &o, &o, &hosts(), HTTPS).unwrap_err();
+            assert!(matches!(e, Error::BadRedirect), "{loc}: {e:?}");
+        }
     }
 
     #[test]

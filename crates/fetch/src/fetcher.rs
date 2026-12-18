@@ -280,7 +280,8 @@ impl Fetcher {
     /// GETs `origin`, following redirects on the same host, all within
     /// [`Limits::total_timeout`].
     fn download(&self, origin: &Target, entry: Option<&Entry>) -> Result<Downloaded> {
-        let deadline = Instant::now() + self.limits.total_timeout;
+        // A total timeout too large for an `Instant` means no deadline.
+        let deadline = Instant::now().checked_add(self.limits.total_timeout);
         let mut current = origin.clone();
         let mut redirects = 0;
         loop {
@@ -319,7 +320,7 @@ impl Fetcher {
 
     /// Streams a 200 body into a temporary file within the limits, and
     /// syncs it, before the cache lock is taken to commit it.
-    fn receive(&self, mut resp: Response, deadline: Instant) -> Result<Received> {
+    fn receive(&self, mut resp: Response, deadline: Option<Instant>) -> Result<Received> {
         let max = self.limits.max_body;
         // A declared length over the cap is refused at once; a smaller one
         // is not believed, the counter below decides.
@@ -345,7 +346,7 @@ impl Fetcher {
             }
             // The transport enforces the deadline too; this catches a
             // transport that does not.
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(Error::Timeout);
             }
         }
