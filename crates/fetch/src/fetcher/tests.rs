@@ -859,10 +859,16 @@ fn the_default_total_timeout_is_a_minute() {
 #[test]
 fn a_dripping_body_hits_the_total_timeout() {
     let rig = Rig::new([dripping()]);
+    // Timed from the fetch alone: opening the cache syncs its log to
+    // disk, which can take a second on a busy machine.
+    let f = rig.fetcher_with(short_total());
     let started = Instant::now();
-    let e = rig.fetcher_with(short_total()).fetch(URL).unwrap_err();
+    let e = f.fetch(URL).unwrap_err();
+    let took = started.elapsed();
     assert!(matches!(e, Error::Timeout), "{e:?}");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // The whole timeout ran, and not the 3 s the body would take.
+    assert!(took >= short_total().total_timeout, "{took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
     assert!(rig.files().is_empty(), "left behind: {:?}", rig.files());
 }
 
