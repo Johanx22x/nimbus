@@ -324,7 +324,7 @@ impl SettingsView {
     /// What the About section says, in order: version, licence, the
     /// no-sources statement, and the components with their licences.
     #[must_use]
-    pub fn about_text(cx: &gpui::App) -> (Vec<SharedString>, Vec<licences::Component>) {
+    pub fn about_text(cx: &gpui::App) -> (Vec<SharedString>, &'static [licences::Component]) {
         let mut version = FluentArgs::new();
         version.set("version", env!("CARGO_PKG_VERSION"));
         (
@@ -343,7 +343,7 @@ impl SettingsView {
         let (lines, components) = Self::about_text(cx);
         let [version, licence, no_sources] =
             <[SharedString; 3]>::try_from(lines).unwrap_or_else(|_| unreachable!("three lines"));
-        let rows = components.into_iter().enumerate().map(|(i, component)| {
+        let rows = components.iter().enumerate().map(|(i, component)| {
             div()
                 .debug_selector(move || format!("about-licence-{i}"))
                 .flex()
@@ -353,8 +353,12 @@ impl SettingsView {
                 .border_b_1()
                 .border_color(c.border)
                 .text_size(theme.text.small)
-                .child(div().text_color(c.text).child(component.name))
-                .child(div().text_color(c.text_muted).child(component.licence))
+                .child(div().text_color(c.text).child(component.name.as_str()))
+                .child(
+                    div()
+                        .text_color(c.text_muted)
+                        .child(component.licence.as_str()),
+                )
         });
         div()
             .flex()
