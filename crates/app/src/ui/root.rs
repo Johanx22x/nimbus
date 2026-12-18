@@ -112,12 +112,18 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InstanceEvent::Activate { .. } => window.activate_window(),
-            InstanceEvent::Open { uris, rejected, .. } => {
+            InstanceEvent::Activate { activation_token } => {
+                raise(window, activation_token.as_deref());
+            }
+            InstanceEvent::Open {
+                uris,
+                rejected,
+                activation_token,
+            } => {
                 // Targets only: the links themselves may carry a token.
                 let targets: Vec<_> = uris.iter().map(AppUri::target).collect();
                 tracing::info!(?targets, refused = rejected.len(), "links received");
-                window.activate_window();
+                raise(window, activation_token.as_deref());
                 self.inbox
                     .update(cx, |inbox, cx| inbox.receive(uris, &rejected, cx));
             }
@@ -262,6 +268,23 @@ impl Render for AppRoot {
             })
             .child(div().flex_1().min_h_0().child(screen))
     }
+}
+
+/// Brings the window forward for another launch.
+///
+/// The launcher's activation token would let the compositor focus the
+/// window, but GPUI 0.3.0 has no way to hand one over: `activate_window`
+/// asks the compositor for a fresh token without a recent input event,
+/// which focus-stealing prevention may refuse. The window then at least
+/// asks for attention: urgency on X11. On Wayland `request_attention` does
+/// nothing, but some compositors mark the window from the activation
+/// request alone.
+fn raise(window: &Window, activation_token: Option<&str>) {
+    if activation_token.is_some() {
+        tracing::debug!("the launcher's activation token is unused: GPUI cannot pass it on");
+    }
+    window.activate_window();
+    window.request_attention();
 }
 
 #[cfg(test)]
