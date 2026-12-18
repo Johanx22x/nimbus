@@ -102,49 +102,14 @@ pub fn open(path: &Path, limits: BookLimits) -> Result<Box<dyn PageSource>, Read
     }
 }
 
-/// Opens `path` as a folder of images, refusing it if it is, or becomes
-/// while it is listed, anything but the same real folder: it is opened
-/// first without following a link, listed, and then checked to still be
-/// that folder. `between` runs after the open and before the listing, so
-/// tests can swap the folder there.
+/// Opens `path` as a folder of images without following a link there.
+/// `between` runs after the open and before the listing, for tests.
 fn open_folder(
     path: &Path,
     limits: BookLimits,
     between: impl FnOnce(),
 ) -> Result<FolderSource, ReaderError> {
-    let dir = open_dir(path)?;
-    between();
-    let source = FolderSource::open(path, limits)?;
-    let now = std::fs::symlink_metadata(path)?;
-    if !now.is_dir() || !same_inode(&dir.metadata()?, &now) {
-        return Err(std::io::Error::other("the folder changed while it was read").into());
-    }
-    Ok(source)
-}
-
-#[cfg(unix)]
-fn open_dir(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_dir(path: &Path) -> std::io::Result<File> {
-    File::open(path)
-}
-
-#[cfg(unix)]
-fn same_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
-#[cfg(not(unix))]
-fn same_inode(_: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    b.is_dir()
+    FolderSource::open_with(path, limits, false, between)
 }
 
 #[cfg(all(test, unix))]

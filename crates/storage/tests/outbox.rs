@@ -398,3 +398,22 @@ fn resetting_attempts_gives_failed_entries_another_try() {
     let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
     assert!(pending.iter().all(|e| e.attempts == 0));
 }
+
+#[test]
+fn a_failed_enqueue_rolls_the_progress_back() {
+    let (f, a, _, tracker) = setup();
+    let chapter = f.store.chapters(a).unwrap()[0].id;
+    // Another connection makes every outbox insert fail.
+    let conn = rusqlite::Connection::open(f.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+    assert!(
+        f.store
+            .set_progress_and_enqueue(chapter, done(20), Some((tracker.clone(), update(1))))
+            .is_err()
+    );
+    assert_eq!(f.store.progress(chapter).unwrap(), None, "nothing was kept");
+    assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 0);
+}
