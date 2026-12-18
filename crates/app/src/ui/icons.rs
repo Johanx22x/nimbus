@@ -52,11 +52,15 @@ pub enum Icon {
     ChevronDown,
     /// Sign in.
     SignIn,
+    /// Collapse the sidebar to its rail.
+    SidebarCollapse,
+    /// Expand the sidebar from its rail.
+    SidebarExpand,
 }
 
 impl Icon {
     /// Every icon, for the asset table and its tests.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::Home,
         Self::Library,
         Self::Discover,
@@ -75,6 +79,8 @@ impl Icon {
         Self::ChevronUp,
         Self::ChevronDown,
         Self::SignIn,
+        Self::SidebarCollapse,
+        Self::SidebarExpand,
     ];
 
     /// The asset path GPUI loads it from.
@@ -99,6 +105,8 @@ impl Icon {
             Self::ChevronUp => "icons/chevron-up.svg",
             Self::ChevronDown => "icons/chevron-down.svg",
             Self::SignIn => "icons/log-in.svg",
+            Self::SidebarCollapse => "icons/panel-left-close.svg",
+            Self::SidebarExpand => "icons/panel-left-open.svg",
         }
     }
 
@@ -129,6 +137,8 @@ impl Icon {
             Self::ChevronUp => file!("chevron-up"),
             Self::ChevronDown => file!("chevron-down"),
             Self::SignIn => file!("log-in"),
+            Self::SidebarCollapse => file!("panel-left-close"),
+            Self::SidebarExpand => file!("panel-left-open"),
         }
     }
 }
