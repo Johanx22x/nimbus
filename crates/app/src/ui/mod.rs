@@ -26,6 +26,7 @@ pub mod select;
 pub mod settings;
 pub mod sidebar;
 pub mod work;
+pub mod work_header;
 
 use gpui::{
     App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement,

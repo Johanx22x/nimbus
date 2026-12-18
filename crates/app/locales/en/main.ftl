@@ -135,18 +135,24 @@ activity-library-local = Library on this device
 
 ## Work detail
 
+work-back-tooltip = Back to { $place } (Alt+←)
+work-chapter-range = Chapters { $first }–{ $last }
+work-episode-range = Episodes { $first }–{ $last }
+work-no-volume = Without a volume
+work-row-on-disk = On disk
+work-stat-read = chapters read
+work-stat-watched = episodes watched
+work-stat-on-disk = { $count ->
+    [one] chapter on disk
+   *[other] chapters on disk
+}
+work-by-volume = By volume
+work-all-chapters = All chapters
 work-missing = This work is no longer in the library.
 work-continue = Continue · { $line }
-work-status = Status: { $status }
 work-score = Score: { $score }
 work-in-lists = In lists
 work-add-to-list = ＋ Add to list
-work-read = { $done } / { $total } chapters read
-work-watched = { $done } / { $total } episodes watched
-work-on-disk = { $count ->
-    [one] 1 chapter on disk
-   *[other] { $count } chapters on disk
-}
 work-chapters = Chapters
 work-episodes = Episodes
 work-chapter = Chapter { $number }

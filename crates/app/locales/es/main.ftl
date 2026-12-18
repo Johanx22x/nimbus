@@ -135,18 +135,24 @@ activity-library-local = Biblioteca en este dispositivo
 
 ## Work detail
 
+work-back-tooltip = Volver a { $place } (Alt+←)
+work-chapter-range = Capítulos { $first }–{ $last }
+work-episode-range = Episodios { $first }–{ $last }
+work-no-volume = Sin tomo
+work-row-on-disk = En disco
+work-stat-read = capítulos leídos
+work-stat-watched = episodios vistos
+work-stat-on-disk = { $count ->
+    [one] capítulo en disco
+   *[other] capítulos en disco
+}
+work-by-volume = Por tomo
+work-all-chapters = Todos los capítulos
 work-missing = Esta obra ya no está en la biblioteca.
 work-continue = Continuar · { $line }
-work-status = Estado: { $status }
 work-score = Nota: { $score }
 work-in-lists = En listas
 work-add-to-list = ＋ Añadir a una lista
-work-read = { $done } / { $total } capítulos leídos
-work-watched = { $done } / { $total } episodios vistos
-work-on-disk = { $count ->
-    [one] 1 capítulo en disco
-   *[other] { $count } capítulos en disco
-}
 work-chapters = Capítulos
 work-episodes = Episodios
 work-chapter = Capítulo { $number }
