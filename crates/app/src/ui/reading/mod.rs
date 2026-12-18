@@ -36,7 +36,7 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Subscription, Task, actions, div, px,
 };
-use reader::PageSource;
+use reader::{Direction, PageSource};
 
 use super::work::{chapter_label, read_on_tracker};
 use crate::{
@@ -44,12 +44,12 @@ use crate::{
     images::ImageCache,
     nav::WorkKey,
     prefs::Prefs,
-    reader_view::{Book, Mode, Presentation, ReaderEvent, ReaderView},
+    reader_view::{Book, Fit, Mode, Presentation, ReaderEvent, ReaderView},
     services::{
         Services, library,
         model::{self, ChapterRow},
     },
-    settings::ReadingMode,
+    settings::{PageFit, ReadMode, ReadingMode},
     theme::Theme,
 };
 
@@ -126,6 +126,26 @@ pub fn mode_of(mode: ReadingMode) -> Mode {
         ReadingMode::Single => Mode::Single,
         ReadingMode::Spread => Mode::Spread,
         ReadingMode::Webtoon => Mode::Webtoon,
+    }
+}
+
+/// The reader's mode for the default the settings screen edits.
+#[must_use]
+pub fn default_mode(mode: ReadMode) -> Mode {
+    match mode {
+        ReadMode::Single => Mode::Single,
+        ReadMode::Spread => Mode::Spread,
+        ReadMode::Webtoon => Mode::Webtoon,
+    }
+}
+
+/// How the reader scales pages for the default the settings screen edits.
+/// The whole page in view is the reader's page-tall fit.
+#[must_use]
+pub fn fit_of(fit: PageFit) -> Fit {
+    match fit {
+        PageFit::Page | PageFit::Height => Fit::Height,
+        PageFit::Width => Fit::Width,
     }
 }
 
@@ -415,7 +435,12 @@ impl Reading {
         });
         self.end_quietly(cx);
         let row = &open.rows[open.index];
-        let mode = mode_of(Prefs::settings(cx).reading.mode(open.work));
+        let settings = Prefs::settings(cx);
+        let defaults = settings.reader;
+        let mode = settings
+            .reading
+            .mode(open.work)
+            .map_or_else(|| default_mode(defaults.mode), mode_of);
         let book = Book {
             source: Arc::from(open.source),
             chapter: row.chapter.id,
@@ -425,7 +450,17 @@ impl Reading {
         };
         let completed = row.progress.is_some_and(|p| p.completed);
         let images = self.images.clone();
-        let view = cx.new(|cx| ReaderView::new(book, open.start, mode, images, cx));
+        let view = cx.new(|cx| {
+            let mut view = ReaderView::new(book, open.start, mode, images, cx);
+            view.set_fit(fit_of(defaults.fit), cx);
+            let direction = if defaults.rtl {
+                Direction::RightToLeft
+            } else {
+                Direction::LeftToRight
+            };
+            view.set_default_direction(direction, cx);
+            view
+        });
         // In the update that made the reader: one opened on its last page
         // reports the chapter finished right after.
         let events = cx.subscribe(&view, Self::reader_event);

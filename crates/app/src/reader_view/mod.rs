@@ -455,6 +455,21 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// The direction pages turn in.
+    #[must_use]
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// Sets the direction for a book that does not say its own: the
+    /// user's default. A book's own direction always wins.
+    pub fn set_default_direction(&mut self, direction: Direction, cx: &mut Context<Self>) {
+        if self.book.source.direction().is_none() {
+            self.direction = direction;
+            cx.notify();
+        }
+    }
+
     /// Puts the mini card in `corner`, without the snap animation.
     pub fn set_corner(&mut self, corner: Corner, cx: &mut Context<Self>) {
         self.corner = corner;

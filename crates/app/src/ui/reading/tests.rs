@@ -686,10 +686,54 @@ fn the_mode_is_remembered_per_work(cx: &mut TestAppContext) {
     let stored = app
         .cx
         .update(|_, cx| Prefs::settings(cx).reading.mode(work));
-    assert_eq!(stored, ReadingMode::Webtoon);
+    assert_eq!(stored, Some(ReadingMode::Webtoon));
     app.continue_reading();
     let view = app.view().unwrap();
     assert_eq!(view.read_with(app.cx, |v, _| v.mode()), Mode::Webtoon);
+}
+
+#[gpui::test]
+fn chapters_open_with_the_reader_defaults_unless_the_work_has_its_own(cx: &mut TestAppContext) {
+    use crate::settings::{PageFit, ReadMode};
+    let mut app = app(cx);
+    app.cx.update(|_, cx| {
+        Prefs::update(cx, |s| {
+            s.reader.mode = ReadMode::Spread;
+            s.reader.fit = PageFit::Width;
+            s.reader.rtl = false;
+        });
+    });
+    app.continue_reading();
+    let view = app.view().unwrap();
+    let (mode, fit, direction) = view.read_with(app.cx, |v, _| (v.mode(), v.fit(), v.direction()));
+    assert_eq!(mode, Mode::Spread);
+    assert_eq!(fit, Fit::Width);
+    assert_eq!(direction, Direction::LeftToRight, "the book names none");
+    view.update(app.cx, |v, cx| v.set_mode(Mode::Single, cx));
+    app.draw();
+    app.keys("escape");
+    app.continue_reading();
+    let view = app.view().unwrap();
+    assert_eq!(
+        view.read_with(app.cx, |v, _| v.mode()),
+        Mode::Single,
+        "the work's own choice wins over the default"
+    );
+}
+
+#[test]
+fn page_fit_defaults_map_to_the_reader() {
+    use crate::settings::{PageFit, ReadMode};
+    assert_eq!(fit_of(PageFit::Page), Fit::Height);
+    assert_eq!(fit_of(PageFit::Height), Fit::Height);
+    assert_eq!(fit_of(PageFit::Width), Fit::Width);
+    for (stored, mode) in [
+        (ReadMode::Single, Mode::Single),
+        (ReadMode::Spread, Mode::Spread),
+        (ReadMode::Webtoon, Mode::Webtoon),
+    ] {
+        assert_eq!(default_mode(stored), mode);
+    }
 }
 
 #[gpui::test]

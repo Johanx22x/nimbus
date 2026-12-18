@@ -78,8 +78,9 @@ impl ReadingMode {
 }
 
 /// The reader's memory: the layout mode last used for each work, by the
-/// work's library id. Saved as `[reading.modes]`. Works not listed, or listed with a mode this version
-/// does not know, open in [`ReadingMode::default`].
+/// work's library id. Saved as `[reading.modes]`. Works not listed, or
+/// listed with a mode this version does not know, open in the default of
+/// [`ReaderSettings::mode`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReadingMemory {
@@ -89,23 +90,20 @@ pub struct ReadingMemory {
 }
 
 impl ReadingMemory {
-    /// The mode `work` was last read in.
+    /// The mode `work` was last read in, if it was chosen for it and
+    /// this version knows it.
     #[must_use]
-    pub fn mode(&self, work: domain::ids::WorkId) -> ReadingMode {
+    pub fn mode(&self, work: domain::ids::WorkId) -> Option<ReadingMode> {
         self.modes
             .get(&work.raw().to_string())
             .and_then(|k| ReadingMode::from_key(k))
-            .unwrap_or_default()
     }
 
-    /// Remembers `mode` for `work`. The default is not stored.
+    /// Remembers `mode` for `work`: a choice made for the work outlives a
+    /// later change of the default.
     pub fn set_mode(&mut self, work: domain::ids::WorkId, mode: ReadingMode) {
-        let key = work.raw().to_string();
-        if mode == ReadingMode::default() {
-            self.modes.remove(&key);
-        } else {
-            self.modes.insert(key, mode.key().to_owned());
-        }
+        self.modes
+            .insert(work.raw().to_string(), mode.key().to_owned());
     }
 }
 
@@ -683,10 +681,14 @@ mod tests {
         let text = toml::to_string(&reader).unwrap();
         assert!(text.contains("1 = \"webtoon\""), "{text}");
         let back: ReadingMemory = toml::from_str(&text).unwrap();
-        assert_eq!(back.mode(one), ReadingMode::Webtoon);
-        assert_eq!(back.mode(two), ReadingMode::Single);
-        assert_eq!(back.modes.len(), 1, "the default is not stored");
+        assert_eq!(back.mode(one), Some(ReadingMode::Webtoon));
+        assert_eq!(
+            back.mode(two),
+            Some(ReadingMode::Single),
+            "a choice is kept"
+        );
+        assert_eq!(back.mode(WorkId::from_raw(9)), None);
         let unknown: ReadingMemory = toml::from_str("[modes]\n3 = \"sideways\"\n").unwrap();
-        assert_eq!(unknown.mode(WorkId::from_raw(3)), ReadingMode::Single);
+        assert_eq!(unknown.mode(WorkId::from_raw(3)), None);
     }
 }
