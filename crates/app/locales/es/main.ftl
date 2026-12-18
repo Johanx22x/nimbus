@@ -81,6 +81,20 @@ work-read-of = { $done } de { $total }
 work-page = Página { $page }
 work-nothing-on-disk = No hay capítulos en disco. Añade la carpeta que los contiene en Ajustes.
 work-no-episodes = No hay episodios que mostrar.
+remote-work-loading = Cargando desde el tracker…
+remote-work-not-in-lists = Aún no está en tus listas
+remote-work-synopsis = Sinopsis
+remote-work-hidden = Esta obra no se muestra aquí.
+remote-work-not-found = El tracker no tiene esta obra.
+remote-work-offline = No se pudo conectar con el tracker.
+remote-work-retry = Reintentar
+remote-work-unavailable = Las fichas de obras necesitan un tracker.
+remote-work-failed = No se pudo cargar esta obra.
+release-finished = Finalizada
+release-releasing = En curso
+release-upcoming = Aún sin estrenar
+release-cancelled = Cancelada
+release-hiatus = En pausa
 meta-episodes = { $count ->
     [one] 1 episodio
    *[other] { $count } episodios

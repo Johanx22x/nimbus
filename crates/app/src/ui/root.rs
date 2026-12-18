@@ -20,6 +20,7 @@ use super::{
     login::LoginView,
     palette::{Palette, PaletteEvent, TogglePalette},
     reader::ReaderView,
+    remote_work::RemoteWorkView,
     work::WorkView,
 };
 use crate::{
@@ -30,8 +31,12 @@ use crate::{
     i18n::Translate,
     images::ImageCache,
     links::{LinkEvent, LinkInbox},
-    nav::{History, Route},
-    services::{Services, convert, library::ListSel, sync::Notice},
+    nav::{History, Route, WorkKey},
+    services::{
+        Services, convert,
+        library::{self as lib, ListSel},
+        sync::Notice,
+    },
     shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
     theme::Theme,
 };
@@ -44,6 +49,8 @@ pub struct AppRoot {
     home: Entity<HomeView>,
     library: Entity<LibraryView>,
     work: Entity<WorkView>,
+    /// The page of a work outside the user's lists.
+    remote_work: Entity<RemoteWorkView>,
     reader: Entity<ReaderView>,
     login: Entity<LoginView>,
     inbox: Entity<LinkInbox>,
@@ -67,6 +74,9 @@ impl AppRoot {
         let inbox = cx.new(|_| LinkInbox::default());
         let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
+        let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
+        cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
+            .detach();
         let work = cx.new(|cx| WorkView::new(services.clone(), images, cx));
         let reader = cx.new(|_| ReaderView::new());
         let login = cx.new(|cx| LoginView::new(inbox.clone(), cx));
@@ -118,6 +128,7 @@ impl AppRoot {
             home,
             library,
             work,
+            remote_work,
             reader,
             login,
             inbox,
@@ -253,10 +264,27 @@ impl AppRoot {
             Route::Reader(work) => self.reader.update(cx, |reader, cx| reader.open(work, cx)),
             Route::Work(work) => {
                 let label = self.back_label(cx);
+                if let Some(remote) = self.remote_only(work, cx) {
+                    let label = label.clone();
+                    self.remote_work
+                        .update(cx, |w, cx| w.open(remote, label, cx));
+                }
                 self.work.update(cx, |w, cx| w.open(work, label, cx));
             }
             _ => {}
         }
+    }
+
+    /// The tracker work behind `key` when it is not in the library or the
+    /// lists: it gets the read-only page.
+    fn remote_only(&self, key: WorkKey, cx: &gpui::App) -> Option<tracker::sync::WorkKey> {
+        let WorkKey::Remote(remote) = key else {
+            return None;
+        };
+        let s = self.services.read(cx);
+        lib::find(s.local(), s.remote(), key)
+            .is_none()
+            .then_some(remote)
     }
 
     /// Shows `route`.
@@ -521,6 +549,9 @@ impl Render for AppRoot {
             Route::Home => self.home.clone().into_any_element(),
             Route::Schedule => super::schedule::render(cx).into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
+            Route::Work(key) if self.remote_only(key, cx).is_some() => {
+                self.remote_work.clone().into_any_element()
+            }
             Route::Work(_) => self.work.clone().into_any_element(),
             Route::Reader(_) => self.reader.clone().into_any_element(),
             Route::Settings => super::settings::render(cx).into_any_element(),
@@ -1276,7 +1307,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn tracker_hits_outside_the_library_cannot_be_opened(cx: &mut TestAppContext) {
+    fn tracker_hits_outside_the_library_open_their_page(cx: &mut TestAppContext) {
         use crate::ui::palette::DEBOUNCE;
         let (root, _, cx) = palette_root(cx);
         cx.simulate_keystrokes("ctrl-k");
@@ -1284,18 +1315,27 @@ mod tests {
         cx.executor().advance_clock(DEBOUNCE);
         cx.run_until_parked();
         assert_eq!(rows(&root, cx)[2], "tracker Kite Runner Days");
-        cx.simulate_keystrokes("down down down");
+        cx.simulate_keystrokes("down down");
         assert_eq!(
             root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).selected()),
-            1,
-            "the highlight skips it"
+            2,
+            "the highlight reaches it"
         );
         let hit = cx.debug_bounds("palette-row-2").expect("the hit is drawn");
         cx.simulate_click(hit.center(), gpui::Modifiers::none());
-        root.read_with(cx, |r, _| {
-            assert!(r.palette().is_some(), "a click on it does nothing");
-            assert_eq!(r.history().current(), Route::Home);
+        cx.run_until_parked();
+        let remote = crate::nav::WorkKey::Remote(tracker::sync::WorkKey {
+            kind: RKind::Anime,
+            id: tracker::RemoteId(50),
         });
+        root.read_with(cx, |r, _| {
+            assert!(r.palette().is_none(), "the click opened it");
+            assert_eq!(r.history().current(), Route::Work(remote));
+        });
+        assert!(
+            cx.debug_bounds("remote-work").is_some(),
+            "the tracker's page shows, not the library's"
+        );
     }
 
     #[gpui::test]

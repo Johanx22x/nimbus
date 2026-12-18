@@ -6,8 +6,7 @@
 //! library" ranks local works and tracker entries as you type; "From the
 //! tracker" asks the [`SearchSource`](crate::services::search::SearchSource)
 //! once the typing pauses for [`DEBOUNCE`]; "Go to" lists the screens.
-//! A tracker hit outside the library shows greyed out: the page for such
-//! a work comes later.
+//! A tracker hit outside the library opens the work's read-only page.
 //!
 //! ↑ and ↓ move between the results that open, Enter opens, Esc or a
 //! click outside closes. Focus stays inside while it is open, and the
@@ -70,7 +69,7 @@ pub enum Row {
     /// library index.
     Library(usize),
     /// A work the tracker found that is not in the library: an index into
-    /// the tracker hits. Not openable until the app can show such a work.
+    /// the tracker hits. Opens the work's page from the tracker.
     Tracker(usize),
     /// A screen, with its label.
     Go(Route, &'static str),
@@ -221,7 +220,7 @@ impl Palette {
     fn route(&self, row: Row) -> Option<Route> {
         match row {
             Row::Library(ix) => self.item(ix).map(|i| Route::Work(i.key)),
-            Row::Tracker(_) => None,
+            Row::Tracker(ix) => self.hit(ix).map(|h| Route::Work(WorkKey::Remote(h.key))),
             Row::Go(route, _) => Some(route),
         }
     }
@@ -424,8 +423,6 @@ impl Palette {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.open(ix, cx)))
             })
-            // Greyed out: the app cannot show this work yet.
-            .when(!openable, |d| d.opacity(0.55))
             .when_some(tab, |d, tab| d.child(kind_badge(tab, cx)))
             .when(tab.is_none(), |d| {
                 d.child(div().text_color(c.accent).child("→"))

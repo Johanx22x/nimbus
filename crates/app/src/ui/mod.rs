@@ -13,6 +13,7 @@ pub mod lists;
 pub mod login;
 pub mod palette;
 pub mod reader;
+pub mod remote_work;
 pub mod root;
 pub mod schedule;
 pub mod settings;

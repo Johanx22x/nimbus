@@ -1,0 +1,493 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The page of a work that is not in the user's lists, such as a search
+//! hit: read-only, from the tracker's catalogue. Banner, cover, title,
+//! format, year, counts, release status, genres and the synopsis (plain
+//! text, as the tracker crate leaves it), with the same back button as
+//! the work page.
+//!
+//! There is no "Add to list" here yet: the list editor only changes the
+//! lists of works that already have an entry, and adding one is a write
+//! this page should not make without its own review step.
+
+use fluent_bundle::FluentArgs;
+use gpui::{
+    App, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px,
+};
+use tracker::{
+    Error, MediaDetails, MediaKind as RemoteKind, ReleaseStatus, sync::WorkKey as RemoteKey,
+};
+
+use super::{Back, cover, kind_badge, muted, primary_button};
+use crate::{
+    i18n::Translate,
+    images::ImageCache,
+    services::{Services, convert, covers},
+    theme::Theme,
+};
+
+/// Why a page could not be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The content policy hides it.
+    Hidden,
+    /// The tracker has no such work.
+    NotFound,
+    /// The tracker could not be reached, or asked to wait.
+    Offline,
+    /// No tracker, or one without work pages.
+    Unavailable,
+    /// Anything else.
+    Other,
+}
+
+impl Failure {
+    fn of(e: &Error) -> Self {
+        match e {
+            Error::AdultHidden => Self::Hidden,
+            Error::NotFound => Self::NotFound,
+            Error::Unsupported(_) => Self::Unavailable,
+            e if e.is_transient() => Self::Offline,
+            _ => Self::Other,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Hidden => "remote-work-hidden",
+            Self::NotFound => "remote-work-not-found",
+            Self::Offline => "remote-work-offline",
+            Self::Unavailable => "remote-work-unavailable",
+            Self::Other => "remote-work-failed",
+        }
+    }
+}
+
+/// What the page shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageState {
+    /// Nothing open.
+    Idle,
+    /// Waiting for the tracker.
+    Loading,
+    /// The work.
+    Ready(Box<MediaDetails>),
+    /// It could not be shown.
+    Failed(Failure),
+}
+
+/// The page.
+pub struct RemoteWorkView {
+    services: Entity<Services>,
+    images: Entity<ImageCache>,
+    key: Option<RemoteKey>,
+    back_label: SharedString,
+    state: PageState,
+    load: Option<Task<()>>,
+}
+
+impl EventEmitter<Back> for RemoteWorkView {}
+
+impl RemoteWorkView {
+    /// A page with nothing open.
+    pub fn new(
+        services: Entity<Services>,
+        images: Entity<ImageCache>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        Self {
+            services,
+            images,
+            key: None,
+            back_label: SharedString::default(),
+            state: PageState::Idle,
+            load: None,
+        }
+    }
+
+    /// Opens `key`, reading it from the tracker unless it is already
+    /// shown. `back_label` names where the back button returns.
+    pub fn open(&mut self, key: RemoteKey, back_label: SharedString, cx: &mut Context<Self>) {
+        self.back_label = back_label;
+        let loaded = matches!(self.state, PageState::Ready(_) | PageState::Loading);
+        if self.key != Some(key) || !loaded {
+            self.key = Some(key);
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
+    /// What the page shows, for tests.
+    #[must_use]
+    pub fn state(&self) -> &PageState {
+        &self.state
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.key else { return };
+        let Some(catalog) = self.services.read(cx).catalog().cloned() else {
+            self.state = PageState::Failed(Failure::Unavailable);
+            return;
+        };
+        self.state = PageState::Loading;
+        let read = cx
+            .background_executor()
+            .spawn(async move { catalog.details(key) });
+        self.load = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.key != Some(key) {
+                    return;
+                }
+                this.state = match result {
+                    Ok(details) => PageState::Ready(Box::new(details)),
+                    Err(e) => {
+                        tracing::info!("cannot read the work's page: {e}");
+                        PageState::Failed(Failure::of(&e))
+                    }
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    fn back_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        div()
+            .id("work-back")
+            .debug_selector(|| "work-back".into())
+            .h(px(40.0))
+            .pl(px(10.0))
+            .pr(px(14.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(theme.radii.pill)
+            .bg(theme.colors.overlay)
+            .text_size(theme.text.body)
+            .cursor_pointer()
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(Back)))
+            .child("‹")
+            .child(self.back_label.clone())
+    }
+
+    /// The line under the title: format-free counts, year and status.
+    fn meta(d: &MediaDetails, cx: &gpui::App) -> SharedString {
+        let m = &d.card.media;
+        let mut parts: Vec<String> = Vec::new();
+        let count = |id: &str, n: u32| {
+            let mut args = FluentArgs::new();
+            args.set("count", n);
+            cx.t_args(id, &args).to_string()
+        };
+        match m.kind {
+            RemoteKind::Anime => parts.extend(m.episodes.map(|n| count("meta-episodes", n))),
+            RemoteKind::Manga => {
+                parts.extend(m.volumes.map(|n| count("meta-volumes", n)));
+                parts.extend(m.chapters.map(|n| count("meta-chapters", n)));
+            }
+        }
+        parts.extend(m.start_year.map(|y| y.to_string()));
+        if let Some(status) = d.card.status {
+            parts.push(cx.t(release_label(status)).to_string());
+        }
+        parts.join(" · ").into()
+    }
+
+    fn message(&self, failure: Failure, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::get(cx);
+        div()
+            .id("remote-work")
+            .debug_selector(|| "remote-work".into())
+            .p(theme.spacing.xl)
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(theme.spacing.lg)
+            .child(self.back_button(cx))
+            .child(
+                div()
+                    .debug_selector(move || format!("remote-work-{failure:?}"))
+                    .child(muted(cx.t(failure.message()), cx)),
+            )
+            .when(failure == Failure::Offline, |d| {
+                d.child(primary_button(
+                    "remote-work-retry",
+                    cx.t("remote-work-retry"),
+                    cx,
+                    cx.listener(|this, _, _, cx| {
+                        this.load(cx);
+                        cx.notify();
+                    }),
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn info(d: &MediaDetails, title: String, cx: &App) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let tab = convert::remote_tab(d.card.media.kind);
+        let genres = d.card.genres.clone();
+        div()
+            .flex_1()
+            .min_w_0()
+            .pt(px(70.0))
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.md)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.sm)
+                    .child(kind_badge(tab, cx))
+                    .child(muted(Self::meta(d, cx), cx)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "remote-work-title".into())
+                    .text_size(theme.text.display)
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .line_height(gpui::relative(1.1))
+                    .child(title),
+            )
+            .child(muted(cx.t("remote-work-not-in-lists"), cx))
+            .when(!genres.is_empty(), |el| {
+                el.child(div().flex().flex_wrap().gap(theme.spacing.sm).children(
+                    genres.into_iter().map(|g| {
+                        div()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.0))
+                            .bg(c.surface_raised)
+                            .text_size(theme.text.small)
+                            .child(g)
+                    }),
+                ))
+            })
+    }
+
+    fn page(&self, d: &MediaDetails, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let title = d.card.media.title.preferred().unwrap_or("?").to_owned();
+        let cover_url = covers::best(&d.card.cover);
+
+        let banner_url = d.banner.clone().or_else(|| cover_url.clone());
+        let banner_art = cover::art(&title, source(banner_url.as_ref()), &self.images, false, cx);
+        let cover_art = cover::art(&title, source(cover_url.as_ref()), &self.images, true, cx);
+        let side = theme.spacing.xl + px(16.0);
+        div()
+            .id("remote-work")
+            .debug_selector(|| "remote-work".into())
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .pb(px(60.0))
+            .child(
+                div()
+                    .relative()
+                    .h(theme.layout.banner)
+                    .flex_none()
+                    .overflow_hidden()
+                    .child(banner_art)
+                    .child(div().absolute().inset_0().bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(gpui::rgba(0x1113_1633), 0.0),
+                        linear_color_stop(c.background, 1.0),
+                    )))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(18.0))
+                            .left(side)
+                            .child(self.back_button(cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .px(side)
+                    .flex()
+                    .gap(px(30.0))
+                    .mt(px(-150.0))
+                    .child(
+                        div()
+                            .w(theme.layout.detail_cover)
+                            .h(theme.layout.detail_cover * 1.5)
+                            .flex_none()
+                            .rounded(theme.radii.md)
+                            .overflow_hidden()
+                            .shadow_lg()
+                            .child(cover_art),
+                    )
+                    .child(Self::info(d, title, cx)),
+            )
+            .when_some(d.synopsis.clone(), |el, text| {
+                el.child(
+                    div()
+                        .px(side)
+                        .mt(px(34.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .text_size(theme.text.title)
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .child(cx.t("remote-work-synopsis")),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(760.0))
+                                .text_size(theme.text.body)
+                                .text_color(c.text_sub)
+                                .child(text),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {
+    url.map_or(cover::Art::Generated, cover::Art::Remote)
+}
+
+/// The label of a release status.
+fn release_label(status: ReleaseStatus) -> &'static str {
+    match status {
+        ReleaseStatus::Finished => "release-finished",
+        ReleaseStatus::Releasing => "release-releasing",
+        ReleaseStatus::NotYetReleased => "release-upcoming",
+        ReleaseStatus::Cancelled => "release-cancelled",
+        ReleaseStatus::Hiatus => "release-hiatus",
+    }
+}
+
+impl Render for RemoteWorkView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        match &self.state {
+            PageState::Ready(d) => {
+                let d = d.clone();
+                self.page(&d, cx)
+            }
+            PageState::Failed(f) => self.message(*f, cx),
+            PageState::Idle | PageState::Loading => div()
+                .id("remote-work")
+                .debug_selector(|| "remote-work".into())
+                .p(theme.spacing.xl)
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(theme.spacing.lg)
+                .child(self.back_button(cx))
+                .child(muted(cx.t("remote-work-loading"), cx))
+                .into_any_element(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{AppContext as _, TestAppContext};
+    use tracker::MediaKind;
+
+    use super::*;
+    use crate::services::{
+        catalog::tests::{catalog, session},
+        fake_catalog::{self, CatalogFake},
+    };
+
+    fn page(fake: &Arc<CatalogFake>, cx: &mut TestAppContext) -> Entity<RemoteWorkView> {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let c = catalog(fake, Some(session(None)));
+        services.update(cx, |s, _| s.set_catalog(c));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        cx.new(|cx| RemoteWorkView::new(services, images, cx))
+    }
+
+    fn open(view: &Entity<RemoteWorkView>, key: RemoteKey, cx: &mut TestAppContext) -> PageState {
+        view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.state().clone()),
+            PageState::Loading
+        );
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| v.state().clone())
+    }
+
+    #[gpui::test]
+    fn the_page_shows_what_the_tracker_says(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(MediaKind::Manga, 8, "Ember Library", false);
+        let view = page(&fake, cx);
+        let PageState::Ready(d) = open(&view, key, cx) else {
+            panic!("not shown");
+        };
+        assert_eq!(d.card.media.title.preferred(), Some("Ember Library"));
+        assert_eq!(d.synopsis.as_deref(), Some("The story of Ember Library."));
+        let meta = cx.update(|cx| RemoteWorkView::meta(&d, cx));
+        assert_eq!(meta, "40 chapters · 2031 · Releasing");
+        // Opening it again does not ask again.
+        view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+        assert_eq!(fake.count("details"), 1);
+    }
+
+    #[gpui::test]
+    fn an_adult_work_is_hidden_with_a_neutral_message(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(MediaKind::Anime, 9, "Night Garden", true);
+        let view = page(&fake, cx);
+        assert_eq!(open(&view, key, cx), PageState::Failed(Failure::Hidden));
+        let text = cx.update(|cx| cx.t(Failure::Hidden.message()).to_string());
+        assert!(!text.to_lowercase().contains("adult"), "{text}");
+    }
+
+    #[gpui::test]
+    fn errors_say_what_happened_and_offline_can_be_retried(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
+        let view = page(&fake, cx);
+        let missing = RemoteKey {
+            kind: MediaKind::Anime,
+            id: tracker::RemoteId(404),
+        };
+        assert_eq!(
+            open(&view, missing, cx),
+            PageState::Failed(Failure::NotFound)
+        );
+        fake.fail_next(Error::Transport("offline".into()));
+        assert_eq!(open(&view, key, cx), PageState::Failed(Failure::Offline));
+        // Opening the same work again tries again.
+        assert!(matches!(open(&view, key, cx), PageState::Ready(_)));
+    }
+
+    #[gpui::test]
+    fn without_a_tracker_the_page_says_so(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let view = cx.new(|cx| RemoteWorkView::new(services, images, cx));
+        let key = RemoteKey {
+            kind: MediaKind::Anime,
+            id: tracker::RemoteId(1),
+        };
+        view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.state().clone()),
+            PageState::Failed(Failure::Unavailable)
+        );
+    }
+}
