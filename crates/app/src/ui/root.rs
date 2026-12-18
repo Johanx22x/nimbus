@@ -439,7 +439,8 @@ impl AppRoot {
 
     /// Tells the screen now on top what it shows.
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
-        self.sync_seen(cx);
+        // Opened first, then told it is shown: shown first, a page would
+        // start again the reads of the work it had open before.
         if let Route::Work(work) = self.history.current() {
             let label = self.back_label(cx);
             if let Some(remote) = self.remote_only(work, cx) {
@@ -449,6 +450,7 @@ impl AppRoot {
             }
             self.work.update(cx, |w, cx| w.open(work, label, cx));
         }
+        self.sync_seen(cx);
     }
 
     /// The tracker work behind `key` when it is not in the library or the
@@ -942,6 +944,65 @@ mod tests {
             custom_lists: std::collections::BTreeMap::default(),
             owner: None,
         }
+    }
+
+    #[gpui::test]
+    fn opening_another_work_reads_only_that_work(cx: &mut TestAppContext) {
+        use crate::{
+            services::{
+                catalog::{Catalog, tests::session},
+                session::SharedSession,
+            },
+            ui::work_details::tests as fixtures,
+        };
+        init(cx);
+        let fake = fixtures::fake();
+        let (jobs, runner) = fixtures::held();
+        let shared = SharedSession::default();
+        shared.set(Some(session(None)));
+        let catalog = Arc::new(Catalog::new(fake.clone(), shared, runner, Arc::new(|| {})));
+        let services = cx.new(|_| Services::detached());
+        let lists = RemoteSnapshot {
+            entries: vec![
+                fake::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 7),
+                fake::entry(RKind::Manga, 2, "Ember Library", ListStatus::Current, 10),
+            ],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| {
+            s.set_catalog(catalog);
+            s.apply(Event::Remote(Arc::new(lists)), cx);
+        });
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        let work = |kind, id| {
+            Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+                kind,
+                id: tracker::RemoteId(id),
+            }))
+        };
+        let take = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            std::mem::take(&mut *jobs.lock().unwrap())
+        };
+        drop(take(cx));
+        root.update(cx, |r, cx| r.navigate(work(RKind::Anime, 1), cx));
+        // The first work's page arrives; its sections are asked for, and
+        // left unread when the page is hidden.
+        for job in take(cx) {
+            job();
+        }
+        assert_eq!(take(cx).len(), 3);
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        drop(take(cx));
+        root.update(cx, |r, cx| r.navigate(work(RKind::Manga, 2), cx));
+        assert_eq!(
+            take(cx).len(),
+            1,
+            "the second work's page, nothing of the first"
+        );
     }
 
     #[gpui::test]
