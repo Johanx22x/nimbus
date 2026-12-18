@@ -1011,7 +1011,14 @@ impl WorkView {
             })
     }
 
-    fn info(&self, item: &Item, header: Header, cx: &mut Context<Self>) -> AnyElement {
+    /// The header's details; `synopsis` goes under the title.
+    fn info(
+        &self,
+        item: &Item,
+        header: Header,
+        synopsis: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let key = item.key;
         let can_continue = item.local.is_some() && item.tab == MediaKind::Manga;
@@ -1056,6 +1063,7 @@ impl WorkView {
                 work_header::title(item.title.clone().into(), header.title, cx)
                     .debug_selector(|| "work-title".into()),
             )
+            .children(synopsis)
             .child(
                 div()
                     .flex()
@@ -1286,7 +1294,17 @@ impl WorkView {
             window.request_animation_frame();
         }
         let back = self.back_button(cx);
-        let info = self.info(&item, header, cx);
+        // The tracker's synopsis, for a work with an entry there.
+        let synopsis = self
+            .tracked
+            .details()
+            .filter(|_| item.remote.is_some())
+            .and_then(|d| d.synopsis.as_deref())
+            .map(|text| {
+                let width = details::synopsis_width(cb.width, header);
+                details::synopsis(text, width, &self.tracked, window, cx)
+            });
+        let info = self.info(&item, header, synopsis, cx);
         let page = page
             .child(page_row(cb, work_header::banner_band(banner_art, back, cx)))
             .child(page_row(cb, work_header::top(header, cover_art, info, cx)));

@@ -99,8 +99,6 @@ pub struct RemoteWorkView {
     images: Entity<ImageCache>,
     back_label: SharedString,
     scroll: SmoothScrollHandle,
-    /// Whether the whole synopsis is shown.
-    synopsis_open: bool,
     /// The work's page and its sections.
     tracked: Tracked,
 }
@@ -141,7 +139,6 @@ impl RemoteWorkView {
             images,
             back_label: SharedString::default(),
             scroll: SmoothScrollHandle::new(),
-            synopsis_open: false,
             tracked: Tracked::new(services),
         }
     }
@@ -174,12 +171,6 @@ impl RemoteWorkView {
         self.tracked.more(part, cx);
     }
 
-    /// Shows the whole synopsis, or cuts it short again.
-    pub fn toggle_synopsis(&mut self, cx: &mut Context<Self>) {
-        self.synopsis_open = !self.synopsis_open;
-        cx.notify();
-    }
-
     /// Sets the clock the page reads, for tests.
     #[cfg(test)]
     pub(crate) fn set_now(&mut self, now: u64) {
@@ -190,9 +181,7 @@ impl RemoteWorkView {
     /// shown. `back_label` names where the back button returns.
     pub fn open(&mut self, key: RemoteKey, back_label: SharedString, cx: &mut Context<Self>) {
         self.back_label = back_label;
-        if self.tracked.open(key, cx) {
-            self.synopsis_open = false;
-        }
+        self.tracked.open(key, cx);
         cx.notify();
     }
 
@@ -344,11 +333,10 @@ impl RemoteWorkView {
     /// The header's details: kind, format, counts and season; the title
     /// and the other titles; the list status; and the synopsis.
     fn info(
-        &self,
         d: &MediaDetails,
         title: String,
         header: Header,
-        long: bool,
+        synopsis: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx).clone();
@@ -413,60 +401,8 @@ impl RemoteWorkView {
                 )
             })
             .child(div().flex().child(status))
-            .children(self.synopsis(d, long, cx))
+            .children(synopsis)
             .into_any_element()
-    }
-
-    /// The synopsis, when the tracker has one: three lines until "Read
-    /// more".
-    /// `long` says whether it runs past those lines at the page's width.
-    fn synopsis(&self, d: &MediaDetails, long: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = Theme::get(cx).clone();
-        let text = d.synopsis.clone()?;
-        let open = self.synopsis_open;
-        let toggle = long.then(|| {
-            let c = theme.colors;
-            let label = cx.t(if open {
-                "remote-work-read-less"
-            } else {
-                "remote-work-read-more"
-            });
-            let el = div()
-                .id("remote-work-read-more")
-                .debug_selector(|| "remote-work-read-more".into())
-                .flex_none()
-                .text_size(theme.text.caption)
-                .font_weight(theme.weights.semibold)
-                .text_color(c.accent_hover)
-                .cursor_pointer()
-                .hover(move |s| s.text_color(c.text))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_synopsis(cx)));
-            super::focusable(el, &theme).child(label)
-        });
-        Some(
-            div()
-                .debug_selector(|| "remote-work-synopsis".into())
-                .mt(px(6.0))
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .debug_selector(|| "remote-work-synopsis-text".into())
-                        .w_full()
-                        .max_w(px(SYNOPSIS_MAX))
-                        .text_size(theme.text.body)
-                        .line_height(gpui::relative(theme.line.base))
-                        .text_color(theme.colors.text_sub)
-                        .when(long && !open, |d| {
-                            d.line_clamp(SYNOPSIS_LINES).text_ellipsis()
-                        })
-                        .child(text),
-                )
-                .children(toggle)
-                .into_any_element(),
-        )
     }
 
     /// The page for `d` in `cb`.
@@ -490,10 +426,11 @@ impl RemoteWorkView {
             theme.radii.md,
             cx,
         );
-        let long = d.synopsis.as_deref().is_some_and(|text| {
-            synopsis_lines(text, synopsis_width(cb.width, header), window, &theme) > SYNOPSIS_LINES
+        let synopsis = d.synopsis.as_deref().map(|text| {
+            let width = details::synopsis_width(cb.width, header);
+            details::synopsis(text, width, &self.tracked, window, cx)
         });
-        let info = self.info(d, title, header, long, cx);
+        let info = Self::info(d, title, header, synopsis, cx);
         let t = &self.tracked;
         let tabs = details::tabs(t.tab(), d.card.media.kind, cx);
         let none = Sections::default();
@@ -586,47 +523,6 @@ pub(super) const SIDE_PANEL: f32 = 260.0;
 
 /// The narrowest page box that keeps the side panel beside the sections.
 pub(super) const SIDE_BESIDE_FROM: f32 = 900.0;
-
-/// Widest a synopsis runs (`max-width: 760px`).
-const SYNOPSIS_MAX: f32 = 760.0;
-
-/// Lines of the synopsis shown until "Read more".
-const SYNOPSIS_LINES: usize = 3;
-
-/// How wide the synopsis runs in a page box `width` wide: the details'
-/// column, at most [`SYNOPSIS_MAX`].
-fn synopsis_width(width: Pixels, header: Header) -> Pixels {
-    let column = if header.stacked {
-        width
-    } else {
-        (width - header.cover - px(work_header::COVER_GAP)).min(px(work_header::INFO_MAX))
-    };
-    column.min(px(SYNOPSIS_MAX)).max(px(0.0))
-}
-
-/// The lines `text` takes wrapped at `width` in the synopsis' type.
-fn synopsis_lines(text: &str, width: Pixels, window: &Window, theme: &Theme) -> usize {
-    let run = gpui::TextRun {
-        len: text.len(),
-        font: gpui::font(theme.font_family.clone()),
-        color: gpui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_text(
-            SharedString::from(text.to_owned()),
-            theme.text.body,
-            &[run],
-            Some(width),
-            None,
-        )
-        .map_or(usize::MAX, |lines| {
-            lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum()
-        })
-}
 
 /// The titles that are not `shown`, native first: "凧の季節 · Tako no
 /// Kisetsu".
@@ -947,7 +843,7 @@ mod tests {
                 panic!("not shown");
             };
             d.synopsis = Some("A long synopsis. ".repeat(600));
-            v.synopsis_open = true;
+            v.tracked.open_synopsis();
             cx.notify();
         });
         let scroll = view.read_with(cx, |v, _| v.scroll.clone());
@@ -1115,7 +1011,7 @@ mod tests {
         );
         let text = cx.debug_bounds("remote-work-synopsis-text").expect("drawn");
         assert!(
-            (text.size.width - px(SYNOPSIS_MAX)).abs() <= px(0.5),
+            (text.size.width - px(details::SYNOPSIS_MAX)).abs() <= px(0.5),
             "{text:?}"
         );
     }
@@ -1139,7 +1035,7 @@ mod tests {
         cx.update(|window, cx| {
             let theme = Theme::get(cx).clone();
             let mut n = 1;
-            while synopsis_lines(&"kite ".repeat(n + 1), width, window, &theme) <= lines {
+            while details::synopsis_lines(&"kite ".repeat(n + 1), width, window, &theme) <= lines {
                 n += 1;
             }
             "kite ".repeat(n)
@@ -1155,12 +1051,12 @@ mod tests {
         );
         // Three full lines at 760 px: no more to read, however many
         // characters that is.
-        let three = words_for(3, px(SYNOPSIS_MAX), cx);
+        let three = words_for(3, px(details::SYNOPSIS_MAX), cx);
         assert!(three.chars().count() > 240, "longer than a fixed count");
         set_synopsis(&view, &three, cx);
         assert!(cx.debug_bounds("remote-work-read-more").is_none());
         let text = cx.debug_bounds("remote-work-synopsis-text").expect("drawn");
-        assert!((text.size.width - px(SYNOPSIS_MAX)).abs() <= px(0.5));
+        assert!((text.size.width - px(details::SYNOPSIS_MAX)).abs() <= px(0.5));
         // A word more runs to a fourth line.
         set_synopsis(&view, &format!("{three}kite"), cx);
         assert!(cx.debug_bounds("remote-work-read-more").is_some());
@@ -1169,10 +1065,10 @@ mod tests {
     #[gpui::test]
     fn a_narrow_page_cuts_short_what_fits_a_wide_one(cx: &mut TestAppContext) {
         let (view, _, _, cx) = framed(cx, 880.0, 600.0, true);
-        let three = words_for(3, px(SYNOPSIS_MAX), cx);
+        let three = words_for(3, px(details::SYNOPSIS_MAX), cx);
         set_synopsis(&view, &three, cx);
         let text = cx.debug_bounds("remote-work-synopsis-text").expect("drawn");
-        assert!(text.size.width < px(SYNOPSIS_MAX), "{text:?}");
+        assert!(text.size.width < px(details::SYNOPSIS_MAX), "{text:?}");
         assert!(cx.debug_bounds("remote-work-read-more").is_some());
         // Measured at the width it is really drawn.
         let fits = words_for(3, text.size.width, cx);

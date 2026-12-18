@@ -390,3 +390,32 @@ fn a_hidden_page_skips_image_redraws_and_redraws_when_shown(cx: &mut TestAppCont
     rig.draw();
     assert!(frames(&mut rig) > hidden, "shown again, it redraws");
 }
+
+#[gpui::test]
+fn the_header_has_the_trackers_synopsis_with_read_more_when_long(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    fake.edit_work(1, |d| d.synopsis = Some("A kite festival. ".repeat(60)));
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        inline_runner(),
+        LocalSnapshot::default(),
+        (1600.0, 1200.0),
+        listed(RKind::Anime, 1),
+    );
+    let text = rig
+        .bounds("remote-work-synopsis-text")
+        .expect("the synopsis");
+    let info = rig.bounds("work-info").expect("the details");
+    assert!(text.left() >= info.left() && text.right() <= info.right());
+    rig.click("remote-work-read-more");
+    assert!(rig.view.read_with(rig.cx, |v, _| v.tracked.synopsis_open()));
+    // A short one has nothing more to read.
+    fake.edit_work(2, |d| d.synopsis = Some("Short.".into()));
+    rig.view.update(rig.cx, |v, cx| {
+        v.open(listed(RKind::Manga, 2), "Library".into(), cx);
+    });
+    rig.draw();
+    assert!(rig.has("remote-work-synopsis-text"));
+    assert!(!rig.has("remote-work-read-more"));
+}

@@ -13,11 +13,12 @@
 //! reads: nothing writes to the tracker.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     sync::Arc,
 };
 
-use gpui::{Context, Entity, EventEmitter, Task};
+use gpui::{Context, Entity, EventEmitter, Pixels, Task, Window};
 use tracker::{Error, MediaDetails, MediaKind as RemoteKind, sync::WorkKey as RemoteKey};
 
 use super::{
@@ -48,6 +49,7 @@ pub trait TrackedHost: EventEmitter<Navigate> + Sized + 'static {
 }
 
 /// The tracker part of a page: the work's page and its sections.
+#[allow(clippy::struct_excessive_bools)] // Separate switches of what the page shows.
 pub struct Tracked {
     services: Entity<Services>,
     key: Option<RemoteKey>,
@@ -62,6 +64,11 @@ pub struct Tracked {
     tab: Tab,
     /// Whether spoiler tags are shown.
     spoilers: bool,
+    /// Whether the whole synopsis is shown.
+    synopsis_open: bool,
+    /// Whether the last synopsis measured runs past its lines, with the
+    /// width and text it was measured at.
+    synopsis_fit: RefCell<Option<(Pixels, String, bool)>>,
     /// Episode or chapter rows drawn.
     rows: usize,
     /// Whether the page is on screen: sections are read only then.
@@ -93,6 +100,8 @@ impl Tracked {
             failed_at: None,
             tab: Tab::Overview,
             spoilers: false,
+            synopsis_open: false,
+            synopsis_fit: RefCell::new(None),
             rows: details::ROWS_STEP,
             visible: true,
             episodes_wanted: true,
@@ -177,6 +186,7 @@ impl Tracked {
             self.stop_reads();
             self.tab = Tab::Overview;
             self.spoilers = false;
+            self.synopsis_open = false;
             self.rows = details::ROWS_STEP;
         }
         if other || self.stale(cx) || self.state == PageState::Idle || self.may_retry() {
@@ -288,6 +298,45 @@ impl Tracked {
     pub fn toggle_spoilers<V: TrackedHost>(&mut self, cx: &mut Context<V>) {
         self.spoilers = !self.spoilers;
         cx.notify();
+    }
+
+    /// Whether the whole synopsis is shown.
+    #[must_use]
+    pub fn synopsis_open(&self) -> bool {
+        self.synopsis_open
+    }
+
+    /// Shows the whole synopsis, or cuts it short again.
+    pub fn toggle_synopsis<V: TrackedHost>(&mut self, cx: &mut Context<V>) {
+        self.synopsis_open = !self.synopsis_open;
+        cx.notify();
+    }
+
+    /// Shows the whole synopsis, for tests.
+    #[cfg(test)]
+    pub(crate) fn open_synopsis(&mut self) {
+        self.synopsis_open = true;
+    }
+
+    /// Whether `text` runs past the synopsis' lines at `width`; measured
+    /// again only when either changed.
+    #[must_use]
+    pub fn synopsis_long(
+        &self,
+        text: &str,
+        width: Pixels,
+        window: &Window,
+        theme: &crate::theme::Theme,
+    ) -> bool {
+        if let Some((w, t, long)) = &*self.synopsis_fit.borrow()
+            && *w == width
+            && t == text
+        {
+            return *long;
+        }
+        let long = details::synopsis_lines(text, width, window, theme) > details::SYNOPSIS_LINES;
+        *self.synopsis_fit.borrow_mut() = Some((width, text.to_owned(), long));
+        long
     }
 
     /// Draws more episode or chapter rows.

@@ -17,7 +17,7 @@ use std::{collections::HashMap, sync::Arc, time::SystemTime};
 use fluent_bundle::FluentArgs;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use tracker::{
@@ -32,7 +32,7 @@ use super::{
     icons::{Icon, icon},
     muted,
     remote_work::{self, Failure},
-    tracked::TrackedHost,
+    tracked::{Tracked, TrackedHost},
     work_header,
 };
 use crate::{
@@ -672,6 +672,105 @@ fn text_button<V: TrackedHost>(
         .hover(move |s| s.text_color(c.text))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)));
     super::focusable(el, &theme).child(label).into_any_element()
+}
+
+/// Widest a synopsis runs (`max-width: 760px`).
+pub const SYNOPSIS_MAX: f32 = 760.0;
+
+/// Lines of the synopsis shown until "Read more".
+pub const SYNOPSIS_LINES: usize = 3;
+
+/// How wide the synopsis runs in a page box `width` wide: the details'
+/// column, at most [`SYNOPSIS_MAX`].
+#[must_use]
+pub fn synopsis_width(width: Pixels, header: super::work_header::Header) -> Pixels {
+    let column = if header.stacked {
+        width
+    } else {
+        (width - header.cover - px(super::work_header::COVER_GAP))
+            .min(px(super::work_header::INFO_MAX))
+    };
+    column.min(px(SYNOPSIS_MAX)).max(px(0.0))
+}
+
+/// The lines `text` takes wrapped at `width` in the synopsis' type.
+#[must_use]
+pub fn synopsis_lines(text: &str, width: Pixels, window: &Window, theme: &Theme) -> usize {
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: gpui::font(theme.font_family.clone()),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_text(
+            SharedString::from(text.to_owned()),
+            theme.text.body,
+            &[run],
+            Some(width),
+            None,
+        )
+        .map_or(usize::MAX, |lines| {
+            lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum()
+        })
+}
+
+/// The synopsis: three lines, with "Read more" when it runs past them
+/// at `width`, the width it is drawn.
+pub fn synopsis<V: TrackedHost>(
+    text: &str,
+    width: Pixels,
+    tracked: &Tracked,
+    window: &Window,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let theme = Theme::get(cx).clone();
+    let long = tracked.synopsis_long(text, width, window, &theme);
+    let open = tracked.synopsis_open();
+    let toggle = long.then(|| {
+        let c = theme.colors;
+        let label = cx.t(if open {
+            "remote-work-read-less"
+        } else {
+            "remote-work-read-more"
+        });
+        let el = div()
+            .id("remote-work-read-more")
+            .debug_selector(|| "remote-work-read-more".into())
+            .flex_none()
+            .text_size(theme.text.caption)
+            .font_weight(theme.weights.semibold)
+            .text_color(c.accent_hover)
+            .cursor_pointer()
+            .hover(move |s| s.text_color(c.text))
+            .on_click(cx.listener(|this, _, _, cx| this.tracked().toggle_synopsis(cx)));
+        super::focusable(el, &theme).child(label)
+    });
+    div()
+        .debug_selector(|| "remote-work-synopsis".into())
+        .mt(px(6.0))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(4.0))
+        .child(
+            div()
+                .debug_selector(|| "remote-work-synopsis-text".into())
+                .w_full()
+                .max_w(px(SYNOPSIS_MAX))
+                .text_size(theme.text.body)
+                .line_height(gpui::relative(theme.line.base))
+                .text_color(theme.colors.text_sub)
+                .when(long && !open, |d| {
+                    d.line_clamp(SYNOPSIS_LINES).text_ellipsis()
+                })
+                .child(SharedString::from(text.to_owned())),
+        )
+        .children(toggle)
+        .into_any_element()
 }
 
 /// Grey blocks where a section's content goes while it loads.
