@@ -445,6 +445,26 @@ fn a_read_chapter_stays_read_when_a_page_is_turned_in_it(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn leaving_before_the_chapter_arrives_cancels_it(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    let key = WorkKey::Local(app.work);
+    app.root.update(app.cx, |r, cx| {
+        r.navigate(Route::Reader(key), cx);
+        r.navigate(Route::Library, cx);
+    });
+    app.draw();
+    assert!(app.view().is_none(), "no reader over the library");
+    assert_eq!(app.route(), Route::Library);
+
+    app.root
+        .update(app.cx, |r, cx| r.navigate(Route::Reader(key), cx));
+    app.cx.simulate_keystrokes("alt-left");
+    app.draw();
+    assert!(app.view().is_none(), "back cancels it too");
+    assert_eq!(app.route(), Route::Library, "and stays put");
+}
+
+#[gpui::test]
 fn the_last_page_is_written_as_the_app_quits(cx: &mut TestAppContext) {
     let mut app = app(cx);
     app.continue_reading();

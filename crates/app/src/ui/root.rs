@@ -299,7 +299,7 @@ impl AppRoot {
 
     /// Whether the reader covers the window.
     fn reader_full(&self, cx: &gpui::App) -> bool {
-        self.reading.read(cx).presentation(cx) == Some(Presentation::Full)
+        self.reading.read(cx).covers(cx)
     }
 
     /// Ends a full reader, saving its progress: the user asked for a screen

@@ -199,8 +199,8 @@ pub struct Reading {
     services: Entity<Services>,
     images: Entity<ImageCache>,
     session: Option<Session>,
-    /// A chapter being read off disk.
-    opening: Option<Task<()>>,
+    /// A chapter being read off disk, and whether it opens full.
+    opening: Option<(Task<()>, bool)>,
     /// The last chapter asked for could not be opened.
     failed: bool,
 }
@@ -246,6 +246,14 @@ impl Reading {
     #[must_use]
     pub fn chapter(&self) -> Option<ChapterId> {
         self.session.as_ref().map(Session::chapter)
+    }
+
+    /// Whether the reader covers the window, or is about to: a chapter
+    /// opening full counts, so that leaving it before it arrives cancels it.
+    #[must_use]
+    pub fn covers(&self, cx: &App) -> bool {
+        self.presentation(cx) == Some(Presentation::Full)
+            || self.opening.as_ref().is_some_and(|(_, full)| *full)
     }
 
     /// Whether the chapter was finished here and another one follows it.
@@ -302,7 +310,7 @@ impl Reading {
             let book = open_book(&folder, &loaded.rows[index]);
             Ok::<_, storage::Error>(Some((loaded, folder, index, start, book)))
         });
-        self.opening = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let opened = read.await;
             let _ = this.update(cx, |this, cx| {
                 this.opening = None;
@@ -330,7 +338,8 @@ impl Reading {
                     Err(e) => this.fail(&e, cx),
                 }
             });
-        }));
+        });
+        self.opening = Some((task, true));
     }
 
     /// Opens the chapter after the one open, in the same presentation.
@@ -348,7 +357,8 @@ impl Reading {
         let read = cx
             .background_executor()
             .spawn(async move { open_book(&path, &row) });
-        self.opening = Some(cx.spawn(async move |this, cx| {
+        let full = s.view.read(cx).presentation() == Presentation::Full;
+        let task = cx.spawn(async move |this, cx| {
             let opened = read.await;
             let _ = this.update(cx, |this, cx| {
                 this.opening = None;
@@ -375,7 +385,8 @@ impl Reading {
                     Err(e) => this.fail(&e, cx),
                 }
             });
-        }));
+        });
+        self.opening = Some((task, full));
     }
 
     fn fail(&mut self, error: &dyn std::fmt::Display, cx: &mut Context<Self>) {
@@ -498,9 +509,11 @@ impl Reading {
             .record_progress(chapter, progress, cx);
     }
 
-    /// Ends the session, saving what the reader's debounce still held. The
-    /// root calls it when the user leaves the full reader for a screen.
+    /// Ends the session, saving what the reader's debounce still held, and
+    /// drops a chapter still opening. The root calls it when the user
+    /// leaves the full reader for a screen.
     pub fn end(&mut self, cx: &mut Context<Self>) {
+        self.opening = None;
         if self.end_quietly(cx) {
             cx.emit(ReadingEvent::Release);
             cx.notify();
