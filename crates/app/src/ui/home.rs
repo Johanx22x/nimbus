@@ -459,13 +459,7 @@ impl HomeView {
         div()
             .absolute()
             .inset_0()
-            .child(cover::item_cover(
-                item,
-                &self.services,
-                &self.images,
-                false,
-                cx,
-            ))
+            .child(cover::item_banner(item, &self.images, cx))
             .into_any_element()
     }
 
@@ -473,7 +467,7 @@ impl HomeView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let on = ix == self.carousel.index;
-        let art = cover::item_cover(&slide.item, &self.services, &self.images, false, cx);
+        let art = cover::item_cover(&slide.item, &self.images, false, cx);
         let start = self.carousel.elapsed.as_secs_f32() / INTERVAL.as_secs_f32();
         let left = INTERVAL.saturating_sub(self.carousel.elapsed);
         let bar = on.then(|| {
@@ -796,7 +790,7 @@ impl HomeView {
             .enumerate()
             .map(|(ix, item)| {
                 let route = home::open_target(item);
-                let art = cover::item_cover(item, &self.services, &self.images, true, cx);
+                let art = cover::item_cover(item, &self.images, true, cx);
                 div()
                     .id(("recent", ix))
                     .debug_selector(move || format!("recent-{ix}"))
@@ -1306,15 +1300,43 @@ mod tests {
         assert_eq!(fake.count("airing"), 1);
         let before = view.read_with(cx, |v, _| v.rebuilds());
         // The fetch ended: the services say so, and Home builds again.
-        services.update(cx, |s, cx| s.apply(Event::Upstream(Vec::new()), cx));
+        services.update(cx, |s, cx| s.apply(Event::Upstream, cx));
         cx.run_until_parked();
         assert_eq!(view.read_with(cx, |v, _| v.rebuilds()), before + 1);
-        services.update(cx, |s, cx| s.apply(Event::Upstream(Vec::new()), cx));
+        services.update(cx, |s, cx| s.apply(Event::Upstream, cx));
         cx.run_until_parked();
         assert_eq!(
             fake.count("airing"),
             1,
             "rebuilds read the cache, not the network"
         );
+    }
+
+    #[gpui::test]
+    fn the_spotlight_and_cards_show_the_list_art(cx: &mut TestAppContext) {
+        use crate::ui::cover::testing::{Recorder, url, with_art};
+        let recorder = Recorder::install(cx);
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        let remote = RemoteSnapshot {
+            entries: vec![with_art(fake::entry(
+                RKind::Anime,
+                1,
+                "Show 1",
+                ListStatus::Current,
+                1,
+            ))],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (_view, cx) =
+            cx.add_window_view(|window, cx| HomeView::new(services, images, window, cx));
+        cx.run_until_parked();
+        assert!(
+            recorder.asked(&url("list-banner/1.png")),
+            "the spotlight's banner"
+        );
+        assert!(recorder.asked(&url("list-cover/1.png")), "the cards' cover");
     }
 }

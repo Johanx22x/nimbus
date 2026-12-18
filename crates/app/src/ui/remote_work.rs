@@ -477,7 +477,7 @@ mod tests {
             fake.clone(),
             shared.clone(),
             runner,
-            Arc::new(|_| {}),
+            Arc::new(|| {}),
         ));
         services.update(cx, |s, _| s.set_catalog(c));
         let images = cx.new(|_| ImageCache::new(1024 * 1024));

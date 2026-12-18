@@ -25,13 +25,12 @@ use std::{
 
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
-    DiscoverFilters, DiscoverList, Error, Genre, ImageUrl, MediaCard, MediaDetails, MediaKind,
-    PageRequest, ResultPage, SearchQuery, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
+    DiscoverFilters, DiscoverList, Error, Genre, MediaCard, MediaDetails, MediaKind, PageRequest,
+    ResultPage, SearchQuery, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
 };
 
 use super::{
     airing::{AiringCache, CacheTimes},
-    covers,
     session::{Session, SharedSession},
 };
 
@@ -122,16 +121,9 @@ pub const AIRING_PER_PAGE: u8 = 50;
 /// airs is a few hundred episodes, well under this.
 pub const MAX_AIRING_PAGES: u32 = 40;
 
-/// What a catalogue read found that the UI keeps: cover addresses by
-/// work, for the works it shows without a page of their own.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Update {
-    /// Each work's cover, as the tracker sent it.
-    pub covers: Vec<(RemoteKey, ImageUrl)>,
-}
-
-/// Called after a background read finishes, from its thread.
-pub type Notify = Arc<dyn Fn(Update) + Send + Sync>;
+/// Called after a background read finishes, from its thread, so screens
+/// can ask again.
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// The catalogue reads. Shared behind an [`Arc`]; every method takes
 /// `&self` and may block.
@@ -332,24 +324,6 @@ impl Catalog {
             })
         })
     }
-
-    /// The covers found in `episodes`, for [`Update::covers`].
-    pub(super) fn covers_of(episodes: &[AiringEpisode]) -> Vec<(RemoteKey, ImageUrl)> {
-        episodes
-            .iter()
-            .filter_map(|e| {
-                let card = e.card.as_ref()?;
-                let url = covers::best(&card.cover)?;
-                Some((
-                    RemoteKey {
-                        kind: card.media.kind,
-                        id: card.media.id,
-                    },
-                    url,
-                ))
-            })
-            .collect()
-    }
 }
 
 /// A lock that a panicking reader cannot poison for the rest.
@@ -391,7 +365,7 @@ pub(crate) mod tests {
             fake.clone(),
             shared,
             inline_runner(),
-            Arc::new(|_| {}),
+            Arc::new(|| {}),
         ))
     }
 

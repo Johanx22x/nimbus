@@ -581,7 +581,13 @@ impl ScheduleView {
         } else {
             cx.t_args("schedule-episode", &args)
         };
-        let art = cover::cover(&e.title, e.cover.as_deref(), &self.images, false, cx);
+        let art = cover::art(
+            &e.title,
+            cover::source(e.cover.as_deref(), e.cover_url.as_ref()),
+            &self.images,
+            false,
+            cx,
+        );
         div()
             .id((SharedString::from(format!("schedule-entry-{d}")), n))
             .debug_selector(move || format!("schedule-entry-{d}-{n}"))
@@ -718,7 +724,13 @@ impl ScheduleView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let route = e.route;
-        let art = cover::cover(&e.title, e.cover.as_deref(), &self.images, false, cx);
+        let art = cover::art(
+            &e.title,
+            cover::source(e.cover.as_deref(), e.cover_url.as_ref()),
+            &self.images,
+            false,
+            cx,
+        );
         div()
             .id((SharedString::from(format!("schedule-mini-{i}")), n))
             .debug_selector(move || format!("schedule-mini-{i}-{n}"))
@@ -1088,13 +1100,13 @@ mod tests {
         cx.update(|cx| cx.set_global(Schedules(global)));
         let services = cx.new(|_| Services::detached());
         let remote = RemoteSnapshot {
-            entries: vec![fake::entry(
+            entries: vec![crate::ui::cover::testing::with_art(fake::entry(
                 RKind::Anime,
                 1,
                 "Kite Season",
                 ListStatus::Current,
                 3,
-            )],
+            ))],
             ..RemoteSnapshot::default()
         };
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
@@ -1166,6 +1178,33 @@ mod tests {
             r.opened.lock().unwrap().as_slice(),
             [Route::Work(WorkKey::Remote(key(1)))]
         );
+    }
+
+    #[gpui::test]
+    fn entries_on_my_lists_show_the_list_cover_in_both_views(cx: &mut TestAppContext) {
+        use crate::ui::cover::testing::{Recorder, url};
+        let cover = url("list-cover/1.png");
+        let week = Recorder::install(cx);
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        assert!(r.drawn("schedule-entry-0-0"));
+        assert!(week.asked(&cover), "the week view");
+
+        // In the month view, with a fresh downloader and the cover gone
+        // from the image cache, the month view asks for it itself.
+        r.click("schedule-view-month");
+        let month = Arc::new(crate::ui::cover::testing::Recorder::default());
+        let fetch: Arc<dyn crate::services::covers::CoverFetch> = month.clone();
+        r.cx.update(|_, cx| {
+            cx.set_global(crate::services::covers::Covers::with(fetch));
+        });
+        let images = r.view.read_with(r.cx, |v, _| v.images.clone());
+        let key: SharedString = format!("cover-url:{cover}").into();
+        images.update(r.cx, |c, cx| c.forget(&key, cx));
+        r.view.update(r.cx, |_, cx| cx.notify());
+        r.cx.run_until_parked();
+        assert_eq!(r.cursor().view, View::Month);
+        assert!(month.asked(&cover), "the month view");
     }
 
     #[gpui::test]
@@ -1403,7 +1442,7 @@ mod tests {
 
     fn announce_new_data(r: &mut Rig<'_>) {
         let services = r.services.clone();
-        services.update(r.cx, |s, cx| s.apply(Event::Upstream(Vec::new()), cx));
+        services.update(r.cx, |s, cx| s.apply(Event::Upstream, cx));
         r.cx.run_until_parked();
     }
 

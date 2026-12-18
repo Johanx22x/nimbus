@@ -1074,7 +1074,7 @@ mod tests {
             fake.clone(),
             shared.clone(),
             runner,
-            Arc::new(|_| {}),
+            Arc::new(|| {}),
         ));
         let services = cx.new(|_| Services::detached());
         services.update(cx, |s, _| s.set_catalog(catalog));

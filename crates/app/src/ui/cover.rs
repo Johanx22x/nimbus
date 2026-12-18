@@ -4,10 +4,10 @@
 //! Covers: the first page of a work's first chapter, scaled down off the
 //! UI thread and kept in the image cache. A work on the tracker shows the
 //! cover image the tracker provides for it, as metadata of the user's own
-//! list entries and of the works they look up; it is downloaded through
-//! [`Covers`] and decoded off the UI thread too. A work with neither, or
-//! an image that does not load, gets generated art: a gradient picked
-//! from its title, with the title on it.
+//! list entries (sent with the lists) and of the works they look up; it
+//! is downloaded through [`Covers`] and decoded off the UI thread too. A
+//! work with neither, or an image that does not load, gets generated art:
+//! a gradient picked from its title, with the title on it.
 
 use std::{io::Cursor, path::Path, sync::Arc};
 
@@ -21,7 +21,7 @@ use tracker::ImageUrl;
 
 use crate::{
     images::{ImageCache, ImageInput, ImageState, Loader},
-    services::{Services, covers::Covers, library::Item},
+    services::{covers::Covers, library::Item},
     theme::Theme,
 };
 
@@ -36,16 +36,30 @@ pub enum Art<'a> {
     Generated,
 }
 
-/// The cover source of `item`: its first page on disk, else the cover a
-/// catalogue read found for it, else generated art.
+/// A cover source: the first page of `file` if there is one, else the
+/// tracker's image at `url`, else generated art.
 #[must_use]
-pub fn art_of<'a>(item: &'a Item, services: &'a Services) -> Art<'a> {
-    if let Some(file) = item.cover.as_deref() {
-        return Art::File(file);
+pub fn source<'a>(file: Option<&'a Path>, url: Option<&'a ImageUrl>) -> Art<'a> {
+    match (file, url) {
+        (Some(file), _) => Art::File(file),
+        (None, Some(url)) => Art::Remote(url),
+        (None, None) => Art::Generated,
     }
-    item.remote
-        .and_then(|r| services.cover_url(r))
-        .map_or(Art::Generated, Art::Remote)
+}
+
+/// The cover source of `item`: its first page on disk, else the cover
+/// the tracker sent with its list entry, else generated art.
+#[must_use]
+pub fn art_of(item: &Item) -> Art<'_> {
+    source(item.cover.as_deref(), item.list_cover())
+}
+
+/// The banner source of `item`: the wide banner the tracker sent with its
+/// list entry, else its cover ([`art_of`]). A page of the work on disk is
+/// a portrait image, so the tracker's banner fits the wide slot better.
+#[must_use]
+pub fn banner_of(item: &Item) -> Art<'_> {
+    item.list_banner().map_or_else(|| art_of(item), Art::Remote)
 }
 
 /// The image cache's state for the tracker cover at `url`: downloaded
@@ -172,19 +186,21 @@ pub fn cover<V: 'static>(
 /// The cover of `item`, filling its parent; see [`art_of`].
 pub fn item_cover<V: 'static>(
     item: &Item,
-    services: &Entity<Services>,
     images: &Entity<ImageCache>,
     with_title: bool,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    let url = match art_of(item, services.read(cx)) {
-        Art::Remote(url) => Some(url.clone()),
-        _ => None,
-    };
-    match url {
-        Some(url) => art(&item.title, Art::Remote(&url), images, with_title, cx),
-        None => cover(&item.title, item.cover.as_deref(), images, with_title, cx),
-    }
+    art(&item.title, art_of(item), images, with_title, cx)
+}
+
+/// The banner of `item`, filling its parent, without its title; see
+/// [`banner_of`].
+pub fn item_banner<V: 'static>(
+    item: &Item,
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    art(&item.title, banner_of(item), images, false, cx)
 }
 
 /// A cover from `source`, filling its parent; generated art when it has
@@ -234,6 +250,67 @@ pub fn art<V: 'static>(
 }
 
 use gpui::prelude::FluentBuilder as _;
+
+/// Helpers for screen tests: a downloader that notes what it is asked
+/// for, and list entries with art.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use tracker::{ImageUrl, ListEntry};
+
+    use crate::services::covers::{CoverFetch, Covers};
+
+    /// The fictional image host of these helpers.
+    pub(crate) const HOST: &str = "img.example.test";
+
+    /// An image address on [`HOST`].
+    pub(crate) fn url(path: &str) -> ImageUrl {
+        ImageUrl::parse(&format!("https://{HOST}/{path}"), &[HOST]).unwrap()
+    }
+
+    /// `entry` with a cover at `list-cover/<id>.png` and a banner at
+    /// `list-banner/<id>.png`, `id` being the work's.
+    pub(crate) fn with_art(mut entry: ListEntry) -> ListEntry {
+        let id = entry.media.id.0;
+        entry.cover = Some(url(&format!("list-cover/{id}.png")));
+        entry.banner = Some(url(&format!("list-banner/{id}.png")));
+        entry
+    }
+
+    /// Notes every address it is asked for, and fails, so the screen
+    /// falls back to generated art.
+    #[derive(Default)]
+    pub(crate) struct Recorder(Mutex<Vec<ImageUrl>>);
+
+    impl CoverFetch for Recorder {
+        fn fetch(&self, url: &ImageUrl) -> Result<Vec<u8>, String> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(url.clone());
+            Err("only noted".into())
+        }
+    }
+
+    impl Recorder {
+        /// A recorder, installed as the app's downloader.
+        pub(crate) fn install(cx: &mut gpui::TestAppContext) -> Arc<Self> {
+            let r = Arc::new(Self::default());
+            let fetch: Arc<dyn CoverFetch> = r.clone();
+            cx.update(|cx| cx.set_global(Covers::with(fetch)));
+            r
+        }
+
+        /// Whether `url` was asked for.
+        pub(crate) fn asked(&self, url: &ImageUrl) -> bool {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(url)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -333,38 +410,44 @@ mod tests {
         assert_eq!(palette_for("Kite Season"), palette_for("Kite Season"));
     }
 
-    #[gpui::test]
-    fn a_list_entry_shows_the_cover_a_catalogue_read_found(cx: &mut gpui::TestAppContext) {
-        use gpui::AppContext as _;
-        use tracker::{ListStatus, MediaKind as RKind, fake};
-
-        use crate::services::{
-            model::{LocalSnapshot, RemoteSnapshot},
-            worker::Event,
-        };
+    fn anime_item(entry: tracker::ListEntry) -> Item {
+        use crate::services::model::{LocalSnapshot, RemoteSnapshot};
         let remote = RemoteSnapshot {
-            entries: vec![fake::entry(
-                RKind::Anime,
-                5,
-                "Kite Season",
-                ListStatus::Current,
-                1,
-            )],
+            entries: vec![entry],
             ..RemoteSnapshot::default()
         };
-        let item = crate::services::library::items(
+        crate::services::library::items(
             &LocalSnapshot::default(),
             &remote,
             crate::nav::MediaKind::Anime,
         )
-        .remove(0);
-        let services = cx.new(|_| Services::detached());
-        services.read_with(cx, |s, _| assert_eq!(art_of(&item, s), Art::Generated));
-        let url =
-            ImageUrl::parse("https://img.example.test/c/5.png", &["img.example.test"]).unwrap();
-        let key = item.remote.unwrap();
-        let u = url.clone();
-        services.update(cx, |s, cx| s.apply(Event::Upstream(vec![(key, u)]), cx));
-        services.read_with(cx, |s, _| assert_eq!(art_of(&item, s), Art::Remote(&url)));
+        .remove(0)
+    }
+
+    #[test]
+    fn a_cover_is_the_file_then_the_list_entrys_then_generated() {
+        use tracker::{ListStatus, MediaKind as RKind, fake};
+        let bare = fake::entry(RKind::Anime, 5, "Kite Season", ListStatus::Current, 1);
+        let plain = anime_item(bare.clone());
+        assert_eq!(art_of(&plain), Art::Generated);
+        assert_eq!(banner_of(&plain), Art::Generated);
+
+        let mut listed = anime_item(testing::with_art(bare));
+        let cover = testing::url("list-cover/5.png");
+        let banner = testing::url("list-banner/5.png");
+        assert_eq!(art_of(&listed), Art::Remote(&cover));
+        assert_eq!(banner_of(&listed), Art::Remote(&banner));
+
+        let file = std::path::PathBuf::from("/library/Kite Season/01.cbz");
+        listed.cover = Some(file.clone());
+        assert_eq!(art_of(&listed), Art::File(&file), "a file on disk wins");
+        assert_eq!(
+            banner_of(&listed),
+            Art::Remote(&banner),
+            "the wide banner fits the wide slot better than a page"
+        );
+
+        listed.entry.as_mut().unwrap().banner = None;
+        assert_eq!(banner_of(&listed), Art::File(&file), "else the cover");
     }
 }
