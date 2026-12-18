@@ -8,9 +8,9 @@
 //! - **storage**: the library screen ([`ui::library`]) lists placeholder
 //!   entries until it reads works from the database; [`nav::WorkKey`]
 //!   stands in for its identifier.
-//! - **reader**: hands page bytes to [`images::ImageCache`] with
-//!   [`images::ImageInput::Bytes`]; the reader screen ([`ui::reader`])
-//!   then draws them.
+//! - **reader**: opens chapter files; the reader ([`reader_view`]) hands
+//!   their page bytes to [`images::ImageCache`] and draws them, and a
+//!   reading session ([`ui::reading`]) saves the progress.
 //! - **tracker**: [`account::Account`] takes login redirects from
 //!   [`links::LinkInbox`] and checks them with the tracker crate's login
 //!   functions.
@@ -32,3 +32,8 @@ pub mod settings;
 pub mod shell;
 pub mod theme;
 pub mod ui;
+
+/// The generated, fictional test book, shared by the tests.
+#[cfg(test)]
+#[path = "../tests/fixtures/cbz.rs"]
+pub(crate) mod cbz;

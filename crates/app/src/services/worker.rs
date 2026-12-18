@@ -18,10 +18,7 @@ use std::{
 };
 
 use async_channel::Sender;
-use domain::{
-    ids::ChapterId, library::ScannedLibrary, progress::ChapterProgress, time::Timestamp,
-    tracker::TrackerKey,
-};
+use domain::{library::ScannedLibrary, time::Timestamp, tracker::TrackerKey};
 use storage::Store;
 use tracker::{AccessToken, PlannedMutation, UserId};
 
@@ -40,8 +37,11 @@ pub enum Command {
     SyncNow,
     /// The library changed on disk: link and sync it.
     ScanFinished,
-    /// The reader recorded progress in a chapter.
-    Progress(ChapterId, ChapterProgress),
+    /// Progress was written; `queued` if a tracker update was queued.
+    ProgressSaved {
+        /// Whether a tracker update was queued.
+        queued: bool,
+    },
     /// Show what a list edit would send.
     PlanList(
         ListEdit,
@@ -170,15 +170,12 @@ fn handle(
             schedule.now(now);
         }
         Command::ScanFinished => schedule.now(now),
-        Command::Progress(chapter, progress) => match engine.record_progress(chapter, progress) {
-            Ok(queued) => {
-                send_local(engine, events);
-                if queued {
-                    schedule.debounce(now, debounce);
-                }
+        Command::ProgressSaved { queued } => {
+            send_local(engine, events);
+            if queued {
+                schedule.debounce(now, debounce);
             }
-            Err(e) => tracing::warn!("cannot record progress: {e}"),
-        },
+        }
         Command::PlanList(edit, owner, reply) => {
             let _ = reply.send_blocking(engine.plan_list(&edit, owner, SystemTime::now()));
         }
@@ -579,6 +576,7 @@ impl Inline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::progress::ChapterProgress;
 
     #[test]
     fn a_progress_change_waits_for_quiet_and_a_retry_never_delays_a_pass() {
@@ -623,13 +621,9 @@ mod tests {
         let f = fixture();
         let (tx, commands) = mpsc::channel();
         let (events, rx) = async_channel::unbounded();
-        let _worker = spawn_sync(
-            engine(&f, true),
-            commands,
-            events,
-            Duration::from_millis(50),
-        )
-        .unwrap();
+        let engine = engine(&f, true);
+        let key = engine.key().clone();
+        let _worker = spawn_sync(engine, commands, events, Duration::from_millis(50)).unwrap();
         let entries = wait_for(&rx, |e| match e {
             Event::Remote(r) => Some(r.entries.len()),
             _ => None,
@@ -644,7 +638,9 @@ mod tests {
             completed: true,
             updated_at: Timestamp::from_millis(5),
         };
-        tx.send(Command::Progress(last.id, read)).unwrap();
+        let queued = crate::services::sync::record_progress(&f.store, &key, last.id, read).unwrap();
+        assert!(queued);
+        tx.send(Command::ProgressSaved { queued }).unwrap();
         // First the queued change shows, then the debounced pass sends it.
         wait_for(&rx, |e| match e {
             Event::Status(s) if s.pending == 0 && !f.fake.writes().is_empty() => Some(()),

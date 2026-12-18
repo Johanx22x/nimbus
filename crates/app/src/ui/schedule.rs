@@ -200,6 +200,12 @@ impl ScheduleView {
         }
     }
 
+    /// Whether the screen is seen.
+    #[must_use]
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+
     /// The fade the last frame drew the schedule with, if any.
     #[must_use]
     pub fn drawn_fade(&self) -> Option<u64> {

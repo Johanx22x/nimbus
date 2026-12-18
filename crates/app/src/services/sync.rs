@@ -828,61 +828,20 @@ impl Engine {
 
     /// Records progress in a chapter and, when a linked work's progress
     /// rose, queues the update for the tracker. Returns whether an update
-    /// was queued, so the caller can schedule a pass.
+    /// was queued. Tests only: the app writes through the free
+    /// [`record_progress`] off the worker, then sends
+    /// [`super::Command::ProgressSaved`].
     ///
     /// # Errors
     ///
     /// Database errors.
+    #[cfg(test)]
     pub fn record_progress(
         &self,
         chapter: ChapterId,
         progress: ChapterProgress,
     ) -> storage::Result<bool> {
-        let store = &self.store;
-        // The progress is recorded even if the update cannot be worked
-        // out; the work's next link catch-up or reading queues it then.
-        let queue = if progress.completed {
-            self.update_for(chapter).unwrap_or_else(|e| {
-                tracing::warn!("cannot work out the tracker update for a chapter: {e}");
-                None
-            })
-        } else {
-            None
-        };
-        // Progress and its update are written in one transaction, so a
-        // crash never keeps one without the other.
-        let (_, queued) = store.set_progress_and_enqueue(
-            chapter,
-            progress,
-            queue.map(|u| (self.key.clone(), u)),
-        )?;
-        Ok(queued.is_some_and(|q| q.applied))
-    }
-
-    /// The update finishing `chapter` would queue: the work's highest
-    /// read chapter with this one, if the work is linked and that is
-    /// above the tracker's progress.
-    fn update_for(&self, chapter: ChapterId) -> storage::Result<Option<ProgressUpdate>> {
-        let store = &self.store;
-        let Some(ch) = store.chapter(chapter)? else {
-            return Ok(None);
-        };
-        let Some(link) = store.link(ch.work, &self.key)? else {
-            return Ok(None);
-        };
-        let read = store
-            .work_progress(ch.work)?
-            .highest_completed
-            .max(ch.number)
-            .map_or(0, domain::library::Number::floor);
-        if link.remote_progress.is_some_and(|r| r >= read) {
-            return Ok(None);
-        }
-        Ok(Some(ProgressUpdate {
-            chapters: read,
-            volumes: None,
-            status: None,
-        }))
+        record_progress(&self.store, &self.key, chapter, progress)
     }
 
     /// The session for a list edit built from lists read for `owner`:
@@ -985,6 +944,67 @@ impl Engine {
         }
         ListError::Tracker(e)
     }
+}
+
+/// Records progress in a chapter of `store` and, when a work linked to
+/// the tracker `key` names rose in progress, queues the update for it.
+/// Returns whether an update was queued. A chapter stored as completed
+/// stays completed. The reader's writes run it on a background thread
+/// ([`super::Services::record_progress`]).
+///
+/// # Errors
+///
+/// Database errors.
+pub fn record_progress(
+    store: &Store,
+    key: &TrackerKey,
+    chapter: ChapterId,
+    progress: ChapterProgress,
+) -> storage::Result<bool> {
+    // The progress is recorded even if the update cannot be worked out;
+    // the work's next link catch-up or reading queues it then.
+    let queue = if progress.completed {
+        update_for(store, key, chapter).unwrap_or_else(|e| {
+            tracing::warn!("cannot work out the tracker update for a chapter: {e}");
+            None
+        })
+    } else {
+        None
+    };
+    // Progress and its update are written in one transaction, so a crash
+    // never keeps one without the other.
+    let (_, queued) =
+        store.record_reading_progress(chapter, progress, queue.map(|u| (key.clone(), u)))?;
+    Ok(queued.is_some_and(|q| q.applied))
+}
+
+/// The update finishing `chapter` would queue: the work's highest read
+/// chapter with this one, if the work is linked and that is above the
+/// tracker's progress. Never lower than what the tracker has.
+fn update_for(
+    store: &Store,
+    key: &TrackerKey,
+    chapter: ChapterId,
+) -> storage::Result<Option<ProgressUpdate>> {
+    let Some(ch) = store.chapter(chapter)? else {
+        return Ok(None);
+    };
+    let Some(link) = store.link(ch.work, key)? else {
+        return Ok(None);
+    };
+    let read = store
+        .work_progress(ch.work)?
+        .highest_completed
+        .max(ch.number)
+        .map_or(0, domain::library::Number::floor);
+    if link.remote_progress.is_some_and(|r| r >= read) {
+        return Ok(None);
+    }
+    Ok(Some(ProgressUpdate {
+        chapters: read,
+        volumes: None,
+        status: None,
+    }))
 }
 
 /// How long to wait after a failure that may pass.
