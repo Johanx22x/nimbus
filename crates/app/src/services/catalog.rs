@@ -188,6 +188,14 @@ pub fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Most kept pages one [`Catalog::revalidate_details`] reads again; the
+/// rest stay stale until shown or the next check.
+pub const MAX_REFETCH_PER_PASS: usize = 10;
+
+/// The pause between two background requests of a check, so a read the
+/// user asks for meanwhile is not queued behind all of them.
+pub const REVALIDATE_PACE: Duration = Duration::from_secs(1);
+
 /// What [`Catalog::revalidate_details`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Revalidated {
@@ -200,6 +208,8 @@ pub struct Revalidated {
     pub refetched: usize,
     /// Requests sent for the versions.
     pub version_requests: usize,
+    /// Changed pages left for later: past [`MAX_REFETCH_PER_PASS`].
+    pub deferred: usize,
 }
 
 /// The catalogue reads. Shared behind an [`Arc`]; every method takes
@@ -220,6 +230,8 @@ pub struct Catalog {
     waker: Waker,
     /// The airing times a wake is already asked for.
     wakes: Mutex<std::collections::BTreeSet<u64>>,
+    /// The pause between background requests ([`REVALIDATE_PACE`]).
+    pace: Duration,
 }
 
 impl Catalog {
@@ -256,7 +268,15 @@ impl Catalog {
             clock: Arc::new(SystemTime::now),
             waker: thread_waker(),
             wakes: Mutex::default(),
+            pace: REVALIDATE_PACE,
         }
+    }
+
+    /// Pauses `pace` between background requests, for tests.
+    #[must_use]
+    pub fn with_pace(mut self, pace: Duration) -> Self {
+        self.pace = pace;
+        self
     }
 
     /// Keeps answers in `disk` between runs.
@@ -861,6 +881,9 @@ impl Catalog {
         for (kind, pages) in stale {
             for chunk in pages.chunks(usize::from(tracker::MAX_VERSION_IDS)) {
                 let ids: Vec<tracker::RemoteId> = chunk.iter().map(|(k, _)| k.id).collect();
+                if done.version_requests + done.refetched > 0 {
+                    std::thread::sleep(self.pace);
+                }
                 done.version_requests += 1;
                 let (versions, used) = self.read(ReadKind::Versions, |token, _| {
                     self.tracker.media_versions(token, kind, &ids)
@@ -891,7 +914,9 @@ impl Catalog {
                                 .refresh(&details_key(*key).stored(tag), until, Some(v));
                             done.unchanged += 1;
                         }
+                        Some(_) if done.refetched >= MAX_REFETCH_PER_PASS => done.deferred += 1,
                         Some(_) => {
+                            std::thread::sleep(self.pace);
                             let _ = self.details_tagged(*key);
                             done.refetched += 1;
                         }

@@ -63,7 +63,8 @@ fn run(
         Arc::new(|| {}),
     )
     .keeping_in(disk(dir))
-    .with_clock(clock.clock());
+    .with_clock(clock.clock())
+    .with_pace(Duration::ZERO);
     (Arc::new(catalog), shared)
 }
 
@@ -617,6 +618,32 @@ fn a_discover_text_search_is_never_kept() {
         .0
         .unwrap();
     assert_eq!(c.requests().total(), 3, "the plain list kept");
+}
+
+#[test]
+fn one_check_reads_at_most_ten_changed_pages() {
+    let fake = Arc::new(CatalogFake::new());
+    let keys: Vec<RemoteKey> = (1..=25)
+        .map(|i| fake.put_work(MediaKind::Anime, i, "Many", false))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Clocked::new();
+    let (c, _) = run(&fake, dir.path(), &clock, None);
+    for k in &keys {
+        c.details_tagged(*k).0.unwrap();
+    }
+    clock.advance(Duration::from_hours(2));
+    for i in 1..=25 {
+        fake.edit_work(i, |d| d.updated_at = Some(9));
+    }
+    let pages = c.requests().of(ReadKind::WorkPage);
+    let done = c.revalidate_details(&keys);
+    assert_eq!(done.refetched, super::catalog::MAX_REFETCH_PER_PASS);
+    assert_eq!(done.deferred, 15);
+    assert_eq!(c.requests().of(ReadKind::WorkPage), pages + 10);
+    // The next check goes on with the rest.
+    let done = c.revalidate_details(&keys);
+    assert_eq!((done.unchanged, done.refetched, done.deferred), (0, 10, 5));
 }
 
 #[test]

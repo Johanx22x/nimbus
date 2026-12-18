@@ -1111,7 +1111,8 @@ fn kept_catalog(
     Arc::new(
         Catalog::new(fake.clone(), shared, runner, Arc::new(|| {}))
             .keeping_in(disk)
-            .with_clock(Arc::new(move || *clock.lock().unwrap())),
+            .with_clock(Arc::new(move || *clock.lock().unwrap()))
+            .with_pace(std::time::Duration::ZERO),
     )
 }
 
