@@ -10,9 +10,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tracker::{Media, TitleLanguage, sync::WorkKey as RemoteKey};
+use tracker::{ImageUrl, Media, MediaCard, TitleLanguage, sync::WorkKey as RemoteKey};
 
-use super::{catalog::ReadTag, library::Item, sync::normalise};
+use super::{catalog::ReadTag, covers, library::Item, sync::normalise};
 
 /// One work the tracker found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,10 @@ pub struct RemoteHit {
     /// Every title it has, so it can be titled again in another language
     /// ([`RemoteHit::retitle`]).
     pub titles: tracker::Title,
+    /// The cover the tracker sent with it, if any: the address the
+    /// app's cards use ([`covers::best`]), so the palette shares their
+    /// downloaded and resized copy.
+    pub cover: Option<ImageUrl>,
 }
 
 impl RemoteHit {
@@ -46,6 +50,17 @@ impl RemoteHit {
             title: media.title.preferred_in(language).unwrap_or("?").to_owned(),
             year: media.start_year,
             titles: media.title.clone(),
+            cover: None,
+        }
+    }
+
+    /// A hit for the work on `card`, titled in `language` first, with the
+    /// card's cover.
+    #[must_use]
+    pub fn from_card_in(card: &MediaCard, language: TitleLanguage) -> Self {
+        Self {
+            cover: covers::best(&card.cover),
+            ..Self::from_media_in(&card.media, language)
         }
     }
 
@@ -159,7 +174,8 @@ fn media_names(m: &Media) -> impl Iterator<Item = &str> {
 
 /// How well `name` matches `query`, both normalised; `None` when it does
 /// not. Higher is better: the whole name, then a prefix, then the start
-/// of a word, then anywhere inside, then the letters in order with gaps.
+/// of a word, then anywhere inside, then the letters in order with a few
+/// gaps, from the start of a word.
 #[must_use]
 pub fn score(query: &str, name: &str) -> Option<u32> {
     if query.is_empty() {
@@ -186,18 +202,40 @@ pub fn score(query: &str, name: &str) -> Option<u32> {
         let at = u32::try_from(at).unwrap_or(u32::MAX);
         return Some(500u32.saturating_sub(at.min(99)));
     }
-    let mut gaps = 0u32;
-    let mut rest = name.chars();
-    for want in query.chars().filter(|c| *c != ' ') {
-        loop {
-            match rest.next() {
-                Some(c) if c == want => break,
-                Some(_) => gaps += 1,
-                None => return None,
+    gapped(query, name).map(|gaps| 300u32.saturating_sub(gaps))
+}
+
+/// The fewest letters skipped to find the letters of `query` (spaces
+/// left out) in order in `name`, starting at the start of one of its
+/// words; `None` when they are not there, or only spread so far apart
+/// that they spell nothing: more skipped than matched. Without that
+/// bound any long title holding the query's letters somewhere would
+/// match ("blue lock" in a title with a b, then an l, … far apart).
+fn gapped(query: &str, name: &str) -> Option<u32> {
+    let want: Vec<char> = query.chars().filter(|c| *c != ' ').collect();
+    let first = *want.first()?;
+    let budget = u32::try_from(want.len()).unwrap_or(u32::MAX);
+    let chars: Vec<char> = name.chars().collect();
+    (0..chars.len())
+        .filter(|at| chars[*at] == first && (*at == 0 || chars[at - 1] == ' '))
+        .filter_map(|start| {
+            let mut gaps = 0u32;
+            let mut rest = chars[start + 1..].iter();
+            for c in &want[1..] {
+                loop {
+                    let next = rest.next()?;
+                    if next == c {
+                        break;
+                    }
+                    gaps += 1;
+                    if gaps > budget {
+                        return None;
+                    }
+                }
             }
-        }
-    }
-    Some(300u32.saturating_sub(gaps.min(299)))
+            Some(gaps)
+        })
+        .min()
 }
 
 /// The names an item is known by: its title, and the tracker's titles and
@@ -317,10 +355,22 @@ mod tests {
             rank(&all, "kit"),
             ["Kite Season", "Kitchen Tales", "Skies of Kites"]
         );
-        // Letters in order, with gaps: k-t-s.
-        assert_eq!(rank(&all, "kts")[0], "Kite Season");
+        // Letters in order, with gaps, from the start of a word: k-t-s,
+        // closest together first.
+        assert_eq!(rank(&all, "kts"), ["Skies of Kites", "Kite Season"]);
         assert_eq!(rank(&all, "zzz").len(), 0);
         assert_eq!(rank(&all, "").len(), 0);
+    }
+
+    #[test]
+    fn letters_far_apart_in_a_long_title_do_not_match() {
+        let name = normalise("The Bold Lullaby of an Endless Lonely Clockwork");
+        assert_eq!(score("blue lock", &name), None, "scattered letters");
+        assert_eq!(score("lue", &name), None, "not from the start of a word");
+        // Typos and squashed words still find the title they spell.
+        assert!(score("bluelock", "blue lock").is_some());
+        assert!(score("kts", "kite season").is_some());
+        assert!(score("blue lock", "blue lock").is_some());
     }
 
     #[test]
