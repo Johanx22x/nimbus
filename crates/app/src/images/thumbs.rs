@@ -1,0 +1,432 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Resized artwork kept on disk, so a cover drawn last time is read back
+//! at its final size instead of being decoded and resized again.
+//!
+//! Each thumbnail is one file named by the SHA-256 of its key (the key,
+//! which may hold an address, is never written down), holding:
+//!
+//! - [`MAGIC`];
+//! - one byte with the length of the source's version, then the version:
+//!   the content hash of the downloaded original, or a file's size and
+//!   modification time. A thumbnail whose version no longer matches its
+//!   source is out of date and is made again;
+//! - the image, as JPEG when it is opaque and PNG when it is not.
+//!
+//! The folder is bounded: after each write the least recently used files
+//! are deleted until it holds at most its budget ([`DEFAULT_BUDGET`]).
+//! "Used" is the file's modification time, set again on every read, so
+//! the order survives a restart. Damaged files are deleted when read.
+//!
+//! The store is safe to share between threads. Only one process may use
+//! a folder: the app opens it next to the cover cache, whose lock it
+//! holds ([`crate::services::covers`]).
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Write as _},
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use sha2::{Digest as _, Sha256};
+
+/// The first bytes of every thumbnail file.
+pub const MAGIC: &[u8; 8] = b"TENOTHB1";
+
+/// The default budget of the folder: about 2,000 covers at 480×720.
+pub const DEFAULT_BUDGET: u64 = 192 * 1024 * 1024;
+
+/// Thumbnail files larger than this are not read.
+pub const MAX_FILE: u64 = 16 * 1024 * 1024;
+
+/// The JPEG quality thumbnails are written at: no visible loss at the
+/// size they are drawn.
+const JPEG_QUALITY: u8 = 90;
+
+const SUFFIX: &str = ".thumb";
+const TMP_PREFIX: &str = ".tmp-";
+
+/// A thumbnail read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumb {
+    /// The version of the source it was made from.
+    pub version: String,
+    /// The encoded image.
+    pub bytes: Vec<u8>,
+}
+
+struct Entry {
+    size: u64,
+    used: u64,
+}
+
+#[derive(Default)]
+struct Index {
+    files: HashMap<String, Entry>,
+    total: u64,
+}
+
+impl Index {
+    fn insert(&mut self, name: String, file: Entry) {
+        self.total += file.size;
+        if let Some(old) = self.files.insert(name, file) {
+            self.total -= old.size;
+        }
+    }
+
+    fn remove(&mut self, name: &str) {
+        if let Some(old) = self.files.remove(name) {
+            self.total -= old.size;
+        }
+    }
+}
+
+/// The thumbnail folder.
+pub struct ThumbStore {
+    dir: PathBuf,
+    budget: u64,
+    index: Mutex<Index>,
+    /// Names temporary files apart within this process.
+    next_tmp: AtomicU64,
+}
+
+impl ThumbStore {
+    /// Opens the folder `dir`, creating it (0700) if needed, deleting
+    /// leftover temporary files and, if it holds more than `budget`
+    /// bytes, the least recently used thumbnails.
+    ///
+    /// # Errors
+    ///
+    /// If the folder cannot be created or listed.
+    pub fn open(dir: &Path, budget: u64) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let mut index = Index::default();
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let name = item.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(TMP_PREFIX) {
+                let _ = fs::remove_file(item.path());
+            } else if is_name(name) {
+                let meta = item.metadata()?;
+                let used = meta.modified().map_or(0, seconds);
+                index.insert(
+                    name.to_owned(),
+                    Entry {
+                        size: meta.len(),
+                        used,
+                    },
+                );
+            }
+        }
+        let store = Self {
+            dir: dir.to_owned(),
+            budget,
+            index: Mutex::new(index),
+            next_tmp: AtomicU64::new(0),
+        };
+        store.evict(None);
+        Ok(store)
+    }
+
+    /// The thumbnail under `key`, if there is an intact one.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<Thumb> {
+        let name = name(key);
+        if !self.index().files.contains_key(&name) {
+            return None;
+        }
+        let path = self.dir.join(&name);
+        let read = || -> io::Result<Option<Thumb>> {
+            let bytes = crate::images::read_capped(&path, MAX_FILE)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let thumb = parse(bytes);
+            if thumb.is_some() {
+                // Counts as a use, here and after a restart.
+                let now = SystemTime::now();
+                if let Ok(file) = fs::File::options().write(true).open(&path) {
+                    let _ = file.set_modified(now);
+                }
+                if let Some(file) = self.index().files.get_mut(&name) {
+                    file.used = seconds(now);
+                }
+            }
+            Ok(thumb)
+        };
+        if let Ok(Some(thumb)) = read() {
+            Some(thumb)
+        } else {
+            // Damaged, or gone: forget it.
+            let _ = fs::remove_file(&path);
+            self.index().remove(&name);
+            None
+        }
+    }
+
+    /// Writes `image` as the thumbnail under `key`, made from a source at
+    /// `version`, then keeps the folder within its budget.
+    ///
+    /// # Errors
+    ///
+    /// If the image cannot be encoded or the file written.
+    pub fn put(&self, key: &str, version: &str, image: &image::RgbaImage) -> io::Result<()> {
+        let version = version.as_bytes();
+        let Ok(len) = u8::try_from(version.len()) else {
+            return Err(io::Error::other("the version is too long"));
+        };
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(MAGIC);
+        out.push(len);
+        out.extend_from_slice(version);
+        encode(image, &mut out)?;
+
+        let name = name(key);
+        let tmp = self.dir.join(format!(
+            "{TMP_PREFIX}{}-{}",
+            std::process::id(),
+            self.next_tmp.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = (|| {
+            let mut file = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&out)?;
+            fs::rename(&tmp, self.dir.join(&name))
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        self.index().insert(
+            name.clone(),
+            Entry {
+                size: out.len() as u64,
+                used: seconds(SystemTime::now()),
+            },
+        );
+        self.evict(Some(&name));
+        Ok(())
+    }
+
+    /// Deletes the thumbnail under `key`, if any.
+    pub fn remove(&self, key: &str) {
+        let name = name(key);
+        let _ = fs::remove_file(self.dir.join(&name));
+        self.index().remove(&name);
+    }
+
+    /// Deletes every thumbnail.
+    ///
+    /// # Errors
+    ///
+    /// If a file cannot be deleted.
+    pub fn clear(&self) -> io::Result<()> {
+        let mut index = self.index();
+        for name in index.files.keys() {
+            match fs::remove_file(self.dir.join(name)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        *index = Index::default();
+        Ok(())
+    }
+
+    /// Bytes the folder holds now.
+    #[must_use]
+    pub fn used_bytes(&self) -> u64 {
+        self.index().total
+    }
+
+    /// Deletes the least recently used files, never `keep`, until the
+    /// folder is within its budget.
+    fn evict(&self, keep: Option<&str>) {
+        let mut index = self.index();
+        while index.total > self.budget {
+            let Some(oldest) = index
+                .files
+                .iter()
+                .filter(|(name, _)| Some(name.as_str()) != keep)
+                .min_by_key(|(_, file)| file.used)
+                .map(|(name, _)| name.clone())
+            else {
+                break;
+            };
+            let _ = fs::remove_file(self.dir.join(&oldest));
+            index.remove(&oldest);
+        }
+    }
+
+    fn index(&self) -> std::sync::MutexGuard<'_, Index> {
+        self.index.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Appends `image` to `out`: JPEG when every pixel is opaque, PNG (fast
+/// compression) when not.
+fn encode(image: &image::RgbaImage, out: &mut Vec<u8>) -> io::Result<()> {
+    use image::ImageEncoder as _;
+    let opaque = image.pixels().all(|p| p.0[3] == u8::MAX);
+    let (w, h) = image.dimensions();
+    let result = if opaque {
+        let rgb = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut *out, JPEG_QUALITY).write_image(
+            rgb.as_raw(),
+            w,
+            h,
+            image::ExtendedColorType::Rgb8,
+        )
+    } else {
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut *out,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        )
+        .write_image(image.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+    };
+    result.map_err(io::Error::other)
+}
+
+/// The version and image of a thumbnail file, or `None` if it is not one.
+fn parse(mut bytes: Vec<u8>) -> Option<Thumb> {
+    let rest = bytes.strip_prefix(MAGIC.as_slice())?;
+    let (&len, rest) = rest.split_first()?;
+    let len = usize::from(len);
+    if rest.len() <= len {
+        return None;
+    }
+    let version = std::str::from_utf8(&rest[..len]).ok()?.to_owned();
+    let start = MAGIC.len() + 1 + len;
+    bytes.drain(..start);
+    Some(Thumb { version, bytes })
+}
+
+/// The file name of `key`.
+fn name(key: &str) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(key.as_bytes());
+    let mut name = String::with_capacity(64 + SUFFIX.len());
+    for b in digest {
+        let _ = write!(name, "{b:02x}");
+    }
+    name.push_str(SUFFIX);
+    name
+}
+
+fn is_name(s: &str) -> bool {
+    s.strip_suffix(SUFFIX).is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn seconds(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opaque(w: u32, h: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([x.to_le_bytes()[0], y.to_le_bytes()[0], 0x40, 0xff])
+        })
+    }
+
+    #[test]
+    fn a_thumbnail_comes_back_with_its_version_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ThumbStore::open(dir.path(), DEFAULT_BUDGET).unwrap();
+        assert_eq!(store.get("cover@240x360:a"), None);
+        store.put("cover@240x360:a", "v1", &opaque(24, 36)).unwrap();
+        let thumb = store.get("cover@240x360:a").unwrap();
+        assert_eq!(thumb.version, "v1");
+        let decoded = image::load_from_memory(&thumb.bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (24, 36));
+        assert_eq!(
+            image::guess_format(&thumb.bytes).unwrap(),
+            image::ImageFormat::Jpeg,
+            "opaque art is stored as JPEG"
+        );
+
+        // Transparent art keeps its alpha.
+        let clear = image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 0]));
+        store.put("logo", "v1", &clear).unwrap();
+        let back = store.get("logo").unwrap();
+        assert_eq!(
+            image::guess_format(&back.bytes).unwrap(),
+            image::ImageFormat::Png
+        );
+
+        // It survives a restart; the key is not on disk.
+        drop(store);
+        let store = ThumbStore::open(dir.path(), DEFAULT_BUDGET).unwrap();
+        assert!(store.get("cover@240x360:a").is_some());
+        for item in fs::read_dir(dir.path()).unwrap() {
+            let name = item.unwrap().file_name().into_string().unwrap();
+            assert!(is_name(&name), "{name}");
+            assert!(!name.contains("cover"));
+        }
+    }
+
+    #[test]
+    fn the_folder_keeps_the_most_recently_used_within_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = {
+            let probe = ThumbStore::open(&dir.path().join("probe"), DEFAULT_BUDGET).unwrap();
+            probe.put("x", "v", &opaque(16, 16)).unwrap();
+            probe.used_bytes()
+        };
+        let store = ThumbStore::open(&dir.path().join("t"), one * 3).unwrap();
+        for (key, age) in [("a", 300), ("b", 200), ("c", 100)] {
+            store.put(key, "v", &opaque(16, 16)).unwrap();
+            store.index().files.get_mut(&name(key)).unwrap().used -= age;
+        }
+        // `a` is used again, so `b` is now the oldest.
+        store.index().files.get_mut(&name("a")).unwrap().used += 250;
+        store.put("d", "v", &opaque(16, 16)).unwrap();
+        assert!(store.used_bytes() <= one * 3);
+        assert!(store.get("b").is_none(), "the least recently used goes");
+        assert!(store.get("a").is_some() && store.get("d").is_some());
+    }
+
+    #[test]
+    fn damaged_files_and_leftovers_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ThumbStore::open(dir.path(), DEFAULT_BUDGET).unwrap();
+        store.put("a", "v1", &opaque(8, 8)).unwrap();
+        fs::write(dir.path().join(name("a")), b"TENOTHB1\x05v1").unwrap();
+        assert_eq!(store.get("a"), None);
+        assert!(!dir.path().join(name("a")).exists());
+
+        fs::write(dir.path().join(".tmp-1-1"), b"half").unwrap();
+        let reopened = ThumbStore::open(dir.path(), DEFAULT_BUDGET).unwrap();
+        assert!(!dir.path().join(".tmp-1-1").exists());
+        assert_eq!(reopened.used_bytes(), 0);
+    }
+
+    #[test]
+    fn files_are_private_and_clear_empties_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ThumbStore::open(&dir.path().join("t"), DEFAULT_BUDGET).unwrap();
+        store.put("a", "v1", &opaque(8, 8)).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.path().join("t")), 0o700);
+        assert_eq!(mode(&dir.path().join("t").join(name("a"))), 0o600);
+        store.clear().unwrap();
+        assert_eq!(store.used_bytes(), 0);
+        assert_eq!(fs::read_dir(dir.path().join("t")).unwrap().count(), 0);
+        store.remove("never-there");
+    }
+}

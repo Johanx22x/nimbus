@@ -29,6 +29,7 @@
 
 pub mod decode;
 pub mod lru;
+pub mod thumbs;
 
 use std::{
     collections::{HashMap, VecDeque},
