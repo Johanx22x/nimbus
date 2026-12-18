@@ -14,9 +14,11 @@ use gpui::{
 
 use super::{
     Back, Navigate, button,
+    home::HomeView,
     library::LibraryView,
     lists::{DialogEvent, ListDialog, OpenListDialog},
     login::LoginView,
+    palette::{Palette, PaletteEvent, TogglePalette},
     reader::ReaderView,
     work::WorkView,
 };
@@ -39,12 +41,18 @@ pub struct AppRoot {
     history: History,
     focus: FocusHandle,
     services: Entity<Services>,
+    home: Entity<HomeView>,
     library: Entity<LibraryView>,
     work: Entity<WorkView>,
     reader: Entity<ReaderView>,
     login: Entity<LoginView>,
     inbox: Entity<LinkInbox>,
     dialog: Option<Entity<ListDialog>>,
+    palette: Option<Entity<Palette>>,
+    /// Where focus goes back to when the palette closes.
+    palette_return: Option<FocusHandle>,
+    /// Focus the root at the next frame.
+    focus_root: bool,
     notice: Option<UriError>,
 }
 
@@ -57,11 +65,16 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> Self {
         let inbox = cx.new(|_| LinkInbox::default());
+        let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
         let work = cx.new(|cx| WorkView::new(services.clone(), images, cx));
         let reader = cx.new(|_| ReaderView::new());
         let login = cx.new(|cx| LoginView::new(inbox.clone(), cx));
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&home, |this, _, Navigate(route), cx| {
+            this.navigate(*route, cx);
+        })
+        .detach();
         cx.subscribe(&library, |this, _, Navigate(route), cx| {
             this.navigate(*route, cx);
         })
@@ -102,12 +115,16 @@ impl AppRoot {
             history: History::default(),
             focus,
             services,
+            home,
             library,
             work,
             reader,
             login,
             inbox,
             dialog: None,
+            palette: None,
+            palette_return: None,
+            focus_root: false,
             notice: None,
         }
     }
@@ -122,6 +139,12 @@ impl AppRoot {
     #[must_use]
     pub fn dialog(&self) -> Option<&Entity<ListDialog>> {
         self.dialog.as_ref()
+    }
+
+    /// The open command palette, for tests.
+    #[must_use]
+    pub fn palette(&self) -> Option<&Entity<Palette>> {
+        self.palette.as_ref()
     }
 
     /// The work page, for tests.
@@ -158,10 +181,64 @@ impl AppRoot {
         cx.notify();
     }
 
+    /// Opens the command palette over whatever is on screen, or closes it.
+    pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+            return;
+        }
+        self.palette_return = window.focused(cx);
+        let services = self.services.clone();
+        let palette = cx.new(|cx| Palette::new(&services, window, cx));
+        cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| match *event {
+                // A new screen takes focus; the old one's control is gone.
+                PaletteEvent::Open(route) if route != this.history.current() => {
+                    this.navigate(route, cx);
+                }
+                _ => this.close_palette(window, cx),
+            },
+        )
+        .detach();
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    /// Closes the palette and puts focus back where it was.
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+        palette.update(cx, |p, _| p.release());
+        let back = self
+            .palette_return
+            .take()
+            .unwrap_or_else(|| self.focus.clone());
+        window.focus(&back, cx);
+        cx.notify();
+    }
+
+    /// Closes the palette because the screen changes under it: focus goes
+    /// to the root, as the screen it came from is gone. The focus moves at
+    /// the next frame, which has the window.
+    fn dismiss_palette(&mut self, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+        palette.update(cx, |p, _| p.release());
+        self.palette_return = None;
+        self.focus_root = true;
+        cx.notify();
+    }
+
     /// What the work page's back button says: the screen behind it.
     fn back_label(&self, cx: &mut Context<Self>) -> SharedString {
         match self.history.previous() {
             Some(Route::Library) | None => self.library.read(cx).back_label(cx),
+            Some(Route::Home) => cx.t("nav-home"),
+            Some(Route::Schedule) => cx.t("nav-schedule"),
             Some(Route::Settings) => cx.t("nav-settings"),
             Some(Route::Login) => cx.t("nav-account"),
             Some(Route::Work(_) | Route::Reader(_)) => cx.t("nav-back"),
@@ -170,6 +247,8 @@ impl AppRoot {
 
     /// Tells the screen now on top what it shows.
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
+        let home = self.history.current() == Route::Home;
+        self.home.update(cx, |h, cx| h.set_visible(home, cx));
         match self.history.current() {
             Route::Reader(work) => self.reader.update(cx, |reader, cx| reader.open(work, cx)),
             Route::Work(work) => {
@@ -182,6 +261,7 @@ impl AppRoot {
 
     /// Shows `route`.
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.dismiss_palette(cx);
         if self.history.navigate(route) {
             self.sync_screen(cx);
             cx.notify();
@@ -191,6 +271,7 @@ impl AppRoot {
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_palette(cx);
         if self.history.back() {
             self.sync_screen(cx);
             cx.notify();
@@ -198,6 +279,7 @@ impl AppRoot {
     }
 
     fn forward(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_palette(cx);
         if self.history.forward() {
             self.sync_screen(cx);
             cx.notify();
@@ -266,11 +348,49 @@ impl AppRoot {
                     )))
                     .child(domain::product::NAME),
             )
+            .child(Self::search_button(cx))
+            .child(self.nav_entry("nav-home", cx.t("nav-home"), Route::Home, cx))
             .child(self.nav_entry("nav-library", cx.t("nav-library"), Route::Library, cx))
+            .child(self.nav_entry("nav-schedule", cx.t("nav-schedule"), Route::Schedule, cx))
             .child(self.nav_entry("nav-settings", cx.t("nav-settings"), Route::Settings, cx))
             .child(self.nav_entry("nav-account", cx.t("nav-account"), Route::Login, cx))
             .child(div().flex_1())
             .when_some(notice, |d, notice| d.child(Self::sync_line(notice, cx)))
+    }
+
+    /// "Search", with its shortcut: opens the palette.
+    fn search_button(cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        div()
+            .id("nav-search")
+            .debug_selector(|| "nav-search".into())
+            .h(theme.layout.control)
+            .mb(theme.spacing.md)
+            .px(theme.spacing.md)
+            .flex()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(c.border_strong)
+            .bg(c.surface)
+            .text_size(theme.text.body)
+            .text_color(c.text_muted)
+            .hover(move |s| s.bg(c.surface_raised).text_color(c.text))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)))
+            .child(div().flex_1().child(cx.t("nav-search")))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(theme.radii.sm)
+                    .border_1()
+                    .border_color(c.border_strong)
+                    .text_size(px(11.0))
+                    .child(cx.t("nav-search-keys")),
+            )
     }
 
     /// The one quiet line the sidebar shows when sync needs attention.
@@ -392,9 +512,14 @@ impl AppRoot {
 }
 
 impl Render for AppRoot {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_root) {
+            window.focus(&self.focus, cx);
+        }
         let theme = Theme::get(cx).clone();
         let screen = match self.history.current() {
+            Route::Home => self.home.clone().into_any_element(),
+            Route::Schedule => super::schedule::render(cx).into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
             Route::Work(_) => self.work.clone().into_any_element(),
             Route::Reader(_) => self.reader.clone().into_any_element(),
@@ -414,6 +539,9 @@ impl Render for AppRoot {
                 cx.listener(|this, _: &ShowSettings, _, cx| this.navigate(Route::Settings, cx)),
             )
             .on_action(cx.listener(|this, _: &ShowAccount, _, cx| this.navigate(Route::Login, cx)))
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                this.toggle_palette(window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, _, cx| this.back(cx)),
@@ -453,6 +581,34 @@ impl Render for AppRoot {
                         .bg(theme.colors.backdrop)
                         .occlude()
                         .child(dialog),
+                )
+            })
+            .when_some(self.palette.clone(), |d, palette| {
+                d.child(
+                    div()
+                        .id("palette-backdrop")
+                        .debug_selector(|| "palette-backdrop".into())
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .justify_center()
+                        .pt(px(110.0))
+                        .bg(theme.colors.backdrop)
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| this.close_palette(window, cx)),
+                        )
+                        // The backdrop hides the root's own listeners.
+                        .on_mouse_down(
+                            MouseButton::Navigate(NavigationDirection::Back),
+                            cx.listener(|this, _, _, cx| this.back(cx)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Navigate(NavigationDirection::Forward),
+                            cx.listener(|this, _, _, cx| this.forward(cx)),
+                        )
+                        .child(palette),
                 )
             })
     }
@@ -554,7 +710,7 @@ mod tests {
         });
         cx.simulate_keystrokes("alt-left");
         root.read_with(cx, |root, _| {
-            assert_eq!(root.history().current(), Route::Library);
+            assert_eq!(root.history().current(), Route::Home);
         });
         cx.simulate_keystrokes("alt-right");
         root.read_with(cx, |root, _| {
@@ -647,6 +803,7 @@ mod tests {
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
         cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
         let open = |cx: &mut gpui::VisualTestContext| {
             let card = cx.debug_bounds("card-0").expect("the card is drawn");
             cx.simulate_click(card.center(), gpui::Modifiers::none());
@@ -715,6 +872,7 @@ mod tests {
         worker.pump();
         worker.pass();
         cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
         assert!(services.read_with(cx, |s, _| matches!(
             s.status().session,
             SessionState::SignedIn { .. }
@@ -787,6 +945,7 @@ mod tests {
         worker.pump();
         worker.pass();
         cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
         let new = cx.debug_bounds("list-new").unwrap();
         cx.simulate_click(new.center(), gpui::Modifiers::none());
         cx.simulate_input("Rainy days");
@@ -796,5 +955,443 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(fake.writes(), Vec::<FakeWrite>::new());
         assert!(!f.backups.exists());
+    }
+
+    /// A root over a library with two anime and a manga, and a tracker
+    /// search that also knows a work outside it.
+    fn palette_root(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<AppRoot>,
+        Arc<crate::services::search::FixedSearch>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use crate::services::{home::NoAiring, search::FixedSearch, upstream::Upstream};
+        init(cx);
+        let mut orchard = fake::entry(RKind::Manga, 3, "Garasu no Kaju-en", ListStatus::Current, 2);
+        orchard.media.synonyms = vec!["Glass Orchard".into()];
+        let entries = vec![
+            fake::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 3),
+            fake::entry(RKind::Anime, 2, "Skies of Kites", ListStatus::Planning, 0),
+            orchard,
+            fake::entry(RKind::Manga, 4, "Sett Lake", ListStatus::Planning, 0),
+        ];
+        let catalogue = vec![
+            entries[0].media.clone(),
+            fake::entry(
+                RKind::Anime,
+                51,
+                "Settlers of the Pass",
+                ListStatus::Planning,
+                0,
+            )
+            .media,
+            fake::entry(
+                RKind::Anime,
+                50,
+                "Kite Runner Days",
+                ListStatus::Planning,
+                0,
+            )
+            .media,
+        ];
+        let search = Arc::new(FixedSearch::new(catalogue));
+        let upstream = Upstream {
+            airing: Arc::new(NoAiring),
+            search: search.clone(),
+        };
+        cx.update(|cx| cx.set_global(upstream));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let services = cx.new(|_| Services::detached());
+        let snapshot = RemoteSnapshot {
+            entries,
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(snapshot)), cx);
+            s.apply(status(signed_in(), 0), cx);
+        });
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        cx.run_until_parked();
+        (root, search, cx)
+    }
+
+    fn rows(root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext) -> Vec<String> {
+        use crate::ui::palette::Row;
+        root.read_with(cx, |root, cx| {
+            let palette = root.palette().expect("the palette is open").read(cx);
+            palette
+                .rows()
+                .iter()
+                .map(|r| match *r {
+                    Row::Library(i) => format!("library {}", palette.item(i).unwrap().title),
+                    Row::Tracker(h) => format!("tracker {}", palette.hit(h).unwrap().title),
+                    Row::Go(route, _) => format!("go {route:?}"),
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn ctrl_k_opens_the_palette_and_its_keys_move_open_and_close(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        assert!(root.read_with(cx, |r, _| r.palette().is_some()));
+        cx.simulate_input("kite");
+        assert_eq!(
+            rows(&root, cx),
+            ["library Kite Season", "library Skies of Kites"],
+            "the library is ranked at once"
+        );
+        let selected = |root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).selected())
+        };
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(&root, cx), 1);
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(&root, cx), 1, "the last row stays selected");
+        cx.simulate_keystrokes("up up");
+        assert_eq!(selected(&root, cx), 0);
+        cx.simulate_keystrokes("down enter");
+        root.read_with(cx, |r, _| {
+            assert!(r.palette().is_none(), "Enter closes it");
+            assert!(matches!(r.history().current(), Route::Work(_)));
+        });
+        let opened = root.read_with(cx, |r, cx| r.work_view().read(cx).back_label().to_string());
+        assert_eq!(opened, "Home", "and the second row opened, from Home");
+
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_keystrokes("escape");
+        assert!(
+            root.read_with(cx, |r, _| r.palette().is_none()),
+            "Esc closes it"
+        );
+
+        cx.simulate_keystrokes("ctrl-k");
+        let panel = cx.debug_bounds("palette").expect("the palette is drawn");
+        cx.simulate_click(
+            panel.origin + gpui::point(px(4.0), px(4.0)),
+            gpui::Modifiers::none(),
+        );
+        assert!(
+            root.read_with(cx, |r, _| r.palette().is_some()),
+            "a click inside keeps it"
+        );
+        let outside = panel.bottom_right() + gpui::point(px(20.0), px(20.0));
+        cx.simulate_click(outside, gpui::Modifiers::none());
+        assert!(
+            root.read_with(cx, |r, _| r.palette().is_none()),
+            "a click outside closes it"
+        );
+
+        let button = cx
+            .debug_bounds("nav-search")
+            .expect("the sidebar search is drawn");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        assert!(
+            root.read_with(cx, |r, _| r.palette().is_some()),
+            "the sidebar opens it"
+        );
+        cx.simulate_input("settings");
+        cx.simulate_keystrokes("enter");
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.history().current(), Route::Settings);
+        });
+    }
+
+    #[gpui::test]
+    fn synonyms_rank_in_the_palette(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("orchard");
+        assert_eq!(rows(&root, cx), ["library Garasu no Kaju-en"]);
+    }
+
+    #[gpui::test]
+    fn the_tracker_is_asked_once_the_typing_pauses(cx: &mut TestAppContext) {
+        use crate::ui::palette::DEBOUNCE;
+        let (root, search, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("ki");
+        cx.executor().advance_clock(DEBOUNCE / 2);
+        cx.run_until_parked();
+        cx.simulate_input("te");
+        cx.executor().advance_clock(DEBOUNCE / 2);
+        cx.run_until_parked();
+        assert_eq!(search.calls(), 0, "not while typing");
+        assert!(root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).searching()));
+
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(search.calls(), 1, "once, for the last query");
+        assert_eq!(
+            rows(&root, cx),
+            [
+                "library Kite Season",
+                "library Skies of Kites",
+                "tracker Kite Runner Days"
+            ],
+            "what is already in the library is not repeated"
+        );
+    }
+
+    #[gpui::test]
+    fn focus_stays_in_the_palette_and_returns_where_it_was(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        // Focus events reach only an active window.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
+        let new = cx
+            .debug_bounds("list-new")
+            .expect("signed in, so lists can be made");
+        cx.simulate_click(new.center(), gpui::Modifiers::none());
+        let field_focused = |root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let dialog = root.read(cx).dialog().expect("the dialog is open").clone();
+                let field = dialog.read(cx).field().unwrap().clone();
+                gpui::Focusable::focus_handle(field.read(cx), cx).is_focused(window)
+            })
+        };
+        assert!(field_focused(&root, cx));
+
+        cx.simulate_keystrokes("ctrl-k");
+        let in_palette = |root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let palette = root.read(cx).palette().unwrap().clone();
+                gpui::Focusable::focus_handle(palette.read(cx), cx).is_focused(window)
+            })
+        };
+        assert!(in_palette(&root, cx));
+        // Something takes focus: it comes back.
+        cx.update(|window, cx| {
+            let focus = root.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        assert!(in_palette(&root, cx), "focus is trapped in the palette");
+
+        cx.simulate_keystrokes("escape");
+        assert!(root.read_with(cx, |r, _| r.palette().is_none()));
+        assert!(
+            root.read_with(cx, |r, _| r.dialog().is_some()),
+            "the dialog stays"
+        );
+        assert!(
+            field_focused(&root, cx),
+            "focus is back in the dialog's field"
+        );
+    }
+
+    fn root_focused(root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext) -> bool {
+        cx.update(|window, cx| root.read(cx).focus.is_focused(window))
+    }
+
+    #[gpui::test]
+    fn shortcuts_and_mouse_buttons_close_the_palette_before_moving(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        let open = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes("ctrl-k");
+            assert!(root.read_with(cx, |r, _| r.palette().is_some()));
+        };
+        let closed = |root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |r, _| r.palette().is_none())
+        };
+        open(cx);
+        cx.simulate_keystrokes("ctrl-,");
+        assert!(closed(&root, cx), "ctrl-, closes it");
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.history().current(), Route::Settings);
+        });
+        assert!(root_focused(&root, cx), "the new screen has focus");
+
+        open(cx);
+        cx.simulate_keystrokes("alt-left");
+        assert!(closed(&root, cx), "alt-left closes it");
+        open(cx);
+        cx.simulate_keystrokes("alt-right");
+        assert!(closed(&root, cx), "alt-right closes it");
+        open(cx);
+        cx.simulate_keystrokes("ctrl-1");
+        assert!(closed(&root, cx), "ctrl-1 closes it");
+
+        open(cx);
+        let at = cx.debug_bounds("palette").unwrap().center();
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Navigate(NavigationDirection::Back),
+            position: at,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        assert!(closed(&root, cx), "the mouse back button closes it");
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.history().current(), Route::Settings);
+        });
+    }
+
+    #[gpui::test]
+    fn a_result_that_opens_a_screen_leaves_focus_on_it(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("ctrl-1");
+        let new = cx.debug_bounds("list-new").unwrap();
+        cx.simulate_click(new.center(), gpui::Modifiers::none());
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("settings");
+        cx.simulate_keystrokes("enter");
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.history().current(), Route::Settings);
+        });
+        assert!(
+            root_focused(&root, cx),
+            "focus is on the new screen, not the dialog the palette opened over"
+        );
+    }
+
+    #[gpui::test]
+    fn the_selection_stays_put_when_tracker_results_arrive(cx: &mut TestAppContext) {
+        use crate::ui::palette::DEBOUNCE;
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("sett");
+        assert_eq!(rows(&root, cx), ["library Sett Lake", "go Settings"]);
+        cx.simulate_keystrokes("down");
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(
+            rows(&root, cx),
+            [
+                "library Sett Lake",
+                "tracker Settlers of the Pass",
+                "go Settings"
+            ],
+            "the tracker's row came in above the selection"
+        );
+        cx.simulate_keystrokes("enter");
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.history().current(), Route::Settings);
+        });
+    }
+
+    #[gpui::test]
+    fn tracker_hits_outside_the_library_cannot_be_opened(cx: &mut TestAppContext) {
+        use crate::ui::palette::DEBOUNCE;
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(rows(&root, cx)[2], "tracker Kite Runner Days");
+        cx.simulate_keystrokes("down down down");
+        assert_eq!(
+            root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).selected()),
+            1,
+            "the highlight skips it"
+        );
+        let hit = cx.debug_bounds("palette-row-2").expect("the hit is drawn");
+        cx.simulate_click(hit.center(), gpui::Modifiers::none());
+        root.read_with(cx, |r, _| {
+            assert!(r.palette().is_some(), "a click on it does nothing");
+            assert_eq!(r.history().current(), Route::Home);
+        });
+    }
+
+    #[gpui::test]
+    fn an_answer_to_an_older_query_is_dropped(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("ki");
+        let palette = root.read_with(cx, |r, _| r.palette().unwrap().clone());
+        let old = palette.read_with(cx, |p, _| p.generation());
+        cx.simulate_input("te");
+        let stale = vec![crate::services::search::RemoteHit {
+            key: tracker::sync::WorkKey {
+                kind: RKind::Anime,
+                id: tracker::RemoteId(77),
+            },
+            title: "Kingdom of Old".into(),
+            year: None,
+        }];
+        palette.update(cx, |p, cx| p.apply_hits(old, stale, cx));
+        assert!(
+            !rows(&root, cx).iter().any(|r| r.contains("Kingdom of Old")),
+            "the slow answer for \"ki\" does not replace \"kite\""
+        );
+    }
+
+    #[gpui::test]
+    fn a_work_that_cannot_be_shown_still_has_its_back_button(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        let missing = crate::nav::WorkKey::Remote(tracker::sync::WorkKey {
+            kind: RKind::Anime,
+            id: tracker::RemoteId(404),
+        });
+        root.update(cx, |r, cx| r.navigate(Route::Work(missing), cx));
+        cx.run_until_parked();
+        let back = cx
+            .debug_bounds("work-back")
+            .expect("the back button is drawn");
+        cx.simulate_click(back.center(), gpui::Modifiers::none());
+        root.read_with(cx, |r, _| assert_eq!(r.history().current(), Route::Home));
+    }
+
+    #[gpui::test]
+    fn home_holds_still_while_another_screen_is_on_top(cx: &mut TestAppContext) {
+        use crate::ui::home::INTERVAL;
+        let (root, _, cx) = palette_root(cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let index = |root: &Entity<AppRoot>, cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |r, cx| r.home.read(cx).index())
+        };
+        // Leave Home with the pointer over the Spotlight: no unhover comes.
+        let spot = cx
+            .debug_bounds("spotlight")
+            .expect("the spotlight is drawn");
+        cx.simulate_mouse_move(spot.center(), None, gpui::Modifiers::none());
+        cx.simulate_keystrokes("ctrl-1");
+        cx.executor().advance_clock(INTERVAL * 3);
+        cx.run_until_parked();
+        assert_eq!(index(&root, cx), 0, "no autoplay behind the library");
+        cx.simulate_keystrokes("alt-left");
+        cx.executor().advance_clock(INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(index(&root, cx), 1, "back on Home it plays again");
+    }
+
+    #[gpui::test]
+    fn the_palette_follows_library_changes_while_open(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("ember");
+        assert!(rows(&root, cx).iter().all(|r| !r.starts_with("library")));
+        let services = root.read_with(cx, |r, _| r.services.clone());
+        let snapshot = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Manga,
+                9,
+                "Ember Library",
+                ListStatus::Current,
+                1,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snapshot)), cx));
+        cx.run_until_parked();
+        assert_eq!(rows(&root, cx)[0], "library Ember Library");
+    }
+
+    #[gpui::test]
+    fn typing_starts_on_the_best_match(cx: &mut TestAppContext) {
+        let (root, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_keystrokes("down");
+        cx.simulate_input("s");
+        assert_eq!(
+            root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).selected()),
+            0
+        );
     }
 }

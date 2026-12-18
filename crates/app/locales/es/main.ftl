@@ -182,3 +182,60 @@ link-error-bad-character = contiene espacios o caracteres de control.
 link-error-wrong-scheme = no es un enlace de esta aplicación.
 link-error-unknown-host = apunta a algo que esta aplicación no maneja.
 link-error-unexpected-path = tiene una ruta inesperada.
+
+## Home
+
+nav-home = Inicio
+nav-schedule = Calendario
+nav-search = Buscar
+nav-search-keys = Ctrl K
+spotlight-airs-today = El episodio { $episode } se emite hoy a las { $time }
+spotlight-behind = { $count ->
+    [one] Vas un episodio por detrás
+   *[other] Vas { $count } episodios por detrás
+}
+spotlight-new-chapters = { $count ->
+    [one] 1 capítulo nuevo
+   *[other] { $count } capítulos nuevos
+}
+spotlight-next-episode = A continuación: episodio { $number }
+spotlight-next-chapter = A continuación: capítulo { $number }
+spotlight-continue = Continuar
+spotlight-details = Detalles
+home-week = Esta semana
+home-week-open = Abrir calendario
+home-week-nothing = No se emite nada
+home-week-episode = Ep. { $episode } · { $time }
+home-today = Hoy
+home-recent = Añadido recientemente
+home-empty = Aún no hay nada aquí. Las obras de tus carpetas y listas aparecen aquí.
+home-customize = Personalizar inicio
+home-customize-hint = Muestra, oculta y reordena las secciones del inicio.
+home-customize-done = Hecho
+home-section-spotlight = Destacados
+home-section-this-week = Esta semana
+home-section-recently-added = Añadido recientemente
+home-section-shown = Visible
+home-section-hidden = Oculta
+home-move-up = Subir
+home-move-down = Bajar
+weekday-mon = lun
+weekday-tue = mar
+weekday-wed = mié
+weekday-thu = jue
+weekday-fri = vie
+weekday-sat = sáb
+weekday-sun = dom
+schedule-title = Calendario
+schedule-placeholder = El calendario llegará con los horarios de emisión de tu tracker.
+
+## Command palette
+
+palette-placeholder = Busca en tu biblioteca o escribe adónde ir…
+palette-library = Tu biblioteca
+palette-tracker = Del tracker
+palette-goto = Ir a
+palette-nothing = No hay coincidencias.
+palette-searching = Buscando en el tracker…
+palette-not-in-lists = Aún no está en tus listas
+palette-keys = ↑ ↓ mover · Intro abre · Esc cierra

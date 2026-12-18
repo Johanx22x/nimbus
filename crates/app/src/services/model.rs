@@ -26,6 +26,9 @@ pub struct LocalWork {
     pub link: Option<TrackerLink>,
     /// The first chapter on disk, absolute: its first page is the cover.
     pub cover: Option<PathBuf>,
+    /// When its newest file on disk was last modified: when it was added
+    /// to the folders, as far as the files tell.
+    pub added: Option<domain::time::Timestamp>,
 }
 
 /// The local library.
@@ -74,16 +77,19 @@ pub fn load_local(store: &Store, tracker: Option<&TrackerKey>) -> storage::Resul
             Some(key) => store.link(work.id, key)?,
             None => None,
         };
-        let cover = store.chapters(work.id)?.first().and_then(|c| {
+        let chapters = store.chapters(work.id)?;
+        let cover = chapters.first().and_then(|c| {
             folders
                 .get(&work.folder)
                 .map(|root| root.join(&c.file.path))
         });
+        let added = chapters.iter().map(|c| c.file.modified).max();
         works.push(LocalWork {
             work,
             progress,
             link,
             cover,
+            added,
         });
     }
     Ok(LocalSnapshot { works })
