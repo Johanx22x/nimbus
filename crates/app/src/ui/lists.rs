@@ -118,6 +118,27 @@ pub fn error_text(e: &ListError, cx: &gpui::App) -> SharedString {
     cx.t(id)
 }
 
+/// `s` with every character that shows nothing or reorders text written
+/// as `\u{…}`: invisible and bidirectional characters, joiners and
+/// selectors, and control characters other than the line break. The dry
+/// run shows exactly what would be sent, so none of it may hide.
+#[must_use]
+pub fn escape_hidden(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let hidden = tracker::text::is_invisible(c)
+            || tracker::text::is_modifier(c)
+            || (c.is_control() && c != '\n');
+        if hidden {
+            let _ = write!(out, "\\u{{{:04x}}}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// How custom list names are shown, in order: cleaned of hidden
 /// characters, a placeholder for a name that shows nothing, and " (2)",
 /// " (3)" and so on for a label already shown. Only for display: the
@@ -391,7 +412,9 @@ impl ListDialog {
                 .gap(theme.spacing.md)
                 .child(note(cx.t("list-review-note")))
                 .children(planned.iter().map(|m| {
-                    let vars = serde_json::to_string_pretty(&m.variables).unwrap_or_default();
+                    let vars = escape_hidden(
+                        &serde_json::to_string_pretty(&m.variables).unwrap_or_default(),
+                    );
                     div()
                         .flex()
                         .flex_col()
@@ -649,5 +672,14 @@ mod tests {
         cx.update(|cx| cx.set_global(crate::i18n::I18n::new("es")));
         let es = cx.update(|cx| list_labels(&names[2..3], cx));
         assert_eq!(es, ["Lista sin título"]);
+    }
+
+    #[test]
+    fn the_dry_run_shows_hidden_characters() {
+        assert_eq!(
+            escape_hidden("{\n  \"name\": \"\u{202e}Shelf\u{200b}\u{fe0f}\u{7}\"\n}"),
+            "{\n  \"name\": \"\\u{202e}Shelf\\u{200b}\\u{fe0f}\\u{0007}\"\n}"
+        );
+        assert_eq!(escape_hidden("Weekend reads 語"), "Weekend reads 語");
     }
 }
