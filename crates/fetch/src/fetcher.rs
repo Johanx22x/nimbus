@@ -31,6 +31,21 @@ pub struct CachedImage {
     pub path: PathBuf,
     /// The type, from the file's first bytes.
     pub media_type: MediaType,
+    /// The SHA-256 of the file, in lowercase hex: changes when the server
+    /// sends a different image, so derived copies (such as thumbnails) can
+    /// tell they are out of date.
+    pub sha256: String,
+}
+
+/// A copy already on disk, found by [`Fetcher::cached`] without any
+/// request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cached {
+    /// The copy.
+    pub image: CachedImage,
+    /// Whether it is older than [`Limits::revalidate_after`]: show it, and
+    /// call [`Fetcher::fetch`] off the critical path to revalidate it.
+    pub stale: bool,
 }
 
 /// Wall-clock seconds, injectable so tests can move a week ahead.
@@ -151,6 +166,37 @@ impl Fetcher {
         self.fetch_claimed(&target, &key)
     }
 
+    /// The copy of `url` already on disk, without any request: the first
+    /// half of stale-while-revalidate. `Ok(None)` when nothing is cached,
+    /// the copy is damaged (it is removed), or a fetch of the same URL is
+    /// under way right now (call [`Fetcher::fetch`], which waits for it).
+    /// Never blocks on the network. Does not count as a use for pruning;
+    /// the [`Fetcher::fetch`] that revalidates or serves it does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidUrl`], [`Error::NotHttps`] and
+    /// [`Error::HostNotAllowed`] as for [`Fetcher::fetch`], and
+    /// [`Error::Io`] if the cache folder fails.
+    pub fn cached(&self, url: &str) -> Result<Option<Cached>> {
+        let target = url::check(url, &self.limits.allowed_hosts, self.scheme)?;
+        let key = cache::key(&target.url);
+        let claim = self.claim(&key);
+        // A fetch of this URL holds the claim while it downloads; waiting
+        // for it would put the network back on this path.
+        let Ok(_turn) = claim.slot.try_lock() else {
+            return Ok(None);
+        };
+        let Some(entry) = self.verified(&key)? else {
+            return Ok(None);
+        };
+        let age = self.clock.now().saturating_sub(entry.validated);
+        Ok(Some(Cached {
+            stale: age >= self.limits.revalidate_after.as_secs(),
+            image: self.image(&key, &entry),
+        }))
+    }
+
     fn fetch_claimed(&self, target: &Target, key: &str) -> Result<CachedImage> {
         let now = self.clock.now();
         let cached = self.verified(key)?;
@@ -160,7 +206,7 @@ impl Fetcher {
                 Downloaded::NotModified { .. } => Err(Error::Status(304)),
             };
         };
-        let image = self.image(key, entry.media);
+        let image = self.image(key, &entry);
         if now.saturating_sub(entry.validated) < self.limits.revalidate_after.as_secs() {
             self.cache().touch(key, now)?;
             return Ok(image);
@@ -255,10 +301,11 @@ impl Fetcher {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn image(&self, key: &str, media: MediaType) -> CachedImage {
+    fn image(&self, key: &str, entry: &Entry) -> CachedImage {
         CachedImage {
             path: self.cache().path(key),
-            media_type: media,
+            media_type: entry.media,
+            sha256: entry.sha256.clone(),
         }
     }
 
@@ -372,6 +419,7 @@ impl Fetcher {
     }
 
     fn store(&self, key: &str, r: Received, now: u64) -> Result<CachedImage> {
+        let sha256 = r.sha256.clone();
         let entry = Entry {
             size: r.size,
             sha256: r.sha256,
@@ -389,6 +437,7 @@ impl Fetcher {
         Ok(CachedImage {
             path: cache.path(key),
             media_type: r.media,
+            sha256,
         })
     }
 

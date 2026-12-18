@@ -542,6 +542,64 @@ fn entries_are_revalidated_after_a_week_and_not_before() {
 }
 
 #[test]
+fn a_cached_copy_is_found_without_a_request_and_marked_stale_after_a_week() {
+    let bytes = png(100);
+    let rig = Rig::new([ok(bytes.clone())]);
+    let f = rig.fetcher();
+    assert_eq!(f.cached(URL).unwrap(), None, "nothing cached yet");
+    assert_eq!(rig.mock.calls(), 0, "looking does not download");
+
+    let fetched = f.fetch(URL).unwrap();
+    let fresh = f.cached(URL).unwrap().unwrap();
+    assert_eq!(fresh.image, fetched);
+    assert!(!fresh.stale);
+    assert_eq!(fs::read(&fresh.image.path).unwrap(), bytes);
+    assert_eq!(fresh.image.sha256.len(), 64);
+
+    rig.clock.advance(8 * DAY);
+    let stale = f.cached(URL).unwrap().unwrap();
+    assert!(stale.stale, "a week old: shown, then revalidated");
+    assert_eq!(rig.mock.calls(), 1, "still no request");
+
+    // A host off the allowlist is refused here too.
+    assert!(matches!(
+        f.cached("https://elsewhere.example.test/a.png"),
+        Err(Error::HostNotAllowed { .. })
+    ));
+}
+
+#[test]
+fn a_changed_image_has_a_new_hash() {
+    let rig = Rig::new([ok(png(100))]);
+    let f = rig.fetcher();
+    let old = f.fetch(URL).unwrap().sha256;
+    rig.clock.advance(8 * DAY);
+    rig.mock.push([ok(png(200))]);
+    let new = f.fetch(URL).unwrap().sha256;
+    assert_ne!(old, new);
+}
+
+#[test]
+fn looking_up_a_copy_does_not_wait_for_its_download() {
+    let rig = Rig::new([Canned::ok(png(1000))
+        .delayed(Duration::from_millis(500))
+        .into()]);
+    let f = rig.fetcher();
+    thread::scope(|s| {
+        let download = s.spawn(|| f.fetch(URL));
+        // Let the download take the URL's claim.
+        while f.inflight.lock().unwrap().is_empty() {
+            thread::yield_now();
+        }
+        let started = Instant::now();
+        assert_eq!(f.cached(URL).unwrap(), None);
+        assert!(started.elapsed() < Duration::from_millis(400));
+        download.join().unwrap().unwrap();
+    });
+    assert!(f.cached(URL).unwrap().is_some());
+}
+
+#[test]
 fn validators_survive_a_restart() {
     let rig = Rig::new([Canned::ok(png(100)).etag("W/\"abc\"").into()]);
     rig.fetcher().fetch(URL).unwrap();

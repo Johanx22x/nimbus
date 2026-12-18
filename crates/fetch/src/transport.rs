@@ -57,6 +57,9 @@ pub(crate) struct Ureq {
     agent: ureq::Agent,
 }
 
+/// Idle connections kept per host, matching the app's download lane.
+pub(crate) const MAX_IDLE_PER_HOST: usize = 6;
+
 impl Ureq {
     pub fn new(limits: &Limits) -> Self {
         Self::build(limits, true)
@@ -88,6 +91,9 @@ impl Ureq {
             // Each call also gets what is left of the fetch's deadline.
             .timeout_global(Some(cap(limits.total_timeout)))
             .max_response_header_size(64 * 1024)
+            // The app downloads up to six images at once from one host;
+            // keep that many connections for reuse instead of three.
+            .max_idle_connections_per_host(MAX_IDLE_PER_HOST)
             .user_agent(user_agent())
             .build();
         Self {
