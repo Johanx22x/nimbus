@@ -162,8 +162,25 @@ impl TextField {
         let range = self.clamp(range);
         let kept = self.text.chars().count() - self.text[range.clone()].chars().count();
         let room = self.max_chars.saturating_sub(kept);
-        let clean: Zeroizing<String> =
-            Zeroizing::new(s.chars().filter(|c| !c.is_control()).take(room).collect());
+        // A field is one line: a pasted line break (CR LF counts as one)
+        // reads as a space, and any other control character is dropped.
+        // Never more bytes than `s`, so the buffer is never moved.
+        let mut clean: Zeroizing<String> = Zeroizing::new(String::with_capacity(s.len()));
+        let mut chars = s.chars().peekable();
+        let mut taken = 0;
+        while let Some(c) = chars.next() {
+            if taken == room {
+                break;
+            }
+            let c = match c {
+                '\r' if chars.peek() == Some(&'\n') => continue,
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => ' ',
+                c if c.is_control() => continue,
+                c => c,
+            };
+            clean.push(c);
+            taken += 1;
+        }
         if clean.is_empty() && range.is_empty() {
             return range.start..range.start;
         }
@@ -210,6 +227,27 @@ impl TextField {
             .chars()
             .next()
             .map_or(self.text.len(), |c| at + c.len_utf8())
+    }
+
+    /// The word around `at`, or the run of spaces it is in.
+    fn word_at(&self, at: usize) -> Range<usize> {
+        let at = self.clamp(at..at).start;
+        let space = |c: char| c.is_whitespace();
+        let kind = self.text[at..]
+            .chars()
+            .next()
+            .or_else(|| self.text[..at].chars().next_back())
+            .is_some_and(space);
+        let start = self.text[..at]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| space(*c) != kind)
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let end = self.text[at..]
+            .char_indices()
+            .find(|(_, c)| space(*c) != kind)
+            .map_or(self.text.len(), |(i, _)| at + i);
+        start..end
     }
 
     fn previous_word(&self, at: usize) -> usize {
@@ -349,8 +387,17 @@ impl TextField {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if event.click_count >= 2 {
+        // A double click picks the word under the pointer, a triple click
+        // the whole text. A masked field has no words to show.
+        if event.click_count >= 3 || (event.click_count == 2 && self.masked) {
             self.selected = 0..self.text.len();
+            self.reversed = false;
+            cx.notify();
+            return;
+        }
+        if event.click_count == 2 {
+            let at = self.index_at(event.position);
+            self.selected = self.word_at(at);
             self.reversed = false;
             cx.notify();
             return;
@@ -1011,5 +1058,47 @@ mod tests {
             "{:?}",
             seen.borrow()
         );
+    }
+
+    #[gpui::test]
+    fn pasted_line_breaks_become_spaces(cx: &mut TestAppContext) {
+        let (field, cx) = field(64, false, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            "one\ntwo\r\nthree\tfour".into(),
+        ));
+        cx.simulate_keystrokes("ctrl-v");
+        field.read_with(cx, |f, _| assert_eq!(f.text(), "one two threefour"));
+    }
+
+    #[gpui::test]
+    fn a_double_click_picks_a_word_and_a_triple_click_all(cx: &mut TestAppContext) {
+        let (field, cx) = field(64, false, cx);
+        cx.simulate_input("kite season");
+        cx.run_until_parked();
+        let at = field.read_with(cx, |f, _| {
+            let bounds = f.last_bounds.expect("drawn");
+            let line = f.last_line.as_ref().expect("shaped");
+            gpui::point(bounds.left() + line.x_for_index(7), bounds.center().y)
+        });
+        let click = |count: usize, cx: &mut VisualTestContext| {
+            cx.simulate_event(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                click_count: count,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: at,
+                modifiers: gpui::Modifiers::none(),
+                click_count: count,
+            });
+        };
+        click(1, cx);
+        click(2, cx);
+        field.read_with(cx, |f, _| assert_eq!(f.selection(), 5..11));
+        click(3, cx);
+        field.read_with(cx, |f, _| assert_eq!(f.selection(), 0..11));
     }
 }
