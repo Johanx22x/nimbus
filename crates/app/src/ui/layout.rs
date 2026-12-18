@@ -25,10 +25,27 @@ use crate::theme::Theme;
 pub const MIN_WINDOW: (f32, f32) = (880.0, 600.0);
 
 /// The least a screen beside the docked reader is left of the window: the
-/// sidebar, the widest page padding on both sides and one card of the
-/// widest grid minimum (Discover's 160 px). The reader's dock is held to
-/// leave this much; a test checks it against the theme.
-pub const MAIN_MIN: f32 = 232.0 + 2.0 * 40.0 + 160.0;
+/// full sidebar, the widest page padding on both sides and one card of
+/// the widest grid minimum (Discover's 160 px). A test checks it against
+/// the theme. The reader's dock is held to leave [`main_min`], which is
+/// this in a window wide enough for the full sidebar.
+pub const MAIN_MIN: f32 = 232.0 + SCREEN_MIN;
+
+/// [`MAIN_MIN`] less the sidebar: the padding and the one card.
+const SCREEN_MIN: f32 = 2.0 * 40.0 + 160.0;
+
+/// The least a screen beside the docked reader is left of a window
+/// `window` wide: [`MAIN_MIN`], with the sidebar's icons alone in place
+/// of the full sidebar in a window that narrow
+/// ([`sidebar::width_at`](super::sidebar::width_at)).
+#[must_use]
+pub fn main_min(window: f32) -> f32 {
+    if window < super::sidebar::NARROW_BELOW.as_f32() {
+        super::sidebar::NARROW_SIDEBAR.as_f32() + SCREEN_MIN
+    } else {
+        MAIN_MIN
+    }
+}
 
 /// The box a screen's content goes in: centred, at most
 /// [`Layout::page_max`](crate::theme::Layout::page_max) wide, with side
@@ -274,7 +291,9 @@ pub(crate) mod testing {
     /// the reader docked as wide as it can be dragged.
     pub(crate) fn docked(window: f32) -> (Pixels, Pixels) {
         let dock = crate::reader_view::clamp_dock(crate::reader_view::DOCK_MAX, window);
-        (gpui::px(232.0), gpui::px(dock))
+        let theme = crate::theme::Theme::shelf_dark("sans-serif".into());
+        let sidebar = crate::ui::sidebar::width_at(gpui::px(window), &theme);
+        (sidebar, gpui::px(dock))
     }
 }
 
@@ -371,6 +390,15 @@ mod tests {
         assert!(cb.width >= px(160.0), "{cb:?}");
         let g = Grid::covers(cb.width, px(160.0), &t);
         assert!(g.card >= px(160.0) && g.row_width() <= cb.width + px(0.01));
+
+        // Under the full sidebar's width the icons alone leave the room.
+        for w in [400.0, 600.0, 819.0] {
+            let dock = crate::reader_view::clamp_dock(crate::reader_view::DOCK_MAX, w);
+            let area = px(w - dock) - crate::ui::sidebar::width_at(px(w), &t);
+            let cb = ContentBox::new(area, px(w), &t);
+            assert!(cb.width >= px(160.0) - px(0.01), "{w}: {cb:?}");
+        }
+        assert_eq!(main_min(820.0), MAIN_MIN);
     }
 
     #[test]

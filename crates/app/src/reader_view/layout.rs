@@ -218,15 +218,16 @@ pub const DOCK_MAX: f32 = 520.0;
 pub const DOCK_DEFAULT: f32 = 420.0;
 
 /// The narrowest the rest of the app (the sidebar and the screen) gets
-/// beside the dock: room for one cover card, see
-/// [`crate::ui::layout::MAIN_MIN`].
+/// beside the dock in a window wide enough for the full sidebar: room for
+/// one cover card, see [`crate::ui::layout::MAIN_MIN`].
 pub const MAIN_MIN: f32 = crate::ui::layout::MAIN_MIN;
 
 /// A dock width kept within [`DOCK_MIN`] and [`DOCK_MAX`], and narrow
-/// enough to leave [`MAIN_MIN`] of a `window` that wide to the app.
+/// enough to leave the app the room it needs beside it in a `window`
+/// that wide ([`crate::ui::layout::main_min`]).
 #[must_use]
 pub fn clamp_dock(width: f32, window: f32) -> f32 {
-    let room = (window - MAIN_MIN).max(0.0);
+    let room = (window - crate::ui::layout::main_min(window)).max(0.0);
     width.clamp(DOCK_MIN.min(room), DOCK_MAX.min(room))
 }
 
@@ -381,8 +382,12 @@ mod tests {
         assert_eq!(clamp_dock(900.0, 1920.0), DOCK_MAX);
         assert_eq!(clamp_dock(400.0, 1920.0), 400.0);
         // A narrow window keeps room for the app beside the dock.
-        assert_eq!(clamp_dock(500.0, 800.0), 800.0 - MAIN_MIN);
-        assert_eq!(clamp_dock(400.0, 600.0), 600.0 - MAIN_MIN);
+        assert_eq!(clamp_dock(600.0, 900.0), 900.0 - MAIN_MIN);
+        // Under 820 px the sidebar keeps its icons alone, 164 px less.
+        let narrow = crate::ui::layout::main_min(800.0);
+        assert_eq!(narrow, MAIN_MIN - 164.0);
+        assert_eq!(clamp_dock(700.0, 800.0), 800.0 - narrow);
+        assert_eq!(clamp_dock(400.0, 600.0), 600.0 - narrow);
         assert_eq!(clamp_dock(400.0, 100.0), 0.0);
     }
 

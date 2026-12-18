@@ -70,13 +70,18 @@ pub fn is_narrow(window: &Window) -> bool {
 /// The sidebar's width in this window, for screens that lay out what is
 /// left of it.
 #[must_use]
-pub fn sidebar_width(window: &Window) -> Pixels {
-    if is_narrow(window) {
+pub fn sidebar_width(window: &Window, theme: &Theme) -> Pixels {
+    width_at(window.viewport_size().width, theme)
+}
+
+/// The sidebar's width in a window `window` wide: the theme's, or the
+/// icons alone under [`NARROW_BELOW`].
+#[must_use]
+pub fn width_at(window: Pixels, theme: &Theme) -> Pixels {
+    if window < NARROW_BELOW {
         NARROW_SIDEBAR
     } else {
-        // TODO(theme): `theme.layout.sidebar`, once screens pass the
-        // theme here.
-        px(232.0)
+        theme.layout.sidebar
     }
 }
 
@@ -197,7 +202,7 @@ impl Sidebar {
         div()
             .id("sidebar")
             .debug_selector(|| "sidebar".into())
-            .w(sidebar_width(window))
+            .w(sidebar_width(window, &theme))
             .flex_none()
             .h_full()
             .flex()

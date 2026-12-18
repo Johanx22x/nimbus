@@ -863,14 +863,17 @@ fn the_dock_leaves_room_in_a_narrow_window(cx: &mut TestAppContext) {
     rig.cx.simulate_resize(gpui::size(px(600.0), px(h)));
     rig.draw();
     let bounds = rig.cx.debug_bounds("reader-dock").unwrap();
-    assert!((bounds.size.width.as_f32() - (600.0 - MAIN_MIN)).abs() < 0.5);
+    // At 600 px the sidebar keeps its icons alone.
+    let room = 600.0 - crate::ui::layout::main_min(600.0);
+    assert!(room > 600.0 - MAIN_MIN);
+    assert!((bounds.size.width.as_f32() - room).abs() < 0.5);
     // Dragging wider still stops there.
     let edge = bounds.origin.x.as_f32();
     rig.mouse_down(edge, 300.0);
     rig.mouse_move(10.0, 300.0);
     rig.mouse_up(10.0, 300.0);
     let bounds = rig.cx.debug_bounds("reader-dock").unwrap();
-    assert!(bounds.size.width.as_f32() <= 600.0 - MAIN_MIN + 0.5);
+    assert!(bounds.size.width.as_f32() <= room + 0.5);
 }
 
 #[gpui::test]
