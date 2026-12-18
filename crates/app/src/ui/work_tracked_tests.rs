@@ -580,3 +580,49 @@ fn a_long_list_opens_around_the_next_episode_from_the_lists(cx: &mut TestAppCont
     assert!(drawn[0].is_empty(), "the first episodes are far above");
     assert!(!drawn[25].is_empty(), "the next one is in view");
 }
+
+#[gpui::test]
+fn an_unknown_count_waits_for_the_schedule_with_a_skeleton(cx: &mut TestAppContext) {
+    let fake = fixtures::fake();
+    fake.edit_work(1, |d| d.card.media.episodes = None);
+    let (jobs, runner) = fixtures::held();
+    let mut rig = rig_with(
+        cx,
+        &fake,
+        runner,
+        LocalSnapshot::default(),
+        (1600.0, 3200.0),
+        listed(RKind::Anime, 1),
+    );
+    let run = |rig: &mut Rig<'_>| {
+        for job in std::mem::take(&mut *jobs.lock().unwrap()) {
+            job();
+        }
+        rig.draw();
+    };
+    run(&mut rig);
+    run(&mut rig);
+    // The lists do not count the episodes either.
+    let mut snapshot = lists();
+    snapshot.entries[0].media.episodes = None;
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    services.update(rig.cx, |s, cx| {
+        s.apply(Event::Remote(Arc::new(snapshot)), cx);
+    });
+    rig.click("work-tab-episodes");
+    assert!(rig.has("work-skeleton"), "the schedule is on its way");
+    run(&mut rig);
+    assert!(!rig.has("work-skeleton") && rig.has("work-group-0"));
+}
+
+#[gpui::test]
+fn a_schedule_that_fails_says_so_above_the_list(cx: &mut TestAppContext) {
+    let (mut rig, fake) = rig(cx, 1600.0, 3200.0, listed(RKind::Anime, 1));
+    fake.fail_next(tracker::Error::Transport("offline".into()));
+    rig.click("work-tab-episodes");
+    assert!(rig.has("work-failed-episodes") && rig.has("work-groups"));
+    rig.click("work-retry-episodes");
+    assert!(!rig.has("work-failed-episodes"));
+    assert_eq!(fake.count("episodes"), 2);
+    assert_eq!(rig.groups()[0].rows[8].state, RowState::NotAired);
+}

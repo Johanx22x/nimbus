@@ -400,3 +400,22 @@ fn the_work_page_queries_parse() {
         assert!(!src.contains("url"), "{name}: no streaming links");
     }
 }
+
+#[test]
+fn past_the_episode_limit_the_latest_are_kept() {
+    let titles: Vec<Value> = (1..=MAX_EPISODES as u64 + 100)
+        .map(|n| serde_json::json!({ "title": format!("Episode {n} - Part {n}") }))
+        .collect();
+    let titles = serde_json::json!({ "data": { "Media": { "streamingEpisodes": titles } } });
+    let (c, _) = client(vec![
+        Canned::json(200, &titles.to_string()),
+        Canned::json(200, EPISODES_2),
+    ]);
+    let got = c.episodes(None, RemoteId(5)).unwrap();
+    assert_eq!(got.len(), MAX_EPISODES);
+    assert_eq!(got.first().map(|e| e.number), Some(101));
+    assert_eq!(
+        got.last().map(|e| e.number),
+        Some(u32::try_from(MAX_EPISODES).unwrap() + 100)
+    );
+}

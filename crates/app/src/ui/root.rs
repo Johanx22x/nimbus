@@ -1026,6 +1026,21 @@ mod tests {
             assert_eq!(root.history().current(), Route::Library);
         });
         assert!(!shown(cx), "hidden behind another screen");
+        // A work not in the lists: the tracker's page covers this one.
+        cx.simulate_keystrokes("ctrl-1");
+        let card = cx.debug_bounds("card-0").expect("the card is drawn");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        assert!(shown(cx));
+        root.update(cx, |r, cx| {
+            r.navigate(
+                Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+                    kind: RKind::Anime,
+                    id: tracker::RemoteId(99),
+                })),
+                cx,
+            );
+        });
+        assert!(!shown(cx), "under the tracker's page");
     }
 
     #[gpui::test]
