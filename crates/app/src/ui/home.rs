@@ -471,10 +471,11 @@ fn section_title(text: SharedString, cx: &App) -> impl IntoElement {
 impl HomeView {
     fn banner(&self, slide: &Slide, cx: &mut Context<Self>) -> AnyElement {
         let item = &slide.item;
+        let radius = Theme::get(cx).radii.xl;
         div()
             .absolute()
             .inset_0()
-            .child(cover::item_banner(item, &self.images, cx))
+            .child(cover::item_banner(item, &self.images, radius, cx))
             .into_any_element()
     }
 
@@ -482,7 +483,7 @@ impl HomeView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let on = ix == self.carousel.index;
-        let art = cover::item_cover(&slide.item, &self.images, false, cx);
+        let art = cover::item_cover(&slide.item, &self.images, false, theme.radii.sm, cx);
         let start = self.carousel.elapsed.as_secs_f32() / INTERVAL.as_secs_f32();
         let left = INTERVAL.saturating_sub(self.carousel.elapsed);
         let bar = on.then(|| {
@@ -719,7 +720,7 @@ impl HomeView {
                             .p(theme.spacing.sm)
                             .rounded(theme.radii.sm)
                             .bg(c.surface_raised)
-                            .hover(move |s| s.bg(c.surface_hover))
+                            .hover(move |s| s.bg(c.surface_raised))
                             .cursor_pointer()
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
                             .child(
@@ -796,7 +797,6 @@ impl HomeView {
             return None;
         }
         let theme = Theme::get(cx).clone();
-        let c = theme.colors;
         let width = theme.layout.card_min;
         let cards: Vec<_> = self
             .recent
@@ -805,46 +805,38 @@ impl HomeView {
             .enumerate()
             .map(|(ix, item)| {
                 let route = home::open_target(item);
-                let art = cover::item_cover(item, &self.images, true, cx);
-                div()
-                    .id(("recent", ix))
-                    .debug_selector(move || format!("recent-{ix}"))
-                    .w(width)
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.spacing.sm)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
-                    .child(
-                        div()
-                            .w(width)
-                            .h(width * 1.5)
-                            .rounded(theme.radii.md)
-                            .overflow_hidden()
-                            .bg(c.placeholder)
-                            .child(art),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.text.body)
-                            .font_weight(FontWeight::MEDIUM)
-                            .line_clamp(2)
-                            .child(item.title.clone()),
-                    )
-                    .into_any_element()
+                let art = cover::item_cover(item, &self.images, true, theme.radii.md, cx);
+                cover::CoverCard::new(
+                    ("recent", ix),
+                    format!("recent-{ix}"),
+                    width,
+                    art,
+                    item.title.clone().into(),
+                )
+                .render(cx)
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
+                .into_any_element()
             })
             .collect();
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap(theme.spacing.lg)
+                .gap(theme.spacing.lg - px(6.0))
                 .child(section_title(cx.t("home-recent"), cx))
                 .child(
                     div()
+                        .debug_selector(|| "home-recent-row".into())
                         .flex()
                         .gap(theme.layout.grid_gap_x)
+                        // Room for a card lifted under the pointer, and
+                        // for the focus ring around the cards, which
+                        // stay in line with the title.
+                        .pt(px(6.0))
+                        .px(super::FOCUS_RING)
+                        .pb(super::FOCUS_RING)
+                        .mx(-super::FOCUS_RING)
+                        .mb(-super::FOCUS_RING)
                         .overflow_hidden()
                         .children(cards),
                 )
@@ -1353,6 +1345,41 @@ mod tests {
             "the spotlight's banner"
         );
         assert!(recorder.asked(&url("list-cover/1.png")), "the cards' cover");
+    }
+
+    #[gpui::test]
+    fn the_recent_row_leaves_room_for_the_focus_ring(cx: &mut TestAppContext) {
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        let remote = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Anime,
+                1,
+                "Show 1",
+                ListStatus::Current,
+                1,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| HomeView::new(services, images, window, cx));
+        cx.run_until_parked();
+        // Recently added needs files on disk; the spotlight's work stands in.
+        view.update(cx, |v, cx| {
+            v.recent = v.slides.iter().map(|s| s.item.clone()).collect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("home-recent-row")
+            .expect("the row is drawn");
+        let card = cx.debug_bounds("recent-0").expect("a card is drawn");
+        let ring = crate::ui::FOCUS_RING;
+        assert!(row.left() <= card.left() - ring, "{row:?} {card:?}");
+        assert!(row.bottom() >= card.bottom() + ring, "{row:?} {card:?}");
+        assert!(row.top() <= card.top() - ring, "{row:?} {card:?}");
     }
 
     #[gpui::test]

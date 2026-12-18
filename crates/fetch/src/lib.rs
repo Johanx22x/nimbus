@@ -19,7 +19,9 @@
 //! The cache keeps the least recently used files within
 //! [`Limits::cache_budget`], revalidates each entry with the server at most
 //! once per [`Limits::revalidate_after`], and serves what it has when the
-//! network is down.
+//! network is down. [`Fetcher::cached`] looks a copy up without any
+//! request, so a caller can show it at once and revalidate it later
+//! (stale-while-revalidate).
 //!
 //! Decoding is not done here: the bytes are a well-typed but untrusted
 //! image, and the decoder must still cap dimensions and memory.
@@ -51,7 +53,7 @@ mod test_support;
 use std::time::Duration;
 
 pub use error::{Error, Result};
-pub use fetcher::{CachedImage, Fetcher};
+pub use fetcher::{Cached, CachedImage, Fetcher};
 pub use sniff::MediaType;
 
 /// Redirects followed in one fetch, at most. Not configurable.

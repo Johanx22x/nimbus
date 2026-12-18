@@ -322,7 +322,14 @@ impl RemoteWorkView {
         let title = d.card.media.title.preferred().unwrap_or("?").to_owned();
         let cover_url = covers::best(&d.card.cover);
         let banner_art = banner_art(&title, d, &self.images, cx);
-        let cover_art = cover::art(&title, source(cover_url.as_ref()), &self.images, true, cx);
+        let cover_art = cover::art(
+            &title,
+            source(cover_url.as_ref()),
+            &self.images,
+            true,
+            theme.radii.md,
+            cx,
+        );
         let side = theme.spacing.xl + px(16.0);
         let content = div()
             .id("remote-work")
@@ -402,8 +409,8 @@ impl RemoteWorkView {
 }
 
 /// The banner of a work's page, filling its parent: the tracker's banner,
-/// else its cover when there is no banner or it does not load, else
-/// generated art.
+/// else its cover as a blurred backdrop when there is no banner or it
+/// does not load, else generated art. See [`cover::banner_wash`].
 fn banner_art<V: 'static>(
     title: &str,
     d: &MediaDetails,
@@ -411,13 +418,9 @@ fn banner_art<V: 'static>(
     cx: &mut Context<V>,
 ) -> gpui::AnyElement {
     let cover_url = covers::best(&d.card.cover);
-    let sources: Vec<cover::Art<'_>> = d
-        .banner
-        .iter()
-        .chain(cover_url.as_ref())
-        .map(cover::Art::Remote)
-        .collect();
-    cover::first_of(title, &sources, images, false, cx)
+    let covers: Vec<cover::Art<'_>> = cover_url.iter().map(cover::Art::Remote).collect();
+    // The page draws its own cover beside the banner: the wash alone.
+    cover::banner_wash(title, d.banner.as_ref(), &covers, images, px(0.0), cx).art
 }
 
 fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {

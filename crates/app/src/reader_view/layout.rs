@@ -217,8 +217,10 @@ pub const DOCK_MAX: f32 = 520.0;
 /// The docked reader's width before it is resized.
 pub const DOCK_DEFAULT: f32 = 420.0;
 
-/// The narrowest the rest of the app gets beside the dock.
-pub const MAIN_MIN: f32 = 320.0;
+/// The narrowest the rest of the app (the sidebar and the screen) gets
+/// beside the dock: room for one cover card, see
+/// [`crate::ui::layout::MAIN_MIN`].
+pub const MAIN_MIN: f32 = crate::ui::layout::MAIN_MIN;
 
 /// A dock width kept within [`DOCK_MIN`] and [`DOCK_MAX`], and narrow
 /// enough to leave [`MAIN_MIN`] of a `window` that wide to the app.
@@ -379,8 +381,8 @@ mod tests {
         assert_eq!(clamp_dock(900.0, 1920.0), DOCK_MAX);
         assert_eq!(clamp_dock(400.0, 1920.0), 400.0);
         // A narrow window keeps room for the app beside the dock.
-        assert_eq!(clamp_dock(500.0, 800.0), 480.0);
-        assert_eq!(clamp_dock(400.0, 600.0), 280.0);
+        assert_eq!(clamp_dock(500.0, 800.0), 800.0 - MAIN_MIN);
+        assert_eq!(clamp_dock(400.0, 600.0), 600.0 - MAIN_MIN);
         assert_eq!(clamp_dock(400.0, 100.0), 0.0);
     }
 

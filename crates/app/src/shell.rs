@@ -18,7 +18,7 @@ use crate::{
         portal,
     },
     i18n::Translate,
-    images::{DEFAULT_BUDGET, ImageCache},
+    images::{DEFAULT_BUDGET, ImageCache, Lanes},
     prefs::{self, Prefs},
     services::{
         self, Services,
@@ -26,7 +26,7 @@ use crate::{
         session::LazyKeyring,
     },
     settings::{Settings, SettingsStore, WindowGeometry},
-    theme::{FONT_PREFERENCE, Theme, pick_font},
+    theme::Theme,
     ui::{palette::TogglePalette, reading::CloseReading, root::AppRoot},
 };
 
@@ -69,6 +69,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-tab", FocusPrev, None),
     ];
     bindings.extend(crate::reader_view::key_bindings());
+    bindings.extend(crate::ui::focus_key_bindings());
     bindings
 }
 
@@ -148,9 +149,7 @@ pub fn run() -> ExitCode {
         cx.set_global(InstanceGuard(primary, writer));
         cx.set_global(Prefs::new(store));
         prefs::apply(cx);
-        let font = pick_font(FONT_PREFERENCE, &cx.text_system().all_font_names());
-        tracing::info!("UI font: {font}");
-        cx.set_global(Theme::shelf_dark(font));
+        install_theme(cx);
         cx.bind_keys(key_bindings());
         cx.on_action(|_: &Quit, cx| quit(cx));
 
@@ -164,7 +163,7 @@ pub fn run() -> ExitCode {
         })
         .detach();
 
-        let images = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let images = cx.new(|_| image_cache());
         // One cover downloader per app; it locks its cache folder.
         let covers = Covers::default_dir().map_or_else(
             || Covers::without(CoverMode::GeneratedNoCache),
@@ -181,7 +180,10 @@ pub fn run() -> ExitCode {
                 Prefs::record(cx, |s| s.window = Some(geometry));
                 true
             });
-            cx.new(|cx| AppRoot::new(images, services, window, cx))
+            cx.new(|cx| {
+                follow_scale(&images, window, cx);
+                AppRoot::new(images, services, window, cx)
+            })
         });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -211,6 +213,39 @@ pub fn run() -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// Sets the theme for the fonts installed on this machine.
+fn install_theme(cx: &mut App) {
+    let theme = Theme::for_installed(&cx.text_system().all_font_names());
+    tracing::info!(
+        "UI font: {}, titles: {}",
+        theme.font_family,
+        theme.display_family
+    );
+    cx.set_global(theme);
+}
+
+/// The app's image cache: lanes sized to this machine, and downloads on
+/// threads of their own so they never hold GPUI's background threads.
+fn image_cache() -> ImageCache {
+    ImageCache::with_lanes(DEFAULT_BUDGET, Lanes::for_machine()).with_download_threads()
+}
+
+/// Sizes artwork for the screen the window is on, now and whenever it
+/// moves to another: the scale changes along with the bounds.
+fn follow_scale<T: 'static>(
+    images: &gpui::Entity<ImageCache>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<T>,
+) {
+    images.update(cx, |c, _| c.set_scale(window.scale_factor()));
+    let images = images.clone();
+    cx.observe_window_bounds(window, move |_, window, cx| {
+        let scale = window.scale_factor();
+        images.update(cx, |c, _| c.set_scale(scale));
+    })
+    .detach();
 }
 
 /// How long a launch waits for the writer lock: a copy that is quitting
@@ -368,6 +403,10 @@ fn window_options(settings: &Settings, cx: &App) -> WindowOptions {
             ..Default::default()
         }),
         app_id: Some(product::APP_ID.to_owned()),
+        window_min_size: Some(size(
+            px(crate::ui::layout::MIN_WINDOW.0),
+            px(crate::ui::layout::MIN_WINDOW.1),
+        )),
         inactive_frame_interval: settings.inactive_frame_interval(defaults.inactive_frame_interval),
         ..defaults
     }

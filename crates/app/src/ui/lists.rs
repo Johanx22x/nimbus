@@ -91,6 +91,8 @@ pub struct ListDialog {
     hint: Option<SharedString>,
     task: Option<Task<()>>,
     scroll: SmoothScrollHandle,
+    /// Tracked by the dialog's box: Tab stays inside it.
+    trap: gpui::FocusHandle,
 }
 
 impl EventEmitter<DialogEvent> for ListDialog {}
@@ -175,6 +177,20 @@ pub fn list_label_in(names: &[String], name: &str, cx: &gpui::App) -> SharedStri
     }
 }
 
+/// The positions in `available` of the lists a work is not in yet. The
+/// position, not the place among the free ones, picks the swatch, so a
+/// list keeps the colour the library and the work page give it.
+fn free_lists<'a>(
+    available: &'a [String],
+    current: &'a [String],
+) -> impl Iterator<Item = usize> + 'a {
+    available
+        .iter()
+        .enumerate()
+        .filter(move |(_, n)| !current.contains(n))
+        .map(|(ix, _)| ix)
+}
+
 impl ListDialog {
     /// A dialog for `request`.
     pub fn new(
@@ -203,6 +219,8 @@ impl ListDialog {
             OpenListDialog::AddTo { .. } => (Step::Pick, None),
         };
         let owner = services.read(cx).remote().owner;
+        let trap = cx.focus_handle();
+        super::hold_focus(&trap, cx);
         Self {
             services,
             owner,
@@ -212,6 +230,7 @@ impl ListDialog {
             hint: None,
             task: None,
             scroll: SmoothScrollHandle::new(),
+            trap,
         }
     }
 
@@ -367,11 +386,8 @@ impl ListDialog {
                     return div().into_any_element();
                 };
                 let labels = list_labels(available, cx);
-                let free: Vec<_> = available
-                    .iter()
-                    .zip(labels)
-                    .filter(|(n, _)| !current.contains(n))
-                    .map(|(n, l)| (n.clone(), l))
+                let free: Vec<_> = free_lists(available, current)
+                    .map(|ix| (ix, available[ix].clone(), labels[ix].clone()))
                     .collect();
                 if free.is_empty() {
                     return note(cx.t("list-pick-none")).into_any_element();
@@ -381,7 +397,7 @@ impl ListDialog {
                     .flex_col()
                     .gap(px(2.0))
                     .child(note(cx.t("list-pick-note")))
-                    .children(free.into_iter().enumerate().map(|(i, (name, label))| {
+                    .children(free.into_iter().map(|(i, name, label)| {
                         div()
                             .id(("pick", i))
                             .min_h(px(40.0))
@@ -508,8 +524,7 @@ impl Render for ListDialog {
             ),
             _ => None,
         };
-        let dialog = div()
-            .id("list-dialog")
+        let dialog = super::focus_trap(div().id("list-dialog"), &self.trap)
             .w(px(460.0))
             .max_h(px(620.0))
             .overflow_y_scroll()
@@ -549,7 +564,20 @@ mod tests {
     use tracker::fake::FakeWrite;
 
     use super::*;
+
     use crate::services::{Config, session::Fixed, sync::tests as fixtures};
+
+    #[test]
+    fn a_free_list_keeps_its_position_for_its_colour() {
+        let available: Vec<String> = ["Weekend", "Comfort", "Classics"]
+            .map(String::from)
+            .to_vec();
+        let current = vec!["Weekend".to_owned()];
+        // Comfort is second in the library, so it keeps the second swatch
+        // even though it is the first list left to pick.
+        assert_eq!(free_lists(&available, &current).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(free_lists(&available, &[]).count(), 3);
+    }
 
     #[gpui::test]
     fn adding_to_a_list_shows_the_new_set_and_sends_it_only_on_confirm(cx: &mut TestAppContext) {
@@ -602,6 +630,46 @@ mod tests {
                 lists: vec!["Weekend reads".into()],
             }]
         );
+    }
+
+    #[gpui::test]
+    fn tab_never_leaves_the_dialog(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        cx.update(|cx| cx.bind_keys(crate::ui::focus_key_bindings()));
+        let services = cx.new(|_| Services::detached());
+        let request = OpenListDialog::AddTo {
+            kind: MediaKind::Manga,
+            media: RemoteId(10),
+            current: Vec::new(),
+            available: vec!["Weekend reads".into()],
+        };
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let modal = cx.new(|cx| ListDialog::new(services.clone(), request, window, cx));
+            crate::ui::testing::Host {
+                focus,
+                modal: modal.into(),
+            }
+        });
+        cx.run_until_parked();
+        let dialog = host.read_with(cx, |h, _| h.modal.clone().downcast::<ListDialog>().unwrap());
+        let trap = dialog.read_with(cx, |d, _| d.trap.clone());
+        for keys in [
+            "tab",
+            "tab",
+            "tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+        ] {
+            cx.simulate_keystrokes(keys);
+            assert!(
+                cx.update(|window, cx| trap.contains_focused(window, cx)),
+                "{keys} left the dialog"
+            );
+        }
     }
 
     #[gpui::test]

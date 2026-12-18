@@ -9,18 +9,22 @@
 //! work with neither, or an image that does not load, gets generated art:
 //! a gradient picked from its title, with the title on it.
 
-use std::{io::Cursor, path::Path, sync::Arc};
+use std::path::Path;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, ImageSource, IntoElement, ObjectFit,
-    ParentElement, Rgba, Styled, StyledImage as _, div, img, linear_color_stop, linear_gradient,
-    rgb,
+    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, ImageSource, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Pixels, Rgba, SharedString, Stateful, Styled,
+    StyledImage as _, div, img, linear_color_stop, linear_gradient, px, relative, rgb,
 };
 
-use tracker::ImageUrl;
+use tracker::{ImageUrl, ListStatus};
 
 use crate::{
-    images::{ImageCache, ImageInput, ImageState, Loader},
+    images::{
+        ImageCache, ImageInput, ImageState,
+        art::{self, Kind},
+    },
+    nav::MediaKind,
     services::{covers::Covers, library::Item},
     theme::Theme,
 };
@@ -80,53 +84,45 @@ pub fn remote_state<V: 'static>(
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
 ) -> Option<ImageState> {
+    remote_state_as(url, Kind::Cover, images, cx)
+}
+
+/// [`remote_state`] for the tracker image at `url` drawn as `kind`: each
+/// kind has its own size and cache key ([`crate::images::art`]).
+pub fn remote_state_as<V: 'static>(
+    url: &ImageUrl,
+    kind: Kind,
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> Option<ImageState> {
     let fetcher = Covers::get(cx)?;
     // Noted now, not when the load runs: a load waiting in the queue when
     // the cache is emptied must not fill it again.
     let generation = fetcher.generation();
+    let target = kind.target(images.read(cx).scale());
+    let key = remote_key(url, kind, images.read(cx));
     let url = url.clone();
-    let key = format!("cover-url:{url}");
     Some(images.update(cx, |cache, cx| {
         cache.request(
-            key,
-            move || {
-                let load: Loader =
-                    Arc::new(move || shrink(&fetcher.fetch_since(&url, generation)?));
-                ImageInput::Load(load)
-            },
+            key.clone(),
+            move || ImageInput::Job(art::remote_job(url, key, target, fetcher, generation)),
             cx,
         )
     }))
 }
 
-/// Largest side a cover is kept at, in pixels: sharp at twice the
-/// detail page's size, and about 0.6 MB decoded.
-pub const COVER_BOX: (u32, u32) = (420, 630);
-
-/// Reads the first page of the book at `path` and shrinks it to
-/// [`COVER_BOX`], as PNG bytes for the image cache.
-fn first_page(path: &Path) -> Result<Vec<u8>, String> {
-    let book = reader::open(path, reader::BookLimits::default()).map_err(|e| e.to_string())?;
-    let bytes = book.read_page(0).map_err(|e| e.to_string())?;
-    shrink(&bytes)
+/// The image cache key of the tracker image at `url` drawn as `kind` at
+/// the cache's display scale.
+#[must_use]
+pub fn remote_key(url: &ImageUrl, kind: Kind, images: &ImageCache) -> String {
+    art::key(kind, kind.target(images.scale()), &format!("url:{url}"))
 }
 
-/// Decodes `bytes` within the reader's limits and shrinks the image to
-/// fit [`COVER_BOX`], as PNG bytes for the image cache.
-fn shrink(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let target = reader::TargetSize {
-        max_width: COVER_BOX.0,
-        max_height: COVER_BOX.1,
-    };
-    let page = reader::decode(bytes, Some(target), &reader::ImageLimits::default())
-        .map_err(|e| e.to_string())?;
-    let image = image::RgbaImage::from_raw(page.width, page.height, page.rgba)
-        .ok_or("the page has the wrong size")?;
-    let mut out = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(out)
+/// The encoded first page of the book at `path`; [`art::file_job`]
+/// fits it into its box.
+fn first_page(path: &Path) -> Result<Vec<u8>, String> {
+    let book = reader::open(path, reader::BookLimits::default()).map_err(|e| e.to_string())?;
+    book.read_page(0).map_err(|e| e.to_string())
 }
 
 /// Gradient pairs for generated covers, dark enough for white text.
@@ -151,12 +147,14 @@ pub fn palette_for(title: &str) -> (Rgba, Rgba) {
     (rgb(a), rgb(b))
 }
 
-/// Generated art for `title`, filling its parent.
-pub fn generated(title: &str, with_title: bool, cx: &App) -> AnyElement {
+/// Generated art for `title`, filling its parent, its corners rounded by
+/// `radius`.
+pub fn generated(title: &str, with_title: bool, radius: Pixels, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let (top, bottom) = palette_for(title);
     div()
         .size_full()
+        .rounded(radius)
         .flex()
         .flex_col()
         .justify_end()
@@ -186,6 +184,7 @@ pub fn cover<V: 'static>(
     file: Option<&Path>,
     images: &Entity<ImageCache>,
     with_title: bool,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
     art(
@@ -193,6 +192,7 @@ pub fn cover<V: 'static>(
         file.map_or(Art::Generated, Art::File),
         images,
         with_title,
+        radius,
         cx,
     )
 }
@@ -202,19 +202,180 @@ pub fn item_cover<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
     with_title: bool,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    first_of(&item.title, &cover_sources(item), images, with_title, cx)
+    first_of(
+        &item.title,
+        &cover_sources(item),
+        images,
+        with_title,
+        radius,
+        cx,
+    )
 }
 
-/// The banner of `item`, filling its parent, without its title; see
-/// [`banner_sources`].
+/// What a banner slot shows; see [`banner`].
+pub struct Banner {
+    /// The image, its placeholder while it loads, or generated art,
+    /// filling its parent.
+    pub art: AnyElement,
+    /// Whether `art` is the work's portrait cover standing in for a
+    /// missing banner. `art` then already draws it as a backdrop: the
+    /// cover decoded tiny ([`Kind::Backdrop`]) so it blurs over the band,
+    /// darkened, with the sharp cover as a rounded tile on top.
+    pub from_cover: bool,
+}
+
+/// The banner of `item`, filling its parent, without its title, its
+/// corners rounded by `radius`; see [`banner_sources`].
 pub fn item_banner<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    first_of(&item.title, &banner_sources(item), images, false, cx)
+    item_banner_art(item, images, radius, cx).art
+}
+
+/// [`item_banner`], saying whether the cover stands in for the banner.
+pub fn item_banner_art<V: 'static>(
+    item: &Item,
+    images: &Entity<ImageCache>,
+    radius: Pixels,
+    cx: &mut Context<V>,
+) -> Banner {
+    banner(
+        &item.title,
+        item.list_banner(),
+        &cover_sources(item),
+        images,
+        radius,
+        cx,
+    )
+}
+
+/// [`item_banner`] without the sharp cover tile: see [`banner_wash`].
+pub fn item_banner_wash<V: 'static>(
+    item: &Item,
+    images: &Entity<ImageCache>,
+    radius: Pixels,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    banner_with(
+        &item.title,
+        item.list_banner(),
+        &cover_sources(item),
+        false,
+        images,
+        radius,
+        cx,
+    )
+    .art
+}
+
+/// A banner slot: the wide image at `wide` at banner size
+/// ([`Kind::Banner`]); when there is none or it does not load, the first
+/// of `covers` that loads as a blurred backdrop ([`Kind::Backdrop`]) with
+/// the sharp cover as a tile on it; else generated art without its title.
+/// `radius` rounds the slot's corners.
+pub fn banner<V: 'static>(
+    title: &str,
+    wide: Option<&ImageUrl>,
+    covers: &[Art<'_>],
+    images: &Entity<ImageCache>,
+    radius: Pixels,
+    cx: &mut Context<V>,
+) -> Banner {
+    banner_with(title, wide, covers, true, images, radius, cx)
+}
+
+/// [`banner`] whose backdrop is the darkened wash alone, without the
+/// sharp cover tile: for pages that draw the cover themselves next to
+/// the banner, such as a work's page.
+pub fn banner_wash<V: 'static>(
+    title: &str,
+    wide: Option<&ImageUrl>,
+    covers: &[Art<'_>],
+    images: &Entity<ImageCache>,
+    radius: Pixels,
+    cx: &mut Context<V>,
+) -> Banner {
+    banner_with(title, wide, covers, false, images, radius, cx)
+}
+
+fn banner_with<V: 'static>(
+    title: &str,
+    wide: Option<&ImageUrl>,
+    covers: &[Art<'_>],
+    with_tile: bool,
+    images: &Entity<ImageCache>,
+    radius: Pixels,
+    cx: &mut Context<V>,
+) -> Banner {
+    let mut sources: Vec<(Art<'_>, Kind)> = Vec::with_capacity(covers.len() + 1);
+    sources.extend(wide.map(|url| (Art::Remote(url), Kind::Banner)));
+    sources.extend(covers.iter().map(|art| (*art, Kind::Backdrop)));
+    let (art, shown) = pick(title, &sources, images, false, radius, cx);
+    match shown.map(|i| sources[i]) {
+        Some((source, Kind::Backdrop)) => Banner {
+            art: backdrop(art, with_tile.then_some(source), images, radius, cx),
+            from_cover: true,
+        },
+        _ => Banner {
+            art,
+            from_cover: false,
+        },
+    }
+}
+
+/// How much of the window background is laid over a cover's blurred
+/// wash: enough to keep it a backdrop, not a picture.
+const BACKDROP_SHADE: f32 = 0.6;
+
+/// A cover standing in for a banner: `wash`, the cover decoded tiny and
+/// so blurred when stretched over the band, darkened with the window
+/// background, and, given a `tile` source, the sharp cover from it as a
+/// rounded tile in the middle once it has loaded. `wash` is already
+/// rounded by `radius`; the shade over it is rounded the same.
+fn backdrop<V: 'static>(
+    wash: AnyElement,
+    tile: Option<Art<'_>>,
+    images: &Entity<ImageCache>,
+    radius: Pixels,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let tile = match tile.and_then(|source| state_of(source, Kind::Cover, images, cx)) {
+        Some(ImageState::Ready(image)) => Some(image),
+        _ => None,
+    };
+    let theme = Theme::get(cx);
+    let mut shade = theme.colors.background;
+    shade.a = BACKDROP_SHADE;
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(div().absolute().inset_0().child(wash))
+        .child(div().absolute().inset_0().rounded(radius).bg(shade))
+        .when_some(tile, |d, image| {
+            d.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(ImageSource::Render(image))
+                            .h(gpui::relative(0.8))
+                            .aspect_ratio(2.0 / 3.0)
+                            .rounded(theme.radii.md)
+                            .object_fit(ObjectFit::Cover),
+                    ),
+            )
+        })
+        .into_any_element()
 }
 
 /// A cover from `source`, filling its parent; generated art when it has
@@ -224,63 +385,317 @@ pub fn art<V: 'static>(
     source: Art<'_>,
     images: &Entity<ImageCache>,
     with_title: bool,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    first_of(title, &[source], images, with_title, cx)
+    first_of(title, &[source], images, with_title, radius, cx)
 }
 
 /// The first of `sources` that loads, filling its parent. One still
 /// loading shows a placeholder, and the later ones are not asked for yet;
 /// one that is missing or fails gives way to the next. Generated art when
 /// none loads.
+///
+/// `radius` rounds the image itself: GPUI clips children to rectangles
+/// only, so a rounded parent does not round the art inside it.
 pub fn first_of<V: 'static>(
     title: &str,
     sources: &[Art<'_>],
     images: &Entity<ImageCache>,
     with_title: bool,
+    radius: Pixels,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    for source in sources {
-        match state_of(*source, images, cx) {
+    let sources: Vec<_> = sources.iter().map(|art| (*art, Kind::Cover)).collect();
+    pick(title, &sources, images, with_title, radius, cx).0
+}
+
+/// [`first_of`] with a kind per source. Returns the element and which
+/// source it shows (or is loading), `None` for generated art.
+fn pick<V: 'static>(
+    title: &str,
+    sources: &[(Art<'_>, Kind)],
+    images: &Entity<ImageCache>,
+    with_title: bool,
+    radius: Pixels,
+    cx: &mut Context<V>,
+) -> (AnyElement, Option<usize>) {
+    for (i, (source, kind)) in sources.iter().enumerate() {
+        match state_of(*source, *kind, images, cx) {
             Some(ImageState::Ready(image)) => {
-                return img(ImageSource::Render(image))
+                let element = img(ImageSource::Render(image))
                     .size_full()
+                    .rounded(radius)
                     .object_fit(ObjectFit::Cover)
                     .into_any_element();
+                return (element, Some(i));
             }
             Some(ImageState::Loading) => {
                 let theme = Theme::get(cx);
-                return div()
+                let element = div()
                     .size_full()
+                    .rounded(radius)
                     .bg(theme.colors.placeholder)
                     .into_any_element();
+                return (element, Some(i));
             }
             Some(ImageState::Failed(_)) | None => {}
         }
     }
-    generated(title, with_title, cx)
+    (generated(title, with_title, radius, cx), None)
 }
 
-/// The image cache's state for `source`; `None` for generated art, or a
-/// tracker image this instance does not download.
+/// A cover card as the grids and shelves draw it: the cover (2:3, rounded,
+/// lifted with a shadow under the pointer), up to two lines of title cut
+/// with an ellipsis, and a line of metadata. Over the cover, optionally:
+/// a rank chip top left, a score chip top right, the list status bottom
+/// left and a progress bar along the bottom edge.
+///
+/// [`CoverCard::render`] gives the card; add its `on_click`.
+pub struct CoverCard {
+    id: ElementId,
+    selector: String,
+    width: Pixels,
+    art: AnyElement,
+    title: SharedString,
+    meta: Option<SharedString>,
+    rank: Option<SharedString>,
+    score: Option<SharedString>,
+    status: Option<(ListStatus, MediaKind)>,
+    progress: Option<f32>,
+    focus: Option<gpui::FocusHandle>,
+}
+
+impl CoverCard {
+    /// A card `width` wide for `art`, which must be drawn with the cover
+    /// radius ([`Radii::md`](crate::theme::Radii::md)). `selector` names
+    /// it for tests.
+    pub fn new(
+        id: impl Into<ElementId>,
+        selector: String,
+        width: Pixels,
+        art: AnyElement,
+        title: SharedString,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            selector,
+            width,
+            art,
+            title,
+            meta: None,
+            rank: None,
+            score: None,
+            status: None,
+            progress: None,
+            focus: None,
+        }
+    }
+
+    /// The line under the title.
+    #[must_use]
+    pub fn meta(mut self, meta: SharedString) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
+    /// A rank chip ("#3") top left.
+    #[must_use]
+    pub fn rank(mut self, rank: Option<SharedString>) -> Self {
+        self.rank = rank;
+        self
+    }
+
+    /// A score chip ("84%") top right.
+    #[must_use]
+    pub fn score(mut self, score: Option<SharedString>) -> Self {
+        self.score = score;
+        self
+    }
+
+    /// The work's list status, named for `tab`.
+    #[must_use]
+    pub fn status(mut self, status: Option<ListStatus>, tab: MediaKind) -> Self {
+        self.status = status.map(|s| (s, tab));
+        self
+    }
+
+    /// The focus handle the card tracks, as a virtual grid keeps them
+    /// ([`CardFocus`](super::layout::CardFocus)); else the card keeps its own.
+    #[must_use]
+    pub fn focus(mut self, handle: gpui::FocusHandle) -> Self {
+        self.focus = Some(handle);
+        self
+    }
+
+    /// How far along the work is, 0 to 1, as a bar on the cover.
+    #[must_use]
+    pub fn progress(mut self, fraction: Option<f32>) -> Self {
+        self.progress = fraction.map(|f| f.clamp(0.0, 1.0));
+        self
+    }
+
+    /// The height of a card `width` wide, with or without its meta line,
+    /// for rows of a virtual list.
+    #[must_use]
+    pub fn height(width: Pixels, with_meta: bool, theme: &Theme) -> Pixels {
+        let title = theme.text.body * theme.line.card * 2.0;
+        let meta = if with_meta {
+            META_GAP + theme.text.small * theme.line.base
+        } else {
+            px(0.0)
+        };
+        width * 1.5 + theme.spacing.sm + title + meta
+    }
+
+    /// The card.
+    pub fn render(self, cx: &App) -> Stateful<Div> {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let r = theme.radii.md;
+        let group = SharedString::from(format!("cover-card-{}", self.selector));
+        let lift = theme.shadows.lift.clone();
+        let inset = theme.spacing.sm;
+        let status = self
+            .status
+            .map(|(s, tab)| super::status_badge(s, tab, super::BadgeOn::Art, cx));
+        let cover = div()
+            .id("cover")
+            .relative()
+            .flex_none()
+            .w(self.width)
+            .h(self.width * 1.5)
+            .rounded(r)
+            .bg(c.placeholder)
+            .group_hover(group.clone(), move |s| s.top(px(-4.0)).shadow(lift))
+            .child(self.art)
+            .when_some(self.rank, |d, rank| {
+                d.child(
+                    super::overlay_badge(rank, c.text, cx)
+                        .absolute()
+                        .top(inset)
+                        .left(inset),
+                )
+            })
+            .when_some(self.score, |d, score| {
+                d.child(
+                    super::overlay_badge(score, c.text, cx)
+                        .absolute()
+                        .top(inset)
+                        .right(inset),
+                )
+            })
+            .when_some(status, |d, badge| {
+                let selector = format!("{}-status", self.selector);
+                d.child(
+                    badge
+                        .debug_selector(move || selector.clone())
+                        .absolute()
+                        .left(inset)
+                        .bottom(if self.progress.is_some() {
+                            BAR_INSET + BAR_HEIGHT + theme.spacing.xs
+                        } else {
+                            inset
+                        }),
+                )
+            })
+            .when_some(self.progress, |d, f| d.child(progress_bar(f, theme)));
+        let selector = self.selector.clone();
+        let card = div()
+            .id(self.id)
+            .debug_selector(move || selector.clone())
+            .group(group)
+            .w(self.width)
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(r)
+            .cursor_pointer()
+            .child(cover)
+            .child(
+                div()
+                    .mt(theme.spacing.sm)
+                    .text_size(theme.text.body)
+                    .font_weight(theme.weights.medium)
+                    .line_height(relative(theme.line.card))
+                    .text_color(c.text)
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(self.title),
+            )
+            .when_some(self.meta, |d, meta| {
+                d.child(
+                    div()
+                        .mt(META_GAP)
+                        .text_size(theme.text.small)
+                        .line_height(relative(theme.line.base))
+                        .text_color(c.text_muted)
+                        .truncate()
+                        .child(meta),
+                )
+            });
+        let card = match &self.focus {
+            Some(h) => card.track_focus(h),
+            None => card,
+        };
+        super::focusable(card, theme)
+    }
+}
+
+/// Space between a card's title and its meta line: the prototype's 8 px
+/// gap less its -3 px margin.
+const META_GAP: Pixels = px(5.0);
+
+/// The progress bar's height.
+const BAR_HEIGHT: Pixels = px(4.0);
+/// The progress bar's inset from the cover's sides and bottom. GPUI
+/// clamps a corner to half the bar's height and cannot clip to a rounded
+/// cover, so a bar flush with the bottom would poke out of its rounded
+/// corners; inset this far, a pill-shaped bar stays inside them.
+const BAR_INSET: Pixels = px(6.0);
+
+/// A progress bar `fraction` full, along the bottom of a cover.
+fn progress_bar(fraction: f32, theme: &Theme) -> gpui::Div {
+    let c = theme.colors;
+    div()
+        .absolute()
+        .left(BAR_INSET)
+        .right(BAR_INSET)
+        .bottom(BAR_INSET)
+        .h(BAR_HEIGHT)
+        .rounded(theme.radii.pill)
+        .bg(c.progress_track)
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction))
+                .rounded(theme.radii.pill)
+                .bg(c.accent),
+        )
+}
+
+/// The image cache's state for `source` drawn as `kind`; `None` for
+/// generated art, or a tracker image this instance does not download.
 fn state_of<V: 'static>(
     source: Art<'_>,
+    kind: Kind,
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
 ) -> Option<ImageState> {
     match source {
         Art::Generated => None,
-        Art::Remote(url) => remote_state(url, images, cx),
+        Art::Remote(url) => remote_state_as(url, kind, images, cx),
         Art::File(file) => {
-            let key = format!("cover:{}", file.display());
+            let target = kind.target(images.read(cx).scale());
+            let key = art::key(kind, target, &format!("file:{}", file.display()));
             let path = file.to_owned();
+            // Resized copies of books are kept with the covers' when this
+            // instance keeps those.
+            let fetch = Covers::get(cx);
             Some(images.update(cx, |cache, cx| {
                 cache.request(
-                    key,
-                    move || {
-                        let load: Loader = Arc::new(move || first_page(&path));
-                        ImageInput::Load(load)
-                    },
+                    key.clone(),
+                    move || ImageInput::Job(art::file_job(path, key, target, fetch, first_page)),
                     cx,
                 )
             }))
@@ -353,6 +768,34 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    /// Whether the point `(x, y)` from a corner of a box rounded `r` lies
+    /// inside the rounding.
+    fn inside_corner(x: f32, y: f32, radius: f32) -> bool {
+        x >= radius || y >= radius || (radius - x).hypot(radius - y) <= radius
+    }
+
+    #[test]
+    fn a_full_progress_bar_stays_inside_the_rounded_cover() {
+        let corner = crate::theme::Theme::shelf_dark("sans-serif".into())
+            .radii
+            .md
+            .as_f32();
+        let end = super::BAR_HEIGHT.as_f32() / 2.0;
+        // The bar's ends are half circles: check points around the end
+        // nearest the corner.
+        let centre = super::BAR_INSET.as_f32() + end;
+        for step in 0..=16_u8 {
+            let angle = f32::from(step) * std::f32::consts::TAU / 16.0;
+            let (px_x, px_y) = (centre + angle.cos() * end, centre + angle.sin() * end);
+            assert!(
+                inside_corner(px_x, px_y, corner),
+                "({px_x}, {px_y}) is outside a {corner} px corner"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -365,9 +808,9 @@ mod tests {
         image::RgbaImage::from_pixel(10, 10, image::Rgba([0, 0, 0, 255]))
             .save(book.join("002.png"))
             .unwrap();
-        let png = first_page(&book).unwrap();
-        let decoded = image::load_from_memory(&png).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), COVER_BOX);
+        let page = first_page(&book).unwrap();
+        let cover = art::shrink(&page, Kind::Cover.target(2.0)).unwrap();
+        assert_eq!(cover.dimensions(), (480, 720));
     }
 
     struct Fixed(Result<Vec<u8>, String>);
@@ -462,25 +905,96 @@ mod tests {
         let size = image.size(0);
         assert_eq!(
             (size.width.0, size.height.0),
-            (420, 630),
-            "shrunk into the cover box"
+            (480, 720),
+            "shrunk into the cover box at the default scale"
+        );
+    }
+
+    #[gpui::test]
+    fn a_cover_standing_in_for_a_banner_is_a_backdrop_with_the_sharp_cover(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        crate::ui::library::tests::init(cx);
+        let png = crate::images::decode::tests::png(460, 690);
+        cx.update(|cx| cx.set_global(Covers::with(Arc::new(Fixed(Ok(png))))));
+        let images = cx.new(|_| ImageCache::new(64 * 1024 * 1024));
+        let probe = cx.new(|_| Probe);
+        let url =
+            ImageUrl::parse("https://img.example.test/c/3.png", &["img.example.test"]).unwrap();
+        let draw = |cx: &mut gpui::TestAppContext| {
+            let shown = probe.update(cx, |_, cx| {
+                banner(
+                    "Kite Season",
+                    None,
+                    &[Art::Remote(&url)],
+                    &images,
+                    px(0.0),
+                    cx,
+                )
+                .from_cover
+            });
+            cx.run_until_parked();
+            shown
+        };
+        assert!(draw(cx), "the cover stands in, while it loads too");
+        assert!(draw(cx));
+        // Both the tiny wash and the sharp tile were loaded.
+        let sizes = images.update(cx, |cache, cx| {
+            [Kind::Backdrop, Kind::Cover].map(|kind| {
+                let key = remote_key(&url, kind, cache);
+                match cache.request(key, || unreachable!("loaded"), cx) {
+                    ImageState::Ready(image) => image.size(0).width.0,
+                    other => panic!("{kind:?}: {other:?}"),
+                }
+            })
+        });
+        assert_eq!(sizes, [40, 460]);
+
+        // A real banner is not a stand-in.
+        let wide =
+            ImageUrl::parse("https://img.example.test/b/3.png", &["img.example.test"]).unwrap();
+        let real = probe.update(cx, |_, cx| {
+            banner(
+                "Kite Season",
+                Some(&wide),
+                &[Art::Remote(&url)],
+                &images,
+                px(0.0),
+                cx,
+            )
+            .from_cover
+        });
+        assert!(!real);
+
+        // The wash alone, for pages that draw the cover themselves: the
+        // sharp cover is not even loaded.
+        let washed = cx.new(|_| ImageCache::new(64 * 1024 * 1024));
+        for _ in 0..2 {
+            let from_cover = probe.update(cx, |_, cx| {
+                banner_wash(
+                    "Kite Season",
+                    None,
+                    &[Art::Remote(&url)],
+                    &washed,
+                    px(0.0),
+                    cx,
+                )
+                .from_cover
+            });
+            assert!(from_cover);
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            washed.read_with(cx, |c, _| c.used_bytes()),
+            40 * 60 * 4,
+            "only the wash"
         );
     }
 
     #[gpui::test]
     fn without_a_downloader_tracker_covers_are_generated(cx: &mut gpui::TestAppContext) {
         assert!(state_with(None, cx).is_none());
-    }
-
-    #[test]
-    fn a_tracker_cover_is_shrunk_into_the_box() {
-        let big = image::RgbaImage::from_pixel(1200, 1800, image::Rgba([10, 200, 10, 255]));
-        let mut bytes = Vec::new();
-        big.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
-            .unwrap();
-        let png = shrink(&bytes).unwrap();
-        let decoded = image::load_from_memory(&png).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), COVER_BOX);
     }
 
     #[test]
@@ -562,7 +1076,7 @@ mod tests {
         let probe = cx.new(|_| Probe);
         let draw = |cx: &mut gpui::TestAppContext| {
             probe.update(cx, |_, cx| {
-                item_banner(&item, &images, cx);
+                item_banner(&item, &images, px(0.0), cx);
             });
             cx.run_until_parked();
         };

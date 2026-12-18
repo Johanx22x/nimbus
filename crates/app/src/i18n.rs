@@ -255,6 +255,28 @@ mod tests {
     }
 
     #[test]
+    fn no_locale_defines_a_message_twice() {
+        // A second definition is refused when the bundle is built (logged
+        // as an error) and the first one silently wins, so two screens
+        // that meant different texts would show the same one.
+        for (code, source) in LOCALES {
+            let resource = FluentResource::try_new((*source).to_owned())
+                .unwrap_or_else(|(_, errors)| panic!("{code}: syntax errors: {errors:?}"));
+            let mut seen = BTreeSet::new();
+            let twice: Vec<String> = resource
+                .entries()
+                .filter_map(|entry| match entry {
+                    Entry::Message(m) => Some(m.id.name.to_owned()),
+                    Entry::Term(t) => Some(format!("-{}", t.id.name)),
+                    _ => None,
+                })
+                .filter(|id| !seen.insert(id.clone()))
+                .collect();
+            assert!(twice.is_empty(), "{code}: defined twice: {twice:?}");
+        }
+    }
+
+    #[test]
     fn every_locale_has_the_same_message_ids() {
         let english = ids(LOCALES[0].1);
         assert!(!english.is_empty());

@@ -31,8 +31,8 @@ use std::{
 };
 
 use tracker::{
-    AdultContent, DiscoverFilters, DiscoverList, Error, Genre, ImageUrl, MediaCard, PageRequest,
-    RemoteId, ResultPage, Season, SeasonYear, sync::WorkKey as RemoteKey,
+    AdultContent, DiscoverFilters, DiscoverList, Error, Genre, ImageUrl, ListStatus, MediaCard,
+    PageRequest, RemoteId, ResultPage, Season, SeasonYear, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -242,18 +242,18 @@ pub fn cover_of<S: BuildHasher>(
         .or_else(|| index.get(&key_of(card)).and_then(Item::list_cover).cloned())
 }
 
-/// Where `card` opens, and whether it is in the user's library: a work
-/// in the library opens as Home and the schedule open it, any other on
-/// its read-only tracker page.
+/// Where `card` opens, and its status in the user's lists if it is in
+/// the library: a work in the library opens as Home and the schedule open
+/// it, any other on its read-only tracker page.
 #[must_use]
 pub fn target<S: BuildHasher>(
     index: &HashMap<RemoteKey, Item, S>,
     card: &MediaCard,
-) -> (Route, bool) {
+) -> (Route, Option<ListStatus>) {
     let key = key_of(card);
     match index.get(&key) {
-        Some(item) => (home::open_target(item), true),
-        None => (Route::Work(WorkKey::Remote(key)), false),
+        Some(item) => (home::open_target(item), Some(item.status)),
+        None => (Route::Work(WorkKey::Remote(key)), None),
     }
 }
 
@@ -1074,16 +1074,20 @@ mod tests {
         };
         let index = library_index(&LocalSnapshot::default(), &remote);
         let listed = card(5, RKind::Anime, Some(false));
-        let (route, mine) = target(&index, &listed);
+        let (route, status) = target(&index, &listed);
         let item = &index[&key_of(&listed)];
-        assert!(mine);
+        assert_eq!(status, Some(ListStatus::Current));
         assert_eq!(route, home::open_target(item));
         let other = card(6, RKind::Anime, Some(false));
         assert_eq!(
             target(&index, &other),
-            (Route::Work(WorkKey::Remote(key_of(&other))), false)
+            (Route::Work(WorkKey::Remote(key_of(&other))), None)
         );
         // The same id of the other kind is another work.
-        assert!(!target(&index, &card(5, RKind::Manga, Some(false))).1);
+        assert!(
+            target(&index, &card(5, RKind::Manga, Some(false)))
+                .1
+                .is_none()
+        );
     }
 }

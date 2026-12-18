@@ -249,9 +249,9 @@ impl SettingsView {
             .child(row(
                 cx.t("reader-mode"),
                 div()
-                    .child(mode("reader-mode-single", ReadMode::Single, cx))
-                    .child(mode("reader-mode-spread", ReadMode::Spread, cx))
-                    .child(mode("reader-mode-webtoon", ReadMode::Webtoon, cx)),
+                    .child(mode("settings-mode-single", ReadMode::Single, cx))
+                    .child(mode("settings-mode-spread", ReadMode::Spread, cx))
+                    .child(mode("settings-mode-webtoon", ReadMode::Webtoon, cx)),
             ))
             .child(row(
                 cx.t("reader-direction"),
@@ -274,9 +274,9 @@ impl SettingsView {
             .child(row(
                 cx.t("reader-fit"),
                 div()
-                    .child(fit("reader-fit-page", PageFit::Page, cx))
-                    .child(fit("reader-fit-width", PageFit::Width, cx))
-                    .child(fit("reader-fit-height", PageFit::Height, cx)),
+                    .child(fit("settings-fit-page", PageFit::Page, cx))
+                    .child(fit("settings-fit-width", PageFit::Width, cx))
+                    .child(fit("settings-fit-height", PageFit::Height, cx)),
             ))
             .into_any_element()
     }
