@@ -74,13 +74,14 @@ pub enum Scope {
 }
 
 /// Whether a work on a list with `status` shows under "My lists": the
-/// shows being watched, on hold or planned, so a planned show's premiere
-/// is on the schedule. Finished and dropped shows are not.
+/// shows being watched (a rewatch too) or planned, so a planned show's
+/// premiere is on the schedule. Paused, finished and dropped shows are
+/// not (ADR 0012).
 #[must_use]
 pub fn counts_as_mine(status: ListStatus) -> bool {
     matches!(
         status,
-        ListStatus::Current | ListStatus::Repeating | ListStatus::Paused | ListStatus::Planning
+        ListStatus::Current | ListStatus::Repeating | ListStatus::Planning
     )
 }
 
@@ -868,11 +869,11 @@ mod tests {
     }
 
     #[test]
-    fn watching_on_hold_and_planning_count_as_mine() {
+    fn watching_and_planning_count_as_mine_and_paused_does_not() {
         for (status, mine) in [
             (ListStatus::Current, true),
             (ListStatus::Repeating, true),
-            (ListStatus::Paused, true),
+            (ListStatus::Paused, false),
             (ListStatus::Planning, true),
             (ListStatus::Completed, false),
             (ListStatus::Dropped, false),
@@ -886,6 +887,7 @@ mod tests {
             item(2, "Someday", ListStatus::Planning),
             item(3, "Done", ListStatus::Completed),
             item(4, "Gave up", ListStatus::Dropped),
+            item(5, "On hold", ListStatus::Paused),
             book,
         ];
         assert_eq!(my_works(&items), [key(1), key(2)]);
