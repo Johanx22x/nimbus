@@ -112,8 +112,8 @@ pub enum SessionState {
     SignedIn {
         /// The account name.
         name: String,
-        /// The account's profile picture, if it has one; read again with
-        /// the account at every check.
+        /// The account's profile picture, if it has one, as read with the
+        /// account when the session opened.
         avatar: Option<ImageUrl>,
     },
     /// A token is kept but the tracker could not be asked yet (offline).
