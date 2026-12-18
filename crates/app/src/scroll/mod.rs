@@ -267,7 +267,11 @@ impl Element for SmoothScroll {
                     let Some(before) = smooth.state.borrow_mut().before.take() else {
                         return;
                     };
-                    if smooth.handle.offset() == before {
+                    // What the container did with the notch, which is not
+                    // always the raw delta: a vertical-only container turns
+                    // Shift+wheel (horizontal lines) into a vertical move.
+                    let applied = smooth.handle.offset() - before;
+                    if applied == Point::default() {
                         // The container does not scroll this way.
                         return;
                     }
@@ -277,7 +281,8 @@ impl Element for SmoothScroll {
                         return;
                     }
                     let now = ScrollClock::now(cx);
-                    if push(&smooth, event.delta, line_height, motion.settle, now) {
+                    let applied = ScrollDelta::Pixels(applied);
+                    if push(&smooth, applied, line_height, motion.settle, now) {
                         cx.set_global(WheelClaim(true));
                         cx.notify(view);
                     }
