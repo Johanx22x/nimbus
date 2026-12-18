@@ -10,7 +10,7 @@
 //! It is its own view so that hovering an entry redraws only the
 //! sidebar; the root caches the screen beside it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
@@ -103,12 +103,31 @@ fn grow(t: f32) -> f32 {
     1.0 + 0.12 * t
 }
 
-/// The last fold or unfold: the width it slides from, and how many there
-/// were, which keys the animation.
+/// How long the sidebar waits after a fold before it saves the choice:
+/// past the slide, so the write and the redraw of what follows the
+/// settings stay out of its frames, and quick folds save once.
+pub const SAVE_AFTER: Duration = Duration::from_millis(500);
+
+/// The last fold or unfold: the widths it slides between, when it
+/// started, and how many there were, which keys the animation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Slide {
     from: Pixels,
+    to: Pixels,
+    started: Instant,
     moves: usize,
+}
+
+impl Slide {
+    /// The width on screen at `now`, as the animation draws it.
+    fn width_at(&self, now: Instant, length: Duration) -> Pixels {
+        let t = now.saturating_duration_since(self.started).as_secs_f32()
+            / length.as_secs_f32().max(f32::EPSILON);
+        if t >= 1.0 {
+            return self.to;
+        }
+        self.from + (self.to - self.from) * theme::ease_out(t)
+    }
 }
 
 /// The highlight pill: the entry it slides from, the one it ends on, and
@@ -141,6 +160,8 @@ pub struct Sidebar {
     toggle_focus: FocusHandle,
     /// The pointer is over the fold button: its icon brightens.
     toggle_hovered: bool,
+    /// Saves the choice once the folding stops ([`SAVE_AFTER`]).
+    save: Option<gpui::Task<()>>,
     /// How many times the sidebar was drawn, for tests.
     #[cfg(test)]
     pub(crate) renders: usize,
@@ -162,6 +183,7 @@ impl Sidebar {
             slide: None,
             toggle_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             toggle_hovered: false,
+            save: None,
             #[cfg(test)]
             renders: 0,
         }
@@ -203,18 +225,31 @@ impl Sidebar {
         if is_narrow(window) {
             return;
         }
-        let from = self.width(window, Theme::get(cx));
+        let theme = Theme::get(cx);
+        let settled = self.width(window, theme);
+        // A fold during the last slide starts where the edge is now.
+        let from = match self.slide {
+            Some(slide) if !cx.reduce_motion() => slide.width_at(Instant::now(), theme.motion.fast),
+            _ => settled,
+        };
         self.collapsed = !self.collapsed;
         self.slide = Some(Slide {
             from,
+            to: self.width(window, theme),
+            started: Instant::now(),
             moves: self.slide.map_or(0, |s| s.moves) + 1,
         });
         // The button moves away from under the pointer.
         self.toggle_hovered = false;
-        let collapsed = self.collapsed;
-        // Saved for the next start; nothing else depends on it, so the
-        // window is not redrawn as a whole.
-        Prefs::record(cx, |s| s.sidebar.collapsed = collapsed);
+        // Saving changes the settings global, and what observes it (Home)
+        // redraws: wait until the folding stops, then save once.
+        self.save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_AFTER).await;
+            let _ = this.update(cx, |this, cx| {
+                let collapsed = this.collapsed;
+                Prefs::record(cx, |s| s.sidebar.collapsed = collapsed);
+            });
+        }));
         cx.notify();
     }
 
@@ -242,7 +277,7 @@ impl Sidebar {
         let track = div().h_full().w(width - border);
         // With reduced motion GPUI draws where it ends.
         let track = match self.slide {
-            Some(Slide { from, moves }) => track
+            Some(Slide { from, moves, .. }) => track
                 .with_animation(
                     ("sidebar-slide", moves),
                     Animation::new(theme.motion.fast).with_easing(theme::ease_out),

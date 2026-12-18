@@ -64,7 +64,10 @@ fn width(cx: &mut VisualTestContext) -> Pixels {
     bounds(cx, "sidebar").size.width
 }
 
+/// The saved choice, once the sidebar has saved it.
 fn collapsed_setting(cx: &mut VisualTestContext) -> bool {
+    cx.executor().advance_clock(super::SAVE_AFTER);
+    cx.run_until_parked();
     cx.update(|_, cx| Prefs::settings(cx).sidebar.collapsed)
 }
 
@@ -135,7 +138,8 @@ fn a_saved_fold_is_where_the_next_start_begins(cx: &mut TestAppContext) {
 fn the_width_slides_and_nothing_wraps_on_the_way(cx: &mut TestAppContext) {
     init(cx);
     let (_root, cx) = root(cx, 1280.0, 800.0);
-    let label_h = bounds(cx, "nav-home").size.height;
+    let home_full = bounds(cx, "nav-home").size;
+    let search_full = bounds(cx, "nav-search").size.width;
     click(cx, "sidebar-toggle");
     let w = width(cx);
     assert!(w > px(68.5), "it starts where it was and slides: {w:?}");
@@ -143,24 +147,53 @@ fn the_width_slides_and_nothing_wraps_on_the_way(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("activity-mark").is_some());
     let home = bounds(cx, "nav-home");
     assert!((home.size.width - px(44.0)).abs() < px(0.5), "{home:?}");
-    assert_eq!(home.size.height, label_h);
+    assert_eq!(home.size.height, home_full.height);
 
-    // Unfolding uncovers the full sidebar, clipped by the edge.
+    // Settle in the rail, then unfold from it.
     cx.update(|_, cx| cx.set_reduce_motion(true));
-    cx.simulate_keystrokes("ctrl-b");
-    cx.run_until_parked();
-    cx.update(|_, cx| cx.set_reduce_motion(false));
     cx.simulate_keystrokes("ctrl-b ctrl-b");
+    cx.run_until_parked();
+    assert!((width(cx) - px(68.0)).abs() < px(0.5));
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    cx.simulate_keystrokes("ctrl-b");
     cx.run_until_parked();
     let w = width(cx);
     assert!(w < px(231.5), "it opens from the rail: {w:?}");
+    // The full sidebar is laid out at its final width and the edge clips
+    // it: the entries are already wider than what shows of them.
     let home = bounds(cx, "nav-home");
-    assert_eq!(home.size.height, label_h, "labels keep one line");
+    let search = bounds(cx, "nav-search");
+    assert_eq!(home.size, home_full, "labels keep one line, at full width");
+    assert_eq!(search.size.width, search_full);
+    assert!(
+        (search_full - (px(232.0 - 28.0 - 1.0))).abs() < px(0.5),
+        "{search_full:?}"
+    );
+    assert!(home.size.width > w - px(28.0), "wider than the edge shows");
     assert!(cx.debug_bounds("activity-chip").is_some());
 }
 
 #[gpui::test]
-fn ctrl_b_in_a_text_field_folds_and_types_nothing(cx: &mut TestAppContext) {
+fn a_fold_during_a_slide_starts_where_the_edge_is(cx: &mut TestAppContext) {
+    init(cx);
+    let (_root, cx) = root(cx, 1280.0, 800.0);
+    cx.simulate_keystrokes("ctrl-b");
+    cx.run_until_parked();
+    let folding = width(cx);
+    assert!(
+        folding > px(200.0),
+        "the fold has barely begun: {folding:?}"
+    );
+    // Changed its mind: it opens again from there, not from the rail.
+    cx.simulate_keystrokes("ctrl-b");
+    cx.run_until_parked();
+    let w = width(cx);
+    assert!(w > px(200.0), "no jump to the rail: {w:?}");
+    assert!(!collapsed_setting(cx));
+}
+
+#[gpui::test]
+fn ctrl_b_over_the_palette_or_a_dialog_does_nothing(cx: &mut TestAppContext) {
     init(cx);
     let (root, cx) = root(cx, 1280.0, 800.0);
     cx.simulate_keystrokes("ctrl-k");
