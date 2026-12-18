@@ -397,7 +397,8 @@ impl TextField {
                 .nth(chars)
                 .map_or(self.text.len(), |(i, _)| i)
         } else {
-            at.min(self.text.len())
+            // An index from the platform may be stale after an edit.
+            self.clamp(at..at).start
         }
     }
 
@@ -940,6 +941,75 @@ mod tests {
         assert_eq!(
             *seen.borrow(),
             [FieldEvent::Changed, FieldEvent::Submit, FieldEvent::Cancel]
+        );
+    }
+
+    #[gpui::test]
+    fn the_caret_steps_over_whole_characters(cx: &mut TestAppContext) {
+        let (field, cx) = field(64, false, cx);
+        cx.simulate_input("a漢😀b");
+        cx.simulate_keystrokes("left left");
+        cx.simulate_input("X");
+        field.read_with(cx, |f, _| assert_eq!(f.text(), "a漢X😀b"));
+        cx.simulate_keystrokes("left left");
+        cx.simulate_input("Y");
+        field.read_with(cx, |f, _| assert_eq!(f.text(), "aY漢X😀b"));
+        cx.simulate_keystrokes("end left backspace backspace");
+        field.read_with(cx, |f, _| assert_eq!(f.text(), "aY漢b"));
+        cx.simulate_keystrokes("left backspace");
+        field.read_with(cx, |f, _| assert_eq!(f.text(), "a漢b"));
+    }
+
+    #[gpui::test]
+    fn a_utf16_range_after_an_emoji_lands_on_its_character(cx: &mut TestAppContext) {
+        let (field, cx) = field(64, false, cx);
+        cx.simulate_input("😀a");
+        cx.update(|window, cx| {
+            field.update(cx, |f, cx| {
+                let mut adjusted = None;
+                let text = f.text_for_range(2..3, &mut adjusted, window, cx);
+                assert_eq!(text.as_deref(), Some("a"));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn a_stale_index_inside_a_character_is_held_to_its_start(cx: &mut TestAppContext) {
+        let (field, cx) = field(64, false, cx);
+        cx.simulate_input("漢字");
+        field.read_with(cx, |f, _| {
+            assert_eq!(f.text_index(1), 0);
+            assert_eq!(f.text_index(4), 3);
+            assert_eq!(f.text_index(99), 6);
+        });
+    }
+
+    #[gpui::test]
+    fn enter_while_composing_is_not_a_submit(cx: &mut TestAppContext) {
+        let (field, cx) = field(64, false, cx);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&field, move |_, e: &FieldEvent, _| {
+                sink.borrow_mut().push(*e);
+            })
+            .detach();
+        });
+        cx.update(|window, cx| {
+            field.update(cx, |f, cx| {
+                f.replace_and_mark_text_in_range(None, "か", Some(1..1), window, cx);
+            });
+        });
+        cx.simulate_keystrokes("enter escape");
+        assert!(
+            !seen.borrow().contains(&FieldEvent::Submit),
+            "{:?}",
+            seen.borrow()
+        );
+        assert!(
+            !seen.borrow().contains(&FieldEvent::Cancel),
+            "{:?}",
+            seen.borrow()
         );
     }
 }
