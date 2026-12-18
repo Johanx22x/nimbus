@@ -679,3 +679,49 @@ fn a_long_downloads_list_scrolls_in_a_short_window(cx: &mut TestAppContext) {
         "the body scrolls inside it"
     );
 }
+
+#[gpui::test]
+fn covers_show_only_while_they_load(cx: &mut TestAppContext) {
+    use crate::images::{ImageInput, Job, Lane, Lanes, decode::DecodeError};
+
+    init(cx);
+    // No artwork slot: what is asked for waits, so the count holds still.
+    let lanes = Lanes {
+        pages: 1,
+        fetches: 1,
+        art: 0,
+    };
+    let images = cx.new(|_| ImageCache::with_lanes(1024 * 1024, lanes));
+    let services = cx.new(|_| Services::detached());
+    let (_root, cx) = cx.add_window_view({
+        let images = images.clone();
+        |window, cx| AppRoot::new(images, services, window, cx)
+    });
+    cx.simulate_resize(size(px(1280.0), px(800.0)));
+    cx.run_until_parked();
+    click(cx, "activity-chip");
+    assert!(cx.debug_bounds("activity-popover").is_some());
+    assert!(
+        cx.debug_bounds("activity-covers").is_none(),
+        "nothing loads: no row, and no footer either"
+    );
+
+    images.update(cx, |cache, cx| {
+        for i in 0..4 {
+            let job = Job::new(Lane::Art, || Err(DecodeError::UnknownFormat));
+            cache.request(format!("cover-{i}"), || ImageInput::Job(job), cx);
+        }
+        assert_eq!(cache.in_flight(), 4);
+        // Nothing started, so the cache did not announce it.
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let row = bounds(cx, "activity-covers");
+    let popover = bounds(cx, "activity-popover");
+    assert!(row.bottom() <= popover.bottom(), "the popover's last row");
+    assert!(row.top() > bounds(cx, "activity-body").bottom() - px(0.5));
+    let left = cx.update(|_, cx| cx.t_args("activity-covers-left", &count(4)));
+    assert_eq!(left, "4 left");
+    let bar = bounds(cx, "activity-covers-bar");
+    assert!(bar.size.width < px(0.5), "none done yet: {bar:?}");
+}

@@ -8,7 +8,7 @@
 //! ([`services::activity::summarize`](crate::services::activity::summarize)):
 //! a failure the user must act on, offline, downloading, then syncing.
 //! A click opens the "Activity" popover above it, with the tracker sync
-//! card, the downloads and whether covers are loading. In the narrow
+//! card, the downloads and, while covers load, how many are left. In the narrow
 //! sidebar only the 44 px mark shows, with a count badge, and the words
 //! move to a tooltip.
 
@@ -69,6 +69,9 @@ pub struct ActivityIndicator {
     focus: FocusHandle,
     /// The popover's body, which scrolls in a short window.
     scroll: SmoothScrollHandle,
+    /// The most images in flight since the cache was last idle: the
+    /// covers row's bar measures what is left against it.
+    covers_peak: usize,
     _tick: Task<()>,
 }
 
@@ -293,7 +296,13 @@ impl ActivityIndicator {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
-        cx.observe(&images, |this, _, cx| {
+        cx.observe(&images, |this, images, cx| {
+            let left = images.read(cx).in_flight();
+            this.covers_peak = if left == 0 {
+                0
+            } else {
+                this.covers_peak.max(left)
+            };
             if this.open {
                 cx.notify();
             }
@@ -316,6 +325,7 @@ impl ActivityIndicator {
             chip_hovered: false,
             focus: cx.focus_handle().tab_stop(true).tab_index(0),
             scroll: SmoothScrollHandle::new(),
+            covers_peak: 0,
             _tick: tick,
         }
     }
@@ -787,18 +797,11 @@ impl ActivityIndicator {
         let services = self.services.read(cx);
         let network = services.network();
         let downloads = services.downloads().to_vec();
-        let loading = self.images.read(cx).in_flight();
+        let left = self.images.read(cx).in_flight();
         let (net, net_color) = match network {
             Network::Online => (Some(cx.t("activity-online")), c.success),
             Network::Offline => (Some(cx.t("activity-no-connection")), c.accent_hover),
             Network::Unknown => (None, c.text_muted),
-        };
-        let covers = if loading > 0 {
-            cx.t_args("activity-covers-loading", &count(loading))
-        } else if network == Network::Offline {
-            cx.t("activity-covers-cached")
-        } else {
-            cx.t("activity-covers-loaded")
         };
         let bottom = if self.narrow { 48.0 } else { 52.0 };
         // The chip sits 14 px above the window's bottom edge; keep 16 px
@@ -851,7 +854,9 @@ impl ActivityIndicator {
                         .child(Self::card_element(card, &theme, cx))
                         .child(Self::downloads(&downloads, &theme, cx)),
                 ))
-                .child(Self::footer(covers, &theme, cx)),
+                .when(left > 0, |d| {
+                    d.child(Self::covers(left, self.covers_peak.max(left), &theme, cx))
+                }),
         )
         .with_priority(1)
     }
@@ -927,29 +932,59 @@ impl ActivityIndicator {
             })
     }
 
-    /// The popover's last line: covers, and where the library lives.
-    fn footer(covers: SharedString, theme: &Theme, cx: &App) -> impl IntoElement {
+    /// The popover's last row while covers load, like a download: how
+    /// many are left, and a bar of how far the batch has come. It goes
+    /// away once nothing is loading.
+    fn covers(left: usize, peak: usize, theme: &Theme, cx: &App) -> impl IntoElement {
         let c = theme.colors;
+        #[allow(clippy::cast_precision_loss)] // A few hundred at most.
+        let done = 1.0 - left as f32 / peak.max(1) as f32;
         div()
+            .debug_selector(|| "activity-covers".into())
             .mx(px(6.0))
-            .mt(px(6.0))
-            .mb(theme.spacing.xs)
+            .mt(px(2.0))
+            .mb(px(6.0))
             .px(px(6.0))
             .pt(px(10.0))
             .pb(theme.spacing.xs)
             .border_t_1()
             .border_color(c.border)
             .flex()
-            .justify_between()
-            .gap(theme.spacing.sm)
-            .text_size(px(11.5))
-            .text_color(c.text_muted)
+            .flex_col()
+            .gap(px(6.0))
             .child(
                 div()
-                    .debug_selector(|| "activity-covers".into())
-                    .child(covers),
+                    .flex()
+                    .justify_between()
+                    .gap(theme.spacing.sm)
+                    .text_size(px(12.0))
+                    .child(
+                        div()
+                            .text_color(c.text_sub)
+                            .child(cx.t("activity-loading-covers")),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "activity-covers-left".into())
+                            .text_color(c.text_muted)
+                            .child(cx.t_args("activity-covers-left", &count(left))),
+                    ),
             )
-            .child(cx.t("activity-library-local"))
+            .child(
+                div()
+                    .h(px(4.0))
+                    .rounded(px(2.0))
+                    .bg(c.border_strong)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .debug_selector(|| "activity-covers-bar".into())
+                            .h_full()
+                            .rounded(px(2.0))
+                            .w(relative(done.clamp(0.0, 1.0)))
+                            .bg(c.download),
+                    ),
+            )
     }
 
     fn card_element(card: Card, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {

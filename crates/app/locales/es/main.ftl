@@ -128,10 +128,11 @@ activity-download-meta = { $rate } · { $peers ->
 }
 activity-pause = Pausar
 activity-resume = Reanudar
-activity-covers-loading = Cargando { $count } portadas
-activity-covers-loaded = Todas las portadas cargadas
-activity-covers-cached = Portadas desde la caché
-activity-library-local = Biblioteca en este dispositivo
+activity-loading-covers = Cargando portadas
+activity-covers-left = { $count ->
+    [one] Falta { $count }
+   *[other] Faltan { $count }
+}
 
 ## Work detail
 

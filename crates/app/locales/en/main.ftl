@@ -128,10 +128,8 @@ activity-download-meta = { $rate } · { $peers ->
 }
 activity-pause = Pause
 activity-resume = Resume
-activity-covers-loading = Covers loading { $count }
-activity-covers-loaded = Covers all loaded
-activity-covers-cached = Covers from cache
-activity-library-local = Library on this device
+activity-loading-covers = Loading covers
+activity-covers-left = { $count } left
 
 ## Work detail
 
