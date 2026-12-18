@@ -206,6 +206,42 @@ fn the_viewer_carries_the_accounts_avatar_when_it_has_one() {
         assert_eq!(v.avatar, want, "{avatar}");
         assert_eq!((v.id, v.display_adult), (UserId(1), Some(true)), "{avatar}");
     }
+    // The tracker's generic picture for an account without its own is
+    // no picture, in either size; a picture of the account's own, in the
+    // same folders, is kept.
+    let generic = |size: &str| format!("https://{host}/file/cdn/user/avatar/{size}/default.png");
+    let own =
+        |size: &str| format!("https://{host}/file/cdn/user/avatar/{size}/b4242-Fict10nal.jpg");
+    let cases: Vec<(Value, Option<ImageUrl>)> = vec![
+        (
+            json!({ "large": generic("large"), "medium": generic("medium") }),
+            None,
+        ),
+        (json!({ "large": generic("large") }), None),
+        (json!({ "medium": generic("medium") }), None),
+        (
+            json!({ "large": own("large"), "medium": own("medium") }),
+            url(&own("large")),
+        ),
+        (
+            json!({ "large": generic("large"), "medium": own("medium") }),
+            url(&own("medium")),
+        ),
+        // Only the whole last segment counts.
+        (
+            json!({ "large": format!("https://{host}/a/not-default.png") }),
+            url(&format!("https://{host}/a/not-default.png")),
+        ),
+        (
+            json!({ "large": format!("https://{host}/default.png/a.png") }),
+            url(&format!("https://{host}/default.png/a.png")),
+        ),
+    ];
+    for (avatar, want) in cases {
+        let body = json!({ "data": { "Viewer": { "id": 1, "name": "A", "avatar": avatar } } });
+        let (c, _server) = client(vec![Canned::json(200, &body.to_string())]);
+        assert_eq!(c.viewer(&token()).unwrap().avatar, want, "{avatar}");
+    }
     // A response without the field at all, as older answers had.
     let (c, _server) = client(vec![Canned::json(
         200,

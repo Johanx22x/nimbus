@@ -296,13 +296,20 @@ struct WireViewer {
     avatar: Option<Value>,
 }
 
+/// The last path segment of the picture the tracker gives an account
+/// that has none of its own, in every size folder (measured 2026-12-18).
+const DEFAULT_AVATAR: &str = "default.png";
+
 /// The account's profile picture in `avatar`: the large size, else the
-/// medium one, if either passes [`catalog::image`].
+/// medium one, if either passes [`catalog::image`]. The tracker's generic
+/// picture for an account without one is no picture, so the app's own
+/// placeholder shows instead.
 fn viewer_avatar(avatar: Option<&Value>) -> Option<ImageUrl> {
     let avatar = avatar?;
-    ["large", "medium"]
-        .into_iter()
-        .find_map(|size| catalog::image(avatar.get(size).and_then(Value::as_str)))
+    ["large", "medium"].into_iter().find_map(|size| {
+        catalog::image(avatar.get(size).and_then(Value::as_str))
+            .filter(|url| url.path().rsplit('/').next() != Some(DEFAULT_AVATAR))
+    })
 }
 
 #[derive(Deserialize)]
