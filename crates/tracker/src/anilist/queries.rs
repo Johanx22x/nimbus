@@ -125,7 +125,7 @@ pub const LIST_OPTIONS: &str = concat!(
 pub const MEDIA_DETAILS: &str = concat!(
     "query MediaDetails($id: Int!, $type: MediaType!) { Media(id: $id, type: $type) { ",
     card_fields!(),
-    " description(asHtml: false) bannerImage ",
+    " description(asHtml: false) bannerImage updatedAt ",
     "startDate { year month day } endDate { year month day } ",
     "mediaListEntry { ",
     entry_fields!(),

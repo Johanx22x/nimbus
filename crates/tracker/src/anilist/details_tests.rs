@@ -427,3 +427,38 @@ fn past_the_episode_limit_the_latest_are_kept() {
         Some(u32::try_from(MAX_EPISODES).unwrap() + 100)
     );
 }
+
+#[test]
+fn versions_are_read_for_one_page_of_ids_in_one_request() {
+    let body = r#"{"data":{"Page":{"media":[
+        {"id":3,"updatedAt":1900000100},
+        {"id":4,"updatedAt":null},
+        {"id":99,"updatedAt":1900000200},
+        null
+    ]}}}"#;
+    let (c, server) = client(vec![Canned::json(200, body)]);
+    let got = c
+        .media_versions(None, MediaKind::Anime, &[RemoteId(3), RemoteId(4)])
+        .unwrap();
+    // An undated work and one not asked for are left out.
+    assert_eq!(got, vec![(RemoteId(3), 1_900_000_100)]);
+    let sent = sent(&server, 0);
+    assert_eq!(sent["query"], VERSIONS);
+    assert_eq!(sent["variables"]["ids"], serde_json::json!([3, 4]));
+    assert_eq!(sent["variables"]["type"], "ANIME");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn versions_ask_nothing_for_no_works_and_refuse_too_many() {
+    let (c, server) = client(Vec::new());
+    assert_eq!(c.media_versions(None, MediaKind::Manga, &[]).unwrap(), []);
+    let many: Vec<RemoteId> = (0..=u64::from(crate::MAX_VERSION_IDS))
+        .map(RemoteId)
+        .collect();
+    assert!(matches!(
+        c.media_versions(None, MediaKind::Manga, &many),
+        Err(Error::Invalid(_))
+    ));
+    assert!(server.requests().is_empty());
+}

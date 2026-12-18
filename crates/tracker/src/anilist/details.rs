@@ -94,13 +94,21 @@ pub const EPISODES: &str = concat!(
     "airingSchedules(mediaId: $id, sort: $sort) { episode airingAt } } }"
 );
 
+/// When the tracker last changed each of some works: one page of ids and
+/// their `updatedAt`, to tell which pages kept on disk are out of date.
+pub const VERSIONS: &str = concat!(
+    "query Versions($ids: [Int], $type: MediaType, $perPage: Int!) { ",
+    "Page(perPage: $perPage) { media(id_in: $ids, type: $type) { id updatedAt } } }"
+);
+
 /// Every operation of this file, with its name, for the schema check.
-pub const QUERIES: [(&str, &str); 5] = [
+pub const QUERIES: [(&str, &str); 6] = [
     ("FACTS", FACTS),
     ("CHARACTERS", CHARACTERS),
     ("STAFF", STAFF),
     ("EPISODE_TITLES", EPISODE_TITLES),
     ("EPISODES", EPISODES),
+    ("VERSIONS", VERSIONS),
 ];
 
 /// Recommendations read for a work's page.
@@ -361,6 +369,18 @@ struct WireAiringNode {
 #[serde(rename_all = "PascalCase")]
 struct MediaData<T> {
     media: Option<T>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireVersion {
+    id: Option<u64>,
+    updated_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct WireVersions {
+    media: Option<Vec<Option<WireVersion>>>,
 }
 
 // Decoding.
@@ -646,6 +666,41 @@ impl Client {
                 role: name_line(e.role),
             }))
         }))
+    }
+
+    pub(super) fn read_versions(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        ids: &[RemoteId],
+    ) -> Result<Vec<(RemoteId, u64)>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ids.len() > usize::from(crate::MAX_VERSION_IDS) {
+            return Err(Error::Invalid("too many works at once"));
+        }
+        let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        let d: PageData<WireVersions> = self.run(
+            VERSIONS,
+            &json!({
+                "ids": ids,
+                "type": kind_name(kind),
+                "perPage": crate::MAX_VERSION_IDS,
+            }),
+            token,
+        )?;
+        Ok(d.page
+            .and_then(|p| p.media)
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| {
+                let at = u64::try_from(v.updated_at?).ok()?;
+                Some((RemoteId(v.id?), at))
+            })
+            .filter(|(id, _)| ids.contains(&id.0))
+            .collect())
     }
 
     pub(super) fn read_episodes(

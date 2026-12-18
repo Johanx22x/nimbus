@@ -250,6 +250,7 @@ struct WireDetails {
     start_date: Option<WireFuzzyDate>,
     end_date: Option<WireFuzzyDate>,
     media_list_entry: Option<WireEntry>,
+    updated_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -645,6 +646,7 @@ impl Client {
             started: more.start_date.and_then(WireFuzzyDate::into_date),
             ended: more.end_date.and_then(WireFuzzyDate::into_date),
             list_entry,
+            updated_at: more.updated_at.and_then(|t| u64::try_from(t).ok()),
         })
     }
 

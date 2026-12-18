@@ -24,6 +24,11 @@
 //!
 //! A failed read is not tried again before [`RETRY`], however often it
 //! is wanted.
+//!
+//! The first time it is wanted, the list the last run kept on disk is
+//! there at once ([`super::catalog::Catalog::peek_browse`]); it is read
+//! again only once stale. What is kept is read again when wanted after
+//! [`super::catalog_cache::ttl::TRENDING`].
 
 use std::{
     collections::{HashMap, HashSet},
@@ -99,6 +104,10 @@ pub struct Trending {
     failed_at: Option<Instant>,
     /// Wakes the screens when the back-off is up.
     timer: Option<Task<()>>,
+    /// When what is kept goes stale and is read again when wanted.
+    stale_at: Option<Instant>,
+    /// Whether the disk was looked at, under this tag.
+    peeked: bool,
 }
 
 impl Trending {
@@ -126,6 +135,8 @@ impl Trending {
             failure: None,
             failed_at: None,
             timer: None,
+            stale_at: None,
+            peeked: false,
         }
     }
 
@@ -158,6 +169,8 @@ impl Trending {
             failure: None,
             failed_at: None,
             timer: None,
+            stale_at: None,
+            peeked: false,
         };
         true
     }
@@ -167,8 +180,31 @@ impl Trending {
     /// tried again only after [`RETRY`].
     pub fn want(&mut self, cx: &mut Context<Self>) {
         self.sync_tag(cx);
-        if self.services.read(cx).catalog().is_none() || self.read.is_some() {
+        let Some(catalog) = self.services.read(cx).catalog().cloned() else {
             return;
+        };
+        if self.read.is_some() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        if !self.peeked && self.cards.is_empty() {
+            self.peeked = true;
+            let first = PageRequest::first(PER_PAGE);
+            let filters = DiscoverFilters::default();
+            if let Some(k) = catalog.peek_browse(None, DiscoverList::Trending, &filters, first) {
+                let left = k.fresh_until.saturating_sub(catalog.now_secs());
+                let tag = self.tag;
+                self.absorb(k.value, tag, first, now);
+                self.stale_at = Some(now + Duration::from_secs(left));
+                cx.notify();
+            }
+        }
+        // What is kept went stale: the first page again, replacing it.
+        if !self.cards.is_empty()
+            && self.failure.is_none()
+            && self.stale_at.is_some_and(|at| now >= at)
+        {
+            self.next = Some(PageRequest::first(PER_PAGE));
         }
         if let Some(f) = self.failure {
             let now = cx.background_executor().now();
@@ -220,25 +256,8 @@ impl Trending {
                         this.fail(Failure::of(&e), now, cx);
                     }
                     Some((Ok(answer), read_with)) => {
-                        let adult = discover::stricter(this.tag.adult, read_with.adult);
-                        for card in answer.items {
-                            if !discover::allowed(&card, adult) {
-                                this.hidden
-                                    .entry(card.media.kind)
-                                    .or_default()
-                                    .insert(card.media.id);
-                            } else if this.ids.insert(card.media.id) {
-                                this.cards.push(card);
-                            }
-                        }
-                        this.next = Some(page)
-                            .filter(|p| {
-                                this.cards.is_empty() && answer.has_next && p.page < MAX_PAGES
-                            })
-                            .map(PageRequest::next);
-                        if !this.cards.is_empty() {
-                            this.read_at = Some(now);
-                        }
+                        this.absorb(answer, read_with, page, now);
+                        this.stale_at = Some(now + super::catalog_cache::ttl::TRENDING);
                         // A page the policy emptied: read the next.
                         if let Some(next) = this.next {
                             this.run(next, cx);
@@ -249,6 +268,39 @@ impl Trending {
             });
         });
         self.read = Some((generation, task));
+    }
+
+    /// Takes the page `page` of the list, read under `read_with`. The
+    /// first page starts the list again.
+    fn absorb(
+        &mut self,
+        answer: tracker::ResultPage<MediaCard>,
+        read_with: ReadTag,
+        page: PageRequest,
+        now: Instant,
+    ) {
+        if page.page <= 1 {
+            self.cards.clear();
+            self.ids.clear();
+            self.hidden.clear();
+        }
+        let adult = discover::stricter(self.tag.adult, read_with.adult);
+        for card in answer.items {
+            if !discover::allowed(&card, adult) {
+                self.hidden
+                    .entry(card.media.kind)
+                    .or_default()
+                    .insert(card.media.id);
+            } else if self.ids.insert(card.media.id) {
+                self.cards.push(card);
+            }
+        }
+        self.next = Some(page)
+            .filter(|p| self.cards.is_empty() && answer.has_next && p.page < MAX_PAGES)
+            .map(PageRequest::next);
+        if !self.cards.is_empty() {
+            self.read_at = Some(now);
+        }
     }
 
     fn fail(&mut self, failure: Failure, now: Instant, cx: &mut Context<Self>) {
@@ -649,5 +701,135 @@ mod tests {
             RETRY,
             crate::services::airing::CacheTimes::default().retry_after
         );
+    }
+
+    #[gpui::test]
+    fn what_is_kept_is_read_again_after_its_time_to_live(cx: &mut TestAppContext) {
+        let f = fixture(inline_runner(), cx);
+        f.fake.put_work(RKind::Anime, 1, "One", false);
+        want(&f, cx);
+        f.fake.put_work(RKind::Anime, 2, "Two", false);
+        cx.executor().advance_clock(Duration::from_mins(14));
+        want(&f, cx);
+        assert_eq!(f.fake.count("browse"), 1, "still fresh");
+        cx.executor().advance_clock(Duration::from_mins(2));
+        want(&f, cx);
+        assert_eq!(f.fake.count("browse"), 2);
+        assert_eq!(ids(&f, cx), [1, 2], "the new list, not added to the old");
+    }
+
+    #[gpui::test]
+    fn the_list_the_last_run_kept_is_there_before_any_read(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "One", false);
+        fake.put_work(RKind::Manga, 10, "Ten", false);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = || {
+            crate::services::catalog_cache::DiskCache::new(
+                storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+            )
+        };
+        let last = Catalog::new(
+            fake.clone(),
+            SharedSession::default(),
+            inline_runner(),
+            Arc::new(|| {}),
+        )
+        .keeping_in(disk());
+        let filters = DiscoverFilters::default();
+        last.browse_mixed(
+            DiscoverList::Trending,
+            &filters,
+            PageRequest::first(PER_PAGE),
+        )
+        .0
+        .unwrap();
+        drop(last);
+
+        let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let queue = jobs.clone();
+        let runner: Runner = Arc::new(move |job| queue.lock().unwrap().push(job));
+        let catalog = Arc::new(
+            Catalog::new(
+                fake.clone(),
+                SharedSession::default(),
+                runner,
+                Arc::new(|| {}),
+            )
+            .keeping_in(disk()),
+        );
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(Arc::clone(&catalog)));
+        let trending = cx.new(|cx| Trending::new(services.clone(), cx));
+        trending.update(cx, Trending::want);
+        let shown = trending.read_with(cx, |t, cx| {
+            (
+                t.state(cx),
+                t.cards(cx).iter().map(|c| c.media.id.0).collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(shown, (TrendingState::Ready, vec![1, 10]));
+        assert!(jobs.lock().unwrap().is_empty(), "fresh: nothing read");
+        assert_eq!(catalog.requests().total(), 0);
+    }
+
+    #[gpui::test]
+    fn a_stale_kept_list_is_replaced_by_the_first_page_read_again(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "One", false);
+        fake.put_work(RKind::Manga, 10, "Ten", false);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = || {
+            crate::services::catalog_cache::DiskCache::new(
+                storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+            )
+        };
+        let t0 = std::time::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let last = Catalog::new(
+            fake.clone(),
+            SharedSession::default(),
+            inline_runner(),
+            Arc::new(|| {}),
+        )
+        .keeping_in(disk())
+        .with_clock(Arc::new(move || t0));
+        let first = PageRequest::first(PER_PAGE);
+        last.browse_mixed(DiscoverList::Trending, &DiscoverFilters::default(), first)
+            .0
+            .unwrap();
+        drop(last);
+        // Work 10 left the list since.
+        fake.edit_card(10, |c| c.media.is_adult = Some(true));
+
+        let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let queue = jobs.clone();
+        let runner: Runner = Arc::new(move |job| queue.lock().unwrap().push(job));
+        let later = t0 + Duration::from_mins(20);
+        let catalog = Arc::new(
+            Catalog::new(
+                fake.clone(),
+                SharedSession::default(),
+                runner,
+                Arc::new(|| {}),
+            )
+            .keeping_in(disk())
+            .with_clock(Arc::new(move || later)),
+        );
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(Arc::clone(&catalog)));
+        let trending = cx.new(|cx| Trending::new(services.clone(), cx));
+        trending.update(cx, Trending::want);
+        let ids = |cx: &mut TestAppContext| {
+            trending.read_with(cx, |t, cx| {
+                t.cards(cx).iter().map(|c| c.media.id.0).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(ids(cx), [1, 10], "the kept list, at once");
+        assert_eq!(jobs.lock().unwrap().len(), 1, "stale: read again");
+        for job in std::mem::take(&mut *jobs.lock().unwrap()) {
+            job();
+        }
+        cx.run_until_parked();
+        assert_eq!(ids(cx), [1], "replaced, not added to");
     }
 }

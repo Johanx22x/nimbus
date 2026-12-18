@@ -304,3 +304,54 @@ fn at_the_smallest_window_settings_fit_beside_the_sidebar(cx: &mut TestAppContex
     );
     sections_within(&settings, cx, content.left(), content.right());
 }
+
+#[gpui::test]
+fn the_tracker_section_shows_the_saved_data_and_clears_it(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+
+    use crate::services::{
+        catalog::{Catalog, inline_runner},
+        catalog_cache::DiskCache,
+        fake_catalog,
+        session::SharedSession,
+    };
+    init(cx);
+    let fake = fake_catalog::shared();
+    let key = fake.put_work(tracker::MediaKind::Anime, 1, "Kite Season", false);
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::new(
+        storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+    );
+    let catalog = Arc::new(
+        Catalog::new(
+            fake.clone(),
+            SharedSession::default(),
+            inline_runner(),
+            Arc::new(|| {}),
+        )
+        .keeping_in(disk),
+    );
+    catalog.details_tagged(key).0.unwrap();
+    let services = cx.new(|_| Services::detached());
+    services.update(cx, |s, _| s.set_catalog(Arc::clone(&catalog)));
+    let (_view, cx) = open(&services, cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-cache-size").is_some());
+    assert!(catalog.peek_details(key).is_some());
+    click(cx, "settings-cache-clear");
+    cx.run_until_parked();
+    assert!(catalog.peek_details(key).is_none(), "emptied");
+    assert!(
+        cx.debug_bounds("settings-cache-size").is_some(),
+        "and still shown"
+    );
+}
+
+#[gpui::test]
+fn without_a_tracker_there_is_no_saved_data_to_show(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (_view, cx) = open(&services, cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-cache").is_none());
+}

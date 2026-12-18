@@ -107,6 +107,35 @@ fn valid_path(path: &str) -> bool {
     !path.split('/').any(|s| s == "." || s == "..")
 }
 
+/// Written as the URL itself.
+impl serde::Serialize for ImageUrl {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.url)
+    }
+}
+
+/// Read back with every check of [`ImageUrl::parse`] but the host list,
+/// which belongs to the adapter that first read the URL: a host must
+/// still be a plain lower-case name. What reads it back (a copy kept on
+/// disk) is checked again by the fetcher's own host list before anything
+/// is downloaded.
+impl<'de> serde::Deserialize<'de> for ImageUrl {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        let host = raw
+            .strip_prefix(SCHEME)
+            .and_then(|rest| rest.split('/').next())
+            .filter(|h| {
+                !h.is_empty()
+                    && h.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'
+                    })
+            })
+            .ok_or_else(|| serde::de::Error::custom("not an image URL"))?;
+        Self::parse(&raw, &[host]).ok_or_else(|| serde::de::Error::custom("not an image URL"))
+    }
+}
+
 impl fmt::Debug for ImageUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("ImageUrl").field(&self.url).finish()
@@ -121,7 +150,7 @@ impl fmt::Display for ImageUrl {
 
 /// A colour in 8-bit sRGB, e.g. a cover's dominant colour for a
 /// placeholder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
@@ -139,7 +168,7 @@ impl Rgb {
 
 /// A work's cover in the sizes the tracker offers, largest first. Any of
 /// them may be missing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CoverImages {
     /// The largest size.
     pub extra_large: Option<ImageUrl>,
@@ -156,6 +185,24 @@ mod tests {
     use super::*;
 
     const HOSTS: &[&str] = &["img.example.test"];
+
+    #[test]
+    fn a_url_read_back_passes_the_same_checks() {
+        let url = ImageUrl::parse("https://img.example.test/a/b.png", HOSTS).unwrap();
+        let text = serde_json::to_string(&url).unwrap();
+        assert_eq!(text, r#""https://img.example.test/a/b.png""#);
+        assert_eq!(serde_json::from_str::<ImageUrl>(&text).unwrap(), url);
+        for bad in [
+            r#""http://img.example.test/a.png""#,
+            r#""https://img.example.test/../a.png""#,
+            r#""https://IMG.example.test/a.png""#,
+            r#""https://user@img.example.test/a.png""#,
+            r#""https://img.example.test:8080/a.png""#,
+            r#""https://img.example.test/a.png?x=1""#,
+        ] {
+            assert!(serde_json::from_str::<ImageUrl>(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_plain_https_url_on_an_allowed_host_is_kept() {
