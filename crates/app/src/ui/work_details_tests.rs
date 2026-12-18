@@ -765,6 +765,22 @@ fn rows_follow_the_progress_and_the_airing_schedule() {
     let rows = super::rows(&d, Some(&gap), NOW);
     assert_eq!(rows.len(), 12);
     assert!(rows.iter().all(|r| r.title.is_none()), "{rows:?}");
+    // A third cour, titled 25 to 36 with none missing: numbered 1 to 12.
+    let third: Vec<EpisodeInfo> = cour
+        .iter()
+        .map(|e| EpisodeInfo {
+            number: e.number + 12,
+            title: Some(format!("Part {}", e.number + 12)),
+            airing_at: None,
+        })
+        .collect();
+    let rows = super::rows(&d, Some(&third), NOW);
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0].title.as_deref(), Some("Part 25"));
+    assert_eq!(rows[11].title.as_deref(), Some("Part 36"));
+    // With one missing, the offset is not known.
+    let rows = super::rows(&d, Some(&third[1..]), NOW);
+    assert!(rows.iter().all(|r| r.title.is_none()), "{rows:?}");
     // A schedule that goes on from 13 to 24: its titles keep its numbers.
     let mut continued = cour.clone();
     for e in &mut continued {

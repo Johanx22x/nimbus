@@ -1819,10 +1819,12 @@ pub fn rows_at(
 ///
 /// A title the tracker numbers past the work's `count` with no airing of
 /// that number is a later season's numbering ("Episode 13" of a second
-/// cour of 12). When the lowest title (episode 0 aside) is exactly
-/// `count + 1`, the titles are numbered again from 1; other titles past
-/// the count are left out, as the offset is not known. A title whose
-/// number the airing schedule also uses is kept as numbered.
+/// cour of 12). The titles are numbered again from 1 when the lowest
+/// (episode 0 aside) is exactly `count + 1`, or when every title is past
+/// the count and they run without a gap through exactly `count` numbers
+/// (a third cour titled 25 to 36); other titles past the count are left
+/// out, as the offset is not known. A title whose number the airing
+/// schedule also uses is kept as numbered.
 fn episode_info(
     episodes: &[EpisodeInfo],
     count: Option<u32>,
@@ -1838,9 +1840,18 @@ fn episode_info(
         Some(count) if count > 0 => {
             let scheduled = |n: u32| airing.contains_key(&n);
             let past = |n: u32| n > count && !scheduled(n);
-            let first = named.clone().map(|(n, _)| n).filter(|n| *n > 0).min();
-            let shift = match first {
-                Some(first) if past(first) && first == count + 1 => count,
+            let mut numbers: Vec<u32> = named.clone().map(|(n, _)| n).filter(|n| *n > 0).collect();
+            numbers.sort_unstable();
+            numbers.dedup();
+            let whole_block = |first: u32| {
+                numbers.iter().all(|n| past(*n))
+                    && numbers.len() == count as usize
+                    && numbers.last() == Some(&(first + count - 1))
+            };
+            let shift = match numbers.first() {
+                Some(&first) if past(first) && (first == count + 1 || whole_block(first)) => {
+                    first - 1
+                }
                 _ => 0,
             };
             named
