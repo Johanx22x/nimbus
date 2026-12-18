@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Blocks a commit whose staged lines or file paths match the local content
+# denylist, or that adds a binary file outside assets/. The list lives
+# outside the repository, in ${XDG_CONFIG_HOME:-~/.config}/teno-dev/denylist
+# (one regex per line). Install with scripts/install-hooks.sh. CI runs the
+# full check (scripts/content-policy.sh) on every pull request.
+
+set -euo pipefail
+
+list="${XDG_CONFIG_HOME:-$HOME/.config}/teno-dev/denylist"
+[[ -s "$list" ]] || exit 0
+
+patterns=$(mktemp)
+trap 'rm -f "$patterns"' EXIT
+grep -v -e '^\s*$' -e '^\s*#' "$list" >"$patterns" || exit 0
+
+# 0 = match, 1 = none; a grep error blocks the commit. No -q: an early
+# exit races with pipefail and can lose a match.
+matches_denylist() {
+    local rc=0
+    grep -i -E -f "$patterns" >/dev/null 2>&1 || rc=$?
+    if ((rc > 1)); then
+        echo "pre-commit: the denylist has an invalid pattern; commit blocked" >&2
+        exit 1
+    fi
+    return "$rc"
+}
+
+if git diff --cached -U0 --no-color --no-ext-diff -- . ':!LICENSE' ':!LICENSES/' \
+    | grep '^+' | grep -v '^+++ ' | matches_denylist; then
+    echo "pre-commit: staged changes match the content denylist; commit blocked" >&2
+    exit 1
+fi
+
+if git diff --cached --name-only --diff-filter=ACR | matches_denylist; then
+    echo "pre-commit: a staged file path matches the content denylist; commit blocked" >&2
+    exit 1
+fi
+
+outside=$(git diff --cached --numstat --diff-filter=AM \
+    | awk -F'\t' '$1 == "-" && $2 == "-" { print $3 }' | grep -v '^assets/' || true)
+if [[ -n "$outside" ]]; then
+    echo "pre-commit: binary files outside assets/ cannot be scanned; commit blocked:" >&2
+    printf '  %s\n' "$outside" >&2
+    exit 1
+fi

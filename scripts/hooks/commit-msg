@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Blocks a commit message that matches the local content denylist, and one
+# without a Developer Certificate of Origin sign-off (CONTRIBUTING.md).
+
+set -euo pipefail
+
+msg="$1"
+
+if ! grep -q '^Signed-off-by: ' "$msg"; then
+    echo "commit-msg: missing Signed-off-by line; commit with 'git commit -s'" >&2
+    exit 1
+fi
+
+list="${XDG_CONFIG_HOME:-$HOME/.config}/teno-dev/denylist"
+[[ -s "$list" ]] || exit 0
+
+patterns=$(mktemp)
+trap 'rm -f "$patterns"' EXIT
+grep -v -e '^\s*$' -e '^\s*#' "$list" >"$patterns" || exit 0
+
+# 0 = match, 1 = none, more = a grep error, which blocks the commit too.
+# No -q: an early exit would race with pipefail and could miss a match.
+rc=0
+grep -v '^#' "$msg" | grep -i -E -f "$patterns" >/dev/null 2>&1 || rc=$?
+if ((rc == 0)); then
+    echo "commit-msg: the message matches the content denylist; commit blocked" >&2
+    exit 1
+elif ((rc > 1)); then
+    echo "commit-msg: the denylist has an invalid pattern; commit blocked" >&2
+    exit 1
+fi
