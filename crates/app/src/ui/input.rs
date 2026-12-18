@@ -42,6 +42,15 @@ pub enum FieldEvent {
     Cancel,
 }
 
+/// How the field's box is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// The plain field.
+    Plain,
+    /// The prototype's search box.
+    Search,
+}
+
 /// The dot a masked field shows for each character.
 const DOT: char = '•';
 
@@ -51,6 +60,9 @@ pub struct TextField {
     placeholder: SharedString,
     max_chars: usize,
     masked: bool,
+    /// Drawn as the prototype's search box: a search icon before the text,
+    /// on the surface colour.
+    look: Look,
     focus: FocusHandle,
     /// The selection in bytes of the text; empty is the caret.
     selected: Range<usize>,
@@ -92,6 +104,7 @@ impl TextField {
             placeholder,
             max_chars,
             masked: false,
+            look: Look::Plain,
             focus: cx.focus_handle().tab_stop(true),
             selected: 0..0,
             reversed: false,
@@ -113,6 +126,14 @@ impl TextField {
     pub fn masked(mut self) -> Self {
         self.masked = true;
         self.text.reserve(self.max_chars.saturating_mul(4));
+        self
+    }
+
+    /// Draws the field as a search box: a search icon before the text, on
+    /// the surface colour, as the prototype's `.search`.
+    #[must_use]
+    pub fn search(mut self) -> Self {
+        self.look = Look::Search;
         self
     }
 
@@ -628,6 +649,8 @@ impl Element for TextLine {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
+        // Beside a leading icon it takes the room that is left.
+        style.min_size.width = px(0.0).into();
         style.size.height = window.line_height().into();
         (window.request_layout(style, [], cx), ())
     }
@@ -787,6 +810,7 @@ impl Render for TextField {
         let theme = Theme::get(cx);
         let c = theme.colors;
         let focused = self.focus.is_focused(window);
+        let search = self.look == Look::Search;
         #[cfg(test)]
         {
             self.drawn_focused = Some(focused);
@@ -816,8 +840,19 @@ impl Render for TextField {
             .overflow_hidden()
             .rounded(theme.radii.lg)
             .border_1()
-            .border_color(if focused { c.accent } else { c.border_strong })
-            .bg(c.background)
+            .border_color(match (focused, search) {
+                (true, _) => c.accent,
+                (false, true) => c.border,
+                (false, false) => c.border_strong,
+            })
+            .bg(if search { c.surface } else { c.background })
+            .when(search, |d| {
+                d.gap(theme.spacing.sm).child(super::icons::icon(
+                    super::icons::Icon::Search,
+                    16.0,
+                    c.text_muted,
+                ))
+            })
             .text_size(theme.text.body)
             .line_height(relative(theme.line.base))
             .cursor(CursorStyle::IBeam)

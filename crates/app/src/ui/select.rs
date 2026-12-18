@@ -44,6 +44,8 @@ pub struct Select {
     focus: FocusHandle,
     /// The menu's scroll, to keep the highlighted option in view.
     scroll: ScrollHandle,
+    /// Drawn inline, as the prototype's Sort control: no box, 13 px.
+    compact: bool,
 }
 
 impl EventEmitter<SelectEvent> for Select {}
@@ -76,7 +78,16 @@ impl Select {
             trigger: Bounds::default(),
             focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
+            compact: false,
         }
+    }
+
+    /// Draws the trigger inline: the value and its chevron in 13 px
+    /// semibold, with no box, for a control inside a line of text.
+    #[must_use]
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     /// The chosen option.
@@ -264,6 +275,7 @@ impl Render for Select {
         let view = cx.entity();
         let selector = self.id.to_string();
         let open = self.open;
+        let compact = self.compact;
         div()
             .flex()
             .flex_col()
@@ -286,27 +298,49 @@ impl Render for Select {
                         }),
                     )
                     .relative()
-                    .h(theme.layout.control)
-                    .px(theme.spacing.md)
                     .flex()
                     .items_center()
-                    .gap(theme.spacing.sm)
-                    .rounded(theme.radii.lg)
-                    .border_1()
-                    .border_color(if open { c.border_strong } else { c.border })
-                    .bg(c.surface)
-                    .text_size(theme.text.body)
                     .line_height(relative(theme.line.control))
                     .text_color(if chosen { c.text } else { c.text_muted })
-                    .hover(move |s| s.border_color(c.border_strong))
+                    .when(!compact, |d| {
+                        d.h(theme.layout.control)
+                            .px(theme.spacing.md)
+                            .gap(theme.spacing.sm)
+                            .rounded(theme.radii.lg)
+                            .border_1()
+                            .border_color(if open { c.border_strong } else { c.border })
+                            .bg(c.surface)
+                            .text_size(theme.text.body)
+                            .hover(move |s| s.border_color(c.border_strong))
+                    })
+                    .when(compact, |d| {
+                        d.h(theme.layout.chip)
+                            .px(theme.spacing.sm)
+                            .gap(theme.spacing.xs)
+                            .rounded(theme.radii.chip)
+                            .text_size(theme.text.caption)
+                            .font_weight(theme.weights.semibold)
+                            .text_color(c.text)
+                            .hover(move |s| s.bg(c.surface_raised))
+                    })
                     .focus_visible(move |s| s.shadow(ring))
                     .cursor_pointer()
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .child(div().flex_none().text_color(c.text_muted).child(if open {
-                        "▴"
-                    } else {
-                        "▾"
-                    }))
+                    .child(
+                        div()
+                            .when(!compact, Styled::flex_1)
+                            .min_w_0()
+                            .truncate()
+                            .child(label),
+                    )
+                    .child(super::icons::icon(
+                        if open {
+                            super::icons::Icon::ChevronUp
+                        } else {
+                            super::icons::Icon::ChevronDown
+                        },
+                        if compact { 14.0 } else { 16.0 },
+                        c.text_muted,
+                    ))
                     .child(
                         // Records where the trigger is: the menu is at least
                         // as wide, and a press on it is not a press outside.
