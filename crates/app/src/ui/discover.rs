@@ -95,6 +95,9 @@ pub struct DiscoverView {
     visible: bool,
     /// The library's works by tracker key.
     index: HashMap<RemoteKey, Item>,
+    /// The library changed while the screen was hidden: index it again
+    /// when it shows.
+    index_stale: bool,
     /// The one read under way: always for the list shown.
     read: Option<(FeedKey, Task<()>)>,
     genre_read: Option<Task<()>>,
@@ -168,7 +171,7 @@ impl DiscoverView {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&services, |this, _, changed, cx| {
             if *changed == Changed::Library {
-                this.reindex(cx);
+                this.refresh_index(cx);
             }
             // A session that opened or closed may change the policy.
             if this.sync_policy(cx) {
@@ -192,6 +195,7 @@ impl DiscoverView {
             genre_failures: 0,
             visible: false,
             index: HashMap::new(),
+            index_stale: false,
             read: None,
             genre_read: None,
             debounce: None,
@@ -223,7 +227,18 @@ impl DiscoverView {
             .map_or_else(ReadTag::anonymous, |c| c.tag())
     }
 
+    /// Indexes the library now if the screen shows; a hidden screen only
+    /// marks the index out of date, as Home does.
+    fn refresh_index(&mut self, cx: &mut Context<Self>) {
+        if self.visible {
+            self.reindex(cx);
+        } else {
+            self.index_stale = true;
+        }
+    }
+
     fn reindex(&mut self, cx: &mut Context<Self>) {
+        self.index_stale = false;
         let s = self.services.read(cx);
         self.index = discover::library_index(s.local(), s.remote());
     }
@@ -350,6 +365,9 @@ impl DiscoverView {
         }
         self.visible = visible;
         if visible {
+            if self.index_stale {
+                self.reindex(cx);
+            }
             self.sync_policy(cx);
             self.arm_season_timer(cx);
             self.ensure(cx);
@@ -1477,6 +1495,38 @@ mod tests {
                 Route::Work(WorkKey::Remote(other))
             ]
         );
+    }
+
+    #[gpui::test]
+    fn the_library_is_indexed_again_only_when_the_screen_shows(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=1);
+        let view = headless(&f, cx);
+        let remote = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RemoteKind::Anime,
+                1,
+                "Show 1",
+                ListStatus::Current,
+                1,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        f.services
+            .update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        view.read_with(cx, |v, _| {
+            assert!(v.index.is_empty(), "hidden: left out of date");
+        });
+        show(&view, cx);
+        view.read_with(cx, |v, _| {
+            let card = &v.cards()[0];
+            assert!(discover::target(&v.index, card).1, "marked once shown");
+        });
+        // While it shows, a change is indexed at once.
+        f.services.update(cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(RemoteSnapshot::default())), cx);
+        });
+        view.read_with(cx, |v, _| assert!(v.index.is_empty()));
     }
 
     #[gpui::test]
