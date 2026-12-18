@@ -389,7 +389,8 @@ pub fn allowed(card: &MediaCard, adult: AdultContent) -> bool {
 }
 
 /// The stricter of two policies.
-fn stricter(a: AdultContent, b: AdultContent) -> AdultContent {
+#[must_use]
+pub fn stricter(a: AdultContent, b: AdultContent) -> AdultContent {
     if a == AdultContent::Include && b == AdultContent::Include {
         AdultContent::Include
     } else {

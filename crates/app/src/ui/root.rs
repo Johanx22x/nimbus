@@ -167,13 +167,11 @@ impl AppRoot {
         .detach();
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         Self::follow_navigation(&home, cx);
-        // "View all" of Home's "Trending now": Discover on that list. The
-        // Navigate the screen sends next shows it.
+        // "View all" of Home's "Trending now": Discover's trending list,
+        // nothing narrowing it, on the tab it shows. The Navigate the
+        // screen sends next shows it.
         cx.subscribe(&home, |this, _, _: &OpenTrending, cx| {
-            this.discover.update(cx, |d, cx| {
-                d.set_tab(crate::nav::MediaKind::Anime, cx);
-                d.set_mode(crate::services::discover::Mode::Trending, cx);
-            });
+            this.discover.update(cx, DiscoverView::show_trending);
         })
         .detach();
         Self::follow_navigation(&library, cx);
@@ -2000,9 +1998,9 @@ mod tests {
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
         cx.run_until_parked();
-        // The reads so far are Home's "Trending now", anime and manga:
-        // Discover, behind Home, read nothing.
-        assert_eq!(fake.count("browse"), 2, "only Home's trending row");
+        // The reads so far are Home's "Trending now", anime and manga in
+        // one read: Discover, behind Home, read nothing.
+        assert_eq!(fake.count("browse"), 1, "only Home's mixed trending row");
         let entry = cx
             .debug_bounds("nav-discover")
             .expect("the sidebar links Discover");
@@ -2012,7 +2010,7 @@ mod tests {
             assert_eq!(r.history().current(), Route::Discover);
         });
         // Discover reads its own list until it is wired to the shared one.
-        assert_eq!(fake.count("browse"), 3, "Discover read its list on top");
+        assert_eq!(fake.count("browse"), 2, "Discover read its list on top");
         assert!(cx.debug_bounds("discover-card-0").is_some());
         cx.simulate_keystrokes("ctrl-1");
         root.update(cx, |r, cx| {
@@ -2021,7 +2019,7 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        assert_eq!(fake.count("browse"), 3, "no read behind the library");
+        assert_eq!(fake.count("browse"), 2, "no read behind the library");
     }
 
     #[gpui::test]
@@ -2045,7 +2043,8 @@ mod tests {
 
     #[gpui::test]
     fn view_all_of_trending_opens_discover_on_its_trending_list(cx: &mut TestAppContext) {
-        use crate::services::{catalog::tests as catalogs, discover::Mode, fake_catalog};
+        use crate::services::{catalog::tests as catalogs, discover::Filters, fake_catalog};
+        use tracker::DiscoverSort;
         init(cx);
         let fake = fake_catalog::shared();
         fake.put_work(RKind::Anime, 1, "Kite Season", false);
@@ -2058,7 +2057,8 @@ mod tests {
         root.update(cx, |r, cx| {
             r.discover.update(cx, |d, cx| {
                 d.set_tab(crate::nav::MediaKind::Manga, cx);
-                d.set_mode(Mode::Top, cx);
+                d.set_sort(DiscoverSort::Score, cx);
+                d.update_filters(|f| f.toggle_genre("Drama"), cx);
             });
         });
         let link = cx
@@ -2070,9 +2070,12 @@ mod tests {
             assert_eq!(r.history().current(), Route::Discover);
             let d = r.discover.read(cx);
             assert_eq!(
-                (d.tab(), d.mode()),
-                (crate::nav::MediaKind::Anime, Mode::Trending)
+                d.tab(),
+                crate::nav::MediaKind::Manga,
+                "the tab shown is kept"
             );
+            assert_eq!(d.filters(), Filters::default(), "nothing narrows it");
+            assert_eq!(d.filters().sort, DiscoverSort::Trending);
         });
     }
 

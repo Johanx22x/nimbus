@@ -726,8 +726,8 @@ impl HomeView {
                             .cursor_pointer()
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if route == Route::Discover {
-                                    // TODO: at integration with the Discover
-                                    // rework, map this to its trending sort.
+                                    // The root shows Discover's trending
+                                    // list, nothing narrowing it.
                                     Self::open_trending(cx);
                                 } else {
                                     cx.emit(Navigate(route));
@@ -2118,11 +2118,10 @@ mod tests {
     #[gpui::test]
     fn a_failed_trending_read_is_tried_again_after_the_back_off(cx: &mut TestAppContext) {
         let (services, fake) = trending_fixture(&[(1, false)], false, cx);
-        // Both reads fail: anime and manga.
-        fake.fail_next(tracker::Error::Transport("offline".into()));
+        // The one read, anime and manga together, fails.
         fake.fail_next(tracker::Error::Transport("offline".into()));
         let (view, cx) = sized(services, 1600.0, 900.0, cx);
-        assert_eq!(fake.count("browse"), 2);
+        assert_eq!(fake.count("browse"), 1);
         assert!(cx.debug_bounds("home-trending-open").is_none(), "hidden");
         let show_again = |cx: &mut VisualTestContext| {
             view.update(cx, |v, cx| v.set_visible(false, cx));
@@ -2130,10 +2129,10 @@ mod tests {
             cx.run_until_parked();
         };
         show_again(cx);
-        assert_eq!(fake.count("browse"), 2, "too soon");
+        assert_eq!(fake.count("browse"), 1, "too soon");
         wait(cx, crate::services::trending::RETRY);
         show_again(cx);
-        assert_eq!(fake.count("browse"), 4, "both read again");
+        assert_eq!(fake.count("browse"), 2, "read again");
         assert!(cx.debug_bounds("trending-0").is_some());
     }
 
@@ -2537,14 +2536,16 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             fake.count("browse"),
-            2,
-            "shown and on: anime and manga, once"
+            1,
+            "shown and on: anime and manga in one read, once"
         );
         assert!(cx.debug_bounds("trending-0").is_some());
     }
 
     #[gpui::test]
     fn trending_mixes_anime_and_manga_and_says_which(cx: &mut TestAppContext) {
+        // One list, in the tracker's order: the fake's is the order the
+        // works were put in.
         let (services, fake) = trending_fixture(&[(1, false), (2, false)], false, cx);
         fake.put_work(RKind::Manga, 10, "Paper Trend", false);
         let (view, cx) = sized(services, 1600.0, 900.0, cx);
@@ -2558,8 +2559,8 @@ mod tests {
             lines,
             [
                 (1, "Anime · 12 episodes".to_owned()),
-                (10, "Manga · 40 chapters".to_owned()),
                 (2, "Anime · 12 episodes".to_owned()),
+                (10, "Manga · 40 chapters".to_owned()),
             ]
         );
         assert!(cx.debug_bounds("trending-2").is_some(), "all three drawn");
@@ -2569,12 +2570,11 @@ mod tests {
     fn a_seen_home_asks_again_when_the_back_off_is_up(cx: &mut TestAppContext) {
         let (services, fake) = trending_fixture(&[(1, false)], false, cx);
         fake.fail_next(tracker::Error::Transport("offline".into()));
-        fake.fail_next(tracker::Error::Transport("offline".into()));
         let (_view, cx) = sized(services, 1600.0, 900.0, cx);
-        assert_eq!(fake.count("browse"), 2);
+        assert_eq!(fake.count("browse"), 1);
         // No event, no navigation: the wait alone.
         wait(cx, crate::services::trending::RETRY);
-        assert_eq!(fake.count("browse"), 4);
+        assert_eq!(fake.count("browse"), 2);
         assert!(cx.debug_bounds("trending-0").is_some());
     }
 
