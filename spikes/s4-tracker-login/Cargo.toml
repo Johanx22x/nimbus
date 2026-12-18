@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Spike S4: can a native Linux app log in to a list tracker and keep the
+# session safely? Throwaway code outside the main workspace; findings go to
+# docs/spikes/s4.md.
+
+[package]
+name = "s4-tracker-login"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Its own workspace, so the main CI never builds it.
+[workspace]
+
+[dependencies]
+# Secret storage: the keyring-core API with a pure-Rust Secret Service store
+# (zbus, async-io runtime, RustCrypto session encryption; no OpenSSL).
+keyring-core = "1.1"
+zbus-secret-service-keyring-store = { version = "1.0", features = ["rt-async-io-crypto-rust"] }
+# The same Secret Service through oo7, the crate GPUI's Linux platform
+# already uses (same version and runtime feature as gpui_platform 0.3.0),
+# for comparison: `store-check --oo7`.
+oo7 = { version = "=0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
+futures-lite = "2"
+# HTTP: blocking client over rustls. ureq's default TLS feature bundles
+# webpki-roots (CDLA-Permissive-2.0, not on our allowlist), so it is off:
+# certificates come from the system store via the platform verifier, and
+# the crypto provider is aws-lc-rs, passed in explicitly. (The ring
+# provider is deprecated since rustls 0.23.48: no post-quantum key
+# exchange.)
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Redirect fragment parsing and the JWT payload.
+form_urlencoded = "1"
+base64 = "0.22"
+# CSRF state and token hygiene.
+getrandom = "0.3"
+zeroize = "1"
+# Peer credentials on the handoff socket, our uid, and a no-echo paste.
+rustix = { version = "1", features = ["net", "process", "termios"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
