@@ -22,6 +22,7 @@ pub mod search;
 pub mod session;
 pub mod sync;
 pub mod tracker_search;
+pub mod trending;
 pub mod upstream;
 pub mod worker;
 
