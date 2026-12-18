@@ -20,6 +20,7 @@ pub mod reading;
 pub mod remote_work;
 pub mod root;
 pub mod schedule;
+pub mod select;
 pub mod settings;
 pub mod work;
 
