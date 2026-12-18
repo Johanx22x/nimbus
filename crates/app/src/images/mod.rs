@@ -64,16 +64,29 @@ pub enum ImageState {
 /// peak (see [`DecodeLimits`]), so the rest wait their turn.
 pub const MAX_DECODES: usize = 2;
 
+/// Images larger than the whole budget kept at once: two pages of a long
+/// strip can be on screen together. At the decode limits each can weigh
+/// up to 256 MiB, so this stays small.
+pub const MAX_OVERSIZED: usize = 2;
+
+/// Requests waiting for a decode at most. A list scrolled fast asks for
+/// far more images than it ends up showing; past this, the requests that
+/// have waited longest without being asked for again are dropped. A view
+/// that still shows one asks again on its next frame.
+pub const MAX_QUEUED: usize = 64;
+
 /// The cache. Create one per app with `cx.new(|_| ImageCache::new(..))`.
 pub struct ImageCache {
     ready: ByteLru<SharedString, Arc<RenderImage>>,
-    /// The latest image larger than the whole budget, such as one tall
-    /// strip page. It cannot live in the LRU, and without this slot it
-    /// would be decoded again on every frame. One at most.
-    oversized: Option<(SharedString, Arc<RenderImage>)>,
+    /// The latest images larger than the whole budget, such as tall strip
+    /// pages, least recently requested first. They cannot live in the
+    /// LRU, and without these slots they would be decoded again on every
+    /// frame. [`MAX_OVERSIZED`] at most.
+    oversized: VecDeque<(SharedString, Arc<RenderImage>)>,
     /// Keys being decoded, with their tasks.
     decoding: HashMap<SharedString, Task<()>>,
-    /// Keys waiting for a free decode, oldest first.
+    /// Keys waiting for a free decode, least recently requested first. The
+    /// newest request is decoded first: it is what the view shows now.
     queued: VecDeque<(SharedString, ImageInput)>,
     failed: HashMap<SharedString, DecodeError>,
     limits: DecodeLimits,
@@ -86,7 +99,7 @@ impl ImageCache {
     pub fn new(budget: usize) -> Self {
         Self {
             ready: ByteLru::new(budget),
-            oversized: None,
+            oversized: VecDeque::new(),
             decoding: HashMap::new(),
             queued: VecDeque::new(),
             failed: HashMap::new(),
@@ -100,8 +113,9 @@ impl ImageCache {
         self.ready.used()
             + self
                 .oversized
-                .as_ref()
-                .map_or(0, |(_, image)| decode::weight(image))
+                .iter()
+                .map(|(_, image)| decode::weight(image))
+                .sum::<usize>()
     }
 
     /// The byte budget.
@@ -128,16 +142,31 @@ impl ImageCache {
         if let Some(image) = self.ready.get(&key) {
             return ImageState::Ready(Arc::clone(image));
         }
-        if let Some((_, image)) = self.oversized.as_ref().filter(|(k, _)| *k == key) {
-            return ImageState::Ready(Arc::clone(image));
+        if let Some(at) = self.oversized.iter().position(|(k, _)| *k == key)
+            && let Some(entry) = self.oversized.remove(at)
+        {
+            // Most recently requested goes last.
+            let image = Arc::clone(&entry.1);
+            self.oversized.push_back(entry);
+            return ImageState::Ready(image);
         }
         if let Some(err) = self.failed.get(&key) {
             return ImageState::Failed(err.clone());
         }
-        if self.decoding.contains_key(&key) || self.queued.iter().any(|(k, _)| *k == key) {
+        if self.decoding.contains_key(&key) {
+            return ImageState::Loading;
+        }
+        if let Some(at) = self.queued.iter().position(|(k, _)| *k == key)
+            && let Some(entry) = self.queued.remove(at)
+        {
+            // Asked for again: still wanted, so it goes next.
+            self.queued.push_back(entry);
             return ImageState::Loading;
         }
         self.queued.push_back((key, input()));
+        if self.queued.len() > MAX_QUEUED {
+            self.queued.pop_front();
+        }
         self.pump(cx);
         ImageState::Loading
     }
@@ -145,7 +174,7 @@ impl ImageCache {
     /// Starts queued decodes while fewer than [`MAX_DECODES`] run.
     fn pump(&mut self, cx: &mut Context<Self>) {
         while self.decoding.len() < MAX_DECODES {
-            let Some((key, input)) = self.queued.pop_front() else {
+            let Some((key, input)) = self.queued.pop_back() else {
                 return;
             };
             let limits = self.limits;
@@ -177,7 +206,10 @@ impl ImageCache {
                 let bytes = decode::weight(&image);
                 let image = Arc::new(image);
                 if bytes > self.ready.budget() {
-                    if let Some((_, old)) = self.oversized.replace((key, image)) {
+                    self.oversized.push_back((key, image));
+                    if self.oversized.len() > MAX_OVERSIZED
+                        && let Some((_, old)) = self.oversized.pop_front()
+                    {
                         cx.drop_image(old, None);
                     }
                 } else {
@@ -204,8 +236,8 @@ impl ImageCache {
         if let Some(image) = self.ready.remove(key) {
             cx.drop_image(image, None);
         }
-        if self.oversized.as_ref().is_some_and(|(k, _)| k == key)
-            && let Some((_, image)) = self.oversized.take()
+        if let Some(at) = self.oversized.iter().position(|(k, _)| k == key)
+            && let Some((_, image)) = self.oversized.remove(at)
         {
             cx.drop_image(image, None);
         }
@@ -297,39 +329,91 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_image_over_the_whole_budget_is_kept_on_its_own(cx: &mut TestAppContext) {
+    fn images_over_the_whole_budget_are_kept_on_their_own(cx: &mut TestAppContext) {
         // A tall page weighs 16 KiB decoded; the budget is 4 KiB.
         let cache = cx.new(|_| ImageCache::new(4096));
         let page: Arc<[u8]> = png(32, 128).into();
-        let input = ImageInput::Bytes(Arc::clone(&page));
-        cache.update(cx, |cache, cx| {
-            cache.request("strip-1", || input, cx);
-        });
-        cx.run_until_parked();
-        cache.update(cx, |cache, cx| {
-            assert!(matches!(
-                cache.request("strip-1", || unreachable!("decoded again"), cx),
-                ImageState::Ready(_)
-            ));
+        let load = |key: &'static str, cx: &mut TestAppContext| {
+            let input = ImageInput::Bytes(Arc::clone(&page));
+            cache.update(cx, |cache, cx| {
+                cache.request(key, || input, cx);
+            });
+            cx.run_until_parked();
+        };
+        let ready = |key: &'static str, cx: &mut TestAppContext| {
+            cache.update(cx, |cache, cx| {
+                matches!(
+                    cache.request(key, || ImageInput::Bytes(Arc::clone(&page)), cx),
+                    ImageState::Ready(_)
+                )
+            })
+        };
+
+        // Two strips on screen together both stay.
+        load("strip-1", cx);
+        load("strip-2", cx);
+        assert!(ready("strip-1", cx) && ready("strip-2", cx));
+        cache.read_with(cx, |cache, _| {
+            assert_eq!(cache.used_bytes(), 2 * 32 * 128 * 4);
         });
 
-        // The next one takes its place.
-        let input = ImageInput::Bytes(Arc::clone(&page));
+        // A third one replaces the least recently requested: strip-1, as
+        // strip-2 is asked for once more first.
+        assert!(ready("strip-2", cx));
+        load("strip-3", cx);
+        assert!(ready("strip-2", cx) && ready("strip-3", cx));
+        assert!(!ready("strip-1", cx), "the oldest strip was kept");
+    }
+
+    /// Keys that are decoding now.
+    fn decoding_keys(cache: &ImageCache) -> Vec<String> {
+        let mut keys: Vec<_> = cache.decoding.keys().map(ToString::to_string).collect();
+        keys.sort();
+        keys
+    }
+
+    #[gpui::test]
+    fn the_newest_request_is_decoded_first(cx: &mut TestAppContext) {
+        let cache = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let bytes: Arc<[u8]> = png(8, 8).into();
         cache.update(cx, |cache, cx| {
-            cache.request("strip-2", || input, cx);
+            for key in ["busy-1", "busy-2", "passed", "older", "newest"] {
+                let input = ImageInput::Bytes(Arc::clone(&bytes));
+                cache.request(key, || input, cx);
+            }
+            assert_eq!(decoding_keys(cache), ["busy-1", "busy-2"]);
+            // A decode slot frees up: the newest request gets it.
+            cache.forget(&"busy-1".into(), cx);
+            assert_eq!(decoding_keys(cache), ["busy-2", "newest"]);
+            // Asked for again, an older request is the newest.
+            cache.request("passed", || unreachable!("already queued"), cx);
+            cache.forget(&"busy-2".into(), cx);
+            assert_eq!(decoding_keys(cache), ["newest", "passed"]);
         });
-        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn requests_not_asked_for_again_are_dropped_from_a_long_queue(cx: &mut TestAppContext) {
+        let cache = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let bytes: Arc<[u8]> = png(8, 8).into();
         cache.update(cx, |cache, cx| {
-            assert!(matches!(
-                cache.request("strip-2", || unreachable!("decoded again"), cx),
-                ImageState::Ready(_)
-            ));
-            assert_eq!(cache.used_bytes(), 32 * 128 * 4);
-            let input = ImageInput::Bytes(Arc::clone(&page));
-            assert!(matches!(
-                cache.request("strip-1", || input, cx),
-                ImageState::Loading
-            ));
+            for i in 0..=(MAX_DECODES + MAX_QUEUED) {
+                let input = ImageInput::Bytes(Arc::clone(&bytes));
+                cache.request(format!("page-{i}"), || input, cx);
+            }
+            assert_eq!(cache.queued.len(), MAX_QUEUED);
+            // The first queued one was dropped: asking again queues it anew.
+            let mut asked = false;
+            let first = format!("page-{MAX_DECODES}");
+            cache.request(
+                first,
+                || {
+                    asked = true;
+                    ImageInput::Bytes(Arc::clone(&bytes))
+                },
+                cx,
+            );
+            assert!(asked, "the oldest queued request was kept");
         });
     }
 
