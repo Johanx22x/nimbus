@@ -349,7 +349,7 @@ impl Store {
             Ok(tx.execute(
                 "UPDATE tracker_links
                  SET status = NULL, score = NULL, remote_progress = NULL, synced_at = NULL,
-                     device_progress = NULL
+                     device_progress = NULL, rewatch_from = NULL
                  WHERE tracker = ?1",
                 [tracker.as_str()],
             )?)

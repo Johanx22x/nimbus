@@ -276,7 +276,7 @@ impl Store {
                     // No base: the next pass adds the entry back.
                     tx.execute(
                         "UPDATE tracker_links SET status = NULL, remote_progress = NULL,
-                             synced_at = NULL, device_progress = NULL
+                             synced_at = NULL, device_progress = NULL, rewatch_from = NULL
                          WHERE work_id = ?1 AND tracker = ?2",
                         params![work.raw(), tracker.as_str()],
                     )?;
@@ -298,9 +298,13 @@ impl Store {
                         Keep::Tracker => c.device.progress,
                         Keep::Device => c.tracker.progress,
                     };
+                    // Kept a tracker value below this device's: a rewatch
+                    // or reread, followed from here on without asking.
+                    let rewatch = (keep == Keep::Tracker && c.tracker.progress < c.device.progress)
+                        .then_some(c.device.progress);
                     tx.execute(
                         "UPDATE tracker_links SET status = ?3, remote_progress = ?4,
-                             device_progress = ?5
+                             device_progress = ?5, rewatch_from = ?6
                          WHERE work_id = ?1 AND tracker = ?2",
                         params![
                             work.raw(),
@@ -308,6 +312,7 @@ impl Store {
                             c.tracker.status.as_str(),
                             c.tracker.progress,
                             device,
+                            rewatch,
                         ],
                     )?;
                     if keep == Keep::Device {
@@ -395,6 +400,46 @@ impl Store {
             rows.into_iter()
                 .map(|(w, d)| Ok((WorkId::from_raw(w), to_u32(d, "device progress")?)))
                 .collect()
+        })
+    }
+
+    /// The works linked to `tracker` whose reset the user kept, with this
+    /// device's highest progress then ([`Store::resolve_sync_conflict`]).
+    ///
+    /// # Errors
+    ///
+    /// Database errors, and a stored value out of range.
+    pub fn rewatches(&self, tracker: &TrackerKey) -> Result<BTreeMap<WorkId, u32>> {
+        self.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT work_id, rewatch_from FROM tracker_links
+                 WHERE tracker = ?1 AND rewatch_from IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([tracker.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
+            rows.into_iter()
+                .map(|(w, d)| Ok((WorkId::from_raw(w), to_u32(d, "rewatch")?)))
+                .collect()
+        })
+    }
+
+    /// Ends the rewatch of `works`: the tracker caught up.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn end_rewatches(&self, tracker: &TrackerKey, works: Vec<WorkId>) -> Result<()> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            for work in works {
+                tx.execute(
+                    "UPDATE tracker_links SET rewatch_from = NULL
+                     WHERE work_id = ?1 AND tracker = ?2",
+                    params![work.raw(), tracker.as_str()],
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -911,5 +956,36 @@ mod tests {
                 )
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn keeping_a_lower_tracker_value_starts_a_rewatch() {
+        let (_dir, store, key, work) = setup();
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        store
+            .resolve_sync_conflict(&key, work, Keep::Tracker, Timestamp::from_millis(9))
+            .unwrap();
+        assert_eq!(store.rewatches(&key).unwrap().get(&work), Some(&12));
+        store.end_rewatches(&key, vec![work]).unwrap();
+        assert_eq!(store.rewatches(&key).unwrap().get(&work), None);
+        // Keeping this device starts none.
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        store
+            .resolve_sync_conflict(&key, work, Keep::Device, Timestamp::from_millis(10))
+            .unwrap();
+        assert_eq!(store.rewatches(&key).unwrap().get(&work), None);
+        // Signing out forgets it with the rest of the link's state.
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        store
+            .resolve_sync_conflict(&key, work, Keep::Tracker, Timestamp::from_millis(11))
+            .unwrap();
+        store.clear_link_state(&key).unwrap();
+        assert_eq!(store.rewatches(&key).unwrap().get(&work), None);
     }
 }

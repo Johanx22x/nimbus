@@ -1080,11 +1080,16 @@ impl Engine {
         // Progress read before a work was linked is queued once, as it is
         // linked, and before the link is stored: a crash in between leaves
         // a row for an unlinked work, which is harmless, never a link
-        // without its catch-up. Later only reading queues updates, so a
-        // progress the user lowered on the tracker stays lowered.
+        // without its catch-up. Only over an entry with no progress that
+        // is still planned, though (ADR 0016): over any other lower
+        // progress, the tracker may have been reset on purpose, and the
+        // planner asks. Later only reading queues updates, so a progress
+        // the user lowered on the tracker stays lowered.
         for (work, entry) in auto_link(&unlinked, &remote.entries, &taken) {
             let read = counted_read(store, work, owner.as_ref(), None)?;
-            if read > entry.progress.count {
+            let untouched =
+                entry.progress.count == 0 && entry.status == tracker::ListStatus::Planning;
+            if untouched && read > entry.progress.count {
                 let update = ProgressUpdate {
                     chapters: read,
                     volumes: None,
@@ -1136,6 +1141,7 @@ impl Engine {
         // This device's side of the base: its own progress when each work
         // last synced.
         let device_bases = store.device_bases(key)?;
+        let rewatches = store.rewatches(key)?;
         let mut local = Vec::new();
         for (work, wk) in &by_work {
             let link = &links[work];
@@ -1172,6 +1178,8 @@ impl Engine {
                 status: link.status.map(convert::to_remote_status),
                 status_changed_at: link.synced_at.map(convert::to_system_time),
                 base,
+                held: waiting.contains_key(work),
+                rewatch: rewatches.contains_key(work),
             });
         }
 
@@ -1359,6 +1367,20 @@ impl Engine {
             }
         }
         store.set_device_bases(key, device_now)?;
+        // A rewatch ends once the tracker is back where this device was.
+        let caught_up: Vec<WorkId> = rewatches
+            .iter()
+            .filter(|(work, from)| {
+                by_work
+                    .get(work)
+                    .and_then(|wk| entries.get(wk))
+                    .is_some_and(|e| e.progress.count >= **from)
+            })
+            .map(|(work, _)| *work)
+            .collect();
+        if !caught_up.is_empty() {
+            store.end_rewatches(key, caught_up)?;
+        }
 
         // The lists as they are now: shown at the next start before the
         // tracker answers, and the next pass's base.
@@ -1694,6 +1716,13 @@ fn update_for(
         ),
         Signed::Nobody | Signed::SigningIn => return Ok(None),
     };
+    // In a rewatch the user kept, the chapter just read is the progress,
+    // not the highest ever read here.
+    let read = if store.rewatches(key)?.contains_key(&ch.work) {
+        ch.number.map_or(0, library::Number::floor)
+    } else {
+        read
+    };
     if link.remote_progress.is_some_and(|r| r >= read) {
         return Ok(None);
     }
@@ -1754,3 +1783,5 @@ fn retry_after(e: &Error) -> Duration {
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod upgrade_tests;

@@ -431,16 +431,72 @@ fn update_counts(f: &Fixture) -> Vec<u32> {
         .collect()
 }
 
+/// "Lantern Atlas" on the tracker as `status` at `count`.
+fn atlas_on_tracker(f: &Fixture, status: ListStatus, count: u32) {
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        status,
+        count,
+    ));
+}
+
 #[test]
 fn progress_read_before_the_work_was_linked_reaches_the_tracker() {
     let f = fixture();
+    // Planned, with no progress there: a catch-up, without asking.
+    atlas_on_tracker(&f, ListStatus::Planning, 0);
     let mut e = engine(&f, true);
     let chapters = chapters_of(&f.store, "Lantern Atlas");
     for (at, c) in (10..).zip(chapters.iter().take(3)) {
         assert!(!e.record_progress(*c, read(at)).unwrap(), "not linked yet");
     }
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [3]);
+    assert_eq!(report.status.conflicts, []);
+}
+
+#[test]
+fn progress_read_before_linking_over_a_lower_tracker_value_asks() {
+    let f = fixture();
+    // At 1 on the tracker, read to 3 here long ago.
+    let mut e = engine(&f, true);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), Vec::<u32>::new(), "nothing was written");
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1);
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (3, 1));
+    // Linked all the same, and asked once: the next pass asks the same.
+    assert!(f.store.link(atlas(&f), e.key()).unwrap().is_some());
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts.len(), 1);
+    assert_eq!(update_counts(&f), Vec::<u32>::new());
+    // Keeping this device sends the 3.
+    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
     e.cycle(now());
     assert_eq!(update_counts(&f), [3]);
+}
+
+#[test]
+fn progress_read_before_linking_at_or_below_the_tracker_just_links() {
+    let f = fixture();
+    atlas_on_tracker(&f, ListStatus::Current, 3);
+    let mut e = engine(&f, true);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(2)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    let report = e.cycle(now());
+    assert_eq!(
+        (update_counts(&f), report.status.conflicts),
+        (vec![], vec![])
+    );
+    assert!(f.store.link(atlas(&f), e.key()).unwrap().is_some());
 }
 
 #[test]
@@ -521,6 +577,7 @@ fn progress_is_recorded_even_when_its_update_cannot_be_worked_out() {
 #[test]
 fn the_catch_up_is_queued_before_the_link_is_stored() {
     let f = fixture();
+    atlas_on_tracker(&f, ListStatus::Planning, 0);
     let mut e = engine(&f, true);
     let chapters = chapters_of(&f.store, "Lantern Atlas");
     for (at, c) in (10..).zip(chapters.iter().take(3)) {
@@ -2178,35 +2235,39 @@ fn kept_reset(f: &Fixture, e: &mut Engine) -> Vec<ChapterId> {
 }
 
 #[test]
-fn reading_again_after_a_kept_reset_sends_nothing() {
+fn a_kept_reset_is_followed_as_a_rewatch() {
     let f = fixture();
     let mut e = engine(&f, true);
     let chapters = kept_reset(&f, &mut e);
+    assert_eq!(
+        f.store.rewatches(e.key()).unwrap().get(&atlas(&f)),
+        Some(&3)
+    );
+    // Chapter 1 again: 1 goes, never the old 3, and nothing asks.
     e.record_progress(chapters[0], read(50)).unwrap();
     let report = e.cycle(now());
-    assert_eq!(update_counts(&f), [3], "the old count was not sent back");
+    assert_eq!(update_counts(&f), [3, 1]);
     assert_eq!(report.status.conflicts, []);
     assert_eq!(report.status.pending, 0);
-    // And not later either.
+    e.record_progress(chapters[1], read(51)).unwrap();
     e.cycle(now());
-    assert_eq!(update_counts(&f), [3]);
+    assert_eq!(update_counts(&f), [3, 1, 2]);
+    // Nothing more goes on its own.
+    e.cycle(now());
+    assert_eq!(update_counts(&f), [3, 1, 2]);
 }
 
 #[test]
-fn reading_on_after_a_kept_reset_asks() {
+fn a_rewatch_ends_once_the_tracker_is_back_where_this_device_was() {
     let f = fixture();
     let mut e = engine(&f, true);
     let chapters = kept_reset(&f, &mut e);
+    // Chapter 4, past the old highest: it goes, without a question.
     e.record_progress(chapters[3], read(60)).unwrap();
     let report = e.cycle(now());
-    assert_eq!(update_counts(&f), [3], "nothing was sent");
-    let c = &report.status.conflicts;
-    assert_eq!(c.len(), 1);
-    assert_eq!((c[0].device.progress, c[0].tracker.progress), (4, 0));
-    // Kept this device: its 4 goes.
-    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
-    e.cycle(now());
     assert_eq!(update_counts(&f), [3, 4]);
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(f.store.rewatches(e.key()).unwrap().get(&atlas(&f)), None);
 }
 
 #[test]

@@ -34,7 +34,10 @@
 
 pub mod rules;
 
-use std::{collections::BTreeMap, time::SystemTime};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::SystemTime,
+};
 
 use crate::{
     AccessToken, EntryUpdate, Error, ListEntry, ListStatus, MediaKind, Progress, RemoteId, Tracker,
@@ -94,6 +97,14 @@ pub struct LocalEntry {
     pub status_changed_at: Option<SystemTime>,
     /// What the last sync saw on the tracker, if it is known.
     pub base: Option<Base>,
+    /// A question about this work waits for the user, found against
+    /// `base`: nothing of it is sent, and it goes only once both sides
+    /// agree.
+    pub held: bool,
+    /// The user kept a tracker value below this device's (a rewatch or
+    /// reread): progress follows the changes queued here, each the
+    /// chapter or episode just read, and never asks.
+    pub rewatch: bool,
 }
 
 /// Bounds for one batch.
@@ -144,6 +155,11 @@ pub struct LocalSide {
     pub changed_at: SystemTime,
     /// What the last sync saw on the tracker, if it is known.
     pub base: Option<Base>,
+    /// See [`LocalEntry::rewatch`].
+    pub rewatch: bool,
+    /// The work is linked here ([`LocalEntry`]), not only known on the
+    /// tracker.
+    pub linked: bool,
 }
 
 /// One side of a [`Conflict`].
@@ -328,15 +344,19 @@ fn decide(key: WorkKey, local: &LocalSide, r: Option<&ListEntry>) -> Decision {
         });
     };
     let (progress, status) = if let Some(base) = local.base {
-        let count = rules::device_progress(
-            rules::ProgressBase {
-                tracker: base.count,
-                device: base.device,
-            },
-            local.progress.count,
-            true,
-            r.progress.count,
-        );
+        let count = if local.rewatch {
+            rules::Outcome::Settled(local.progress.count.max(r.progress.count))
+        } else {
+            rules::device_progress(
+                rules::ProgressBase {
+                    tracker: base.count,
+                    device: base.device,
+                },
+                local.progress.count,
+                true,
+                r.progress.count,
+            )
+        };
         let around = rules::Around {
             base: base.count,
             local: local.progress.count,
@@ -361,6 +381,19 @@ fn decide(key: WorkKey, local: &LocalSide, r: Option<&ListEntry>) -> Decision {
         };
         (Progress { count, volumes }, status)
     } else {
+        // Nobody can tell who changed what. A higher count here over a
+        // tracker that has some progress may undo a reset there: the user
+        // decides. Over none, it is a catch-up.
+        if local.linked
+            && !local.rewatch
+            && local.progress.count > r.progress.count
+            && r.progress.count > 0
+        {
+            return Decision::Ask {
+                progress: true,
+                status: false,
+            };
+        }
         let status = match local.status {
             Some((s, at)) if r.updated_at.is_none_or(|ru| at > ru) => s,
             _ => r.status,
@@ -386,9 +419,14 @@ fn conflict(
     local: &LocalSide,
     r: &ListEntry,
     (progress, status): (bool, bool),
-) -> Option<Conflict> {
-    let base = local.base?;
-    Some(Conflict {
+) -> Conflict {
+    // Without a base, the tracker's values stand for it.
+    let base = local.base.unwrap_or(Base {
+        count: r.progress.count,
+        status: r.status,
+        device: None,
+    });
+    Conflict {
         key,
         outbox_ids: outbox_ids.to_vec(),
         base,
@@ -405,7 +443,7 @@ fn conflict(
         progress,
         status,
         removed: false,
-    })
+    }
 }
 
 /// Whether this device changed the work since the last sync: read
@@ -440,9 +478,23 @@ fn removed(key: WorkKey, outbox_ids: &[u64], local: &LocalSide) -> Option<Confli
 }
 
 /// The conflict a work with no change queued here comes to, if any: the
-/// tracker went down below what this device has read.
+/// tracker went down below what this device has read; or, with nothing
+/// known of this device's side (a work linked just now, reading while
+/// signed out, a database from before the device's base), this device
+/// is above the tracker, which may be either side moving. That is asked
+/// once: the answer settles it. A tracker with no progress on a planned
+/// work is no question.
 fn unasked(key: WorkKey, l: &LocalEntry, r: &ListEntry) -> Option<Conflict> {
-    let base = l.base?;
+    if l.rewatch {
+        return None;
+    }
+    let base = l.base.unwrap_or(Base {
+        count: r.progress.count,
+        status: r.status,
+        device: None,
+    });
+    let untouched = r.progress.count == 0 && r.status == ListStatus::Planning;
+    let unknown = base.device.is_none() && l.progress.count > r.progress.count && !untouched;
     let progress = rules::device_progress(
         rules::ProgressBase {
             tracker: base.count,
@@ -452,13 +504,13 @@ fn unasked(key: WorkKey, l: &LocalEntry, r: &ListEntry) -> Option<Conflict> {
         false,
         r.progress.count,
     );
-    (progress == rules::Outcome::Ask).then(|| Conflict {
+    (unknown || progress == rules::Outcome::Ask).then(|| Conflict {
         key,
         outbox_ids: Vec::new(),
         base,
         local: Side {
             count: l.progress.count,
-            status: base.status,
+            status: r.status,
             changed_at: None,
         },
         remote: Side {
@@ -468,6 +520,72 @@ fn unasked(key: WorkKey, l: &LocalEntry, r: &ListEntry) -> Option<Conflict> {
         },
         progress: true,
         status: false,
+        removed: false,
+    })
+}
+
+/// A held question (`l.held`) as it stands now: gone once both sides
+/// agree, else asked with the values each side has now. Never settled by
+/// a rule that would write.
+fn still_held(
+    key: WorkKey,
+    p: Option<&Pending>,
+    l: &LocalEntry,
+    r: Option<&ListEntry>,
+) -> Option<Conflict> {
+    let base = l.base.or_else(|| {
+        r.map(|r| Base {
+            count: r.progress.count,
+            status: r.status,
+            device: None,
+        })
+    })?;
+    let count = p.map_or(l.progress.count, |p| {
+        if l.rewatch {
+            p.progress.count
+        } else {
+            l.progress.count.max(p.progress.count)
+        }
+    });
+    // A status this device did not choose follows the tracker: it is not
+    // part of the question.
+    let status = p
+        .and_then(|p| p.status)
+        .map_or_else(|| r.map_or(base.status, |r| r.status), |(s, _)| s);
+    let local = Side {
+        count,
+        status,
+        changed_at: p.map(|p| p.latest),
+    };
+    let Some(r) = r else {
+        return Some(Conflict {
+            key,
+            outbox_ids: p.map_or_else(Vec::new, |p| p.ids.clone()),
+            base,
+            local,
+            remote: Side {
+                count: 0,
+                status: base.status,
+                changed_at: None,
+            },
+            progress: false,
+            status: false,
+            removed: true,
+        });
+    };
+    let (progress, status) = (count != r.progress.count, status != r.status);
+    (progress || status).then(|| Conflict {
+        key,
+        outbox_ids: p.map_or_else(Vec::new, |p| p.ids.clone()),
+        base,
+        local,
+        remote: Side {
+            count: r.progress.count,
+            status: r.status,
+            changed_at: r.updated_at,
+        },
+        progress,
+        status,
         removed: false,
     })
 }
@@ -488,13 +606,20 @@ fn push_for(key: WorkKey, p: &Pending, l: Option<&LocalEntry>, r: Option<&ListEn
     }
     // The latest change's progress, never below what is stored locally
     // (the outbox may be behind the local state).
+    let rewatch = l.is_some_and(|l| l.rewatch);
     let local = LocalSide {
-        progress: l.map_or(p.progress, |l| l.progress.max(p.progress)),
+        // In a rewatch, the chapter just read, not the old highest.
+        progress: match l {
+            Some(l) if !rewatch => l.progress.max(p.progress),
+            _ => p.progress,
+        },
         status: local_status(Some(p), l),
         add_status: p.add_status,
         pending_status: p.status.map(|(s, _)| s),
         changed_at: p.latest,
         base: l.and_then(|l| l.base),
+        rewatch,
+        linked: l.is_some(),
     };
     if r.is_none() && !p.adds && local.base.is_some() {
         // Removed on the tracker since the last sync: asked about only
@@ -512,7 +637,7 @@ fn push_for(key: WorkKey, p: &Pending, l: Option<&LocalEntry>, r: Option<&ListEn
             adds: p.adds,
         }),
         Decision::Ask { progress, status } => r
-            .and_then(|r| conflict(key, &p.ids, &local, r, (progress, status)))
+            .map(|r| conflict(key, &p.ids, &local, r, (progress, status)))
             .map_or(Planned::Settled, Planned::Ask),
     }
 }
@@ -569,7 +694,27 @@ pub fn plan(input: Input<'_>, limits: Limits) -> Plan {
     let mut out = Plan::default();
     let mut pushes = Vec::new();
 
+    // Questions waiting for the user first: they stay until both sides
+    // agree, and nothing else is decided for them.
+    let mut held = BTreeSet::new();
+    for l in input.local.iter().filter(|l| l.held) {
+        if !input.kinds.contains(&l.key.kind) {
+            continue;
+        }
+        held.insert(l.key);
+        let p = pending.get(&l.key);
+        match still_held(l.key, p, l, remote.get(&l.key).copied()) {
+            Some(c) => out.conflicts.push(c),
+            None => out
+                .settled
+                .extend(p.map_or_else(Vec::new, |p| p.ids.clone())),
+        }
+    }
+
     for (key, p) in &pending {
+        if held.contains(key) {
+            continue;
+        }
         if !input.kinds.contains(&key.kind) {
             out.deferred.extend(&p.ids);
             continue;
@@ -581,6 +726,9 @@ pub fn plan(input: Input<'_>, limits: Limits) -> Plan {
         }
     }
     for (key, r) in &remote {
+        if held.contains(key) {
+            continue;
+        }
         if !pending.contains_key(key)
             && let Some(c) = local.get(key).and_then(|l| unasked(*key, l, r))
         {
@@ -689,11 +837,10 @@ fn send(tracker: &dyn Tracker, token: &AccessToken, user: UserId, p: &Push) -> R
                 .map(|entry| Sent::Written(Box::new(entry)))
                 .ok_or(e),
         },
-        (Decision::Ask { progress, status }, Some(r)) => {
-            conflict(key, &p.outbox_ids, &p.local, &r, (progress, status))
-                .map(|c| Sent::Asked(c, Some(Box::new(r))))
-                .ok_or_else(|| Error::Decode("a conflict without a base".into()))
-        }
+        (Decision::Ask { progress, status }, Some(r)) => Ok(Sent::Asked(
+            conflict(key, &p.outbox_ids, &p.local, &r, (progress, status)),
+            Some(Box::new(r)),
+        )),
         (Decision::Nothing, Some(r)) => {
             // At or above local: take it locally instead.
             let remote_wins = p
@@ -830,6 +977,8 @@ mod tests {
             status,
             status_changed_at: at.map(t),
             base: None,
+            held: false,
+            rewatch: false,
         }
     }
     /// A linked work whose last sync saw `count` and `status`.
@@ -844,6 +993,8 @@ mod tests {
                 status,
                 device: Some(count),
             }),
+            held: false,
+            rewatch: false,
         }
     }
     fn remote(id: u64, count: u32, status: ListStatus, at: u64) -> ListEntry {
@@ -892,7 +1043,10 @@ mod tests {
     fn a_local_change_ahead_of_remote_is_pushed() {
         let p = run(
             &[change(1, 10, 5, None, 100)],
-            &[local(10, 5, Some(Current), Some(50))],
+            &[LocalEntry {
+                progress: prog(5, 0),
+                ..synced(10, 3, Current)
+            }],
             &[remote(10, 3, Current, 60)],
         );
         assert_eq!(p.push.len(), 1);
@@ -1362,7 +1516,7 @@ mod tests {
         // Planned against remote 3: push 5.
         let p = run(
             &[change(1, 10, 5, None, 100)],
-            &[local(10, 5, Some(Current), Some(50))],
+            &[synced(10, 3, Current)],
             &[remote(10, 3, Current, 60)],
         );
         assert_eq!(p.push[0].update.progress, Some(prog(5, 0)));
@@ -1576,8 +1730,8 @@ mod tests {
         assert_eq!(r.fresh, vec![remote(10, 8, Completed, 400)]);
     }
 
-    /// The tracker reset the work to 0 (a rewatch); the user kept it, so
-    /// the base is the tracker's 0 and this device's own 3.
+    /// The tracker reset the work to 0 (a rewatch) and the user kept it:
+    /// this device had read 3.
     fn kept_reset(id: u64) -> LocalEntry {
         LocalEntry {
             base: Some(Base {
@@ -1585,45 +1739,158 @@ mod tests {
                 status: Repeating,
                 device: Some(3),
             }),
+            rewatch: true,
             ..synced(id, 3, Repeating)
         }
     }
 
     #[test]
-    fn reading_again_after_a_kept_reset_sends_nothing() {
-        // Chapter 1 read again: this device's count stays at 3.
+    fn a_rewatch_sends_the_chapter_just_read_not_the_old_highest() {
+        // Chapter 1 read again: 1 goes, not this device's old 3.
         let p = run(
-            &[change(1, 10, 3, None, 300)],
+            &[change(1, 10, 1, None, 300)],
             &[kept_reset(10)],
             &[remote(10, 0, Repeating, 200)],
         );
         assert_eq!(p.conflicts, vec![]);
-        assert_eq!(p.push, vec![]);
-        assert_eq!(p.settled, vec![1]);
-        // And with the tracker on to 3 meanwhile, nothing either.
+        assert_eq!(p.push.len(), 1);
+        assert_eq!(p.push[0].update.progress, Some(prog(1, 0)));
+    }
+
+    #[test]
+    fn a_rewatch_never_asks_and_never_lowers_the_tracker() {
+        // Past the old highest: it goes, without a question.
         let p = run(
-            &[change(1, 10, 3, None, 300)],
+            &[change(1, 10, 4, None, 300)],
+            &[kept_reset(10)],
+            &[remote(10, 2, Repeating, 200)],
+        );
+        assert_eq!(p.conflicts, vec![]);
+        assert_eq!(p.push[0].update.progress, Some(prog(4, 0)));
+        // Behind the tracker (watched further elsewhere): nothing goes.
+        let p = run(
+            &[change(1, 10, 2, None, 300)],
             &[kept_reset(10)],
             &[remote(10, 3, Repeating, 200)],
         );
         assert_eq!((p.push, p.conflicts), (vec![], vec![]));
+        assert_eq!(p.settled, vec![1]);
+        // With nothing queued, the old highest above the tracker asks
+        // nothing either.
+        let p = run(&[], &[kept_reset(10)], &[remote(10, 0, Repeating, 200)]);
+        assert_eq!(p.conflicts, vec![]);
+    }
+
+    /// A link with nothing known of this device's side.
+    fn unknown_device(id: u64, count: u32, read: u32) -> LocalEntry {
+        LocalEntry {
+            progress: prog(read, 0),
+            base: Some(Base {
+                count,
+                status: Current,
+                device: None,
+            }),
+            ..synced(id, count, Current)
+        }
     }
 
     #[test]
-    fn reading_on_after_a_kept_reset_asks() {
-        // Chapter 4, never read here: sending 4 would undo the rewatch.
+    fn this_device_above_the_tracker_with_its_side_unknown_asks_once() {
         let p = run(
-            &[change(1, 10, 4, None, 300)],
-            &[kept_reset(10)],
-            &[remote(10, 0, Repeating, 200)],
+            &[],
+            &[unknown_device(10, 5, 9)],
+            &[remote(10, 5, Current, 200)],
+        );
+        assert_eq!(p.conflicts.len(), 1);
+        assert_eq!(
+            (p.conflicts[0].local.count, p.conflicts[0].remote.count),
+            (9, 5)
+        );
+        // Below or level: nothing to ask.
+        let p = run(
+            &[],
+            &[unknown_device(10, 5, 4)],
+            &[remote(10, 5, Current, 200)],
+        );
+        assert_eq!(p.conflicts, vec![]);
+        // A planned work with no progress there: no question either.
+        let mut planned = unknown_device(10, 0, 9);
+        planned.base = Some(Base {
+            count: 0,
+            status: Planning,
+            device: None,
+        });
+        let p = run(&[], &[planned], &[remote(10, 0, Planning, 200)]);
+        assert_eq!(p.conflicts, vec![]);
+    }
+
+    #[test]
+    fn without_a_base_a_higher_count_here_asks_instead_of_overwriting() {
+        let p = run(
+            &[change(1, 10, 9, None, 300)],
+            &[local(10, 9, None, None)],
+            &[remote(10, 2, Current, 200)],
         );
         assert_eq!(p.push, vec![]);
         assert_eq!(p.conflicts.len(), 1);
-        assert!(p.conflicts[0].progress);
+        assert_eq!(p.conflicts[0].outbox_ids, vec![1]);
         assert_eq!(
-            (p.conflicts[0].local.count, p.conflicts[0].remote.count),
-            (4, 0)
+            p.conflicts[0].base.count, 2,
+            "the tracker's values stand for the base"
         );
+        // Over no progress at all, it is a catch-up.
+        let p = run(
+            &[change(1, 10, 9, None, 300)],
+            &[local(10, 9, None, None)],
+            &[remote(10, 0, Current, 200)],
+        );
+        assert_eq!(p.conflicts, vec![]);
+        assert_eq!(p.push[0].update.progress, Some(prog(9, 0)));
+    }
+
+    /// A question held since the tracker reset 10 to 2 with this device
+    /// at 9.
+    fn held(id: u64) -> LocalEntry {
+        LocalEntry {
+            progress: prog(9, 0),
+            base: Some(Base {
+                count: 5,
+                status: Current,
+                device: None,
+            }),
+            held: true,
+            ..synced(id, 5, Current)
+        }
+    }
+
+    #[test]
+    fn a_held_question_never_settles_by_a_rule_that_writes() {
+        // The tracker climbed back above the base, still below this
+        // device: still asked, with the tracker's value now, nothing sent.
+        let p = run(
+            &[change(1, 10, 9, None, 300)],
+            &[held(10)],
+            &[remote(10, 7, Current, 400)],
+        );
+        assert_eq!(p.push, vec![]);
+        assert_eq!(p.settled, Vec::<u64>::new());
+        assert_eq!(p.conflicts.len(), 1);
+        assert_eq!(p.conflicts[0].remote.count, 7);
+        assert_eq!(p.conflicts[0].outbox_ids, vec![1]);
+        // Above this device: still asked.
+        let p = run(&[], &[held(10)], &[remote(10, 11, Current, 400)]);
+        assert_eq!((p.push.len(), p.conflicts.len()), (0, 1));
+    }
+
+    #[test]
+    fn a_held_question_goes_once_both_sides_agree() {
+        let p = run(
+            &[change(1, 10, 9, None, 300)],
+            &[held(10)],
+            &[remote(10, 9, Current, 400)],
+        );
+        assert_eq!((p.push, p.conflicts), (vec![], vec![]));
+        assert_eq!(p.settled, vec![1], "its rows go without a write");
     }
 
     #[test]

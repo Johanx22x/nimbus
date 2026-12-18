@@ -243,12 +243,22 @@ CREATE TABLE remote_lists (
 ALTER TABLE tracker_links ADD COLUMN device_progress INTEGER CHECK (device_progress >= 0);
 ";
 
+/// Version 6: a reset on the tracker the user kept (ADR 0016).
+/// `tracker_links.rewatch_from` is this device's highest progress when
+/// the user kept the tracker's lower value: until the tracker reaches it
+/// again, reading here sends the chapter or episode just read, not that
+/// old highest, and asks nothing.
+const V6: &str = r"
+ALTER TABLE tracker_links ADD COLUMN rewatch_from INTEGER CHECK (rewatch_from >= 0);
+";
+
 const LIST: &[M<'static>] = &[
     M::up(V1).foreign_key_check(),
     M::up(V2),
     M::up(V3),
     M::up(V4).foreign_key_check(),
     M::up(V5),
+    M::up(V6),
 ];
 
 /// Every migration, oldest first.
