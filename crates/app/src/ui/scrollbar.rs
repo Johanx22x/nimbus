@@ -23,8 +23,8 @@ use std::{cell::RefCell, rc::Rc};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
     EntityId, GlobalElementId, HitboxBehavior, InspectorElementId, InteractiveElement as _,
-    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollHandle, Style, Styled as _, Window, div, point, px, relative, size,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, ScrollHandle, Style, Styled as _, Window, div, point, px, relative, size,
 };
 
 use crate::theme::{Theme, with_alpha};
@@ -158,14 +158,43 @@ pub fn seek_offset(
     px((offset.as_f32() + by).clamp(-max.as_f32(), 0.0))
 }
 
+/// How a drag maps the pointer onto the list, fixed when the button goes
+/// down: the track changes as the page scrolls under the drag (it is the
+/// part of the list in view), and a mapping read from it frame by frame
+/// would run away from the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grab {
+    /// The track and its parts, as drawn when the drag began.
+    pub geometry: Geometry,
+    /// Where the list was, the viewport, and the page's offset, then.
+    content: Bounds<Pixels>,
+    view: Bounds<Pixels>,
+    offset: Pixels,
+}
+
+impl Grab {
+    /// The page offset that brings the point under a pointer at `y` to the
+    /// viewport's middle, for a page that scrolls at most `max`.
+    #[must_use]
+    pub fn seek(&self, y: Pixels, max: Pixels) -> Pixels {
+        seek_offset(
+            self.content,
+            self.view,
+            self.offset,
+            max,
+            self.geometry.fraction(y),
+        )
+    }
+}
+
 /// What the scrollbar keeps between frames: the pointer over it and the
 /// drag. Shared with the view that draws it, which keeps it.
 #[derive(Debug, Default)]
 pub struct ScrollbarState {
     /// Where the pointer is over the track, down the window.
     hover: Option<Pixels>,
-    /// Whether the thumb is held.
-    dragging: bool,
+    /// The drag, while the thumb is held.
+    grab: Option<Grab>,
     /// Where the last frame drew the parts.
     drawn: Option<Geometry>,
 }
@@ -177,16 +206,24 @@ impl ScrollbarState {
         Rc::default()
     }
 
-    /// Where the pointer is over the track, as a fraction of it.
+    /// Where the pointer is over the track, as a fraction of it: of the
+    /// track as it was when a drag began, while one goes on.
     #[must_use]
     pub fn hovered(&self) -> Option<f32> {
-        Some(self.drawn?.fraction(self.hover?))
+        let geometry = self.grab.map_or(self.drawn, |g| Some(g.geometry))?;
+        Some(geometry.fraction(self.hover?))
     }
 
     /// Whether the thumb is held.
     #[must_use]
     pub fn dragging(&self) -> bool {
-        self.dragging
+        self.grab.is_some()
+    }
+
+    /// The drag going on, if any.
+    #[must_use]
+    pub fn grab(&self) -> Option<Grab> {
+        self.grab
     }
 
     /// Where the last frame drew the parts; `None` when it drew none.
@@ -198,7 +235,14 @@ impl ScrollbarState {
     /// Forgets the pointer and the drag, as when the list changes.
     pub fn reset(&mut self) {
         self.hover = None;
-        self.dragging = false;
+        self.grab = None;
+    }
+
+    /// Forgets everything, the parts drawn too: for a list drawn without
+    /// its scrollbar.
+    pub fn clear(&mut self) {
+        self.reset();
+        self.drawn = None;
     }
 }
 
@@ -304,14 +348,31 @@ impl Element for Scrollbar {
         cx: &mut App,
     ) -> Option<Drawn> {
         let view = self.handle.bounds();
-        let (hover, dragging) = {
-            let state = self.state.borrow();
-            (state.hover, state.dragging)
-        };
-        let wide = hover.is_some() || dragging;
-        let Some(g) = geometry(bounds, view, wide, self.marks) else {
-            self.state.borrow_mut().drawn = None;
+        // The track's ends do not depend on its width: where it is now
+        // tells whether a still pointer is still over it, after a wheel
+        // scroll moved the column under it.
+        let Some(at) = geometry(bounds, view, false, self.marks) else {
+            self.state.borrow_mut().clear();
             return None;
+        };
+        let visible = Bounds {
+            origin: point(bounds.left(), at.track.top() - px(INSET)),
+            size: size(bounds.size.width, at.track.size.height + px(2.0 * INSET)),
+        };
+        let (hover, grab) = {
+            let mut state = self.state.borrow_mut();
+            if state.grab.is_none() && state.hover.is_some() {
+                let mouse = window.mouse_position();
+                state.hover = visible.contains(&mouse).then_some(mouse.y);
+            }
+            (state.hover, state.grab)
+        };
+        let dragging = grab.is_some();
+        let wide = hover.is_some() || dragging;
+        let g = if wide {
+            geometry(bounds, view, true, self.marks).unwrap_or(at)
+        } else {
+            at
         };
         self.state.borrow_mut().drawn = Some(g);
         let theme = Theme::get(cx);
@@ -350,7 +411,8 @@ impl Element for Scrollbar {
             drawn.push(part);
         }
         if let (Some(y), Some(bubble)) = (hover, &self.bubble) {
-            let mut el = bubble(g.fraction(y), cx);
+            let along = grab.map_or(g, |grab| grab.geometry);
+            let mut el = bubble(along.fraction(y), cx);
             let s = el.layout_as_root(
                 size(AvailableSpace::MinContent, AvailableSpace::MinContent),
                 window,
@@ -363,10 +425,6 @@ impl Element for Scrollbar {
             el.prepaint_at(point(x, top), window, cx);
             drawn.push(el);
         }
-        let visible = Bounds {
-            origin: point(bounds.left(), g.track.top() - px(INSET)),
-            size: size(bounds.size.width, g.track.size.height + px(2.0 * INSET)),
-        };
         let hitbox = window.insert_hitbox(visible, HitboxBehavior::Normal);
         Some(Drawn {
             hitbox,
@@ -392,12 +450,16 @@ impl Element for Scrollbar {
             return;
         };
         window.set_cursor_style(CursorStyle::PointingHand, &d.hitbox);
+        let grab = Grab {
+            geometry: d.geometry,
+            content: d.content,
+            view: d.view,
+            offset: d.offset,
+        };
         let seek = {
             let handle = self.handle.clone();
-            let (g, content, view, offset) = (d.geometry, d.content, d.view, d.offset);
-            move |y: Pixels| {
-                let max = handle.max_offset().y;
-                let to = seek_offset(content, view, offset, max, g.fraction(y));
+            move |grab: &Grab, y: Pixels| {
+                let to = grab.seek(y, handle.max_offset().y);
                 let now = handle.offset();
                 handle.set_offset(point(now.x, to));
             }
@@ -419,10 +481,10 @@ impl Element for Scrollbar {
                 }
                 {
                     let mut s = state.borrow_mut();
-                    s.dragging = true;
+                    s.grab = Some(grab);
                     s.hover = Some(e.position.y);
                 }
-                seek(e.position.y);
+                seek(&grab, e.position.y);
                 cx.stop_propagation();
                 cx.notify(view);
             });
@@ -439,17 +501,19 @@ impl Element for Scrollbar {
                     return;
                 }
                 let mut s = state.borrow_mut();
-                let before = (s.hover, s.dragging);
-                if s.dragging && e.pressed_button == Some(MouseButton::Left) {
+                let before = (s.hover, s.grab);
+                if let Some(held) = s.grab
+                    && e.pressed_button == Some(MouseButton::Left)
+                {
                     s.hover = Some(e.position.y);
                     drop(s);
-                    seek(e.position.y);
+                    seek(&held, e.position.y);
                     cx.notify(view);
                     return;
                 }
-                s.dragging = false;
+                s.grab = None;
                 s.hover = hitbox.is_hovered(window).then_some(e.position.y);
-                if (s.hover, s.dragging) != before {
+                if (s.hover, s.grab) != before {
                     cx.notify(view);
                 }
             });
@@ -461,11 +525,21 @@ impl Element for Scrollbar {
                     return;
                 }
                 let mut s = state.borrow_mut();
-                if s.dragging {
-                    s.dragging = false;
+                if s.grab.take().is_some() {
                     if !hitbox.is_hovered(window) {
                         s.hover = None;
                     }
+                    cx.notify(view);
+                }
+            });
+        }
+        {
+            // The pointer left the window: nothing is under it any more.
+            let (state, view) = (Rc::clone(&self.state), self.view);
+            window.on_mouse_event(move |_: &MouseExitEvent, _, _, cx| {
+                let mut s = state.borrow_mut();
+                if s.hover.is_some() && s.grab.is_none() {
+                    s.hover = None;
                     cx.notify(view);
                 }
             });
