@@ -304,8 +304,9 @@ pub(super) fn round_trip_drift(schema: &Schema) -> Vec<String> {
 /// adapter's tables: the sets of formats, release statuses, seasons and
 /// title languages must be equal (a new value would otherwise read as
 /// unknown), every sort value sent must exist, and the account's title
-/// language must still be that enum: it is decoded leniently, so a change
-/// of its type would otherwise read as unknown without a word.
+/// language must still be that enum, and the account's profile picture
+/// sizes strings: both are decoded leniently, so a change of their type
+/// would otherwise read as unknown without a word.
 pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
     use super::{
         TITLE_LANGUAGES,
@@ -329,6 +330,18 @@ pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
     let language = schema.field_type("UserOptions", "titleLanguage");
     if language != Some("UserTitleLanguage") {
         out.push(format!("UserOptions.titleLanguage is now {language:?}"));
+    }
+    // The profile picture is decoded leniently too: a size that stopped
+    // being a string would read as no picture.
+    let avatar = schema.field_type("User", "avatar");
+    if avatar != Some("UserAvatar") {
+        out.push(format!("User.avatar is now {avatar:?}"));
+    }
+    for size in ["large", "medium"] {
+        let ty = schema.field_type("UserAvatar", size);
+        if ty != Some("String") {
+            out.push(format!("UserAvatar.{size} is now {ty:?}"));
+        }
     }
     let sorts = [
         ("MediaSort", MEDIA_SORTS_USED.concat()),
@@ -943,6 +956,13 @@ mod tests {
                 { "name": "Query", "kind": "OBJECT", "enumValues": null, "fields": [] },
                 { "name": "UserOptions", "kind": "OBJECT", "enumValues": null,
                   "fields": [field("titleLanguage", language, json!([]))] },
+                { "name": "User", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("avatar", named("OBJECT", "UserAvatar"), json!([]))] },
+                { "name": "UserAvatar", "kind": "OBJECT", "enumValues": null,
+                  "fields": [
+                      field("large", named("SCALAR", "String"), json!([])),
+                      field("medium", named("SCALAR", "String"), json!([])),
+                  ] },
                 enum_type("MediaFormat", values(firsts(&FORMATS))),
                 enum_type("MediaStatus", values(firsts(&RELEASE_STATUSES))),
                 enum_type("MediaSeason", values(firsts(&SEASONS))),
@@ -995,6 +1015,22 @@ mod tests {
         assert_eq!(
             catalogue_enum_drift(&no_field),
             vec!["UserOptions.titleLanguage is now None"]
+        );
+        // The profile picture: its type and the type of each size read.
+        let mut no_avatar = enums_schema("");
+        no_avatar.types.remove("User");
+        assert_eq!(
+            catalogue_enum_drift(&no_avatar),
+            vec!["User.avatar is now None"]
+        );
+        let mut no_sizes = enums_schema("");
+        no_sizes.types.remove("UserAvatar");
+        assert_eq!(
+            catalogue_enum_drift(&no_sizes),
+            vec![
+                "UserAvatar.large is now None",
+                "UserAvatar.medium is now None"
+            ]
         );
     }
 

@@ -9,16 +9,18 @@
 //! work with neither, or an image that does not load, gets generated art:
 //! a gradient picked from its title, with the title on it.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Pixels, Rgba, SharedString, Stateful, Styled,
-    StyledImage as _, div, img, linear_color_stop, linear_gradient, px, relative, rgb,
+    AnyElement, App, Context, Corners, Div, ElementId, Entity, FontWeight, ImageSource,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, RenderImage, Rgba,
+    SharedString, Stateful, Styled, StyledImage as _, div, img, linear_color_stop, linear_gradient,
+    px, relative, rgb,
 };
 
 use tracker::{ImageUrl, ListStatus};
 
+use super::art_frame::round;
 use crate::{
     images::{
         ImageCache, ImageInput, ImageState,
@@ -149,12 +151,15 @@ pub fn palette_for(title: &str) -> (Rgba, Rgba) {
 
 /// Generated art for `title`, filling its parent, its corners rounded by
 /// `radius`.
-pub fn generated(title: &str, with_title: bool, radius: Pixels, cx: &App) -> AnyElement {
+pub fn generated(
+    title: &str,
+    with_title: bool,
+    radius: impl Into<Corners<Pixels>>,
+    cx: &App,
+) -> AnyElement {
     let theme = Theme::get(cx);
     let (top, bottom) = palette_for(title);
-    div()
-        .size_full()
-        .rounded(radius)
+    round(div().size_full(), radius.into())
         .flex()
         .flex_col()
         .justify_end()
@@ -184,7 +189,7 @@ pub fn cover<V: 'static>(
     file: Option<&Path>,
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     art(
@@ -202,7 +207,7 @@ pub fn item_cover<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     first_of(
@@ -232,7 +237,7 @@ pub struct Banner {
 pub fn item_banner<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     item_banner_art(item, images, radius, cx).art
@@ -242,7 +247,7 @@ pub fn item_banner<V: 'static>(
 pub fn item_banner_art<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
     banner(
@@ -259,7 +264,7 @@ pub fn item_banner_art<V: 'static>(
 pub fn item_banner_wash<V: 'static>(
     item: &Item,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     banner_with(
@@ -284,7 +289,7 @@ pub fn banner<V: 'static>(
     wide: Option<&ImageUrl>,
     covers: &[Art<'_>],
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
     banner_with(title, wide, covers, true, images, radius, cx)
@@ -298,7 +303,7 @@ pub fn banner_wash<V: 'static>(
     wide: Option<&ImageUrl>,
     covers: &[Art<'_>],
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
     banner_with(title, wide, covers, false, images, radius, cx)
@@ -310,9 +315,10 @@ fn banner_with<V: 'static>(
     covers: &[Art<'_>],
     with_tile: bool,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
+    let radius = radius.into();
     let mut sources: Vec<(Art<'_>, Kind)> = Vec::with_capacity(covers.len() + 1);
     sources.extend(wide.map(|url| (Art::Remote(url), Kind::Banner)));
     sources.extend(covers.iter().map(|art| (*art, Kind::Backdrop)));
@@ -342,7 +348,7 @@ fn backdrop<V: 'static>(
     wash: AnyElement,
     tile: Option<Art<'_>>,
     images: &Entity<ImageCache>,
-    radius: Pixels,
+    radius: Corners<Pixels>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let tile = match tile.and_then(|source| state_of(source, Kind::Cover, images, cx)) {
@@ -357,7 +363,7 @@ fn backdrop<V: 'static>(
         .size_full()
         .overflow_hidden()
         .child(div().absolute().inset_0().child(wash))
-        .child(div().absolute().inset_0().rounded(radius).bg(shade))
+        .child(round(div().absolute().inset_0(), radius).bg(shade))
         .when_some(tile, |d, image| {
             d.child(
                 div()
@@ -385,7 +391,7 @@ pub fn art<V: 'static>(
     source: Art<'_>,
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     first_of(title, &[source], images, with_title, radius, cx)
@@ -403,11 +409,11 @@ pub fn first_of<V: 'static>(
     sources: &[Art<'_>],
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let sources: Vec<_> = sources.iter().map(|art| (*art, Kind::Cover)).collect();
-    pick(title, &sources, images, with_title, radius, cx).0
+    pick(title, &sources, images, with_title, radius.into(), cx).0
 }
 
 /// [`first_of`] with a kind per source. Returns the element and which
@@ -417,24 +423,17 @@ fn pick<V: 'static>(
     sources: &[(Art<'_>, Kind)],
     images: &Entity<ImageCache>,
     with_title: bool,
-    radius: Pixels,
+    radius: Corners<Pixels>,
     cx: &mut Context<V>,
 ) -> (AnyElement, Option<usize>) {
     for (i, (source, kind)) in sources.iter().enumerate() {
         match state_of(*source, *kind, images, cx) {
             Some(ImageState::Ready(image)) => {
-                let element = img(ImageSource::Render(image))
-                    .size_full()
-                    .rounded(radius)
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element();
-                return (element, Some(i));
+                return (image_fill(image, radius).into_any_element(), Some(i));
             }
             Some(ImageState::Loading) => {
                 let theme = Theme::get(cx);
-                let element = div()
-                    .size_full()
-                    .rounded(radius)
+                let element = round(div().size_full(), radius)
                     .bg(theme.colors.placeholder)
                     .into_any_element();
                 return (element, Some(i));
@@ -443,6 +442,26 @@ fn pick<V: 'static>(
         }
     }
     (generated(title, with_title, radius, cx), None)
+}
+
+/// `image` filling its parent, cover-fitted and cropped, rounded as
+/// `corners`, whatever its own shape.
+///
+/// GPUI gives an image without an aspect ratio of its own the image's,
+/// and when the layout sizes the parent's children before the parent's
+/// height is known (a flex item's content), the image's height then
+/// follows its width at that ratio: a tall cover grew past its card onto
+/// the title under it. Placed absolutely, the image takes no part in its
+/// parent's layout and fills exactly the box the parent has.
+pub(crate) fn image_fill(image: Arc<RenderImage>, corners: Corners<Pixels>) -> gpui::Img {
+    round(
+        img(ImageSource::Render(image))
+            .absolute()
+            .inset_0()
+            .size_full(),
+        corners,
+    )
+    .object_fit(ObjectFit::Cover)
 }
 
 /// A cover card as the grids and shelves draw it: the cover (2:3, rounded,
@@ -570,8 +589,9 @@ impl CoverCard {
             .flex_none()
             .w(self.width)
             .h(self.width * 1.5)
+            // No fill under the art: it always fills the box itself, and a
+            // fill with its corners would fringe them.
             .rounded(r)
-            .bg(c.placeholder)
             .group_hover(group.clone(), move |s| s.top(px(-4.0)).shadow(lift))
             .child(self.art)
             .when_some(self.rank, |d, rank| {
@@ -788,6 +808,92 @@ mod tests {
     /// inside the rounding.
     fn inside_corner(x: f32, y: f32, radius: f32) -> bool {
         x >= radius || y >= radius || (radius - x).hypot(radius - y) <= radius
+    }
+
+    /// A grid row of cover cards, as Library draws one, each card's
+    /// image of a different shape.
+    struct Shelf(Vec<Arc<gpui::RenderImage>>);
+
+    impl gpui::Render for Shelf {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{
+                InteractiveElement as _, IntoElement as _, ParentElement as _, Styled as _,
+            };
+            let r = crate::theme::Theme::get(cx).radii.md;
+            let cards: Vec<_> = self
+                .0
+                .iter()
+                .enumerate()
+                .map(|(ix, image)| {
+                    super::CoverCard::new(
+                        ("card", ix),
+                        format!("card-{ix}"),
+                        gpui::px(150.0),
+                        super::image_fill(image.clone(), r.into())
+                            .debug_selector(move || format!("card-{ix}-art"))
+                            .into_any_element(),
+                        format!("Work {ix}").into(),
+                    )
+                    .meta("Manga".into())
+                    .render(cx)
+                })
+                .collect();
+            gpui::div().flex().flex_col().child(
+                gpui::div()
+                    .h(gpui::px(260.0))
+                    .pt(gpui::px(6.0))
+                    .flex()
+                    .gap(gpui::px(18.0))
+                    .children(cards),
+            )
+        }
+    }
+
+    fn image(w: u32, h: u32) -> Arc<gpui::RenderImage> {
+        Arc::new(crate::images::decode::from_rgba(image::RgbaImage::new(
+            w, h,
+        )))
+    }
+
+    #[gpui::test]
+    fn every_cover_gets_the_same_box_whatever_the_images_shape(cx: &mut gpui::TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        for (w, h) in [(2560.0, 1440.0), (880.0, 600.0)] {
+            // Tall, wide, square and a cover's own shape.
+            let images = vec![
+                image(100, 200),
+                image(300, 200),
+                image(200, 200),
+                image(200, 300),
+            ];
+            let (_, cx) = cx.add_window_view(move |_, _| Shelf(images));
+            cx.simulate_resize(gpui::size(gpui::px(w), gpui::px(h)));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let first = cx.debug_bounds("card-0-art").expect("drawn");
+            assert_eq!(first.size, gpui::size(gpui::px(150.0), gpui::px(225.0)));
+            let title = |ix: usize, cx: &mut gpui::VisualTestContext| {
+                cx.debug_bounds(Box::leak(
+                    format!("card-{ix}-title:Work {ix}").into_boxed_str(),
+                ))
+                .expect("its title")
+            };
+            let title_y = title(0, cx).top();
+            for ix in 1..4 {
+                let art = cx
+                    .debug_bounds(Box::leak(format!("card-{ix}-art").into_boxed_str()))
+                    .expect("drawn");
+                assert_eq!(art.size, first.size, "card {ix}");
+                assert_eq!(art.top(), first.top(), "card {ix}");
+                assert_eq!(title(ix, cx).top(), title_y, "card {ix}");
+            }
+        }
     }
 
     #[test]

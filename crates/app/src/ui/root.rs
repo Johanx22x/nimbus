@@ -15,7 +15,7 @@ use super::{
     Back, Navigate, ReadChapter,
     activity::{ActivityEvent, ActivityIndicator},
     button,
-    discover::DiscoverView,
+    discover::{DiscoverView, OpenDiscover},
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
     home::{HomeView, OpenTrending},
@@ -99,6 +99,20 @@ impl AppRoot {
         .detach();
     }
 
+    /// Shows Discover narrowed as a work page's season, genre or tag asks;
+    /// back returns to the page.
+    fn follow_discover_links<V: gpui::EventEmitter<OpenDiscover>>(
+        screen: &Entity<V>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(screen, |this, _, open: &OpenDiscover, cx| {
+            this.discover
+                .update(cx, |d, cx| d.show_filtered(open.tab, &open.link, cx));
+            this.navigate(Route::Discover, cx);
+        })
+        .detach();
+    }
+
     /// Builds the screens and focuses the root, so shortcuts work at once.
     #[allow(clippy::too_many_lines)] // One screen after another, then the wiring.
     pub fn new(
@@ -130,6 +144,7 @@ impl AppRoot {
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
         Self::follow_navigation(&remote_work, cx);
+        Self::follow_discover_links(&remote_work, cx);
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
         let activity = cx.new(|cx| ActivityIndicator::new(services.clone(), images.clone(), cx));
         Self::follow_navigation(&activity, cx);
@@ -158,7 +173,9 @@ impl AppRoot {
         .detach();
         let reading = cx.new(|cx| Reading::new(services.clone(), images.clone(), cx));
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
-        let login = cx.new(|cx| LoginView::new(account.clone(), services.clone(), cx));
+        let login = cx.new(|cx| {
+            LoginView::new(account.clone(), services.clone(), cx).with_images(images.clone(), cx)
+        });
         let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
         let settings =
             cx.new(|cx| SettingsView::new(services.clone(), login.clone(), folders.clone(), cx));
@@ -199,6 +216,7 @@ impl AppRoot {
         )
         .detach();
         Self::follow_navigation(&work, cx);
+        Self::follow_discover_links(&work, cx);
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
         Self::wire_reading(&reading, &work, cx);
@@ -964,6 +982,7 @@ mod tests {
     fn signed_in() -> SessionState {
         SessionState::SignedIn {
             name: "example-reader".into(),
+            avatar: None,
         }
     }
 
@@ -2086,6 +2105,7 @@ mod tests {
             title: "Kingdom of Old".into(),
             year: None,
             titles: tracker::Title::default(),
+            cover: None,
         }];
         palette.update(cx, |p, cx| p.apply_hits(old, stale, cx));
         assert!(
@@ -2189,6 +2209,156 @@ mod tests {
             cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
         cx.run_until_parked();
         assert_eq!(fake.count("browse"), 0, "Home is covered");
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)] // One link after another, on both pages.
+    fn a_works_season_genres_and_tags_open_discover_narrowed_by_them(cx: &mut TestAppContext) {
+        use crate::{
+            nav::MediaKind as Tab,
+            services::{catalog::tests as catalogs, discover::Filters},
+            ui::{discover::DEBOUNCE, work_details::tests as fixtures},
+        };
+        use tracker::{DiscoverSort, Season};
+        init(cx);
+        let fake = fixtures::fake();
+        fake.set_genres(&[("Drama", false), ("Slice of Life", false)]);
+        fake.set_tags(&[("Coming of Age", false), ("Kites", false)]);
+        let catalog = catalogs::catalog(&fake, Some(catalogs::session(None)));
+        // The anime is in the lists (its own page); the manga is not (the
+        // tracker's page).
+        let lists = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Anime,
+                1,
+                "Kite Season",
+                ListStatus::Current,
+                7,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            s.set_catalog(catalog);
+            s.apply(Event::Remote(Arc::new(lists)), cx);
+        });
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.simulate_resize(gpui::size(px(1600.0), px(3200.0)));
+        cx.run_until_parked();
+        let work = |kind, id| {
+            Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+                kind,
+                id: tracker::RemoteId(id),
+            }))
+        };
+        let open = |cx: &mut gpui::VisualTestContext, route: Route, link: &'static str| {
+            root.update(cx, |r, cx| r.navigate(route, cx));
+            cx.run_until_parked();
+            let at = cx
+                .debug_bounds(link)
+                .unwrap_or_else(|| panic!("{link} is drawn"));
+            cx.simulate_click(at.center(), gpui::Modifiers::none());
+            cx.executor().advance_clock(DEBOUNCE);
+            cx.run_until_parked();
+            root.read_with(cx, |r, cx| {
+                assert_eq!(r.history().current(), Route::Discover, "{link}");
+                let d = r.discover_view().read(cx);
+                (d.tab(), d.filters(), d.drawn_filters(cx))
+            })
+        };
+        let sent = || fake.browses().pop().unwrap();
+        let back = |cx: &mut gpui::VisualTestContext, to: Route| {
+            cx.simulate_keystrokes("alt-left");
+            root.read_with(cx, |r, _| assert_eq!(r.history().current(), to));
+        };
+        let anime = work(RKind::Anime, 1);
+        let only = |f: Filters| Filters {
+            sort: DiscoverSort::Popularity,
+            ..f
+        };
+
+        // The season: that season and its year, far ahead of the clock.
+        let (tab, filters, drawn) = open(cx, anime, "work-fact-season-0");
+        assert_eq!(tab, Tab::Anime);
+        assert_eq!(
+            filters,
+            only(Filters {
+                season: Some(Season::Spring),
+                year: Some(2031),
+                ..Filters::default()
+            })
+        );
+        assert_eq!(drawn, ["2031", "Spring", "", "Most popular · Spring 2031"]);
+        let q = sent();
+        assert_eq!(
+            (q.filters.season, q.filters.year, q.filters.sort),
+            (
+                Some(Season::Spring),
+                Some(2031),
+                Some(DiscoverSort::Popularity)
+            )
+        );
+        assert!(q.filters.genres.is_empty() && q.filters.tags.is_empty());
+        back(cx, anime);
+        let own_page = |cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |r, cx| r.work_view().read(cx).tracked_visible())
+        };
+        assert!(own_page(cx), "the work's own page, as it was");
+
+        // A genre, and nothing else: the season picked before is gone.
+        let (tab, filters, drawn) = open(cx, anime, "work-fact-genres-1");
+        assert_eq!(tab, Tab::Anime);
+        assert_eq!(
+            filters,
+            only(Filters {
+                genres: vec!["Slice of Life".into()],
+                ..Filters::default()
+            })
+        );
+        assert_eq!(drawn[..3], ["Any", "Any", "Slice of Life"]);
+        let q = sent();
+        assert_eq!(q.filters.genres, ["Slice of Life"]);
+        assert_eq!((q.filters.season, q.filters.year), (None, None));
+        back(cx, anime);
+
+        // A tag.
+        let (_, filters, drawn) = open(cx, anime, "work-tag-link-1");
+        assert_eq!(
+            filters,
+            only(Filters {
+                tags: vec!["Kites".into()],
+                ..Filters::default()
+            })
+        );
+        assert_eq!(drawn[2], "Kites");
+        let q = sent();
+        assert_eq!(
+            (q.filters.tags.as_slice(), q.filters.genres.len()),
+            (&["Kites".to_owned()][..], 0)
+        );
+        back(cx, anime);
+
+        // The tracker's page of a manga opens the manga tab.
+        let manga = work(RKind::Manga, 2);
+        let (tab, filters, drawn) = open(cx, manga, "work-fact-genres-0");
+        assert_eq!(tab, Tab::Manga);
+        assert_eq!(
+            filters,
+            only(Filters {
+                genres: vec!["Drama".into()],
+                ..Filters::default()
+            })
+        );
+        assert_eq!(drawn[2], "Drama");
+        let q = sent();
+        assert_eq!(
+            (q.kind, q.filters.genres.as_slice()),
+            (Some(RKind::Manga), &["Drama".to_owned()][..])
+        );
+        back(cx, manga);
+        assert!(!own_page(cx), "the tracker's page");
     }
 
     #[gpui::test]

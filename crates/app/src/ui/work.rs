@@ -250,6 +250,7 @@ impl TrackedHost for WorkView {
 }
 
 impl EventEmitter<Navigate> for WorkView {}
+impl EventEmitter<super::discover::OpenDiscover> for WorkView {}
 impl EventEmitter<OpenListDialog> for WorkView {}
 impl EventEmitter<Back> for WorkView {}
 impl EventEmitter<ReadChapter> for WorkView {}
@@ -935,18 +936,23 @@ impl WorkView {
             .debug_selector(|| "work-page".into())
             .size_full()
             .overflow_y_scroll()
+            // Only up and down: a sideways swipe over a row of cards
+            // scrolls the row, never the page.
+            .restrict_scroll_to_axis()
             .track_scroll(self.scroll.handle())
             .flex()
             .flex_col()
-            .pt(theme.layout.page_top)
+            // No top padding: the banner starts at the top of the screen.
             .pb(theme.layout.page_bottom);
         let Some(item) = self.item.clone() else {
             // Nothing to show, but the frame and the way back are there.
             let back = self.back_button(cx);
             let page = page
-                .child(page_row(
+                .child(work_header::banner_band(
+                    div().into_any_element(),
+                    back,
                     cb,
-                    work_header::banner_band(div().into_any_element(), back, cx),
+                    cx,
                 ))
                 .child(page_row(
                     cb,
@@ -964,7 +970,7 @@ impl WorkView {
         };
         // The page draws its own cover beside the banner: the wash alone.
         let banner_art =
-            cover::item_banner_wash(&item, &self.images, work_header::banner_radius(&theme), cx);
+            cover::item_banner_wash(&item, &self.images, work_header::banner_corners(), cx);
         let cover_art = cover::item_cover(&item, &self.images, true, theme.radii.md, cx);
 
         let tabbed = self.tabbed();
@@ -999,7 +1005,7 @@ impl WorkView {
             });
         let info = self.info(&item, header, synopsis, cx);
         let page = page
-            .child(page_row(cb, work_header::banner_band(banner_art, back, cx)))
+            .child(work_header::banner_band(banner_art, back, cb, cx))
             .child(page_row(cb, work_header::top(header, cover_art, info, cx)));
         let [heading, list] = self.chapters_section(&item, list_width, &rows, view_h, cx);
         let page = match item.remote.filter(|_| tabbed) {
@@ -1541,19 +1547,31 @@ mod tests {
     #[gpui::test]
     fn on_a_wide_window_the_page_is_centred_in_the_content_box(cx: &mut TestAppContext) {
         let (_, left, right, cx) = framed(cx, 2560.0, 1440.0, 24);
+        // The banner runs edge to edge of the screen, from its top.
         let banner = bounds(cx, "work-banner");
-        // The box: 1500 wide, the same margin each side of it.
         assert!(
-            (banner.size.width - px(1500.0)).abs() < px(1.0),
-            "{banner:?}"
+            (banner.left() - left).abs() <= px(1.0) && (banner.right() - right).abs() <= px(1.0),
+            "{banner:?} {left:?}..{right:?}"
         );
-        let margins = (banner.left() - left, right - banner.right());
+        assert_eq!(banner.top(), bounds(cx, "work-page").top());
+        assert_eq!(
+            bounds(cx, "work-banner-scrim"),
+            bounds(cx, "work-banner-art")
+        );
+        // The box: 1500 wide, the same margin each side of it.
+        let page = bounds(cx, "work-top");
+        assert!((page.size.width - px(1500.0)).abs() < px(1.0), "{page:?}");
+        let margins = (page.left() - left, right - page.right());
         assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
-        for selector in ["work-top", "work-groups", "work-info", "work-list"] {
+        // The way back sits over the banner, at the box's left edge.
+        let back = bounds(cx, "work-back");
+        assert!((back.left() - page.left()).abs() <= px(0.5), "{back:?}");
+        assert!(banner.contains(&back.origin), "{back:?}");
+        for selector in ["work-groups", "work-info", "work-list"] {
             let b = bounds(cx, selector);
             assert!(
-                b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
-                "{selector}: {b:?} outside {banner:?}"
+                b.left() >= page.left() - px(0.5) && b.right() <= page.right() + px(0.5),
+                "{selector}: {b:?} outside {page:?}"
             );
         }
         // The list keeps the prototype's width instead of filling the box.
@@ -1573,9 +1591,11 @@ mod tests {
         let (_, left, right, cx) = framed(cx, 880.0, 600.0, 24);
         let banner = bounds(cx, "work-banner");
         assert!(
-            banner.left() >= left && banner.right() <= right,
+            (banner.left() - left).abs() <= px(1.0) && (banner.right() - right).abs() <= px(1.0),
             "{banner:?}"
         );
+        let page = bounds(cx, "work-top");
+        assert!(page.left() >= left && page.right() <= right, "{page:?}");
         for selector in [
             "work-top",
             "work-cover",
@@ -1588,8 +1608,8 @@ mod tests {
         ] {
             let b = bounds(cx, selector);
             assert!(
-                b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
-                "{selector}: {b:?} outside {banner:?}"
+                b.left() >= page.left() - px(0.5) && b.right() <= page.right() + px(0.5),
+                "{selector}: {b:?} outside {page:?}"
             );
         }
         // The cover shrinks, and the details stay beside it.
@@ -1605,9 +1625,11 @@ mod tests {
         let (_, left, right, cx) = framed_beside(cx, 880.0, 600.0, 24, dock);
         let banner = bounds(cx, "work-banner");
         assert!(
-            banner.left() >= left && banner.right() <= right,
+            (banner.left() - left).abs() <= px(1.0) && (banner.right() - right).abs() <= px(1.0),
             "{banner:?}"
         );
+        let page = bounds(cx, "work-top");
+        assert!(page.left() >= left && page.right() <= right, "{page:?}");
         for selector in [
             "work-top",
             "work-info",
@@ -1617,8 +1639,8 @@ mod tests {
         ] {
             let b = bounds(cx, selector);
             assert!(
-                b.left() >= banner.left() - px(0.5) && b.right() <= banner.right() + px(0.5),
-                "{selector}: {b:?} outside {banner:?}"
+                b.left() >= page.left() - px(0.5) && b.right() <= page.right() + px(0.5),
+                "{selector}: {b:?} outside {page:?}"
             );
         }
     }

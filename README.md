@@ -8,8 +8,34 @@ SPDX-License-Identifier: GPL-3.0-or-later
 A native desktop app to watch anime and read manga from your own library,
 with BitTorrent support and progress synced to your tracker account.
 
-> **Status: pre-alpha.** Nothing works yet. The repository holds the project
-> skeleton and its process; features land milestone by milestone.
+> **Status: pre-alpha.** Milestone M1 (manga from local files, and the
+> tracker) is built and in its phase audit. Anime is not there yet.
+> Features land milestone by milestone; expect breaking changes.
+
+## What works today (M1)
+
+- **Manga library** from folders you choose: CBZ and EPUB files, and
+  folders of images.
+- **Reader** in three presentations: full screen, docked beside the app,
+  and a mini card while you browse. Single page, two-page spread and
+  long-strip modes; right to left by default, unless the book says
+  otherwise.
+- **Tracker account**: log in through the browser, see your lists, and
+  sync reading progress. Progress on the tracker is never lowered.
+  The first supported tracker is listed in
+  [docs/third-party.md](docs/third-party.md).
+- **Screens**: Home, the Library, a page for each work, the airing
+  Schedule, Discover, Settings, and a first-run setup.
+- **Ctrl+K palette** to search your library and the tracker, and to jump
+  to a screen.
+- **English and Spanish.**
+
+## Planned
+
+- Anime streaming and the player, in later milestones (M3 and M4).
+- User-added feeds and manga volumes from torrents (M2).
+
+The full roadmap is in [docs/process.md](docs/process.md#roadmap).
 
 ## Goals
 

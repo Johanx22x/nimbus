@@ -451,6 +451,7 @@ fn the_account_panel_names_the_accounts_title_language(cx: &mut TestAppContext) 
             Event::Status(SyncStatus {
                 session: SessionState::SignedIn {
                     name: "example-reader".into(),
+                    avatar: None,
                 },
                 ..SyncStatus::default()
             }),

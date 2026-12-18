@@ -133,6 +133,32 @@ pub const VOCABULARY_RETRY_MAX: Duration = Duration::from_secs(300);
 /// The earliest year offered.
 const FIRST_YEAR: u16 = 1940;
 
+/// The order a list opened from a work page is sorted by: the works best
+/// known for that season, genre or tag first, rather than what happens
+/// to be active this week.
+pub const LINKED_SORT: DiscoverSort = DiscoverSort::Popularity;
+
+/// One filter a work page links to, from its facts or tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscoverLink {
+    /// The season and year the work aired in (anime).
+    Season(SeasonYear),
+    /// A genre, by the name the tracker sends.
+    Genre(String),
+    /// A tag, by the name the tracker sends.
+    Tag(String),
+}
+
+/// Asks the root to show Discover on the `tab` tab narrowed by `link`
+/// alone: what a season, genre or tag of a work page opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenDiscover {
+    /// The work's medium.
+    pub tab: MediaKind,
+    /// The filter.
+    pub link: DiscoverLink,
+}
+
 /// A list of names from the tracker, read once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Vocab<T> {
@@ -915,6 +941,36 @@ impl DiscoverView {
         self.changed(&picked, &key, cx);
     }
 
+    /// Shows the `tab` tab narrowed by `link` and nothing else, sorted by
+    /// [`LINKED_SORT`]: no search on any tab, and the other tab's filters
+    /// kept. What a season, genre or tag of a work page opens.
+    pub fn show_filtered(&mut self, tab: MediaKind, link: &DiscoverLink, cx: &mut Context<Self>) {
+        let (picked, key) = (self.filters(), self.key());
+        self.controls.search.update(cx, TextField::clear);
+        self.search_debounce = None;
+        for t in MediaKind::ALL {
+            self.filters.entry(t).or_default().set_search("");
+        }
+        let mut f = Filters {
+            sort: LINKED_SORT,
+            ..Filters::default()
+        };
+        match link {
+            DiscoverLink::Season(s) => {
+                f.season = (tab == MediaKind::Anime).then_some(s.season);
+                f.year = Some(s.year);
+            }
+            DiscoverLink::Genre(name) => f.toggle_genre(name),
+            DiscoverLink::Tag(name) => f.toggle_tag(name),
+        }
+        self.filters.insert(tab, f);
+        if self.tab == tab {
+            self.changed(&picked, &key, cx);
+        } else {
+            self.set_tab(tab, cx);
+        }
+    }
+
     /// Sorts A to Z by the title the cards show first ([`title_order`]):
     /// the account's language, or the default one.
     fn follow_title_language(&mut self, cx: &mut Context<Self>) {
@@ -950,14 +1006,34 @@ impl DiscoverView {
         self.set_search(&text, cx);
     }
 
+    /// Picks the year; "Any" also drops the season, which the tracker
+    /// only takes with a year.
     fn pick_year(&mut self, ix: usize, cx: &mut Context<Self>) {
         let year = ix.checked_sub(1).and_then(|i| self.years.get(i).copied());
-        self.update_filters(|f| f.year = year, cx);
+        self.update_filters(
+            |f| {
+                f.year = year;
+                if year.is_none() {
+                    f.season = None;
+                }
+            },
+            cx,
+        );
     }
 
+    /// Picks the season; with no year picked, the year it is sent with
+    /// ([`discover::sent_year`]) is filled in, so the Year control shows
+    /// it and it can be changed.
     fn pick_season(&mut self, ix: usize, cx: &mut Context<Self>) {
         let season = ix.checked_sub(1).and_then(|i| SEASON_NAMES.get(i).copied());
-        self.update_filters(|f| f.season = season, cx);
+        let (tab, seasons) = (self.tab, self.lists.seasons());
+        self.update_filters(
+            |f| {
+                f.season = season;
+                f.year = discover::sent_year(tab, f, seasons);
+            },
+            cx,
+        );
     }
 
     fn pick_format(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -993,19 +1069,23 @@ impl DiscoverView {
         let f = self.filters();
         let tab = self.tab;
         let any = cx.t("discover-any");
+        let sent = discover::sent_year(tab, &f, self.lists.seasons());
+        // A year picked outside the usual range (a work page's season far
+        // ahead or long ago) is offered too, so the control shows it.
         let newest = self
             .lists
             .seasons()
             .map_or(2026, |s| s.current.year)
-            .saturating_add(1);
-        self.years = (FIRST_YEAR..=newest).rev().collect();
+            .saturating_add(1)
+            .max(sent.unwrap_or(0));
+        let first = FIRST_YEAR.min(sent.unwrap_or(FIRST_YEAR));
+        self.years = (first..=newest).rev().collect();
         let with_any = |mut labels: Vec<SharedString>| {
             labels.insert(0, any.clone());
             labels
         };
         let year_labels = with_any(self.years.iter().map(|y| y.to_string().into()).collect());
-        let year_ix = f
-            .year
+        let year_ix = sent
             .and_then(|y| self.years.iter().position(|o| *o == y))
             .map_or(0, |i| i + 1);
         let season_labels = with_any(SEASON_NAMES.iter().map(|s| cx.t(season_name(*s))).collect());
@@ -1308,6 +1388,26 @@ impl DiscoverView {
         }
     }
 
+    /// What the Year, Season and genres-and-tags controls draw, and the
+    /// caption, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn drawn_filters(&self, cx: &App) -> [String; 4] {
+        let pick = |s: &Entity<Select>| {
+            let s = s.read(cx);
+            s.selected()
+                .and_then(|ix| s.options().get(ix))
+                .map_or_else(String::new, ToString::to_string)
+        };
+        let c = &self.controls;
+        let names = c.names.read(cx).label().map(|l| l.to_string());
+        [
+            pick(&c.year),
+            pick(&c.season),
+            names.unwrap_or_default(),
+            self.caption(cx).to_string(),
+        ]
+    }
+
     /// The caption: what the list is, by its order and its filters.
     fn caption(&self, cx: &App) -> SharedString {
         // What is sent, not what was picked: a name not vouched for yet
@@ -1359,15 +1459,11 @@ impl DiscoverView {
             parts.push(names.join(", ").into());
         }
         let anime = self.tab == MediaKind::Anime;
-        let season = f.season.filter(|_| anime);
-        match (season, self.lists.seasons()) {
-            (Some(s), Some(now)) => {
-                let year = f.year.or_else(|| discover::season_year(s, now));
-                if let Some(year) = year {
-                    parts.push(season_label(SeasonYear { season: s, year }, cx));
-                }
-            }
-            _ => parts.extend(f.year.map(|y| SharedString::from(y.to_string()))),
+        let year = discover::sent_year(self.tab, &f, self.lists.seasons());
+        match (f.season.filter(|_| anime), year) {
+            (Some(season), Some(year)) => parts.push(season_label(SeasonYear { season, year }, cx)),
+            (None, Some(year)) => parts.push(year.to_string().into()),
+            (_, None) => {}
         }
         parts.extend(f.format.map(|x| cx.t(format_label(x))));
         parts.extend(f.status.map(|s| cx.t(status_label(s, self.tab))));
@@ -2025,7 +2121,7 @@ mod tests {
         },
     };
 
-    // 2026-12-18T12:00:00Z: Winter 2027 by the tracker's calendar.
+    // 2026-12-18T12:00:00Z: Fall 2026, by calendar quarter.
     const DEC_2026: u64 = 1_797_595_200;
 
     struct Fixture {
@@ -2324,14 +2420,15 @@ mod tests {
         assert_eq!(last.filters.sort, Some(DiscoverSort::Popularity));
         assert_eq!(
             (last.filters.season, last.filters.year),
-            (Some(Season::Spring), Some(2027)),
-            "a season without a year is the next of that name"
+            (Some(Season::Spring), Some(2026)),
+            "a season without a year is the last of that name that started"
         );
         view.read_with(cx, |v, cx| {
             assert_eq!(
                 v.caption(cx),
-                "Most popular · Spring 2027 · Not yet released"
+                "Most popular · Spring 2026 · Not yet released"
             );
+            assert_eq!(drawn(&v.controls.year, cx), "2026");
         });
 
         // Each tab keeps its own filters.
@@ -2429,12 +2526,12 @@ mod tests {
         click(cx, "discover-sort-option-2");
         settle(cx);
         let last = f.fake.browses().pop().unwrap();
-        assert_eq!(last.filters.year, Some(2027));
+        assert_eq!(last.filters.year, Some(2026));
         assert_eq!(last.filters.format, Some(MediaFormat::Movie));
         assert_eq!(last.filters.status, Some(tracker::ReleaseStatus::Releasing));
         assert_eq!(last.filters.sort, Some(DiscoverSort::Score));
         view.read_with(cx, |v, cx| {
-            assert_eq!(v.caption(cx), "Top rated · 2027 · Movie · Airing");
+            assert_eq!(v.caption(cx), "Top rated · 2026 · Movie · Airing");
         });
         assert!(cx.debug_bounds("discover-empty").is_some(), "no movie airs");
         assert!(
@@ -2444,6 +2541,107 @@ mod tests {
         click(cx, "discover-clear-filters");
         view.read_with(cx, |v, _| assert_eq!(v.filters(), Filters::default()));
         assert_eq!(ids(&view, cx), [1, 2], "from memory");
+    }
+
+    /// What a select draws: its chosen option, or "Any".
+    fn drawn(select: &Entity<Select>, cx: &App) -> String {
+        let s = select.read(cx);
+        s.selected()
+            .and_then(|ix| s.options().get(ix))
+            .map_or_else(String::new, ToString::to_string)
+    }
+
+    #[gpui::test]
+    fn a_season_shows_the_year_it_is_sent_with(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        let (view, cx) = windowed(&f, cx);
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let b = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector}"));
+            cx.simulate_click(b.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let pick = |cx: &mut VisualTestContext, select: &'static str, ix: usize| {
+            click(cx, select);
+            // Selectors are static; a test may leak a few.
+            click(cx, format!("{select}-option-{ix}").leak());
+            settle_in(cx);
+        };
+        // The Year control, the caption and the query agree.
+        let check = |cx: &mut VisualTestContext, year: &str, caption: &str| {
+            let sent = f.fake.browses().pop().unwrap().filters;
+            view.read_with(cx, |v, cx| {
+                assert_eq!(drawn(&v.controls.year, cx), year, "{caption}");
+                assert_eq!(v.caption(cx), caption);
+                let shown = year.parse::<u16>().ok();
+                assert_eq!(sent.year, shown, "{caption}");
+                assert_eq!(v.filters().year, shown, "{caption}: filled in");
+            });
+        };
+        view.read_with(cx, |v, cx| assert_eq!(drawn(&v.controls.year, cx), "Any"));
+        // 2026-12-18, Year "Any": each season is its last start.
+        for (ix, year, caption) in [
+            (4, "2026", "Trending now · Fall 2026"),
+            (3, "2026", "Trending now · Summer 2026"),
+            (2, "2026", "Trending now · Spring 2026"),
+            (1, "2026", "Trending now · Winter 2026"),
+        ] {
+            // From no year each time: "Any" also drops the season.
+            pick(cx, "discover-year", 0);
+            view.read_with(cx, |v, _| assert_eq!(v.filters().season, None));
+            pick(cx, "discover-season", ix);
+            check(cx, year, caption);
+        }
+        // Changing the year keeps the season: options run 2027, 2026,
+        // 2025...
+        pick(cx, "discover-year", 3);
+        check(cx, "2025", "Trending now · Winter 2025");
+        // Another season keeps the year picked.
+        pick(cx, "discover-season", 4);
+        check(cx, "2025", "Trending now · Fall 2025");
+        // No season keeps the year alone.
+        pick(cx, "discover-season", 0);
+        check(cx, "2025", "Trending now · 2025");
+        // A season, then "Any" year: both go.
+        pick(cx, "discover-season", 4);
+        pick(cx, "discover-year", 0);
+        view.read_with(cx, |v, cx| {
+            assert_eq!((v.filters().year, v.filters().season), (None, None));
+            assert_eq!(drawn(&v.controls.season, cx), "Any");
+            assert_eq!(v.caption(cx), "Trending now · from the tracker");
+        });
+        // Manga keeps its own filters and has no season.
+        pick(cx, "discover-season", 4);
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
+        settle_in(cx);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.filters(), Filters::default());
+            assert_eq!(drawn(&v.controls.year, cx), "Any");
+        });
+        assert!(cx.debug_bounds("discover-season").is_none());
+        pick(cx, "discover-year", 2);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.filters().year, Some(2026));
+            assert_eq!(v.caption(cx), "Trending now · 2026");
+        });
+        // Back on anime, from memory: the season and its year as left.
+        let reads = f.fake.count("browse");
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Anime, cx));
+        settle_in(cx);
+        assert_eq!(f.fake.count("browse"), reads, "nothing read again");
+        view.read_with(cx, |v, cx| {
+            assert_eq!(drawn(&v.controls.year, cx), "2026");
+            assert_eq!(v.caption(cx), "Trending now · Fall 2026");
+            assert_eq!(
+                (v.filters().season, v.filters().year),
+                (Some(Season::Fall), Some(2026))
+            );
+        });
     }
 
     #[gpui::test]
@@ -3093,20 +3291,24 @@ mod tests {
     fn the_seasonal_list_moves_on_when_the_season_ends(cx: &mut TestAppContext) {
         let f = fixture(None, cx);
         anime(&f, 1..=1);
-        // 2027-02-28T23:59:00Z, a minute before Spring 2027.
-        let now = Rc::new(Cell::new(1_803_859_140));
+        // 2027-03-31T23:59:00Z, a minute before Spring 2027.
+        let now = Rc::new(Cell::new(1_806_537_540));
         let clock = now.clone();
         let view = cx.new(|cx| build_at(&f, clock, cx));
         view.update(cx, |v, cx| {
-            v.update_filters(|f| f.season = Some(Season::Winter), cx);
+            v.update_filters(|f| f.season = Some(Season::Spring), cx);
         });
         show(&view, cx);
         let year = |f: &Fixture| f.fake.browses().pop().unwrap().filters.year;
-        assert_eq!(year(&f), Some(2027));
-        now.set(1_803_859_200);
+        assert_eq!(year(&f), Some(2026));
+        now.set(1_806_537_600);
         cx.executor().advance_clock(Duration::from_secs(60));
         cx.run_until_parked();
-        assert_eq!(year(&f), Some(2028), "the next winter, once Spring began");
+        assert_eq!(year(&f), Some(2027), "this spring, once it began");
+        view.read_with(cx, |v, cx| {
+            assert_eq!(drawn(&v.controls.year, cx), "2027");
+            assert_eq!(v.caption(cx), "Trending now · Spring 2027");
+        });
     }
 
     /// Draws Discover from the view cache, as the app's root does.
@@ -3533,6 +3735,60 @@ mod tests {
         assert_eq!(ids(&view, cx), [1, 2, 3, 4]);
         view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
         view.read_with(cx, |v, _| assert_eq!(v.filters(), Filters::default()));
+    }
+
+    #[gpui::test]
+    fn a_link_from_a_work_page_narrows_its_tab_by_that_alone(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        let (view, cx) = windowed(&f, cx);
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.set_search("kite", cx);
+            v.update_filters(|f| f.status = Some(ReleaseStatus::Finished), cx);
+            v.set_tab(MediaKind::Manga, cx);
+            v.update_filters(|f| f.year = Some(2001), cx);
+        });
+        let link = DiscoverLink::Season(SeasonYear {
+            season: Season::Fall,
+            year: 1998,
+        });
+        view.update(cx, |v, cx| v.show_filtered(MediaKind::Anime, &link, cx));
+        settle_in(cx);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.tab(), MediaKind::Anime);
+            assert_eq!(
+                v.filters(),
+                Filters {
+                    sort: LINKED_SORT,
+                    season: Some(Season::Fall),
+                    year: Some(1998),
+                    ..Filters::default()
+                },
+                "the search and the status are gone"
+            );
+            assert_eq!(v.controls.search.read(cx).text(), "");
+            assert_eq!(
+                v.drawn_filters(cx),
+                ["1998", "Fall", "", "Most popular · Fall 1998"].map(String::from)
+            );
+        });
+        let sent = f.fake.browses().pop().unwrap().filters;
+        assert_eq!(
+            (sent.season, sent.year, sent.search, sent.status),
+            (Some(Season::Fall), Some(1998), None, None)
+        );
+        // The other tab keeps its filters, without the search.
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!((v.filters().year, v.filters().search), (Some(2001), None));
+        });
+        // A season link opened on the manga tab keeps only its year.
+        view.update(cx, |v, cx| v.show_filtered(MediaKind::Manga, &link, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!((v.filters().season, v.filters().year), (None, Some(1998)));
+        });
     }
 
     #[gpui::test]
