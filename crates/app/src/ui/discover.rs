@@ -258,16 +258,15 @@ pub struct DiscoverView {
 
 impl EventEmitter<Navigate> for DiscoverView {}
 
-/// The title an A to Z order follows for an account whose title
-/// language is `language`: the one its cards show first. Signed out, or
-/// when the account does not say, the romanised title, which every work
-/// has, so the order never runs into works without the title it sorts by.
+/// The title an A to Z order follows when the cards are titled in
+/// `language`: the one they show first, so the list reads in order. That
+/// holds signed out too, where the cards follow the default language.
 #[must_use]
-pub fn title_order(language: Option<TitleLanguage>) -> TitleOrder {
+pub fn title_order(language: TitleLanguage) -> TitleOrder {
     match language {
-        Some(TitleLanguage::English) => TitleOrder::English,
-        Some(TitleLanguage::Native) => TitleOrder::Native,
-        Some(TitleLanguage::Romaji) | None => TitleOrder::Romaji,
+        TitleLanguage::English => TitleOrder::English,
+        TitleLanguage::Native => TitleOrder::Native,
+        TitleLanguage::Romaji => TitleOrder::Romaji,
     }
 }
 
@@ -914,10 +913,10 @@ impl DiscoverView {
         self.changed(&picked, &key, cx);
     }
 
-    /// Sorts A to Z by the account's title language
-    /// ([`title_order`]).
+    /// Sorts A to Z by the title the cards show first ([`title_order`]):
+    /// the account's language, or the default one.
     fn follow_title_language(&mut self, cx: &mut Context<Self>) {
-        let language = self.services.read(cx).account_title_language();
+        let language = self.services.read(cx).title_language();
         self.set_title_order(title_order(language), cx);
     }
 

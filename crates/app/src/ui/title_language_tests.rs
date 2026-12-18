@@ -292,22 +292,28 @@ fn discover_sorts_a_to_z_by_the_accounts_title_language(cx: &mut TestAppContext)
     sign_in(&shared, Some(TitleLanguage::English));
     tell(&services, cx);
     assert_eq!(sent(cx), DiscoverSort::Title(TitleOrder::English));
+    sign_in(&shared, Some(TitleLanguage::Romaji));
+    tell(&services, cx);
+    assert_eq!(sent(cx), DiscoverSort::Title(TitleOrder::Romaji));
+    // Without a language of the account's, the cards show the default
+    // one first, and the order follows them.
+    let shown = DiscoverSort::Title(super::discover::title_order(TitleLanguage::default()));
     sign_in(&shared, None);
     tell(&services, cx);
+    assert_eq!(sent(cx), shown, "an account that does not say");
+    cx.executor().advance_clock(crate::ui::discover::DEBOUNCE);
+    cx.run_until_parked();
     assert_eq!(
-        sent(cx),
-        DiscoverSort::Title(TitleOrder::Romaji),
-        "an account that does not say"
+        drawn("discover-card-0-title", cx),
+        Some(ENGLISH),
+        "the default shows English first"
     );
     sign_in(&shared, Some(TitleLanguage::Native));
     tell(&services, cx);
     shared.set(None);
     tell(&services, cx);
-    assert_eq!(
-        sent(cx),
-        DiscoverSort::Title(TitleOrder::Romaji),
-        "signed out"
-    );
+    assert_eq!(sent(cx), shown, "signed out");
+    assert_eq!(shown, DiscoverSort::Title(TitleOrder::English));
 }
 
 #[gpui::test]
