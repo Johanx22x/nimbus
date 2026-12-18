@@ -234,6 +234,7 @@ schedule-view-month = Month
 schedule-today = Today
 schedule-week-range = { $from } – { $until }
 schedule-day-month = { $day } { $month }
+schedule-day-month-year = { $day } { $month } { $year }
 schedule-month-title = { $month } { $year }
 schedule-time-zone = Times are in your time zone.
 schedule-episode = Ep. { $episode }

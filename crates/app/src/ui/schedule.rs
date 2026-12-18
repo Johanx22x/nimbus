@@ -405,12 +405,17 @@ fn month_name(month: i8, short: bool, cx: &App) -> SharedString {
     Translate::t(cx, &id)
 }
 
-/// "17 Dec".
-fn day_month(date: Date, cx: &App) -> SharedString {
+/// "17 Dec", or "17 Dec 2026" `with_year`.
+fn day_month(date: Date, with_year: bool, cx: &App) -> SharedString {
     let mut args = FluentArgs::new();
     args.set("day", date.day());
     args.set("month", month_name(date.month(), true, cx).to_string());
-    cx.t_args("schedule-day-month", &args)
+    if with_year {
+        args.set("year", date.year().to_string());
+        cx.t_args("schedule-day-month-year", &args)
+    } else {
+        cx.t_args("schedule-day-month", &args)
+    }
 }
 
 /// What the period button group says: the week's dates or the month.
@@ -421,9 +426,11 @@ fn period(cursor: Cursor, cx: &App) -> SharedString {
                 .anchor
                 .checked_add(jiff::Span::new().days(6))
                 .unwrap_or(cursor.anchor);
+            // A week across New Year says which year each end is in.
+            let years = cursor.anchor.year() != last.year();
             let mut args = FluentArgs::new();
-            args.set("from", day_month(cursor.anchor, cx).to_string());
-            args.set("until", day_month(last, cx).to_string());
+            args.set("from", day_month(cursor.anchor, years, cx).to_string());
+            args.set("until", day_month(last, years, cx).to_string());
             cx.t_args("schedule-week-range", &args)
         }
         View::Month => {
@@ -695,7 +702,7 @@ impl ScheduleView {
                                 div()
                                     .text_size(theme.text.small)
                                     .text_color(c.text_muted)
-                                    .child(day_month(day.date, cx)),
+                                    .child(day_month(day.date, false, cx)),
                             ),
                     )
                     .children(cards)
@@ -1444,6 +1451,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn the_period_names_the_week_or_month_in_the_language(cx: &mut TestAppContext) {
+        init(cx);
+        let week = |d| Cursor::new(d);
+        let month = |d| Cursor {
+            view: View::Month,
+            anchor: d,
+        };
+        cx.update(|cx| {
+            assert_eq!(period(week(date(2026, 12, 17)), cx), "17 Dec – 23 Dec");
+            assert_eq!(
+                period(week(date(2026, 12, 29)), cx),
+                "29 Dec 2026 – 4 Jan 2027",
+                "across New Year"
+            );
+            assert_eq!(period(month(date(2026, 12, 17)), cx), "December 2026");
+            cx.set_global(I18n::new("es"));
+            assert_eq!(period(month(date(2026, 12, 17)), cx), "diciembre de 2026");
+            assert_eq!(
+                period(week(date(2026, 12, 29)), cx),
+                "29 dic 2026 – 4 ene 2027"
+            );
+        });
     }
 
     #[test]
