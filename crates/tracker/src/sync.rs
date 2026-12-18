@@ -8,12 +8,19 @@
 //! plan's pushes through a [`Tracker`] and reports which outbox entries
 //! are done. The rules:
 //!
-//! 1. **Local progress never goes backwards because of a remote value.**
-//!    A pull only ever raises local progress.
-//! 2. **Conflicts take the larger progress**, field by field, and **the
-//!    status with the later timestamp** (local change time against the
-//!    remote entry's `updated_at`; a tie keeps the remote status, so two
-//!    devices do not undo each other).
+//! 1. **Each field is compared with what the last sync saw** (the
+//!    [`Base`]). A field only one side changed takes that side's value;
+//!    when both changed it, [`rules`] decide: two progress increases take
+//!    the higher, a status that only follows the progress settles by
+//!    itself, and anything else **asks the user** ([`Plan::conflicts`]).
+//!    Until the user answers, nothing of that work is sent: its outbox
+//!    rows are held, not dropped, and the rest of the batch goes on.
+//! 2. **Without a base** (a work linked just now, or the state of an
+//!    account that signed out) there is no telling who changed what:
+//!    progress takes the larger value, field by field, and the status
+//!    the later timestamp (local change time against the remote entry's
+//!    `updated_at`; a tie keeps the remote status, so two devices do not
+//!    undo each other).
 //! 3. **Only the outbox pushes.** Local progress above the remote value
 //!    is not pushed without a pending change, so an edit the user made on
 //!    the tracker's site is not overwritten by stale local state.
@@ -24,6 +31,8 @@
 //!
 //! The types here are this crate's own; mapping them to the domain model
 //! is the caller's job.
+
+pub mod rules;
 
 use std::{collections::BTreeMap, time::SystemTime};
 
@@ -56,6 +65,16 @@ pub struct OutboxChange {
     pub changed_at: SystemTime,
 }
 
+/// What the last sync saw on the tracker for a work: the value both
+/// sides changed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Base {
+    /// Episodes or chapters.
+    pub count: u32,
+    /// The list status.
+    pub status: ListStatus,
+}
+
 /// What the app holds for a work linked to the tracker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalEntry {
@@ -67,6 +86,8 @@ pub struct LocalEntry {
     pub status: Option<ListStatus>,
     /// When the local status was last set.
     pub status_changed_at: Option<SystemTime>,
+    /// What the last sync saw on the tracker, if it is known.
+    pub base: Option<Base>,
 }
 
 /// Bounds for one batch.
@@ -106,6 +127,43 @@ pub struct LocalSide {
     pub progress: Progress,
     /// Local status with the time it was set, if any.
     pub status: Option<(ListStatus, SystemTime)>,
+    /// The status the pending changes set, if any.
+    pub pending_status: Option<ListStatus>,
+    /// When the latest pending change was made.
+    pub changed_at: SystemTime,
+    /// What the last sync saw on the tracker, if it is known.
+    pub base: Option<Base>,
+}
+
+/// One side of a [`Conflict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Side {
+    /// Episodes or chapters.
+    pub count: u32,
+    /// The list status.
+    pub status: ListStatus,
+    /// When this side last changed, if known.
+    pub changed_at: Option<SystemTime>,
+}
+
+/// A work both sides changed in ways only the user can settle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// The work.
+    pub key: WorkKey,
+    /// Its outbox rows: held, neither sent nor dropped, until the user
+    /// answers.
+    pub outbox_ids: Vec<u64>,
+    /// What the last sync saw.
+    pub base: Base,
+    /// This device's values.
+    pub local: Side,
+    /// The tracker's values.
+    pub remote: Side,
+    /// Whether the progress needs the user.
+    pub progress: bool,
+    /// Whether the status needs the user.
+    pub status: bool,
 }
 
 /// A change to send to the tracker.
@@ -150,12 +208,17 @@ pub struct Plan {
     pub settled: Vec<u64>,
     /// Outbox rows left for a later batch.
     pub deferred: Vec<u64>,
+    /// Works only the user can settle, by work. Their rows are in none
+    /// of the lists above.
+    pub conflicts: Vec<Conflict>,
 }
 
 /// The outbox changes of one work, merged.
 struct Pending {
     ids: Vec<u64>,
     oldest: SystemTime,
+    /// When the latest change was made.
+    latest: SystemTime,
     /// Progress of the latest change: the user's latest intent.
     progress: Progress,
     /// Status of the latest change that set one, with its time.
@@ -172,10 +235,12 @@ fn merge_outbox(outbox: &[OutboxChange]) -> BTreeMap<WorkKey, Pending> {
         let p = out.entry(c.key).or_insert_with(|| Pending {
             ids: Vec::new(),
             oldest: c.changed_at,
+            latest: c.changed_at,
             progress: c.progress,
             status: None,
         });
         p.ids.push(c.outbox_id);
+        p.latest = c.changed_at;
         // Later in the sorted order means later or equal in time.
         p.progress = c.progress;
         if let Some(s) = c.status {
@@ -195,11 +260,29 @@ fn local_status(p: Option<&Pending>, l: Option<&LocalEntry>) -> Option<(ListStat
         .or_else(|| l.and_then(|l| l.status.zip(l.status_changed_at)))
 }
 
-/// The update one work needs, given the local side and the remote entry;
-/// `None` when the remote entry already has everything (rules 1 and 2).
-fn decide(key: WorkKey, local: LocalSide, r: Option<&ListEntry>) -> Option<EntryUpdate> {
+/// What one work needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Decision {
+    /// The remote entry already has everything.
+    Nothing,
+    /// Send this.
+    Update(EntryUpdate),
+    /// Only the user can settle it: which fields ask.
+    Ask { progress: bool, status: bool },
+}
+
+/// The episodes or chapters of the work behind `r`, if known.
+fn total(r: &ListEntry) -> Option<u32> {
+    match r.media.kind {
+        MediaKind::Anime => r.media.episodes,
+        MediaKind::Manga => r.media.chapters,
+    }
+}
+
+/// The update one work needs, given the local side and the remote entry.
+fn decide(key: WorkKey, local: &LocalSide, r: Option<&ListEntry>) -> Decision {
     let Some(r) = r else {
-        return Some(EntryUpdate {
+        return Decision::Update(EntryUpdate {
             entry: None,
             kind: key.kind,
             media: key.id,
@@ -209,43 +292,112 @@ fn decide(key: WorkKey, local: LocalSide, r: Option<&ListEntry>) -> Option<Entry
             progress: Some(local.progress),
         });
     };
-    let merged = local.progress.max(r.progress);
-    let status = match local.status {
-        Some((s, at)) if r.updated_at.is_none_or(|ru| at > ru) => s,
-        _ => r.status,
+    let (progress, status) = match local.base {
+        Some(base) => {
+            let count = rules::progress(base.count, local.progress.count, r.progress.count);
+            let around = rules::Around {
+                base: base.count,
+                local: local.progress.count,
+                remote: r.progress.count,
+                merged: count.settled(),
+                total: total(r),
+            };
+            let mine = local.pending_status.unwrap_or(base.status);
+            let status = rules::status(base.status, mine, r.status, around);
+            let (Some(count), Some(status)) = (count.settled(), status.settled()) else {
+                return Decision::Ask {
+                    progress: count.settled().is_none(),
+                    status: status.settled().is_none(),
+                };
+            };
+            // Volumes have no base: the larger, unless the tracker's
+            // lower count won.
+            let volumes = if count < local.progress.count {
+                r.progress.volumes
+            } else {
+                local.progress.volumes.max(r.progress.volumes)
+            };
+            (Progress { count, volumes }, status)
+        }
+        None => {
+            let status = match local.status {
+                Some((s, at)) if r.updated_at.is_none_or(|ru| at > ru) => s,
+                _ => r.status,
+            };
+            (local.progress.max(r.progress), status)
+        }
     };
-    if merged == r.progress && status == r.status {
-        return None;
+    if progress == r.progress && status == r.status {
+        return Decision::Nothing;
     }
-    Some(EntryUpdate {
+    Decision::Update(EntryUpdate {
         entry: r.entry_id,
         kind: key.kind,
         media: key.id,
         status: (status != r.status).then_some(status),
-        progress: (merged != r.progress).then_some(merged),
+        progress: (progress != r.progress).then_some(progress),
     })
 }
 
-/// The push for one work with pending changes.
-fn push_for(
+/// The conflict `local` and `r` came to.
+fn conflict(
     key: WorkKey,
-    p: &Pending,
-    l: Option<&LocalEntry>,
-    r: Option<&ListEntry>,
-) -> Option<Push> {
+    outbox_ids: &[u64],
+    local: &LocalSide,
+    r: &ListEntry,
+    (progress, status): (bool, bool),
+) -> Option<Conflict> {
+    let base = local.base?;
+    Some(Conflict {
+        key,
+        outbox_ids: outbox_ids.to_vec(),
+        base,
+        local: Side {
+            count: local.progress.count,
+            status: local.pending_status.unwrap_or(base.status),
+            changed_at: Some(local.changed_at),
+        },
+        remote: Side {
+            count: r.progress.count,
+            status: r.status,
+            changed_at: r.updated_at,
+        },
+        progress,
+        status,
+    })
+}
+
+/// What one work with pending changes comes to.
+enum Planned {
+    Push(Push),
+    Settled,
+    Ask(Conflict),
+}
+
+/// The push for one work with pending changes.
+fn push_for(key: WorkKey, p: &Pending, l: Option<&LocalEntry>, r: Option<&ListEntry>) -> Planned {
     // The latest change's progress, never below what is stored locally
     // (the outbox may be behind the local state).
     let local = LocalSide {
         progress: l.map_or(p.progress, |l| l.progress.max(p.progress)),
         status: local_status(Some(p), l),
+        pending_status: p.status.map(|(s, _)| s),
+        changed_at: p.latest,
+        base: l.and_then(|l| l.base),
     };
-    Some(Push {
-        update: decide(key, local, r)?,
-        outbox_ids: p.ids.clone(),
-        oldest_change: p.oldest,
-        local,
-        creates: r.is_none(),
-    })
+    match decide(key, &local, r) {
+        Decision::Nothing => Planned::Settled,
+        Decision::Update(update) => Planned::Push(Push {
+            update,
+            outbox_ids: p.ids.clone(),
+            oldest_change: p.oldest,
+            local,
+            creates: r.is_none(),
+        }),
+        Decision::Ask { progress, status } => r
+            .and_then(|r| conflict(key, &p.ids, &local, r, (progress, status)))
+            .map_or(Planned::Settled, Planned::Ask),
+    }
 }
 
 /// The pull for one remote entry; `None` when the stored entry already
@@ -306,11 +458,16 @@ pub fn plan(input: Input<'_>, limits: Limits) -> Plan {
             continue;
         }
         match push_for(*key, p, local.get(key).copied(), remote.get(key).copied()) {
-            Some(push) => pushes.push(push),
-            None => out.settled.extend(&p.ids),
+            Planned::Push(push) => pushes.push(push),
+            Planned::Settled => out.settled.extend(&p.ids),
+            Planned::Ask(c) => out.conflicts.push(c),
         }
     }
     for (key, r) in &remote {
+        // A work waiting for the user keeps what it has.
+        if out.conflicts.iter().any(|c| c.key == *key) {
+            continue;
+        }
         if let Some(pull) = pull_for(*key, r, local.get(key).copied(), pending.get(key)) {
             out.pull.push(pull);
         }
@@ -340,6 +497,10 @@ pub struct PushReport {
     pub pull: Vec<Pull>,
     /// Outbox rows not sent, because a push failed first. Keep them.
     pub remaining: Vec<u64>,
+    /// Pushes not sent because the fresh entry showed the tracker changed
+    /// the same fields meanwhile: only the user can settle them. Their
+    /// rows are held.
+    pub conflicts: Vec<Conflict>,
     /// The error that stopped the batch, if any.
     pub stopped_by: Option<Error>,
 }
@@ -350,6 +511,8 @@ enum Sent {
     Written(Box<ListEntry>),
     /// The fresh entry already had everything: nothing was sent.
     Skipped(Pull),
+    /// The fresh entry changed the same fields: nothing was sent.
+    Asked(Conflict),
 }
 
 /// One push. The entry is read fresh first and the update decided again
@@ -362,11 +525,16 @@ fn send(tracker: &dyn Tracker, token: &AccessToken, user: UserId, p: &Push) -> R
         id: p.update.media,
     };
     let fresh = tracker.entry(token, user, key.kind, key.id)?;
-    match (decide(key, p.local, fresh.as_ref()), fresh) {
-        (Some(update), _) => tracker
+    match (decide(key, &p.local, fresh.as_ref()), fresh) {
+        (Decision::Update(update), _) => tracker
             .update_entry(token, &update)
             .map(|e| Sent::Written(Box::new(e))),
-        (None, Some(r)) => {
+        (Decision::Ask { progress, status }, Some(r)) => {
+            conflict(key, &p.outbox_ids, &p.local, &r, (progress, status))
+                .map(Sent::Asked)
+                .ok_or_else(|| Error::Decode("a conflict without a base".into()))
+        }
+        (Decision::Nothing, Some(r)) => {
             // At or above local: take it locally instead.
             let remote_wins = p
                 .local
@@ -381,7 +549,7 @@ fn send(tracker: &dyn Tracker, token: &AccessToken, user: UserId, p: &Push) -> R
             }))
         }
         // `decide` always creates when there is no entry.
-        (None, None) => Err(Error::Decode("nothing to create".into())),
+        (_, None) => Err(Error::Decode("nothing to create".into())),
     }
 }
 
@@ -399,11 +567,13 @@ pub fn push(
     let mut report = PushReport::default();
     for (i, p) in pushes.iter().enumerate() {
         match send(tracker, token, user, p) {
+            Ok(Sent::Asked(c)) => report.conflicts.push(c),
             Ok(sent) => {
                 report.done.extend(&p.outbox_ids);
                 match sent {
                     Sent::Written(entry) => report.updated.push(*entry),
                     Sent::Skipped(pull) => report.pull.push(pull),
+                    Sent::Asked(_) => {}
                 }
             }
             Err(e) => {
@@ -461,6 +631,17 @@ mod tests {
             progress: prog(count, 0),
             status,
             status_changed_at: at.map(t),
+            base: None,
+        }
+    }
+    /// A linked work whose last sync saw `count` and `status`.
+    fn synced(id: u64, count: u32, status: ListStatus) -> LocalEntry {
+        LocalEntry {
+            key: key(id),
+            progress: prog(count, 0),
+            status: Some(status),
+            status_changed_at: Some(t(10)),
+            base: Some(Base { count, status }),
         }
     }
     fn remote(id: u64, count: u32, status: ListStatus, at: u64) -> ListEntry {
@@ -502,7 +683,7 @@ mod tests {
             Limits::default(),
         )
     }
-    use ListStatus::{Completed, Current, Paused, Planning};
+    use ListStatus::{Completed, Current, Dropped, Paused, Planning, Repeating};
 
     #[test]
     fn a_local_change_ahead_of_remote_is_pushed() {
@@ -548,8 +729,10 @@ mod tests {
         assert!(p.pull.is_empty() && p.push.is_empty(), "{p:?}");
     }
 
+    /// Without a base nobody can tell which side changed what: the old
+    /// rule, larger progress and the later status, still holds.
     #[test]
-    fn conflicts_take_max_progress_and_the_later_status() {
+    fn without_a_base_conflicts_take_max_progress_and_the_later_status() {
         // Local paused at 4 (t=100); remote went to 9 and completed at t=200.
         let p = run(
             &[change(1, 10, 4, Some(Paused), 100)],
@@ -914,5 +1097,151 @@ mod tests {
         assert_eq!(r.remaining, vec![1]);
         assert_eq!(r.stopped_by, Some(Error::Unauthorized));
         assert_eq!(broken.calls.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_field_only_the_tracker_changed_is_kept_and_the_rest_pushed() {
+        // The last sync saw 4, Current. The device read to 6; the tracker
+        // was paused on the site.
+        let p = run(
+            &[change(1, 10, 6, None, 300)],
+            &[synced(10, 4, Current)],
+            &[remote(10, 4, Paused, 200)],
+        );
+        assert_eq!(p.conflicts, vec![]);
+        assert_eq!(p.push[0].update.progress, Some(prog(6, 0)));
+        assert_eq!(p.push[0].update.status, None, "the pause stays");
+    }
+
+    #[test]
+    fn two_increases_push_the_higher_without_asking() {
+        let p = run(
+            &[change(1, 10, 9, None, 300)],
+            &[synced(10, 4, Current)],
+            &[remote(10, 6, Current, 200)],
+        );
+        assert_eq!(p.conflicts, vec![]);
+        assert_eq!(p.push[0].update.progress, Some(prog(9, 0)));
+        let p = run(
+            &[change(1, 10, 5, None, 300)],
+            &[synced(10, 4, Current)],
+            &[remote(10, 8, Current, 200)],
+        );
+        assert_eq!(p.conflicts, vec![]);
+        assert_eq!(p.push, vec![]);
+        assert_eq!(p.settled, vec![1]);
+    }
+
+    #[test]
+    fn a_reset_on_the_tracker_against_local_reading_is_held_for_the_user() {
+        // The tracker went back to 0 (a rewatch) while the device read
+        // on to 12. Another work syncs as usual.
+        let p = run(
+            &[change(1, 10, 12, None, 300), change(2, 20, 3, None, 310)],
+            &[synced(10, 10, Current), synced(20, 1, Current)],
+            &[remote(10, 0, Repeating, 200), remote(20, 1, Current, 50)],
+        );
+        assert_eq!(
+            p.conflicts,
+            vec![Conflict {
+                key: key(10),
+                outbox_ids: vec![1],
+                base: Base {
+                    count: 10,
+                    status: Current
+                },
+                local: Side {
+                    count: 12,
+                    status: Current,
+                    changed_at: Some(t(300)),
+                },
+                remote: Side {
+                    count: 0,
+                    status: Repeating,
+                    changed_at: Some(t(200)),
+                },
+                progress: true,
+                status: false,
+            }]
+        );
+        // Held: neither sent, nor dropped, nor deferred.
+        assert!(!p.settled.contains(&1) && !p.deferred.contains(&1));
+        assert!(p.push.iter().all(|push| !push.outbox_ids.contains(&1)));
+        assert!(p.pull.iter().all(|pull| pull.key != key(10)));
+        // The rest of the sync goes on.
+        assert_eq!(p.push.len(), 1);
+        assert_eq!(p.push[0].outbox_ids, vec![2]);
+    }
+
+    #[test]
+    fn two_chosen_statuses_are_held_for_the_user() {
+        let p = run(
+            &[change(1, 10, 4, Some(Paused), 300)],
+            &[synced(10, 4, Current)],
+            &[remote(10, 4, Dropped, 200)],
+        );
+        assert_eq!(p.push, vec![]);
+        assert_eq!(p.conflicts.len(), 1);
+        let c = &p.conflicts[0];
+        assert!(c.status && !c.progress);
+        assert_eq!((c.local.status, c.remote.status), (Paused, Dropped));
+        assert_eq!(c.outbox_ids, vec![1]);
+    }
+
+    #[test]
+    fn reaching_the_end_on_the_tracker_completes_without_asking() {
+        let mut done = remote(10, 12, Completed, 200);
+        done.media.chapters = Some(12);
+        let p = run(
+            &[change(1, 10, 5, Some(Paused), 300)],
+            &[synced(10, 4, Current)],
+            &[done.clone()],
+        );
+        assert_eq!(p.conflicts, vec![]);
+        assert_eq!(p.push, vec![], "12 of 12 and Completed: nothing to send");
+        assert_eq!(p.settled, vec![1]);
+        // Without a known length, Completed is a choice like any other.
+        done.media.chapters = None;
+        let p = run(
+            &[change(1, 10, 5, Some(Paused), 300)],
+            &[synced(10, 4, Current)],
+            &[done],
+        );
+        assert_eq!(p.conflicts.len(), 1);
+    }
+
+    #[test]
+    fn starting_a_planned_work_gives_way_to_the_trackers_status() {
+        let p = run(
+            &[change(1, 10, 1, Some(Current), 300)],
+            &[synced(10, 0, Planning)],
+            &[remote(10, 0, Dropped, 200)],
+        );
+        assert_eq!(p.conflicts, vec![]);
+        assert_eq!(p.push[0].update.status, None, "Dropped stays");
+        assert_eq!(p.push[0].update.progress, Some(prog(1, 0)));
+    }
+
+    #[test]
+    fn a_push_whose_fresh_entry_changed_the_same_field_is_held() {
+        let token = AccessToken::parse("FICTIONAL-token-for-tests").unwrap();
+        let p = run(
+            &[change(1, 10, 6, Some(Paused), 300)],
+            &[synced(10, 4, Current)],
+            &[remote(10, 4, Current, 60)],
+        );
+        assert_eq!(p.push[0].update.status, Some(Paused));
+        // Meanwhile the tracker was set to Dropped.
+        let moved = Recorder {
+            existing: vec![remote(10, 4, Dropped, 400)],
+            ..Recorder::default()
+        };
+        let r = push(&moved, &token, UserId(1), &p.push);
+        assert_eq!(moved.calls.lock().unwrap().len(), 0, "nothing was sent");
+        assert_eq!(r.done, Vec::<u64>::new());
+        assert_eq!(r.remaining, Vec::<u64>::new());
+        assert_eq!(r.conflicts.len(), 1);
+        assert_eq!(r.conflicts[0].outbox_ids, vec![1]);
+        assert_eq!(r.conflicts[0].remote.changed_at, Some(t(400)));
     }
 }
