@@ -1311,7 +1311,7 @@ impl Engine {
         if let Err(e) = store.set_remote_lists(
             key,
             &account,
-            last_lists::encode(&remote),
+            last_lists::encode(&remote, s.viewer.title_language),
             Timestamp::from_system_time(now),
         ) {
             tracing::warn!("cannot keep the lists for the next start: {e}");

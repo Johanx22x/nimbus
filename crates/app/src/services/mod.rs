@@ -157,6 +157,9 @@ pub struct Services {
     /// The session the sync worker opened, shared with the catalogue: the
     /// one source of the account's title language.
     session: SharedSession,
+    /// The title language the lists kept from the last run were shown
+    /// in, until a session opens.
+    warm_language: Option<tracker::TitleLanguage>,
     /// Adds asked for that the worker has not answered yet: shown in the
     /// lists from the moment they are asked for, over any lists that
     /// come meanwhile.
@@ -246,6 +249,7 @@ impl Services {
             downloads: Vec::new(),
             probing: Arc::default(),
             session: SharedSession::default(),
+            warm_language: None,
             adding: BTreeMap::new(),
             add_failed: BTreeMap::new(),
             add_reads: BTreeSet::new(),
@@ -363,7 +367,10 @@ impl Services {
             }
             Event::Remote(remote) => {
                 // Stamped with the session's title language below,
-                // before any screen reads it.
+                // before any screen reads it. Lists kept from the last
+                // run carry the language they were shown in, which holds
+                // until a session says otherwise.
+                self.warm_language = remote.title_language;
                 self.remote = remote;
                 self.show_adding();
                 Changed::Library
@@ -382,6 +389,7 @@ impl Services {
                 Changed::Status
             }
             Event::Ended(ended) => {
+                self.warm_language = None;
                 // The last good sync and a pending retry were the old
                 // session's, and so were its adds.
                 self.sync_activity.session_ended();
@@ -434,11 +442,13 @@ impl Services {
         true
     }
 
-    /// The title language the session's account names, if any.
+    /// The title language the session's account names, if any; before a
+    /// session opens, the one the lists kept from the last run carry.
     fn session_title_language(&self) -> Option<tracker::TitleLanguage> {
-        self.session
-            .get(std::time::SystemTime::now())
-            .and_then(|s| s.viewer.title_language)
+        match self.session.get(std::time::SystemTime::now()) {
+            Some(s) => s.viewer.title_language,
+            None => self.warm_language,
+        }
     }
 
     /// Uses `session` as the one the worker opened, for screen tests that
@@ -1468,6 +1478,35 @@ mod tests {
     /// The title language is the session's: known as soon as a session
     /// opens, even when its lists cannot be read, and never another
     /// account's.
+    #[gpui::test]
+    fn a_warm_start_shows_titles_in_the_language_of_the_last_session(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        f.fake.switch_account(tracker::Viewer {
+            id: fixtures::OWNER,
+            name: "example-reader".into(),
+            display_adult: None,
+            title_language: Some(TitleLanguage::Native),
+            avatar: None,
+        });
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let calls = f.fake.calls();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        assert_eq!(f.fake.calls(), calls, "no session yet");
+        assert_eq!(
+            services.read_with(cx, |s, _| s.title_language()),
+            TitleLanguage::Native
+        );
+    }
+
     #[gpui::test]
     fn a_warm_start_shows_the_lists_last_seen_before_the_tracker_answers(cx: &mut TestAppContext) {
         let f = fixtures::fixture();

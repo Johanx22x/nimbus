@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracker::{
     EntryDetails, EntryId, ImageUrl, ListEntry, ListStatus, Media, MediaKind, Progress, RemoteId,
-    Score, Title, UserId,
+    Score, Title, TitleLanguage, UserId,
 };
 
 use super::model::RemoteSnapshot;
@@ -37,6 +37,26 @@ struct Stored {
     v: u32,
     entries: Vec<Value>,
     custom_lists: Vec<(Option<MediaKind>, Vec<String>)>,
+    /// The account's title language, so a start shows titles as the
+    /// session will: "english", "romaji" or "native".
+    title_language: Option<String>,
+}
+
+fn language_name(l: TitleLanguage) -> &'static str {
+    match l {
+        TitleLanguage::English => "english",
+        TitleLanguage::Romaji => "romaji",
+        TitleLanguage::Native => "native",
+    }
+}
+
+fn language_of(name: &str) -> Option<TitleLanguage> {
+    match name {
+        "english" => Some(TitleLanguage::English),
+        "romaji" => Some(TitleLanguage::Romaji),
+        "native" => Some(TitleLanguage::Native),
+        _ => None,
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -145,10 +165,12 @@ impl StoredEntry {
     }
 }
 
-/// `lists` as text to keep.
+/// `lists`, read for an account whose titles show in `language`, as
+/// text to keep.
 #[must_use]
-pub fn encode(lists: &RemoteSnapshot) -> String {
+pub fn encode(lists: &RemoteSnapshot, language: Option<TitleLanguage>) -> String {
     let stored = Stored {
+        title_language: language.map(|l| language_name(l).to_owned()),
         v: VERSION,
         entries: lists
             .entries
@@ -184,7 +206,7 @@ pub fn decode(text: &str, owner: UserId, hosts: &[&str]) -> RemoteSnapshot {
         entries,
         custom_lists,
         owner: Some(owner),
-        title_language: None,
+        title_language: stored.title_language.as_deref().and_then(language_of),
     }
 }
 
@@ -216,7 +238,15 @@ mod tests {
     #[test]
     fn lists_come_back_as_they_were_kept() {
         let kept = lists();
-        assert_eq!(decode(&encode(&kept), UserId(7), HOSTS), kept);
+        assert_eq!(decode(&encode(&kept, None), UserId(7), HOSTS), kept);
+    }
+
+    #[test]
+    fn the_title_language_comes_back_with_the_lists() {
+        let mut kept = lists();
+        let text = encode(&kept, Some(TitleLanguage::Native));
+        kept.title_language = Some(TitleLanguage::Native);
+        assert_eq!(decode(&text, UserId(7), HOSTS), kept);
     }
 
     #[test]
@@ -224,7 +254,7 @@ mod tests {
         let mut kept = lists();
         kept.entries[0].details.notes = Some("a private note".into());
         kept.entries[0].details.private = true;
-        let text = encode(&kept);
+        let text = encode(&kept, None);
         assert!(!text.contains("a private note"), "{text}");
         let back = decode(&text, UserId(7), HOSTS);
         assert_eq!(back.entries[0].details, EntryDetails::default());
@@ -257,7 +287,7 @@ mod tests {
 
     #[test]
     fn an_image_address_off_the_adapters_hosts_is_dropped() {
-        let text = encode(&lists());
+        let text = encode(&lists(), None);
         let got = decode(&text, UserId(7), &["other.example.test"]);
         assert_eq!(got.entries[0].cover, None);
         assert_eq!(got.entries.len(), 1);
