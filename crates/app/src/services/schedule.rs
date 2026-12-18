@@ -760,8 +760,10 @@ mod tests {
 
     #[test]
     fn a_month_cell_lists_three_and_counts_the_rest() {
-        let mut es: Vec<Entry> = (1..=5).map(|n| entry(n, at(10 + n as u32))).collect();
-        es.extend((6..=8).map(|n| entry(n, at(24 + n as u32))));
+        let mut es: Vec<Entry> = (1..=5u32)
+            .map(|n| entry(u64::from(n), at(10 + n)))
+            .collect();
+        es.extend((6..=8u32).map(|n| entry(u64::from(n), at(24 + n))));
         // On 1 January, in the trailing days of the December grid.
         es.push(entry(9, at(15 * 24 + 1)));
         let cells = month(date(2026, 12, 1), date(2026, 12, 17), &es, &TimeZone::UTC);

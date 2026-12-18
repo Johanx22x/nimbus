@@ -20,6 +20,7 @@ use super::{
     login::LoginView,
     palette::{Palette, PaletteEvent, TogglePalette},
     reader::ReaderView,
+    schedule::ScheduleView,
     work::WorkView,
 };
 use crate::{
@@ -42,6 +43,7 @@ pub struct AppRoot {
     focus: FocusHandle,
     services: Entity<Services>,
     home: Entity<HomeView>,
+    schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
     work: Entity<WorkView>,
     reader: Entity<ReaderView>,
@@ -67,6 +69,7 @@ impl AppRoot {
         let inbox = cx.new(|_| LinkInbox::default());
         let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
+        let schedule = cx.new(|cx| ScheduleView::new(services.clone(), images.clone(), cx));
         let work = cx.new(|cx| WorkView::new(services.clone(), images, cx));
         let reader = cx.new(|_| ReaderView::new());
         let login = cx.new(|cx| LoginView::new(inbox.clone(), cx));
@@ -76,6 +79,10 @@ impl AppRoot {
         })
         .detach();
         cx.subscribe(&library, |this, _, Navigate(route), cx| {
+            this.navigate(*route, cx);
+        })
+        .detach();
+        cx.subscribe(&schedule, |this, _, Navigate(route), cx| {
             this.navigate(*route, cx);
         })
         .detach();
@@ -116,6 +123,7 @@ impl AppRoot {
             focus,
             services,
             home,
+            schedule,
             library,
             work,
             reader,
@@ -519,7 +527,7 @@ impl Render for AppRoot {
         let theme = Theme::get(cx).clone();
         let screen = match self.history.current() {
             Route::Home => self.home.clone().into_any_element(),
-            Route::Schedule => super::schedule::render(cx).into_any_element(),
+            Route::Schedule => self.schedule.clone().into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
             Route::Work(_) => self.work.clone().into_any_element(),
             Route::Reader(_) => self.reader.clone().into_any_element(),
