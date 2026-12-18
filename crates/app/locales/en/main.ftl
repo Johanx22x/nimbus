@@ -188,6 +188,9 @@ folders-remove-warning = { $path } is no longer scanned, and its works leave the
 folders-error-not-absolute = Type a full path, starting with / or ~/.
 folders-error-not-a-folder = There is no folder there.
 folders-error-already-added = That folder is in the list already.
+folders-error-root = The whole disk is too much to scan. Pick the folder that holds your books.
+folders-error-overlaps = That folder is inside one in the list, or holds one. Each book would be found twice.
+folders-error-not-utf8 = That folder's name has characters the settings cannot store. Rename it, then add it again.
 folders-error-no-picker = The system folder picker is not available. Type the path below instead.
 folders-skipped = { $count ->
     [one] 1 file was skipped: it is not a chapter, or it could not be read.

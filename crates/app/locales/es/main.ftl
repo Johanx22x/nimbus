@@ -188,6 +188,9 @@ folders-remove-warning = { $path } deja de revisarse y sus obras salen de la bib
 folders-error-not-absolute = Escribe una ruta completa, que empiece por / o ~/.
 folders-error-not-a-folder = Ahí no hay ninguna carpeta.
 folders-error-already-added = Esa carpeta ya está en la lista.
+folders-error-root = El disco entero es demasiado para revisar. Elige la carpeta donde están tus libros.
+folders-error-overlaps = Esa carpeta está dentro de una de la lista, o contiene una. Cada libro aparecería dos veces.
+folders-error-not-utf8 = El nombre de esa carpeta tiene caracteres que los ajustes no pueden guardar. Cámbiale el nombre y vuelve a añadirla.
 folders-error-no-picker = El selector de carpetas del sistema no está disponible. Escribe la ruta abajo.
 folders-skipped = { $count ->
     [one] Se omitió 1 archivo: no es un capítulo o no se pudo leer.

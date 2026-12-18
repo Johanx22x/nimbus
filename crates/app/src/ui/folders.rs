@@ -32,6 +32,13 @@ pub enum FolderError {
     NotAFolder,
     /// It is in the list already.
     AlreadyAdded,
+    /// The root of the file system: far too much to scan.
+    Root,
+    /// It is inside a listed folder, or holds one: its books would be
+    /// found twice.
+    Overlaps,
+    /// The path is not valid UTF-8, which the settings file cannot hold.
+    NotUtf8,
     /// The system has no folder picker; type the path instead.
     NoPicker,
 }
@@ -39,25 +46,28 @@ pub enum FolderError {
 /// Longest path the field takes.
 const MAX_PATH_CHARS: usize = 4096;
 
-/// The folder `typed` names, with a leading `~` as the home folder,
-/// checked: it must be an existing folder that is not in `existing`.
-/// Links are resolved, so one folder is never added twice.
-///
-/// # Errors
-///
-/// [`FolderError`] when it cannot be added.
-pub fn check_new(
-    typed: &str,
-    home: Option<&Path>,
-    existing: &[PathBuf],
-) -> Result<PathBuf, FolderError> {
+/// The path a typed folder names: trimmed, with a leading `~` as the
+/// home folder. Only typed text is treated so; a picked path is used as
+/// it is.
+#[must_use]
+pub fn expand_typed(typed: &str, home: Option<&Path>) -> PathBuf {
     let typed = typed.trim();
-    let path = match (typed.strip_prefix('~'), home) {
+    match (typed.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
             home.join(rest.trim_start_matches('/'))
         }
         _ => PathBuf::from(typed),
-    };
+    }
+}
+
+/// Checks a folder to add: an existing folder, not `/`, not listed in
+/// `existing` and not inside or around a listed one. Links are resolved
+/// on both sides, so one folder is never listed twice.
+///
+/// # Errors
+///
+/// [`FolderError`] when it cannot be added.
+pub fn check_new(path: &Path, existing: &[PathBuf]) -> Result<PathBuf, FolderError> {
     if !path.is_absolute() {
         return Err(FolderError::NotAbsolute);
     }
@@ -65,8 +75,20 @@ pub fn check_new(
     if !path.is_dir() {
         return Err(FolderError::NotAFolder);
     }
-    if existing.contains(&path) {
-        return Err(FolderError::AlreadyAdded);
+    if path.to_str().is_none() {
+        return Err(FolderError::NotUtf8);
+    }
+    if path.parent().is_none() {
+        return Err(FolderError::Root);
+    }
+    for listed in existing {
+        let listed = listed.canonicalize().unwrap_or_else(|_| listed.clone());
+        if listed == path {
+            return Err(FolderError::AlreadyAdded);
+        }
+        if path.starts_with(&listed) || listed.starts_with(&path) {
+            return Err(FolderError::Overlaps);
+        }
     }
     Ok(path)
 }
@@ -130,8 +152,17 @@ impl FoldersView {
     ///
     /// [`FolderError`] when the folder cannot be added; it is also shown.
     pub fn add(&mut self, typed: &str, cx: &mut Context<Self>) -> Result<(), FolderError> {
+        self.add_path(&expand_typed(typed, home().as_deref()), cx)
+    }
+
+    /// Adds the folder at `path`, as given, saves the list and scans it.
+    ///
+    /// # Errors
+    ///
+    /// [`FolderError`] when the folder cannot be added; it is also shown.
+    pub fn add_path(&mut self, path: &Path, cx: &mut Context<Self>) -> Result<(), FolderError> {
         let mut folders = Self::folders(cx);
-        let path = check_new(typed, home().as_deref(), &folders).inspect_err(|e| {
+        let path = check_new(path, &folders).inspect_err(|e| {
             self.error = Some(*e);
             cx.notify();
         })?;
@@ -167,14 +198,16 @@ impl FoldersView {
                 this.picking = None;
                 match answer {
                     Ok(Ok(Some(paths))) => {
+                        let mut error = None;
                         for path in paths {
-                            if let Some(text) = path.to_str()
-                                && this.add(text, cx) == Err(FolderError::AlreadyAdded)
-                            {
+                            match this.add_path(&path, cx) {
                                 // A folder already listed is fine to pick again.
-                                this.error = None;
+                                Ok(()) | Err(FolderError::AlreadyAdded) => {}
+                                Err(e) => error = Some(e),
                             }
                         }
+                        this.error = error;
+                        cx.notify();
                     }
                     // Cancelled.
                     Ok(Ok(None)) => {}
@@ -299,6 +332,9 @@ impl Render for FoldersView {
                 FolderError::NotAbsolute => "folders-error-not-absolute",
                 FolderError::NotAFolder => "folders-error-not-a-folder",
                 FolderError::AlreadyAdded => "folders-error-already-added",
+                FolderError::Root => "folders-error-root",
+                FolderError::Overlaps => "folders-error-overlaps",
+                FolderError::NotUtf8 => "folders-error-not-utf8",
                 FolderError::NoPicker => "folders-error-no-picker",
             })
         });
@@ -395,39 +431,69 @@ mod tests {
         std::fs::create_dir(&books).unwrap();
         std::fs::write(home.path().join("file.txt"), b"x").unwrap();
         let books = books.canonicalize().unwrap();
+        let typed = |t: &str, existing: &[PathBuf]| {
+            check_new(&expand_typed(t, Some(home.path())), existing)
+        };
 
-        assert_eq!(
-            check_new("~/Books", Some(home.path()), &[]),
-            Ok(books.clone())
-        );
-        assert_eq!(
-            check_new(&format!("  {}/  ", books.display()), None, &[]),
-            Ok(books.clone())
-        );
-        assert_eq!(
-            check_new("Books", Some(home.path()), &[]),
-            Err(FolderError::NotAbsolute)
-        );
-        assert_eq!(
-            check_new("~other/Books", Some(home.path()), &[]),
-            Err(FolderError::NotAbsolute)
-        );
-        assert_eq!(
-            check_new("~/missing", Some(home.path()), &[]),
-            Err(FolderError::NotAFolder)
-        );
-        assert_eq!(
-            check_new("~/file.txt", Some(home.path()), &[]),
-            Err(FolderError::NotAFolder)
-        );
+        assert_eq!(typed("~/Books", &[]), Ok(books.clone()));
         assert_eq!(
             check_new(
-                "~/Books/../Books",
-                Some(home.path()),
-                std::slice::from_ref(&books)
+                &expand_typed(&format!("  {}/  ", books.display()), None),
+                &[]
             ),
+            Ok(books.clone())
+        );
+        assert_eq!(typed("Books", &[]), Err(FolderError::NotAbsolute));
+        assert_eq!(typed("~other/Books", &[]), Err(FolderError::NotAbsolute));
+        assert_eq!(typed("~/missing", &[]), Err(FolderError::NotAFolder));
+        assert_eq!(typed("~/file.txt", &[]), Err(FolderError::NotAFolder));
+        assert_eq!(
+            typed("~/Books/../Books", std::slice::from_ref(&books)),
             Err(FolderError::AlreadyAdded)
         );
+        assert_eq!(typed("/", &[]), Err(FolderError::Root));
+    }
+
+    #[test]
+    fn picked_paths_are_used_as_given() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder whose name starts with a tilde and ends with a space.
+        let odd = dir.path().join("~ odd ");
+        std::fs::create_dir(&odd).unwrap();
+        assert_eq!(check_new(&odd, &[]), Ok(odd.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn listed_folders_are_compared_resolved_and_may_not_nest() {
+        let dir = tempfile::tempdir().unwrap();
+        let books = dir.path().join("Books");
+        let inner = books.join("Inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&books, &link).unwrap();
+        // Listed through a link: still the same folder.
+        assert_eq!(
+            check_new(&books, std::slice::from_ref(&link)),
+            Err(FolderError::AlreadyAdded)
+        );
+        assert_eq!(
+            check_new(&inner, std::slice::from_ref(&books)),
+            Err(FolderError::Overlaps)
+        );
+        assert_eq!(
+            check_new(&books, std::slice::from_ref(&inner)),
+            Err(FolderError::Overlaps)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_the_settings_cannot_hold_is_refused() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir(&bad).unwrap();
+        assert_eq!(check_new(&bad, &[]), Err(FolderError::NotUtf8));
     }
 
     fn init(cx: &mut TestAppContext) {
@@ -472,21 +538,48 @@ mod tests {
     }
 
     #[gpui::test]
-    fn removing_a_folder_asks_first(cx: &mut TestAppContext) {
+    fn removing_a_folder_asks_first_then_retires_its_works(cx: &mut TestAppContext) {
         init(cx);
+        let f = crate::services::sync::tests::fixture();
         let dir = tempfile::tempdir().unwrap();
-        let services = cx.new(|_| Services::detached());
-        let view = cx.new(|cx| FoldersView::new(services, cx));
+        std::fs::create_dir(dir.path().join("Moon Gate")).unwrap();
+        std::fs::write(dir.path().join("Moon Gate/Moon Gate c01.cbz"), b"moon").unwrap();
+        let config = crate::services::Config {
+            store: Some(f.store.clone()),
+            tracker: None,
+            tokens: Box::new(crate::services::session::Fixed(None)),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: std::time::Duration::ZERO,
+            signed_out: false,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        let view = cx.new(|cx| FoldersView::new(services.clone(), cx));
         let path = dir.path().display().to_string();
         view.update(cx, |v, cx| v.add(&path, cx)).unwrap();
+        cx.run_until_parked();
+        let shown = |cx: &mut TestAppContext| {
+            services.read_with(cx, |s, _| {
+                s.local().works.iter().any(|w| w.work.title == "Moon Gate")
+            })
+        };
+        assert!(shown(cx), "scanned when added");
         let added = cx.update(|cx| Prefs::settings(cx).library.folders[0].clone());
         view.update(cx, |v, cx| v.remove(&added, cx));
+        cx.run_until_parked();
         assert_eq!(
             cx.update(|cx| Prefs::settings(cx).library.folders.len()),
             1,
             "the first click only asks"
         );
+        assert!(shown(cx), "nothing retired yet");
         view.update(cx, |v, cx| v.remove(&added, cx));
+        cx.run_until_parked();
         assert!(cx.update(|cx| Prefs::settings(cx).library.folders.is_empty()));
+        assert!(!shown(cx), "its works left the library");
+        assert!(
+            f.store.folders().unwrap().iter().any(|d| d.path == added),
+            "but the folder's records are kept"
+        );
     }
 }
