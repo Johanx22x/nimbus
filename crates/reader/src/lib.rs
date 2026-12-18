@@ -82,7 +82,7 @@ pub fn open_file(path: &Path) -> std::io::Result<File> {
 pub fn open(path: &Path, limits: BookLimits) -> Result<Box<dyn PageSource>, ReaderError> {
     // `symlink_metadata` does not follow a link, unlike `is_dir`.
     if std::fs::symlink_metadata(path)?.is_dir() {
-        return Ok(Box::new(FolderSource::open(path, limits)?));
+        return Ok(Box::new(open_folder(path, limits, || {})?));
     }
     let mut head = Vec::with_capacity(58);
     open_file(path)?.take(58).read_to_end(&mut head)?;
@@ -99,5 +99,73 @@ pub fn open(path: &Path, limits: BookLimits) -> Result<Box<dyn PageSource>, Read
         Ok(Box::new(EpubSource::open(path, limits)?))
     } else {
         Ok(Box::new(ArchiveSource::open(path, limits)?))
+    }
+}
+
+/// Opens `path` as a folder of images, refusing it if it is, or becomes
+/// while it is listed, anything but the same real folder: it is opened
+/// first without following a link, listed, and then checked to still be
+/// that folder. `between` runs after the open and before the listing, so
+/// tests can swap the folder there.
+fn open_folder(
+    path: &Path,
+    limits: BookLimits,
+    between: impl FnOnce(),
+) -> Result<FolderSource, ReaderError> {
+    let dir = open_dir(path)?;
+    between();
+    let source = FolderSource::open(path, limits)?;
+    let now = std::fs::symlink_metadata(path)?;
+    if !now.is_dir() || !same_inode(&dir.metadata()?, &now) {
+        return Err(std::io::Error::other("the folder changed while it was read").into());
+    }
+    Ok(source)
+}
+
+#[cfg(unix)]
+fn open_dir(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_dir(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+#[cfg(unix)]
+fn same_inode(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_inode(_: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    b.is_dir()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_swapped_for_a_link_while_opening_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("book");
+        let other = dir.path().join("other");
+        for d in [&book, &other] {
+            std::fs::create_dir(d).unwrap();
+            let png = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+            png.save(d.join("1.png")).unwrap();
+        }
+        assert!(open_folder(&book, BookLimits::default(), || {}).is_ok());
+        let swap = || {
+            std::fs::rename(&book, dir.path().join("moved")).unwrap();
+            std::os::unix::fs::symlink(&other, &book).unwrap();
+        };
+        assert!(open_folder(&book, BookLimits::default(), swap).is_err());
     }
 }
