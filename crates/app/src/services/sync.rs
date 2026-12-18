@@ -43,7 +43,7 @@ use tracker::{
     AccessToken, Error, ListEntry, ListOp, MediaKind, PlannedMutation, Progress, RemoteId, Tracker,
     UserId,
     editor::{Applied, ListEditor},
-    secret::{StoreError, StoreStatus},
+    secret::{StoreError, StoreStatus, Unavailable},
     sync::{self as plan_sync, Input, Limits, LocalEntry, OutboxChange, WorkKey},
     token::Expiry,
 };
@@ -349,12 +349,24 @@ impl Engine {
     ///
     /// When a stored token may remain; see [`TokenSource::delete`].
     pub fn sign_out(&mut self) -> Result<(), StoreError> {
-        let removed = self.tokens.delete();
+        let removed = self.delete_token();
         self.signed_out = true;
         self.delete_pending = removed.is_err();
         self.session = None;
         self.state = SessionState::SignedOut;
         removed
+    }
+
+    /// Removes the stored token. Done only when a store answered: with no
+    /// secret service running there is nothing to ask, but one that
+    /// starts later may still hold the token.
+    fn delete_token(&mut self) -> Result<(), StoreError> {
+        self.tokens.delete()?;
+        if self.tokens.persistent() {
+            Ok(())
+        } else {
+            Err(StoreError::Unavailable(Unavailable::NoService))
+        }
     }
 
     /// Starts signed out, from a sign-out in an earlier run whose token
@@ -424,7 +436,7 @@ impl Engine {
             return Err(Box::new(self.signed_out_report(None, None)));
         }
         if self.signed_out {
-            if self.delete_pending && self.tokens.delete().is_ok() {
+            if self.delete_pending && self.delete_token().is_ok() {
                 self.delete_pending = false;
             }
             self.state = SessionState::SignedOut;

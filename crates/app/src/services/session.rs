@@ -206,6 +206,10 @@ pub(crate) struct FakeSecrets(std::sync::Arc<std::sync::Mutex<FakeSecretsState>>
 
 #[cfg(test)]
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent failure switches of a test fake"
+)]
 pub(crate) struct FakeSecretsState {
     pub token: Option<AccessToken>,
     pub saves: usize,
@@ -216,6 +220,9 @@ pub(crate) struct FakeSecretsState {
     pub fail_delete: bool,
     /// Saves land in memory only because the keyring stayed locked.
     pub locked: bool,
+    /// No secret service runs: deletes answer `Ok` with nothing asked,
+    /// and nothing survives a restart.
+    pub no_service: bool,
 }
 
 #[cfg(test)]
@@ -252,7 +259,15 @@ impl TokenSource for FakeSecrets {
         if s.fail_delete {
             return Err(StoreError::Unavailable(Unavailable::Locked));
         }
+        if s.no_service {
+            // As the real store: nothing to ask, so nothing is removed.
+            return Ok(());
+        }
         s.token = None;
         Ok(())
+    }
+
+    fn persistent(&self) -> bool {
+        !self.state().no_service
     }
 }

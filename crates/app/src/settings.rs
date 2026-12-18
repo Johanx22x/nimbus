@@ -277,6 +277,20 @@ impl SettingsStore {
         &self.path
     }
 
+    /// Like [`SettingsStore::save`], but a file that did not parse is an
+    /// error instead of being left alone: for a change that must reach
+    /// the next start. A store with no file (tests) keeps it in memory.
+    ///
+    /// # Errors
+    ///
+    /// The file did not parse, or cannot be written.
+    pub fn save_required(&self) -> io::Result<()> {
+        if !self.writable && !self.path.as_os_str().is_empty() {
+            return Err(io::Error::other("the settings file did not parse"));
+        }
+        self.save()
+    }
+
     /// Writes the file atomically: a temporary file in the same directory,
     /// then a rename. Does nothing if the file on disk did not parse.
     ///

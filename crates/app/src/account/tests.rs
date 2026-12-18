@@ -556,3 +556,76 @@ fn the_paste_field_is_wiped_when_the_sign_in_moves_on(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(typed(cx), "", "timed out");
 }
+
+#[gpui::test]
+fn a_status_from_a_running_pass_does_not_lose_the_sign_out_note(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    signed_in(&mut h, cx);
+    // What a pass that was running before the sign-out reports.
+    let before = h.services.read_with(cx, |s, _| s.status().clone());
+    let late = before.clone();
+    assert!(!before.sign_out_pending);
+    h.secrets.state().fail_delete = true;
+    h.account.update(cx, Account::sign_out);
+    h.services.update(cx, |s, cx| {
+        s.apply(crate::services::worker::Event::Status(before), cx);
+    });
+    settle(&mut h, cx);
+    assert_eq!(problem(&h, cx), Some(Problem::SignOutIncomplete));
+    assert!(h.secrets.state().token.is_some(), "the store kept it");
+    assert!(signed_out_noted(cx), "the note survives the stale status");
+    // The same report, applied only after the sign-out ended.
+    h.services.update(cx, |s, cx| {
+        s.apply(crate::services::worker::Event::Status(late), cx);
+    });
+    cx.run_until_parked();
+    assert!(signed_out_noted(cx), "only a finished removal clears it");
+}
+
+#[gpui::test]
+fn without_a_secret_service_the_sign_out_stays_noted(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    signed_in(&mut h, cx);
+    // The service stops: deletes answer without asking anything.
+    h.secrets.state().no_service = true;
+    h.account.update(cx, Account::sign_out);
+    settle(&mut h, cx);
+    assert_eq!(problem(&h, cx), Some(Problem::SignOutIncomplete));
+    assert!(signed_out_noted(cx));
+
+    let Harness { f, secrets, .. } = h;
+    let mut h = restart(f, secrets, cx);
+    assert!(
+        signed_out_noted(cx),
+        "a retry with no service is no removal"
+    );
+    // The service is back, with the old token in it.
+    h.secrets.state().no_service = false;
+    h.worker.pass();
+    cx.run_until_parked();
+    assert!(h.secrets.state().token.is_none());
+    assert!(!signed_out_noted(cx));
+    assert_eq!(
+        h.services.read_with(cx, |s, _| s.status().session.clone()),
+        SessionState::SignedOut
+    );
+}
+
+#[gpui::test]
+fn a_sign_out_the_settings_cannot_note_says_it_will_sign_in_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, "this is = not [valid toml").unwrap();
+    cx.update(|cx| {
+        cx.set_global(Prefs::new(crate::settings::SettingsStore::load(path)));
+        cx.set_global(crate::i18n::I18n::new("en"));
+    });
+    let mut h = harness(cx);
+    signed_in(&mut h, cx);
+    h.secrets.state().fail_delete = true;
+    h.account.update(cx, Account::sign_out);
+    settle(&mut h, cx);
+    assert_eq!(problem(&h, cx), Some(Problem::SignOutForgotten));
+    let text = cx.update(|cx| problem_text(&Problem::SignOutForgotten, cx));
+    assert!(text.contains("sign in again at the next start"), "{text}");
+}

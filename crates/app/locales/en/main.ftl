@@ -246,6 +246,7 @@ login-error-refused = Your tracker did not accept this sign-in. Start it again.
 login-error-offline = Your tracker cannot be reached. Try again later.
 login-error-other = It did not work: { $detail }
 login-error-sign-out = The system keyring could not be reached, so the saved sign-in may remain. You are signed out for now.
+login-error-sign-out-forgotten = The settings could not be saved either, so the app will sign in again at the next start.
 
 ## Notices
 
