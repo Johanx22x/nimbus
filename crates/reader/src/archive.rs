@@ -6,6 +6,7 @@
 //! The archive is never extracted: entries are read into memory one at a
 //! time, after the whole central directory has been checked.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
 use std::path::Path;
@@ -40,6 +41,8 @@ pub(crate) struct GuardedZip {
     /// Every file entry, in archive order. Directories and symbolic links
     /// are left out: they are never read.
     entries: Vec<Entry>,
+    /// Entry position by name; the first entry wins for duplicate names.
+    by_name: HashMap<String, usize>,
     limits: BookLimits,
 }
 
@@ -96,9 +99,14 @@ impl GuardedZip {
             entries.push(Entry { name, index, size });
         }
 
+        let mut by_name = HashMap::with_capacity(entries.len());
+        for (position, entry) in entries.iter().enumerate() {
+            by_name.entry(entry.name.clone()).or_insert(position);
+        }
         Ok(Self {
             archive: Mutex::new(archive),
             entries,
+            by_name,
             limits,
         })
     }
@@ -107,8 +115,9 @@ impl GuardedZip {
         &self.entries
     }
 
-    pub(crate) fn find(&self, name: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.name == name)
+    /// The position in [`GuardedZip::entries`] of the entry called `name`.
+    pub(crate) fn position(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
     }
 
     /// Reads one entry, refusing more bytes than `cap` or than declared.

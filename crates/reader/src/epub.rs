@@ -100,10 +100,10 @@ impl EpubSource {
             let image_name = if manifest.media_type().starts_with("image/") {
                 Some(doc_name.to_owned())
             } else {
-                let Some(doc) = zip.find(doc_name) else {
+                let Some(doc) = zip.position(doc_name) else {
                     continue;
                 };
-                let markup = zip.read(doc, limits.max_document_size)?;
+                let markup = zip.read(&zip.entries()[doc], limits.max_document_size)?;
                 let scan = scan_markup(&markup);
                 if !fixed_layout && scan.text_chars > TEXT_PAGE_CHARS {
                     return Err(ReaderError::ReflowableEpub);
@@ -115,9 +115,8 @@ impl EpubSource {
                 continue;
             };
             let Some(position) = zip
-                .entries()
-                .iter()
-                .position(|e| e.name == image_name && is_image_name(&e.name))
+                .position(&image_name)
+                .filter(|_| is_image_name(&image_name))
             else {
                 continue;
             };
