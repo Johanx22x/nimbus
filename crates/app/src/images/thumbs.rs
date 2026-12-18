@@ -8,11 +8,20 @@
 //! which may hold an address, is never written down), holding:
 //!
 //! - [`MAGIC`];
+//! - three bytes with the image's average colour (red, green, blue), its
+//!   placeholder while it loads ([`ThumbStore::tone`]);
 //! - one byte with the length of the source's version, then the version:
 //!   the content hash of the downloaded original, or a file's size and
 //!   modification time. A thumbnail whose version no longer matches its
 //!   source is out of date and is made again;
 //! - the image, as JPEG when it is opaque and PNG when it is not.
+//!
+//! Files of the first format, [`MAGIC_V1`], have no colour and are read
+//! as they are; the image cache writes the colour in once it has decoded
+//! one ([`ThumbStore::retone`]), without encoding the image again.
+//!
+//! The colours of every thumbnail are read when the folder opens, so a
+//! placeholder can take its image's colour before the image is read.
 //!
 //! The folder is bounded: after each write the least recently used files
 //! are deleted until it holds at most its budget ([`DEFAULT_BUDGET`]).
@@ -38,8 +47,16 @@ use std::{
 
 use sha2::{Digest as _, Sha256};
 
-/// The first bytes of every thumbnail file.
-pub const MAGIC: &[u8; 8] = b"TENOTHB1";
+/// The first bytes of every thumbnail file written now.
+pub const MAGIC: &[u8; 8] = b"TENOTHB2";
+
+/// The first bytes of a thumbnail file of the first format, without a
+/// colour.
+pub const MAGIC_V1: &[u8; 8] = b"TENOTHB1";
+
+/// The bytes before the version: the magic and, from the second format
+/// on, the colour.
+const HEADER: usize = 8 + 3;
 
 /// The default budget of the folder: about 2,000 covers at 480×720.
 pub const DEFAULT_BUDGET: u64 = 192 * 1024 * 1024;
@@ -59,12 +76,16 @@ const TMP_PREFIX: &str = ".tmp-";
 pub struct Thumb {
     /// The version of the source it was made from.
     pub version: String,
+    /// The image's average colour, unless the file is of the first format.
+    pub tone: Option<[u8; 3]>,
     /// The encoded image.
     pub bytes: Vec<u8>,
 }
 
 struct Entry {
     size: u64,
+    /// The image's average colour, if the file has one.
+    tone: Option<[u8; 3]>,
     /// When it was last used: wall-clock seconds, then the order of use
     /// within this run, so two uses in one second are told apart.
     used: (u64, u64),
@@ -133,6 +154,7 @@ impl ThumbStore {
                     name.to_owned(),
                     Entry {
                         size: meta.len(),
+                        tone: read_tone(&item.path()),
                         used,
                     },
                 );
@@ -170,6 +192,7 @@ impl ThumbStore {
                 let used = index.use_now();
                 if let Some(file) = index.files.get_mut(&name) {
                     file.used = used;
+                    file.tone = thumb.as_ref().and_then(|t| t.tone);
                 }
             }
             Ok(thumb)
@@ -185,21 +208,48 @@ impl ThumbStore {
     }
 
     /// Writes `image` as the thumbnail under `key`, made from a source at
-    /// `version`, then keeps the folder within its budget.
+    /// `version`, with its average colour, then keeps the folder within
+    /// its budget.
     ///
     /// # Errors
     ///
     /// If the image cannot be encoded or the file written.
     pub fn put(&self, key: &str, version: &str, image: &image::RgbaImage) -> io::Result<()> {
+        let mut encoded = Vec::with_capacity(64 * 1024);
+        encode(image, &mut encoded)?;
+        self.write(key, version, tone(image.as_raw(), false), &encoded)
+    }
+
+    /// Writes `thumb` again with its colour `tone`, without encoding its
+    /// image again: for a file of the first format, once its image is
+    /// decoded and its colour known.
+    ///
+    /// # Errors
+    ///
+    /// If the file cannot be written.
+    pub fn retone(&self, key: &str, thumb: &Thumb, tone: [u8; 3]) -> io::Result<()> {
+        self.write(key, &thumb.version, tone, &thumb.bytes)
+    }
+
+    /// The average colour of the thumbnail under `key`, if it is held and
+    /// has one. No disk access: the colours are read when the folder
+    /// opens and kept up as files are written.
+    #[must_use]
+    pub fn tone(&self, key: &str) -> Option<[u8; 3]> {
+        self.index().files.get(&name(key)).and_then(|f| f.tone)
+    }
+
+    fn write(&self, key: &str, version: &str, tone: [u8; 3], encoded: &[u8]) -> io::Result<()> {
         let version = version.as_bytes();
         let Ok(len) = u8::try_from(version.len()) else {
             return Err(io::Error::other("the version is too long"));
         };
-        let mut out = Vec::with_capacity(64 * 1024);
+        let mut out = Vec::with_capacity(HEADER + 1 + version.len() + encoded.len());
         out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&tone);
         out.push(len);
         out.extend_from_slice(version);
-        encode(image, &mut out)?;
+        out.extend_from_slice(encoded);
 
         let name = name(key);
         let tmp = self.dir.join(format!(
@@ -226,6 +276,7 @@ impl ThumbStore {
             name.clone(),
             Entry {
                 size: out.len() as u64,
+                tone: Some(tone),
                 used,
             },
         );
@@ -237,8 +288,8 @@ impl ThumbStore {
     /// Deletes the thumbnail under `key`, if any.
     pub fn remove(&self, key: &str) {
         let name = name(key);
-        let _ = fs::remove_file(self.dir.join(&name));
         self.index().remove(&name);
+        let _ = fs::remove_file(self.dir.join(&name));
     }
 
     /// Deletes every thumbnail.
@@ -247,14 +298,15 @@ impl ThumbStore {
     ///
     /// If a file cannot be deleted.
     pub fn clear(&self) -> io::Result<()> {
-        let mut index = self.index();
-        for name in index.files.keys() {
+        // Unlinked after the lock is let go: the UI thread looks colours up
+        // under it, and must not wait on the disk.
+        let files = std::mem::take(&mut *self.index()).files;
+        for name in files.keys() {
             match fs::remove_file(self.dir.join(name)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
             }
         }
-        *index = Index::default();
         Ok(())
     }
 
@@ -267,6 +319,7 @@ impl ThumbStore {
     /// Deletes the least recently used files, never `keep`, until the
     /// folder is within its budget.
     fn evict(&self, keep: Option<&str>) {
+        let mut gone = Vec::new();
         let mut index = self.index();
         while index.total > self.budget {
             let Some(oldest) = index
@@ -278,8 +331,13 @@ impl ThumbStore {
             else {
                 break;
             };
-            let _ = fs::remove_file(self.dir.join(&oldest));
             index.remove(&oldest);
+            gone.push(oldest);
+        }
+        // Unlinked after the lock is let go, as in `clear`.
+        drop(index);
+        for name in gone {
+            let _ = fs::remove_file(self.dir.join(name));
         }
     }
 
@@ -313,18 +371,64 @@ fn encode(image: &image::RgbaImage, out: &mut Vec<u8>) -> io::Result<()> {
     result.map_err(io::Error::other)
 }
 
-/// The version and image of a thumbnail file, or `None` if it is not one.
+/// The average colour of `pixels`, four bytes each, red first unless
+/// `bgra`, weighted by their alpha. Samples a few thousand of them: a
+/// placeholder needs no more.
+#[must_use]
+pub fn tone(pixels: &[u8], bgra: bool) -> [u8; 3] {
+    const SAMPLES: usize = 4096;
+    let count = pixels.len() / 4;
+    let step = (count / SAMPLES).max(1);
+    let mut sum = [0u64; 3];
+    let mut weight = 0u64;
+    for pixel in pixels.as_chunks::<4>().0.iter().step_by(step) {
+        let alpha = u64::from(pixel[3]);
+        for (total, channel) in sum.iter_mut().zip(&pixel[..3]) {
+            *total += u64::from(*channel) * alpha;
+        }
+        weight += alpha;
+    }
+    if weight == 0 {
+        return [0; 3];
+    }
+    let [mut r, g, mut b] = sum.map(|total| u8::try_from(total / weight).unwrap_or(u8::MAX));
+    if bgra {
+        std::mem::swap(&mut r, &mut b);
+    }
+    [r, g, b]
+}
+
+/// The colour in the header of the file at `path`, if it has one.
+fn read_tone(path: &Path) -> Option<[u8; 3]> {
+    use std::io::Read as _;
+    let mut head = [0; HEADER];
+    fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    let tone = head.strip_prefix(MAGIC.as_slice())?;
+    tone.try_into().ok()
+}
+
+/// The version, colour and image of a thumbnail file, or `None` if it is
+/// not one.
 fn parse(mut bytes: Vec<u8>) -> Option<Thumb> {
-    let rest = bytes.strip_prefix(MAGIC.as_slice())?;
+    let (tone, rest) = if let Some(rest) = bytes.strip_prefix(MAGIC.as_slice()) {
+        let (tone, rest) = rest.split_first_chunk::<3>()?;
+        (Some(*tone), rest)
+    } else {
+        (None, bytes.strip_prefix(MAGIC_V1.as_slice())?)
+    };
     let (&len, rest) = rest.split_first()?;
     let len = usize::from(len);
     if rest.len() <= len {
         return None;
     }
     let version = std::str::from_utf8(&rest[..len]).ok()?.to_owned();
-    let start = MAGIC.len() + 1 + len;
+    let start = bytes.len() - rest.len() + len;
     bytes.drain(..start);
-    Some(Thumb { version, bytes })
+    Some(Thumb {
+        version,
+        tone,
+        bytes,
+    })
 }
 
 /// The file name of `key`.
@@ -337,6 +441,12 @@ fn name(key: &str) -> String {
     }
     name.push_str(SUFFIX);
     name
+}
+
+/// The file name of `key`, for tests that lay out a folder.
+#[cfg(test)]
+pub(crate) fn file_name(key: &str) -> String {
+    name(key)
 }
 
 fn is_name(s: &str) -> bool {
@@ -429,6 +539,85 @@ mod tests {
         let reopened = ThumbStore::open(dir.path(), DEFAULT_BUDGET).unwrap();
         assert!(!dir.path().join(".tmp-1-1").exists());
         assert_eq!(reopened.used_bytes(), 0);
+    }
+
+    #[test]
+    fn each_thumbnail_keeps_its_colour_known_from_the_moment_the_folder_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ThumbStore::open(dir.path(), DEFAULT_BUDGET).unwrap();
+        let teal = image::RgbaImage::from_pixel(24, 36, image::Rgba([0, 128, 128, 255]));
+        store.put("cover", "v1", &teal).unwrap();
+        let near = |got: Option<[u8; 3]>, want: [u8; 3]| {
+            let got = got.expect("a colour");
+            assert!(
+                got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2),
+                "{got:?} is not {want:?}"
+            );
+        };
+        near(store.tone("cover"), [0, 128, 128]);
+        near(store.get("cover").unwrap().tone, [0, 128, 128]);
+        assert_eq!(store.tone("missing"), None);
+
+        // After a restart, before any image is read.
+        drop(store);
+        let store = ThumbStore::open(dir.path(), DEFAULT_BUDGET).unwrap();
+        near(store.tone("cover"), [0, 128, 128]);
+    }
+
+    #[test]
+    fn a_thumbnail_of_the_first_format_is_read_and_gets_its_colour() {
+        let dir = tempfile::tempdir().unwrap();
+        // As the first format wrote it: the magic, the version, the image.
+        let mut encoded = Vec::new();
+        encode(&opaque(8, 8), &mut encoded).unwrap();
+        let mut file = MAGIC_V1.to_vec();
+        file.push(2);
+        file.extend_from_slice(b"v1");
+        file.extend_from_slice(&encoded);
+        fs::write(dir.path().join(name("old")), &file).unwrap();
+
+        let store = ThumbStore::open(dir.path(), DEFAULT_BUDGET).unwrap();
+        assert_eq!(store.tone("old"), None);
+        let thumb = store.get("old").unwrap();
+        assert_eq!(
+            (thumb.version.as_str(), thumb.tone, &thumb.bytes),
+            ("v1", None, &encoded)
+        );
+
+        store.retone("old", &thumb, [1, 2, 3]).unwrap();
+        assert_eq!(store.tone("old"), Some([1, 2, 3]));
+        let again = store.get("old").unwrap();
+        assert_eq!(again.tone, Some([1, 2, 3]));
+        assert_eq!(again.bytes, encoded, "the image is not encoded again");
+        assert!(
+            fs::read(dir.path().join(name("old")))
+                .unwrap()
+                .starts_with(MAGIC)
+        );
+    }
+
+    #[test]
+    fn the_colour_is_the_average_of_what_is_seen() {
+        // Half red, half blue: purple.
+        let mut pixels = Vec::new();
+        for i in 0..100 {
+            pixels.extend_from_slice(if i % 2 == 0 {
+                &[255, 0, 0, 255]
+            } else {
+                &[0, 0, 255, 255]
+            });
+        }
+        assert_eq!(tone(&pixels, false), [127, 0, 127]);
+        // Clear pixels do not count.
+        let mut clear = vec![0, 255, 0, 255];
+        clear.extend_from_slice(&[255, 0, 0, 0]);
+        assert_eq!(tone(&clear, false), [0, 255, 0]);
+        assert_eq!(tone(&[9, 9, 9, 0], false), [0, 0, 0], "nothing seen");
+        // Blue first: read the other way round.
+        assert_eq!(tone(&[10, 20, 30, 255], true), [30, 20, 10]);
+        // A large image is sampled, still evenly.
+        let big = image::RgbaImage::from_pixel(1000, 1000, image::Rgba([40, 50, 60, 255]));
+        assert_eq!(tone(big.as_raw(), false), [40, 50, 60]);
     }
 
     #[test]

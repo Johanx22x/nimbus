@@ -704,6 +704,7 @@ fn covers_show_only_while_they_load(cx: &mut TestAppContext) {
         pages: 1,
         fetches: 1,
         art: 1,
+        artwork: 1,
     };
     let images = cx.new(|_| ImageCache::with_lanes(1024 * 1024, lanes));
     let services = cx.new(|_| Services::detached());

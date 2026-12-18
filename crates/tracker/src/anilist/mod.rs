@@ -470,6 +470,12 @@ impl WireEntryMedia {
         let c = self.cover_image.as_ref()?;
         loose_image(c.get("extraLarge")).or_else(|| loose_image(c.get("large")))
     }
+
+    /// The cover's colour, if it is a `#rrggbb` string.
+    fn cover_color(&self) -> Option<crate::Rgb> {
+        let c = self.cover_image.as_ref()?;
+        crate::Rgb::parse_hex(c.get("color")?.as_str()?)
+    }
 }
 
 #[derive(Deserialize)]
@@ -518,6 +524,7 @@ impl WireEntry {
             return Ok(None);
         };
         let cover = wire.cover();
+        let cover_color = wire.cover_color();
         let banner = loose_image(wire.banner_image.as_ref());
         let media = wire.media.into_media(kind)?;
         let status = parse_status(
@@ -555,6 +562,7 @@ impl WireEntry {
                 advanced_scores: self.advanced_scores.filter(|v| !v.is_null()),
             },
             cover,
+            cover_color,
             banner,
         }))
     }

@@ -48,6 +48,17 @@ pub struct Cached {
     pub stale: bool,
 }
 
+/// What the index says of a copy on disk, found by [`Fetcher::peek`]
+/// without opening its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peek {
+    /// The SHA-256 the file had when it was stored, as
+    /// [`CachedImage::sha256`].
+    pub sha256: String,
+    /// As [`Cached::stale`].
+    pub stale: bool,
+}
+
 /// Wall-clock seconds, injectable so tests can move a week ahead.
 pub(crate) trait Clock: Send + Sync {
     fn now(&self) -> u64;
@@ -196,6 +207,37 @@ impl Fetcher {
         Ok(Some(Cached {
             stale: age >= self.limits.revalidate_after.as_secs(),
             image: self.image(&key, &entry),
+        }))
+    }
+
+    /// What the index says of the copy of `url` on disk, without opening
+    /// its file: whether there is one, the content hash it was stored
+    /// with and whether it is due a check with the server. For telling
+    /// whether something derived from the copy, such as a thumbnail, is
+    /// still current; the file itself is not checked, so read it through
+    /// [`Fetcher::cached`] or [`Fetcher::fetch`]. `Ok(None)` as for
+    /// [`Fetcher::cached`], damage aside. Never blocks on the network or
+    /// reads a file; counts as a use for pruning.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fetcher::cached`].
+    pub fn peek(&self, url: &str) -> Result<Option<Peek>> {
+        let target = url::check(url, &self.limits.allowed_hosts, self.scheme)?;
+        let key = cache::key(&target.url);
+        let claim = self.claim(&key);
+        let Ok(_turn) = claim.slot.try_lock() else {
+            return Ok(None);
+        };
+        let now = self.clock.now();
+        let mut cache = self.cache();
+        let Some((entry, _)) = cache.get(&key) else {
+            return Ok(None);
+        };
+        cache.touch(&key, now)?;
+        Ok(Some(Peek {
+            stale: now.saturating_sub(entry.validated) >= self.limits.revalidate_after.as_secs(),
+            sha256: entry.sha256,
         }))
     }
 
