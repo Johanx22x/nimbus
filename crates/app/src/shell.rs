@@ -18,7 +18,7 @@ use crate::{
         portal,
     },
     i18n::Translate,
-    images::{DEFAULT_BUDGET, ImageCache},
+    images::{DEFAULT_BUDGET, ImageCache, Lanes},
     prefs::{self, Prefs},
     services::{
         self, Services,
@@ -157,7 +157,7 @@ pub fn run() -> ExitCode {
         })
         .detach();
 
-        let images = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let images = cx.new(|_| ImageCache::with_lanes(DEFAULT_BUDGET, Lanes::for_machine()));
         // One cover downloader per app; it locks its cache folder.
         let covers = Covers::default_dir().map_or_else(
             || Covers::without(CoverMode::GeneratedNoCache),
@@ -174,7 +174,10 @@ pub fn run() -> ExitCode {
                 Prefs::record(cx, |s| s.window = Some(geometry));
                 true
             });
-            cx.new(|cx| AppRoot::new(images, services, window, cx))
+            cx.new(|cx| {
+                follow_scale(&images, window, cx);
+                AppRoot::new(images, services, window, cx)
+            })
         });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -204,6 +207,22 @@ pub fn run() -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// Sizes artwork for the screen the window is on, now and whenever it
+/// moves to another: the scale changes along with the bounds.
+fn follow_scale<T: 'static>(
+    images: &gpui::Entity<ImageCache>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<T>,
+) {
+    images.update(cx, |c, _| c.set_scale(window.scale_factor()));
+    let images = images.clone();
+    cx.observe_window_bounds(window, move |_, window, cx| {
+        let scale = window.scale_factor();
+        images.update(cx, |c, _| c.set_scale(scale));
+    })
+    .detach();
 }
 
 /// How long a launch waits for the writer lock: a copy that is quitting
