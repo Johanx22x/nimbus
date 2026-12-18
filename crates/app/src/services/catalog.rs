@@ -26,8 +26,8 @@ use std::{
 use tracker::{
     AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
     CharacterCredit, Credits, DiscoverFilters, DiscoverList, EpisodeInfo, Error, Genre, MediaCard,
-    MediaDetails, MediaKind, PageRequest, ResultPage, SearchQuery, StaffCredit, Tag, TimeRange,
-    TitleLanguage, Tracker, UserId, WorkFacts, sync::WorkKey as RemoteKey,
+    MediaDetails, MediaKind, PageRequest, RemoteId, ResultPage, SearchQuery, StaffCredit, StudioId,
+    Tag, TimeRange, TitleLanguage, Tracker, UserId, WorkFacts, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -361,6 +361,17 @@ impl Catalog {
                 },
             )
         })
+    }
+
+    /// One page of a studio's works, by id, with the tag it was read
+    /// under: what a Discover list of the studio is narrowed to. A read
+    /// of its own, apart from the lists it narrows.
+    pub fn studio_media(
+        &self,
+        studio: StudioId,
+        page: PageRequest,
+    ) -> (Result<ResultPage<RemoteId>, Error>, ReadTag) {
+        self.read(|token, _| self.tracker.studio_media(token, studio, page))
     }
 
     /// The genres a Discover list can be narrowed by.

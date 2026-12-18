@@ -293,7 +293,7 @@ pub fn format_label(f: MediaFormat) -> &'static str {
     }
 }
 
-fn source_label(s: SourceMaterial) -> &'static str {
+pub(crate) fn source_label(s: SourceMaterial) -> &'static str {
     match s {
         SourceMaterial::Original => "source-original",
         SourceMaterial::Manga => "source-manga",

@@ -2,12 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A select that picks several options, in groups, with a filter: the
-//! prototype's "Genres and tags" control. The trigger looks like a
-//! [`Select`](super::select::Select)'s and names the first choice and how
-//! many more ("Drama, +2"). Its menu has a filter field on top, one
-//! heading per group and a check row per option, and a Clear row while
-//! anything is chosen. The rows are virtualised: a tracker has hundreds of
-//! tags.
+//! prototype's "Genres and tags" control, and without the filter its
+//! Format and Status checklists. The trigger looks like a
+//! [`Select`](super::select::Select)'s and names the choices ("Drama,
+//! not Ecchi"). Its menu has a filter field on top, one heading per group
+//! and a check row per option, and a Clear row while anything is chosen.
+//! The rows are virtualised: a tracker has hundreds of tags.
+//!
+//! A cycling select ([`MultiSelect::cycling`]) takes each option through
+//! three states, one per press: picked in (the accent, a tick), picked
+//! out (red, a dash, struck through) and back to none. A legend says so
+//! above the rows.
 //!
 //! The menu stays open while options are toggled. From the keyboard:
 //! Enter, Space or Down on the trigger open it with the filter focused;
@@ -58,6 +63,8 @@ pub struct Group {
     pub labels: Vec<SharedString>,
     /// The options chosen.
     pub chosen: HashSet<SharedString>,
+    /// The options picked out, in a cycling select.
+    pub excluded: HashSet<SharedString>,
 }
 
 impl Group {
@@ -90,6 +97,13 @@ pub struct Labels {
     pub clear: SharedString,
     /// In place of the rows when the filter matches nothing.
     pub no_match: SharedString,
+    /// Before an option picked out, on the trigger: "not".
+    pub excluded: SharedString,
+    /// The legend of a cycling select: the first press, the second, the
+    /// third.
+    pub legend: Option<[SharedString; 3]>,
+    /// A note under the rows.
+    pub note: Option<SharedString>,
 }
 
 /// What the select reports.
@@ -114,6 +128,7 @@ enum Row {
 }
 
 /// The select.
+#[allow(clippy::struct_excessive_bools)] // Separate switches of the control.
 pub struct MultiSelect {
     id: SharedString,
     groups: Vec<Group>,
@@ -128,6 +143,10 @@ pub struct MultiSelect {
     follow: bool,
     focus: FocusHandle,
     filter: Entity<TextField>,
+    /// Whether the menu has the filter field.
+    filterable: bool,
+    /// Whether a press cycles in, out and none.
+    cycle: bool,
     list: UniformListScrollHandle,
     _filter_events: Subscription,
 }
@@ -177,11 +196,28 @@ impl MultiSelect {
             follow: false,
             focus: cx.focus_handle().tab_stop(true),
             filter,
+            filterable: true,
+            cycle: false,
             list: UniformListScrollHandle::new(),
             _filter_events: filter_events,
         };
         this.refilter(cx);
         this
+    }
+
+    /// Each press takes an option in, out, then back to none.
+    #[must_use]
+    pub fn cycling(mut self) -> Self {
+        self.cycle = true;
+        self
+    }
+
+    /// A short checklist: no filter field, and the keyboard stays on the
+    /// trigger.
+    #[must_use]
+    pub fn without_filter(mut self) -> Self {
+        self.filterable = false;
+        self
     }
 
     /// Whether the menu is open.
@@ -219,23 +255,30 @@ impl MultiSelect {
         cx.notify();
     }
 
-    /// What the trigger shows: the first choice and how many more.
+    /// What the trigger shows: the choices in, then those out, each by
+    /// its label, in the order shown.
     #[must_use]
     pub fn label(&self) -> Option<SharedString> {
-        let mut chosen = self.groups.iter().flat_map(|g| {
+        let ordered = |g: &Group, set: &HashSet<SharedString>| -> Vec<SharedString> {
             g.options
                 .iter()
-                .filter(|o| g.chosen.contains(*o))
-                .chain(g.chosen.iter().filter(|c| !g.options.contains(c)))
+                .filter(|o| set.contains(*o))
+                .chain(set.iter().filter(|c| !g.options.contains(c)))
                 .map(|name| g.shown_name(name))
-        });
-        let first = chosen.next()?;
-        let more = chosen.count();
-        Some(if more == 0 {
-            first
-        } else {
-            format!("{first}, +{more}").into()
-        })
+                .collect()
+        };
+        let mut parts: Vec<String> = Vec::new();
+        for g in &self.groups {
+            parts.extend(ordered(g, &g.chosen).iter().map(ToString::to_string));
+        }
+        for g in &self.groups {
+            parts.extend(
+                ordered(g, &g.excluded)
+                    .iter()
+                    .map(|n| format!("{} {n}", self.labels.excluded)),
+            );
+        }
+        (!parts.is_empty()).then(|| parts.join(", ").into())
     }
 
     /// Opens the menu, with the filter focused.
@@ -247,7 +290,9 @@ impl MultiSelect {
         self.follow = false;
         self.highlighted = self.first_option();
         self.list.scroll_to_item(0, gpui::ScrollStrategy::Top);
-        window.focus(&self.filter.focus_handle(cx), cx);
+        if self.filterable {
+            window.focus(&self.filter.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
@@ -290,9 +335,15 @@ impl MultiSelect {
         let (g, name) = (*g, self.groups[*g].options[*o].clone());
         self.highlighted = Some(ix);
         // Shown at once; the owner hands the choice back as it keeps it.
-        let chosen = &mut self.groups[g].chosen;
-        if !chosen.remove(&name) {
-            chosen.insert(name.clone());
+        let group = &mut self.groups[g];
+        if self.cycle {
+            if group.chosen.remove(&name) {
+                group.excluded.insert(name.clone());
+            } else if !group.excluded.remove(&name) {
+                group.chosen.insert(name.clone());
+            }
+        } else if !group.chosen.remove(&name) {
+            group.chosen.insert(name.clone());
         }
         cx.emit(MultiSelectEvent::Toggled { group: g, name });
         cx.notify();
@@ -301,6 +352,7 @@ impl MultiSelect {
     fn clear(&mut self, cx: &mut Context<Self>) {
         for g in &mut self.groups {
             g.chosen.clear();
+            g.excluded.clear();
         }
         cx.emit(MultiSelectEvent::Cleared);
         cx.notify();
@@ -330,7 +382,21 @@ impl MultiSelect {
 
     fn trigger_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
-        if k.modifiers.modified() || self.open {
+        if k.modifiers.modified() {
+            return;
+        }
+        if self.open {
+            // Without a filter field the keys stay here.
+            if !self.filterable {
+                if matches!(k.key.as_str(), "enter" | "space") {
+                    if let Some(ix) = self.highlighted {
+                        self.toggle_row(ix, cx);
+                    }
+                    cx.stop_propagation();
+                } else {
+                    self.menu_key(e, window, cx);
+                }
+            }
             return;
         }
         if matches!(k.key.as_str(), "enter" | "space" | "down") {
@@ -395,9 +461,21 @@ impl MultiSelect {
             Row::Option(g, o) => {
                 let name = self.groups[g].options[o].clone();
                 let shown = self.groups[g].shown(o);
-                let on = self.groups[g].chosen.contains(&name);
+                let state = if self.groups[g].chosen.contains(&name) {
+                    Mark::In
+                } else if self.groups[g].excluded.contains(&name) {
+                    Mark::Out
+                } else {
+                    Mark::None
+                };
                 let lit = self.highlighted == Some(ix);
                 let selector = format!("{}-option-{g}-{o}", self.id);
+                let (fg, tint) = match state {
+                    Mark::In if self.cycle => (c.accent_hover, Some(c.accent)),
+                    Mark::In => (c.text, None),
+                    Mark::Out => (c.error, Some(c.error)),
+                    Mark::None => (c.text_sub, None),
+                };
                 div()
                     .id(("option", ix))
                     .debug_selector(move || selector.clone())
@@ -409,9 +487,10 @@ impl MultiSelect {
                     .rounded(px(7.0))
                     .text_size(theme.text.body)
                     .line_height(relative(theme.line.control))
-                    .text_color(if on { c.text } else { c.text_sub })
+                    .text_color(fg)
+                    .when_some(tint, |d, t| d.bg(gpui::Rgba { a: 0.08, ..t }))
                     .when(lit, |d| d.bg(c.surface_raised))
-                    .hover(move |s| s.bg(c.surface_raised).text_color(c.text))
+                    .hover(move |s| s.bg(c.surface_raised))
                     .cursor_pointer()
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.highlighted != Some(ix) {
@@ -420,8 +499,15 @@ impl MultiSelect {
                         }
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_row(ix, cx)))
-                    .child(check_box(on, &theme))
-                    .child(div().flex_1().min_w_0().truncate().child(shown))
+                    .child(check_box(state, &theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(state == Mark::Out, gpui::Styled::line_through)
+                            .child(shown),
+                    )
                     .into_any_element()
             }
         }
@@ -430,7 +516,10 @@ impl MultiSelect {
     fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let any_chosen = self.groups.iter().any(|g| !g.chosen.is_empty());
+        let any_chosen = self
+            .groups
+            .iter()
+            .any(|g| !g.chosen.is_empty() || !g.excluded.is_empty());
         #[allow(clippy::cast_precision_loss)] // A few thousand rows at most.
         let list_h = (ROW * self.rows.len() as f32).min(LIST_MAX);
         let id = self.id.clone();
@@ -466,12 +555,28 @@ impl MultiSelect {
                     this.close(cx);
                 }
             }))
-            .child(
-                div()
-                    .debug_selector(move || filter_selector.clone())
-                    .child(self.filter.clone()),
-            )
+            .when(self.filterable, |d| {
+                d.child(
+                    div()
+                        .debug_selector(move || filter_selector.clone())
+                        .child(self.filter.clone()),
+                )
+            })
+            .when_some(self.labels.legend.clone().filter(|_| self.cycle), |d, l| {
+                d.child(legend(&l, &theme))
+            })
             .child(rows)
+            .when_some(self.labels.note.clone(), |d, note| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .pb(theme.spacing.xs)
+                        .text_size(theme.text.small)
+                        .line_height(relative(theme.line.card))
+                        .text_color(c.text_muted)
+                        .child(note),
+                )
+            })
             .when(self.rows.is_empty(), |d| {
                 d.child(
                     div()
@@ -510,9 +615,23 @@ impl MultiSelect {
     }
 }
 
-/// The check box of an option row.
-fn check_box(on: bool, theme: &Theme) -> impl IntoElement {
+/// How an option row is marked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    None,
+    In,
+    Out,
+}
+
+/// The check box of an option row: a tick in the accent for an option
+/// in, a dash in red for one out.
+fn check_box(mark: Mark, theme: &Theme) -> impl IntoElement {
     let c = theme.colors;
+    let fill = match mark {
+        Mark::In => Some((c.accent, Icon::Check)),
+        Mark::Out => Some((c.error, Icon::Minus)),
+        Mark::None => None,
+    };
     div()
         .size(px(16.0))
         .flex_none()
@@ -521,10 +640,34 @@ fn check_box(on: bool, theme: &Theme) -> impl IntoElement {
         .justify_center()
         .rounded(px(4.0))
         .border_1()
-        .border_color(if on { c.accent } else { c.border_strong })
-        .when(on, |d| {
-            d.bg(c.accent).child(icon(Icon::Check, 12.0, c.on_accent))
-        })
+        .border_color(fill.map_or(c.border_strong, |(f, _)| f))
+        .when_some(fill, |d, (f, i)| d.bg(f).child(icon(i, 12.0, c.on_accent)))
+}
+
+/// The legend of a cycling select: a swatch for in, one for out, and
+/// what the third press does.
+fn legend(words: &[SharedString; 3], theme: &Theme) -> impl IntoElement {
+    let c = theme.colors;
+    let swatch = |color: gpui::Rgba| div().size(px(12.0)).flex_none().rounded(px(3.0)).bg(color);
+    let item = |sw: Option<gpui::Rgba>, text: SharedString| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .children(sw.map(swatch))
+            .child(text)
+    };
+    div()
+        .px(px(10.0))
+        .flex()
+        .flex_wrap()
+        .gap(theme.spacing.md)
+        .text_size(theme.text.small)
+        .line_height(relative(theme.line.card))
+        .text_color(c.text_muted)
+        .child(item(Some(c.accent), words[0].clone()))
+        .child(item(Some(c.error), words[1].clone()))
+        .child(item(None, words[2].clone()))
 }
 
 impl Render for MultiSelect {
@@ -625,6 +768,7 @@ mod tests {
             options: options.iter().map(|o| (*o).to_owned().into()).collect(),
             labels: Vec::new(),
             chosen: chosen.iter().map(|o| (*o).to_owned().into()).collect(),
+            excluded: HashSet::new(),
         }
     }
 
@@ -646,6 +790,8 @@ mod tests {
                 filter: "Filter".into(),
                 clear: "Clear".into(),
                 no_match: "No match".into(),
+                excluded: "not".into(),
+                ..Labels::default()
             };
             MultiSelect::new("genres", groups, labels, cx)
         });
@@ -690,7 +836,7 @@ mod tests {
         );
         assert_eq!(
             select.read_with(cx, |s, _| s.label()),
-            Some("Drama, +1".into())
+            Some("Drama, Time Skip".into())
         );
         let clear = cx.debug_bounds("genres-clear").expect("the clear row");
         cx.simulate_click(clear.center(), Modifiers::none());
@@ -742,7 +888,7 @@ mod tests {
         });
         assert_eq!(
             select.read_with(cx, |s, _| s.label()),
-            Some("Comedy, +1".into()),
+            Some("Comedy, Drama".into()),
             "in the order shown"
         );
     }
