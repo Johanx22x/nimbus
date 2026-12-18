@@ -52,7 +52,8 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
 - The change does one thing, and its description says why.
 - New tests fail without the change.
 - No copied code; a new dependency is listed in docs/third-party.md.
-- No third-party names outside their integration and docs/third-party.md.
+- No third-party names outside the places listed under "Naming third
+  parties" below.
 - Untrusted input is handled per the security baseline.
 - An ADR exists if the change makes a lasting decision.
 - An automated code review ran at high effort. A security review also ran
@@ -103,6 +104,29 @@ Issue → branch → pull request → CI → review → merge by the maintainer.
   merge would keep it in the history.
 - Local configuration, databases, logs and tokens live in XDG folders
   outside the repository; `.gitignore` and the hooks block them.
+
+### Naming third parties
+
+Other apps and online services (trackers, players, readers, sites) are
+not named in the repository: code, docs and user-facing text say "the
+tracker", "the player" and so on. Our own dependencies and the platform
+we build on (crates, GPUI, mpv, desktop standards) are not covered: they
+are named where they are used, and listed in docs/third-party.md. These
+are the only exceptions:
+
+- **The integration's own module.** A tracker adapter names its service
+  in its own module, a folder under `crates/tracker/src/` named after the
+  service, and at the seam that picks the default adapter
+  (`crates/tracker/src/lib.rs`). Nothing
+  outside them uses the name; other code goes through the `Tracker`
+  trait.
+- **docs/third-party.md**, the register, which must name what it lists.
+- **Spike reports and spike code** (`docs/spikes/`, `spikes/`). They
+  record research, so they name what was tested, read or compared.
+
+Anything else, such as a comment comparing Teno with another app, uses a
+neutral description. Sources of content are never named, not even in
+these places (ADR 0004).
 
 ## Definition of done
 
