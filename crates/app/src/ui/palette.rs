@@ -279,7 +279,12 @@ impl Palette {
             .filter(|ix| self.route(rows[*ix]).is_some())
             .or_else(|| rows.iter().position(|r| self.route(*r).is_some()))
             .unwrap_or(0);
-        self.reveal(false);
+        // Only a new highlight is scrolled to: a refresh that keeps it
+        // leaves the results where the user scrolled them. A new query
+        // (`keep` is `None`) starts on its best match.
+        if keep.is_none() || self.selected_id() != keep {
+            self.reveal(false);
+        }
         cx.notify();
     }
 
@@ -656,6 +661,35 @@ mod tests {
             first.top() - area.top() > px(20.0),
             "and its heading shows above it"
         );
+    }
+
+    #[gpui::test]
+    fn a_refresh_keeps_the_results_where_the_wheel_left_them(cx: &mut TestAppContext) {
+        let (palette, cx) = open(cx);
+        let scroll = palette.read_with(cx, |p, _| p.scroll.clone());
+        let at = bounds(cx, "palette-results").center();
+        crate::scroll::testing::assert_wheel_is_eased(cx, &scroll, at);
+        // More notches, then let the motion finish: the clock jumps past it.
+        for _ in 0..10 {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -1.0)),
+                ..Default::default()
+            });
+        }
+        let later = std::time::Instant::now() + Duration::from_secs(5);
+        cx.update(|_, cx| cx.set_global(crate::scroll::ScrollClock::new(move || later)));
+        bounds(cx, "palette-results");
+        let scrolled = scroll.handle().offset().y;
+        assert!(
+            !shows(cx, "palette-row-0"),
+            "the wheel moved the first row out"
+        );
+        // The library changes; the highlight stays on the same work.
+        palette.update(cx, Palette::refresh_local);
+        bounds(cx, "palette-results");
+        bounds(cx, "palette-results");
+        assert_eq!(scroll.handle().offset().y, scrolled);
     }
 
     #[gpui::test]
