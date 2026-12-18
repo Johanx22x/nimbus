@@ -34,6 +34,24 @@ pub trait CoverFetch: Send + Sync {
     /// Why the download or the cache failed.
     fn fetch(&self, url: &ImageUrl) -> Result<Vec<u8>, String>;
 
+    /// How many times the cache was emptied so far. A request notes it
+    /// when it is made, and passes it to [`CoverFetch::fetch_since`].
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    /// [`CoverFetch::fetch`] for a request made at `generation`: if the
+    /// cache was emptied since, even before the download started (a load
+    /// that waited in a queue), nothing is kept or returned.
+    ///
+    /// # Errors
+    ///
+    /// As [`CoverFetch::fetch`], and when the cache was emptied since.
+    fn fetch_since(&self, url: &ImageUrl, generation: u64) -> Result<Vec<u8>, String> {
+        let _ = generation;
+        self.fetch(url)
+    }
+
     /// Deletes every cover kept on disk. Blocking. The default keeps
     /// nothing, so it has nothing to delete.
     ///
@@ -84,21 +102,27 @@ impl DiskCovers {
     }
 }
 
-/// Runs `fetch`, and drops what it got if the cache was emptied while it
-/// ran: the download landed in the cache after the clear, so `remove`
-/// takes it out again, and the caller gets nothing it could show.
+/// Runs `fetch` for a request made at generation `asked`, and drops
+/// what it got if the cache was emptied since: the download landed in
+/// the cache after the clear, so `remove` takes it out again, and the
+/// caller gets nothing it could show. A request made before a clear is
+/// not even downloaded.
 fn unless_cleared(
     generation: &AtomicU64,
+    asked: u64,
     fetch: impl FnOnce() -> Result<Vec<u8>, String>,
     remove: impl FnOnce(),
 ) -> Result<Vec<u8>, String> {
-    let started = generation.load(Ordering::SeqCst);
+    const CLEARED: &str = "the cover cache was emptied after the cover was asked for";
+    if generation.load(Ordering::SeqCst) != asked {
+        return Err(CLEARED.into());
+    }
     let got = fetch();
-    if generation.load(Ordering::SeqCst) == started {
+    if generation.load(Ordering::SeqCst) == asked {
         got
     } else {
         remove();
-        Err("the cover cache was emptied during the download".into())
+        Err(CLEARED.into())
     }
 }
 
@@ -119,8 +143,17 @@ fn retry_missing(mut read: impl FnMut() -> Result<Vec<u8>, ReadError>) -> Result
 
 impl CoverFetch for DiskCovers {
     fn fetch(&self, url: &ImageUrl) -> Result<Vec<u8>, String> {
+        self.fetch_since(url, self.generation())
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn fetch_since(&self, url: &ImageUrl, generation: u64) -> Result<Vec<u8>, String> {
         unless_cleared(
             &self.generation,
+            generation,
             || retry_missing(|| self.read(url)),
             || {
                 if let Err(e) = self.fetcher.remove(url.as_str()) {
@@ -294,6 +327,7 @@ mod tests {
         let removed = std::cell::Cell::new(false);
         let got = unless_cleared(
             &generation,
+            0,
             || {
                 // The cache is emptied while the image downloads.
                 generation.fetch_add(1, Ordering::SeqCst);
@@ -305,9 +339,23 @@ mod tests {
         assert!(removed.get(), "taken out of the cache again");
 
         removed.set(false);
-        let got = unless_cleared(&generation, || Ok(vec![2]), || removed.set(true));
+        let got = unless_cleared(&generation, 1, || Ok(vec![2]), || removed.set(true));
         assert_eq!(got, Ok(vec![2]));
         assert!(!removed.get());
+
+        // Asked for before the clear, downloaded after: not downloaded.
+        let fetched = std::cell::Cell::new(false);
+        let got = unless_cleared(
+            &generation,
+            0,
+            || {
+                fetched.set(true);
+                Ok(vec![3])
+            },
+            || removed.set(true),
+        );
+        assert!(got.is_err());
+        assert!(!fetched.get(), "a queued load of an earlier request");
     }
 
     #[test]
