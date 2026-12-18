@@ -13,8 +13,8 @@
 //!
 //! The wrapper intercepts wheel events in the capture phase, before the
 //! container sees them, and drives the container's [`ScrollHandle`] frame
-//! by frame. Events it does not smooth (touchpad and touch by default, or
-//! everything when the setting is off) pass through untouched.
+//! by frame. Touchpad and touch input pass through untouched, and so do
+//! wheel notches when the system asks for reduced motion.
 
 pub mod easing;
 
@@ -33,15 +33,15 @@ use gpui::{
 
 use easing::{AxisEase, DEFAULT_SETTLE};
 
-/// What gets smoothed, as an app-wide GPUI global. The settings screen and
-/// the reduce-motion preference update it (see `crate::settings`).
+/// What gets smoothed, as an app-wide GPUI global. There is no in-app
+/// setting: the system's reduce-motion preference turns wheel easing off
+/// (`crate::desktop::portal`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollMotion {
-    /// Ease mouse-wheel notches (`ScrollDelta::Lines`).
+    /// Ease mouse-wheel notches (`ScrollDelta::Lines`). Touchpad deltas are
+    /// never eased: they arrive once per frame already, and easing them
+    /// adds latency.
     pub wheel: bool,
-    /// Also ease touchpad deltas (`ScrollDelta::Pixels`). Off by default:
-    /// they already arrive once per frame and easing adds latency.
-    pub touchpad: bool,
     /// How long a motion lasts after the last notch.
     pub settle: Duration,
 }
@@ -50,7 +50,6 @@ impl Default for ScrollMotion {
     fn default() -> Self {
         Self {
             wheel: true,
-            touchpad: false,
             settle: DEFAULT_SETTLE,
         }
     }
@@ -59,6 +58,15 @@ impl Default for ScrollMotion {
 impl Global for ScrollMotion {}
 
 impl ScrollMotion {
+    /// Wheel easing on, unless the system asks for reduced motion.
+    #[must_use]
+    pub fn for_system(preference: crate::desktop::portal::MotionPreference) -> Self {
+        Self {
+            wheel: preference == crate::desktop::portal::MotionPreference::NoPreference,
+            ..Self::default()
+        }
+    }
+
     /// Whether this event should be eased rather than applied at once.
     #[must_use]
     pub fn smooths(&self, event: &ScrollEvent) -> bool {
@@ -66,11 +74,7 @@ impl ScrollMotion {
             // GPUI already animates touch pans and their momentum.
             return false;
         }
-        if event.delta.precise() {
-            self.touchpad
-        } else {
-            self.wheel
-        }
+        self.wheel && !event.delta.precise()
     }
 }
 

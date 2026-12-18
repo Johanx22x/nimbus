@@ -34,15 +34,8 @@ reader-page = Página { $number }
 ## Settings
 
 settings-title = Ajustes
-settings-scrolling = Desplazamiento
-settings-smooth-wheel = Desplazamiento suave con la rueda del ratón
-settings-smooth-touchpad = Desplazamiento suave con el panel táctil
 settings-language = Idioma
-settings-system-motion-reduced = El sistema pide reducir el movimiento, así que por defecto está desactivado.
-settings-system-motion-none = El sistema no tiene preferencia de movimiento, así que por defecto está activado.
 choice-system = Predeterminado del sistema
-choice-on = Activado
-choice-off = Desactivado
 language-en = English
 language-es = Español
 

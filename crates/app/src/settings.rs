@@ -18,8 +18,6 @@ use std::{
 use domain::product;
 use serde::{Deserialize, Serialize};
 
-use crate::{desktop::portal::MotionPreference, scroll::ScrollMotion};
-
 /// Everything the store keeps.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,23 +25,10 @@ pub struct Settings {
     /// UI language as a language tag (`en`, `es`), or `None` for the
     /// system's.
     pub language: Option<String>,
-    /// Scrolling behaviour.
-    pub scrolling: Scrolling,
     /// Frame pacing.
     pub performance: Performance,
     /// The main window's last geometry.
     pub window: Option<WindowGeometry>,
-}
-
-/// Scrolling behaviour (issue #3).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Scrolling {
-    /// Ease mouse-wheel notches. `None` follows the system: on, unless it
-    /// asks for reduced motion.
-    pub smooth_wheel: Option<bool>,
-    /// Also ease touchpad scrolling. Off by default.
-    pub smooth_touchpad: bool,
 }
 
 /// Frame pacing. The embedded player will lift the unfocused-window cap
@@ -89,19 +74,6 @@ impl WindowGeometry {
 }
 
 impl Settings {
-    /// What scrolling should smooth, given the system's preference.
-    #[must_use]
-    pub fn scroll_motion(&self, system: MotionPreference) -> ScrollMotion {
-        ScrollMotion {
-            wheel: self
-                .scrolling
-                .smooth_wheel
-                .unwrap_or(system == MotionPreference::NoPreference),
-            touchpad: self.scrolling.smooth_touchpad,
-            ..ScrollMotion::default()
-        }
-    }
-
     /// The unfocused-window frame cap to open windows with.
     #[must_use]
     pub fn inactive_frame_interval(&self, gpui_default: Option<Duration>) -> Option<Duration> {
@@ -222,7 +194,6 @@ mod tests {
         assert_eq!(store.get(), &Settings::default());
         store.update(|s| {
             s.language = Some("es".into());
-            s.scrolling.smooth_wheel = Some(false);
             s.window = Some(WindowGeometry {
                 x: 10.0,
                 y: 20.0,
@@ -241,12 +212,12 @@ mod tests {
         let path = dir.path().join("settings.toml");
         fs::write(
             &path,
-            "future_key = 1\n[scrolling]\nsmooth_touchpad = true\n",
+            "future_key = 1\n[scrolling]\nold = true\n[performance]\ninactive_frame_interval_ms = 5\n",
         )
         .unwrap();
         let store = SettingsStore::load(path);
-        assert!(store.get().scrolling.smooth_touchpad);
-        assert_eq!(store.get().scrolling.smooth_wheel, None);
+        assert_eq!(store.get().performance.inactive_frame_interval_ms, Some(5));
+        assert_eq!(store.get().language, None);
     }
 
     #[test]
@@ -258,22 +229,6 @@ mod tests {
         store.update(|s| s.language = Some("en".into()));
         store.save().unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), "this is = = not toml");
-    }
-
-    #[test]
-    fn smooth_wheel_follows_the_system_unless_set() {
-        let mut settings = Settings::default();
-        assert!(settings.scroll_motion(MotionPreference::NoPreference).wheel);
-        assert!(!settings.scroll_motion(MotionPreference::Reduced).wheel);
-        assert!(
-            !settings
-                .scroll_motion(MotionPreference::NoPreference)
-                .touchpad
-        );
-        settings.scrolling.smooth_wheel = Some(true);
-        assert!(settings.scroll_motion(MotionPreference::Reduced).wheel);
-        settings.scrolling.smooth_wheel = Some(false);
-        assert!(!settings.scroll_motion(MotionPreference::NoPreference).wheel);
     }
 
     #[test]

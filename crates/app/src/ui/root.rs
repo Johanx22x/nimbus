@@ -276,7 +276,7 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(Prefs::new(SettingsStore::memory()));
             cx.set_global(I18n::new("en"));
-            cx.set_global(Theme::placeholder_dark("sans-serif".into()));
+            cx.set_global(Theme::shelf_dark("sans-serif".into()));
             cx.bind_keys(crate::shell::key_bindings());
         });
     }

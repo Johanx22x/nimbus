@@ -44,7 +44,7 @@ pub fn button(
         .py(theme.spacing.xs)
         .rounded(theme.radii.sm)
         .border_1()
-        .border_color(theme.colors.border)
+        .border_color(theme.colors.border_strong)
         .bg(bg)
         .text_color(fg)
         .text_size(theme.text.body)

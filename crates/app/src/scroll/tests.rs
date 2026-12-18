@@ -140,7 +140,7 @@ fn wheel_notches_ease_monotonically_and_settle_exactly_on_target(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn with_smoothing_off_a_notch_applies_at_once(cx: &mut TestAppContext) {
+fn with_reduced_motion_a_notch_applies_at_once(cx: &mut TestAppContext) {
     let motion = ScrollMotion {
         wheel: false,
         ..ScrollMotion::default()
@@ -153,7 +153,7 @@ fn with_smoothing_off_a_notch_applies_at_once(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn touchpad_deltas_pass_through_by_default(cx: &mut TestAppContext) {
+fn touchpad_deltas_pass_through(cx: &mut TestAppContext) {
     let mut rig = Rig::new(cx, ScrollMotion::default());
     rig.wheel(ScrollDelta::Pixels(point(px(0.0), px(-7.0))));
     rig.draw();

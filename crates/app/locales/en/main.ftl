@@ -34,15 +34,8 @@ reader-page = Page { $number }
 ## Settings
 
 settings-title = Settings
-settings-scrolling = Scrolling
-settings-smooth-wheel = Smooth mouse-wheel scrolling
-settings-smooth-touchpad = Smooth touchpad scrolling
 settings-language = Language
-settings-system-motion-reduced = The system asks for reduced motion, so the default is off.
-settings-system-motion-none = The system has no motion preference, so the default is on.
 choice-system = System default
-choice-on = On
-choice-off = Off
 language-en = English
 language-es = Español
 

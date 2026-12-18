@@ -5,9 +5,10 @@
 //! one place. Views read them from the [`Theme`] global and never write a
 //! literal colour or size.
 //!
-//! The values here are neutral placeholders. The design approved for M1
-//! replaces [`Theme::placeholder_dark`] (and adds a light variant); no view
-//! needs to change for that.
+//! Colours and the font follow design direction A, "Shelf", on a dark
+//! background (chosen 2026-12-17). Spacing, radii and type sizes are still
+//! placeholders until the mock-ups fix them; views need no change when
+//! they do.
 
 use gpui::{App, Global, Pixels, Rgba, SharedString, px, rgb};
 
@@ -22,6 +23,8 @@ pub struct Colors {
     pub surface_hover: Rgba,
     /// Lines between areas.
     pub border: Rgba,
+    /// Stronger lines: control outlines, dividers that must read.
+    pub border_strong: Rgba,
     /// Body text.
     pub text: Rgba,
     /// Secondary text.
@@ -105,20 +108,23 @@ pub struct Theme {
 impl Global for Theme {}
 
 impl Theme {
-    /// Neutral greys until the M1 design is approved.
+    /// Direction A, "Shelf", dark.
     #[must_use]
-    pub fn placeholder_dark(font_family: SharedString) -> Self {
+    pub fn shelf_dark(font_family: SharedString) -> Self {
         Self {
             colors: Colors {
-                background: rgb(0x0018_1818),
-                surface: rgb(0x0022_2222),
-                surface_hover: rgb(0x002c_2c2c),
-                border: rgb(0x0033_3333),
-                text: rgb(0x00e6_e6e6),
-                text_muted: rgb(0x009a_9a9a),
-                accent: rgb(0x00b0_b0b0),
-                on_accent: rgb(0x0010_1010),
-                placeholder: rgb(0x002a_2a2a),
+                background: rgb(0x0011_1316),
+                surface: rgb(0x001a_1d21),
+                // Not in the design brief yet: the first border shade.
+                surface_hover: rgb(0x0023_272c),
+                border: rgb(0x0023_272c),
+                border_strong: rgb(0x002a_2f35),
+                text: rgb(0x00ec_edee),
+                text_muted: rgb(0x009b_a1a6),
+                accent: rgb(0x00f2_a541),
+                // Not in the brief yet: the page colour on the accent.
+                on_accent: rgb(0x0011_1316),
+                placeholder: rgb(0x0023_272c),
             },
             spacing: Spacing {
                 xs: px(4.0),

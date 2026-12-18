@@ -9,6 +9,7 @@ use gpui::{App, Global};
 use crate::{
     desktop::portal::MotionPreference,
     i18n::{self, I18n, Translate},
+    scroll::ScrollMotion,
     settings::{Settings, SettingsStore},
 };
 
@@ -74,7 +75,7 @@ impl Prefs {
 /// Pushes the settings into the globals that views read, then redraws.
 pub fn apply(cx: &mut App) {
     let prefs = cx.global::<Prefs>();
-    let motion = prefs.store.get().scroll_motion(prefs.system_motion);
+    let motion = ScrollMotion::for_system(prefs.system_motion);
     let language = i18n::negotiate(prefs.store.get().language.as_deref(), &|key| {
         std::env::var(key).ok()
     });

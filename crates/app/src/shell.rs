@@ -124,7 +124,7 @@ pub fn run() -> ExitCode {
         prefs::apply(cx);
         let font = pick_font(FONT_PREFERENCE, &cx.text_system().all_font_names());
         tracing::info!("UI font: {font}");
-        cx.set_global(Theme::placeholder_dark(font));
+        cx.set_global(Theme::shelf_dark(font));
         cx.bind_keys(key_bindings());
         cx.on_action(|_: &Quit, cx| {
             // Quitting skips the close handler, so save the geometry here.
