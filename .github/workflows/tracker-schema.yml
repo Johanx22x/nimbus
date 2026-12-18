@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Checks the tracker adapters' hand-written GraphQL operations against the
+# live schema, since the schema is not committed (ADR 0006). Read-only and
+# without secrets: it reads the schema by introspection, validates every
+# operation against it (the mutation is never sent), and runs the public
+# queries unauthenticated. Third-party actions are pinned to a full commit
+# SHA; the tag is in the comment.
+
+name: Tracker schema
+
+on:
+  schedule:
+    # Mondays, 05:17 UTC.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Validate the operations against the live schema
+        env:
+          TRACKER_LIVE_TESTS: "1"
+        # One thread: the live API allows few requests per minute.
+        run: cargo test -p tracker --locked -- --ignored live_ --test-threads=1
