@@ -182,6 +182,23 @@ mod tests {
     }
 
     #[test]
+    fn each_icon_path_and_bytes_name_the_same_file() {
+        for i in Icon::ALL {
+            let name = i
+                .path()
+                .strip_prefix("icons/")
+                .and_then(|p| p.strip_suffix(".svg"))
+                .expect("icons/<name>.svg");
+            let text = std::str::from_utf8(i.bytes()).unwrap();
+            assert!(
+                text.contains(&format!("class=\"lucide lucide-{name}\"")),
+                "{i:?}: {} holds another icon",
+                i.path()
+            );
+        }
+    }
+
+    #[test]
     fn unknown_paths_are_not_found_and_the_folder_lists_every_icon() {
         assert!(Assets.load("icons/none.svg").unwrap().is_none());
         assert_eq!(Assets.list("icons/").unwrap().len(), Icon::ALL.len());
