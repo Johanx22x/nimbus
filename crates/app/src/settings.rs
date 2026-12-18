@@ -247,17 +247,27 @@ impl FirstRunStep {
     }
 }
 
-/// How the reader lays pages out by default. Saved now; the reader view
-/// reads them when it lands.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// How the reader lays pages out by default, for books that do not say
+/// their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReaderSettings {
     /// Page layout.
     pub mode: ReadMode,
-    /// Right to left page order.
+    /// Right to left page order, the way most manga reads.
     pub rtl: bool,
     /// How a page fits the view.
     pub fit: PageFit,
+}
+
+impl Default for ReaderSettings {
+    fn default() -> Self {
+        Self {
+            mode: ReadMode::default(),
+            rtl: true,
+            fit: PageFit::default(),
+        }
+    }
 }
 
 /// Page layout.

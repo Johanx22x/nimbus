@@ -67,6 +67,12 @@ fn reader_defaults_are_saved(cx: &mut TestAppContext) {
     let (view, cx) = open(&services, cx);
     view.update(cx, |v, cx| v.show(Section::Reader, cx));
     cx.run_until_parked();
+    assert!(
+        cx.update(|_, cx| Prefs::settings(cx).reader.rtl),
+        "right to left is the default"
+    );
+    click(cx, "reader-ltr");
+    assert!(!cx.update(|_, cx| Prefs::settings(cx).reader.rtl));
     click(cx, "reader-mode-webtoon");
     click(cx, "reader-rtl");
     click(cx, "reader-fit-width");

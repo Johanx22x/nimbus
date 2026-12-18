@@ -721,6 +721,17 @@ fn chapters_open_with_the_reader_defaults_unless_the_work_has_its_own(cx: &mut T
     );
 }
 
+#[gpui::test]
+fn a_book_that_names_no_direction_opens_right_to_left_by_default(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    let view = app.view().unwrap();
+    assert_eq!(
+        view.read_with(app.cx, |v, _| v.direction()),
+        Direction::RightToLeft
+    );
+}
+
 #[test]
 fn page_fit_defaults_map_to_the_reader() {
     use crate::settings::{PageFit, ReadMode};
