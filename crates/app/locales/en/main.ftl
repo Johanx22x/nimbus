@@ -510,7 +510,9 @@ palette-goto = Go to
 palette-nothing = Nothing matches.
 palette-searching = Searching the tracker…
 palette-not-in-lists = Not in your lists yet
-palette-keys = ↑ ↓ move · Enter opens · Esc closes
+palette-key-move = move
+palette-key-open = opens
+palette-key-close = closes
 
 ## Discover
 

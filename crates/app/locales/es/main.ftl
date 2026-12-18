@@ -510,7 +510,9 @@ palette-goto = Ir a
 palette-nothing = No hay coincidencias.
 palette-searching = Buscando en el tracker…
 palette-not-in-lists = Aún no está en tus listas
-palette-keys = ↑ ↓ mover · Intro abre · Esc cierra
+palette-key-move = moverse
+palette-key-open = abre
+palette-key-close = cierra
 
 ## Discover
 

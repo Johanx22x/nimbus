@@ -51,6 +51,9 @@ pub struct TextField {
     placeholder: SharedString,
     max_chars: usize,
     masked: bool,
+    /// Drawn without its box, at this height and text size: for a field
+    /// whose container draws the box, as the palette's.
+    bare: Option<(Pixels, Pixels)>,
     focus: FocusHandle,
     /// The selection in bytes of the text; empty is the caret.
     selected: Range<usize>,
@@ -92,6 +95,7 @@ impl TextField {
             placeholder,
             max_chars,
             masked: false,
+            bare: None,
             focus: cx.focus_handle().tab_stop(true),
             selected: 0..0,
             reversed: false,
@@ -113,6 +117,14 @@ impl TextField {
     pub fn masked(mut self) -> Self {
         self.masked = true;
         self.text.reserve(self.max_chars.saturating_mul(4));
+        self
+    }
+
+    /// Draws the field without its border and fill, `height` tall with
+    /// text of `size`: its container draws the box.
+    #[must_use]
+    pub fn bare(mut self, height: Pixels, size: Pixels) -> Self {
+        self.bare = Some((height, size));
         self
     }
 
@@ -822,19 +834,23 @@ impl Render for TextField {
                 cx.listener(|this, _, _, _| this.selecting = false),
             )
             .on_mouse_move(cx.listener(|this, e, _, cx| this.mouse_move(e, cx)))
-            .h(theme.layout.control)
-            .px(theme.spacing.md)
             .flex()
             .items_center()
             .overflow_hidden()
-            .rounded(theme.radii.lg)
-            .border_1()
-            .border_color(if focused { c.accent } else { c.border_strong })
-            .bg(c.background)
-            .text_size(theme.text.body)
             .line_height(relative(theme.line.base))
             .cursor(CursorStyle::IBeam)
-            .when(!focused, |d| d.hover(move |s| s.border_color(c.text_muted)))
+            .map(|d| match self.bare {
+                Some((height, size)) => d.h(height).w_full().text_size(size),
+                None => d
+                    .h(theme.layout.control)
+                    .px(theme.spacing.md)
+                    .rounded(theme.radii.lg)
+                    .border_1()
+                    .border_color(if focused { c.accent } else { c.border_strong })
+                    .bg(c.background)
+                    .text_size(theme.text.body)
+                    .when(!focused, |d| d.hover(move |s| s.border_color(c.text_muted))),
+            })
             .child(TextLine { field: cx.entity() })
     }
 }

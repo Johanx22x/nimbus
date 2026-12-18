@@ -8,7 +8,7 @@ use fluent_bundle::FluentArgs;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     MouseButton, NavigationDirection, ParentElement, Render, SharedString, StyleRefinement, Styled,
-    Window, div, prelude::FluentBuilder as _, px,
+    Window, div, prelude::FluentBuilder as _,
 };
 
 use super::{
@@ -70,6 +70,8 @@ pub struct AppRoot {
     inbox: Entity<LinkInbox>,
     dialog: Option<Entity<ListDialog>>,
     palette: Option<Entity<Palette>>,
+    /// The covers, for the palette's results.
+    images: Entity<ImageCache>,
     /// Where focus goes back to when the palette closes.
     palette_return: Option<FocusHandle>,
     /// Focus the root at the next frame.
@@ -128,7 +130,7 @@ impl AppRoot {
             this.toggle_palette(window, cx);
         })
         .detach();
-        let reading = cx.new(|cx| Reading::new(services.clone(), images, cx));
+        let reading = cx.new(|cx| Reading::new(services.clone(), images.clone(), cx));
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
         let login = cx.new(|cx| LoginView::new(account.clone(), services.clone(), cx));
         let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
@@ -218,6 +220,7 @@ impl AppRoot {
             inbox,
             dialog: None,
             palette: None,
+            images,
             palette_return: None,
             focus_root: false,
             focus_reader: false,
@@ -354,7 +357,8 @@ impl AppRoot {
         }
         self.palette_return = window.focused(cx);
         let services = self.services.clone();
-        let palette = cx.new(|cx| Palette::new(&services, window, cx));
+        let images = self.images.clone();
+        let palette = cx.new(|cx| Palette::new(&services, images, window, cx));
         cx.subscribe_in(
             &palette,
             window,
@@ -582,6 +586,7 @@ impl AppRoot {
     fn palette_overlay(
         palette: Entity<Palette>,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
@@ -591,7 +596,9 @@ impl AppRoot {
             .inset_0()
             .flex()
             .justify_center()
-            .pt(px(110.0))
+            .items_start()
+            .pt(super::palette::palette_top(window))
+            .px(theme.layout.page_pad.0)
             .bg(theme.colors.backdrop)
             .occlude()
             .on_mouse_down(
@@ -717,13 +724,14 @@ impl Render for AppRoot {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .p(theme.layout.page_pad.0)
                         .bg(theme.colors.backdrop)
                         .occlude()
                         .child(dialog),
                 )
             })
             .when_some(self.palette.clone(), |d, palette| {
-                d.child(Self::palette_overlay(palette, &theme, cx))
+                d.child(Self::palette_overlay(palette, &theme, window, cx))
             })
             .into_any_element()
     }
@@ -779,6 +787,7 @@ mod tests {
         settings::SettingsStore,
         theme::Theme,
     };
+    use gpui::px;
 
     fn services(cx: &mut gpui::App) -> Entity<Services> {
         cx.new(|_| Services::detached())
@@ -1077,9 +1086,16 @@ mod tests {
         cx.simulate_keystrokes("ctrl-1");
         let new = cx.debug_bounds("list-new").unwrap();
         cx.simulate_click(new.center(), gpui::Modifiers::none());
+        assert_eq!(cx.update(|_, cx| crate::ui::open_modals(cx)), 1);
         cx.simulate_input("Rainy days");
         cx.simulate_keystrokes("escape");
         assert!(root.read_with(cx, |root, _| root.dialog().is_none()));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::ui::open_modals(cx)),
+            0,
+            "the closed dialog no longer holds Tab"
+        );
         assert_eq!(worker.pump(), 0, "nothing was asked of the tracker");
         cx.run_until_parked();
         assert_eq!(fake.writes(), Vec::<FakeWrite>::new());
@@ -1351,11 +1367,20 @@ mod tests {
         let opened = root.read_with(cx, |r, cx| r.work_view().read(cx).back_label().to_string());
         assert_eq!(opened, "Home", "and the second row opened, from Home");
 
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| crate::ui::open_modals(cx)), 0);
         cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(cx.update(|_, cx| crate::ui::open_modals(cx)), 1);
         cx.simulate_keystrokes("escape");
         assert!(
             root.read_with(cx, |r, _| r.palette().is_none()),
             "Esc closes it"
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::ui::open_modals(cx)),
+            0,
+            "the closed palette no longer holds Tab"
         );
 
         cx.simulate_keystrokes("ctrl-k");
@@ -1388,6 +1413,80 @@ mod tests {
         root.read_with(cx, |r, _| {
             assert_eq!(r.history().current(), Route::Settings);
         });
+    }
+
+    #[gpui::test]
+    fn the_palette_is_centred_and_fits_any_window(cx: &mut TestAppContext) {
+        let (_, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        for (w, h) in [(2560.0, 1440.0), (1280.0, 700.0), (880.0, 600.0)] {
+            cx.simulate_resize(gpui::size(px(w), px(h)));
+            cx.run_until_parked();
+            let panel = cx.debug_bounds("palette").expect("drawn");
+            assert!(panel.size.width <= super::super::palette::PALETTE_MAX + px(0.5));
+            let (left, right) = (panel.left(), px(w) - panel.right());
+            assert!((left - right).abs() <= px(1.0), "{w}: {left:?} {right:?}");
+            assert!(
+                (panel.top() - px(h * 0.12)).abs() <= px(1.0),
+                "{h}: {panel:?}"
+            );
+            assert!(panel.bottom() <= px(h), "{w}x{h}: {panel:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_control_that_leaves_a_dialog_gives_focus_to_the_dialog(cx: &mut TestAppContext) {
+        init(cx);
+        let f = crate::services::sync::tests::fixture();
+        let config = crate::services::Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(crate::services::sync::tests::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: std::time::Duration::ZERO,
+        };
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
+        let new = cx.debug_bounds("list-new").unwrap();
+        cx.simulate_click(new.center(), gpui::Modifiers::none());
+        cx.simulate_input("Rainy days");
+        // Enter asks for the dry run: the name field goes from the
+        // dialog while it waits, and focus with it.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let dialog = root.read_with(cx, |r, _| r.dialog().cloned().expect("still open"));
+        let trap = dialog.read_with(cx, |d, _| d.trap().clone());
+        // And the dialog is centred and fits whatever the window.
+        for (w, h) in [(2560.0, 1440.0), (880.0, 600.0), (500.0, 400.0)] {
+            cx.simulate_resize(gpui::size(px(w), px(h)));
+            cx.run_until_parked();
+            let b = cx.debug_bounds("list-dialog").expect("drawn");
+            assert!(b.size.width <= super::super::lists::DIALOG_MAX + px(0.5));
+            let (left, right) = (b.left(), px(w) - b.right());
+            assert!((left - right).abs() <= px(1.0), "{w}: {left:?} {right:?}");
+            let (top, bottom) = (b.top(), px(h) - b.bottom());
+            assert!((top - bottom).abs() <= px(1.0), "{h}: {top:?} {bottom:?}");
+            assert!(b.left() >= px(0.0) && b.bottom() <= px(h), "{w}x{h}: {b:?}");
+        }
+        let root_focus = root.read_with(cx, |r, _| r.focus.clone());
+        assert!(
+            cx.update(|window, cx| trap.contains_focused(window, cx)),
+            "focus stays in the dialog"
+        );
+        assert!(!cx.update(|window, _| root_focus.is_focused(window)));
     }
 
     #[gpui::test]
