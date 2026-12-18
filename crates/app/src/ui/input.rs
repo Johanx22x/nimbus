@@ -64,6 +64,15 @@ pub struct TextField {
     scroll_x: Pixels,
     last_line: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Redraws the field when it gains or loses focus: its border and
+    /// caret follow focus, and a screen drawn from its cache must not keep
+    /// the old look. GPUI 0.3 redraws the whole window, caches bypassed,
+    /// on every focus change today; this keeps the field right without
+    /// leaning on that. Made at the first frame, which has the window.
+    focus_watch: Vec<gpui::Subscription>,
+    /// Whether the last frame drew the field focused, for tests.
+    #[cfg(test)]
+    drawn_focused: bool,
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
@@ -90,6 +99,9 @@ impl TextField {
             scroll_x: px(0.0),
             last_line: None,
             last_bounds: None,
+            focus_watch: Vec::new(),
+            #[cfg(test)]
+            drawn_focused: false,
         }
     }
 
@@ -765,9 +777,19 @@ impl Element for TextLine {
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_watch.is_empty() {
+            self.focus_watch = vec![
+                cx.on_focus(&self.focus, window, |_, _, cx| cx.notify()),
+                cx.on_blur(&self.focus, window, |_, _, cx| cx.notify()),
+            ];
+        }
         let theme = Theme::get(cx);
         let c = theme.colors;
         let focused = self.focus.is_focused(window);
+        #[cfg(test)]
+        {
+            self.drawn_focused = focused;
+        }
         div()
             .id("text-field")
             .track_focus(&self.focus)
@@ -822,6 +844,38 @@ mod tests {
         cx.update(|window, cx| window.focus(&field.read(cx).focus_handle(cx), cx));
         cx.run_until_parked();
         (field, cx)
+    }
+
+    /// Draws its field from the view cache, as the app's screens are.
+    struct Cached(Entity<TextField>);
+
+    impl Render for Cached {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0
+                .clone()
+                .cached(gpui::StyleRefinement::default().size_full())
+        }
+    }
+
+    /// The look the user sees. It holds without the field's focus watch
+    /// too, as long as GPUI redraws the window on a focus change.
+    #[gpui::test]
+    fn a_cached_field_redraws_when_it_gains_or_loses_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::shelf_dark("sans-serif".into())));
+        let field = gpui::AppContext::new(cx, |cx| TextField::new("Name".into(), 8, cx));
+        let inner = field.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Cached(inner));
+        // Focus events only reach an active window.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let drawn = |cx: &mut VisualTestContext| field.read_with(cx, |f, _| f.drawn_focused);
+        cx.update(|window, cx| window.focus(&field.read(cx).focus_handle(cx), cx));
+        cx.run_until_parked();
+        assert!(drawn(cx), "drawn focused");
+        let other = cx.update(|_, cx| cx.focus_handle());
+        cx.update(|window, cx| window.focus(&other, cx));
+        cx.run_until_parked();
+        assert!(!drawn(cx), "drawn unfocused, not left from the cache");
     }
 
     #[gpui::test]
