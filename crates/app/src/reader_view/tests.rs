@@ -1279,3 +1279,45 @@ fn the_bars_fit_the_minimum_window_and_the_pages_are_centred_on_a_wide_one(
     let margins = (pages.left(), px(2560.0) - pages.right());
     assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
 }
+
+#[gpui::test]
+fn the_fit_button_closes_the_menu_it_opened(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    let fit = rig.cx.debug_bounds("fit").expect("the fit button");
+    let open_menu = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.fit_menu_open());
+    rig.cx.simulate_click(fit.center(), Modifiers::none());
+    rig.draw();
+    assert!(open_menu(&mut rig));
+    rig.cx.simulate_click(fit.center(), Modifiers::none());
+    rig.draw();
+    assert!(!open_menu(&mut rig), "the second press reopened it");
+    // A press elsewhere still closes it.
+    rig.cx.simulate_click(fit.center(), Modifiers::none());
+    rig.draw();
+    rig.cx
+        .simulate_click(point(px(300.0), px(300.0)), Modifiers::none());
+    rig.draw();
+    assert!(!open_menu(&mut rig));
+}
+
+#[gpui::test]
+fn the_mini_cards_buttons_show_while_one_has_focus(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|reader, cx| reader.set_presentation(Presentation::Mini, cx));
+    let shown = |rig: &mut Rig<'_>| {
+        let reader = rig.reader.clone();
+        rig.cx
+            .update(|window, cx| reader.read(cx).mini_controls_shown(window, cx))
+    };
+    assert!(!shown(&mut rig));
+    assert!(rig.cx.debug_bounds("expand").is_some(), "drawn, if hidden");
+    // Tab walks onto the buttons.
+    for _ in 0..3 {
+        if shown(&mut rig) {
+            break;
+        }
+        rig.cx.update(|window, cx| window.focus_next(cx));
+        rig.draw();
+    }
+    assert!(shown(&mut rig), "a focused button stayed hidden");
+}

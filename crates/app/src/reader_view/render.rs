@@ -633,7 +633,13 @@ impl ReaderView {
                     cx,
                     cx.listener(|this, _, _, cx| this.toggle_fit_menu(cx)),
                 )
-                .when(self.fit_menu, move |d| d.bg(colors.surface_raised)),
+                .when(self.fit_menu, move |d| d.bg(colors.surface_raised))
+                .child({
+                    let at = std::rc::Rc::clone(&self.fit_button);
+                    canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {})
+                        .absolute()
+                        .inset_0()
+                }),
             )
             .child(Self::bar_button(
                 "dock",
@@ -702,8 +708,13 @@ impl ReaderView {
             .border_color(c.border_strong)
             .shadow(theme.shadows.popover.clone())
             .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if this.fit_menu {
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // A press on the fit button is its own: it closes the menu.
+                let on_button = this
+                    .fit_button
+                    .get()
+                    .is_some_and(|b| b.contains(&event.position));
+                if this.fit_menu && !on_button {
                     this.toggle_fit_menu(cx);
                 }
             }))
@@ -1120,14 +1131,22 @@ impl ReaderView {
     fn render_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let view = cx.entity();
-        let area = if self.mini_area.1.w > 0.0 {
-            self.mini_area.1
-        } else {
-            // Before the first layout: the window, which the next frame
-            // corrects if the area is smaller.
-            let size = window.viewport_size();
-            Extent::new(size.width.as_f32(), size.height.as_f32())
-        };
+        let measure_area = measure(view.clone(), |this, origin, size, _| {
+            let changed = this.mini_area != (origin, size);
+            this.mini_area = (origin, size);
+            changed
+        });
+        if self.mini_area.1.w <= 0.0 {
+            // Before the area is first laid out its size is unknown (it
+            // starts beside the sidebar, not at the window's edge): only
+            // measure it, and draw the card in the next frame.
+            return div()
+                .absolute()
+                .inset_0()
+                .child(measure_area)
+                .into_any_element();
+        }
+        let area = self.mini_area.1;
         let target = self.card_origin(area);
         let stage = self.compact_stage(px(MINI_PAD), true, cx);
         let controls = div()
@@ -1136,7 +1155,13 @@ impl ReaderView {
             .right(px(6.0))
             .flex()
             .gap(theme.spacing.xs)
-            .opacity(0.0)
+            .track_focus(&self.mini_controls)
+            // Shown under the pointer, and while one of them has focus.
+            .opacity(if self.mini_controls_shown(window, cx) {
+                1.0
+            } else {
+                0.0
+            })
             .group_hover("mini-card", |s| s.opacity(1.0))
             .child(glass_button(
                 "expand",
@@ -1199,11 +1224,7 @@ impl ReaderView {
         div()
             .absolute()
             .inset_0()
-            .child(measure(view, |this, origin, size, _| {
-                let changed = this.mini_area != (origin, size);
-                this.mini_area = (origin, size);
-                changed
-            }))
+            .child(measure_area)
             .child(placed)
             .into_any_element()
     }
