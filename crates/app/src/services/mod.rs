@@ -30,7 +30,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
@@ -150,9 +150,21 @@ pub struct Services {
     connectivity: Arc<Connectivity>,
     /// The downloads; none until the download engine exists.
     downloads: Vec<Download>,
+    /// Set while a connection check runs, so only one runs at a time.
+    probing: Arc<AtomicBool>,
 }
 
 impl EventEmitter<Changed> for Services {}
+
+/// Lets the next connection check run once this one ends: run, dropped
+/// unrun, or unwound by a panic.
+struct ProbeDone(Arc<AtomicBool>);
+
+impl Drop for ProbeDone {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 impl Services {
     /// Services with no workers: nothing loads by itself. For tests and
@@ -180,6 +192,7 @@ impl Services {
             sync_activity: SyncActivity::default(),
             connectivity: Arc::default(),
             downloads: Vec::new(),
+            probing: Arc::default(),
         }
     }
 
@@ -404,13 +417,21 @@ impl Services {
     /// Checks the connection with one small read-only catalogue read, for
     /// "Try again" while nobody is signed in and a sync pass would ask
     /// the tracker nothing. The read reports into [`Services::network`].
+    ///
+    /// One check at a time: asked again while one runs, it does nothing.
     pub fn probe_network(&self) {
-        if let Some(catalog) = &self.catalog {
-            let reader = Arc::clone(catalog);
-            catalog.run(Box::new(move || {
-                let _ = reader.genres();
-            }));
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        if self.probing.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let done = ProbeDone(Arc::clone(&self.probing));
+        let reader = Arc::clone(catalog);
+        catalog.run(Box::new(move || {
+            let _done = done;
+            let _ = reader.genres();
+        }));
     }
 
     /// The downloads, empty until the download engine exists.
@@ -1163,5 +1184,51 @@ mod tests {
         assert_eq!(f.store.progress(chapter).unwrap(), Some(progress));
         cx.run_until_parked();
         assert_eq!(f.store.progress(chapter).unwrap(), Some(progress));
+    }
+
+    #[test]
+    fn only_one_connection_check_runs_at_a_time() {
+        use crate::services::{catalog::Job, fake_catalog};
+        let fake = fake_catalog::shared();
+        // A runner that holds each job until the test runs it, as a slow
+        // read would.
+        let held: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let queue = Arc::clone(&held);
+        let runner: Runner = Arc::new(move |job| queue.lock().unwrap().push(job));
+        let slow = Catalog::new(
+            fake.clone(),
+            SharedSession::default(),
+            runner,
+            Arc::new(|| {}),
+        );
+        let mut services = Services::detached();
+        services.set_catalog(Arc::new(slow));
+        let run_held = || {
+            let jobs = std::mem::take(&mut *held.lock().unwrap());
+            for job in jobs {
+                job();
+            }
+        };
+
+        // Pressed three times while the first check is still out: one read.
+        services.probe_network();
+        services.probe_network();
+        services.probe_network();
+        assert_eq!(held.lock().unwrap().len(), 1, "one check is queued");
+        run_held();
+        assert_eq!(fake.count("genres"), 1, "the tracker was asked once");
+
+        // Once it ended, the next press checks again.
+        services.probe_network();
+        assert_eq!(held.lock().unwrap().len(), 1, "a new check is queued");
+        run_held();
+        assert_eq!(fake.count("genres"), 2);
+
+        // A check dropped without running, as when its thread cannot
+        // start, or one that panics, still lets the next one run.
+        services.probe_network();
+        drop(held.lock().unwrap().pop());
+        services.probe_network();
+        assert_eq!(held.lock().unwrap().len(), 1, "checked again");
     }
 }
