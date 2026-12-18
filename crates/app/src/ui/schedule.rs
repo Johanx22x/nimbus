@@ -122,6 +122,9 @@ pub struct ScheduleView {
     test_clock: Option<(SystemTime, Instant)>,
     tz: TimeZone,
     scroll: SmoothScrollHandle,
+    /// The countdowns the last frame drew, for tests.
+    #[cfg(test)]
+    drawn_countdowns: std::cell::RefCell<Vec<String>>,
 }
 
 impl EventEmitter<Navigate> for ScheduleView {}
@@ -166,6 +169,13 @@ impl ScheduleView {
                 cx,
             )
         });
+        // The filter's labels follow the language when it changes.
+        cx.observe_global::<crate::i18n::I18n>(|this, cx| {
+            let options = format_options(cx);
+            this.formats.update(cx, |f, cx| f.set_options(options, cx));
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&formats, |this, _, SelectEvent::Picked(ix), cx| {
             let format = ix.checked_sub(1).and_then(|i| FORMATS.get(i).copied());
             this.set_format(format, cx);
@@ -199,6 +209,8 @@ impl ScheduleView {
             test_clock,
             tz,
             scroll: SmoothScrollHandle::new(),
+            #[cfg(test)]
+            drawn_countdowns: std::cell::RefCell::default(),
         }
     }
 
@@ -359,6 +371,12 @@ impl ScheduleView {
         });
     }
 
+    /// Whether the minute timer is set, for tests.
+    #[cfg(test)]
+    fn clock_armed(&self) -> bool {
+        self.clock.is_some()
+    }
+
     /// Sets the minute timer while the week shows an episode still to
     /// air, so its countdown keeps up: it fires on the next minute and
     /// sets itself again.
@@ -368,7 +386,9 @@ impl ScheduleView {
             return;
         }
         let now = self.now(cx);
-        let ahead = matches!(&self.answer, Some(Ok(t)) if t.drawn.iter().any(|a| a.at > now));
+        // The cards and the premieres below them both count down.
+        let ahead = matches!(&self.answer, Some(Ok(t))
+            if t.drawn.iter().any(|a| a.at > now) || t.premieres.iter().any(|e| e.at > now));
         if !ahead {
             return;
         }
@@ -884,6 +904,10 @@ impl ScheduleView {
                 .child(text)
         };
         let soon = today && !aired;
+        #[cfg(test)]
+        self.drawn_countdowns
+            .borrow_mut()
+            .extend(left.as_ref().map(ToString::to_string));
         let el = div()
             .id((SharedString::from(format!("schedule-entry-{d}")), n))
             .debug_selector(move || format!("schedule-entry-{d}-{n}"))
@@ -1223,14 +1247,7 @@ impl ScheduleView {
     /// One episode in a month cell: a dot for a premiere or finale, the
     /// cover and, when the cell has room, the title. A click opens the
     /// work, not the day.
-    fn mini(
-        &self,
-        i: usize,
-        n: usize,
-        e: &Entry,
-        titled: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn mini(&self, i: usize, n: usize, e: &Entry, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let route = e.route;
@@ -1270,10 +1287,40 @@ impl ScheduleView {
                 )
             })
             .child(div().flex_none().w(px(18.0)).h(px(27.0)).child(art))
-            .when(titled, |d| {
-                d.child(div().min_w_0().truncate().child(e.title.clone()))
-            })
+            .child(div().min_w_0().truncate().child(e.title.clone()))
             .into_any_element()
+    }
+
+    /// What a cell too narrow for titles shows: a dot per episode it
+    /// lists, in the premiere or finale colour when it is one, and how
+    /// many air that day. `None` on a day with none.
+    fn tally(i: usize, cell: &MonthCell, cx: &App) -> Option<AnyElement> {
+        let total = cell.shown.len() + cell.more;
+        if total == 0 {
+            return None;
+        }
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        Some(
+            div()
+                .debug_selector(move || format!("schedule-count-{i}"))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .children(cell.shown.iter().map(|e| {
+                    let color = Tag::of(e).map_or(c.text_muted, |t| t.colours(theme).0);
+                    div().flex_none().size(px(6.0)).rounded_full().bg(color)
+                }))
+                .child(
+                    div()
+                        .text_size(theme.text.micro)
+                        .line_height(relative(theme.line.control))
+                        .text_color(c.text_muted)
+                        .child(total.to_string()),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The month grid across `width`.
@@ -1306,13 +1353,18 @@ impl ScheduleView {
                 .map(|(k, cell)| {
                     let i = r * 7 + k;
                     let date = cell.date;
-                    let minis: Vec<AnyElement> = cell
-                        .shown
-                        .iter()
-                        .enumerate()
-                        .map(|(n, e)| self.mini(i, n, e, titled, cx))
-                        .collect();
-                    let premiere = titled && cell.shown.iter().any(Entry::premiere);
+                    // Too narrow for titles, a cell shows no covers either:
+                    // a dot per episode and how many there are.
+                    let minis: Vec<AnyElement> = if titled {
+                        cell.shown
+                            .iter()
+                            .enumerate()
+                            .map(|(n, e)| self.mini(i, n, e, cx))
+                            .collect()
+                    } else {
+                        Self::tally(i, cell, cx).into_iter().collect()
+                    };
+                    let premiere = titled && cell.premiere;
                     let more = cell.more;
                     let mut args = FluentArgs::new();
                     args.set("count", more);
@@ -1353,6 +1405,9 @@ impl ScheduleView {
                                 .when(premiere, |d| {
                                     d.child(
                                         div()
+                                            .debug_selector(move || {
+                                                format!("schedule-premiere-mark-{i}")
+                                            })
                                             .min_w_0()
                                             .truncate()
                                             .text_size(theme.text.micro)
@@ -1362,7 +1417,7 @@ impl ScheduleView {
                                 }),
                         )
                         .children(minis)
-                        .when(more > 0, |d| {
+                        .when(titled && more > 0, |d| {
                             d.child(
                                 div()
                                     .debug_selector(move || format!("schedule-more-{i}"))
@@ -1547,6 +1602,8 @@ impl ScheduleView {
     fn page(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let cb = ContentBox::in_window(area, window, &theme);
+        #[cfg(test)]
+        self.drawn_countdowns.borrow_mut().clear();
         let header = self.header(cx);
         let legend = self.legend(cx);
         let state = self.state(cx);
@@ -1920,8 +1977,8 @@ mod tests {
         let content = bounds(&mut r, "schedule-content").expect("drawn");
         assert!(all_within(&mut r, content.left(), content.right()) > 35);
         assert!(
-            bounds(&mut r, "schedule-mini-0-0").is_none_or(|b| b.size.width < px(40.0)),
-            "the cells are too narrow for titles"
+            bounds(&mut r, "schedule-mini-0-0").is_none(),
+            "the cells are too narrow for titles or covers"
         );
     }
 
@@ -1959,16 +2016,105 @@ mod tests {
             })
         };
         assert_eq!(text(&r).as_deref(), Some("in 3 min"));
-        let armed = r.view.read_with(r.cx, |v, _| v.clock.is_some());
+        let drawn = |r: &Rig<'_>| {
+            r.view
+                .read_with(r.cx, |v, _| v.drawn_countdowns.borrow().clone())
+        };
+        assert_eq!(drawn(&r), ["in 3 min"]);
+        let armed = r.view.read_with(r.cx, |v, _| v.clock_armed());
         assert!(armed, "a countdown keeps the minute timer set");
         r.cx.executor().advance_clock(Duration::from_secs(60));
         r.cx.run_until_parked();
         assert_eq!(text(&r).as_deref(), Some("in 2 min"));
+        assert_eq!(drawn(&r), ["in 2 min"], "the screen was drawn again");
+        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+        assert!(
+            !r.view.read_with(r.cx, |v, _| v.clock_armed()),
+            "no minute timer while hidden"
+        );
+        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+        r.cx.run_until_parked();
         r.cx.executor().advance_clock(Duration::from_secs(120));
         r.cx.run_until_parked();
         assert_eq!(text(&r), None);
-        let armed = r.view.read_with(r.cx, |v, _| v.clock.is_some());
+        let armed = r.view.read_with(r.cx, |v, _| v.clock_armed());
         assert!(!armed, "nothing left to count down to");
+    }
+
+    #[gpui::test]
+    fn a_premiere_past_the_drawn_cards_keeps_the_clock_going(cx: &mut TestAppContext) {
+        // Sixty aired episodes fill today's column; the premiere after
+        // them is listed under the week only.
+        let mut day: Vec<Listing> = (1..=60_u32)
+            .map(|n| {
+                listing(
+                    1,
+                    n + 1,
+                    noon() - Duration::from_secs(u64::from(n) * 60),
+                    None,
+                )
+            })
+            .collect();
+        day.push(listing(
+            7,
+            1,
+            noon() + Duration::from_secs(150),
+            Some("Paper Moon"),
+        ));
+        let mut r = rig(cx, Ok(day));
+        r.click("schedule-scope-all");
+        assert!(!r.drawn("schedule-entry-0-60"), "not among the cards");
+        assert!(r.drawn("schedule-premiere-0"));
+        assert!(r.view.read_with(r.cx, |v, _| v.clock_armed()));
+    }
+
+    #[gpui::test]
+    fn a_premiere_under_more_still_marks_its_day(cx: &mut TestAppContext) {
+        let mut busy: Vec<Listing> = (1..=3)
+            .map(|n| {
+                listing(
+                    n,
+                    5,
+                    noon() + HOUR * u32::try_from(n).unwrap(),
+                    Some("Show"),
+                )
+            })
+            .collect();
+        busy.push(listing(9, 1, noon() + HOUR * 6, Some("New show")));
+        let mut r = rig(cx, Ok(busy));
+        r.click("schedule-scope-all");
+        r.click("schedule-view-month");
+        assert!(r.drawn("schedule-more-17"));
+        assert!(r.drawn("schedule-premiere-mark-17"));
+        assert!(!r.drawn("schedule-premiere-mark-18"));
+    }
+
+    #[gpui::test]
+    fn narrow_month_cells_show_a_tally_and_wide_ones_covers(cx: &mut TestAppContext) {
+        let mut r = rig_beside(cx, Ok(busy_week()), Some(px(232.0)));
+        r.click("schedule-scope-all");
+        r.click("schedule-view-month");
+        r.cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+        assert!(!r.drawn("schedule-mini-17-0"), "no covers in a narrow cell");
+        assert!(r.drawn("schedule-count-17"));
+        assert!(!r.drawn("schedule-more-17"));
+        r.cx.simulate_resize(gpui::size(px(1920.0), px(1080.0)));
+        assert!(r.drawn("schedule-mini-17-0"));
+        assert!(!r.drawn("schedule-count-17"));
+    }
+
+    #[gpui::test]
+    fn the_format_filter_follows_the_language(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        let first = |r: &mut Rig<'_>| {
+            r.view
+                .read_with(r.cx, |v, cx| v.formats.read(cx).options()[0].to_string())
+        };
+        assert_eq!(first(&mut r), "All formats");
+        r.cx.update(|_, cx| Prefs::update(cx, |s| s.language = Some("es".into())));
+        r.cx.run_until_parked();
+        assert_eq!(first(&mut r), "Todos los formatos");
     }
 
     #[gpui::test]

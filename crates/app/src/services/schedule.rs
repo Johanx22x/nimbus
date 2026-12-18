@@ -469,6 +469,8 @@ pub struct MonthCell {
     pub shown: Vec<Entry>,
     /// How many more air that day.
     pub more: usize,
+    /// A work's first episode airs that day, shown or not.
+    pub premiere: bool,
 }
 
 /// The Monday the grid of `month`'s month starts on: the first of the
@@ -499,6 +501,7 @@ pub fn month(month: Date, today: Date, entries: &[Entry], tz: &TimeZone) -> Vec<
         .zip(buckets)
         .map(|(date, mut all)| {
             let more = all.len().saturating_sub(CELL_LIMIT);
+            let premiere = all.iter().any(Entry::premiere);
             all.truncate(CELL_LIMIT);
             MonthCell {
                 date,
@@ -506,6 +509,7 @@ pub fn month(month: Date, today: Date, entries: &[Entry], tz: &TimeZone) -> Vec<
                 today: date == today,
                 shown: all,
                 more,
+                premiere,
             }
         })
         .collect()
