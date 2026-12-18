@@ -24,6 +24,12 @@ use crate::theme::Theme;
 /// leave no room for the chapters.
 pub const MIN_WINDOW: (f32, f32) = (880.0, 600.0);
 
+/// The least a screen beside the docked reader is left of the window: the
+/// sidebar, the widest page padding on both sides and one card of the
+/// widest grid minimum (Discover's 160 px). The reader's dock is held to
+/// leave this much; a test checks it against the theme.
+pub const MAIN_MIN: f32 = 232.0 + 2.0 * 40.0 + 160.0;
+
 /// The box a screen's content goes in: centred, at most
 /// [`Layout::page_max`](crate::theme::Layout::page_max) wide, with side
 /// padding that grows with the window.
@@ -111,14 +117,16 @@ pub struct Grid {
 
 impl Grid {
     /// As many cards of at least `min` as fit across `width` with `gap`
-    /// between them, at least one, stretched to fill the row exactly.
+    /// between them, stretched to fill the row exactly. The row is never
+    /// wider than `width`: when not even one card of `min` fits, there is
+    /// one card, as wide as the room.
     #[must_use]
     pub fn fit(width: Pixels, min: Pixels, gap: Pixels) -> Self {
-        let width = width.max(min);
+        let width = width.max(px(0.0));
         let cols = ((width + gap) / (min + gap)).floor().max(1.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let n = cols as usize;
-        let card = (width - gap * (cols - 1.0)) / cols;
+        let card = ((width - gap * (cols - 1.0)) / cols).max(px(0.0));
         Self { cols: n, card, gap }
     }
 
@@ -147,6 +155,37 @@ impl Grid {
     pub fn row_width(&self) -> Pixels {
         let n = self.cols as f32;
         self.card * n + self.gap * (n - 1.0)
+    }
+}
+
+/// A screen between two fixed panels, as between the sidebar and the
+/// docked reader, for layout tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use gpui::{AnyView, Context, IntoElement, ParentElement, Pixels, Render, Styled, Window, div};
+
+    pub(crate) struct Beside {
+        pub(crate) left: Pixels,
+        pub(crate) right: Pixels,
+        pub(crate) screen: AnyView,
+    }
+
+    impl Render for Beside {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .child(div().flex_none().w(self.left).h_full())
+                .child(div().flex_1().min_w_0().h_full().child(self.screen.clone()))
+                .child(div().flex_none().w(self.right).h_full())
+        }
+    }
+
+    /// The sidebar's and the dock's widths in a window `window` wide with
+    /// the reader docked as wide as it can be dragged.
+    pub(crate) fn docked(window: f32) -> (Pixels, Pixels) {
+        let dock = crate::reader_view::clamp_dock(crate::reader_view::DOCK_MAX, window);
+        (gpui::px(232.0), gpui::px(dock))
     }
 }
 
@@ -190,12 +229,36 @@ mod tests {
     }
 
     #[test]
-    fn a_grid_has_one_column_at_least() {
+    fn a_grid_has_one_column_at_least_and_never_overflows() {
         let g = Grid::fit(px(40.0), px(150.0), px(18.0));
         assert_eq!(g.cols, 1);
-        assert_eq!(g.card, px(150.0));
+        assert_eq!(g.card, px(40.0), "the one card shrinks to the room");
+        assert_eq!(Grid::fit(px(0.0), px(150.0), px(18.0)).card, px(0.0));
+        for w in 0..400_u16 {
+            let w = px(f32::from(w));
+            assert!(Grid::fit(w, px(160.0), px(18.0)).row_width() <= w + px(0.01));
+        }
         assert_eq!(g.rows(0), 0);
         assert_eq!(g.rows(1), 1);
+    }
+
+    #[test]
+    fn the_room_beside_the_dock_holds_a_card() {
+        let t = theme();
+        let l = t.layout;
+        assert_eq!(
+            px(MAIN_MIN),
+            l.sidebar + l.page_pad.1 * 2.0 + px(160.0),
+            "keep MAIN_MIN in step with the theme"
+        );
+        // At the minimum window with the dock open as wide as it may be.
+        let (w, _) = MIN_WINDOW;
+        let dock = crate::reader_view::clamp_dock(crate::reader_view::DOCK_MAX, w);
+        let area = px(w - dock) - l.sidebar;
+        let cb = ContentBox::new(area, px(w), &t);
+        assert!(cb.width >= px(160.0), "{cb:?}");
+        let g = Grid::covers(cb.width, px(160.0), &t);
+        assert!(g.card >= px(160.0) && g.row_width() <= cb.width + px(0.01));
     }
 
     #[test]

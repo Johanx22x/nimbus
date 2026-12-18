@@ -231,6 +231,7 @@ impl LibraryView {
         super::lists::list_label_in(names, name, cx)
     }
 
+    #[allow(clippy::too_many_arguments)] // One per part of the row.
     fn list_row(
         &self,
         id: SharedString,
@@ -238,6 +239,7 @@ impl LibraryView {
         count: usize,
         sel: ListSel,
         swatch: Option<gpui::Rgba>,
+        stacked: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -268,7 +270,10 @@ impl LibraryView {
             .when_some(swatch, |d, color| {
                 d.child(div().size(px(9.0)).rounded(px(3.0)).flex_none().bg(color))
             })
-            .child(div().flex_1().truncate().child(label))
+            .when(stacked, |d| d.flex_none().child(label.clone()))
+            .when(!stacked, |d| {
+                d.child(div().flex_1().truncate().child(label))
+            })
             .when(count > 0, |d| {
                 d.child(
                     div()
@@ -279,12 +284,13 @@ impl LibraryView {
             })
     }
 
-    fn lists_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn lists_panel(&self, stacked: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let kind = convert::tab_kind(self.tab);
         let heading = |text: SharedString, first: bool| {
             div()
+                .when(stacked, gpui::Styled::hidden)
                 .px(theme.spacing.md)
                 .pt(if first { px(0.0) } else { theme.spacing.lg })
                 .pb(theme.spacing.sm)
@@ -304,6 +310,7 @@ impl LibraryView {
                     n,
                     sel,
                     None,
+                    stacked,
                     cx,
                 )
                 .into_any_element()
@@ -331,6 +338,7 @@ impl LibraryView {
                     n,
                     sel,
                     Some(swatch(i)),
+                    stacked,
                     cx,
                 )
                 .into_any_element()
@@ -341,11 +349,11 @@ impl LibraryView {
             SessionState::SignedIn { .. }
         );
         div()
-            .w(theme.layout.lists)
             .flex_none()
             .flex()
-            .flex_col()
             .gap(px(2.0))
+            .when(stacked, |d| d.w_full().flex_row().flex_wrap())
+            .when(!stacked, |d| d.w(theme.layout.lists).flex_col())
             .child(heading(cx.t("lists-status"), true))
             .children(status_rows)
             .when(signed_in || !names.is_empty(), |d| {
@@ -396,7 +404,14 @@ impl LibraryView {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let cb = ContentBox::in_window(area, window, &theme);
-        let grid_w = cb.width - theme.layout.lists - theme.spacing.xl;
+        // Too narrow for the list column beside a card (a docked reader,
+        // a small window): the lists wrap in a row above the grid.
+        let stacked = stacks(cb.width, &theme);
+        let grid_w = if stacked {
+            cb.width
+        } else {
+            cb.width - theme.layout.lists - theme.spacing.xl
+        };
         let grid = Grid::covers(grid_w, theme.layout.card_min, &theme);
         let (cols, card) = (grid.cols, grid.card);
         // Each row keeps the gap above its cards, so a card lifted under
@@ -487,8 +502,13 @@ impl LibraryView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .gap(theme.spacing.xl)
-                    .child(self.lists_panel(cx))
+                    .when(stacked, gpui::Styled::flex_col)
+                    .gap(if stacked {
+                        theme.spacing.md
+                    } else {
+                        theme.spacing.xl
+                    })
+                    .child(self.lists_panel(stacked, cx))
                     .child(
                         div()
                             .flex_1()
@@ -567,6 +587,12 @@ impl LibraryView {
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
         .into_any_element()
     }
+}
+
+/// Whether a library `width` wide stacks its list column above the grid:
+/// it does when the column, the gap and one card do not fit side by side.
+fn stacks(width: Pixels, theme: &Theme) -> bool {
+    width < theme.layout.lists + theme.spacing.xl + theme.layout.card_min
 }
 
 /// Room above a row of cards for a card lifted under the pointer.
@@ -650,6 +676,37 @@ pub(crate) mod tests {
             assert_eq!(titles(v), ["Glass Orchard"]);
             assert_eq!(v.back_label(cx), "Library · Weekend reads");
         });
+    }
+
+    #[gpui::test]
+    fn beside_the_dock_at_the_minimum_window_the_lists_stack(cx: &mut TestAppContext) {
+        use crate::ui::layout::testing::{Beside, docked};
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (left, right) = docked(880.0);
+        let (_, cx) = cx.add_window_view(|_, cx| Beside {
+            left,
+            right,
+            screen: cx
+                .new(|cx| LibraryView::new(services.clone(), images.clone(), cx))
+                .into(),
+        });
+        cx.simulate_resize(gpui::size(px(880.0), px(700.0)));
+        cx.run_until_parked();
+        let area = (left, px(880.0) - right);
+        let card = cx.debug_bounds("card-0").expect("a card is drawn");
+        let list = cx
+            .debug_bounds("list-current")
+            .expect("the lists are drawn");
+        assert!(
+            card.left() >= area.0 && card.right() <= area.1,
+            "{card:?} {area:?}"
+        );
+        assert!(card.size.width >= px(150.0), "{card:?}");
+        assert!(list.bottom() <= card.top(), "the lists sit above the grid");
+        assert!(list.right() <= area.1, "{list:?}");
     }
 
     #[gpui::test]

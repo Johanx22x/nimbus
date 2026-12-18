@@ -1557,6 +1557,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn beside_the_dock_at_the_minimum_window_a_card_still_fits(cx: &mut TestAppContext) {
+        use crate::ui::layout::testing::{Beside, docked};
+        let f = fixture(None, cx);
+        anime(&f, 1..=4);
+        let (left, right) = docked(880.0);
+        let discover = cx.new(|cx| build(&f, cx));
+        let screen = discover.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Beside {
+            left,
+            right,
+            screen: screen.into(),
+        });
+        cx.simulate_resize(gpui::size(px(880.0), px(700.0)));
+        discover.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        let area = (left, px(880.0) - right);
+        let card = cx.debug_bounds("discover-card-0").expect("a card is drawn");
+        assert!(
+            card.left() >= area.0 && card.right() <= area.1,
+            "{card:?} {area:?}"
+        );
+        assert!(card.size.width >= CARD_MIN, "{card:?}");
+    }
+
+    #[gpui::test]
     fn the_library_is_indexed_again_only_when_the_screen_shows(cx: &mut TestAppContext) {
         let f = fixture(None, cx);
         anime(&f, 1..=1);
