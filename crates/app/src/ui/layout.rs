@@ -11,8 +11,8 @@
 //! library's list column and a docked reader all take their share first.
 
 use gpui::{
-    App, ContainerQuery, Div, IntoElement, ParentElement, Pixels, Size, Styled, Window,
-    container_query, div, px,
+    App, ContainerQuery, Div, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Pixels,
+    ScrollStrategy, Size, Styled, UniformListScrollHandle, Window, container_query, div, px,
 };
 
 use crate::theme::Theme;
@@ -160,6 +160,95 @@ impl Grid {
 
 /// A screen between two fixed panels, as between the sidebar and the
 /// docked reader, for layout tests.
+/// Keyboard focus over a virtual grid of cards, `cols` to a row and one
+/// row per item of a `uniform_list`. A list draws only the rows in view,
+/// so a card's focus handle lives here, by the card's index, and not in
+/// the element: the arrow keys can then move to a card that is not drawn
+/// yet, and the list scrolls to show it.
+#[derive(Default)]
+pub struct CardFocus {
+    handles: Vec<FocusHandle>,
+    /// The card that had focus when the grid was last drawn.
+    shown: Option<usize>,
+}
+
+impl CardFocus {
+    /// The focus handle of card `ix`, for the card to track.
+    pub fn handle(&mut self, ix: usize, cx: &mut App) -> FocusHandle {
+        while self.handles.len() <= ix {
+            self.handles.push(cx.focus_handle().tab_stop(true));
+        }
+        self.handles[ix].clone()
+    }
+
+    /// The card that has focus, if one does.
+    #[must_use]
+    pub fn focused(&self, window: &Window) -> Option<usize> {
+        self.handles.iter().position(|h| h.is_focused(window))
+    }
+
+    /// Call where the grid is drawn, before the list: when focus came to a
+    /// card since the last frame, by Tab or a click, scrolls it into view.
+    pub fn follow(&mut self, cols: usize, scroll: &UniformListScrollHandle, window: &Window) {
+        let now = self.focused(window);
+        if let Some(ix) = now
+            && now != self.shown
+        {
+            scroll.scroll_to_item(ix / cols.max(1), ScrollStrategy::Nearest);
+        }
+        self.shown = now;
+    }
+
+    /// Moves focus to the card the arrow, Home or End key of `event` points
+    /// at, among `len` cards, and scrolls it into view. Returns whether the
+    /// key was one of those and a card had focus.
+    pub fn key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        cols: usize,
+        len: usize,
+        scroll: &UniformListScrollHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(at) = self.focused(window) else {
+            return false;
+        };
+        let k = &event.keystroke;
+        if k.modifiers.modified() {
+            return false;
+        }
+        let Some(to) = grid_step(at, &k.key, cols, len) else {
+            return false;
+        };
+        let handle = self.handle(to, cx);
+        scroll.scroll_to_item(to / cols.max(1), ScrollStrategy::Nearest);
+        self.shown = Some(to);
+        window.focus(&handle, cx);
+        true
+    }
+}
+
+/// The card a `key` moves to from card `at` in a grid of `len` cards,
+/// `cols` to a row; `None` when the key does not move. A step past the
+/// last row lands on the last card; one past the first row stays put.
+#[must_use]
+pub fn grid_step(at: usize, key: &str, cols: usize, len: usize) -> Option<usize> {
+    let cols = cols.max(1);
+    let last = len.checked_sub(1)?;
+    let to = match key {
+        "left" => at.checked_sub(1)?,
+        "right" => (at + 1).min(last),
+        "up" => at.checked_sub(cols)?,
+        "down" if at / cols < last / cols => (at + cols).min(last),
+        "down" => at,
+        "home" => 0,
+        "end" => last,
+        _ => return None,
+    };
+    Some(to)
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use gpui::{AnyView, Context, IntoElement, ParentElement, Pixels, Render, Styled, Window, div};
@@ -240,6 +329,29 @@ mod tests {
         }
         assert_eq!(g.rows(0), 0);
         assert_eq!(g.rows(1), 1);
+    }
+
+    #[test]
+    fn the_arrows_step_through_the_grid() {
+        // 10 cards, 4 to a row: 0..4, 4..8, 8..10.
+        assert_eq!(grid_step(0, "right", 4, 10), Some(1));
+        assert_eq!(
+            grid_step(3, "right", 4, 10),
+            Some(4),
+            "wraps to the next row"
+        );
+        assert_eq!(grid_step(9, "right", 4, 10), Some(9));
+        assert_eq!(grid_step(0, "left", 4, 10), None);
+        assert_eq!(grid_step(4, "left", 4, 10), Some(3));
+        assert_eq!(grid_step(1, "down", 4, 10), Some(5));
+        assert_eq!(grid_step(6, "down", 4, 10), Some(9), "the short last row");
+        assert_eq!(grid_step(9, "down", 4, 10), Some(9));
+        assert_eq!(grid_step(5, "up", 4, 10), Some(1));
+        assert_eq!(grid_step(2, "up", 4, 10), None);
+        assert_eq!(grid_step(5, "home", 4, 10), Some(0));
+        assert_eq!(grid_step(5, "end", 4, 10), Some(9));
+        assert_eq!(grid_step(5, "a", 4, 10), None);
+        assert_eq!(grid_step(0, "right", 4, 0), None);
     }
 
     #[test]

@@ -307,6 +307,7 @@ pub struct CoverCard {
     score: Option<SharedString>,
     status: Option<(ListStatus, MediaKind)>,
     progress: Option<f32>,
+    focus: Option<gpui::FocusHandle>,
 }
 
 impl CoverCard {
@@ -331,6 +332,7 @@ impl CoverCard {
             score: None,
             status: None,
             progress: None,
+            focus: None,
         }
     }
 
@@ -362,6 +364,14 @@ impl CoverCard {
         self
     }
 
+    /// The focus handle the card tracks, as a virtual grid keeps them
+    /// ([`CardFocus`](super::layout::CardFocus)); else the card keeps its own.
+    #[must_use]
+    pub fn focus(mut self, handle: gpui::FocusHandle) -> Self {
+        self.focus = Some(handle);
+        self
+    }
+
     /// How far along the work is, 0 to 1, as a bar on the cover.
     #[must_use]
     pub fn progress(mut self, fraction: Option<f32>) -> Self {
@@ -383,6 +393,7 @@ impl CoverCard {
     }
 
     /// The card.
+    #[allow(clippy::too_many_lines)] // The card's tree, top to bottom.
     pub fn render(self, cx: &App) -> Stateful<Div> {
         let theme = Theme::get(cx);
         let c = theme.colors;
@@ -480,6 +491,10 @@ impl CoverCard {
                         .child(meta),
                 )
             });
+        let card = match &self.focus {
+            Some(h) => card.track_focus(h),
+            None => card,
+        };
         super::focusable(card, theme)
     }
 }

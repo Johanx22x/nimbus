@@ -110,6 +110,8 @@ pub struct LibraryView {
     /// items, the list or the filter change, not on every frame.
     shown: Rc<[usize]>,
     grid: UniformListScrollHandle,
+    /// The cards' focus, for the arrow keys.
+    focus: layout::CardFocus,
     smooth: SmoothScrollHandle,
 }
 
@@ -142,6 +144,7 @@ impl LibraryView {
             items: Vec::new(),
             shown: Rc::from([]),
             grid,
+            focus: layout::CardFocus::default(),
             smooth,
         };
         this.rebuild(cx);
@@ -420,6 +423,7 @@ impl LibraryView {
         let shown = Rc::clone(&self.shown);
         let count = shown.len();
         let rows = grid.rows(count);
+        self.focus.follow(cols, &self.grid, window);
 
         let list_name = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
@@ -460,7 +464,10 @@ impl LibraryView {
                             .enumerate()
                             .skip(row * cols)
                             .take(cols)
-                            .map(|(ix, at)| this.card(ix, &this.items[*at], card, cx))
+                            .map(|(ix, at)| {
+                                let focus = this.focus.handle(ix, cx);
+                                this.card(ix, &this.items[*at], card, focus, cx)
+                            })
                             .collect();
                         div()
                             .h(row_h)
@@ -551,6 +558,17 @@ impl LibraryView {
                                 div()
                                     .flex_1()
                                     .min_h_0()
+                                    .on_key_down(cx.listener(
+                                        move |this, e: &gpui::KeyDownEvent, window, cx| {
+                                            if this
+                                                .focus
+                                                .key_down(e, cols, count, &this.grid, window, cx)
+                                            {
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
                                     .child(smooth_scroll(&self.smooth, grid))
                                     .into_any_element()
                             }),
@@ -565,7 +583,14 @@ impl LibraryView {
             .into_any_element()
     }
 
-    fn card(&self, ix: usize, item: &Item, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn card(
+        &self,
+        ix: usize,
+        item: &Item,
+        width: Pixels,
+        focus: gpui::FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let radius = Theme::get(cx).radii.md;
         let route = Route::Work(item.key);
         let art = cover::item_cover(item, &self.images, true, radius, cx);
@@ -583,6 +608,7 @@ impl LibraryView {
         )
         .meta(progress_line(item, cx))
         .progress(fraction)
+        .focus(focus)
         .render(cx)
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
         .into_any_element()
@@ -676,6 +702,66 @@ pub(crate) mod tests {
             assert_eq!(titles(v), ["Glass Orchard"]);
             assert_eq!(v.back_label(cx), "Library · Weekend reads");
         });
+    }
+
+    #[gpui::test]
+    fn the_arrows_reach_cards_not_drawn_yet(cx: &mut TestAppContext) {
+        init(cx);
+        let snap = RemoteSnapshot {
+            entries: (1..=60)
+                .map(|n| {
+                    fake::entry(
+                        RKind::Anime,
+                        n,
+                        &format!("Work {n}"),
+                        ListStatus::Current,
+                        1,
+                    )
+                })
+                .collect(),
+            custom_lists: std::collections::BTreeMap::default(),
+            owner: None,
+        };
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        cx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("card-59").is_none(),
+            "the last card starts out of view"
+        );
+        let first = cx.debug_bounds("card-0").expect("the first card is drawn");
+        cx.simulate_click(first.center(), gpui::Modifiers::none());
+        let focused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| view.read(cx).focus.focused(window))
+        };
+        assert_eq!(focused(cx), Some(0));
+        cx.simulate_keystrokes("end");
+        assert_eq!(focused(cx), Some(59));
+        assert!(
+            cx.debug_bounds("card-59").is_some(),
+            "the list scrolled to it"
+        );
+        cx.simulate_keystrokes("home right down");
+        let at = focused(cx).expect("a card has focus");
+        assert!(at > 1, "down moved a row: {at}");
+        let selector: &'static str = format!("card-{at}").leak();
+        assert!(cx.debug_bounds(selector).is_some());
+        // Focus that comes another way, as by Tab or a click on a card cut
+        // by the edge of the list, brings the card into view as well.
+        assert!(cx.debug_bounds("card-40").is_none());
+        cx.update(|window, cx| {
+            let h = view.update(cx, |v, cx| v.focus.handle(40, cx));
+            window.focus(&h, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("card-40").is_some(),
+            "the focused card scrolled in"
+        );
     }
 
     #[gpui::test]

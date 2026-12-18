@@ -117,6 +117,8 @@ pub struct DiscoverView {
     /// Fires when the season ends, while the screen shows.
     season_timer: Option<Task<()>>,
     grid: UniformListScrollHandle,
+    /// The cards' focus, for the arrow keys.
+    focus: layout::CardFocus,
     smooth: SmoothScrollHandle,
     now: Rc<dyn Fn() -> SystemTime>,
 }
@@ -212,6 +214,7 @@ impl DiscoverView {
             debounce: None,
             season_timer: None,
             grid,
+            focus: layout::CardFocus::default(),
             smooth,
             now,
         };
@@ -668,6 +671,7 @@ impl DiscoverView {
         ix: usize,
         card: &MediaCard,
         width: Pixels,
+        focus: gpui::FocusHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let radius = Theme::get(cx).radii.md;
@@ -694,6 +698,7 @@ impl DiscoverView {
         .rank(rank)
         .score(score)
         .status(status, self.tab)
+        .focus(focus)
         .render(cx)
         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
         .into_any_element()
@@ -829,7 +834,7 @@ impl DiscoverView {
     }
 
     #[allow(clippy::too_many_lines)] // The grid and its states, top to bottom.
-    fn body_at(&self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn body_at(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let cb = ContentBox::in_window(area, window, &theme);
         let grid = Grid::covers(cb.width, CARD_MIN, &theme);
@@ -894,6 +899,8 @@ impl DiscoverView {
         let cards = self.cards();
         let card_rows = grid.rows(cards.len());
         let rows = card_rows + 1;
+        let (cols, len) = (grid.cols, cards.len());
+        self.focus.follow(cols, &self.grid, window);
         let list = uniform_list(
             "discover-grid",
             rows,
@@ -915,7 +922,10 @@ impl DiscoverView {
                         }
                         let adult = Self::tag_of(&this.services, cx).adult;
                         let items: Vec<_> = row_cards(&cards, row, grid.cols, adult)
-                            .map(|(ix, card)| this.card(ix, card, card_w, cx))
+                            .map(|(ix, card)| {
+                                let focus = this.focus.handle(ix, cx);
+                                this.card(ix, card, card_w, focus, cx)
+                            })
                             .collect();
                         page_row(cb, div().pt(row_top).flex().gap(grid.gap).children(items))
                             .h(row_h)
@@ -928,6 +938,14 @@ impl DiscoverView {
         .size_full();
         div()
             .size_full()
+            .on_key_down(
+                cx.listener(move |this, e: &gpui::KeyDownEvent, window, cx| {
+                    if this.focus.key_down(e, cols, len, &this.grid, window, cx) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
             .child(smooth_scroll(&self.smooth, list))
             .into_any_element()
     }
