@@ -60,7 +60,7 @@ the session's account in one transaction:
 |---|---|
 | None yet | The account adopts it: the links, and the rows queued before any account signed in. The device's reading before it counts as its own, since nobody else was signed in. |
 | The same account | Nothing. |
-| Another account | Every link to the tracker is removed, with the status, score, progress and sync time it mirrored. The old account's rows stay, tagged with it. The new owner is recorded with the time it took over. |
+| Another account | Every link to the tracker is removed, with the status, score, progress and sync time it mirrored. The old account's rows stay, tagged with it. The new owner is recorded with the time it took over: now, or just after the newest completion stored if the clock ran ahead. |
 
 Then:
 
@@ -80,7 +80,13 @@ Then:
   signing in.
 - **An update is tagged with the account it was worked out for.** If
   another account takes over between working it out and writing it, it
-  is held for the first one.
+  is held for the first one. An update worked out before any account
+  signed in belongs to the account that adopted the state
+  (`adopted_by`), however late it is written.
+- **A chapter counts as finished when it is finished.** The reader saves
+  a chapter as completed only once it is read to the end in that view;
+  opening or paging through a chapter finished earlier keeps its old
+  completion time.
 - **It fails closed.** If the owner cannot be read or written, no session
   opens.
 - When a session ends (sign-out, a refused token, another account), the
@@ -90,8 +96,13 @@ Then:
 
 ## Consequences
 
-- Signing in with another account and back loses nothing and leaks
-  nothing, at the cost of relinking every work by title on each switch.
+- Switching to another account and back keeps every queued change: the
+  first account's held rows are sent when it returns, and nothing of the
+  second account's reaches it. But the return is a takeover like any
+  other: its links are rebuilt by title, and its reading counts again
+  only from the moment it returned. Reading it did on this device before
+  the switch and had not queued (for example, chapters finished while a
+  work was not linked) is not sent on its own.
 - An account that took over does not get the earlier reading on this
   device, even if it is the same person with a second account. Reading a
   chapter again, or setting progress on the tracker, is the way.
