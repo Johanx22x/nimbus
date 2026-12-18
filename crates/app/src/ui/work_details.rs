@@ -29,7 +29,7 @@ use tracker::{
 
 use super::{
     ButtonKind, Navigate, action_button, cover,
-    discover::season_label,
+    discover::{DiscoverLink, OpenDiscover, season_label},
     icons::{Icon, icon},
     muted,
     remote_work::{self, Failure},
@@ -39,7 +39,8 @@ use super::{
 use crate::{
     i18n::Translate,
     images::ImageCache,
-    nav::{Route, WorkKey},
+    nav::{MediaKind, Route, WorkKey},
+    services::convert,
     theme::{Theme, with_alpha},
 };
 
@@ -477,6 +478,9 @@ pub struct Fact {
     pub label: SharedString,
     /// The value.
     pub value: SharedString,
+    /// The parts of the value that open Discover, in order, each with its
+    /// text; empty for a plain value. Season and genres only.
+    pub links: Vec<(SharedString, DiscoverLink)>,
 }
 
 /// The facts list: only the rows with a value.
@@ -492,6 +496,7 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
                 key,
                 label: cx.t(label),
                 value: value.into(),
+                links: Vec::new(),
             });
         }
     };
@@ -607,7 +612,53 @@ pub fn facts(d: &MediaDetails, f: Option<&WorkFacts>, cx: &App) -> Vec<Fact> {
     push("english", "remote-work-fact-english", t.english.clone());
     push("native", "remote-work-fact-native", t.native.clone());
     push("synonyms", "remote-work-fact-synonyms", join(&m.synonyms));
+    for row in &mut rows {
+        row.links = match row.key {
+            "season" => match (d.card.season, d.card.season_year) {
+                (Some(season), Some(year)) => vec![(
+                    row.value.clone(),
+                    DiscoverLink::Season(SeasonYear { season, year }),
+                )],
+                _ => Vec::new(),
+            },
+            "genres" => d
+                .card
+                .genres
+                .iter()
+                .map(|g| (g.clone().into(), DiscoverLink::Genre(g.clone())))
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
     rows
+}
+
+/// A word of the side panel that opens Discover narrowed by `link`: the
+/// same text, in the accent colour and underlined on hover, reachable
+/// with Tab and pressed with Enter. `selector` names it for tests.
+fn discover_link<V: TrackedHost>(
+    selector: String,
+    text: SharedString,
+    tab: MediaKind,
+    link: DiscoverLink,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let theme = Theme::get(cx).clone();
+    let accent = theme.colors.accent;
+    let id = SharedString::from(selector.clone());
+    let el = div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .cursor_pointer()
+        .rounded(px(3.0))
+        .hover(move |s| s.text_color(accent).underline())
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(OpenDiscover {
+                tab,
+                link: link.clone(),
+            });
+        }));
+    super::focusable(el, &theme).child(text).into_any_element()
 }
 
 /// The tags drawn: spoilers only once asked for.
@@ -941,6 +992,7 @@ pub fn side_panel<V: TrackedHost>(
         })
         .collect();
     let rows = facts(d, f, cx);
+    let tab = convert::remote_tab(d.card.media.kind);
     let facts_panel = panel(cx)
         .debug_selector(|| "work-facts".into())
         .flex()
@@ -948,6 +1000,25 @@ pub fn side_panel<V: TrackedHost>(
         .gap(px(12.0))
         .children(rows.into_iter().map(|row| {
             let key = row.key;
+            let value = if row.links.is_empty() {
+                row.value.into_any_element()
+            } else {
+                let last = row.links.len() - 1;
+                let parts: Vec<AnyElement> = row
+                    .links
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (text, link))| {
+                        let el = discover_link(format!("work-fact-{key}-{i}"), text, tab, link, cx);
+                        div()
+                            .flex()
+                            .child(el)
+                            .when(i < last, |d| d.child(div().mr(px(4.0)).child(",")))
+                            .into_any_element()
+                    })
+                    .collect();
+                div().flex().flex_wrap().children(parts).into_any_element()
+            };
             div()
                 .debug_selector(move || format!("work-fact-{key}"))
                 .flex()
@@ -965,11 +1036,11 @@ pub fn side_panel<V: TrackedHost>(
                         .text_size(theme.text.caption)
                         .line_height(gpui::relative(1.45))
                         .text_color(c.text_muted)
-                        .child(row.value),
+                        .child(value),
                 )
         }));
     let tags = match &sections.facts {
-        Load::Ready(f) if !f.tags.is_empty() => Some(tags_panel(&f.tags, spoilers, cx)),
+        Load::Ready(f) if !f.tags.is_empty() => Some(tags_panel(&f.tags, spoilers, tab, cx)),
         Load::Idle | Load::Loading => Some(skeleton(
             Part::Facts,
             1,
@@ -1002,7 +1073,13 @@ fn tag_colors(spoiler: bool, c: &crate::theme::Colors) -> (Rgba, Rgba) {
     }
 }
 
-fn tags_panel<V: TrackedHost>(tags: &[WorkTag], spoilers: bool, cx: &mut Context<V>) -> AnyElement {
+/// The tags, each opening Discover on `tab` narrowed by it.
+fn tags_panel<V: TrackedHost>(
+    tags: &[WorkTag],
+    spoilers: bool,
+    tab: MediaKind,
+    cx: &mut Context<V>,
+) -> AnyElement {
     let theme = Theme::get(cx).clone();
     let c = theme.colors;
     let toggle = tags.iter().any(|t| t.spoiler).then(|| {
@@ -1021,11 +1098,18 @@ fn tags_panel<V: TrackedHost>(tags: &[WorkTag], spoilers: bool, cx: &mut Context
             .on_click(cx.listener(|this, _, _, cx| this.tracked().toggle_spoilers(cx)));
         super::focusable(el, &theme).child(label)
     });
-    let rows = shown_tags(tags, spoilers)
+    let rows: Vec<AnyElement> = shown_tags(tags, spoilers)
         .into_iter()
         .enumerate()
         .map(|(i, t)| {
             let (fg, bar) = tag_colors(t.spoiler, &c);
+            let name = discover_link(
+                format!("work-tag-link-{i}"),
+                t.name.clone().into(),
+                tab,
+                DiscoverLink::Tag(t.name.clone()),
+                cx,
+            );
             let pct = f32::from(t.percent.min(100)) / 100.0;
             let spoiler = t.spoiler;
             div()
@@ -1045,7 +1129,7 @@ fn tags_panel<V: TrackedHost>(tags: &[WorkTag], spoilers: bool, cx: &mut Context
                         .justify_between()
                         .gap(px(8.0))
                         .text_size(theme.text.small)
-                        .child(div().min_w_0().text_color(fg).child(t.name.clone()))
+                        .child(div().min_w_0().text_color(fg).child(name))
                         .child(
                             div()
                                 .flex_none()
@@ -1067,7 +1151,9 @@ fn tags_panel<V: TrackedHost>(tags: &[WorkTag], spoilers: bool, cx: &mut Context
                                 .bg(with_alpha(bar, 0.75)),
                         ),
                 )
-        });
+                .into_any_element()
+        })
+        .collect();
     panel(cx)
         .debug_selector(|| "work-tags".into())
         .flex()

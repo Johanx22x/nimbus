@@ -451,6 +451,45 @@ fn a_manga_has_chapters_volumes_and_publication_dates(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_season_and_each_genre_link_to_discover_and_studios_do_not(cx: &mut TestAppContext) {
+    use crate::ui::discover::DiscoverLink;
+    crate::ui::library::tests::init(cx);
+    let fake = fake();
+    let d = fake.details(1);
+    let page = page(MediaKind::Anime);
+    let rows = cx.update(|cx| facts(&d, Some(&page.facts), cx));
+    let links = |key: &str| {
+        rows.iter()
+            .find(|r| r.key == key)
+            .unwrap_or_else(|| panic!("{key}"))
+            .links
+            .clone()
+    };
+    assert_eq!(
+        links("season"),
+        [(
+            "Spring 2031".into(),
+            DiscoverLink::Season(tracker::SeasonYear {
+                season: Season::Spring,
+                year: 2031,
+            })
+        )]
+    );
+    assert_eq!(
+        links("genres"),
+        [
+            ("Drama".into(), DiscoverLink::Genre("Drama".into())),
+            (
+                "Slice of Life".into(),
+                DiscoverLink::Genre("Slice of Life".into())
+            ),
+        ]
+    );
+    // Studios and producers wait for their own view.
+    assert!(links("studio").is_empty() && links("producers").is_empty());
+}
+
+#[gpui::test]
 fn facts_without_a_value_are_left_out(cx: &mut TestAppContext) {
     crate::ui::library::tests::init(cx);
     let fake = CatalogFake::new();

@@ -441,6 +441,7 @@ impl TrackedHost for WorkView {
 }
 
 impl EventEmitter<Navigate> for WorkView {}
+impl EventEmitter<super::discover::OpenDiscover> for WorkView {}
 impl EventEmitter<OpenListDialog> for WorkView {}
 impl EventEmitter<Back> for WorkView {}
 impl EventEmitter<ReadChapter> for WorkView {}
