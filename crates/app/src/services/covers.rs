@@ -131,7 +131,7 @@ impl CoverFetch for DiskCovers {
     }
 
     /// Counts the clear first, so a download finishing at any point after
-    /// it starts is removed, by the prune or by [`unless_cleared`].
+    /// it starts is removed, by the prune or by the check after each download.
     fn clear(&self) -> Result<(), String> {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.fetcher.prune(0).map(drop).map_err(|e| e.to_string())
