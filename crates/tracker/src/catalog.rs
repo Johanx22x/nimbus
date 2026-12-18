@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// How a work was released.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MediaFormat {
     /// Television series.
     Tv,
@@ -55,7 +55,7 @@ impl MediaFormat {
 }
 
 /// Where a work is in its release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ReleaseStatus {
     /// Complete.
     Finished,
@@ -70,7 +70,7 @@ pub enum ReleaseStatus {
 }
 
 /// A quarter of the anime year.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Season {
     /// December to February.
     Winter,
@@ -83,7 +83,7 @@ pub enum Season {
 }
 
 /// A season of a given year. December belongs to the next year's winter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SeasonYear {
     /// The season.
     pub season: Season,
@@ -132,7 +132,7 @@ fn civil_year_month(days: u64) -> (u64, u8) {
 }
 
 /// The next episode to air.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NextAiring {
     /// Its number.
     pub episode: u32,
@@ -141,7 +141,7 @@ pub struct NextAiring {
 }
 
 /// What a card in a grid or a result list shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MediaCard {
     /// Id, kind, titles, counts, start year and the adult flag.
     pub media: Media,
@@ -164,7 +164,7 @@ pub struct MediaCard {
 }
 
 /// Everything a work's page shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MediaDetails {
     /// What its card shows.
     pub card: MediaCard,
@@ -177,8 +177,16 @@ pub struct MediaDetails {
     /// When it ended.
     pub ended: Option<PartialDate>,
     /// The logged-in user's entry for it; `None` without a token or when
-    /// it is not in their list.
+    /// it is not in their list. Never serialised: it is the user's list
+    /// data, not the catalogue's, so a copy of the page kept on disk
+    /// leaves it out.
+    #[serde(skip)]
     pub list_entry: Option<ListEntry>,
+    /// When the tracker last changed the work, in seconds since the Unix
+    /// epoch, if it says: what [`crate::Tracker::media_versions`] is
+    /// compared with.
+    #[serde(default)]
+    pub updated_at: Option<u64>,
 }
 
 /// Whether results may include works the tracker marks as adult.
@@ -222,7 +230,7 @@ impl PageRequest {
 }
 
 /// One page of results.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResultPage<T> {
     /// The results, in the order asked for. May be shorter than the page
     /// size, e.g. when adult works or malformed items were left out after
@@ -353,7 +361,7 @@ pub struct BrowseQuery {
 }
 
 /// A genre a Discover list can be narrowed by.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Genre {
     /// Its name exactly as the tracker sent it, which is what
     /// [`DiscoverFilters::genres`] takes.
@@ -368,7 +376,7 @@ pub struct Genre {
 
 /// A tag a Discover list can be narrowed by: finer than a genre, as
 /// "Time Skip" or "Female Protagonist".
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Tag {
     /// Its name exactly as the tracker sent it, which is what
     /// [`DiscoverFilters::tags`] takes.
@@ -439,7 +447,7 @@ pub struct AiringQuery {
 }
 
 /// One episode in the airing schedule.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AiringEpisode {
     /// The work.
     pub media_id: RemoteId,

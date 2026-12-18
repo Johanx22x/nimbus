@@ -70,6 +70,9 @@ pub const DEFAULT_ID: &str = anilist::ID;
 /// name.
 pub const DEFAULT_IMAGE_HOSTS: &[&str] = anilist::catalog::IMAGE_HOSTS;
 
+/// Most works one [`Tracker::media_versions`] call asks about.
+pub const MAX_VERSION_IDS: u8 = 50;
+
 /// The adapter the app uses, with its registered client ids read from
 /// the environment (ADR 0006).
 #[must_use]
@@ -300,6 +303,26 @@ pub trait Tracker: Send + Sync {
         _id: RemoteId,
     ) -> Result<Vec<EpisodeInfo>, Error> {
         Err(Error::Unsupported("episodes"))
+    }
+
+    /// When the tracker last changed each of `ids` (works of `kind`), in
+    /// seconds since the Unix epoch, as [`MediaDetails::updated_at`]
+    /// says: one request for up to [`MAX_VERSION_IDS`] works, to tell
+    /// which pages kept from an earlier read changed without reading
+    /// each again. A work the tracker does not know, or does not date,
+    /// is left out of the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for more than [`MAX_VERSION_IDS`] works; see
+    /// [`Error`].
+    fn media_versions(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        _ids: &[RemoteId],
+    ) -> Result<Vec<(RemoteId, u64)>, Error> {
+        Err(Error::Unsupported("work versions"))
     }
 
     /// What this adapter supports beyond the calls above. The calls below
