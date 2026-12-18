@@ -432,10 +432,22 @@ impl Engine {
     /// The session ended: the lists read under it are dropped here, and
     /// the worker tells the screens ([`Engine::take_ended`]).
     fn end(&mut self, account_gone: bool) {
+        // Adult works may have been shown if the account's setting allowed
+        // them, if this run never learned it, or if its own lists hold one:
+        // the list read has no adult filter.
+        let adult = self.adult != Some(false)
+            || self
+                .remote
+                .entries
+                .iter()
+                .any(|e| e.media.is_adult != Some(false));
+        // The worker sends the screens empty lists itself; this copy goes
+        // too, in defence, so nothing built from it later (a list edit's
+        // answer) can bring the old account's lists back.
         self.remote = RemoteSnapshot::default();
         let ended = Ended {
             account_gone,
-            adult: self.adult != Some(false),
+            adult,
         };
         self.ended = Some(self.ended.map_or(ended, |e| e.and(ended)));
     }

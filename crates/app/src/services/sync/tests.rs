@@ -980,3 +980,30 @@ fn a_refused_token_or_a_sign_out_ends_the_session_for_the_screens() {
     );
     assert_eq!(e.take_ended(), None);
 }
+
+#[test]
+fn a_session_never_opened_in_this_run_may_have_shown_adult_works() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.sign_out();
+    assert_eq!(e.take_ended().map(|x| x.adult), Some(true), "unknown");
+}
+
+#[test]
+fn an_adult_work_in_the_lists_counts_whatever_the_setting() {
+    let f = fixture();
+    let mut adult = fake::entry(MediaKind::Anime, 13, "Night Shift", ListStatus::Current, 1);
+    adult.media.is_adult = Some(true);
+    f.fake.put_entry(adult);
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    assert_eq!(e.take_ended().map(|x| x.adult), Some(true));
+
+    // Without one, a setting that says no means no.
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    assert_eq!(e.take_ended().map(|x| x.adult), Some(false));
+}
