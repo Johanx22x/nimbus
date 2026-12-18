@@ -4,8 +4,8 @@
 //! A single-line text field: typed characters, backspace, paste with
 //! ctrl-v, enter to submit and escape to cancel. The caret stays at the
 //! end. Input methods (IME composition) are not handled yet; that needs
-//! GPUI's input handler and is left for the login screen's paste field
-//! in phase 2.
+//! GPUI's input handler. A masked field, for pasted sign-in codes, shows
+//! dots and wipes its text when cleared.
 
 use gpui::{
     ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -30,6 +30,7 @@ pub struct TextField {
     text: String,
     placeholder: SharedString,
     max_chars: usize,
+    masked: bool,
     focus: FocusHandle,
 }
 
@@ -48,7 +49,36 @@ impl TextField {
             text: String::new(),
             placeholder,
             max_chars,
+            masked: false,
             focus: cx.focus_handle(),
+        }
+    }
+
+    /// Shows dots instead of the text, for secrets.
+    #[must_use]
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
+    /// What the field draws: the placeholder, the text, or dots.
+    #[must_use]
+    pub fn shown(&self) -> SharedString {
+        if self.text.is_empty() {
+            self.placeholder.clone()
+        } else if self.masked {
+            SharedString::from("•".repeat(self.text.chars().count().min(32)))
+        } else {
+            SharedString::from(self.text.clone())
+        }
+    }
+
+    /// Empties the field, wiping the old text from memory.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if !self.text.is_empty() {
+            zeroize::Zeroize::zeroize(&mut self.text);
+            cx.emit(FieldEvent::Changed);
+            cx.notify();
         }
     }
 
@@ -123,11 +153,7 @@ impl Render for TextField {
             .text_size(theme.text.body)
             .text_color(if empty { c.text_muted } else { c.text })
             .cursor_text()
-            .child(if empty {
-                self.placeholder.clone()
-            } else {
-                SharedString::from(self.text.clone())
-            })
+            .child(self.shown())
             .when(focused, |d| {
                 d.child(
                     div()
@@ -157,5 +183,20 @@ mod tests {
         field.read_with(cx, |f, _| assert_eq!(f.text(), "Shelf"));
         cx.simulate_keystrokes("backspace backspace");
         field.read_with(cx, |f, _| assert_eq!(f.text(), "She"));
+    }
+
+    #[gpui::test]
+    fn a_masked_field_never_draws_its_text_and_clears(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::shelf_dark("sans-serif".into())));
+        let (field, cx) =
+            cx.add_window_view(|_, cx| TextField::new("Code".into(), 64, cx).masked());
+        cx.update(|window, cx| window.focus(&field.read(cx).focus_handle(cx), cx));
+        cx.simulate_input("secret-code");
+        field.read_with(cx, |f, _| assert_eq!(f.text(), "secret-code"));
+        field.read_with(cx, |f, _| {
+            assert!(f.shown().chars().all(|c| c == '•'), "{}", f.shown());
+        });
+        field.update(cx, super::TextField::clear);
+        field.read_with(cx, |f, _| assert_eq!(f.text(), ""));
     }
 }

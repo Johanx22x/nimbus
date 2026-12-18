@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Views. The library and work screens follow the approved design; the
-//! others are placeholders until phase 2. Shared controls live here, drawn
+//! Views. The library, work, settings, login and first-run screens follow
+//! the approved design; the reader is a placeholder. Shared controls live here, drawn
 //! from the theme tokens only.
 
 pub mod cover;
+pub mod first_run;
+pub mod folders;
 pub mod input;
 pub mod library;
 pub mod lists;

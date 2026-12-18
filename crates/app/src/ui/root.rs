@@ -14,13 +14,17 @@ use gpui::{
 
 use super::{
     Back, Navigate, button,
+    first_run::{Finished, FirstRunView},
+    folders::FoldersView,
     library::LibraryView,
     lists::{DialogEvent, ListDialog, OpenListDialog},
     login::LoginView,
     reader::ReaderView,
+    settings::SettingsView,
     work::WorkView,
 };
 use crate::{
+    account::Account,
     desktop::{
         instance::InstanceEvent,
         uri::{AppUri, UriError, UriTarget},
@@ -29,6 +33,7 @@ use crate::{
     images::ImageCache,
     links::{LinkEvent, LinkInbox},
     nav::{History, Route},
+    prefs::Prefs,
     services::{Services, convert, library::ListSel, sync::Notice},
     shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
     theme::Theme,
@@ -43,6 +48,8 @@ pub struct AppRoot {
     work: Entity<WorkView>,
     reader: Entity<ReaderView>,
     login: Entity<LoginView>,
+    settings: Entity<SettingsView>,
+    first_run: Entity<FirstRunView>,
     inbox: Entity<LinkInbox>,
     dialog: Option<Entity<ListDialog>>,
     notice: Option<UriError>,
@@ -60,7 +67,19 @@ impl AppRoot {
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
         let work = cx.new(|cx| WorkView::new(services.clone(), images, cx));
         let reader = cx.new(|_| ReaderView::new());
-        let login = cx.new(|cx| LoginView::new(inbox.clone(), cx));
+        let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
+        let login = cx.new(|cx| LoginView::new(account, services.clone(), cx));
+        let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
+        let settings =
+            cx.new(|cx| SettingsView::new(services.clone(), login.clone(), folders.clone(), cx));
+        let first_run =
+            cx.new(|cx| FirstRunView::new(services.clone(), folders, login.clone(), cx));
+        cx.subscribe_in(&first_run, window, |this, _, _: &Finished, window, cx| {
+            this.history = History::default();
+            window.focus(&this.focus, cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&library, |this, _, Navigate(route), cx| {
             this.navigate(*route, cx);
@@ -89,7 +108,11 @@ impl AppRoot {
         )
         .detach();
         cx.subscribe(&inbox, |this, _, event: &LinkEvent, cx| match *event {
-            LinkEvent::Arrived(UriTarget::Auth) => this.navigate(Route::Login, cx),
+            // The first run shows the account panel itself.
+            LinkEvent::Arrived(UriTarget::Auth) if Prefs::settings(cx).first_run.is_none() => {
+                this.navigate(Route::Login, cx);
+            }
+            LinkEvent::Arrived(_) => {}
             LinkEvent::Rejected(err) => {
                 this.notice = Some(err);
                 cx.notify();
@@ -106,6 +129,8 @@ impl AppRoot {
             work,
             reader,
             login,
+            settings,
+            first_run,
             inbox,
             dialog: None,
             notice: None,
@@ -389,12 +414,28 @@ impl AppRoot {
 impl Render for AppRoot {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
+        if Prefs::settings(cx).first_run.is_some() {
+            return div()
+                .id("root")
+                .track_focus(&self.focus)
+                .size_full()
+                .child(self.first_run.clone())
+                .into_any_element();
+        }
         let screen = match self.history.current() {
             Route::Library => self.library.clone().into_any_element(),
             Route::Work(_) => self.work.clone().into_any_element(),
             Route::Reader(_) => self.reader.clone().into_any_element(),
-            Route::Settings => super::settings::render(cx).into_any_element(),
-            Route::Login => self.login.clone().into_any_element(),
+            Route::Settings => self.settings.clone().into_any_element(),
+            Route::Login => div()
+                .p(theme.spacing.xl)
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.lg)
+                .max_w(px(760.0))
+                .child(super::headline(cx.t("login-title"), cx))
+                .child(self.login.clone())
+                .into_any_element(),
         };
         div()
             .id("root")
@@ -450,6 +491,7 @@ impl Render for AppRoot {
                         .child(dialog),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -509,7 +551,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_login_link_opens_the_login_screen_and_waits_there(cx: &mut TestAppContext) {
+    fn a_login_link_opens_the_login_screen(cx: &mut TestAppContext) {
         init(cx);
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
         let (root, cx) =
@@ -531,9 +573,16 @@ mod tests {
         cx.run_until_parked();
         root.read_with(cx, |root, cx| {
             assert_eq!(root.history().current(), Route::Login);
-            assert!(root.inbox.read(cx).has(UriTarget::Auth));
+            assert!(
+                !root.inbox.read(cx).has(UriTarget::Auth),
+                "the account flow took the link"
+            );
             assert_eq!(root.notice, Some(UriError::UnknownHost));
         });
+        assert!(
+            cx.debug_bounds("login-problem").is_some(),
+            "no sign-in was started, so the link is refused on screen"
+        );
     }
 
     #[gpui::test]
@@ -600,6 +649,53 @@ mod tests {
         cx.simulate_click(line.center(), gpui::Modifiers::none());
         root.read_with(cx, |root, _| {
             assert_eq!(root.history().current(), Route::Login);
+        });
+        assert!(
+            cx.debug_bounds("login-connect").is_some(),
+            "\"Sign in again\" lands on the connect button"
+        );
+    }
+
+    #[gpui::test]
+    fn the_first_run_walks_its_steps_saves_each_and_ends_in_the_library(cx: &mut TestAppContext) {
+        use crate::settings::FirstRunStep;
+        init(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        cx.update(|cx| cx.set_global(Prefs::new(SettingsStore::load(path.clone()))));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services(cx), window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("nav-library").is_none(), "no shell yet");
+        let next = |cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds("first-run-next").expect("next is drawn");
+            cx.simulate_click(at.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let saved = || SettingsStore::load(path.clone()).get().first_run;
+
+        next(cx);
+        assert_eq!(saved(), Some(FirstRunStep::Folders));
+        assert!(cx.debug_bounds("folders-pick").is_some());
+        next(cx);
+        assert_eq!(saved(), Some(FirstRunStep::Tracker));
+        assert!(
+            cx.debug_bounds("login-connect").is_some(),
+            "the tracker step offers to connect"
+        );
+        let back = cx.debug_bounds("first-run-back").unwrap();
+        cx.simulate_click(back.center(), gpui::Modifiers::none());
+        assert_eq!(saved(), Some(FirstRunStep::Folders));
+        next(cx);
+        // Skip the tracker.
+        next(cx);
+        assert_eq!(saved(), Some(FirstRunStep::Done));
+        next(cx);
+        assert_eq!(saved(), None, "finished for good");
+        assert!(cx.debug_bounds("nav-library").is_some());
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.history().current(), Route::Library);
         });
     }
 

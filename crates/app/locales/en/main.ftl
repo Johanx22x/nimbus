@@ -128,13 +128,111 @@ settings-language = Language
 choice-system = System default
 language-en = English
 language-es = Español
+settings-tracker = Tracker
+settings-library = Library folders
+settings-reader = Reader
+settings-player = Player
+settings-feeds = Feeds
+settings-appearance = Appearance
+settings-about = About and licences
+settings-later = Later
+settings-sync = Sync
+settings-pending = { $count ->
+    [0] No changes waiting
+    [one] 1 change waiting
+   *[other] { $count } changes waiting
+}
+settings-last-error = Last sync error: { $detail }
+settings-sync-now = Sync now
+settings-player-note = There is nothing to set yet. Playback arrives in a later version.
+settings-feeds-note = Feeds you add yourself arrive in a later version.
+reader-settings-note = The defaults for books you open. Each book can still change them.
+reader-mode = Layout
+reader-mode-single = Single page
+reader-mode-spread = Two-page spread
+reader-mode-webtoon = Webtoon strip
+reader-direction = Page order
+reader-ltr = Left to right
+reader-rtl = Right to left
+reader-fit = Fit
+reader-fit-page = Whole page
+reader-fit-width = Width
+reader-fit-height = Height
+about-version = { -app-name } { $version }
+about-licence = Free software under the GNU General Public License, version 3 or later.
+about-no-sources = { -app-name } ships no content sources. It reads the files and feeds you add yourself.
+about-third-party = Third-party software
+about-third-party-note = { -app-name } is built with these libraries, under their own licences.
+
+## Library folders
+
+folders-none = No folders yet. Add the folders that hold your books.
+folders-pick = Add folder…
+folders-picker-accept = Add
+folders-rescan = Rescan
+folders-type-note = Or type a folder's path:
+folders-path-placeholder = ~/Books
+folders-add = Add
+folders-remove = Remove
+folders-remove-confirm = Remove from library
+folders-remove-warning = { $path } leaves the library, with its reading progress and any changes not synced yet. The files stay on disk.
+folders-error-not-absolute = Type a full path, starting with / or ~/.
+folders-error-not-a-folder = There is no folder there.
+folders-error-already-added = That folder is in the list already.
+folders-error-no-picker = The system folder picker is not available. Type the path below instead.
+folders-skipped = { $count ->
+    [one] 1 file was skipped: it is not a chapter, or it could not be read.
+   *[other] { $count } files were skipped: they are not chapters, or they could not be read.
+}
+
+## First run
+
+first-run-welcome = Welcome to { -app-name }
+first-run-welcome-body = Read manga and watch anime from your own files, with your list tracker kept up to date. It takes a minute to set up.
+first-run-start = Get started
+first-run-folders = Your library
+first-run-folders-body = Add the folders that hold your books. You can change them later in Settings.
+first-run-tracker = Your tracker
+first-run-tracker-body = Connect your list tracker to keep your progress in sync. This is optional.
+first-run-done = All set
+first-run-done-body = Your library is being scanned. New files show up on their own.
+first-run-continue = Continue
+first-run-skip = Skip for now
+first-run-finish = Open the library
 
 ## Login
 
 login-title = Tracker account
-login-idle = No sign-in is in progress.
-login-link-received = A sign-in link arrived. It will be checked once tracker login is built.
-login-discard = Discard
+login-signed-out = Not connected. Connecting opens your tracker's page in the browser.
+login-expired = Your sign-in has expired. Connect again to keep syncing.
+login-unverified = Signed in, but your tracker could not be reached to check it.
+login-connect = Connect
+login-use-code = Use a code instead
+login-open-again = Open the page again
+login-waiting = Finish signing in in your browser. It comes back here by itself. If it does not, paste the code or the address it shows.
+login-waiting-code = Copy the code your tracker shows, and paste it here.
+login-paste-placeholder = Code or address
+login-paste-submit = Sign in
+login-checking = Checking with your tracker…
+login-confirm-question = Sign in as { $name }?
+login-saving = Saving your sign-in…
+login-signing-out = Signing out…
+login-signed-in = Signed in as { $name }
+login-memory-only = No system keyring is available, so this sign-in lasts until you close the app.
+login-sign-out = Sign out
+login-error-unavailable = Sign-in is not available: the library database or the tracker could not be opened.
+login-error-no-client = This build cannot sign in this way.
+login-error-random = Sign-in could not start. Try again.
+login-error-timeout = The sign-in took too long. Start it again.
+login-error-not-pending = A sign-in link arrived, but no sign-in was started here. It was ignored.
+login-error-denied = Your tracker did not allow the sign-in.
+login-error-state = This link is not from the sign-in started here. It was ignored.
+login-error-bad-code = That is not a valid code.
+login-error-bad-link = That is not a valid sign-in address.
+login-error-refused = Your tracker did not accept this sign-in. Start it again.
+login-error-offline = Your tracker cannot be reached. Try again later.
+login-error-other = It did not work: { $detail }
+login-error-sign-out = The system keyring could not be reached, so the saved sign-in may remain. You are signed out for now.
 
 ## Notices
 

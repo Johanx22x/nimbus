@@ -1,0 +1,167 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::time::Duration;
+
+use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext};
+
+use super::*;
+use crate::{
+    account::Account,
+    i18n::I18n,
+    links::LinkInbox,
+    services::{
+        Config,
+        session::{Fixed, SessionState},
+        sync::{SyncStatus, tests as fixtures},
+        worker::{Event, Inline},
+    },
+    settings::{ReaderSettings, SettingsStore},
+};
+
+fn init(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(Prefs::new(SettingsStore::memory()));
+        cx.set_global(I18n::new("en"));
+        cx.set_global(Theme::shelf_dark("sans-serif".into()));
+    });
+}
+
+fn open<'a>(
+    services: &Entity<Services>,
+    cx: &'a mut TestAppContext,
+) -> (Entity<SettingsView>, &'a mut VisualTestContext) {
+    let services = services.clone();
+    cx.add_window_view(move |_, cx| {
+        let inbox = cx.new(|_| LinkInbox::default());
+        let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
+        let login = cx.new(|cx| LoginView::new(account, services.clone(), cx));
+        let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
+        SettingsView::new(services, login, folders, cx)
+    })
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let at = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not drawn"));
+    cx.simulate_click(at.center(), Modifiers::none());
+}
+
+#[gpui::test]
+fn every_section_opens_from_the_list(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    cx.run_until_parked();
+    for section in Section::ALL {
+        click(cx, section.id());
+        assert_eq!(view.read_with(cx, |v, _| v.section()), section);
+    }
+}
+
+#[gpui::test]
+fn reader_defaults_are_saved(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    view.update(cx, |v, cx| v.show(Section::Reader, cx));
+    cx.run_until_parked();
+    click(cx, "reader-mode-webtoon");
+    click(cx, "reader-rtl");
+    click(cx, "reader-fit-width");
+    assert_eq!(
+        cx.update(|_, cx| Prefs::settings(cx).reader),
+        ReaderSettings {
+            mode: ReadMode::Webtoon,
+            rtl: true,
+            fit: PageFit::Width,
+        }
+    );
+    click(cx, "reader-ltr");
+    assert!(!cx.update(|_, cx| Prefs::settings(cx).reader.rtl));
+}
+
+#[gpui::test]
+fn the_language_switches_live(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    view.update(cx, |v, cx| v.show(Section::Appearance, cx));
+    cx.run_until_parked();
+    click(cx, "language-es");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| Prefs::settings(cx).language.clone()),
+        Some("es".into())
+    );
+    assert_eq!(cx.update(|_, cx| cx.global::<I18n>().language()), "es");
+    let title = cx.update(|_, cx| cx.t("settings-title"));
+    assert_eq!(title, "Ajustes");
+    click(cx, "language-system");
+    assert_eq!(
+        cx.update(|_, cx| Prefs::settings(cx).language.clone()),
+        None
+    );
+}
+
+#[gpui::test]
+fn about_shows_the_version_and_the_licences(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    view.update(cx, |v, cx| v.show(Section::About, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("about-version").is_some());
+    let list = cx
+        .debug_bounds("about-licences")
+        .expect("the list is drawn");
+    assert!(
+        list.size.height > gpui::px(100.0),
+        "one row per component: {list:?}"
+    );
+}
+
+#[gpui::test]
+fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
+    init(cx);
+    let f = fixtures::fixture();
+    let config = Config {
+        store: Some(f.store.clone()),
+        tracker: Some(f.fake.clone()),
+        tokens: Box::new(Fixed(Some(fixtures::token()))),
+        folders: Vec::new(),
+        backup_dir: f.backups.clone(),
+        debounce: Duration::ZERO,
+    };
+    let mut worker: Option<Inline> = None;
+    let services = cx.new(|cx| {
+        let (s, w) = Services::start_inline(config, cx);
+        worker = w;
+        s
+    });
+    let mut worker = worker.unwrap();
+    worker.pump();
+    let (_view, cx) = open(&services, cx);
+    services.update(cx, |s, cx| {
+        s.apply(
+            Event::Status(SyncStatus {
+                session: SessionState::SignedIn {
+                    name: "example-reader".into(),
+                },
+                pending: 2,
+                last_error: Some("the tracker is busy".into()),
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-pending").is_some());
+    assert!(cx.debug_bounds("settings-last-error").is_some());
+    assert!(
+        cx.debug_bounds("login-sign-out").is_some(),
+        "the account panel is on the section"
+    );
+    click(cx, "settings-sync-now");
+    assert_eq!(worker.pump(), 1, "Sync now asks the worker for a pass");
+}
