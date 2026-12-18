@@ -83,8 +83,9 @@ pub(crate) fn extension(name: &str) -> Option<String> {
 /// Whether `name` is a hidden or metadata file that is never a page,
 /// such as `.DS_Store` or anything under `__MACOSX/`.
 pub(crate) fn is_hidden(name: &str) -> bool {
+    // `.` and empty components, as in `./001.jpg`, are not hidden.
     name.split(['/', '\\'])
-        .any(|part| part.starts_with('.') || part == "__MACOSX")
+        .any(|part| (part.starts_with('.') && part != ".") || part == "__MACOSX")
 }
 
 /// Checks a page index against the page count.

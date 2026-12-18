@@ -52,6 +52,17 @@ fn subfolders_sort_as_paths_and_non_pages_are_ignored() {
 }
 
 #[test]
+fn dot_slash_entries_are_pages() {
+    let archive = zip(&[
+        stored("./002.jpg", png(1, 1)),
+        stored("./001.jpg", png(1, 1)),
+    ]);
+    let source = open(archive).unwrap();
+    let names: Vec<_> = source.pages().iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["./001.jpg", "./002.jpg"]);
+}
+
+#[test]
 fn an_archive_without_images_has_no_pages() {
     let archive = zip(&[stored("readme.txt", b"none".to_vec())]);
     assert!(matches!(open(archive), Err(ReaderError::NoPages)));
