@@ -1,0 +1,9 @@
+version = 1
+
+# Files that cannot carry a licence header. Every other file carries its own
+# SPDX header, and `reuse lint` checks all of them in CI.
+[[annotations]]
+path = ["REUSE.toml", "Cargo.lock", ".github/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 The Teno contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"

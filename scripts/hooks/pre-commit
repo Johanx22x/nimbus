@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Blocks a commit whose staged lines match the local content denylist.
+# The list lives outside the repository, in
+# ${XDG_CONFIG_HOME:-~/.config}/teno-dev/denylist (one regex per line).
+# Install with scripts/install-hooks.sh.
+
+set -euo pipefail
+
+list="${XDG_CONFIG_HOME:-$HOME/.config}/teno-dev/denylist"
+[[ -s "$list" ]] || exit 0
+
+patterns=$(mktemp)
+trap 'rm -f "$patterns"' EXIT
+grep -v -e '^\s*$' -e '^\s*#' "$list" >"$patterns" || exit 0
+
+if git diff --cached -U0 --no-color -- . ':!LICENSE' ':!LICENSES/' \
+    | grep '^+' | grep -v '^+++' | grep -i -E -f "$patterns" >/dev/null; then
+    # No -q above: an early exit would race with pipefail and could miss a match.
+    echo "pre-commit: staged changes match the content denylist; commit blocked" >&2
+    exit 1
+fi
