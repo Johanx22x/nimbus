@@ -19,6 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_BURST: f64 = 3.0;
 /// Fallback when a 429 carries no usable header.
 const DEFAULT_BACKOFF: Duration = Duration::from_secs(60);
+/// The longest wait the server can impose on us.
+const MAX_BACKOFF: Duration = Duration::from_secs(3600);
 
 #[derive(Debug)]
 pub struct Limiter {
@@ -86,8 +88,13 @@ impl Limiter {
                 let now_unix = wall.duration_since(UNIX_EPOCH).ok()?.as_secs();
                 Some(Duration::from_secs(ts.saturating_sub(now_unix)))
             });
-            let wait = from_retry.or(from_reset).unwrap_or(DEFAULT_BACKOFF);
-            self.blocked_until = Some(now + wait);
+            // The server's values are not trusted blindly: an absurd wait
+            // would block for years, and an overflow would panic.
+            let wait = from_retry
+                .or(from_reset)
+                .unwrap_or(DEFAULT_BACKOFF)
+                .min(MAX_BACKOFF);
+            self.blocked_until = Some(now.checked_add(wait).unwrap_or(now + MAX_BACKOFF));
             self.tokens = 0.0;
         } else if o.remaining == Some(0) {
             // Budget spent: nothing until a full window could have passed.
@@ -193,5 +200,21 @@ mod tests {
             SystemTime::now(),
         );
         assert_eq!(l.wait_time(t0), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn absurd_retry_after_is_clamped_not_a_panic() {
+        let now = Instant::now();
+        let mut l = Limiter::new(30, now);
+        l.observe(
+            Observed {
+                too_many: true,
+                retry_after: Some(u64::MAX),
+                ..Observed::default()
+            },
+            now,
+            SystemTime::now(),
+        );
+        assert_eq!(l.blocked_until, Some(now + MAX_BACKOFF));
     }
 }

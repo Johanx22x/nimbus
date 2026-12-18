@@ -123,13 +123,14 @@ fn primary() -> Res<handoff::Primary> {
     }
 }
 
-/// Waits for the redirect of `pending` and returns its token.
+/// Waits for the redirect of `pending` and returns its token, and whether
+/// the redirect carried a state.
 fn wait_for_redirect(
     p: &handoff::Primary,
     mut pending: PendingLogin,
     policy: StatePolicy,
     timeout: Duration,
-) -> Res<AccessToken> {
+) -> Res<(AccessToken, bool)> {
     let got = p
         .serve(Instant::now() + timeout, |uri| {
             let r = redirect::parse(uri, REDIRECT).map_err(|e| e.to_string())?;
@@ -142,7 +143,7 @@ fn wait_for_redirect(
             if r.state.is_none() {
                 eprintln!("warning: the redirect carried no state (accepted by policy)");
             }
-            Ok(r.access_token)
+            Ok((r.access_token, r.state.is_some()))
         })
         .map_err(|e| e.to_string())?;
     got.ok_or_else(|| "timed out waiting for the browser".into())
@@ -156,9 +157,11 @@ fn login_browser(client_id: &str, policy: StatePolicy, open: bool) -> Res {
     if open && let Err(e) = browser::open(&url) {
         eprintln!("could not open the browser: {e}");
     }
-    let token = wait_for_redirect(&p, pending, policy, redirect::LOGIN_TTL)?;
+    let (token, had_state) = wait_for_redirect(&p, pending, policy, redirect::LOGIN_TTL)?;
     drop(p);
-    finish_login(&token)
+    // Without a state, any page could have sent this redirect: only the
+    // user can tell whether the account is theirs (login CSRF).
+    finish_login(&token, !had_state)
 }
 
 fn login_pin(client_id: &str, open: bool) -> Res {
@@ -189,7 +192,7 @@ fn login_pin(client_id: &str, open: bool) -> Res {
     } else {
         AccessToken::parse(&raw).map_err(|e| e.to_string())?
     };
-    finish_login(&token)
+    finish_login(&token, false)
 }
 
 /// Reads one line from stdin with terminal echo off, when it is a terminal.
@@ -214,9 +217,21 @@ fn read_hidden_line() -> io::Result<String> {
 }
 
 /// Checks the token against the API before keeping it, then stores it.
-fn finish_login(token: &AccessToken) -> Res {
+/// With `confirm`, the user must accept the account name first.
+fn finish_login(token: &AccessToken, confirm: bool) -> Res {
     let client = adapter::Client::new();
     let viewer = client.viewer(token).map_err(|e| e.to_string())?;
+    if confirm {
+        print!("Log in as {} (id {})? [y/N] ", viewer.name, viewer.id);
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| e.to_string())?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            return Err("login not confirmed; nothing was saved".into());
+        }
+    }
     println!("Logged in as {} (id {}).", viewer.name, viewer.id);
     if let Some(sub) = adapter::claims(token).and_then(|c| c.sub)
         && sub != viewer.id.to_string()
