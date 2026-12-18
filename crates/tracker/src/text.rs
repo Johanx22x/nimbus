@@ -239,19 +239,22 @@ fn named(name: &str) -> Option<char> {
 }
 
 /// Invisible characters that could hide or reorder text, or make a name
-/// look blank:
+/// look blank, removed wherever they are:
 ///
-/// - the bidirectional marks, embeddings, overrides and isolates;
-/// - zero-width spaces and joiners other than U+200D (which joins emoji
-///   sequences), word joiners, invisible operators and the byte order mark;
+/// - the bidirectional marks, embeddings, overrides and isolates, and the
+///   deprecated format characters U+206A to U+206F;
+/// - zero-width spaces and the zero-width non-joiner, word joiners,
+///   invisible operators and the byte order mark;
 /// - the soft hyphen, the combining grapheme joiner and the Mongolian
 ///   vowel separator;
-/// - the Hangul fillers, which render as nothing and are used for blank
-///   names;
-/// - variation selectors 1 to 14. VS15 and VS16 (U+FE0E, U+FE0F) stay:
-///   they choose text or emoji presentation, and VS16 is part of many
-///   emoji, so dropping it would turn a red heart into a black one;
+/// - the Hangul fillers and the Khmer inherent vowels, which render as
+///   nothing and are used for blank names;
+/// - the shorthand format controls and the musical symbol beam and slur
+///   controls;
 /// - the interlinear annotation characters and the tag characters.
+///
+/// The joiner and the variation selectors are not here: they are removed
+/// only when nothing visible comes before them ([`is_modifier`]).
 #[must_use]
 pub fn is_invisible(c: char) -> bool {
     matches!(
@@ -261,6 +264,8 @@ pub fn is_invisible(c: char) -> bool {
             | '\u{061c}'
             | '\u{115f}'
             | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
             | '\u{180e}'
             | '\u{200b}'
             | '\u{200c}'
@@ -268,14 +273,74 @@ pub fn is_invisible(c: char) -> bool {
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2066}'..='\u{206f}'
             | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0d}'
             | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}'
     )
+}
+
+/// Characters that change the one before them: the zero-width joiner,
+/// which joins emoji sequences, and the variation selectors (VS1 to
+/// VS256 and the Mongolian free variation selectors), which pick an emoji,
+/// a standardized variant or an ideographic variant. After a visible
+/// character they are kept; with nothing visible before them they would
+/// only hide, and are removed.
+#[must_use]
+pub fn is_modifier(c: char) -> bool {
+    matches!(
+        c,
+        '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
+            | '\u{200d}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+/// Whether `s` shows nothing: empty, or only whitespace, control,
+/// invisible and modifier characters, or the blank Braille pattern
+/// (U+2800), which is kept in text but is no name.
+#[must_use]
+pub fn looks_blank(s: &str) -> bool {
+    s.chars().all(|c| {
+        c.is_whitespace() || c.is_control() || is_invisible(c) || is_modifier(c) || c == '\u{2800}'
+    })
+}
+
+/// One line of `s`, cleaned into `out`: invisible characters removed,
+/// modifiers kept only after a visible character, control characters and
+/// whitespace runs turned into one space, and the ends trimmed.
+fn clean_line(s: &str, out: &mut String) {
+    let mut space = false;
+    // Whether the last character kept is one a modifier can follow.
+    let mut base = false;
+    for c in s.chars() {
+        if is_invisible(c) {
+            continue;
+        }
+        if is_modifier(c) {
+            if base && !space {
+                out.push(c);
+            }
+            continue;
+        }
+        if c.is_whitespace() || c.is_control() {
+            space = true;
+            base = false;
+        } else {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            base = true;
+            out.push(c);
+        }
+    }
 }
 
 /// Longest title or synonym kept, in characters; the rest is cut.
@@ -315,21 +380,7 @@ pub fn label(s: &str, max: usize) -> String {
 #[must_use]
 pub fn single_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut space = false;
-    for c in s.chars() {
-        if is_invisible(c) {
-            continue;
-        }
-        if c.is_whitespace() || c.is_control() {
-            space = true;
-        } else {
-            if space && !out.is_empty() {
-                out.push(' ');
-            }
-            space = false;
-            out.push(c);
-        }
-    }
+    clean_line(s, &mut out);
     out
 }
 
@@ -338,21 +389,7 @@ fn tidy(raw: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for line in raw.split('\n') {
         let mut out = String::with_capacity(line.len());
-        let mut space = false;
-        for c in line.chars() {
-            if is_invisible(c) {
-                continue;
-            }
-            if c.is_whitespace() || c.is_control() {
-                space = true;
-            } else {
-                if space && !out.is_empty() {
-                    out.push(' ');
-                }
-                space = false;
-                out.push(c);
-            }
-        }
+        clean_line(line, &mut out);
         lines.push(out);
     }
     let mut text = String::with_capacity(raw.len());
@@ -373,7 +410,10 @@ fn tidy(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_INPUT, is_invisible, label, list_label, plain_text, single_line};
+    use super::{
+        MAX_INPUT, is_invisible, is_modifier, label, list_label, looks_blank, plain_text,
+        single_line,
+    };
 
     #[test]
     fn breaks_are_kept_and_tags_dropped() {
@@ -461,10 +501,26 @@ mod tests {
     }
 
     #[test]
-    fn fillers_soft_hyphens_and_selectors_are_removed() {
+    fn fillers_and_format_controls_are_removed() {
         for c in [
-            '\u{00ad}', '\u{034f}', '\u{115f}', '\u{1160}', '\u{180e}', '\u{3164}', '\u{ffa0}',
-            '\u{fe00}', '\u{fe0d}', '\u{fff9}', '\u{fffa}', '\u{fffb}',
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180e}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffa}',
+            '\u{fffb}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
         ] {
             assert!(is_invisible(c), "{c:?}");
             assert_eq!(single_line(&format!("a{c}b")), "ab", "{c:?}");
@@ -474,15 +530,28 @@ mod tests {
         assert_eq!(label("\u{3164}\u{3164} \u{115f}", 16), "");
         // Their neighbours are kept.
         for c in [
-            '\u{00ac}', '\u{00ae}', '\u{034e}', '\u{1161}', '\u{3165}', '\u{fff8}', '\u{fffc}',
+            '\u{00ac}',
+            '\u{00ae}',
+            '\u{034e}',
+            '\u{1161}',
+            '\u{17b6}',
+            '\u{2070}',
+            '\u{3165}',
+            '\u{fff8}',
+            '\u{fffc}',
+            '\u{1bca4}',
+            '\u{1d17b}',
+            '\u{2800}',
         ] {
             assert!(!is_invisible(c), "{c:?}");
         }
     }
 
     #[test]
-    fn emoji_presentation_selectors_are_kept() {
-        // VS16 makes these emoji; VS15 asks for text. Both are kept, and
+    fn selectors_and_joiners_are_kept_only_after_something_visible() {
+        // VS16 makes these emoji, VS15 asks for text, VS1 picks a
+        // standardized variant, VS17 an ideographic variant (葛󠄀), and the
+        // Mongolian selectors a letter form: all kept after their base, and
         // so is the joiner in a joined sequence.
         for s in [
             "\u{2764}\u{fe0f}",
@@ -490,10 +559,47 @@ mod tests {
             "\u{2764}\u{fe0e}",
             "1\u{fe0f}\u{20e3}",
             "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{2229}\u{fe00}",
+            "\u{845b}\u{e0100}",
+            "\u{1820}\u{180b}\u{180f}",
         ] {
             assert_eq!(single_line(s), s, "{s:?}");
             assert_eq!(plain_text(s), s, "{s:?}");
         }
+        // With nothing visible before them they only hide: removed.
+        for c in [
+            '\u{200d}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(is_modifier(c), "{c:?}");
+            assert_eq!(single_line(&format!("{c}{c}")), "", "{c:?}");
+            assert_eq!(single_line(&format!("a {c}b")), "a b", "{c:?}");
+            assert_eq!(plain_text(&format!("x<br>{c}y")), "x\ny", "{c:?}");
+        }
+    }
+
+    #[test]
+    fn blank_looking_names_are_told_apart() {
+        for s in [
+            "",
+            " ",
+            "\u{3164}",
+            "\u{2800}\u{2800}",
+            "\u{200d}\u{fe0f}",
+            "\u{115f} \u{7}",
+        ] {
+            assert!(looks_blank(s), "{s:?}");
+        }
+        for s in ["a", "\u{2800}a", "\u{2764}\u{fe0f}"] {
+            assert!(!looks_blank(s), "{s:?}");
+        }
+        // The blank Braille pattern stays in text.
+        assert_eq!(plain_text("a\u{2800}b"), "a\u{2800}b");
     }
 
     #[test]
