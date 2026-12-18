@@ -69,7 +69,7 @@ pub struct Tracked {
     synopsis_open: bool,
     /// Whether the last synopsis measured runs past its lines, with the
     /// width and text it was measured at.
-    synopsis_fit: RefCell<Option<(Pixels, String, bool)>>,
+    synopsis_fit: RefCell<Option<(SynopsisFit, bool)>>,
     /// Episode or chapter rows drawn.
     rows: usize,
     /// Rows drawn above the window around the next episode.
@@ -98,6 +98,16 @@ pub struct Tracked {
     reads: Vec<Task<()>>,
     /// Now, for tests; the clock otherwise.
     now: Option<u64>,
+}
+
+/// What a synopsis was measured at: a change to any of them may wrap it
+/// to another number of lines.
+#[derive(PartialEq)]
+struct SynopsisFit {
+    width: Pixels,
+    font: gpui::SharedString,
+    size: Pixels,
+    text: String,
 }
 
 impl Tracked {
@@ -388,14 +398,19 @@ impl Tracked {
         window: &Window,
         theme: &crate::theme::Theme,
     ) -> bool {
-        if let Some((w, t, long)) = &*self.synopsis_fit.borrow()
-            && *w == width
-            && t == text
+        let fit = SynopsisFit {
+            width,
+            font: theme.font_family.clone(),
+            size: theme.text.body,
+            text: text.to_owned(),
+        };
+        if let Some((key, long)) = &*self.synopsis_fit.borrow()
+            && *key == fit
         {
             return *long;
         }
         let long = details::synopsis_lines(text, width, window, theme) > details::SYNOPSIS_LINES;
-        *self.synopsis_fit.borrow_mut() = Some((width, text.to_owned(), long));
+        *self.synopsis_fit.borrow_mut() = Some((fit, long));
         long
     }
 

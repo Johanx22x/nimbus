@@ -1078,6 +1078,27 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_synopsis_is_measured_again_in_another_font_or_size(cx: &mut TestAppContext) {
+        let (view, _, _, cx) = framed(cx, 2560.0, 1440.0, true);
+        let width = px(details::SYNOPSIS_MAX);
+        let three = words_for(3, width, cx);
+        set_synopsis(&view, &three, cx);
+        let long = |theme: &Theme, cx: &mut gpui::VisualTestContext| {
+            let (view, text, theme) = (view.clone(), three.clone(), theme.clone());
+            cx.update(|window, cx| {
+                view.read(cx)
+                    .tracked
+                    .synopsis_long(&text, width, window, &theme)
+            })
+        };
+        let theme = cx.update(|_, cx| Theme::get(cx).clone());
+        assert!(!long(&theme, cx), "three lines fit");
+        let mut bigger = theme.clone();
+        bigger.text.body = theme.text.body * 1.5;
+        assert!(long(&bigger, cx), "a larger size runs past them");
+    }
+
+    #[gpui::test]
     fn a_narrow_page_cuts_short_what_fits_a_wide_one(cx: &mut TestAppContext) {
         let (view, _, _, cx) = framed(cx, 880.0, 600.0, true);
         let three = words_for(3, px(details::SYNOPSIS_MAX), cx);
