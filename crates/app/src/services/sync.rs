@@ -24,8 +24,8 @@
 //!
 //! The links and the outbox belong to one account (ADR 0007). A session
 //! for another account than the one that owns them resets the links and
-//! holds the old account's changes for it; see [`Engine`]'s sign-in
-//! check and [`counted_read`].
+//! holds the old account's changes for it, and an account that took
+//! over counts as read only what it finished after it did.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
