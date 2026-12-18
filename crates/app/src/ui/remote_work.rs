@@ -402,8 +402,8 @@ impl RemoteWorkView {
 }
 
 /// The banner of a work's page, filling its parent: the tracker's banner,
-/// else its cover when there is no banner or it does not load, else
-/// generated art.
+/// else its cover as a blurred backdrop when there is no banner or it
+/// does not load, else generated art. See [`cover::banner`].
 fn banner_art<V: 'static>(
     title: &str,
     d: &MediaDetails,
@@ -411,13 +411,8 @@ fn banner_art<V: 'static>(
     cx: &mut Context<V>,
 ) -> gpui::AnyElement {
     let cover_url = covers::best(&d.card.cover);
-    let sources: Vec<cover::Art<'_>> = d
-        .banner
-        .iter()
-        .chain(cover_url.as_ref())
-        .map(cover::Art::Remote)
-        .collect();
-    cover::first_of(title, &sources, images, false, cx)
+    let covers: Vec<cover::Art<'_>> = cover_url.iter().map(cover::Art::Remote).collect();
+    cover::banner(title, d.banner.as_ref(), &covers, images, cx).art
 }
 
 fn source(url: Option<&tracker::ImageUrl>) -> cover::Art<'_> {

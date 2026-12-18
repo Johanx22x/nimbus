@@ -9,7 +9,7 @@
 //! work with neither, or an image that does not load, gets generated art:
 //! a gradient picked from its title, with the title on it.
 
-use std::{io::Cursor, path::Path, sync::Arc};
+use std::path::Path;
 
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, ImageSource, IntoElement, ObjectFit,
@@ -20,7 +20,10 @@ use gpui::{
 use tracker::ImageUrl;
 
 use crate::{
-    images::{ImageCache, ImageInput, ImageState, Loader},
+    images::{
+        ImageCache, ImageInput, ImageState,
+        art::{self, Kind},
+    },
     services::{covers::Covers, library::Item},
     theme::Theme,
 };
@@ -80,53 +83,45 @@ pub fn remote_state<V: 'static>(
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
 ) -> Option<ImageState> {
+    remote_state_as(url, Kind::Cover, images, cx)
+}
+
+/// [`remote_state`] for the tracker image at `url` drawn as `kind`: each
+/// kind has its own size and cache key ([`crate::images::art`]).
+pub fn remote_state_as<V: 'static>(
+    url: &ImageUrl,
+    kind: Kind,
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> Option<ImageState> {
     let fetcher = Covers::get(cx)?;
     // Noted now, not when the load runs: a load waiting in the queue when
     // the cache is emptied must not fill it again.
     let generation = fetcher.generation();
+    let target = kind.target(images.read(cx).scale());
+    let key = remote_key(url, kind, images.read(cx));
     let url = url.clone();
-    let key = format!("cover-url:{url}");
     Some(images.update(cx, |cache, cx| {
         cache.request(
-            key,
-            move || {
-                let load: Loader =
-                    Arc::new(move || shrink(&fetcher.fetch_since(&url, generation)?));
-                ImageInput::Load(load)
-            },
+            key.clone(),
+            move || ImageInput::Job(art::remote_job(url, key, target, fetcher, generation)),
             cx,
         )
     }))
 }
 
-/// Largest side a cover is kept at, in pixels: sharp at twice the
-/// detail page's size, and about 0.6 MB decoded.
-pub const COVER_BOX: (u32, u32) = (420, 630);
-
-/// Reads the first page of the book at `path` and shrinks it to
-/// [`COVER_BOX`], as PNG bytes for the image cache.
-fn first_page(path: &Path) -> Result<Vec<u8>, String> {
-    let book = reader::open(path, reader::BookLimits::default()).map_err(|e| e.to_string())?;
-    let bytes = book.read_page(0).map_err(|e| e.to_string())?;
-    shrink(&bytes)
+/// The image cache key of the tracker image at `url` drawn as `kind` at
+/// the cache's display scale.
+#[must_use]
+pub fn remote_key(url: &ImageUrl, kind: Kind, images: &ImageCache) -> String {
+    art::key(kind, kind.target(images.scale()), &format!("url:{url}"))
 }
 
-/// Decodes `bytes` within the reader's limits and shrinks the image to
-/// fit [`COVER_BOX`], as PNG bytes for the image cache.
-fn shrink(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let target = reader::TargetSize {
-        max_width: COVER_BOX.0,
-        max_height: COVER_BOX.1,
-    };
-    let page = reader::decode(bytes, Some(target), &reader::ImageLimits::default())
-        .map_err(|e| e.to_string())?;
-    let image = image::RgbaImage::from_raw(page.width, page.height, page.rgba)
-        .ok_or("the page has the wrong size")?;
-    let mut out = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(out)
+/// The encoded first page of the book at `path`; [`art::file_job`]
+/// fits it into its box.
+fn first_page(path: &Path) -> Result<Vec<u8>, String> {
+    let book = reader::open(path, reader::BookLimits::default()).map_err(|e| e.to_string())?;
+    book.read_page(0).map_err(|e| e.to_string())
 }
 
 /// Gradient pairs for generated covers, dark enough for white text.
@@ -207,6 +202,19 @@ pub fn item_cover<V: 'static>(
     first_of(&item.title, &cover_sources(item), images, with_title, cx)
 }
 
+/// What a banner slot shows; see [`banner`].
+pub struct Banner {
+    /// The image, its placeholder while it loads, or generated art,
+    /// filling its parent.
+    pub art: AnyElement,
+    /// Whether `art` is the work's portrait cover standing in for a
+    /// missing banner (or its placeholder). It is decoded tiny
+    /// ([`Kind::Backdrop`]), so drawn over the band it comes out as a
+    /// blurred wash of the cover's colours: darken it and put the sharp
+    /// cover over it, rather than drawing it as a picture.
+    pub from_cover: bool,
+}
+
 /// The banner of `item`, filling its parent, without its title; see
 /// [`banner_sources`].
 pub fn item_banner<V: 'static>(
@@ -214,7 +222,43 @@ pub fn item_banner<V: 'static>(
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    first_of(&item.title, &banner_sources(item), images, false, cx)
+    item_banner_art(item, images, cx).art
+}
+
+/// [`item_banner`], saying whether the cover stands in for the banner.
+pub fn item_banner_art<V: 'static>(
+    item: &Item,
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> Banner {
+    banner(
+        &item.title,
+        item.list_banner(),
+        &cover_sources(item),
+        images,
+        cx,
+    )
+}
+
+/// A banner slot: the wide image at `wide` at banner size
+/// ([`Kind::Banner`]); when there is none or it does not load, the first
+/// of `covers` that loads as a blurred backdrop ([`Kind::Backdrop`]);
+/// else generated art without its title.
+pub fn banner<V: 'static>(
+    title: &str,
+    wide: Option<&ImageUrl>,
+    covers: &[Art<'_>],
+    images: &Entity<ImageCache>,
+    cx: &mut Context<V>,
+) -> Banner {
+    let mut sources: Vec<(Art<'_>, Kind)> = Vec::with_capacity(covers.len() + 1);
+    sources.extend(wide.map(|url| (Art::Remote(url), Kind::Banner)));
+    sources.extend(covers.iter().map(|art| (*art, Kind::Backdrop)));
+    let (art, shown) = pick(title, &sources, images, false, cx);
+    Banner {
+        art,
+        from_cover: shown.is_some_and(|i| sources[i].1 == Kind::Backdrop),
+    }
 }
 
 /// A cover from `source`, filling its parent; generated art when it has
@@ -240,47 +284,64 @@ pub fn first_of<V: 'static>(
     with_title: bool,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    for source in sources {
-        match state_of(*source, images, cx) {
+    let sources: Vec<_> = sources.iter().map(|art| (*art, Kind::Cover)).collect();
+    pick(title, &sources, images, with_title, cx).0
+}
+
+/// [`first_of`] with a kind per source. Returns the element and which
+/// source it shows (or is loading), `None` for generated art.
+fn pick<V: 'static>(
+    title: &str,
+    sources: &[(Art<'_>, Kind)],
+    images: &Entity<ImageCache>,
+    with_title: bool,
+    cx: &mut Context<V>,
+) -> (AnyElement, Option<usize>) {
+    for (i, (source, kind)) in sources.iter().enumerate() {
+        match state_of(*source, *kind, images, cx) {
             Some(ImageState::Ready(image)) => {
-                return img(ImageSource::Render(image))
+                let element = img(ImageSource::Render(image))
                     .size_full()
                     .object_fit(ObjectFit::Cover)
                     .into_any_element();
+                return (element, Some(i));
             }
             Some(ImageState::Loading) => {
                 let theme = Theme::get(cx);
-                return div()
+                let element = div()
                     .size_full()
                     .bg(theme.colors.placeholder)
                     .into_any_element();
+                return (element, Some(i));
             }
             Some(ImageState::Failed(_)) | None => {}
         }
     }
-    generated(title, with_title, cx)
+    (generated(title, with_title, cx), None)
 }
 
-/// The image cache's state for `source`; `None` for generated art, or a
-/// tracker image this instance does not download.
+/// The image cache's state for `source` drawn as `kind`; `None` for
+/// generated art, or a tracker image this instance does not download.
 fn state_of<V: 'static>(
     source: Art<'_>,
+    kind: Kind,
     images: &Entity<ImageCache>,
     cx: &mut Context<V>,
 ) -> Option<ImageState> {
     match source {
         Art::Generated => None,
-        Art::Remote(url) => remote_state(url, images, cx),
+        Art::Remote(url) => remote_state_as(url, kind, images, cx),
         Art::File(file) => {
-            let key = format!("cover:{}", file.display());
+            let target = kind.target(images.read(cx).scale());
+            let key = art::key(kind, target, &format!("file:{}", file.display()));
             let path = file.to_owned();
+            // Resized copies of books are kept with the covers' when this
+            // instance keeps those.
+            let fetch = Covers::get(cx);
             Some(images.update(cx, |cache, cx| {
                 cache.request(
-                    key,
-                    move || {
-                        let load: Loader = Arc::new(move || first_page(&path));
-                        ImageInput::Load(load)
-                    },
+                    key.clone(),
+                    move || ImageInput::Job(art::file_job(path, key, target, fetch, first_page)),
                     cx,
                 )
             }))
@@ -353,6 +414,8 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -365,9 +428,9 @@ mod tests {
         image::RgbaImage::from_pixel(10, 10, image::Rgba([0, 0, 0, 255]))
             .save(book.join("002.png"))
             .unwrap();
-        let png = first_page(&book).unwrap();
-        let decoded = image::load_from_memory(&png).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), COVER_BOX);
+        let page = first_page(&book).unwrap();
+        let cover = art::shrink(&page, Kind::Cover.target(2.0)).unwrap();
+        assert_eq!(cover.dimensions(), (480, 720));
     }
 
     struct Fixed(Result<Vec<u8>, String>);
@@ -462,25 +525,14 @@ mod tests {
         let size = image.size(0);
         assert_eq!(
             (size.width.0, size.height.0),
-            (420, 630),
-            "shrunk into the cover box"
+            (480, 720),
+            "shrunk into the cover box at the default scale"
         );
     }
 
     #[gpui::test]
     fn without_a_downloader_tracker_covers_are_generated(cx: &mut gpui::TestAppContext) {
         assert!(state_with(None, cx).is_none());
-    }
-
-    #[test]
-    fn a_tracker_cover_is_shrunk_into_the_box() {
-        let big = image::RgbaImage::from_pixel(1200, 1800, image::Rgba([10, 200, 10, 255]));
-        let mut bytes = Vec::new();
-        big.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
-            .unwrap();
-        let png = shrink(&bytes).unwrap();
-        let decoded = image::load_from_memory(&png).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), COVER_BOX);
     }
 
     #[test]

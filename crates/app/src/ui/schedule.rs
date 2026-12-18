@@ -1257,8 +1257,10 @@ mod tests {
             cx.set_global(crate::services::covers::Covers::with(fetch));
         });
         let images = r.view.read_with(r.cx, |v, _| v.images.clone());
-        let key: SharedString = format!("cover-url:{cover}").into();
-        images.update(r.cx, |c, cx| c.forget(&key, cx));
+        images.update(r.cx, |c, cx| {
+            let key = crate::ui::cover::remote_key(&cover, crate::images::art::Kind::Cover, c);
+            c.forget(&key.into(), cx);
+        });
         r.view.update(r.cx, |_, cx| cx.notify());
         r.cx.run_until_parked();
         assert_eq!(r.cursor().view, View::Month);

@@ -27,6 +27,7 @@
 //! if let ImageState::Ready(image) = state { img(ImageSource::Render(image)) }
 //! ```
 
+pub mod art;
 pub mod decode;
 pub mod lru;
 pub mod thumbs;
@@ -138,7 +139,8 @@ pub enum ImageInput {
     /// The cache still needs nothing from the crate that knows how.
     /// Decoded in [`Lane::Page`].
     Load(Loader),
-    /// Work of its own, such as a cover's download, resize and disk copy.
+    /// Work of its own, such as a cover's download, resize and disk copy
+    /// ([`art`]).
     Job(Job),
 }
 
@@ -184,7 +186,7 @@ pub const PAGE_DECODES: usize = 2;
 pub const MAX_FETCHES: usize = 6;
 
 /// Artwork decodes running at once, at most ([`Lanes::for_machine`]).
-/// Artwork is capped far below pages.
+/// Artwork is capped far below pages ([`art::MAX_PIXELS`]).
 pub const MAX_ART_DECODES: usize = 4;
 
 /// How many jobs of each lane run at once.
