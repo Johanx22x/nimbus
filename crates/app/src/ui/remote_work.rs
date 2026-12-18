@@ -149,7 +149,14 @@ impl RemoteWorkView {
         images: Entity<ImageCache>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        // An image arrived: redrawn only while on screen; shown again, the
+        // page redraws anyway.
+        cx.observe(&images, |this, _, cx| {
+            if this.visible {
+                cx.notify();
+            }
+        })
+        .detach();
         // A sign-in, sign-out or another account may change what the page
         // may show: read it again under the new session.
         cx.subscribe(&services, |this, _, changed, cx| {
@@ -190,6 +197,7 @@ impl RemoteWorkView {
         self.visible = visible;
         if visible {
             self.ensure_sections(cx);
+            cx.notify();
         } else {
             self.stop_reads();
         }
@@ -786,7 +794,7 @@ impl RemoteWorkView {
     }
 
     /// The page for `d` in `cb`.
-    fn ready(&mut self, cb: ContentBox, d: &MediaDetails, cx: &mut Context<Self>) -> AnyElement {
+    fn ready(&self, cb: ContentBox, d: &MediaDetails, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let header = Header::at(cb.width, &theme);
         let title = d.card.media.title.preferred().unwrap_or("?").to_owned();
@@ -802,25 +810,25 @@ impl RemoteWorkView {
         );
         let info = self.info(d, title, header, cx);
         let tabs = details::tabs(self.tab, d.card.media.kind, cx);
-        let images = self.images.clone();
+        let none = Sections::default();
         let sections = self
             .key
-            .and_then(|k| self.sections.get(&k).cloned())
-            .unwrap_or_default();
+            .and_then(|k| self.sections.get(&k))
+            .unwrap_or(&none);
         let m = Main {
             details: d,
-            sections: &sections,
+            sections,
             width: details::main_width(cb.width, &theme),
             now: self.now(),
             rows: self.rows,
-            images: &images,
+            images: &self.images,
         };
         let main: Vec<AnyElement> = match self.tab {
             Tab::Overview => details::overview(&m, cx),
             Tab::Episodes => vec![details::episodes_tab(&m, cx)],
             tab @ (Tab::Characters | Tab::Staff) => vec![details::credits_tab(&m, tab, cx)],
         };
-        let side = details::side_panel(d, &sections, self.spoilers, cx);
+        let side = details::side_panel(d, sections, self.spoilers, cx);
         self.frame(
             cb,
             Top {
@@ -835,14 +843,11 @@ impl RemoteWorkView {
         )
     }
     /// The page laid out in `area`, the width the screen really has.
-    fn page(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn page(&self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let cb = ContentBox::in_window(area, window, &theme);
         match &self.state {
-            PageState::Ready(d) => {
-                let d = d.clone();
-                self.ready(cb, &d, cx)
-            }
+            PageState::Ready(d) => self.ready(cb, d, cx),
             PageState::Failed(f) => {
                 let message = Self::message(*f, cx);
                 let info = Self::placeholder_info(Some(message), cx);
