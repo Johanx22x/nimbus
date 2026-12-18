@@ -24,6 +24,7 @@ use tracker::{Error, MediaDetails, MediaKind as RemoteKind, sync::WorkKey as Rem
 
 use super::{
     Navigate,
+    discover::OpenDiscover,
     remote_work::{Failure, PageState},
     work_details::{self as details, Load, Part, Sections, Tab},
 };
@@ -39,8 +40,11 @@ const KEPT_WORKS: usize = 16;
 /// finish) before showing the page again reads it again.
 const RETRY_AFTER: u64 = 30;
 
-/// A view that keeps a [`Tracked`] and draws its sections.
-pub trait TrackedHost: EventEmitter<Navigate> + Sized + 'static {
+/// A view that keeps a [`Tracked`] and draws its sections. Its side
+/// panel's season, genres and tags open Discover ([`OpenDiscover`]).
+pub trait TrackedHost:
+    EventEmitter<Navigate> + EventEmitter<OpenDiscover> + Sized + 'static
+{
     /// Its tracker part.
     fn tracked(&mut self) -> &mut Tracked;
 

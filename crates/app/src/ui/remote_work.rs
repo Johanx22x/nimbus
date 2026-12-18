@@ -108,6 +108,7 @@ pub struct RemoteWorkView {
 
 impl EventEmitter<Back> for RemoteWorkView {}
 impl EventEmitter<Navigate> for RemoteWorkView {}
+impl EventEmitter<super::discover::OpenDiscover> for RemoteWorkView {}
 
 impl TrackedHost for RemoteWorkView {
     fn tracked(&mut self) -> &mut Tracked {

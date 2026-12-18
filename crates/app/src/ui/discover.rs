@@ -133,6 +133,32 @@ pub const VOCABULARY_RETRY_MAX: Duration = Duration::from_secs(300);
 /// The earliest year offered.
 const FIRST_YEAR: u16 = 1940;
 
+/// The order a list opened from a work page is sorted by: the works best
+/// known for that season, genre or tag first, rather than what happens
+/// to be active this week.
+pub const LINKED_SORT: DiscoverSort = DiscoverSort::Popularity;
+
+/// One filter a work page links to, from its facts or tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscoverLink {
+    /// The season and year the work aired in (anime).
+    Season(SeasonYear),
+    /// A genre, by the name the tracker sends.
+    Genre(String),
+    /// A tag, by the name the tracker sends.
+    Tag(String),
+}
+
+/// Asks the root to show Discover on the `tab` tab narrowed by `link`
+/// alone: what a season, genre or tag of a work page opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenDiscover {
+    /// The work's medium.
+    pub tab: MediaKind,
+    /// The filter.
+    pub link: DiscoverLink,
+}
+
 /// A list of names from the tracker, read once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Vocab<T> {
@@ -915,6 +941,36 @@ impl DiscoverView {
         self.changed(&picked, &key, cx);
     }
 
+    /// Shows the `tab` tab narrowed by `link` and nothing else, sorted by
+    /// [`LINKED_SORT`]: no search on any tab, and the other tab's filters
+    /// kept. What a season, genre or tag of a work page opens.
+    pub fn show_filtered(&mut self, tab: MediaKind, link: &DiscoverLink, cx: &mut Context<Self>) {
+        let (picked, key) = (self.filters(), self.key());
+        self.controls.search.update(cx, TextField::clear);
+        self.search_debounce = None;
+        for t in MediaKind::ALL {
+            self.filters.entry(t).or_default().set_search("");
+        }
+        let mut f = Filters {
+            sort: LINKED_SORT,
+            ..Filters::default()
+        };
+        match link {
+            DiscoverLink::Season(s) => {
+                f.season = (tab == MediaKind::Anime).then_some(s.season);
+                f.year = Some(s.year);
+            }
+            DiscoverLink::Genre(name) => f.toggle_genre(name),
+            DiscoverLink::Tag(name) => f.toggle_tag(name),
+        }
+        self.filters.insert(tab, f);
+        if self.tab == tab {
+            self.changed(&picked, &key, cx);
+        } else {
+            self.set_tab(tab, cx);
+        }
+    }
+
     /// Sorts A to Z by the title the cards show first ([`title_order`]):
     /// the account's language, or the default one.
     fn follow_title_language(&mut self, cx: &mut Context<Self>) {
@@ -1013,18 +1069,23 @@ impl DiscoverView {
         let f = self.filters();
         let tab = self.tab;
         let any = cx.t("discover-any");
+        let sent = discover::sent_year(tab, &f, self.lists.seasons());
+        // A year picked outside the usual range (a work page's season far
+        // ahead or long ago) is offered too, so the control shows it.
         let newest = self
             .lists
             .seasons()
             .map_or(2026, |s| s.current.year)
-            .saturating_add(1);
-        self.years = (FIRST_YEAR..=newest).rev().collect();
+            .saturating_add(1)
+            .max(sent.unwrap_or(0));
+        let first = FIRST_YEAR.min(sent.unwrap_or(FIRST_YEAR));
+        self.years = (first..=newest).rev().collect();
         let with_any = |mut labels: Vec<SharedString>| {
             labels.insert(0, any.clone());
             labels
         };
         let year_labels = with_any(self.years.iter().map(|y| y.to_string().into()).collect());
-        let year_ix = discover::sent_year(tab, &f, self.lists.seasons())
+        let year_ix = sent
             .and_then(|y| self.years.iter().position(|o| *o == y))
             .map_or(0, |i| i + 1);
         let season_labels = with_any(SEASON_NAMES.iter().map(|s| cx.t(season_name(*s))).collect());
@@ -1325,6 +1386,26 @@ impl DiscoverView {
                 Some(wait)
             }
         }
+    }
+
+    /// What the Year, Season and genres-and-tags controls draw, and the
+    /// caption, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn drawn_filters(&self, cx: &App) -> [String; 4] {
+        let pick = |s: &Entity<Select>| {
+            let s = s.read(cx);
+            s.selected()
+                .and_then(|ix| s.options().get(ix))
+                .map_or_else(String::new, ToString::to_string)
+        };
+        let c = &self.controls;
+        let names = c.names.read(cx).label().map(|l| l.to_string());
+        [
+            pick(&c.year),
+            pick(&c.season),
+            names.unwrap_or_default(),
+            self.caption(cx).to_string(),
+        ]
     }
 
     /// The caption: what the list is, by its order and its filters.
@@ -3654,6 +3735,60 @@ mod tests {
         assert_eq!(ids(&view, cx), [1, 2, 3, 4]);
         view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
         view.read_with(cx, |v, _| assert_eq!(v.filters(), Filters::default()));
+    }
+
+    #[gpui::test]
+    fn a_link_from_a_work_page_narrows_its_tab_by_that_alone(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        let (view, cx) = windowed(&f, cx);
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.set_search("kite", cx);
+            v.update_filters(|f| f.status = Some(ReleaseStatus::Finished), cx);
+            v.set_tab(MediaKind::Manga, cx);
+            v.update_filters(|f| f.year = Some(2001), cx);
+        });
+        let link = DiscoverLink::Season(SeasonYear {
+            season: Season::Fall,
+            year: 1998,
+        });
+        view.update(cx, |v, cx| v.show_filtered(MediaKind::Anime, &link, cx));
+        settle_in(cx);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.tab(), MediaKind::Anime);
+            assert_eq!(
+                v.filters(),
+                Filters {
+                    sort: LINKED_SORT,
+                    season: Some(Season::Fall),
+                    year: Some(1998),
+                    ..Filters::default()
+                },
+                "the search and the status are gone"
+            );
+            assert_eq!(v.controls.search.read(cx).text(), "");
+            assert_eq!(
+                v.drawn_filters(cx),
+                ["1998", "Fall", "", "Most popular · Fall 1998"].map(String::from)
+            );
+        });
+        let sent = f.fake.browses().pop().unwrap().filters;
+        assert_eq!(
+            (sent.season, sent.year, sent.search, sent.status),
+            (Some(Season::Fall), Some(1998), None, None)
+        );
+        // The other tab keeps its filters, without the search.
+        view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!((v.filters().year, v.filters().search), (Some(2001), None));
+        });
+        // A season link opened on the manga tab keeps only its year.
+        view.update(cx, |v, cx| v.show_filtered(MediaKind::Manga, &link, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!((v.filters().season, v.filters().year), (None, Some(1998)));
+        });
     }
 
     #[gpui::test]
