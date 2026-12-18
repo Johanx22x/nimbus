@@ -62,6 +62,29 @@ until a milestone takes it up.
 The licences above were read from each project's published metadata on
 2026-12-17; `cargo deny` re-checks the exact versions once they are added.
 
+## Icons
+
+| Component | Version | Licence | Use | Status |
+|---|---|---|---|---|
+| Lucide icons (`lucide-static` package) | 1.94.0 | ISC; icons derived from Feather also MIT | Sidebar and activity indicator icons | in use (app) |
+
+Source: the published package
+<https://registry.npmjs.org/lucide-static/-/lucide-static-1.94.0.tgz>
+(npm integrity
+`sha512-g/BZwgqPboPZwtf7CUJgHCK//zBBzVB4xbFRSBEgY6vad5fFY+YkgIWvRtsxQHnW8QM1WlAkrL/wD48xk8QmuQ==`),
+fetched on 2026-12-18. Only the files the app draws are copied, unchanged,
+from the package's `icons/` folder into `crates/app/assets/icons/`:
+
+- ISC (`2026 Lucide Icons and Contributors`): `house`, `library-big`,
+  `settings`, `refresh-cw`, `pause`, `play`, `wifi-off`, `log-in`.
+- ISC and MIT (also `2013-present Cole Bemis`, listed in the package's
+  licence as derived from Feather): `compass`, `search`, `calendar`, `rss`,
+  `download`, `check`, `x`, `chevron-up`, `chevron-down`, `circle-alert`.
+
+`REUSE.toml` records each file's licence; the texts are in
+`LICENSES/ISC.txt` and `LICENSES/MIT.txt`. To add an icon, copy it from the
+same package version and add it to both lists.
+
 ## External programs
 
 | Program | Licence | Use | Status |

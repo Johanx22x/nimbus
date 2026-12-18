@@ -7,3 +7,42 @@ path = ["REUSE.toml", "**/Cargo.lock", ".github/**"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 The Teno contributors"
 SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# Interface icons, copied unchanged from the lucide-static 1.94.0 package
+# (docs/third-party.md). The icon set is ISC; the icons it derives from
+# the Feather set also carry Feather's MIT licence, as the set's own
+# licence file lists them.
+[[annotations]]
+path = [
+    "crates/app/assets/icons/house.svg",
+    "crates/app/assets/icons/library-big.svg",
+    "crates/app/assets/icons/settings.svg",
+    "crates/app/assets/icons/refresh-cw.svg",
+    "crates/app/assets/icons/pause.svg",
+    "crates/app/assets/icons/play.svg",
+    "crates/app/assets/icons/wifi-off.svg",
+    "crates/app/assets/icons/log-in.svg",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Lucide Icons and Contributors"
+SPDX-License-Identifier = "ISC"
+
+[[annotations]]
+path = [
+    "crates/app/assets/icons/compass.svg",
+    "crates/app/assets/icons/search.svg",
+    "crates/app/assets/icons/calendar.svg",
+    "crates/app/assets/icons/rss.svg",
+    "crates/app/assets/icons/download.svg",
+    "crates/app/assets/icons/check.svg",
+    "crates/app/assets/icons/x.svg",
+    "crates/app/assets/icons/chevron-up.svg",
+    "crates/app/assets/icons/chevron-down.svg",
+    "crates/app/assets/icons/circle-alert.svg",
+]
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "2026 Lucide Icons and Contributors",
+    "2013-present Cole Bemis",
+]
+SPDX-License-Identifier = "ISC AND MIT"
