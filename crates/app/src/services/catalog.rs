@@ -76,10 +76,13 @@ pub fn adult_content(session: Option<&Session>) -> AdultContent {
     }
 }
 
-/// The language titles are shown in first: the one place this is
-/// decided. The account's own setting when there is a session and the
-/// tracker said; otherwise the default order ([`TitleLanguage::default`]).
-/// There is no setting in the app.
+/// The language titles are shown in first, from the session: the one
+/// place this is decided. The account's own setting when there is a
+/// session and the tracker said; otherwise the default order
+/// ([`TitleLanguage::default`]). There is no setting in the app. The
+/// catalogue reads it for search hits and airing listings, the services
+/// ([`super::Services::title_language`]) for everything the screens
+/// build from the lists, both from the same shared session.
 #[must_use]
 pub fn title_language(session: Option<&Session>) -> TitleLanguage {
     session

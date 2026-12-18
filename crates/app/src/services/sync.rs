@@ -813,7 +813,6 @@ impl Engine {
     fn read_remote(&self, s: &Session) -> Result<RemoteSnapshot, Error> {
         let mut snap = RemoteSnapshot {
             owner: Some(s.viewer.id),
-            title_language: s.viewer.title_language,
             ..RemoteSnapshot::default()
         };
         let lists = self.tracker.capabilities().custom_lists;

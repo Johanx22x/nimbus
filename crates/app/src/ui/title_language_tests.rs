@@ -1,25 +1,42 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Every screen that shows tracker titles redraws when the account's
-//! title language changes. Screens are cached views: one that is not told
-//! would keep the titles of the order before.
+//! Every place that shows a tracker title shows it in the account's
+//! language, and redraws when that changes. Screens are cached views: one
+//! that is not told keeps the titles of the order before.
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use gpui::{AppContext, Entity, IntoElement, Render, TestAppContext, VisualTestContext};
 use tracker::{ListEntry, ListStatus, MediaKind as RKind, TitleLanguage, fake};
 
 use crate::{
     images::ImageCache,
+    nav::WorkKey,
     services::{
-        Services, model::RemoteSnapshot, search::FixedSearch, upstream::Upstream, worker::Event,
+        Services,
+        catalog::{Catalog, inline_runner, tests::session},
+        fake_catalog::{self, CatalogFake},
+        model::RemoteSnapshot,
+        search::FixedSearch,
+        session::SharedSession,
+        upstream::Upstream,
+        worker::Event,
     },
     ui::{
         discover::DiscoverView, home::HomeView, library::LibraryView, palette::Palette,
         remote_work::RemoteWorkView, schedule::ScheduleView, work::WorkView,
     },
 };
+
+const ROMAJI: &str = "Rantan Atorasu";
+const ENGLISH: &str = "Lantern Atlas";
+const NATIVE: &str = "ランタン";
 
 struct Blank;
 
@@ -34,18 +51,78 @@ impl Render for Blank {
 }
 
 fn entry() -> ListEntry {
-    let mut e = fake::entry(RKind::Anime, 1, "Rantan Atorasu", ListStatus::Current, 3);
-    e.media.title.english = Some("Lantern Atlas".into());
-    e.media.title.native = Some("ランタン".into());
+    let mut e = fake::entry(RKind::Anime, 1, ROMAJI, ListStatus::Current, 3);
+    e.media.title.english = Some(ENGLISH.into());
+    e.media.title.native = Some(NATIVE.into());
     e
 }
 
-fn lists(language: TitleLanguage) -> Event {
+fn lists() -> Event {
     Event::Remote(Arc::new(RemoteSnapshot {
         entries: vec![entry()],
-        title_language: Some(language),
         ..RemoteSnapshot::default()
     }))
+}
+
+/// A catalogue with the same work as [`entry`], airing once.
+fn catalogue() -> Arc<CatalogFake> {
+    let fake = fake_catalog::shared();
+    fake.put_work(RKind::Anime, 1, ROMAJI, false);
+    fake.edit_card(1, |c| {
+        c.media.title.english = Some(ENGLISH.into());
+        c.media.title.native = Some(NATIVE.into());
+    });
+    fake.put_airing(1, 4, 1_900_000_100);
+    fake
+}
+
+/// Signs the shared session in as an account preferring `language`.
+fn sign_in(shared: &SharedSession, language: Option<TitleLanguage>) {
+    let mut s = session(None);
+    s.viewer.title_language = language;
+    shared.set(Some(s));
+}
+
+/// Services over `shared`, with the lists of [`entry`] and a catalogue.
+fn services(shared: &SharedSession, cx: &mut TestAppContext) -> Entity<Services> {
+    crate::ui::library::tests::init(cx);
+    cx.update(|cx| {
+        cx.set_global(Upstream {
+            search: Arc::new(FixedSearch::new(Vec::new())),
+            ..Upstream::default()
+        });
+    });
+    let catalog = Arc::new(Catalog::new(
+        catalogue(),
+        shared.clone(),
+        inline_runner(),
+        Arc::new(|| {}),
+    ));
+    let s = shared.clone();
+    let services = cx.new(|_| {
+        let mut services = Services::detached();
+        services.share_session(s);
+        services.set_catalog(catalog);
+        services
+    });
+    services.update(cx, |s, cx| s.apply(lists(), cx));
+    services
+}
+
+/// The session changed; any worker event tells the services.
+fn tell(services: &Entity<Services>, cx: &mut VisualTestContext) {
+    services.update(cx, |s, cx| s.apply(Event::Network, cx));
+    cx.run_until_parked();
+}
+
+/// Which of the three titles `selector` (followed by `:` and the title)
+/// is drawn with.
+fn drawn(selector: &str, cx: &mut VisualTestContext) -> Option<&'static str> {
+    [ROMAJI, ENGLISH, NATIVE].into_iter().find(|t| {
+        // The test context looks selectors up by `'static` name.
+        let name: &'static str = String::leak(format!("{selector}:{t}"));
+        cx.debug_bounds(name).is_some()
+    })
 }
 
 /// Counts the times `view` notifies, which is when its cached view
@@ -62,16 +139,10 @@ fn notifies<V: 'static>(view: &Entity<V>, cx: &mut VisualTestContext) -> Rc<Cell
 
 #[gpui::test]
 fn every_screen_with_titles_redraws_when_the_language_changes(cx: &mut TestAppContext) {
-    crate::ui::library::tests::init(cx);
-    cx.update(|cx| {
-        cx.set_global(Upstream {
-            search: Arc::new(FixedSearch::new(Vec::new())),
-            ..Upstream::default()
-        });
-    });
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::English));
+    let services = services(&shared, cx);
     let images = cx.new(|_| ImageCache::new(1024 * 1024));
-    let services = cx.new(|_| Services::detached());
-    services.update(cx, |s, cx| s.apply(lists(TitleLanguage::English), cx));
     let (_, cx) = cx.add_window_view(|_, _| Blank);
     let s = services.clone();
     let i = images.clone();
@@ -91,10 +162,6 @@ fn every_screen_with_titles_redraws_when_the_language_changes(cx: &mut TestAppCo
     schedule.update(cx, |v, cx| v.set_visible(true, cx));
     discover.update(cx, |v, cx| v.set_visible(true, cx));
     cx.run_until_parked();
-    let palette_title = |cx: &mut VisualTestContext| {
-        palette.read_with(cx, |p, _| p.item(0).map(|i| i.title.clone()))
-    };
-    assert_eq!(palette_title(cx).as_deref(), Some("Lantern Atlas"));
 
     let counts = [
         ("library", notifies(&library, cx)),
@@ -105,8 +172,8 @@ fn every_screen_with_titles_redraws_when_the_language_changes(cx: &mut TestAppCo
         ("remote work", notifies(&remote_work, cx)),
         ("palette", notifies(&palette, cx)),
     ];
-    services.update(cx, |s, cx| s.apply(lists(TitleLanguage::Native), cx));
-    cx.run_until_parked();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    tell(&services, cx);
     for (name, n) in &counts {
         assert!(n.get() > 0, "{name} did not redraw");
     }
@@ -114,7 +181,144 @@ fn every_screen_with_titles_redraws_when_the_language_changes(cx: &mut TestAppCo
         services.read_with(cx, |s, _| s.title_language()),
         TitleLanguage::Native
     );
-    assert_eq!(palette_title(cx).as_deref(), Some("ランタン"));
+}
+
+#[gpui::test]
+fn the_library_draws_the_accounts_title(cx: &mut TestAppContext) {
+    let shared = SharedSession::default();
+    let services = services(&shared, cx);
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let (_, cx) = cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images, cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("card-0-title", cx), Some(ENGLISH), "signed out");
+    sign_in(&shared, Some(TitleLanguage::Native));
+    tell(&services, cx);
+    assert_eq!(drawn("card-0-title", cx), Some(NATIVE));
+    sign_in(&shared, Some(TitleLanguage::Romaji));
+    tell(&services, cx);
+    assert_eq!(drawn("card-0-title", cx), Some(ROMAJI));
+}
+
+#[gpui::test]
+fn discover_draws_the_accounts_title(cx: &mut TestAppContext) {
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    let services = services(&shared, cx);
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let (view, cx) = cx.add_window_view(|_, cx| DiscoverView::new(services.clone(), images, cx));
+    view.update(cx, |v, cx| v.set_visible(true, cx));
+    services.update(cx, |s, cx| s.apply(Event::Network, cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("discover-card-0-title", cx), Some(NATIVE));
+    sign_in(&shared, Some(TitleLanguage::Romaji));
+    tell(&services, cx);
+    assert_eq!(drawn("discover-card-0-title", cx), Some(ROMAJI));
+}
+
+#[gpui::test]
+fn the_work_page_draws_the_accounts_title(cx: &mut TestAppContext) {
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    let services = services(&shared, cx);
+    services.update(cx, |s, cx| s.apply(Event::Network, cx));
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let key = WorkKey::Remote(tracker::sync::WorkKey {
+        kind: RKind::Anime,
+        id: tracker::RemoteId(1),
+    });
+    let (view, cx) = cx.add_window_view(|_, cx| WorkView::new(services.clone(), images, cx));
+    view.update(cx, |v, cx| v.open(key, "Library".into(), cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("work-title", cx), Some(NATIVE));
+    sign_in(&shared, None);
+    tell(&services, cx);
+    assert_eq!(drawn("work-title", cx), Some(ENGLISH), "the default order");
+}
+
+#[gpui::test]
+fn the_tracker_work_page_draws_the_accounts_title(cx: &mut TestAppContext) {
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    let services = services(&shared, cx);
+    services.update(cx, |s, cx| s.apply(Event::Network, cx));
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let key = tracker::sync::WorkKey {
+        kind: RKind::Anime,
+        id: tracker::RemoteId(1),
+    };
+    let (view, cx) = cx.add_window_view(|_, cx| RemoteWorkView::new(services.clone(), images, cx));
+    view.update(cx, |v, cx| v.open(key, "Discover".into(), cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("remote-work-title", cx), Some(NATIVE));
+    sign_in(&shared, Some(TitleLanguage::Romaji));
+    tell(&services, cx);
+    assert_eq!(drawn("remote-work-title", cx), Some(ROMAJI));
+}
+
+#[gpui::test]
+fn airing_listings_are_titled_in_the_accounts_language(cx: &mut TestAppContext) {
+    use crate::services::{
+        airing::CatalogSchedule,
+        schedule::{Query, ScheduleSource},
+    };
+    let _ = cx;
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    let source = CatalogSchedule(Arc::new(Catalog::new(
+        catalogue(),
+        shared.clone(),
+        inline_runner(),
+        Arc::new(|| {}),
+    )));
+    let from = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+    let until = from + Duration::from_hours(24);
+    let titles = || -> Vec<Option<String>> {
+        // The first ask starts the read; it runs inline.
+        let _ = source.airing(&Query::Everything, from, until);
+        let got = source.airing(&Query::Everything, from, until).unwrap();
+        got.listings.into_iter().map(|l| l.title).collect()
+    };
+    assert_eq!(titles(), [Some(NATIVE.to_owned())]);
+    sign_in(&shared, Some(TitleLanguage::Romaji));
+    assert_eq!(titles(), [Some(ROMAJI.to_owned())]);
+}
+
+/// Tracker hits already in the palette take the new language too.
+#[gpui::test]
+fn palette_hits_on_screen_are_titled_again(cx: &mut TestAppContext) {
+    let shared = SharedSession::default();
+    let services = services(&shared, cx);
+    let s = services.clone();
+    let (palette, cx) = cx.add_window_view(|window, cx| Palette::new(&s, window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("lantern");
+    cx.run_until_parked();
+    // Another work: hits already in the lists are not shown twice.
+    let mut other = entry().media;
+    other.id = tracker::RemoteId(2);
+    let hit = crate::services::search::RemoteHit::from_media(&other);
+    palette.update(cx, |p, cx| {
+        let generation = p.generation();
+        p.apply_hits(generation, vec![hit], cx);
+    });
+    let shown = |cx: &mut VisualTestContext| {
+        palette.read_with(cx, |p, _| {
+            (
+                p.hit(0).map(|h| h.title.clone()),
+                p.item(0).map(|i| i.title.clone()),
+            )
+        })
+    };
+    assert_eq!(
+        shown(cx),
+        (Some(ENGLISH.to_owned()), Some(ENGLISH.to_owned()))
+    );
+    sign_in(&shared, Some(TitleLanguage::Native));
+    tell(&services, cx);
+    assert_eq!(
+        shown(cx),
+        (Some(NATIVE.to_owned()), Some(NATIVE.to_owned()))
+    );
 }
 
 /// The account panel says where the order comes from, read-only, and
@@ -128,8 +332,9 @@ fn the_account_panel_names_the_accounts_title_language(cx: &mut TestAppContext) 
         services::{session::SessionState, sync::SyncStatus},
         ui::login::LoginView,
     };
-    crate::ui::library::tests::init(cx);
-    let services = cx.new(|_| Services::detached());
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    let services = services(&shared, cx);
     services.update(cx, |s, cx| {
         s.apply(
             Event::Status(SyncStatus {
@@ -140,7 +345,6 @@ fn the_account_panel_names_the_accounts_title_language(cx: &mut TestAppContext) 
             }),
             cx,
         );
-        s.apply(lists(TitleLanguage::Native), cx);
     });
     let s = services.clone();
     let (_, cx) = cx.add_window_view(move |_, cx| {
@@ -164,15 +368,7 @@ fn the_account_panel_names_the_accounts_title_language(cx: &mut TestAppContext) 
     assert!(cx.debug_bounds("login-title-language").is_some());
 
     // An account that does not say: nothing to name.
-    services.update(cx, |s, cx| {
-        s.apply(
-            Event::Remote(Arc::new(RemoteSnapshot {
-                entries: vec![entry()],
-                ..RemoteSnapshot::default()
-            })),
-            cx,
-        );
-    });
-    cx.run_until_parked();
+    sign_in(&shared, None);
+    tell(&services, cx);
     assert!(cx.debug_bounds("login-title-language").is_none());
 }

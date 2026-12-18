@@ -48,10 +48,11 @@ pub struct RemoteSnapshot {
     /// The account the lists were read for, so a list edit built from
     /// them goes to that account only.
     pub owner: Option<tracker::UserId>,
-    /// The language the owner's account shows titles in, `None` when it
-    /// did not say (shown in the default order). It travels with the
-    /// lists, so it goes with them when the session ends and another
-    /// account's lists never show in this one's order.
+    /// The language the signed-in account shows titles in, `None` when it
+    /// did not say (shown in the default order). The services set it from
+    /// the session ([`super::Services::title_language`]) on every event, so
+    /// it follows a sign-in, a sign-out or another account even when no
+    /// lists could be read; the worker leaves it `None`.
     pub title_language: Option<tracker::TitleLanguage>,
 }
 
