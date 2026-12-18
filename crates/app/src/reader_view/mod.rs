@@ -82,10 +82,13 @@ pub const PROGRESS_DEBOUNCE: Duration = Duration::from_millis(750);
 pub const CONTROLS_IDLE: Duration = Duration::from_millis(2500);
 
 /// How long the page-turn animation lasts.
-pub const TURN_DURATION: Duration = Duration::from_millis(200);
+pub const TURN_DURATION: Duration = Duration::from_millis(260);
 
 /// How far a turning page slides, in logical pixels.
-pub const TURN_SLIDE: f32 = 24.0;
+pub const TURN_SLIDE: f32 = 28.0;
+
+/// How long the full reader's bars take to fade in or out.
+pub const BARS_FADE: Duration = Duration::from_millis(240);
 
 /// How long the mini card takes to settle in its corner.
 pub const SNAP_DURATION: Duration = Duration::from_millis(180);
@@ -234,6 +237,15 @@ pub struct ReaderView {
     controls: bool,
     over_controls: bool,
     idle: Option<Task<()>>,
+    /// Counts the bars showing and hiding, to key their fade.
+    bars_serial: usize,
+    /// The bars are fading out: still drawn until the fade ends.
+    bars_fading: bool,
+    fade: Option<Task<()>>,
+    /// The page-fit menu of the full reader is open.
+    fit_menu: bool,
+    /// Counts the changes of presentation, to key the dock's entrance.
+    presentation_serial: usize,
 
     pending_progress: Option<u32>,
     reported: Option<u32>,
@@ -329,6 +341,11 @@ impl ReaderView {
             controls: true,
             over_controls: false,
             idle: None,
+            bars_serial: 0,
+            bars_fading: false,
+            fade: None,
+            fit_menu: false,
+            presentation_serial: 0,
             pending_progress: None,
             reported: None,
             progress: None,
@@ -533,6 +550,8 @@ impl ReaderView {
             return;
         }
         self.presentation = presentation;
+        self.presentation_serial += 1;
+        self.fit_menu = false;
         self.drag = None;
         self.resizing = None;
         self.snap = None;
@@ -692,17 +711,57 @@ impl ReaderView {
     fn show_controls(&mut self, cx: &mut Context<Self>) {
         if !self.controls {
             self.controls = true;
+            self.bars_serial += 1;
+            self.bars_fading = false;
+            self.fade = None;
             cx.notify();
         }
         self.idle = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CONTROLS_IDLE).await;
             let _ = this.update(cx, |this, cx| {
-                if !this.over_controls {
-                    this.controls = false;
-                    cx.notify();
+                if !this.over_controls && !this.fit_menu {
+                    this.hide_controls(cx);
                 }
             });
         }));
+    }
+
+    /// Hides the bars: they fade out, then are no longer drawn.
+    fn hide_controls(&mut self, cx: &mut Context<Self>) {
+        self.controls = false;
+        self.bars_serial += 1;
+        self.bars_fading = !cx.reduce_motion();
+        if self.bars_fading {
+            self.fade = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(BARS_FADE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.bars_fading = false;
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    /// Whether the bars are drawn: shown, or fading out.
+    #[must_use]
+    pub fn bars_drawn(&self) -> bool {
+        self.controls || self.bars_fading
+    }
+
+    /// Whether the page-fit menu is open.
+    #[must_use]
+    pub fn fit_menu_open(&self) -> bool {
+        self.fit_menu
+    }
+
+    /// Opens or closes the page-fit menu.
+    pub fn toggle_fit_menu(&mut self, cx: &mut Context<Self>) {
+        self.fit_menu = !self.fit_menu;
+        if !self.fit_menu {
+            self.show_controls(cx);
+        }
+        cx.notify();
     }
 
     /// The image cache key of page `index`.
@@ -1265,6 +1324,12 @@ impl ReaderView {
             _ => corner_origin(self.corner, render::MINI_CARD, area),
         }
     }
+}
+
+/// The bars' fade, or none when the system asks for reduced motion.
+#[must_use]
+pub fn bars_animation(cx: &App) -> Option<Animation> {
+    (!cx.reduce_motion()).then(|| Animation::new(BARS_FADE).with_easing(ease_out_quint()))
 }
 
 /// The page-turn animation, or none when the system asks for reduced

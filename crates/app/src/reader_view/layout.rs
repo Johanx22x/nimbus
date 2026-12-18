@@ -180,7 +180,7 @@ pub enum Corner {
 }
 
 /// Space between the mini reader and the window edges.
-pub const CORNER_MARGIN: f32 = 16.0;
+pub const CORNER_MARGIN: f32 = 20.0;
 
 /// The corner nearest to a card whose top-left is at `(x, y)`.
 #[must_use]
@@ -368,12 +368,12 @@ mod tests {
         );
         assert_eq!(
             corner_origin(Corner::BottomRight, card, area),
-            (784.0, 484.0)
+            (780.0, 480.0)
         );
-        assert_eq!(corner_origin(Corner::TopLeft, card, area), (16.0, 16.0));
+        assert_eq!(corner_origin(Corner::TopLeft, card, area), (20.0, 20.0));
         // A window smaller than the card keeps it at the top left.
         let tiny = Extent::new(100.0, 100.0);
-        assert_eq!(corner_origin(Corner::BottomRight, card, tiny), (16.0, 16.0));
+        assert_eq!(corner_origin(Corner::BottomRight, card, tiny), (20.0, 20.0));
     }
 
     #[test]
