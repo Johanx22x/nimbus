@@ -33,7 +33,7 @@ use gpui::{
     Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use tracker::{
-    Genre, MediaCard, MediaFormat, MediaKind as RemoteKind, Season, SeasonYear,
+    AdultContent, Genre, MediaCard, MediaFormat, MediaKind as RemoteKind, Season, SeasonYear,
     sync::WorkKey as RemoteKey,
 };
 
@@ -920,11 +920,8 @@ impl DiscoverView {
                         if row >= card_rows {
                             return div().h(row_h).children(this.footer(cx)).into_any_element();
                         }
-                        let items: Vec<_> = cards
-                            .iter()
-                            .enumerate()
-                            .skip(row * cols)
-                            .take(cols)
+                        let adult = Self::tag_of(&this.services, cx).adult;
+                        let items: Vec<_> = row_cards(&cards, row, cols, adult)
                             .map(|(ix, card)| this.card(ix, card, card_w, cover_h, cx))
                             .collect();
                         div()
@@ -945,6 +942,24 @@ impl DiscoverView {
             .child(smooth_scroll(&self.smooth, grid))
             .into_any_element()
     }
+}
+
+/// The cards of grid row `row`, `cols` to a row, with their index;
+/// any card `adult` does not allow is skipped. The lists are already held
+/// to the policy: this guards the drawing itself, should the grid ever
+/// draw from something older.
+fn row_cards(
+    cards: &[MediaCard],
+    row: usize,
+    cols: usize,
+    adult: AdultContent,
+) -> impl Iterator<Item = (usize, &MediaCard)> {
+    cards
+        .iter()
+        .enumerate()
+        .skip(row * cols)
+        .take(cols)
+        .filter(move |(_, c)| discover::allowed(c, adult))
 }
 
 /// The text of a failure; also the id of its message.
@@ -1303,6 +1318,34 @@ mod tests {
         cx.executor().advance_clock(GENRE_RETRY);
         cx.run_until_parked();
         view.read_with(cx, |v, cx| assert_eq!(v.genre_chips(cx), ["Drama"]));
+    }
+
+    #[test]
+    fn the_grid_never_draws_a_card_the_policy_does_not_allow() {
+        use tracker::Tracker as _;
+        let fake = CatalogFake::new();
+        for (id, adult) in [(1, false), (2, true), (3, false), (4, false)] {
+            fake.put_work(RemoteKind::Anime, id, "Work", adult);
+        }
+        let cards = fake
+            .browse(
+                None,
+                &tracker::BrowseQuery {
+                    kind: RemoteKind::Anime,
+                    list: DiscoverList::Trending,
+                    filters: tracker::DiscoverFilters::default(),
+                    adult: AdultContent::Include,
+                    page: tracker::PageRequest::first(5),
+                },
+            )
+            .unwrap()
+            .items;
+        let row = |row, adult| -> Vec<usize> {
+            row_cards(&cards, row, 2, adult).map(|(ix, _)| ix).collect()
+        };
+        assert_eq!(row(0, AdultContent::Exclude), [0]);
+        assert_eq!(row(0, AdultContent::Include), [0, 1]);
+        assert_eq!(row(1, AdultContent::Exclude), [2, 3]);
     }
 
     #[gpui::test]
