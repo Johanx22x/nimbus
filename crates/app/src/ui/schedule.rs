@@ -121,7 +121,7 @@ impl ScheduleView {
         Self::with_clock(services, images, None, TimeZone::system(), cx)
     }
 
-    fn with_clock(
+    pub(crate) fn with_clock(
         services: Entity<Services>,
         images: Entity<ImageCache>,
         fixed_now: Option<SystemTime>,
@@ -660,14 +660,16 @@ impl ScheduleView {
                             .text_color(c.accent)
                             .child(clock(e.at, &self.tz)),
                     )
-                    .child(
+                    .child({
+                        let title = e.title.clone();
                         div()
+                            .debug_selector(move || format!("schedule-title:{title}"))
                             .text_size(theme.text.small)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text)
                             .line_clamp(2)
-                            .child(e.title.clone()),
-                    )
+                            .child(e.title.clone())
+                    })
                     .child(
                         div()
                             .text_size(theme.text.small)

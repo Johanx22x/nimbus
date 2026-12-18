@@ -643,14 +643,16 @@ impl HomeView {
                                                 .child(chip_text(slide.chip, item.tab, cx)),
                                         ),
                                 )
-                                .child(
+                                .child({
+                                    let title = item.title.clone();
                                     div()
+                                        .debug_selector(move || format!("spot-title:{title}"))
                                         .max_w(px(560.0))
                                         .text_size(theme.text.display)
                                         .font_weight(FontWeight::EXTRA_BOLD)
                                         .line_clamp(2)
-                                        .child(item.title.clone()),
-                                )
+                                        .child(item.title.clone())
+                                })
                                 .child(
                                     div()
                                         .flex()

@@ -200,6 +200,54 @@ fn the_library_draws_the_accounts_title(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn home_draws_the_accounts_title(cx: &mut TestAppContext) {
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    let services = services(&shared, cx);
+    services.update(cx, |s, cx| s.apply(Event::Network, cx));
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    let (_, cx) =
+        cx.add_window_view(|window, cx| HomeView::new(services.clone(), images, window, cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("spot-title", cx), Some(NATIVE));
+    sign_in(&shared, Some(TitleLanguage::Romaji));
+    tell(&services, cx);
+    assert_eq!(drawn("spot-title", cx), Some(ROMAJI));
+}
+
+#[gpui::test]
+fn the_schedule_draws_the_accounts_title(cx: &mut TestAppContext) {
+    use crate::services::{airing::CatalogSchedule, upstream::Schedules};
+    let shared = SharedSession::default();
+    sign_in(&shared, Some(TitleLanguage::Native));
+    let services = services(&shared, cx);
+    services.update(cx, |s, cx| s.apply(Event::Network, cx));
+    let catalog = services.read_with(cx, |s, _| Arc::clone(s.catalog().unwrap()));
+    cx.update(|cx| cx.set_global(Schedules(Arc::new(CatalogSchedule(catalog)))));
+    let images = cx.new(|_| ImageCache::new(1024 * 1024));
+    // The day the catalogue's episode airs.
+    let now = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        ScheduleView::with_clock(
+            services.clone(),
+            images,
+            Some(now),
+            jiff::tz::TimeZone::UTC,
+            cx,
+        )
+    });
+    view.update(cx, |v, cx| v.set_visible(true, cx));
+    cx.run_until_parked();
+    // The read ran inline; the catalogue's notice would say so.
+    services.update(cx, |s, cx| s.apply(Event::Upstream, cx));
+    cx.run_until_parked();
+    assert_eq!(drawn("schedule-title", cx), Some(NATIVE));
+    sign_in(&shared, Some(TitleLanguage::Romaji));
+    tell(&services, cx);
+    assert_eq!(drawn("schedule-title", cx), Some(ROMAJI));
+}
+
+#[gpui::test]
 fn discover_draws_the_accounts_title(cx: &mut TestAppContext) {
     let shared = SharedSession::default();
     sign_in(&shared, Some(TitleLanguage::Native));
