@@ -19,8 +19,7 @@ use gpui::{
     AnyView, App, AppContext as _, BoxShadow, Context, Entity, EventEmitter, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Rgba,
     SharedString, StatefulInteractiveElement, Styled, Task, TimedTransformation, Transformation,
-    Window, deferred, div, hsla, point, prelude::FluentBuilder as _, px, radians, relative, rgb,
-    svg,
+    Window, deferred, div, hsla, point, prelude::FluentBuilder as _, px, radians, relative, svg,
 };
 
 use super::{
@@ -39,19 +38,6 @@ use crate::{
     },
     theme::Theme,
 };
-
-// TODO(theme): move these to `theme.rs` once the theme work lands its
-// status colours. They are the approved activity design's values.
-/// The popover's inner cards and the busy chip.
-const SURFACE_LOW: u32 = 0x0016_191c;
-/// "Sync failed" and its dot.
-const ERROR: u32 = 0x00f0_8a8f;
-const ERROR_BORDER: u32 = 0x0047_262a;
-const ERROR_BG: u32 = 0x0021_1517;
-const OFFLINE_BORDER: u32 = 0x003a_3020;
-const OFFLINE_BG: u32 = 0x001d_1912;
-/// Download progress.
-const DOWNLOAD: u32 = 0x009c_c9f5;
 
 /// The popover's width.
 const POPOVER_WIDTH: f32 = 340.0;
@@ -248,10 +234,10 @@ fn look(activity: &Activity, theme: &Theme) -> (Rgba, Rgba, Rgba, bool) {
     match activity {
         Activity::Idle { .. } => (clear, clear, c.text_sub, false),
         Activity::Syncing { .. } | Activity::Downloading { .. } => {
-            (c.border, rgb(SURFACE_LOW), c.text, true)
+            (c.border, c.surface_low, c.text, true)
         }
-        Activity::Offline { .. } => (rgb(OFFLINE_BORDER), rgb(OFFLINE_BG), c.accent_hover, true),
-        Activity::Error(_) => (rgb(ERROR_BORDER), rgb(ERROR_BG), rgb(ERROR), true),
+        Activity::Offline { .. } => (c.offline_border, c.offline_fill, c.accent_hover, true),
+        Activity::Error(_) => (c.error_border, c.error_fill, c.error, true),
     }
 }
 
@@ -425,7 +411,7 @@ impl ActivityIndicator {
                     .border_2()
                     .border_color(c.accent_hover),
             ),
-            Activity::Error(_) => mark.child(div().size(px(8.0)).rounded_full().bg(rgb(ERROR))),
+            Activity::Error(_) => mark.child(div().size(px(8.0)).rounded_full().bg(c.error)),
             Activity::Syncing { .. } => mark
                 .child(
                     svg()
@@ -457,7 +443,7 @@ impl ActivityIndicator {
                     svg()
                         .data(&ring(9.0, 2.6, Some(progress)))
                         .size(px(20.0))
-                        .text_color(rgb(DOWNLOAD)),
+                        .text_color(c.download),
                 ),
         }
     }
@@ -533,7 +519,7 @@ impl ActivityIndicator {
                 .items_center()
                 .justify_center()
                 .when(matches!(activity, Activity::Idle { .. }), |d| {
-                    d.hover(|s| s.bg(rgb(SURFACE_LOW)))
+                    d.hover(move |s| s.bg(theme.colors.surface_low))
                 })
                 .tooltip(tooltip(words.tooltip()))
                 .child(Self::mark(activity, &theme))
@@ -547,7 +533,7 @@ impl ActivityIndicator {
             .items_center()
             .gap(px(10.0))
             .when(matches!(activity, Activity::Idle { .. }), |d| {
-                d.hover(|s| s.bg(rgb(SURFACE_LOW)))
+                d.hover(move |s| s.bg(theme.colors.surface_low))
             })
             .child(Self::mark(activity, &theme))
             .child(
@@ -600,14 +586,14 @@ impl ActivityIndicator {
         match *activity {
             Activity::Error(Problem::SignInExpired) => Card {
                 tag: cx.t("activity-tag-failed"),
-                tag_color: rgb(ERROR),
+                tag_color: c.error,
                 line: cx.t_args("activity-line-expired", &count(pending)),
                 action: Some(Action::SignInAgain),
                 see_changes: false,
             },
             Activity::Error(Problem::Refused(n)) => Card {
                 tag: cx.t("activity-tag-failed"),
-                tag_color: rgb(ERROR),
+                tag_color: c.error,
                 line: cx.t_args("activity-line-refused", &count(n)),
                 action: Some(Action::OpenSettings),
                 see_changes: false,
@@ -746,7 +732,7 @@ impl ActivityIndicator {
                                     .h_full()
                                     .rounded(px(2.0))
                                     .w(relative(d.progress.clamp(0.0, 1.0)))
-                                    .bg(rgb(DOWNLOAD)),
+                                    .bg(c.download),
                             ),
                     )
                     .child(
@@ -965,7 +951,7 @@ impl ActivityIndicator {
             .px(theme.spacing.md)
             .py(px(10.0))
             .rounded(theme.radii.lg)
-            .bg(rgb(SURFACE_LOW))
+            .bg(c.surface_low)
             .flex()
             .flex_col()
             .gap(theme.spacing.sm)

@@ -24,6 +24,9 @@ pub struct Colors {
     pub surface: Rgba,
     /// A surface raised above `surface`, and every hover fill (`--s3`).
     pub surface_raised: Rgba,
+    /// A surface between the background and `surface`: the cards inside
+    /// the activity popover, the busy activity chip.
+    pub surface_low: Rgba,
     /// Lines between areas (`--line`).
     pub border: Rgba,
     /// Control outlines and the selected chip or segment (`--line2`).
@@ -54,6 +57,20 @@ pub struct Colors {
     pub overlay_strong: Rgba,
     /// The track under a progress bar on a cover.
     pub progress_track: Rgba,
+    /// Something went wrong: an error's text and mark. The dropped list
+    /// status's colour, so the app has one red.
+    pub error: Rgba,
+    /// The outline of a control in the error state.
+    pub error_border: Rgba,
+    /// The fill of a control in the error state.
+    pub error_fill: Rgba,
+    /// The outline of a control that says the app is offline; its text
+    /// is `accent_hover`.
+    pub offline_border: Rgba,
+    /// The fill of a control that says the app is offline.
+    pub offline_fill: Rgba,
+    /// A download's progress.
+    pub download: Rgba,
     /// Behind a dialog.
     pub backdrop: Rgba,
     /// The anime kind badge: text and fill.
@@ -348,6 +365,7 @@ impl Theme {
                 background: rgb(0x0011_1316),
                 surface: rgb(0x001a_1d21),
                 surface_raised: rgb(0x001e_2226),
+                surface_low: rgb(0x0016_191c),
                 border: rgb(0x0023_272c),
                 border_strong: rgb(0x002a_2f35),
                 text: rgb(0x00ec_edee),
@@ -364,6 +382,14 @@ impl Theme {
                 overlay: rgba(0x0d0e_10d1),
                 overlay_strong: rgba(0x0d0e_10e0),
                 progress_track: rgba(0x0000_0073),
+                // The activity design's: a dim red and a dim amber, each a
+                // tint of its text colour over the sidebar.
+                error: rgb(0x00f2_7c86),
+                error_border: rgb(0x0047_262a),
+                error_fill: rgb(0x0021_1517),
+                offline_border: rgb(0x003a_3020),
+                offline_fill: rgb(0x001d_1912),
+                download: rgb(0x009c_c9f5),
                 backdrop: rgba(0x0000_008c),
                 anime: (rgb(0x009c_c9f5), rgb(0x0015_263a)),
                 manga: (rgb(0x00f6_c27a), rgb(0x002e_2615)),
