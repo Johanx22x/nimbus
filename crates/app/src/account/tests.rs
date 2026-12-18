@@ -762,6 +762,28 @@ fn a_sign_in_the_database_cannot_record_says_so_and_holds_for_this_run(cx: &mut 
 }
 
 #[gpui::test]
+fn a_sign_in_whose_account_cannot_be_recorded_is_refused(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    break_db(
+        &h.f,
+        "CREATE TRIGGER keep_owner BEFORE INSERT ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;
+         CREATE TRIGGER keep_owner_too BEFORE UPDATE OF owner ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    let state = connect(&h, LoginFlow::Redirect, cx);
+    deliver(&h, &link(&state), cx);
+    settle(&mut h, cx);
+    assert_eq!(problem(&h, cx), Some(Problem::Unavailable));
+    assert!(!matches!(
+        h.services.read_with(cx, |s, _| s.status().session.clone()),
+        SessionState::SignedIn { .. }
+    ));
+    assert!(h.secrets.state().token.is_none(), "no token kept");
+    assert_eq!(h.secrets.state().saves, 0);
+}
+
+#[gpui::test]
 fn a_sign_out_in_another_instance_keeps_the_token_out_here(cx: &mut TestAppContext) {
     let f = fixture();
     let secrets = FakeSecrets::default();

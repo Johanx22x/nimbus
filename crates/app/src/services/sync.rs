@@ -286,6 +286,11 @@ pub struct SignedIn {
     pub kept: bool,
 }
 
+/// A sign-in refused: the database could not record that the sync state
+/// is the new account's, so no token was kept and nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignInRefused;
+
 /// How a sign-out went. The session ends in every case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignOut {
@@ -521,13 +526,38 @@ impl Engine {
     /// Keeps a new token, already checked to be `viewer`'s, in the secret
     /// store and drops the old session, so the next pass uses it.
     ///
-    /// The sync state is claimed for `viewer` here, before the reply and
-    /// before any pass, so reading done from now on is queued for it and
-    /// never for the account that owned the state before. If the claim
-    /// cannot be written, nothing read is queued until a pass claims it
-    /// (see [`record_progress`]), and the sign-in reports that it was not
-    /// kept.
-    pub fn sign_in(&mut self, token: &AccessToken, viewer: &Viewer, now: SystemTime) -> SignedIn {
+    /// The sync state is claimed for `viewer` first, before the token is
+    /// kept, the reply and any pass, so reading done from now on is queued
+    /// for it and never for the account that owned the state before, and
+    /// a kept token is always the owner's on record. If the claim cannot
+    /// be written the sign-in is refused: no token is kept and nothing
+    /// changes. Either way it finishes the sign-in that
+    /// [`super::Services::sign_in`] noted on the shared account.
+    ///
+    /// # Errors
+    ///
+    /// [`SignInRefused`] when the claim cannot be written.
+    pub fn sign_in(
+        &mut self,
+        token: &AccessToken,
+        viewer: &Viewer,
+        now: SystemTime,
+    ) -> Result<SignedIn, SignInRefused> {
+        let signed_in = self.keep_sign_in(token, viewer, now);
+        self.signed.finish_sign_in();
+        signed_in
+    }
+
+    fn keep_sign_in(
+        &mut self,
+        token: &AccessToken,
+        viewer: &Viewer,
+        now: SystemTime,
+    ) -> Result<SignedIn, SignInRefused> {
+        if let Err(e) = self.claim(viewer, now) {
+            tracing::error!("cannot record whose sync state this is, sign-in refused: {e}");
+            return Err(SignInRefused);
+        }
         let stored = self.tokens.save(token);
         let kept = self.note_sign_out(false);
         self.clear_pending = !kept;
@@ -535,16 +565,9 @@ impl Engine {
         self.delete_pending = false;
         self.note_unread = false;
         self.reset_session();
-        let claimed = self.claim(viewer, now);
-        if let Err(e) = &claimed {
-            tracing::error!("cannot record whose sync state this is: {e}");
-        }
         self.adult = Some(viewer.display_adult == Some(true));
         self.signed.set(Signed::Account(account_id(viewer.id)));
-        SignedIn {
-            stored,
-            kept: kept && claimed.is_ok(),
-        }
+        Ok(SignedIn { stored, kept })
     }
 
     /// Reads the sign-out note again before a token is loaded: another
@@ -700,10 +723,12 @@ impl Engine {
                 self.delete_pending = false;
             }
             self.state = SessionState::SignedOut;
+            self.signed.set(Signed::Nobody);
             return Err(Box::new(self.signed_out_report(None, None)));
         }
         let Some(token) = self.tokens.load() else {
             self.state = SessionState::SignedOut;
+            self.signed.set(Signed::Nobody);
             return Err(Box::new(self.signed_out_report(None, None)));
         };
         let token_digest = digest(&token);
@@ -1193,15 +1218,18 @@ pub fn record_progress(
 /// Whose reading it is (ADR 0007) follows who is signed in, never only
 /// the owner on record, which may still be the account before:
 ///
-/// - An account signed in: its own, if the state is claimed for it.
-///   Otherwise the claim failed, and nothing is queued: its first pass
-///   claims the state and catches up on what it read since.
-/// - Nobody signed in: the first account's on the device (the adopter
-///   rule). Only this chapter counts then, unless the owner on record is
-///   that first account, so another account's earlier chapters never ride
-///   along to it.
+/// - An account signed in: its own, if the state is claimed for it. It
+///   always is: a sign-in claims the state before it is known here, and
+///   a session claims it before it opens. If the owner on record is
+///   another account anyway (another instance claimed it meanwhile),
+///   nothing is queued.
+/// - A sign-in under way, or nobody signed in: nobody's, and nothing is
+///   queued. The reading stays on the device; the first account to sign
+///   in there adopts it all, and an account that takes the state over
+///   counts only what is read after it did.
 /// - Not known yet in this run: the owner on record's, whose token is
-///   the one kept, since a sign-in claims the state at once.
+///   the one kept, since a sign-in claims the state before it keeps the
+///   token.
 fn update_for(
     store: &Store,
     key: &TrackerKey,
@@ -1229,14 +1257,7 @@ fn update_for(
             owner.as_ref().map(|o| o.account.clone()),
             counted_read(store, ch.work, owner.as_ref(), ch.number)?,
         ),
-        Signed::Nobody => {
-            let first = owner.as_ref().filter(|o| o.since.is_none());
-            let read = match first {
-                Some(_) => counted_read(store, ch.work, first, ch.number)?,
-                None => ch.number.map_or(0, library::Number::floor),
-            };
-            (None, read)
-        }
+        Signed::Nobody | Signed::SigningIn => return Ok(None),
     };
     if link.remote_progress.is_some_and(|r| r >= read) {
         return Ok(None);

@@ -228,9 +228,18 @@ impl SharedSession {
 /// Who is signed in, for the reading recorded now: the account the
 /// update it queues belongs to (ADR 0007). Set by the sync worker at
 /// sign-in, before the reply and before any pass, at sign-out, and when a
-/// session opens; read by the progress writes.
+/// session opens; read by the progress writes. While a sign-in is under
+/// way, from the moment it is asked for until the worker has claimed the
+/// sync state or refused it, it reads [`Signed::SigningIn`].
 #[derive(Clone, Default)]
-pub struct SignedInAccount(Arc<RwLock<Signed>>);
+pub struct SignedInAccount(Arc<RwLock<Known>>);
+
+#[derive(Default)]
+struct Known {
+    signed: Signed,
+    /// Sign-ins asked for and not yet finished by the worker.
+    signing_in: usize,
+}
 
 /// What [`SignedInAccount`] knows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,26 +249,50 @@ pub enum Signed {
     /// record, which a sign-in claims at once.
     #[default]
     OnRecord,
-    /// Nobody is signed in: reading belongs to the first account on the
-    /// device (the adopter rule).
+    /// Nobody is signed in: reading stays on the device and is queued for
+    /// no account. The first account to sign in on the device still gets
+    /// it, as it adopts all the reading there.
     Nobody,
     /// This account is signed in.
     Account(domain::tracker::AccountId),
+    /// A sign-in is under way: whose the reading is will be known once
+    /// the worker claims the sync state, so none is queued.
+    SigningIn,
 }
 
 impl SignedInAccount {
     /// Records who is signed in.
     pub fn set(&self, signed: Signed) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = signed;
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .signed = signed;
+    }
+
+    /// Notes a sign-in asked for: until the worker finishes it, this
+    /// reads [`Signed::SigningIn`], whatever the worker sets meanwhile.
+    pub fn begin_sign_in(&self) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .signing_in += 1;
+    }
+
+    /// Notes a sign-in finished, kept or refused.
+    pub fn finish_sign_in(&self) {
+        let mut known = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        known.signing_in = known.signing_in.saturating_sub(1);
     }
 
     /// Who is signed in.
     #[must_use]
     pub fn get(&self) -> Signed {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let known = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if known.signing_in > 0 {
+            Signed::SigningIn
+        } else {
+            known.signed.clone()
+        }
     }
 }
 
