@@ -198,14 +198,10 @@ fn services_config(settings: &Settings) -> services::Config {
         }
     };
     let backup_dir = tracker::backup::default_dir();
-    let tracker = backup_dir.as_ref().map(|_| {
-        let clients = tracker::anilist::ClientIds::from_env();
-        std::sync::Arc::new(tracker::anilist::Client::new(clients))
-            as std::sync::Arc<dyn tracker::Tracker>
-    });
+    let tracker = backup_dir.as_ref().map(|_| tracker::default_client());
     services::Config {
         store,
-        tokens: Box::new(LazyKeyring::new(tracker::anilist::ID)),
+        tokens: Box::new(LazyKeyring::new(tracker::DEFAULT_ID)),
         tracker,
         folders: settings.library.folders.clone(),
         backup_dir: backup_dir.unwrap_or_default(),
@@ -326,6 +322,29 @@ fn geometry(bounds: WindowBounds) -> WindowGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app picks its adapter through the tracker crate's neutral
+    /// constructor; no source file names an adapter module.
+    #[test]
+    fn the_app_names_no_tracker_adapter() {
+        let adapter = format!("tracker::{}", tracker::DEFAULT_ID);
+        let mut dirs = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(
+                        !text.contains(&adapter),
+                        "{} names an adapter",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn arguments_become_links_and_the_service_flag_is_ignored() {
