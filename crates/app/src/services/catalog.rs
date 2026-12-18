@@ -437,7 +437,6 @@ pub(crate) mod tests {
             let shared = SharedSession::default();
             engine.share_session(shared.clone());
             engine.cycle(SystemTime::now());
-            engine.publish_session();
             adult_content(shared.get(SystemTime::now()).as_ref())
         };
         assert_eq!(policy(Ok(Some(true)), true), AdultContent::Include);

@@ -366,10 +366,17 @@ impl Engine {
         self.publish_session();
     }
 
-    /// Writes the session as it is now to the shared handle. The worker
-    /// calls it after every pass and command.
+    /// Writes the session as it is now to the shared handle. Every change
+    /// of the session already does, through [`Engine::set_session`].
     pub fn publish_session(&self) {
         self.shared.set(self.session.clone());
+    }
+
+    /// The one place the session changes: the shared copy changes with
+    /// it, before any reply or event about the change goes out.
+    fn set_session(&mut self, session: Option<Session>) {
+        self.session = session;
+        self.publish_session();
     }
 
     /// The storage key of the tracker.
@@ -387,7 +394,7 @@ impl Engine {
     /// Forgets the session, so the next pass loads the token again, e.g.
     /// after a new sign-in.
     pub fn reset_session(&mut self) {
-        self.session = None;
+        self.set_session(None);
         self.state = SessionState::Unknown;
         self.refused = None;
         // The user asked for another try: refused changes get one too.
@@ -451,7 +458,7 @@ impl Engine {
         let removed = self.delete_token();
         self.signed_out = true;
         self.delete_pending = removed.is_err();
-        self.session = None;
+        self.set_session(None);
         self.state = SessionState::SignedOut;
         match removed {
             Ok(()) => {
@@ -521,6 +528,7 @@ impl Engine {
         if let Some(s) = self.session.take() {
             self.refused = Some(digest(&s.token));
         }
+        self.set_session(None);
         self.state = SessionState::Expired;
     }
 
@@ -540,7 +548,7 @@ impl Engine {
             if !matches!(s.token.expiry(now), Expiry::Expired { .. }) {
                 return Ok(s.clone());
             }
-            self.session = None;
+            self.set_session(None);
             self.state = SessionState::Expired;
             return Err(Box::new(self.signed_out_report(None, None)));
         }
@@ -567,7 +575,7 @@ impl Engine {
                     name: s.viewer.name.clone(),
                 };
                 self.refused = None;
-                self.session = Some(s.clone());
+                self.set_session(Some(s.clone()));
                 Ok(s)
             }
             Opened::Not(state, err) => {
