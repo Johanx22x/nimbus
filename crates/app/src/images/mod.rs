@@ -303,6 +303,9 @@ pub const DEFAULT_SCALE: f32 = 2.0;
 struct Running {
     key: SharedString,
     lane: Lane,
+    /// It revalidates an image already shown (or follows such a job): its
+    /// failure keeps what is shown, and never marks the key failed.
+    revalidation: bool,
     _task: Task<()>,
 }
 
@@ -489,24 +492,23 @@ impl ImageCache {
                 return ImageState::Loading;
             }
         }
-        if self
-            .refresh
-            .iter()
-            .any(|q| q.iter().any(|(k, _)| *k == key))
-        {
-            return ImageState::Loading;
+        // Its image is not held any more (it was evicted while its
+        // revalidation waited): the revalidation goes, and a request in its
+        // own right takes its place, which reads the copy on disk first.
+        for queue in &mut self.refresh {
+            queue.retain(|(k, _)| *k != key);
         }
         let job = input().into_job(self.limits);
-        self.enqueue(key, job);
+        self.enqueue(key, job, false);
         self.pump(cx);
         ImageState::Loading
     }
 
-    /// Queues `job` for `key`: with the revalidations when an image for
-    /// the key is held, else with the requests.
-    fn enqueue(&mut self, key: SharedString, job: Job) {
+    /// Queues `job` for `key`: with the revalidations if it is one, else
+    /// with the requests.
+    fn enqueue(&mut self, key: SharedString, job: Job, revalidation: bool) {
         let lane = job.lane.index();
-        if self.holds(&key) {
+        if revalidation {
             self.refresh[lane].push_back((key, job));
             return;
         }
@@ -528,11 +530,12 @@ impl ImageCache {
             while self.busy[at] < self.lanes.size(lane) {
                 let next = self.queued[at]
                     .pop_back()
-                    .or_else(|| self.refresh[at].pop_front());
-                let Some((key, job)) = next else {
+                    .map(|(k, j)| (k, j, false))
+                    .or_else(|| self.refresh[at].pop_front().map(|(k, j)| (k, j, true)));
+                let Some((key, job, revalidation)) = next else {
                     break;
                 };
-                self.start(key, job, cx);
+                self.start(key, job, revalidation, cx);
                 started = true;
             }
         }
@@ -550,7 +553,7 @@ impl ImageCache {
         }
     }
 
-    fn start(&mut self, key: SharedString, job: Job, cx: &mut Context<Self>) {
+    fn start(&mut self, key: SharedString, job: Job, revalidation: bool, cx: &mut Context<Self>) {
         let lane = job.lane;
         let run = job.run;
         let id = self.next_job;
@@ -558,7 +561,12 @@ impl ImageCache {
         let threaded = lane == Lane::Fetch && self.download_threads;
         let task = cx.spawn(async move |this, cx| {
             let result = if threaded {
-                on_own_thread(run, cx.background_executor().clone()).await
+                // Polled in the background: the UI thread wakes once, when
+                // the download ends.
+                let executor = cx.background_executor().clone();
+                cx.background_executor()
+                    .spawn(on_own_thread(run, executor))
+                    .await
             } else {
                 cx.background_executor().spawn(async move { run() }).await
             };
@@ -571,6 +579,7 @@ impl ImageCache {
             Running {
                 key,
                 lane,
+                revalidation,
                 _task: task,
             },
         );
@@ -587,7 +596,7 @@ impl ImageCache {
         self.deferred.clear();
         if self.current.get(&job.key) == Some(&id) {
             self.current.remove(&job.key);
-            self.settle(job.key, result, cx);
+            self.settle(job.key, result, job.revalidation, cx);
         }
         self.pump(cx);
         cx.notify();
@@ -597,18 +606,20 @@ impl ImageCache {
         &mut self,
         key: SharedString,
         result: Result<Step, DecodeError>,
+        revalidation: bool,
         cx: &mut Context<Self>,
     ) {
         match result {
             Ok(Step::Done(image)) => self.store(key, image, cx),
             Ok(Step::Show(image, next)) => {
                 self.store(key.clone(), image, cx);
-                self.enqueue(key, next);
+                self.enqueue(key, next, true);
             }
-            Ok(Step::Then(next)) => self.enqueue(key, next),
+            Ok(Step::Then(next)) => self.enqueue(key, next, revalidation),
             Ok(Step::Keep) => {}
-            Err(err) if self.holds(&key) => {
-                // A revalidation failed: keep the copy shown.
+            Err(err) if revalidation || self.holds(&key) => {
+                // A revalidation failed: keep the copy shown, if it still
+                // is; an evicted one loads from disk when asked for again.
                 tracing::debug!("image {key} was not refreshed: {err}");
             }
             Err(err) => {
@@ -683,7 +694,9 @@ pub const DOWNLOAD_POLL: std::time::Duration = std::time::Duration::from_millis(
 ///
 /// The end is polled on a timer rather than woken by the thread: GPUI's
 /// test scheduler refuses wake-ups from threads it does not run, and one
-/// path for the app and its tests keeps this tested.
+/// path for the app and its tests keeps this tested. The caller polls
+/// from the background executor, so the UI thread wakes only when the
+/// download ends.
 async fn on_own_thread(
     run: Box<dyn FnOnce() -> Result<Step, DecodeError> + Send>,
     executor: gpui::BackgroundExecutor,
@@ -996,6 +1009,108 @@ mod tests {
         });
         drop(gates);
         wait_for(&cache, cx, |c| c.in_flight() == 0);
+    }
+
+    /// A cover shown from disk whose revalidation (which fails: offline)
+    /// waits behind a blocked download, then evicted by another image.
+    /// Returns the cache and the blocked download's gate.
+    fn evicted_while_revalidating(
+        cx: &mut TestAppContext,
+    ) -> (Entity<ImageCache>, std::sync::mpsc::Sender<()>) {
+        // Room for one 10×15 image.
+        let lanes = Lanes {
+            fetches: 1,
+            ..Lanes::default()
+        };
+        let cache = cx.new(|_| ImageCache::with_lanes(10 * 15 * 4, lanes).with_download_threads());
+        let (go, input) = blocked(8, 8);
+        cache.update(cx, |cache, cx| {
+            cache.request("busy", || input, cx);
+            cache.request("cover", || ImageInput::Job(stale_offline()), cx);
+        });
+        wait_for(&cache, cx, |c| c.holds(&"cover".into()));
+        cache.update(cx, |cache, cx| {
+            let other = Job::new(Lane::Art, || Ok(Step::Done(decoded(10, 15))));
+            cache.request("other", || ImageInput::Job(other), cx);
+        });
+        wait_for(&cache, cx, |c| !c.holds(&"cover".into()));
+        cache.read_with(cx, |cache, _| {
+            assert_eq!(cache.refresh[Lane::Fetch.index()].len(), 1, "still waiting");
+        });
+        (cache, go)
+    }
+
+    /// A copy from disk, shown while a revalidation that fails runs.
+    fn stale_offline() -> Job {
+        Job::new(Lane::Art, || {
+            let revalidate = Job::new(Lane::Fetch, || {
+                Err(DecodeError::Invalid("the network is down".into()))
+            });
+            Ok(Step::Show(decoded(10, 15), revalidate))
+        })
+    }
+
+    #[gpui::test]
+    fn an_evicted_image_asked_for_again_loads_without_waiting_for_its_revalidation(
+        cx: &mut TestAppContext,
+    ) {
+        let (cache, go) = evicted_while_revalidating(cx);
+        let mut asked = false;
+        cache.update(cx, |cache, cx| {
+            cache.request(
+                "cover",
+                || {
+                    asked = true;
+                    ImageInput::Job(stale_offline())
+                },
+                cx,
+            );
+        });
+        assert!(asked, "a request of its own, not the queued revalidation");
+        cx.run_until_parked();
+        cache.update(cx, |cache, cx| {
+            assert!(matches!(
+                cache.request("cover", || unreachable!("shown from disk"), cx),
+                ImageState::Ready(_)
+            ));
+        });
+        drop(go);
+        wait_for(&cache, cx, |c| c.in_flight() == 0);
+        cache.read_with(cx, |cache, _| assert!(!cache.failed.contains_key("cover")));
+    }
+
+    #[gpui::test]
+    fn a_failed_revalidation_of_an_evicted_image_does_not_fail_it(cx: &mut TestAppContext) {
+        let (cache, go) = evicted_while_revalidating(cx);
+        // The download frees the lane; the revalidation runs and fails.
+        drop(go);
+        wait_for(&cache, cx, |c| c.in_flight() == 0);
+        cache.read_with(cx, |cache, _| {
+            assert!(
+                !cache.failed.contains_key("cover"),
+                "not failed for the session"
+            );
+        });
+        // Asked for again, it loads from disk.
+        let mut asked = false;
+        cache.update(cx, |cache, cx| {
+            cache.request(
+                "cover",
+                || {
+                    asked = true;
+                    ImageInput::Job(stale_offline())
+                },
+                cx,
+            );
+        });
+        assert!(asked);
+        wait_for(&cache, cx, |c| c.in_flight() == 0);
+        cache.update(cx, |cache, cx| {
+            assert!(matches!(
+                cache.request("cover", || unreachable!("loaded"), cx),
+                ImageState::Ready(_)
+            ));
+        });
     }
 
     #[gpui::test]
