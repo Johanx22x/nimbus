@@ -535,8 +535,10 @@ mod tests {
         assert_eq!(disk.fetches(), 1, "no request for a fresh copy");
 
         // 3. A week later: shown from disk at once, then revalidated; the
-        // server says it did not change.
+        // server says it did not change, so what came is not even decoded
+        // (it would have another size).
         disk.holds(&gone, "v1", true);
+        disk.serves(png(100, 150), "v1");
         let cache = fresh_cache(cx);
         let (_, size) = load(&disk, &cache, cx);
         assert_eq!(size, Some((240, 360)));
@@ -559,5 +561,43 @@ mod tests {
         assert_eq!(size, Some((240, 360)));
         assert_eq!(disk.fetches(), 3, "only the revalidations of 3 and 4");
         assert_eq!(disk.thumbs.get(&key).unwrap().version, "v3");
+
+        // 6. The original changed on disk since the resized copy was made:
+        // the copy is out of date and is made again from the original.
+        let newer = dir.path().join("newer.png");
+        std::fs::write(&newer, png(120, 180)).unwrap();
+        disk.holds(&newer, "v4", false);
+        let (_, size) = load(&disk, &fresh_cache(cx), cx);
+        assert_eq!(size, Some((120, 180)), "not the outdated copy");
+        assert_eq!(disk.thumbs.get(&key).unwrap().version, "v4");
+        assert_eq!(disk.fetches(), 3);
+    }
+
+    /// Counts up on every look at its generation: the cache is emptied
+    /// between any two.
+    struct Emptying(std::sync::atomic::AtomicU64);
+
+    impl CoverFetch for Emptying {
+        fn fetch(&self, _: &ImageUrl) -> Result<Vec<u8>, String> {
+            Err("unused".into())
+        }
+
+        fn generation(&self) -> u64 {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn a_copy_written_while_the_cache_is_emptied_is_taken_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let thumbs = ThumbStore::open(dir.path(), u64::MAX).unwrap();
+        let image = image::RgbaImage::new(4, 4);
+        // Asked at 0, the first look sees 0 and writes; the second sees 1.
+        let fetch = Emptying(std::sync::atomic::AtomicU64::new(0));
+        keep(Some(&thumbs), &fetch, 0, "k", &image, "v1");
+        assert!(thumbs.get("k").is_none(), "removed again");
+        // Asked before an emptying: not even written.
+        keep(Some(&thumbs), &fetch, 0, "k", &image, "v1");
+        assert_eq!(thumbs.used_bytes(), 0);
     }
 }
