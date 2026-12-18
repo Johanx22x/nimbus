@@ -109,6 +109,7 @@ impl AppRoot {
                 ReadingEvent::Focus => this.focus_reader = true,
                 ReadingEvent::Release => this.focus_root = true,
             }
+            this.sync_home(cx);
             cx.notify();
         })
         .detach();
@@ -171,6 +172,12 @@ impl AppRoot {
     #[must_use]
     pub fn reading(&self) -> &Entity<Reading> {
         &self.reading
+    }
+
+    /// Home, for tests.
+    #[cfg(test)]
+    pub(crate) fn home_view(&self) -> &Entity<HomeView> {
+        &self.home
     }
 
     /// The work page, for tests.
@@ -272,9 +279,15 @@ impl AppRoot {
     }
 
     /// Tells the screen now on top what it shows.
-    fn sync_screen(&mut self, cx: &mut Context<Self>) {
-        let home = self.history.current() == Route::Home;
+    /// Tells Home whether it is seen: on top, and not under the full
+    /// reader.
+    fn sync_home(&mut self, cx: &mut Context<Self>) {
+        let home = self.history.current() == Route::Home && !self.reader_full(cx);
         self.home.update(cx, |h, cx| h.set_visible(home, cx));
+    }
+
+    fn sync_screen(&mut self, cx: &mut Context<Self>) {
+        self.sync_home(cx);
         if let Route::Work(work) = self.history.current() {
             let label = self.back_label(cx);
             self.work.update(cx, |w, cx| w.open(work, label, cx));

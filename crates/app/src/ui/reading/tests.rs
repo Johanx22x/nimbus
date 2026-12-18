@@ -498,6 +498,24 @@ fn leaving_before_the_chapter_arrives_cancels_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn home_holds_still_under_the_full_reader(cx: &mut TestAppContext) {
+    use crate::ui::home::INTERVAL;
+    let mut app = app(cx);
+    let index = |app: &mut App<'_>| {
+        app.root
+            .read_with(app.cx, |r, cx| r.home_view().read(cx).index())
+    };
+    app.continue_reading();
+    app.cx.executor().advance_clock(INTERVAL * 3);
+    app.draw();
+    assert_eq!(index(&mut app), 0, "no autoplay under the reader");
+    app.keys("escape");
+    app.cx.executor().advance_clock(INTERVAL);
+    app.draw();
+    assert_eq!(index(&mut app), 1, "back on Home it plays again");
+}
+
+#[gpui::test]
 fn the_last_page_is_written_as_the_app_quits(cx: &mut TestAppContext) {
     let mut app = app(cx);
     app.continue_reading();
