@@ -380,11 +380,15 @@ impl Catalog {
             cache.pending.push((key.clone(), range));
             fetching = true;
             drop(cache);
-            let this = Arc::clone(self);
-            let fetch_key = key.clone();
-            (self.runner)(Box::new(move || {
-                this.fetch_airing(fetch_key, range, tag, generation);
-            }));
+            let job = AiringJob {
+                catalog: Arc::clone(self),
+                key: key.clone(),
+                range,
+                tag,
+                generation,
+                done: false,
+            };
+            (self.runner)(Box::new(move || job.run()));
         } else {
             drop(cache);
         }
@@ -421,6 +425,12 @@ impl Catalog {
                 Found::Failed(e.to_string())
             }
         };
+        self.finish(key, range, tag, generation, found);
+    }
+
+    /// Stores what a fetch found, unless the session changed while it
+    /// ran, and says so.
+    fn finish(&self, key: Key, range: TimeRange, tag: ReadTag, generation: u64, found: Found) {
         let covers = match &found {
             Found::Episodes { episodes, .. } => Self::covers_of(episodes),
             _ => Vec::new(),
@@ -435,6 +445,43 @@ impl Catalog {
             cache.store(tag, key, range, found);
         }
         (self.notify)(Update { covers });
+    }
+}
+
+/// One fetch handed to the runner. A runner that drops it (a thread that
+/// could not start) or a fetch that panics still ends the fetch, as a
+/// failure: otherwise the request would stay pending, and the screen
+/// loading, for good.
+struct AiringJob {
+    catalog: Arc<Catalog>,
+    key: Key,
+    range: TimeRange,
+    tag: ReadTag,
+    generation: u64,
+    done: bool,
+}
+
+impl AiringJob {
+    fn run(mut self) {
+        self.catalog
+            .fetch_airing(self.key.clone(), self.range, self.tag, self.generation);
+        self.done = true;
+    }
+}
+
+impl Drop for AiringJob {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        tracing::warn!("an airing schedule read did not finish");
+        self.catalog.finish(
+            self.key.clone(),
+            self.range,
+            self.tag,
+            self.generation,
+            Found::Failed("the read did not finish".into()),
+        );
     }
 }
 
@@ -675,6 +722,23 @@ mod tests {
             assert_eq!(v.episodes[0].airing.episode, 4);
         }
         assert_eq!(fake.count("airing"), 1, "one fetch for all of them");
+    }
+
+    #[test]
+    fn a_fetch_the_runner_drops_ends_as_a_failure() {
+        let (fake, mine, _) = fixture();
+        let dropping: Runner = Arc::new(drop);
+        let c = catalog(&fake, dropping, CacheTimes::default());
+        let scope = ScheduleScope::Works(vec![mine]);
+        assert_eq!(
+            c.airing_view(&scope, window(T0, T0 + 86_400)).state,
+            AiringState::Loading
+        );
+        // Not pending for good: failed, and asked again after the wait.
+        assert!(matches!(
+            c.airing_view(&scope, window(T0, T0 + 86_400)).state,
+            AiringState::Failed(_)
+        ));
     }
 
     #[test]

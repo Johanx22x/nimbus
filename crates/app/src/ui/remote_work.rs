@@ -165,6 +165,16 @@ impl RemoteWorkView {
         }));
         self.load = Some(cx.spawn(async move |this, cx| {
             let Ok((result, tag)) = rx.recv().await else {
+                // The read never ran or never answered (a thread that
+                // could not start, a panic): a failure, read again on the
+                // next open, not a page loading for good.
+                let _ = this.update(cx, |this, cx| {
+                    if this.key == Some(key) {
+                        tracing::warn!("a work page read did not finish");
+                        this.state = PageState::Failed(Failure::Other);
+                        cx.notify();
+                    }
+                });
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -528,6 +538,15 @@ mod tests {
             view.read_with(cx, |v, _| v.state().clone()),
             PageState::Ready(_)
         ));
+    }
+
+    #[gpui::test]
+    fn a_read_the_runner_drops_ends_as_a_failure(cx: &mut TestAppContext) {
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
+        let runner: Runner = Arc::new(drop);
+        let (view, _) = page_in(&fake, &SharedSession::default(), runner, cx);
+        assert_eq!(open(&view, key, cx), PageState::Failed(Failure::Other));
     }
 
     fn open(view: &Entity<RemoteWorkView>, key: RemoteKey, cx: &mut TestAppContext) -> PageState {

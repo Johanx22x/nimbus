@@ -1688,6 +1688,40 @@ mod tests {
         );
     }
 
+    /// A search whose runner drops every job.
+    struct Dropping;
+
+    impl crate::services::search::SearchSource for Dropping {
+        fn search(&self, _: &str) -> Vec<crate::services::search::RemoteHit> {
+            Vec::new()
+        }
+
+        fn run(&self, job: crate::services::catalog::Job) {
+            drop(job);
+        }
+    }
+
+    #[gpui::test]
+    fn a_search_the_runner_drops_stops_searching(cx: &mut TestAppContext) {
+        use crate::{
+            services::{home::NoAiring, upstream::Upstream},
+            ui::palette::DEBOUNCE,
+        };
+        let (root, _, cx) = palette_root(cx);
+        cx.update(|_, cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(NoAiring),
+                search: Arc::new(Dropping),
+            });
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        let palette = root.read_with(cx, |r, _| r.palette().unwrap().clone());
+        assert!(!palette.read_with(cx, |p, _| p.searching()));
+    }
+
     #[gpui::test]
     fn an_answer_to_an_older_query_is_dropped(cx: &mut TestAppContext) {
         let (root, _, cx) = palette_root(cx);
