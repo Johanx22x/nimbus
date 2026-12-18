@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Spike S1: does GPUI 0.3.0 run smoothly on Wayland with an NVIDIA GPU?
+# Throwaway code outside the main workspace; findings go to docs/spikes/s1.md.
+
+[package]
+name = "s1-window"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Its own workspace, so the main CI never builds it.
+[workspace]
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+env_logger = "0.11"
+
+# GPUI's README suggests two git patches for Linux (calloop, khronos-egl).
+# This spike runs without them: see docs/spikes/s1.md, finding 4.
+
+[profile.release]
+debug = 1
