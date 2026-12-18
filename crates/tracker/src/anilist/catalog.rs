@@ -158,7 +158,9 @@ struct WireAiring {
     media: Option<WireCard>,
 }
 
-fn image(raw: Option<&str>) -> Option<ImageUrl> {
+/// The image at `raw`, if it passes [`ImageUrl::parse`] for
+/// [`IMAGE_HOSTS`].
+pub(super) fn image(raw: Option<&str>) -> Option<ImageUrl> {
     ImageUrl::parse(raw?, IMAGE_HOSTS)
 }
 

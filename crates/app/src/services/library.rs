@@ -57,6 +57,20 @@ pub struct Item {
     pub added: Option<SystemTime>,
 }
 
+impl Item {
+    /// The cover the tracker sent with its list entry, if any.
+    #[must_use]
+    pub fn list_cover(&self) -> Option<&tracker::ImageUrl> {
+        self.entry.as_ref().and_then(|e| e.cover.as_ref())
+    }
+
+    /// The banner the tracker sent with its list entry, if any.
+    #[must_use]
+    pub fn list_banner(&self) -> Option<&tracker::ImageUrl> {
+        self.entry.as_ref().and_then(|e| e.banner.as_ref())
+    }
+}
+
 /// Which list is selected.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ListSel {

@@ -31,13 +31,13 @@ use std::{
 };
 
 use tracker::{
-    AdultContent, DiscoverFilters, DiscoverList, Error, Genre, MediaCard, PageRequest, RemoteId,
-    ResultPage, Season, SeasonYear, sync::WorkKey as RemoteKey,
+    AdultContent, DiscoverFilters, DiscoverList, Error, Genre, ImageUrl, MediaCard, PageRequest,
+    RemoteId, ResultPage, Season, SeasonYear, sync::WorkKey as RemoteKey,
 };
 
 use super::{
     catalog::ReadTag,
-    convert, home,
+    convert, covers, home,
     library::{self, Item},
     model::{LocalSnapshot, RemoteSnapshot},
 };
@@ -229,6 +229,17 @@ pub fn key_of(card: &MediaCard) -> RemoteKey {
         kind: card.media.kind,
         id: card.media.id,
     }
+}
+
+/// The cover `card` shows: the largest the catalogue read sent, else the
+/// one the tracker sent with the work's entry in the user's lists.
+#[must_use]
+pub fn cover_of<S: BuildHasher>(
+    index: &HashMap<RemoteKey, Item, S>,
+    card: &MediaCard,
+) -> Option<ImageUrl> {
+    covers::best(&card.cover)
+        .or_else(|| index.get(&key_of(card)).and_then(Item::list_cover).cloned())
 }
 
 /// Where `card` opens, and whether it is in the user's library: a work

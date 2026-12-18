@@ -509,6 +509,8 @@ mod tests {
             custom_lists: lists.iter().map(|s| (*s).to_owned()).collect(),
             hidden_from_status_lists: false,
             details: EntryDetails::default(),
+            cover: None,
+            banner: None,
         }
     }
 

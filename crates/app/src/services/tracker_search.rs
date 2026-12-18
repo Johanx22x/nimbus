@@ -203,7 +203,7 @@ mod tests {
             fake,
             shared.clone(),
             crate::services::catalog::inline_runner(),
-            Arc::new(|_| {}),
+            Arc::new(|| {}),
         ));
         let s = TrackerSearch::with_timeout(c, Duration::from_secs(5));
         let signed_in = s.tag();
@@ -231,7 +231,7 @@ mod tests {
             fake,
             crate::services::session::SharedSession::default(),
             Arc::new(move |job| q.lock().unwrap().push(job)),
-            Arc::new(|_| {}),
+            Arc::new(|| {}),
         ));
         let s = TrackerSearch::new(c);
         s.run(Box::new(|| {}));

@@ -25,7 +25,7 @@ pub mod upstream;
 pub mod worker;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
@@ -39,9 +39,7 @@ use async_channel::Receiver;
 use domain::{ids::ChapterId, progress::ChapterProgress, tracker::TrackerKey};
 use gpui::{App, Context, EventEmitter, Task};
 use storage::Store;
-use tracker::{
-    AccessToken, ImageUrl, PlannedMutation, Tracker, UserId, sync::WorkKey as RemoteKey,
-};
+use tracker::{AccessToken, PlannedMutation, Tracker, UserId};
 
 use airing::{AiringView, CatalogAiring, ScheduleScope, TimeWindow};
 use catalog::{Catalog, Runner};
@@ -74,8 +72,8 @@ pub enum Changed {
     Library,
     /// The sync state.
     Status,
-    /// A catalogue read finished: airing times or covers. Screens that
-    /// show them ask again.
+    /// A catalogue read finished: airing times. Screens that show them
+    /// ask again.
     Upstream,
 }
 
@@ -139,15 +137,9 @@ pub struct Services {
     listener: Option<Task<()>>,
     /// The tracker's catalogue, with a tracker.
     catalog: Option<Arc<Catalog>>,
-    /// Covers the catalogue reads found, for works shown without a page
-    /// of their own.
-    cover_urls: HashMap<RemoteKey, ImageUrl>,
     in_flight: InFlight,
     next_write: AtomicU64,
 }
-
-/// Cover addresses kept at most; the map starts over when full.
-const MAX_COVER_URLS: usize = 20_000;
 
 impl EventEmitter<Changed> for Services {}
 
@@ -171,7 +163,6 @@ impl Services {
             scanner: None,
             listener: None,
             catalog: None,
-            cover_urls: HashMap::new(),
             in_flight: InFlight::default(),
             next_write: AtomicU64::new(0),
         }
@@ -247,8 +238,8 @@ impl Services {
         let shared = SharedSession::default();
         if let Some(tracker) = &config.tracker {
             let events = events.clone();
-            let notify: catalog::Notify = Arc::new(move |update| {
-                let _ = events.send_blocking(Event::Upstream(update.covers));
+            let notify: catalog::Notify = Arc::new(move || {
+                let _ = events.send_blocking(Event::Upstream);
             });
             this.catalog = Some(Arc::new(Catalog::new(
                 Arc::clone(tracker),
@@ -294,19 +285,13 @@ impl Services {
                 self.scanning = on;
                 Changed::Status
             }
-            Event::Upstream(covers) => {
-                if self.cover_urls.len() + covers.len() > MAX_COVER_URLS {
-                    self.cover_urls.clear();
-                }
-                self.cover_urls.extend(covers);
-                Changed::Upstream
-            }
+            Event::Upstream => Changed::Upstream,
             Event::Skipped(n) => {
                 self.skipped = n;
                 Changed::Status
             }
             Event::Ended(ended) => {
-                self.session_ended(ended, cx);
+                Self::session_ended(ended, cx);
                 Changed::Upstream
             }
         };
@@ -314,17 +299,14 @@ impl Services {
         cx.notify();
     }
 
-    /// A session ended; its lists are already gone ([`Event::Remote`]).
-    /// When the account is gone for good, so are the covers its reads
-    /// found. Covers are public images, so the disk cache keeps them,
-    /// unless adult works may have been shown: then it is emptied, so no
-    /// trace of them outlives the session.
-    fn session_ended(&mut self, ended: sync::Ended, cx: &mut Context<Self>) {
-        if !ended.account_gone {
-            return;
-        }
-        self.cover_urls.clear();
-        if ended.adult
+    /// A session ended; its lists, and the covers they pointed to, are
+    /// already gone ([`Event::Remote`]). Covers are public images, so the
+    /// disk cache keeps them when the account goes, unless adult works
+    /// may have been shown: then it is emptied, so no trace of them
+    /// outlives the session.
+    fn session_ended(ended: sync::Ended, cx: &mut Context<Self>) {
+        if ended.account_gone
+            && ended.adult
             && let Some(fetch) = covers::Covers::get(cx)
         {
             cx.background_executor()
@@ -390,12 +372,6 @@ impl Services {
         self.catalog
             .as_ref()
             .map_or_else(AiringView::unavailable, |c| c.airing_view(scope, window))
-    }
-
-    /// The cover a catalogue read found for `work`, if any.
-    #[must_use]
-    pub fn cover_url(&self, work: RemoteKey) -> Option<&ImageUrl> {
-        self.cover_urls.get(&work)
     }
 
     /// How many entries the last scan skipped: files that are not
@@ -844,7 +820,7 @@ mod tests {
     struct Clears(std::sync::atomic::AtomicUsize);
 
     impl covers::CoverFetch for Clears {
-        fn fetch(&self, _: &ImageUrl) -> Result<Vec<u8>, String> {
+        fn fetch(&self, _: &tracker::ImageUrl) -> Result<Vec<u8>, String> {
             Err("no downloads in tests".into())
         }
 

@@ -208,6 +208,8 @@ pub fn entry(kind: MediaKind, id: u64, title: &str, status: ListStatus, count: u
         custom_lists: Vec::new(),
         hidden_from_status_lists: false,
         details: EntryDetails::default(),
+        cover: None,
+        banner: None,
     }
 }
 
