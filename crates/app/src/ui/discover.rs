@@ -403,8 +403,6 @@ struct Overlay {
     view: WeakEntity<DiscoverView>,
     cb: ContentBox,
     header: Pixels,
-    rows: usize,
-    row_h: Pixels,
 }
 
 impl UniformListDecoration for Overlay {
@@ -418,13 +416,10 @@ impl UniformListDecoration for Overlay {
         _window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let (cb, header, rows, row_h) = (self.cb, self.header, self.rows, self.row_h);
+        let (cb, header) = (self.cb, self.header);
         self.view
             .update(cx, |this, cx| {
                 let head = this.header(cb, cx);
-                let foot = this.footer(cx);
-                #[allow(clippy::cast_precision_loss)] // At most a few hundred rows.
-                let end = row_h * rows as f32;
                 div()
                     .size_full()
                     .relative()
@@ -437,15 +432,6 @@ impl UniformListDecoration for Overlay {
                             .h(header)
                             .child(head),
                     )
-                    .children(foot.map(|f| {
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .top(end)
-                            .h(FOOTER_H)
-                            .child(page_row(cb, f))
-                    }))
                     .into_any_element()
             })
             .unwrap_or_else(|_| div().into_any_element())
@@ -1710,12 +1696,13 @@ impl DiscoverView {
             view: cx.entity().downgrade(),
             cb,
             header: header_h,
-            rows: card_rows,
-            row_h,
         };
+        // The footer is one more row, not bottom padding: the list draws
+        // only the rows that start above its bottom padding, so a padded
+        // list would leave its last rows out while they scroll in.
         let list = uniform_list(
             "discover-grid",
-            card_rows,
+            card_rows + 1,
             cx.processor(move |this, range: Range<usize>, window, cx| {
                 // The last row coming into view reads the next page, once
                 // this frame is drawn.
@@ -1727,6 +1714,11 @@ impl DiscoverView {
                 }
                 range
                     .map(|row| {
+                        if row == card_rows {
+                            let footer =
+                                this.footer(cx).unwrap_or_else(|| div().into_any_element());
+                            return page_row(cb, footer).h(row_h).into_any_element();
+                        }
                         let items: Vec<_> = row_places(row, cols, len)
                             .map(|place| {
                                 let ix = shown[place];
@@ -1746,7 +1738,6 @@ impl DiscoverView {
         .with_decoration(overlay)
         .track_scroll(&self.grid)
         .pt(header_h)
-        .pb(FOOTER_H)
         .size_full();
         div()
             .size_full()
@@ -3088,5 +3079,40 @@ mod tests {
                 .is_none_or(|h| h.bottom() <= px(0.5)),
             "scrolled away"
         );
+    }
+
+    /// Scrolls the grid of `view` down by `by`.
+    fn scroll_by(view: &Entity<DiscoverView>, by: Pixels, cx: &mut VisualTestContext) {
+        view.update(cx, |v, _| {
+            v.grid
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(gpui::point(px(0.0), -by));
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_row_scrolling_in_at_the_bottom_is_drawn(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=40);
+        let (view, side, cx) = beside_sidebar(&f, 1280.0, 700.0, cx);
+        let theme = cx.update(|_, cx| Theme::get(cx).clone());
+        let cb = ContentBox::new(px(1280.0) - side, px(1280.0), &theme);
+        let cols = Grid::covers(cb.width, CARD_MIN, &theme).cols;
+        let card = |i: usize| -> &'static str { format!("discover-card-{i}").leak() };
+        let first = cx.debug_bounds(card(0)).unwrap();
+        let row_h = cx.debug_bounds(card(cols)).unwrap().top() - first.top();
+        // The third row starts 40 px above the bottom of the window: in
+        // what bottom padding would have taken.
+        let by = first.top() + row_h * 2.0 - px(700.0) + px(40.0);
+        assert!(by > px(0.0));
+        scroll_by(&view, by, cx);
+        let third = cx
+            .debug_bounds(card(2 * cols))
+            .expect("the row coming in is drawn");
+        assert!((third.top() - px(660.0)).abs() < px(1.0), "{third:?}");
     }
 }
