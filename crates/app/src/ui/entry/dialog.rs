@@ -16,6 +16,7 @@
 
 use std::rc::Rc;
 
+use domain::entry::{EntryChange, EntryValues, MAX_COUNT, MAX_NOTES, MAX_REPEAT, WorkFacts};
 use fluent_bundle::FluentArgs;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
@@ -23,13 +24,14 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
     relative,
 };
-use tracker::{ListEntry, ListStatus};
+use tracker::ListStatus;
 
 use super::{
     controls::{self, CONTROL_H},
-    model::{Draft, STATUSES, ScoreFormat, Totals, date_text, parse_date, today},
+    model::{self, STATUSES, ScoreFormat, date_text, parse_date, shown_status, today},
     score::{ScoreEditor, ScoreSet},
 };
+use crate::services::convert::to_domain_status;
 use crate::{
     i18n::Translate as _,
     images::ImageCache,
@@ -63,9 +65,6 @@ pub const LIST_ROW: f32 = 36.0;
 /// half, so the cut row says there is more.
 pub const LIST_ROWS_SHOWN: f32 = 8.5;
 
-/// The most characters of the notes, as the tracker takes them.
-pub const NOTES_MAX: usize = 2000;
-
 /// What the dialog edits.
 #[derive(Clone)]
 pub struct EditRequest {
@@ -75,12 +74,13 @@ pub struct EditRequest {
     pub tab: MediaKind,
     /// The work's cover, for the thumbnail.
     pub cover: Option<tracker::ImageUrl>,
-    /// The entry as the lists hold it.
-    pub entry: ListEntry,
+    /// The entry as the lists hold it, queued edits included.
+    pub values: EntryValues,
     /// How long the work is.
-    pub totals: Totals,
-    /// The account's score format.
-    pub format: ScoreFormat,
+    pub facts: WorkFacts,
+    /// The account's score format; `None` until it is known, and the
+    /// score cannot be changed then.
+    pub format: Option<ScoreFormat>,
     /// The account's custom lists of the kind, in its order.
     pub available: Vec<String>,
 }
@@ -90,10 +90,10 @@ pub struct EditRequest {
 pub enum EntryDialogEvent {
     /// Close it, nothing to send.
     Close,
-    /// Send the entry as edited.
-    Save(Box<ListEntry>),
-    /// Delete the entry; the box holds it as it was, for Undo.
-    Delete(Box<ListEntry>),
+    /// Send these changes, one per field, in order.
+    Save(Vec<EntryChange>),
+    /// Delete the entry.
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +114,7 @@ enum Number {
 pub struct EntryDialog {
     request: EditRequest,
     images: Entity<ImageCache>,
-    draft: Draft,
+    draft: EntryValues,
     step: Step,
     status: Entity<Select>,
     score: Entity<ScoreEditor>,
@@ -146,7 +146,7 @@ impl EntryDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let draft = Draft::of(&request.entry);
+        let draft = request.values.clone();
         let dots = {
             let theme = Theme::get(cx);
             STATUSES
@@ -158,7 +158,9 @@ impl EntryDialog {
             .iter()
             .map(|s| status_label(*s, request.tab, cx))
             .collect();
-        let selected = STATUSES.iter().position(|s| *s == draft.status);
+        let selected = draft
+            .status
+            .and_then(|d| STATUSES.iter().position(|s| *s == shown_status(d)));
         let status = cx.new(|cx| {
             Select::new(
                 "entry-dialog-status",
@@ -176,8 +178,16 @@ impl EntryDialog {
             }
         })
         .detach();
-        let score =
-            cx.new(|cx| ScoreEditor::new("entry-dialog-score", request.format, draft.score, cx));
+        let shown_format = request
+            .format
+            .or(draft.score.map(domain::entry::FormatScore::format))
+            .unwrap_or(ScoreFormat::Point100);
+        let can_score = request.format.is_some();
+        let score = cx.new(|cx| {
+            let mut e = ScoreEditor::new("entry-dialog-score", shown_format, draft.score, cx);
+            e.set_enabled(can_score, cx);
+            e
+        });
         cx.subscribe(&score, |this, _, ScoreSet(p), cx| {
             this.draft.score = *p;
             cx.notify();
@@ -233,7 +243,7 @@ impl EntryDialog {
         let start = date(DateFieldKind::Start, cx);
         let finish = date(DateFieldKind::Finish, cx);
         let notes = (!draft.notes.contains('\n')).then(|| {
-            let field = cx.new(|cx| TextField::new(cx.t("entry-notes-placeholder"), NOTES_MAX, cx));
+            let field = cx.new(|cx| TextField::new(cx.t("entry-notes-placeholder"), MAX_NOTES, cx));
             cx.subscribe(&field, |this, field, event, cx| {
                 if !this.syncing && *event == FieldEvent::Changed {
                     field.read(cx).text().clone_into(&mut this.draft.notes);
@@ -272,7 +282,7 @@ impl EntryDialog {
 
     /// The draft as edited so far.
     #[must_use]
-    pub fn draft(&self) -> &Draft {
+    pub fn draft(&self) -> &EntryValues {
         &self.draft
     }
 
@@ -328,10 +338,19 @@ impl EntryDialog {
         self.syncing = false;
     }
 
-    /// Sets the status, with the dates and progress it implies.
+    /// Lays `change` on the draft with its side effects.
+    fn edit(&mut self, change: &EntryChange) {
+        if let Some(today) = today() {
+            model::edit(&mut self.draft, change, self.request.facts, today);
+        } else {
+            self.draft.apply(change);
+        }
+    }
+
+    /// Sets the status, with the dates it implies.
     pub fn set_status(&mut self, status: ListStatus, cx: &mut Context<Self>) {
         let before = (self.draft.started, self.draft.completed);
-        self.draft.set_status(status, self.request.totals, today());
+        self.edit(&EntryChange::Status(to_domain_status(status)));
         let dates = before != (self.draft.started, self.draft.completed);
         self.sync_fields(dates, cx);
         self.sync_status(cx);
@@ -339,18 +358,28 @@ impl EntryDialog {
     }
 
     fn sync_status(&self, cx: &mut Context<Self>) {
-        let ix = STATUSES.iter().position(|s| *s == self.draft.status);
+        let ix = self
+            .draft
+            .status
+            .and_then(|d| STATUSES.iter().position(|s| *s == shown_status(d)));
         self.status.update(cx, |s, cx| s.set_selected(ix, cx));
     }
 
     /// Sets a number as typed (`rewrite` false) or stepped.
     fn set_number(&mut self, which: Number, n: u32, rewrite: bool, cx: &mut Context<Self>) {
-        let totals = self.request.totals;
+        let facts = self.request.facts;
         let before = (self.draft.status, self.draft.started, self.draft.completed);
+        let held = |n: u32, total: Option<u32>, max: u32| total.map_or(n, |t| n.min(t)).min(max);
         match which {
-            Number::Progress => self.draft.set_progress(n, totals, today()),
-            Number::Volumes => self.draft.set_volumes(n, totals),
-            Number::Repeat => self.draft.repeat = n,
+            Number::Progress => {
+                let n = held(n, facts.total.filter(|t| *t > 0), MAX_COUNT);
+                self.edit(&EntryChange::Progress(n));
+            }
+            Number::Volumes => {
+                let n = held(n, facts.volumes.filter(|t| *t > 0), MAX_COUNT);
+                self.edit(&EntryChange::Volumes(n));
+            }
+            Number::Repeat => self.edit(&EntryChange::Repeat(n.min(MAX_REPEAT))),
         }
         let after = (self.draft.status, self.draft.started, self.draft.completed);
         if after != before {
@@ -380,9 +409,16 @@ impl EntryDialog {
 
     /// Fills a date with today.
     pub fn today(&mut self, which: DateFieldKind, cx: &mut Context<Self>) {
+        let Some(today) = today() else {
+            return;
+        };
         match which {
-            DateFieldKind::Start => self.draft.started = Some(today()),
-            DateFieldKind::Finish => self.draft.completed = Some(today()),
+            DateFieldKind::Start => self.draft.started = Some(today),
+            DateFieldKind::Finish => self.draft.completed = Some(today),
+        }
+        match which {
+            DateFieldKind::Start => self.start_bad = false,
+            DateFieldKind::Finish => self.finish_bad = false,
         }
         self.sync_fields(true, cx);
         cx.notify();
@@ -390,8 +426,12 @@ impl EntryDialog {
 
     /// Ticks or unticks a custom list.
     pub fn toggle_list(&mut self, list: &str, cx: &mut Context<Self>) {
-        let available = self.request.available.clone();
-        self.draft.toggle_list(list, &available);
+        if !self.request.available.iter().any(|n| n == list) {
+            return;
+        }
+        if !self.draft.lists.remove(list) {
+            self.draft.lists.insert(list.to_owned());
+        }
         cx.notify();
     }
 
@@ -413,11 +453,11 @@ impl EntryDialog {
         if self.start_bad || self.finish_bad {
             return;
         }
-        let edited = self.draft.apply_to(&self.request.entry);
-        if edited == self.request.entry {
+        let changes = model::changes(&self.request.values, &self.draft);
+        if changes.is_empty() {
             cx.emit(EntryDialogEvent::Close);
         } else {
-            cx.emit(EntryDialogEvent::Save(Box::new(edited)));
+            cx.emit(EntryDialogEvent::Save(changes));
         }
     }
 
@@ -440,11 +480,9 @@ impl EntryDialog {
         cx.notify();
     }
 
-    /// Deletes the entry, as it was before any edit here.
+    /// Deletes the entry.
     pub fn delete(&mut self, cx: &mut Context<Self>) {
-        cx.emit(EntryDialogEvent::Delete(Box::new(
-            self.request.entry.clone(),
-        )));
+        cx.emit(EntryDialogEvent::Delete);
     }
 
     fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,13 +523,13 @@ impl EntryDialog {
             Number::Progress => (
                 "entry-dialog-progress",
                 self.draft.progress,
-                self.request.totals.count,
+                self.request.facts.total,
                 &self.progress,
             ),
             Number::Volumes => (
                 "entry-dialog-volumes",
                 self.draft.volumes,
-                self.request.totals.volumes,
+                self.request.facts.volumes,
                 &self.volumes,
             ),
             Number::Repeat => ("entry-dialog-repeat", self.draft.repeat, None, &self.repeat),
@@ -599,7 +637,7 @@ impl EntryDialog {
         let labels = list_labels(available, cx);
         let on = available
             .iter()
-            .filter(|n| self.draft.lists.contains(n))
+            .filter(|n| self.draft.lists.contains(*n))
             .count();
         let mut args = FluentArgs::new();
         args.set("on", on);
@@ -700,7 +738,8 @@ impl EntryDialog {
     }
 
     fn visibility(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Div {
-        let status = status_label(self.draft.status, self.request.tab, cx);
+        let shown = self.draft.status.map_or(ListStatus::Planning, shown_status);
+        let status = status_label(shown, self.request.tab, cx);
         let mut args = FluentArgs::new();
         args.set("status", status.to_string());
         div()
@@ -780,7 +819,7 @@ impl EntryDialog {
         let two = inner >= px(TWO_COLUMNS_FROM);
         let gap_x = px(16.0);
         let cell_w = if two { (inner - gap_x) / 2.0 } else { inner };
-        let manga = self.request.tab == MediaKind::Manga;
+        let manga = self.request.facts.manga || self.request.tab == MediaKind::Manga;
         let grid = || div().flex().flex_wrap().gap_x(gap_x).gap_y(px(12.0));
         let section = |title: SharedString, body: gpui::Div, cx: &App| {
             div()
@@ -968,10 +1007,10 @@ impl EntryDialog {
     fn confirm(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let e = &self.request.entry;
-        let progress = match self.request.totals.count {
-            Some(t) => format!("{} / {t}", e.progress.count),
-            None => e.progress.count.to_string(),
+        let done = self.request.values.progress;
+        let progress = match self.request.facts.total {
+            Some(t) => format!("{done} / {t}"),
+            None => done.to_string(),
         };
         let mut args = FluentArgs::new();
         args.set("title", self.request.title.clone());
@@ -1124,8 +1163,8 @@ impl Render for EntryDialog {
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
+    use domain::{entry::FormatScore, tracker::ListStatus as Dom};
     use gpui::{Bounds, Modifiers, TestAppContext, VisualTestContext, size};
-    use tracker::MediaKind as RemoteKind;
 
     use super::*;
     use crate::ui::entry::header::tests::many_lists;
@@ -1157,24 +1196,26 @@ mod tests {
     }
 
     fn request(lists: Vec<String>, ticked: usize, tab: MediaKind) -> EditRequest {
-        let kind = match tab {
-            MediaKind::Anime => RemoteKind::Anime,
-            MediaKind::Manga => RemoteKind::Manga,
+        let manga = tab == MediaKind::Manga;
+        let values = EntryValues {
+            status: Some(Dom::Current),
+            progress: 7,
+            score: FormatScore::new(ScoreFormat::Point10Decimal, 85),
+            lists: lists.iter().take(ticked).cloned().collect(),
+            notes: "Skip the recap episode 13.".into(),
+            ..EntryValues::default()
         };
-        let mut e = tracker::fake::entry(kind, 1, "Lantern Road", ListStatus::Current, 7);
-        e.score = tracker::Score::new(85);
-        e.custom_lists = lists.iter().take(ticked).cloned().collect();
-        e.details.notes = Some("Skip the recap episode 13.".into());
         EditRequest {
             title: "Lantern Road".into(),
             tab,
             cover: None,
-            entry: e,
-            totals: Totals {
-                count: Some(24),
-                volumes: (tab == MediaKind::Manga).then_some(14),
+            values,
+            facts: WorkFacts {
+                total: Some(24),
+                volumes: manga.then_some(14),
+                manga,
             },
-            format: ScoreFormat::Point10Decimal,
+            format: Some(ScoreFormat::Point10Decimal),
             available: lists,
         }
     }
@@ -1336,7 +1377,7 @@ mod tests {
         }
         assert!(found, "no list row took Space");
         assert_eq!(
-            dialog.read_with(cx, |d, _| d.draft.lists.clone()),
+            dialog.read_with(cx, |d, _| d.draft.lists.iter().cloned().collect::<Vec<_>>()),
             ["———☆☆———"]
         );
     }
@@ -1357,17 +1398,20 @@ mod tests {
         click(cx, "entry-dialog-progress-plus");
         click(cx, "entry-save:true");
         let sent = seen.borrow().last().cloned();
-        let Some(EntryDialogEvent::Save(e)) = sent else {
+        let Some(EntryDialogEvent::Save(changes)) = sent else {
             panic!("{sent:?}");
         };
-        assert_eq!(e.custom_lists, [lists[1].clone()]);
-        assert!(e.hidden_from_status_lists);
-        assert_eq!(e.progress.count, 8);
-        // Untouched fields are as they were.
-        assert_eq!(e.score, tracker::Score::new(85));
+        // One change per field touched, nothing else.
         assert_eq!(
-            e.details.notes.as_deref(),
-            Some("Skip the recap episode 13.")
+            changes,
+            [
+                EntryChange::Progress(8),
+                EntryChange::Hidden(true),
+                EntryChange::List {
+                    name: lists[1].clone(),
+                    member: true
+                },
+            ]
         );
         let _ = dialog;
     }
@@ -1380,14 +1424,19 @@ mod tests {
     }
 
     #[gpui::test]
-    fn completed_fills_the_finish_date_and_the_last_episode(cx: &mut TestAppContext) {
+    fn completed_fills_the_finish_date(cx: &mut TestAppContext) {
         let (dialog, _, cx) = open(request(Vec::new(), 0, MediaKind::Anime), 1280.0, 900.0, cx);
         dialog.update(cx, |d, cx| d.set_status(ListStatus::Completed, cx));
         let [progress, _, _, _, finish] = dialog.read_with(cx, |d, _| d.fields().map(Clone::clone));
-        assert_eq!(progress.read_with(cx, |f, _| f.text().to_owned()), "24");
+        // The services' side effects, and only those: the progress stays.
+        assert_eq!(progress.read_with(cx, |f, _| f.text().to_owned()), "7");
         assert_eq!(
             finish.read_with(cx, |f, _| f.text().to_owned()),
-            date_text(Some(today()))
+            date_text(today())
+        );
+        assert_eq!(
+            dialog.read_with(cx, |d, _| d.draft.status),
+            Some(Dom::Completed)
         );
     }
 
@@ -1405,13 +1454,12 @@ mod tests {
         // Today mends it.
         click(cx, "entry-start-today");
         assert!(cx.debug_bounds("entry-start-invalid").is_none());
-        assert_eq!(dialog.read_with(cx, |d, _| d.draft.started), Some(today()));
+        assert_eq!(dialog.read_with(cx, |d, _| d.draft.started), today());
     }
 
     #[gpui::test]
-    fn delete_asks_first_and_sends_the_entry_as_it_was(cx: &mut TestAppContext) {
+    fn delete_asks_first(cx: &mut TestAppContext) {
         let req = request(Vec::new(), 0, MediaKind::Anime);
-        let original = req.entry.clone();
         let (dialog, seen, cx) = open(req, 880.0, 600.0, cx);
         click(cx, "entry-dialog-progress-plus");
         click(cx, "entry-delete");
@@ -1424,16 +1472,13 @@ mod tests {
         assert!(seen.borrow().is_empty());
         click(cx, "entry-delete");
         click(cx, "entry-delete-yes");
-        assert_eq!(
-            *seen.borrow(),
-            [EntryDialogEvent::Delete(Box::new(original))]
-        );
+        assert_eq!(*seen.borrow(), [EntryDialogEvent::Delete]);
     }
 
     #[gpui::test]
     fn notes_with_line_breaks_are_shown_not_edited(cx: &mut TestAppContext) {
         let mut req = request(Vec::new(), 0, MediaKind::Anime);
-        req.entry.details.notes = Some("One\nTwo".into());
+        req.values.notes = "One\nTwo".into();
         let (_, seen, cx) = open(req, 1280.0, 900.0, cx);
         assert!(cx.debug_bounds("entry-notes-locked").is_some());
         assert!(cx.debug_bounds("entry-notes").is_none());
@@ -1449,5 +1494,29 @@ mod tests {
             cx.simulate_keystrokes("tab");
             assert!(cx.update(|w, cx| trap.contains_focused(w, cx)));
         }
+    }
+
+    #[gpui::test]
+    fn the_score_waits_for_the_accounts_format(cx: &mut TestAppContext) {
+        let mut req = request(Vec::new(), 0, MediaKind::Anime);
+        req.format = None;
+        let (dialog, _, cx) = open(req, 1280.0, 900.0, cx);
+        let score = dialog.read_with(cx, |d, _| d.score.clone());
+        score.update(cx, |e, cx| e.set(None, cx));
+        assert!(dialog.read_with(cx, |d, _| d.draft.score.is_some()));
+    }
+
+    #[gpui::test]
+    fn progress_past_the_end_is_held_there(cx: &mut TestAppContext) {
+        let (dialog, _, cx) = open(request(Vec::new(), 0, MediaKind::Anime), 1280.0, 900.0, cx);
+        let progress = dialog.read_with(cx, |d, _| d.fields()[0].clone());
+        cx.update(|w, cx| w.focus(&gpui::Focusable::focus_handle(progress.read(cx), cx), cx));
+        progress.update(cx, TextField::clear);
+        cx.simulate_input("99");
+        assert_eq!(dialog.read_with(cx, |d, _| d.draft.progress), 24);
+        assert_eq!(
+            dialog.read_with(cx, |d, _| d.draft.status),
+            Some(Dom::Completed)
+        );
     }
 }

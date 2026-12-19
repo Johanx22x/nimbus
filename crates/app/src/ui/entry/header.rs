@@ -15,19 +15,20 @@
 
 use std::rc::Rc;
 
+use domain::entry::{EntryChange, EntryValues, WorkFacts};
 use fluent_bundle::FluentArgs;
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use tracker::{ListEntry, ListStatus};
 
 use super::{
     controls::{self, CONTROL_H, DISABLED},
-    model::{ChipRow, STATUSES, ScoreFormat, Totals},
+    model::{ChipRow, STATUSES, ScoreFormat, shown_status},
     score::{ScoreMenu, ScoreSet},
 };
+use crate::services::convert::to_domain_status;
 use crate::{
     i18n::Translate as _,
     nav::MediaKind,
@@ -44,12 +45,8 @@ use crate::{
 /// What a header control asks the page to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryAction {
-    /// Move the entry to this status.
-    Status(ListStatus),
-    /// Set the progress (episodes or chapters) to this.
-    Progress(u32),
-    /// Set the score: 1–100 points, or none.
-    Score(Option<u8>),
+    /// Change one field of the entry.
+    Change(EntryChange),
     /// Mark the work a favourite, or not.
     Favourite(bool),
     /// Open the "Edit entry" dialog.
@@ -63,6 +60,12 @@ pub enum Blocked {
     SignedOut,
     /// An account the tracker has not confirmed yet.
     Unconfirmed,
+    /// The tracker cannot change entries from here.
+    Unavailable,
+    /// The account does not show adult works, and this may be one.
+    Hidden,
+    /// The entry is being removed: undo first.
+    Deleting,
 }
 
 impl Blocked {
@@ -72,7 +75,25 @@ impl Blocked {
         match self {
             Self::SignedOut => "entry-blocked-signed-out",
             Self::Unconfirmed => "entry-blocked-unconfirmed",
+            Self::Unavailable => "entry-blocked-unavailable",
+            Self::Hidden => "entry-blocked-hidden",
+            Self::Deleting => "entry-blocked-deleting",
         }
+    }
+
+    /// The services' reason, when it is one the header shows; `None` for
+    /// a work not in the lists, which shows "Add to Planning" instead.
+    #[must_use]
+    pub const fn of(blocked: crate::services::entry::EditBlocked) -> Option<Self> {
+        use crate::services::entry::EditBlocked as B;
+        Some(match blocked {
+            B::Unavailable => Self::Unavailable,
+            B::SignedOut => Self::SignedOut,
+            B::Unconfirmed => Self::Unconfirmed,
+            B::Hidden => Self::Hidden,
+            B::Deleting => Self::Deleting,
+            B::NotListed => return None,
+        })
     }
 }
 
@@ -81,16 +102,19 @@ impl Blocked {
 pub struct HeaderData {
     /// Anime or manga, for the labels.
     pub tab: MediaKind,
-    /// The entry as the lists hold it now, edits included; `None` when
-    /// the work is not in the lists.
-    pub entry: Option<ListEntry>,
+    /// The entry as the lists hold it now, queued edits included; `None`
+    /// when the work is not in the lists.
+    pub entry: Option<EntryValues>,
     /// How long the work is.
-    pub totals: Totals,
-    /// The account's score format.
-    pub format: ScoreFormat,
+    pub facts: WorkFacts,
+    /// The account's score format; `None` until it is known, and the
+    /// score cannot be changed then.
+    pub format: Option<ScoreFormat>,
     /// Whether the work is a favourite; `None` when favourites cannot be
     /// shown (no tracker, or one without them).
     pub favourite: Option<bool>,
+    /// Whether the favourite can be changed now.
+    pub can_favourite: bool,
     /// The account's custom lists of the kind, in its order.
     pub available: Vec<String>,
     /// Why nothing can be changed now, if so.
@@ -137,19 +161,20 @@ impl EntryHeader {
             let Some(status) = STATUSES.get(*ix).copied() else {
                 return;
             };
+            let status = to_domain_status(status);
             let same = this
                 .data
                 .as_ref()
                 .and_then(|d| d.entry.as_ref())
-                .is_some_and(|e| e.status == status);
+                .is_some_and(|e| e.status == Some(status));
             if !same {
-                cx.emit(EntryAction::Status(status));
+                this.emit(EntryAction::Change(EntryChange::Status(status)), cx);
             }
         })
         .detach();
-        let score = cx.new(|cx| ScoreMenu::new(ScoreFormat::default(), None, cx));
-        cx.subscribe(&score, |_, _, ScoreSet(points), cx| {
-            cx.emit(EntryAction::Score(*points));
+        let score = cx.new(|cx| ScoreMenu::new(ScoreFormat::Point100, None, cx));
+        cx.subscribe(&score, |this, _, ScoreSet(score), cx| {
+            this.emit(EntryAction::Change(EntryChange::Score(*score)), cx);
         })
         .detach();
         Self {
@@ -186,7 +211,8 @@ impl EntryHeader {
         let status = data
             .entry
             .as_ref()
-            .and_then(|e| STATUSES.iter().position(|s| *s == e.status));
+            .and_then(|e| e.status)
+            .and_then(|s| STATUSES.iter().position(|x| *x == shown_status(s)));
         let options = tab_changed.then(|| status_options(data.tab, cx));
         self.status.update(cx, |s, cx| {
             if let Some(options) = options {
@@ -194,15 +220,14 @@ impl EntryHeader {
             }
             s.set_selected(status, cx);
         });
-        let points = data
-            .entry
-            .as_ref()
-            .and_then(|e| e.score)
-            .map(tracker::Score::points);
-        let enabled = data.blocked.is_none();
-        let format = data.format;
+        let score = data.entry.as_ref().and_then(|e| e.score);
+        let enabled = data.blocked.is_none() && data.format.is_some();
+        let format = data
+            .format
+            .or(score.map(domain::entry::FormatScore::format))
+            .unwrap_or(ScoreFormat::Point100);
         self.score.update(cx, |s, cx| {
-            s.show(format, points, cx);
+            s.show(format, score, cx);
             s.set_enabled(enabled, cx);
         });
         self.data = Some(data);
@@ -223,24 +248,29 @@ impl EntryHeader {
         let Some(e) = &d.entry else {
             return;
         };
-        let now = e.progress.count;
+        let now = e.progress;
         let next = now.saturating_add_signed(by);
-        let next = d.totals.count.map_or(next, |t| next.min(t.max(now)));
+        let next = d.facts.total.map_or(next, |t| next.min(t.max(now)));
         if next != now {
-            self.emit(EntryAction::Progress(next), cx);
+            self.emit(EntryAction::Change(EntryChange::Progress(next)), cx);
         }
     }
 
     /// Toggles the favourite.
     pub fn toggle_favourite(&mut self, cx: &mut Context<Self>) {
-        if let Some(on) = self.data.as_ref().and_then(|d| d.favourite) {
-            self.emit(EntryAction::Favourite(!on), cx);
+        let Some(d) = &self.data else {
+            return;
+        };
+        if let Some(on) = d.favourite
+            && d.can_favourite
+        {
+            cx.emit(EntryAction::Favourite(!on));
         }
     }
 
     fn heart(data: &HeaderData, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let on = data.favourite?;
-        let enabled = data.blocked.is_none();
+        let enabled = data.can_favourite;
         Some(
             controls::heart("entry-heart", on, enabled, cx, {
                 let this = cx.entity().downgrade();
@@ -255,13 +285,16 @@ impl EntryHeader {
     fn controls_row(
         &self,
         data: &HeaderData,
-        entry: &ListEntry,
+        entry: &EntryValues,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let enabled = data.blocked.is_none();
         let anime = data.tab == MediaKind::Anime;
+        let shown = entry
+            .status
+            .map_or(tracker::ListStatus::Planning, shown_status);
         let status = if enabled {
             div()
                 .w(px(150.0))
@@ -277,16 +310,18 @@ impl EntryHeader {
                         .size(px(9.0))
                         .flex_none()
                         .rounded_full()
-                        .bg(c.status.of(entry.status)),
+                        .bg(c.status.of(shown)),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(status_label(
-                    entry.status,
-                    data.tab,
-                    cx,
-                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(status_label(shown, data.tab, cx)),
+                )
                 .into_any_element()
         };
-        let count = entry.progress.count;
+        let count = entry.progress;
         let mut args = FluentArgs::new();
         args.set("count", count);
         let value = cx.t_args(
@@ -297,7 +332,7 @@ impl EntryHeader {
             },
             &args,
         );
-        let of = data.totals.count.map(|t| {
+        let of = data.facts.total.map(|t| {
             let mut a = FluentArgs::new();
             a.set("total", t);
             SharedString::from(format!(" {}", cx.t_args("entry-out-of", &a)))
@@ -316,7 +351,7 @@ impl EntryHeader {
             value,
             of,
             can_less: count > 0,
-            can_more: data.totals.count.is_none_or(|t| count < t),
+            can_more: data.facts.total.is_none_or(|t| count < t),
             enabled,
             less: step(-1),
             more: step(1),
@@ -356,7 +391,7 @@ impl EntryHeader {
     #[allow(clippy::too_many_lines)] // The chips, "+N", the add button and the pills.
     fn lists_line(
         data: &HeaderData,
-        entry: &ListEntry,
+        entry: &EntryValues,
         width: Pixels,
         window: &Window,
         cx: &mut Context<Self>,
@@ -370,9 +405,16 @@ impl EntryHeader {
         };
         let lead_label = cx.t("work-in-lists");
         let add_label = cx.t("work-add-to-list");
-        let labels: Vec<(usize, SharedString)> = entry
-            .custom_lists
-            .iter()
+        // In the account's order, as the dialog lists them.
+        let mut names: Vec<&String> = entry.lists.iter().collect();
+        names.sort_by_key(|n| {
+            data.available
+                .iter()
+                .position(|a| a == *n)
+                .unwrap_or(usize::MAX)
+        });
+        let labels: Vec<(usize, SharedString)> = names
+            .into_iter()
             .map(|name| {
                 let ix = data.available.iter().position(|n| n == name).unwrap_or(0);
                 (ix, list_label_in(&data.available, name, cx))
@@ -388,10 +430,10 @@ impl EntryHeader {
         }
         let hidden_label = cx.t("entry-hidden-pill");
         let private_label = cx.t("entry-private-pill");
-        if entry.hidden_from_status_lists {
+        if entry.hidden {
             tail.push(pill(&hidden_label));
         }
-        if entry.details.private {
+        if entry.private {
             tail.push(pill(&private_label));
         }
         let row = ChipRow {
@@ -521,10 +563,10 @@ impl EntryHeader {
                     &theme,
                 ))
             })
-            .when(entry.hidden_from_status_lists, |d| {
+            .when(entry.hidden, |d| {
                 d.child(pill_el("entry-hidden-pill", Icon::EyeOff, hidden_label))
             })
-            .when(entry.details.private, |d| {
+            .when(entry.private, |d| {
                 d.child(pill_el("entry-private-pill", Icon::Lock, private_label))
             })
     }
@@ -577,8 +619,8 @@ impl Render for EntryHeader {
 pub(crate) mod tests {
     use std::{cell::RefCell, rc::Rc};
 
+    use domain::{entry::FormatScore, tracker::ListStatus as Dom};
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, size};
-    use tracker::MediaKind as RemoteKind;
 
     use super::*;
 
@@ -596,19 +638,24 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn data(lists: &[String], ticked: usize) -> HeaderData {
-        let mut e =
-            tracker::fake::entry(RemoteKind::Anime, 1, "Lantern Road", ListStatus::Current, 7);
-        e.score = tracker::Score::new(85);
-        e.custom_lists = lists.iter().take(ticked).cloned().collect();
+        let e = EntryValues {
+            status: Some(Dom::Current),
+            progress: 7,
+            score: FormatScore::new(ScoreFormat::Point10Decimal, 85),
+            lists: lists.iter().take(ticked).cloned().collect(),
+            ..EntryValues::default()
+        };
         HeaderData {
             tab: MediaKind::Anime,
             entry: Some(e),
-            totals: Totals {
-                count: Some(24),
+            facts: WorkFacts {
+                total: Some(24),
                 volumes: None,
+                manga: false,
             },
-            format: ScoreFormat::Point10Decimal,
+            format: Some(ScoreFormat::Point10Decimal),
             favourite: Some(false),
+            can_favourite: true,
             available: lists.to_vec(),
             blocked: None,
             width: px(600.0),
@@ -689,8 +736,8 @@ pub(crate) mod tests {
         assert_eq!(
             *seen.borrow(),
             [
-                EntryAction::Progress(8),
-                EntryAction::Progress(6),
+                EntryAction::Change(EntryChange::Progress(8)),
+                EntryAction::Change(EntryChange::Progress(6)),
                 EntryAction::Favourite(true),
                 EntryAction::Edit
             ]
@@ -701,7 +748,7 @@ pub(crate) mod tests {
     fn progress_stops_at_the_last_episode(cx: &mut TestAppContext) {
         let mut d = data(&[], 0);
         if let Some(e) = d.entry.as_mut() {
-            e.progress.count = 24;
+            e.progress = 24;
         }
         let (h, seen, cx) = header(d, cx);
         h.update(cx, |h, cx| h.step_progress(1, cx));
@@ -716,13 +763,17 @@ pub(crate) mod tests {
         // Watching is first: picking it again sends nothing.
         menu.update(cx, |m, cx| m.pick(0, cx));
         menu.update(cx, |m, cx| m.pick(2, cx));
-        assert_eq!(*seen.borrow(), [EntryAction::Status(ListStatus::Completed)]);
+        assert_eq!(
+            *seen.borrow(),
+            [EntryAction::Change(EntryChange::Status(Dom::Completed))]
+        );
     }
 
     #[gpui::test]
     fn signed_out_nothing_acts_and_nothing_takes_focus(cx: &mut TestAppContext) {
         let mut d = data(&many_lists(), 3);
         d.blocked = Some(Blocked::SignedOut);
+        d.can_favourite = false;
         let (h, seen, cx) = header(d, cx);
         assert!(cx.debug_bounds("entry-blocked").is_some());
         assert!(cx.debug_bounds("entry-add-to-list").is_none());
@@ -806,5 +857,34 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("entry-controls").is_none());
         click(cx, "entry-heart:true");
         assert_eq!(*seen.borrow(), [EntryAction::Favourite(false)]);
+    }
+
+    #[gpui::test]
+    fn the_score_waits_for_the_accounts_format(cx: &mut TestAppContext) {
+        let mut d = data(&[], 0);
+        d.format = None;
+        let (h, seen, cx) = header(d, cx);
+        let menu = h.read_with(cx, |h, _| h.score_menu().clone());
+        menu.update(cx, ScoreMenu::toggle);
+        assert!(!menu.read_with(cx, |m, _| m.is_open()));
+        assert!(seen.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_chips_follow_the_accounts_order(cx: &mut TestAppContext) {
+        let lists = many_lists();
+        let mut d = data(&lists, 0);
+        if let Some(e) = d.entry.as_mut() {
+            e.lists = [lists[5].clone(), lists[1].clone()].into_iter().collect();
+        }
+        let (h, _, cx) = header(d, cx);
+        let _ = h;
+        let a = cx
+            .debug_bounds("entry-list-chip-1")
+            .expect("the second list");
+        let b = cx
+            .debug_bounds("entry-list-chip-5")
+            .expect("the sixth list");
+        assert!(a.left() < b.left() || a.top() < b.top());
     }
 }

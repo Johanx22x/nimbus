@@ -19,7 +19,7 @@ use gpui::{
     relative,
 };
 
-use super::model::{Face, ScoreButton, ScoreFormat, ScoreLabel};
+use super::model::{self, FormatScore, ScoreButton, ScoreFormat, ScoreLabel, Smiley, face_label};
 use crate::{
     i18n::Translate as _,
     theme::{Theme, with_alpha},
@@ -39,7 +39,7 @@ pub const DISABLED: f32 = 0.5;
 pub type OnClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// What a score control calls with the score picked.
-pub type OnScore = Rc<dyn Fn(Option<u8>, &mut Window, &mut App)>;
+pub type OnScore = Rc<dyn Fn(Option<FormatScore>, &mut Window, &mut App)>;
 
 /// Makes `el` a control: a tab stop that clicks with `on_click`, when
 /// `enabled`; else dimmed and inert.
@@ -400,28 +400,28 @@ fn score_label(label: &ScoreLabel, on: bool, cx: &App) -> gpui::AnyElement {
             .gap(px(6.0))
             .child(icon(
                 match face {
-                    Face::Disliked => Icon::Frown,
-                    Face::Neutral => Icon::Meh,
-                    Face::Liked => Icon::Smile,
+                    Smiley::Disliked => Icon::Frown,
+                    Smiley::Neutral => Icon::Meh,
+                    Smiley::Liked => Icon::Smile,
                 },
                 18.0,
                 ink,
             ))
-            .child(cx.t(face.label()))
+            .child(cx.t(face_label(*face)))
             .into_any_element(),
     }
 }
 
 /// The accessible name of a score button, for its tooltip and tests.
-fn score_name(format: ScoreFormat, b: &ScoreButton, cx: &App) -> SharedString {
+fn score_name(b: &ScoreButton, cx: &App) -> SharedString {
     match &b.label {
         ScoreLabel::Number(n) => n.clone().into(),
         ScoreLabel::Star(_) => {
             let mut args = fluent_bundle::FluentArgs::new();
-            args.set("count", u32::from(format.stars(b.points)));
+            args.set("count", u32::from(b.score.tenths() / 10));
             cx.t_args("entry-score-stars", &args)
         }
-        ScoreLabel::Face(f) => cx.t(f.label()),
+        ScoreLabel::Face(f) => cx.t(face_label(*f)),
     }
 }
 
@@ -430,14 +430,14 @@ fn score_name(format: ScoreFormat, b: &ScoreButton, cx: &App) -> SharedString {
 pub fn score_buttons(
     id: &str,
     format: ScoreFormat,
-    points: Option<u8>,
+    score: Option<FormatScore>,
     enabled: bool,
     cx: &App,
     on_pick: &OnScore,
 ) -> Div {
     let theme = Theme::get(cx);
     let c = theme.colors;
-    let buttons = format.buttons(points);
+    let buttons = model::buttons(format, score);
     div()
         .flex()
         .flex_wrap()
@@ -445,8 +445,8 @@ pub fn score_buttons(
         .gap(px(6.0))
         .children(buttons.into_iter().enumerate().map(|(ix, b)| {
             let pick = on_pick.clone();
-            let value = b.points;
-            let name = score_name(format, &b, cx);
+            let value = b.score;
+            let name = score_name(&b, cx);
             let selector = format!("{id}-{ix}:{}", b.on);
             let min_w = match b.label {
                 ScoreLabel::Face(_) => 104.0,
@@ -478,20 +478,20 @@ pub fn score_buttons(
         }))
 }
 
-/// A track to drag a score along, 0 to 100: `points` fills it, and a
-/// press or a drag on it sets the score with `on_set`, held to the
+/// A track to drag a score along its whole scale: `score` fills it, and
+/// a press or a drag on it sets the score with `on_set`, on the
 /// format's steps.
 pub fn slider(
     id: &str,
     format: ScoreFormat,
-    points: Option<u8>,
+    score: Option<FormatScore>,
     enabled: bool,
     cx: &App,
     on_set: &OnScore,
 ) -> Stateful<Div> {
     let theme = Theme::get(cx);
     let c = theme.colors;
-    let fraction = f32::from(points.unwrap_or(0)) / 100.0;
+    let fraction = model::fraction(format, score);
     let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::default();
     let at = {
         let bounds = bounds.clone();
@@ -500,12 +500,7 @@ pub fn slider(
             if b.size.width <= px(0.0) {
                 return None;
             }
-            let f = ((x - b.left()) / b.size.width).clamp(0.0, 1.0);
-            let step = f32::from(format.step().unwrap_or(1));
-            // In range: the fraction is clamped to 0..=1.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let p = ((f * 100.0 / step).round() * step) as u8;
-            Some((p > 0).then_some(p))
+            Some(model::at_fraction(format, (x - b.left()) / b.size.width))
         }
     };
     let record = bounds.clone();

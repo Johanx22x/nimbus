@@ -2,88 +2,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What the entry controls show and do, without drawing anything: the
-//! score in each of the account's five formats, the editor's draft of an
-//! entry and the rules an edit follows on it, dates as typed, and how
-//! many "In lists" chips fit on two lines.
+//! score in each of the account's five formats, edits laid on the
+//! dialog's copy with their side effects, the changes Save sends, dates
+//! as typed, and how many "In lists" chips fit on two lines.
 //!
-//! A score is held as 0–100 points everywhere here, as the tracker crate
-//! holds it ([`tracker::Score`]); each format only changes how it is
-//! shown, stepped and picked, as the design's score formats frame.
+//! Scores are the domain's [`FormatScore`]: exactly what the user picks
+//! in the account's own format, which is what the tracker is sent.
 
-use tracker::{EntryDetails, ListEntry, ListStatus, PartialDate};
+use domain::entry::{EntryChange, EntryValues, FuzzyDate, WorkFacts, with_side_effects};
+pub use domain::entry::{FormatScore, ScoreFormat, Smiley};
+use tracker::ListStatus;
 
-/// The score format of the signed-in account.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum ScoreFormat {
-    /// 0 to 100, whole numbers.
-    Point100,
-    /// 0.0 to 10.0, in steps of 0.5: the default.
-    #[default]
-    Point10Decimal,
-    /// 1 to 10.
-    Point10,
-    /// 1 to 5 stars.
-    Point5,
-    /// Disliked, Neutral, Liked.
-    Point3,
-}
-
-/// One of the three faces of [`ScoreFormat::Point3`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Face {
-    /// The lowest.
-    Disliked,
-    /// The middle.
-    Neutral,
-    /// The highest.
-    Liked,
-}
-
-impl Face {
-    /// The three, lowest first.
-    pub const ALL: [Self; 3] = [Self::Disliked, Self::Neutral, Self::Liked];
-
-    /// The points a click on the face sets.
-    #[must_use]
-    pub const fn points(self) -> u8 {
-        match self {
-            Self::Disliked => 20,
-            Self::Neutral => 50,
-            Self::Liked => 85,
-        }
-    }
-
-    /// The face a score shows as.
-    #[must_use]
-    pub const fn of(points: u8) -> Self {
-        if points >= 70 {
-            Self::Liked
-        } else if points >= 40 {
-            Self::Neutral
-        } else {
-            Self::Disliked
-        }
-    }
-
-    /// The message id of its name.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Disliked => "entry-score-disliked",
-            Self::Neutral => "entry-score-neutral",
-            Self::Liked => "entry-score-liked",
-        }
+/// The message id of a face's name.
+#[must_use]
+pub const fn face_label(face: Smiley) -> &'static str {
+    match face {
+        Smiley::Disliked => "entry-score-disliked",
+        Smiley::Neutral => "entry-score-neutral",
+        Smiley::Liked => "entry-score-liked",
     }
 }
 
-/// A button of the score control: what it shows and the points a click
+/// The faces, lowest first.
+pub const FACES: [Smiley; 3] = [Smiley::Disliked, Smiley::Neutral, Smiley::Liked];
+
+/// A button of the score control: what it shows and the score a click
 /// on it sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScoreButton {
-    /// What it shows: a number, a star, or a face's message id.
+    /// What it shows.
     pub label: ScoreLabel,
-    /// The points it sets.
-    pub points: u8,
+    /// The score it sets.
+    pub score: FormatScore,
     /// Whether it is lit for the current score.
     pub on: bool,
 }
@@ -96,200 +46,153 @@ pub enum ScoreLabel {
     /// A star, filled or not.
     Star(bool),
     /// A face, with its name beside it.
-    Face(Face),
+    Face(Smiley),
 }
 
-/// Rounds `points / step` to the nearest whole number, halves up.
-fn round_div(points: u8, step: u8) -> u8 {
-    let (p, s) = (u16::from(points), u16::from(step));
-    u8::try_from((p * 2 + s) / (s * 2)).unwrap_or(u8::MAX)
+/// `score` in `format`, whatever format it came in.
+fn shown_in(format: ScoreFormat, score: Option<FormatScore>) -> Option<FormatScore> {
+    score.and_then(|s| s.in_format(format))
 }
 
-impl ScoreFormat {
-    /// The five, in the order the design lists them.
-    pub const ALL: [Self; 5] = [
-        Self::Point100,
-        Self::Point10Decimal,
-        Self::Point10,
-        Self::Point5,
-        Self::Point3,
-    ];
+/// Whole units of `score`: 8 of 10, 4 stars, 2 (neutral).
+fn units(score: FormatScore) -> u16 {
+    score.tenths() / 10
+}
 
-    /// The score as the header shows it: "85", "8.5", "9", "★★★★☆", or
-    /// `None` for a face (drawn with its name) and for no score.
-    #[must_use]
-    pub fn text(self, points: Option<u8>) -> Option<String> {
-        let p = points.filter(|p| *p > 0)?;
-        Some(match self {
-            Self::Point100 => p.to_string(),
-            Self::Point10Decimal => {
-                let halves = round_div(p, 5).max(1);
-                format!("{}.{}", halves / 2, if halves % 2 == 1 { 5 } else { 0 })
-            }
-            Self::Point10 => round_div(p, 10).max(1).to_string(),
-            Self::Point5 => {
-                let n = usize::from(self.stars(p));
-                format!("{}{}", "★".repeat(n), "☆".repeat(5 - n))
-            }
-            Self::Point3 => return None,
-        })
-    }
-
-    /// The stars of `points` in the 5-star format, 1 to 5.
-    #[must_use]
-    pub fn stars(self, points: u8) -> u8 {
-        round_div(points, 20).clamp(1, 5)
-    }
-
-    /// What follows the value in the header: " / 100", " / 10", or
-    /// nothing.
-    #[must_use]
-    pub const fn out_of(self) -> Option<&'static str> {
-        match self {
-            Self::Point100 => Some("/ 100"),
-            Self::Point10Decimal | Self::Point10 => Some("/ 10"),
-            Self::Point5 | Self::Point3 => None,
+/// The score as the header shows it: "85", "8.5", "9", "★★★★☆", or
+/// `None` for a face (drawn with its name) and for no score.
+#[must_use]
+pub fn score_text(format: ScoreFormat, score: Option<FormatScore>) -> Option<String> {
+    let s = shown_in(format, score)?;
+    Some(match format {
+        ScoreFormat::Point5 => {
+            let n = usize::from(units(s).min(5));
+            format!("{}{}", "★".repeat(n), "☆".repeat(5 - n))
         }
-    }
+        ScoreFormat::Point3 => return None,
+        _ => s.to_string(),
+    })
+}
 
-    /// Whether the header puts a star before the value: the number
-    /// formats do; stars and faces show themselves.
-    #[must_use]
-    pub const fn starred(self) -> bool {
-        matches!(self, Self::Point100 | Self::Point10Decimal | Self::Point10)
+/// What follows the value in the header: "/ 100", "/ 10", or nothing.
+#[must_use]
+pub const fn out_of(format: ScoreFormat) -> Option<&'static str> {
+    match format {
+        ScoreFormat::Point100 => Some("/ 100"),
+        ScoreFormat::Point10Decimal | ScoreFormat::Point10 => Some("/ 10"),
+        ScoreFormat::Point5 | ScoreFormat::Point3 => None,
     }
+}
 
-    /// The points one step of − or + moves: 1, or 0.5 on ten. `None` for
-    /// the formats picked with one click.
-    #[must_use]
-    pub const fn step(self) -> Option<u8> {
-        match self {
-            Self::Point100 => Some(1),
-            Self::Point10Decimal => Some(5),
-            Self::Point10 | Self::Point5 | Self::Point3 => None,
+/// Whether the header puts a star before the value: the number formats
+/// do; stars and faces show themselves.
+#[must_use]
+pub const fn starred(format: ScoreFormat) -> bool {
+    matches!(
+        format,
+        ScoreFormat::Point100 | ScoreFormat::Point10Decimal | ScoreFormat::Point10
+    )
+}
+
+/// Whether the control is −, the value, + and a slider; else a row of
+/// buttons picked with one click.
+#[must_use]
+pub const fn stepped(format: ScoreFormat) -> bool {
+    matches!(format, ScoreFormat::Point100 | ScoreFormat::Point10Decimal)
+}
+
+/// The buttons of a one-click format; none for the stepped ones.
+#[must_use]
+pub fn buttons(format: ScoreFormat, score: Option<FormatScore>) -> Vec<ScoreButton> {
+    let now = shown_in(format, score).map_or(0, units);
+    let make = |n: u16, label: ScoreLabel, on: bool| {
+        FormatScore::units(format, n).map(|score| ScoreButton { label, score, on })
+    };
+    match format {
+        ScoreFormat::Point100 | ScoreFormat::Point10Decimal => Vec::new(),
+        ScoreFormat::Point10 => (1..=10)
+            .filter_map(|n| make(n, ScoreLabel::Number(n.to_string()), n == now))
+            .collect(),
+        ScoreFormat::Point5 => (1..=5)
+            .filter_map(|n| make(n, ScoreLabel::Star(n <= now), n <= now))
+            .collect(),
+        ScoreFormat::Point3 => FACES
+            .iter()
+            .zip(1..)
+            .filter_map(|(f, n)| make(n, ScoreLabel::Face(*f), n == now))
+            .collect(),
+    }
+}
+
+/// `score` moved `steps` steps (negative is down): 1 or 0.5 a step on the
+/// stepped formats, one button on the others. Below the lowest is no
+/// score; above the highest stays there.
+#[must_use]
+pub fn step_score(
+    format: ScoreFormat,
+    score: Option<FormatScore>,
+    steps: i32,
+) -> Option<FormatScore> {
+    let mut s = shown_in(format, score);
+    if stepped(format) {
+        for _ in 0..steps.unsigned_abs() {
+            s = FormatScore::stepped(s, format, steps > 0);
         }
+        return s;
     }
+    let now = i32::from(s.map_or(0, units));
+    let max = i32::from(format.max_tenths() / 10);
+    let next = (now + steps).clamp(0, max);
+    u16::try_from(next)
+        .ok()
+        .and_then(|n| FormatScore::units(format, n))
+}
 
-    /// Whether the control is −, the value, + and a slider; else a row
-    /// of buttons picked with one click.
-    #[must_use]
-    pub const fn stepped(self) -> bool {
-        self.step().is_some()
+/// The score a key picks in a one-click format: 1–9 and 0 for 10 on the
+/// ten-point scale, 1–5 stars, 1–3 faces.
+#[must_use]
+pub fn key_score(format: ScoreFormat, key: &str) -> Option<FormatScore> {
+    let digit: u16 = key.parse().ok().filter(|d: &u16| *d <= 9)?;
+    match format {
+        ScoreFormat::Point10 => FormatScore::units(format, if digit == 0 { 10 } else { digit }),
+        ScoreFormat::Point5 | ScoreFormat::Point3 => FormatScore::units(format, digit),
+        _ => None,
     }
+}
 
-    /// `points` moved `steps` steps (negative is down), held to 0–100;
-    /// 0 is no score. The formats without steps move one button.
-    #[must_use]
-    pub fn stepped_by(self, points: Option<u8>, steps: i32) -> Option<u8> {
-        let p = i32::from(points.unwrap_or(0));
-        let next = if let Some(step) = self.step() {
-            let step = i32::from(step);
-            // Back on the grid first, so 8.3 stepped up is 8.5.
-            let on_grid = (p + step / 2) / step * step;
-            on_grid + steps * step
-        } else {
-            let buttons = self.buttons(points);
-            let lit = buttons.iter().rposition(|b| b.on);
-            let ix = match lit {
-                Some(ix) => i32::try_from(ix).unwrap_or(0) + steps,
-                None if steps > 0 => steps - 1,
-                None => -1,
-            };
-            if ix < 0 {
-                return points;
-            }
-            let last = i32::try_from(buttons.len()).unwrap_or(1) - 1;
-            let ix = usize::try_from(ix.min(last)).unwrap_or(0);
-            i32::from(buttons[ix].points)
-        };
-        let next = u8::try_from(next.clamp(0, 100)).unwrap_or(0);
-        (next > 0).then_some(next)
-    }
+/// A typed score: `Some(None)` for an empty field or 0, which clears it;
+/// `None` for text that is not a score of the format.
+#[must_use]
+pub fn parse_score(format: ScoreFormat, typed: &str) -> Option<Option<FormatScore>> {
+    format.parse(typed).ok()
+}
 
-    /// The buttons of the control for `points`: −, the value and + have
-    /// their own drawing, so the stepped formats have none here.
-    #[must_use]
-    pub fn buttons(self, points: Option<u8>) -> Vec<ScoreButton> {
-        let p = points.filter(|p| *p > 0);
-        match self {
-            Self::Point100 | Self::Point10Decimal => Vec::new(),
-            Self::Point10 => (1..=10)
-                .map(|n| ScoreButton {
-                    label: ScoreLabel::Number(n.to_string()),
-                    points: n * 10,
-                    on: p.is_some_and(|p| round_div(p, 10).max(1) == n),
-                })
-                .collect(),
-            Self::Point5 => {
-                let lit = p.map_or(0, |p| self.stars(p));
-                (1..=5)
-                    .map(|n| ScoreButton {
-                        label: ScoreLabel::Star(n <= lit),
-                        points: n * 20,
-                        on: n <= lit,
-                    })
-                    .collect()
-            }
-            Self::Point3 => Face::ALL
-                .iter()
-                .map(|f| ScoreButton {
-                    label: ScoreLabel::Face(*f),
-                    points: f.points(),
-                    on: p.is_some_and(|p| Face::of(p) == *f),
-                })
-                .collect(),
-        }
+/// The value as its field shows it for typing: "85", "8.5", or empty.
+#[must_use]
+pub fn field_text(format: ScoreFormat, score: Option<FormatScore>) -> String {
+    if stepped(format) {
+        shown_in(format, score).map_or_else(String::new, |s| s.to_string())
+    } else {
+        String::new()
     }
+}
 
-    /// The points a key picks, if it picks one: the digits of the
-    /// one-click formats (1–9 and 0 for 10 on the ten-point scale, 1–5
-    /// stars, 1–3 faces).
-    #[must_use]
-    pub fn key_points(self, key: &str) -> Option<u8> {
-        let digit: u8 = key.parse().ok().filter(|d: &u8| *d <= 9)?;
-        match self {
-            Self::Point10 => Some(if digit == 0 { 100 } else { digit * 10 }),
-            Self::Point5 if (1..=5).contains(&digit) => Some(digit * 20),
-            Self::Point3 if (1..=3).contains(&digit) => {
-                Some(Face::ALL[usize::from(digit - 1)].points())
-            }
-            _ => None,
-        }
-    }
+/// How far along its scale `score` is, 0 to 1, for the slider.
+#[must_use]
+pub fn fraction(format: ScoreFormat, score: Option<FormatScore>) -> f32 {
+    let t = shown_in(format, score).map_or(0, FormatScore::tenths);
+    f32::from(t) / f32::from(format.max_tenths())
+}
 
-    /// A typed score in this format as points: "85" on the 100-point
-    /// scale; "8.5" or "8,5" on ten, rounded to the nearest 0.5. `None`
-    /// when it is not a score of the format; `Some(None)` for an empty
-    /// field, which clears it.
-    #[must_use]
-    pub fn parse(self, typed: &str) -> Option<Option<u8>> {
-        let typed = typed.trim();
-        if typed.is_empty() {
-            return Some(None);
-        }
-        let value: f64 = typed.replace(',', ".").parse().ok()?;
-        if !value.is_finite() || value < 0.0 {
-            return None;
-        }
-        let points = match self {
-            Self::Point100 if value <= 100.0 && value.fract() == 0.0 => value,
-            Self::Point10Decimal if value <= 10.0 => (value * 2.0).round() * 5.0,
-            _ => return None,
-        };
-        // In range by the checks above.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let points = points as u8;
-        Some((points > 0).then_some(points))
-    }
-
-    /// The value as its field shows it for typing: "85", "8.5", or empty.
-    #[must_use]
-    pub fn field_text(self, points: Option<u8>) -> String {
-        match self {
-            Self::Point100 | Self::Point10Decimal => self.text(points).unwrap_or_default(),
-            _ => String::new(),
-        }
-    }
+/// The score at `fraction` of the scale, on the stepper's grid.
+#[must_use]
+pub fn at_fraction(format: ScoreFormat, fraction: f32) -> Option<FormatScore> {
+    let step = f32::from(format.step_tenths());
+    let f = fraction.clamp(0.0, 1.0);
+    // In range: the fraction is clamped to 0..=1.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let tenths = ((f * f32::from(format.max_tenths()) / step).round() * step) as u16;
+    FormatScore::new(format, tenths)
 }
 
 /// The statuses the status menu offers, in its order (the design's).
@@ -302,220 +205,116 @@ pub const STATUSES: [ListStatus; 6] = [
     ListStatus::Dropped,
 ];
 
-/// How much of a work there is, to hold progress to it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Totals {
-    /// Episodes or chapters, when known.
-    pub count: Option<u32>,
-    /// Volumes, when known (manga).
-    pub volumes: Option<u32>,
+/// The tracker's status for the domain's, for labels and colours.
+#[must_use]
+pub fn shown_status(s: domain::tracker::ListStatus) -> ListStatus {
+    crate::services::convert::to_remote_status(s)
 }
 
-/// The editor's copy of an entry: every field it edits, changed in place
-/// until Save.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Draft {
-    /// Where it sits in the list.
-    pub status: ListStatus,
-    /// Episodes or chapters.
-    pub progress: u32,
-    /// Volumes (manga).
-    pub volumes: u32,
-    /// Rewatches or rereads.
-    pub repeat: u32,
-    /// 1–100 points, or none.
-    pub score: Option<u8>,
-    /// When the user started.
-    pub started: Option<PartialDate>,
-    /// When the user finished.
-    pub completed: Option<PartialDate>,
-    /// The notes; empty is none.
-    pub notes: String,
-    /// The custom lists it is in, by name.
-    pub lists: Vec<String>,
-    /// Shown only in its custom lists.
-    pub hidden: bool,
-    /// Hidden from other users.
-    pub private: bool,
+/// Lays `change` on `values` with the side effects the services add to
+/// it, so the dialog shows what Save will leave.
+pub fn edit(values: &mut EntryValues, change: &EntryChange, facts: WorkFacts, today: FuzzyDate) {
+    for c in with_side_effects(change, values, facts, today) {
+        values.apply(&c);
+    }
 }
 
-/// A date with a year in it, else none: a date without its year says
-/// nothing to keep.
-fn known(d: Option<PartialDate>) -> Option<PartialDate> {
-    d.filter(|d| d.year.is_some())
-}
-
-impl Draft {
-    /// The draft of `entry`.
-    #[must_use]
-    pub fn of(entry: &ListEntry) -> Self {
-        Self {
-            status: entry.status,
-            progress: entry.progress.count,
-            volumes: entry.progress.volumes,
-            repeat: entry.details.repeat,
-            score: entry.score.map(tracker::Score::points),
-            started: known(entry.details.started),
-            completed: known(entry.details.completed),
-            notes: entry.details.notes.clone().unwrap_or_default(),
-            lists: entry.custom_lists.clone(),
-            hidden: entry.hidden_from_status_lists,
-            private: entry.details.private,
-        }
+/// The changes that make `before` into `after`, one per field, in the
+/// order they are best sent: the status first, as the rest may follow it.
+#[must_use]
+pub fn changes(before: &EntryValues, after: &EntryValues) -> Vec<EntryChange> {
+    let mut out = Vec::new();
+    if let Some(s) = after.status.filter(|s| before.status != Some(*s)) {
+        out.push(EntryChange::Status(s));
     }
-
-    /// `entry` with the draft's fields in it; everything the draft does
-    /// not edit stays as it was.
-    #[must_use]
-    pub fn apply_to(&self, entry: &ListEntry) -> ListEntry {
-        let mut out = entry.clone();
-        out.status = self.status;
-        out.progress.count = self.progress;
-        out.progress.volumes = self.volumes;
-        out.score = self.score.and_then(tracker::Score::new);
-        out.custom_lists.clone_from(&self.lists);
-        out.hidden_from_status_lists = self.hidden;
-        out.details = EntryDetails {
-            notes: (!self.notes.trim().is_empty()).then(|| self.notes.clone()),
-            started: self.started,
-            completed: self.completed,
-            repeat: self.repeat,
-            private: self.private,
-            ..entry.details.clone()
-        };
-        out
+    if before.progress != after.progress {
+        out.push(EntryChange::Progress(after.progress));
     }
-
-    /// Sets the status, filling the dates it implies when they are
-    /// empty: Completed the finish date, Watching or Reading the start
-    /// date. Completed also fills progress to the end when the end is
-    /// known.
-    pub fn set_status(&mut self, status: ListStatus, totals: Totals, today: PartialDate) {
-        self.status = status;
-        match status {
-            ListStatus::Completed => {
-                if self.completed.is_none() {
-                    self.completed = Some(today);
-                }
-                if let Some(total) = totals.count {
-                    self.progress = self.progress.max(total);
-                }
-                if let Some(total) = totals.volumes {
-                    self.volumes = self.volumes.max(total);
-                }
-            }
-            ListStatus::Current | ListStatus::Repeating if self.started.is_none() => {
-                self.started = Some(today);
-            }
-            _ => {}
-        }
+    if before.volumes != after.volumes {
+        out.push(EntryChange::Volumes(after.volumes));
     }
-
-    /// Sets the progress, held to the work's end: the first on a planned
-    /// work makes it Watching or Reading; the last makes it Completed.
-    pub fn set_progress(&mut self, progress: u32, totals: Totals, today: PartialDate) {
-        let progress = totals.count.map_or(progress, |t| progress.min(t));
-        let was = self.progress;
-        self.progress = progress;
-        if was == 0 && progress > 0 && self.status == ListStatus::Planning {
-            self.set_status(ListStatus::Current, totals, today);
-        }
-        let ended = totals.count.is_some_and(|t| t > 0 && progress == t);
-        if ended && progress > was && self.status != ListStatus::Completed {
-            self.set_status(ListStatus::Completed, totals, today);
-        }
+    if before.score != after.score {
+        out.push(EntryChange::Score(after.score));
     }
-
-    /// Sets the volumes, held to the work's.
-    pub fn set_volumes(&mut self, volumes: u32, totals: Totals) {
-        self.volumes = totals.volumes.map_or(volumes, |t| volumes.min(t));
+    if before.started != after.started {
+        out.push(EntryChange::Started(after.started));
     }
-
-    /// Ticks or unticks `list`, keeping the order of `available`.
-    pub fn toggle_list(&mut self, list: &str, available: &[String]) {
-        if let Some(ix) = self.lists.iter().position(|l| l == list) {
-            self.lists.remove(ix);
-            return;
-        }
-        self.lists.push(list.to_owned());
-        let place = |l: &String| available.iter().position(|a| a == l).unwrap_or(usize::MAX);
-        self.lists.sort_by_key(place);
+    if before.completed != after.completed {
+        out.push(EntryChange::Completed(after.completed));
     }
+    if before.repeat != after.repeat {
+        out.push(EntryChange::Repeat(after.repeat));
+    }
+    if before.notes != after.notes {
+        out.push(EntryChange::Notes(after.notes.clone()));
+    }
+    if before.private != after.private {
+        out.push(EntryChange::Private(after.private));
+    }
+    if before.hidden != after.hidden {
+        out.push(EntryChange::Hidden(after.hidden));
+    }
+    for name in after.lists.difference(&before.lists) {
+        out.push(EntryChange::List {
+            name: name.clone(),
+            member: true,
+        });
+    }
+    for name in before.lists.difference(&after.lists) {
+        out.push(EntryChange::List {
+            name: name.clone(),
+            member: false,
+        });
+    }
+    out
 }
 
 /// `d` as its field shows it for typing: "2026-10-04", "2026-10",
 /// "2026", or empty.
 #[must_use]
-pub fn date_text(d: Option<PartialDate>) -> String {
-    let Some(d) = d else {
-        return String::new();
-    };
-    let Some(y) = d.year else {
-        return String::new();
-    };
-    match (d.month, d.day) {
-        (Some(m), Some(day)) => format!("{y:04}-{m:02}-{day:02}"),
-        (Some(m), None) => format!("{y:04}-{m:02}"),
-        _ => format!("{y:04}"),
-    }
+pub fn date_text(d: Option<FuzzyDate>) -> String {
+    d.map_or_else(String::new, |d| d.to_string())
 }
 
 /// A typed date: "2026-10-04", "2026-10" or "2026", with `-`, `/` or
 /// `.` between the parts. `Some(None)` for an empty field, which clears
 /// the date; `None` for anything that is not a real date.
 #[must_use]
-pub fn parse_date(typed: &str) -> Option<Option<PartialDate>> {
+pub fn parse_date(typed: &str) -> Option<Option<FuzzyDate>> {
     let typed = typed.trim();
     if typed.is_empty() {
         return Some(None);
     }
     let parts: Vec<&str> = typed.split(['-', '/', '.']).collect();
-    if parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
+    if parts.len() > 3 || parts.iter().any(|p| p.is_empty()) || parts[0].len() != 4 {
         return None;
     }
     let year: u16 = parts[0]
         .parse()
         .ok()
         .filter(|y| (1900..=2999).contains(y))?;
-    if parts[0].len() != 4 {
-        return None;
-    }
     let month: Option<u8> = match parts.get(1) {
-        Some(m) => Some(m.parse().ok().filter(|m| (1..=12).contains(m))?),
+        Some(m) => Some(m.parse().ok()?),
         None => None,
     };
     let day: Option<u8> = match parts.get(2) {
-        Some(d) => {
-            let d: u8 = d.parse().ok()?;
-            let m = month?;
-            jiff::civil::Date::new(
-                i16::try_from(year).ok()?,
-                i8::try_from(m).ok()?,
-                i8::try_from(d).ok()?,
-            )
-            .ok()?;
-            Some(d)
-        }
+        Some(d) => Some(d.parse().ok()?),
         None => None,
     };
-    Some(Some(PartialDate {
-        year: Some(year),
-        month,
-        day,
-    }))
+    FuzzyDate::new(year, month, day).ok().map(Some)
 }
 
-/// Today's local date as the tracker holds dates.
+/// Today's local date.
 #[must_use]
-pub fn today() -> PartialDate {
-    let now = jiff::Timestamp::try_from(std::time::SystemTime::now())
-        .ok()
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).date());
-    now.map_or_else(PartialDate::default, |d| PartialDate {
-        year: u16::try_from(d.year()).ok(),
-        month: u8::try_from(d.month()).ok(),
-        day: u8::try_from(d.day()).ok(),
-    })
+pub fn today() -> Option<FuzzyDate> {
+    let t = jiff::Timestamp::try_from(std::time::SystemTime::now()).ok()?;
+    let d = t.to_zoned(jiff::tz::TimeZone::system()).date();
+    FuzzyDate::ymd(
+        u16::try_from(d.year()).ok()?,
+        u8::try_from(d.month()).ok()?,
+        u8::try_from(d.day()).ok()?,
+    )
+    .ok()
 }
 
 /// How the "In lists" line lays out: the lead label, the chips, then a
@@ -572,236 +371,203 @@ impl ChipRow {
 
 #[cfg(test)]
 mod tests {
+    use domain::tracker::ListStatus as Dom;
+
     use super::*;
 
-    const ALL_POINTS: std::ops::RangeInclusive<u8> = 1..=100;
+    fn s(format: ScoreFormat, tenths: u16) -> Option<FormatScore> {
+        FormatScore::new(format, tenths)
+    }
 
     #[test]
     fn one_score_shows_in_each_format_as_the_design_does() {
-        let s = Some(85);
-        assert_eq!(ScoreFormat::Point100.text(s).as_deref(), Some("85"));
-        assert_eq!(ScoreFormat::Point10Decimal.text(s).as_deref(), Some("8.5"));
-        assert_eq!(ScoreFormat::Point10.text(s).as_deref(), Some("9"));
-        assert_eq!(ScoreFormat::Point5.text(s).as_deref(), Some("★★★★☆"));
-        assert_eq!(ScoreFormat::Point3.text(s), None);
-        assert_eq!(Face::of(85), Face::Liked);
-        assert_eq!(Face::of(50), Face::Neutral);
-        assert_eq!(Face::of(20), Face::Disliked);
-        for f in ScoreFormat::ALL {
-            assert_eq!(f.text(None), None, "{f:?}");
-        }
+        use ScoreFormat::{Point3, Point5, Point10, Point10Decimal, Point100};
         assert_eq!(
-            ScoreFormat::Point10Decimal.text(Some(80)).as_deref(),
-            Some("8.0")
+            score_text(Point100, s(Point100, 850)).as_deref(),
+            Some("85")
         );
         assert_eq!(
-            ScoreFormat::Point10Decimal.text(Some(83)).as_deref(),
+            score_text(Point10Decimal, s(Point10Decimal, 85)).as_deref(),
             Some("8.5")
         );
+        assert_eq!(score_text(Point10, s(Point10, 90)).as_deref(), Some("9"));
+        assert_eq!(score_text(Point5, s(Point5, 40)).as_deref(), Some("★★★★☆"));
+        assert_eq!(score_text(Point3, s(Point3, 30)), None);
+        for f in ScoreFormat::ALL {
+            assert_eq!(score_text(f, None), None, "{f:?}");
+        }
+        // A score kept in another format shows in the account's.
         assert_eq!(
-            ScoreFormat::Point10Decimal.text(Some(82)).as_deref(),
-            Some("8.0")
+            score_text(Point10Decimal, s(Point100, 850)).as_deref(),
+            Some("8.5")
         );
-        // The lowest scores still show one of the scale.
-        assert_eq!(ScoreFormat::Point10.text(Some(1)).as_deref(), Some("1"));
-        assert_eq!(ScoreFormat::Point5.text(Some(1)).as_deref(), Some("★☆☆☆☆"));
+        assert_eq!(out_of(Point100), Some("/ 100"));
+        assert_eq!(out_of(Point10), Some("/ 10"));
+        assert_eq!(out_of(Point5), None);
+        assert!(starred(Point10Decimal) && !starred(Point5) && !starred(Point3));
     }
 
     #[test]
-    fn the_header_suffix_and_star_follow_the_format() {
-        assert_eq!(ScoreFormat::Point100.out_of(), Some("/ 100"));
-        assert_eq!(ScoreFormat::Point10.out_of(), Some("/ 10"));
-        assert_eq!(ScoreFormat::Point5.out_of(), None);
-        assert!(ScoreFormat::Point10Decimal.starred());
-        assert!(!ScoreFormat::Point5.starred() && !ScoreFormat::Point3.starred());
-    }
-
-    #[test]
-    fn exactly_one_button_or_a_run_of_stars_is_lit_for_every_score() {
-        for p in ALL_POINTS {
-            let ten = ScoreFormat::Point10.buttons(Some(p));
-            assert_eq!(ten.iter().filter(|b| b.on).count(), 1, "{p}");
-            let faces = ScoreFormat::Point3.buttons(Some(p));
-            assert_eq!(faces.iter().filter(|b| b.on).count(), 1, "{p}");
-            let stars = ScoreFormat::Point5.buttons(Some(p));
-            let lit = stars.iter().take_while(|b| b.on).count();
-            assert!(
-                lit >= 1 && stars.iter().filter(|b| b.on).count() == lit,
-                "{p}"
-            );
+    fn exactly_the_picked_button_or_a_run_of_stars_is_lit() {
+        for n in 1..=10 {
+            let b = buttons(ScoreFormat::Point10, s(ScoreFormat::Point10, n * 10));
+            assert_eq!(b.len(), 10);
+            let lit: Vec<usize> = (0..10).filter(|i| b[*i].on).collect();
+            assert_eq!(lit, [usize::from(n - 1)]);
         }
+        let stars = buttons(ScoreFormat::Point5, s(ScoreFormat::Point5, 30));
+        assert_eq!(
+            stars.iter().map(|b| b.on).collect::<Vec<_>>(),
+            [true, true, true, false, false]
+        );
+        let faces = buttons(ScoreFormat::Point3, s(ScoreFormat::Point3, 20));
+        assert_eq!(faces.iter().filter(|b| b.on).count(), 1);
+        assert!(faces[1].on);
         for f in [
             ScoreFormat::Point10,
             ScoreFormat::Point5,
             ScoreFormat::Point3,
         ] {
-            assert!(f.buttons(None).iter().all(|b| !b.on), "{f:?}");
-        }
-    }
-
-    #[test]
-    fn a_picked_button_shows_as_itself() {
-        for f in [
-            ScoreFormat::Point10,
-            ScoreFormat::Point5,
-            ScoreFormat::Point3,
-        ] {
-            for b in f.buttons(None) {
-                let shown = f.buttons(Some(b.points));
-                let lit = shown.iter().rposition(|x| x.on).unwrap();
-                assert_eq!(shown[lit].points, b.points, "{f:?}");
+            assert!(buttons(f, None).iter().all(|b| !b.on), "{f:?}");
+            for b in buttons(f, None) {
+                let shown = buttons(f, Some(b.score));
+                let last = shown.iter().rposition(|x| x.on).unwrap();
+                assert_eq!(shown[last].score, b.score, "{f:?}");
             }
         }
+        assert_eq!(buttons(ScoreFormat::Point100, None), []);
     }
 
     #[test]
-    fn steps_are_one_point_or_half_a_point_and_stop_at_the_ends() {
-        let f = ScoreFormat::Point10Decimal;
-        assert_eq!(f.stepped_by(Some(85), 1), Some(90));
-        assert_eq!(f.stepped_by(Some(85), -1), Some(80));
-        // Off the grid, back on it first.
-        assert_eq!(f.stepped_by(Some(83), 1), Some(90));
-        assert_eq!(f.stepped_by(Some(100), 1), Some(100));
-        assert_eq!(f.stepped_by(Some(5), -1), None);
-        assert_eq!(f.stepped_by(None, 1), Some(5));
-        assert_eq!(f.stepped_by(None, -1), None);
+    fn steps_are_one_or_half_a_point_and_stop_at_the_ends() {
+        let d = ScoreFormat::Point10Decimal;
+        assert_eq!(step_score(d, s(d, 85), 1), s(d, 90));
+        assert_eq!(step_score(d, s(d, 85), -1), s(d, 80));
+        assert_eq!(step_score(d, s(d, 100), 1), s(d, 100));
+        assert_eq!(step_score(d, s(d, 5), -1), None);
+        assert_eq!(step_score(d, None, 1), s(d, 5));
         let h = ScoreFormat::Point100;
-        assert_eq!(h.stepped_by(Some(85), 1), Some(86));
-        assert_eq!(h.stepped_by(Some(85), 10), Some(95));
-        assert_eq!(h.stepped_by(Some(95), 10), Some(100));
-        assert_eq!(h.stepped_by(Some(5), -10), None);
-        // The one-click formats move one button.
-        let s = ScoreFormat::Point5;
-        assert_eq!(s.stepped_by(Some(60), 1), Some(80));
-        assert_eq!(s.stepped_by(Some(100), 1), Some(100));
-        assert_eq!(s.stepped_by(None, 1), Some(20));
-        assert_eq!(ScoreFormat::Point3.stepped_by(Some(50), -1), Some(20));
-        assert_eq!(ScoreFormat::Point10.stepped_by(Some(90), 1), Some(100));
+        assert_eq!(step_score(h, s(h, 850), 1), s(h, 860));
+        assert_eq!(step_score(h, s(h, 850), 10), s(h, 950));
+        assert_eq!(step_score(h, s(h, 950), 10), s(h, 1000));
+        assert_eq!(step_score(h, s(h, 50), -10), None);
+        let st = ScoreFormat::Point5;
+        assert_eq!(step_score(st, s(st, 30), 1), s(st, 40));
+        assert_eq!(step_score(st, s(st, 50), 1), s(st, 50));
+        assert_eq!(step_score(st, None, 1), s(st, 10));
+        assert_eq!(
+            step_score(ScoreFormat::Point3, s(ScoreFormat::Point3, 10), -1),
+            None
+        );
     }
 
     #[test]
     fn the_digit_keys_pick_in_the_one_click_formats() {
-        assert_eq!(ScoreFormat::Point10.key_points("7"), Some(70));
-        assert_eq!(ScoreFormat::Point10.key_points("0"), Some(100));
-        assert_eq!(ScoreFormat::Point5.key_points("4"), Some(80));
-        assert_eq!(ScoreFormat::Point5.key_points("6"), None);
-        assert_eq!(ScoreFormat::Point3.key_points("3"), Some(85));
-        assert_eq!(ScoreFormat::Point3.key_points("4"), None);
-        assert_eq!(ScoreFormat::Point100.key_points("5"), None);
-        assert_eq!(ScoreFormat::Point10.key_points("a"), None);
-    }
-
-    #[test]
-    fn typed_scores_round_to_the_format() {
-        let d = ScoreFormat::Point10Decimal;
-        assert_eq!(d.parse("8.5"), Some(Some(85)));
-        assert_eq!(d.parse("8,5"), Some(Some(85)));
-        assert_eq!(d.parse("8.3"), Some(Some(85)));
-        assert_eq!(d.parse("8.2"), Some(Some(80)));
-        assert_eq!(d.parse("10"), Some(Some(100)));
-        assert_eq!(d.parse("10.5"), None);
-        assert_eq!(d.parse("0"), Some(None));
-        assert_eq!(d.parse(""), Some(None));
-        assert_eq!(d.parse("abc"), None);
-        assert_eq!(d.parse("-1"), None);
-        let h = ScoreFormat::Point100;
-        assert_eq!(h.parse("85"), Some(Some(85)));
-        assert_eq!(h.parse("85.5"), None);
-        assert_eq!(h.parse("101"), None);
-        assert_eq!(ScoreFormat::Point5.parse("3"), None);
-        // What the field shows reads back as the same score.
-        for p in ALL_POINTS {
-            for f in [ScoreFormat::Point100, ScoreFormat::Point10Decimal] {
-                let shown = f.field_text(Some(p));
-                let back = f.parse(&shown).unwrap();
-                assert_eq!(f.text(back), f.text(Some(p)), "{f:?} {p}");
-            }
-        }
-    }
-
-    fn entry() -> ListEntry {
-        let mut e = tracker::fake::entry(
-            tracker::MediaKind::Anime,
-            1,
-            "Lantern Road",
-            ListStatus::Current,
-            7,
+        let t = ScoreFormat::Point10;
+        assert_eq!(key_score(t, "7"), s(t, 70));
+        assert_eq!(key_score(t, "0"), s(t, 100));
+        assert_eq!(
+            key_score(ScoreFormat::Point5, "4"),
+            s(ScoreFormat::Point5, 40)
         );
-        e.score = tracker::Score::new(85);
-        e.custom_lists = vec!["Comfort shows".into()];
-        e.details.notes = Some("Skip the recap.".into());
-        e.details.started = Some(day(2026, 10, 4));
-        e
+        assert_eq!(key_score(ScoreFormat::Point5, "6"), None);
+        assert_eq!(
+            key_score(ScoreFormat::Point3, "3"),
+            s(ScoreFormat::Point3, 30)
+        );
+        assert_eq!(key_score(ScoreFormat::Point3, "0"), None);
+        assert_eq!(key_score(ScoreFormat::Point100, "5"), None);
+        assert_eq!(key_score(t, "a"), None);
     }
 
-    fn day(y: u16, m: u8, d: u8) -> PartialDate {
-        PartialDate {
-            year: Some(y),
-            month: Some(m),
-            day: Some(d),
+    #[test]
+    fn typed_scores_read_back_as_shown() {
+        let d = ScoreFormat::Point10Decimal;
+        assert_eq!(parse_score(d, "8,5"), Some(s(d, 85)));
+        assert_eq!(parse_score(d, ""), Some(None));
+        assert_eq!(parse_score(d, "abc"), None);
+        assert_eq!(parse_score(d, "11"), None);
+        for t in 1..=100 {
+            let shown = field_text(d, s(d, t));
+            assert_eq!(parse_score(d, &shown), Some(s(d, t)), "{shown}");
+        }
+        let h = ScoreFormat::Point100;
+        for t in (10..=1000).step_by(10) {
+            let shown = field_text(h, s(h, t));
+            assert_eq!(parse_score(h, &shown), Some(s(h, t)), "{shown}");
+        }
+        assert_eq!(
+            field_text(ScoreFormat::Point5, s(ScoreFormat::Point5, 40)),
+            ""
+        );
+    }
+
+    #[test]
+    fn the_slider_maps_the_whole_scale_on_the_steps() {
+        let d = ScoreFormat::Point10Decimal;
+        assert_eq!(at_fraction(d, 0.85), s(d, 85));
+        assert_eq!(at_fraction(d, 0.84), s(d, 85));
+        assert_eq!(at_fraction(d, 0.0), None);
+        assert_eq!(at_fraction(d, 2.0), s(d, 100));
+        assert!((fraction(d, s(d, 85)) - 0.85).abs() < 1e-6);
+        let h = ScoreFormat::Point100;
+        assert_eq!(at_fraction(h, 0.5), s(h, 500));
+    }
+
+    fn values() -> EntryValues {
+        EntryValues {
+            status: Some(Dom::Planning),
+            ..EntryValues::default()
         }
     }
 
-    #[test]
-    fn a_draft_round_trips_its_entry() {
-        let e = entry();
-        let d = Draft::of(&e);
-        assert_eq!(d.apply_to(&e), e);
+    fn day(y: u16, m: u8, d: u8) -> FuzzyDate {
+        FuzzyDate::ymd(y, m, d).unwrap()
     }
 
     #[test]
-    fn completed_fills_the_finish_date_and_the_end_once() {
-        let mut d = Draft::of(&entry());
-        d.completed = None;
-        let totals = Totals {
-            count: Some(24),
+    fn edits_carry_the_services_side_effects() {
+        let facts = WorkFacts {
+            total: Some(3),
             volumes: None,
+            manga: false,
         };
-        d.set_status(ListStatus::Completed, totals, day(2026, 12, 18));
-        assert_eq!(d.completed, Some(day(2026, 12, 18)));
-        assert_eq!(d.progress, 24);
-        // Set already: kept.
-        d.set_status(ListStatus::Completed, totals, day(2027, 1, 1));
-        assert_eq!(d.completed, Some(day(2026, 12, 18)));
+        let mut v = values();
+        edit(&mut v, &EntryChange::Progress(1), facts, day(2026, 12, 18));
+        assert_eq!(v.status, Some(Dom::Current));
+        assert_eq!(v.started, Some(day(2026, 12, 18)));
+        edit(&mut v, &EntryChange::Progress(3), facts, day(2026, 12, 19));
+        assert_eq!(v.status, Some(Dom::Completed));
+        assert_eq!(v.completed, Some(day(2026, 12, 19)));
     }
 
     #[test]
-    fn progress_moves_the_status_as_the_rules_say() {
-        let totals = Totals {
-            count: Some(3),
-            volumes: None,
-        };
-        let mut d = Draft::of(&entry());
-        d.status = ListStatus::Planning;
-        d.progress = 0;
-        d.started = None;
-        d.completed = None;
-        d.set_progress(1, totals, day(2026, 12, 18));
-        assert_eq!(d.status, ListStatus::Current);
-        assert_eq!(d.started, Some(day(2026, 12, 18)));
-        d.set_progress(9, totals, day(2026, 12, 19));
-        assert_eq!(d.progress, 3, "held to the end");
-        assert_eq!(d.status, ListStatus::Completed);
-        assert_eq!(d.completed, Some(day(2026, 12, 19)));
-        // Going back does not undo the status.
-        d.set_progress(2, totals, day(2026, 12, 20));
-        assert_eq!(d.status, ListStatus::Completed);
-        // No known end: no limit and no Completed.
-        let mut open = Draft::of(&entry());
-        open.status = ListStatus::Current;
-        open.set_progress(500, Totals::default(), day(2026, 12, 18));
-        assert_eq!((open.progress, open.status), (500, ListStatus::Current));
-    }
-
-    #[test]
-    fn ticked_lists_keep_the_accounts_order() {
-        let available: Vec<String> = ["A", "B", "C"].map(String::from).to_vec();
-        let mut d = Draft::of(&entry());
-        d.lists = vec!["C".into()];
-        d.toggle_list("A", &available);
-        assert_eq!(d.lists, ["A", "C"]);
-        d.toggle_list("C", &available);
-        assert_eq!(d.lists, ["A"]);
+    fn save_sends_one_change_per_field_status_first() {
+        let before = values();
+        let mut after = before.clone();
+        after.progress = 4;
+        after.status = Some(Dom::Current);
+        after.lists.insert("A".into());
+        after.notes = "x".into();
+        let out = changes(&before, &after);
+        assert_eq!(out[0], EntryChange::Status(Dom::Current));
+        assert!(out.contains(&EntryChange::Progress(4)));
+        assert!(out.contains(&EntryChange::Notes("x".into())));
+        assert!(out.contains(&EntryChange::List {
+            name: "A".into(),
+            member: true
+        }));
+        assert_eq!(out.len(), 4);
+        assert_eq!(changes(&before, &before), []);
+        let mut back = after.clone();
+        back.lists.clear();
+        assert_eq!(
+            changes(&after, &back),
+            [EntryChange::List {
+                name: "A".into(),
+                member: false
+            }]
+        );
     }
 
     #[test]
@@ -810,11 +576,7 @@ mod tests {
         assert_eq!(parse_date("2026/10/04"), Some(Some(day(2026, 10, 4))));
         assert_eq!(
             parse_date("2026-10"),
-            Some(Some(PartialDate {
-                year: Some(2026),
-                month: Some(10),
-                day: None
-            }))
+            Some(FuzzyDate::new(2026, Some(10), None).ok())
         );
         assert_eq!(parse_date(" "), Some(None));
         assert_eq!(parse_date("2026-02-30"), None);
@@ -825,8 +587,7 @@ mod tests {
         for t in ["2026-10-04", "2026-10", "2026", ""] {
             assert_eq!(date_text(parse_date(t).unwrap()), t);
         }
-        let t = today();
-        assert!(t.year.is_some() && t.month.is_some() && t.day.is_some());
+        assert!(today().is_some());
     }
 
     #[test]
@@ -838,31 +599,23 @@ mod tests {
             tail: vec![100.0],
             max_lines: 2,
         };
-        // Everything fits on one line.
         assert_eq!(row.fit(&[60.0, 60.0], |_| 40.0), 2);
-        // Thirty chips of 80: line one holds the lead and three chips
-        // (50 + 3 × 88 = 314 > 300, so two), line two three chips, the
-        // +N and the add button must share what is left.
         let many = vec![80.0; 30];
         let shown = row.fit(&many, |_| 40.0);
         assert!(shown < 30);
-        let hidden = 30 - shown;
         let items = std::iter::once(50.0)
             .chain(many[..shown].iter().copied())
             .chain([40.0, 100.0]);
-        assert!(row.lines(items) <= 2, "{shown} shown, {hidden} folded");
-        // One more would not fit.
+        assert!(row.lines(items) <= 2);
         let items = std::iter::once(50.0)
             .chain(many[..=shown].iter().copied())
             .chain([40.0, 100.0]);
-        assert!(row.lines(items) > 2);
-        // A chip wider than the line takes a line of its own, cut short.
+        assert!(row.lines(items) > 2, "one more would not fit");
         let bare = ChipRow {
             tail: Vec::new(),
             ..row.clone()
         };
         assert_eq!(bare.fit(&[900.0], |_| 40.0), 1);
-        // With the add button too it would take three lines: folded.
         assert_eq!(row.fit(&[900.0], |_| 40.0), 0);
         assert_eq!(row.fit(&[], |_| 40.0), 0);
     }
