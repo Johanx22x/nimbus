@@ -349,6 +349,11 @@ impl Render for ScoreEditor {
 /// the control in a popover under it.
 pub struct ScoreMenu {
     editor: Entity<ScoreEditor>,
+    /// The score last reported or shown: what the entry holds. The
+    /// popover's changes wait for a mouse-up, Enter or its closing, so a
+    /// drag or a held key is one edit, and a field being retyped sends
+    /// nothing until it is done.
+    committed: Option<FormatScore>,
     open: bool,
     enabled: bool,
     trigger: Bounds<Pixels>,
@@ -367,13 +372,11 @@ impl ScoreMenu {
     /// A closed box for `score` in `format`.
     pub fn new(format: ScoreFormat, score: Option<FormatScore>, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| ScoreEditor::new("entry-score-pop", format, score, cx));
-        cx.subscribe(&editor, |_, _, set: &ScoreSet, cx| {
-            cx.emit(*set);
-            cx.notify();
-        })
-        .detach();
+        cx.subscribe(&editor, |_, _, _: &ScoreSet, cx| cx.notify())
+            .detach();
         Self {
             editor,
+            committed: score,
             open: false,
             enabled: true,
             trigger: Bounds::default(),
@@ -393,15 +396,31 @@ impl ScoreMenu {
         self.open
     }
 
-    /// Shows `score` in `format`, without reporting it.
+    /// Shows `score` in `format`, without reporting it. A change being
+    /// made in the open popover is kept.
     pub fn show(
         &mut self,
         format: ScoreFormat,
         score: Option<FormatScore>,
         cx: &mut Context<Self>,
     ) {
+        let editing = self.open && self.editor.read(cx).score() != self.committed;
+        let same = self.editor.read(cx).format() == format;
+        if editing && same {
+            return;
+        }
+        self.committed = score;
         self.editor.update(cx, |e, cx| e.show(format, score, cx));
         cx.notify();
+    }
+
+    /// Reports the popover's score, when it differs from the entry's.
+    pub fn commit(&mut self, cx: &mut Context<Self>) {
+        let score = self.editor.read(cx).score();
+        if score != self.committed {
+            self.committed = score;
+            cx.emit(ScoreSet(score));
+        }
     }
 
     /// Whether it can be used; off, it closes and leaves the tab order.
@@ -416,14 +435,19 @@ impl ScoreMenu {
 
     /// Opens or closes the popover.
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
-        self.open = self.enabled && !self.open;
-        cx.notify();
+        if self.open {
+            self.close(cx);
+        } else {
+            self.open = self.enabled;
+            cx.notify();
+        }
     }
 
-    /// Closes the popover.
+    /// Closes the popover, reporting its score.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.open {
             self.open = false;
+            self.commit(cx);
             cx.notify();
         }
     }
@@ -466,7 +490,7 @@ impl ScoreMenu {
         let placed = self.trigger != Bounds::default();
         self.trigger = bounds;
         if self.open && placed {
-            self.open = false;
+            self.close(cx);
         }
         cx.notify();
     }
@@ -493,6 +517,15 @@ impl ScoreMenu {
                     this.close(cx);
                 }
             }))
+            // A click or a drag ends with the button's release, wherever.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.commit(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.commit(cx)),
+            )
             .child(
                 div()
                     .flex()
@@ -609,7 +642,7 @@ impl Render for ScoreMenu {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
 
     use super::*;
 
@@ -741,5 +774,73 @@ mod tests {
         menu.update(cx, |m, cx| m.set_enabled(false, cx));
         cx.simulate_keystrokes("enter");
         assert!(!menu.read_with(cx, |m, _| m.is_open()));
+    }
+
+    fn menu_sets(
+        menu: &Entity<ScoreMenu>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<std::cell::RefCell<Vec<Option<FormatScore>>>> {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(menu, move |_, ScoreSet(p), _| sink.borrow_mut().push(*p))
+                .detach();
+        });
+        seen
+    }
+
+    #[gpui::test]
+    fn one_drag_along_the_slider_is_one_edit(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let h = ScoreFormat::Point100;
+        let (menu, cx) = cx.add_window_view(move |_, cx| ScoreMenu::new(h, s(h, 500), cx));
+        let seen = menu_sets(&menu, cx);
+        menu.update(cx, ScoreMenu::toggle);
+        cx.run_until_parked();
+        let track = cx
+            .debug_bounds("entry-score-pop-slider")
+            .expect("the slider");
+        let y = track.center().y;
+        let x = |f: f32| track.left() + track.size.width * f;
+        cx.simulate_mouse_down(gpui::point(x(0.2), y), MouseButton::Left, Modifiers::none());
+        for f in [0.3, 0.4, 0.5, 0.6, 0.7] {
+            cx.simulate_mouse_move(
+                gpui::point(x(f), y),
+                Some(MouseButton::Left),
+                Modifiers::none(),
+            );
+        }
+        assert!(seen.borrow().is_empty(), "nothing while dragging");
+        cx.simulate_mouse_up(gpui::point(x(0.7), y), MouseButton::Left, Modifiers::none());
+        assert_eq!(*seen.borrow(), [s(h, 700)], "one edit, the last value");
+        // Closing sends nothing more.
+        menu.update(cx, ScoreMenu::close);
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn held_keys_and_retyping_wait_for_enter(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let d = ScoreFormat::Point10Decimal;
+        let (menu, cx) = cx.add_window_view(move |_, cx| ScoreMenu::new(d, s(d, 85), cx));
+        let seen = menu_sets(&menu, cx);
+        cx.update(|w, cx| w.focus(&menu.focus_handle(cx), cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up up up");
+        let field = menu.read_with(cx, |m, cx| m.editor().read(cx).field().clone());
+        // Retyping empties the field on the way: no edit for that.
+        field.update(cx, TextField::clear);
+        cx.update(|w, cx| w.focus(&field.focus_handle(cx), cx));
+        cx.simulate_input("6");
+        assert!(seen.borrow().is_empty(), "{:?}", seen.borrow());
+        // The new score shows wherever the entry is refreshed meanwhile.
+        menu.update(cx, |m, cx| m.show(d, s(d, 85), cx));
+        assert_eq!(
+            menu.read_with(cx, |m, cx| m.editor().read(cx).score()),
+            s(d, 60)
+        );
+        menu.update(cx, ScoreMenu::close);
+        assert_eq!(*seen.borrow(), [s(d, 60)]);
     }
 }
