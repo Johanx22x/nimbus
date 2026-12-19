@@ -474,3 +474,52 @@ fn the_entry_controls_fit_the_header_at_any_window(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[gpui::test]
+fn a_removal_waiting_to_go_leaves_the_header_without_the_entry(cx: &mut TestAppContext) {
+    let mut r = listed_rig(cx);
+    let key = r.key;
+    r.services
+        .update(r.cx, |s, cx| s.delete_entry(key, cx))
+        .expect("removed");
+    r.draw();
+    // The services still list it while the removal waits; the header
+    // does not offer it.
+    assert!(view_of(&r).is_some_and(|v| v.listed && v.deleting.is_some()));
+    let header = r.view.read_with(r.cx, |v, _| v.entry_header().clone());
+    assert!(
+        header.read_with(r.cx, |h, _| h.data().is_some_and(|d| d.entry.is_none())),
+        "no entry to edit"
+    );
+    assert!(!r.shown("entry-controls"));
+    assert!(!r.shown("entry-progress-plus"));
+}
+
+#[gpui::test]
+fn a_refused_edit_says_why_until_dismissed(cx: &mut TestAppContext) {
+    use crate::services::{
+        entry::{EditRefusal, Refused},
+        worker::Event,
+    };
+    let mut r = listed_rig(cx);
+    let key = r.key;
+    r.services.update(r.cx, |s, cx| {
+        s.apply(
+            Event::EditRefused(EditRefusal {
+                key,
+                fields: vec![domain::entry::EntryField::Progress],
+                why: Refused::ListGone,
+            }),
+            cx,
+        );
+    });
+    r.draw();
+    assert!(r.shown("entry-refusal:entry-refused-list-gone"));
+    r.click("entry-refusal-dismiss");
+    r.draw();
+    assert!(!r.shown("entry-refusal:entry-refused-list-gone"));
+    assert!(
+        r.services
+            .read_with(r.cx, |s, _| s.edit_refusal(key).is_none())
+    );
+}

@@ -249,6 +249,7 @@ pub fn heart(
     id: impl Into<ElementId>,
     on: bool,
     enabled: bool,
+    why_not: Option<SharedString>,
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -283,6 +284,9 @@ pub fn heart(
         .when(enabled, |d| {
             d.hover(move |s| s.border_color(with_alpha(tint, 0.6)))
                 .tooltip(crate::ui::activity::tooltip(label))
+        })
+        .when_some(why_not.filter(|_| !enabled), |d, why| {
+            d.tooltip(crate::ui::activity::tooltip(why))
         })
         .child(icon(Icon::Heart, 18.0, if on { tint } else { c.text_sub }));
     control(el, enabled, theme, on_click)

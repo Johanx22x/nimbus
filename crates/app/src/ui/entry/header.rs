@@ -18,8 +18,9 @@ use std::rc::Rc;
 use domain::entry::{EntryChange, EntryValues, WorkFacts};
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    Anchor, AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
     prelude::FluentBuilder as _, px,
 };
 
@@ -128,6 +129,8 @@ pub struct EntryHeader {
     data: Option<HeaderData>,
     status: Entity<Select>,
     score: Entity<ScoreMenu>,
+    /// The "+N" chip's, so its tooltip shows with keyboard focus.
+    more_focus: FocusHandle,
 }
 
 impl EventEmitter<EntryAction> for EntryHeader {}
@@ -181,6 +184,7 @@ impl EntryHeader {
             data: None,
             status,
             score,
+            more_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -271,8 +275,11 @@ impl EntryHeader {
     fn heart(data: &HeaderData, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let on = data.favourite?;
         let enabled = data.can_favourite;
+        let why_not = cx.t(data
+            .blocked
+            .map_or("entry-blocked-unavailable", Blocked::reason));
         Some(
-            controls::heart("entry-heart", on, enabled, cx, {
+            controls::heart("entry-heart", on, enabled, Some(why_not), cx, {
                 let this = cx.entity().downgrade();
                 move |_, _, cx| {
                     let _ = this.update(cx, Self::toggle_favourite);
@@ -280,6 +287,22 @@ impl EntryHeader {
             })
             .into_any_element(),
         )
+    }
+
+    /// The score's box, with why it cannot be changed when it cannot.
+    fn score_cell(&self, data: &HeaderData, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let why_not = if let Some(b) = data.blocked {
+            Some(cx.t(b.reason()))
+        } else {
+            data.format.is_none().then(|| cx.t("entry-score-waiting"))
+        };
+        div()
+            .id("entry-score-cell")
+            .debug_selector(|| "entry-score-cell".into())
+            .when_some(why_not, |d, why| {
+                d.tooltip(crate::ui::activity::tooltip(why))
+            })
+            .child(self.score.clone())
     }
 
     fn controls_row(
@@ -381,7 +404,7 @@ impl EntryHeader {
             .gap(theme.spacing.sm)
             .child(status)
             .child(stepper)
-            .child(self.score.clone())
+            .child(self.score_cell(data, cx))
             .children(Self::heart(data, cx))
             .child(edit)
     }
@@ -392,6 +415,7 @@ impl EntryHeader {
     fn lists_line(
         data: &HeaderData,
         entry: &EntryValues,
+        more_focus: &FocusHandle,
         width: Pixels,
         window: &Window,
         cx: &mut Context<Self>,
@@ -413,10 +437,12 @@ impl EntryHeader {
                 .position(|a| a == *n)
                 .unwrap_or(usize::MAX)
         });
-        let labels: Vec<(usize, SharedString)> = names
+        // A list gone from the account's keeps its chip, in a neutral
+        // swatch, until the next sync drops it.
+        let labels: Vec<(Option<usize>, SharedString)> = names
             .into_iter()
             .map(|name| {
-                let ix = data.available.iter().position(|n| n == name).unwrap_or(0);
+                let ix = data.available.iter().position(|n| n == name);
                 (ix, list_label_in(&data.available, name, cx))
             })
             .collect();
@@ -452,10 +478,14 @@ impl EntryHeader {
             w(&more_label(n), theme.weights.semibold) + 22.0
         });
         let folded: Vec<SharedString> = labels[shown..].iter().map(|(_, l)| l.clone()).collect();
-        let chip = |ix: usize, label: SharedString, wide: bool| {
+        let chip = |n: usize, ix: Option<usize>, label: SharedString, wide: bool| {
+            let selector = ix.map_or_else(
+                || format!("entry-list-chip-gone-{n}"),
+                |ix| format!("entry-list-chip-{ix}"),
+            );
             div()
-                .id(("entry-list-chip", ix))
-                .debug_selector(move || format!("entry-list-chip-{ix}"))
+                .id(("entry-list-chip", n))
+                .debug_selector(move || selector.clone())
                 .h(px(32.0))
                 .max_w(width)
                 .px(px(11.0))
@@ -474,7 +504,7 @@ impl EntryHeader {
                         .size(px(9.0))
                         .flex_none()
                         .rounded(px(3.0))
-                        .bg(swatch(ix)),
+                        .bg(ix.map_or(c.text_muted, swatch)),
                 )
                 .child(div().min_w_0().truncate().child(label))
         };
@@ -515,15 +545,44 @@ impl EntryHeader {
                     .into_iter()
                     .zip(widths.iter())
                     .take(shown)
-                    .map(|((ix, label), cw)| chip(ix, label, *cw > line_w)),
+                    .enumerate()
+                    .map(|(n, ((ix, label), cw))| chip(n, ix, label, *cw > line_w)),
             )
             .when(!folded.is_empty(), |d| {
                 let n = folded.len();
                 let tip = SharedString::from(folded.join(" · "));
+                let ring = crate::ui::focus_ring(&theme);
+                // The tooltip shows on hover, and while it has keyboard
+                // focus.
+                let focused = more_focus.is_focused(window) && window.last_input_was_keyboard();
+                let shown_tip = focused.then(|| {
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopLeft)
+                            .offset(point(px(0.0), px(36.0)))
+                            .child(
+                                div()
+                                    .debug_selector(|| "entry-lists-more-tip".into())
+                                    .px(theme.spacing.sm)
+                                    .py(theme.spacing.xs)
+                                    .rounded(theme.radii.sm)
+                                    .border_1()
+                                    .border_color(c.border_strong)
+                                    .bg(c.surface)
+                                    .text_size(theme.text.small)
+                                    .text_color(c.text)
+                                    .child(tip.clone()),
+                            ),
+                    )
+                    .with_priority(1)
+                });
                 d.child(
                     div()
                         .id("entry-lists-more")
                         .debug_selector(move || format!("entry-lists-more:{n}"))
+                        .track_focus(more_focus)
+                        .focus_visible(move |s| s.shadow(ring))
+                        .relative()
                         .h(px(32.0))
                         .px(px(11.0))
                         .flex()
@@ -534,8 +593,9 @@ impl EntryHeader {
                         .text_size(size)
                         .font_weight(theme.weights.semibold)
                         .text_color(c.text_sub)
-                        .tooltip(crate::ui::activity::tooltip(tip))
-                        .child(more_label(n)),
+                        .tooltip(crate::ui::activity::tooltip(tip.clone()))
+                        .child(more_label(n))
+                        .children(shown_tip),
                 )
             })
             .when(enabled, |d| {
@@ -599,7 +659,7 @@ impl Render for EntryHeader {
                 .into_any_element();
         };
         let controls = self.controls_row(&data, &entry, cx);
-        let lists = Self::lists_line(&data, &entry, data.width, window, cx);
+        let lists = Self::lists_line(&data, &entry, &self.more_focus, data.width, window, cx);
         let reason = Self::reason(self.data.as_ref().and_then(|d| d.blocked), cx);
         div()
             .debug_selector(|| "entry-header".into())
@@ -834,6 +894,49 @@ pub(crate) mod tests {
         assert!((1..30).contains(&shown), "{shown} shown");
         assert_eq!(tops.len(), 2, "{} lines: {tops:?}", tops.len());
         assert!(line.size.height <= px(32.0 * 2.0 + 8.0 + 0.5), "{line:?}");
+    }
+
+    #[gpui::test]
+    fn the_plus_n_chip_takes_focus_and_shows_the_rest(cx: &mut TestAppContext) {
+        let lists = many_lists();
+        let (h, _, cx) = header(data(&lists, 30), cx);
+        let more = h.read_with(cx, |h, _| h.more_focus.clone());
+        let mut reached = false;
+        for _ in 0..30 {
+            cx.simulate_keystrokes("tab");
+            cx.update(|w, cx| {
+                let _ = w.draw(cx);
+            });
+            if cx.update(|w, _| more.is_focused(w)) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "+N is a tab stop");
+        assert!(
+            cx.debug_bounds("entry-lists-more-tip").is_some(),
+            "its tooltip"
+        );
+        cx.simulate_keystrokes("tab");
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        assert!(cx.debug_bounds("entry-lists-more-tip").is_none());
+    }
+
+    #[gpui::test]
+    fn a_ticked_list_gone_from_the_account_keeps_a_neutral_chip(cx: &mut TestAppContext) {
+        let lists = vec!["Comfort".to_owned(), "Rewatch".to_owned()];
+        let mut d = data(&lists, 0);
+        if let Some(e) = d.entry.as_mut() {
+            e.lists.insert("Gone".into());
+        }
+        let (_, _, cx) = header(d, cx);
+        assert!(cx.debug_bounds("entry-list-chip-gone-0").is_some());
+        assert!(
+            cx.debug_bounds("entry-list-chip-0").is_none(),
+            "not drawn as the first list"
+        );
     }
 
     #[gpui::test]
