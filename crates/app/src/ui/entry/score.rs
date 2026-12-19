@@ -295,7 +295,7 @@ impl Render for ScoreEditor {
         };
         let clear = controls::no_score(
             gpui::ElementId::Name(format!("{id}-clear").into()),
-            self.enabled && self.points.is_some(),
+            self.enabled,
             cx,
             move |_, _, cx| {
                 let _ = this.update(cx, |t, cx| t.set(None, cx));

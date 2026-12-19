@@ -7,6 +7,7 @@
 //! together.
 
 pub mod controls;
+pub mod dialog;
 pub mod header;
 pub mod model;
 pub mod score;
