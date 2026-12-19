@@ -343,6 +343,10 @@ pub fn parse_date(typed: &str) -> Option<Option<FuzzyDate>> {
     if typed.is_empty() {
         return Some(None);
     }
+    // A date the tracker holds without a year reads back as shown.
+    if typed.starts_with("--") {
+        return typed.parse::<FuzzyDate>().ok().map(Some);
+    }
     let parts: Vec<&str> = typed.split(['-', '/', '.']).collect();
     if parts.len() > 3 || parts.iter().any(|p| p.is_empty()) || parts[0].len() != 4 {
         return None;
@@ -731,6 +735,10 @@ mod tests {
             assert_eq!(date_text(parse_date(t).unwrap()), t);
         }
         assert!(today().is_some());
+        // Without a year, as the tracker may hold it.
+        let yearless = parse_date("--10-04").expect("a date").expect("not empty");
+        assert_eq!(date_text(Some(yearless)), "--10-04");
+        assert_eq!(yearless.year(), None);
     }
 
     #[test]

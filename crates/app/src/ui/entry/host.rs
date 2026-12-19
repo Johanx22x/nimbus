@@ -141,7 +141,11 @@ pub const fn refusal_message(why: &Refused) -> &'static str {
         Refused::ListGone => "entry-refused-list-gone",
         Refused::TooLate => "entry-refused-too-late",
         Refused::Invalid(_) => "entry-refused-invalid",
-        Refused::SignedOut | Refused::Store => "entry-failed",
+        Refused::Hidden => "entry-blocked-hidden",
+        Refused::Deleting => "entry-blocked-deleting",
+        Refused::NotListed => "entry-blocked-not-listed",
+        Refused::SignedOut => "entry-blocked-signed-out",
+        Refused::Store => "entry-failed",
     }
 }
 

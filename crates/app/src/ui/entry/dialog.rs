@@ -1572,8 +1572,9 @@ mod tests {
         let (dialog, _, cx) = open(request(Vec::new(), 0, MediaKind::Anime), 1280.0, 900.0, cx);
         dialog.update(cx, |d, cx| d.set_status(ListStatus::Completed, cx));
         let [progress, _, _, _, finish] = dialog.read_with(cx, |d, _| d.fields().map(Clone::clone));
-        // The services' side effects, and only those: the progress stays.
-        assert_eq!(progress.read_with(cx, |f, _| f.text().to_owned()), "7");
+        // The services' side effects: the progress goes to the end, and
+        // the finish date is today.
+        assert_eq!(progress.read_with(cx, |f, _| f.text().to_owned()), "24");
         assert_eq!(
             finish.read_with(cx, |f, _| f.text().to_owned()),
             date_text(today())
