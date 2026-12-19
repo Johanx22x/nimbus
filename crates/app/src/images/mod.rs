@@ -346,6 +346,11 @@ pub const MAX_OVERSIZED: usize = 2;
 /// have waited longest without being asked for again are dropped, and
 /// their keys are deferred: asking for them again does nothing until a
 /// job ends and frees a slot, then a view that still shows one asks anew.
+/// Only requests not yet begun are dropped: the next step of one that has
+/// (a download after its copy on disk was looked for, a decode after its
+/// download) is kept, or a screen asking for more than this at once
+/// started its images over and over, downloading them again each time,
+/// and none ever arrived.
 /// A download already running cannot be stopped (the request blocks),
 /// but it finishes into the disk cache for next time.
 ///
@@ -418,6 +423,9 @@ pub struct ImageCache {
     /// Keys whose request was dropped from a full queue; see
     /// [`MAX_QUEUED`].
     deferred: HashSet<SharedString>,
+    /// Keys whose queued job is the next step of one that ran: never
+    /// dropped from a full queue.
+    continued: HashSet<SharedString>,
     failed: HashMap<SharedString, DecodeError>,
     limits: DecodeLimits,
     lanes: Lanes,
@@ -472,6 +480,7 @@ impl ImageCache {
             parked: HashMap::new(),
             tones: None,
             deferred: HashSet::new(),
+            continued: HashSet::new(),
             failed: HashMap::new(),
             limits: DecodeLimits::default(),
             lanes,
@@ -634,7 +643,7 @@ impl ImageCache {
             let image = Arc::clone(image);
             // Prefetched from a copy due a check, and on screen now.
             if let Some(job) = self.parked.remove(&key) {
-                self.enqueue(key, job, true);
+                self.enqueue(key, job, true, false);
                 self.pump(cx);
             }
             return ImageState::Ready(image);
@@ -687,23 +696,29 @@ impl ImageCache {
             self.asked.clear();
         }
         self.asked.entry(key.clone()).or_insert(job.born);
-        self.enqueue(key, job, false);
+        self.enqueue(key, job, false, false);
         self.pump(cx);
         ImageState::Loading
     }
 
     /// Queues `job` for `key`: with the revalidations if it is one, else
-    /// with the requests.
-    fn enqueue(&mut self, key: SharedString, job: Job, revalidation: bool) {
+    /// with the requests. A request's next step (`continued`) is never
+    /// dropped from a full queue; the request that waited longest and has
+    /// not begun is, if there is one.
+    fn enqueue(&mut self, key: SharedString, job: Job, revalidation: bool, continued: bool) {
         let lane = job.lane.index();
         if revalidation {
             self.refresh[lane].push_back((key, job));
             return;
         }
+        if continued {
+            self.continued.insert(key.clone());
+        }
         let queue = &mut self.queued[lane];
         queue.push_back((key, job));
         if queue.len() > MAX_QUEUED
-            && let Some((dropped, _)) = queue.pop_front()
+            && let Some(at) = queue.iter().position(|(k, _)| !self.continued.contains(k))
+            && let Some((dropped, _)) = queue.remove(at)
         {
             self.deferred.insert(dropped);
         }
@@ -908,6 +923,8 @@ impl ImageCache {
         prefetch: bool,
         cx: &mut Context<Self>,
     ) {
+        // Out of its queue: nothing left there to keep from being dropped.
+        self.continued.remove(&key);
         let lane = job.lane;
         let run = job.run;
         let epoch = self.prefetch_epoch;
@@ -1058,9 +1075,9 @@ impl ImageCache {
             Ok(Step::Done(image)) => self.store(key, image, cx),
             Ok(Step::Show(image, next)) => {
                 self.store(key.clone(), image, cx);
-                self.enqueue(key, next, true);
+                self.enqueue(key, next, true, false);
             }
-            Ok(Step::Then(next)) => self.enqueue(key, next, revalidation),
+            Ok(Step::Then(next)) => self.enqueue(key, next, revalidation, true),
             Ok(Step::Keep) => {
                 self.asked.remove(&key);
             }
@@ -1132,6 +1149,7 @@ impl ImageCache {
             queue.retain(|(k, _)| k != key);
         }
         self.deferred.remove(key);
+        self.continued.remove(key);
         self.failed.remove(key);
         self.asked.remove(key);
         self.parked.remove(key);
@@ -1962,6 +1980,48 @@ mod tests {
         });
         // A prefetched image is there at once.
         assert!(is_ready(&cache, "ahead-2", cx));
+    }
+
+    #[gpui::test]
+    fn more_images_begun_than_a_queue_holds_all_arrive_and_start_once(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Each image looks for its copy on disk, finds none, downloads and
+        // decodes: far more of them at once than a queue holds.
+        let cache = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let begun = Arc::new(AtomicUsize::new(0));
+        let n = MAX_QUEUED * 3;
+        let frame = |cx: &mut TestAppContext| {
+            (0..n)
+                .filter(|i| {
+                    let begun = Arc::clone(&begun);
+                    cache.update(cx, |cache, cx| {
+                        let input = move || {
+                            ImageInput::Job(Job::new(Lane::Thumb, move || {
+                                begun.fetch_add(1, Ordering::SeqCst);
+                                Ok(Step::Then(Job::new(Lane::Fetch, || {
+                                    Ok(Step::Then(Job::new(Lane::Art, || {
+                                        Ok(Step::Done(decoded(10, 15)))
+                                    })))
+                                })))
+                            }))
+                        };
+                        matches!(
+                            cache.request(format!("card-{i}"), input, cx),
+                            ImageState::Ready(_)
+                        )
+                    })
+                })
+                .count()
+        };
+        // A frame after every step, as each image that arrives redraws
+        // the screen, which asks for all of them again.
+        let mut steps = 0;
+        while frame(cx) < n {
+            steps += 1;
+            assert!(steps < 20_000, "the images never arrived");
+            cx.executor().tick();
+        }
+        assert_eq!(begun.load(Ordering::SeqCst), n, "each one began once");
     }
 
     #[gpui::test]
