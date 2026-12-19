@@ -125,7 +125,7 @@ layout into the second, and whether seeding can continue meanwhile.
 
 ## Consequences
 
-- Schema version 7 records each download, its files and where each
+- Schema version 8 records each download, its files and where each
   placed file went (`downloads`, `download_files` in
   `crates/storage/src/schema.rs`); the engine's own fast-resume files
   stay out of the database.

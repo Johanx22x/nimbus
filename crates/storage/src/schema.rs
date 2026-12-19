@@ -252,7 +252,13 @@ const V6: &str = r"
 ALTER TABLE tracker_links ADD COLUMN rewatch_from INTEGER CHECK (rewatch_from >= 0);
 ";
 
-/// Version 7: torrent downloads and their files (ADR 0020).
+/// Version 7: reserved for editing the user's own entry
+/// (`entry_edits`, `entry_conflicts`), which lands on its own branch
+/// first. Empty here so that downloads keep version 8 whatever order the
+/// branches merge in; the merge takes the other branch's SQL.
+const V7: &str = "";
+
+/// Version 8: torrent downloads and their files (ADR 0020).
 ///
 /// - `downloads` has one row per info hash. `kind` says which managed
 ///   folder its placed paths are relative to: manga and anime each have
@@ -276,7 +282,7 @@ ALTER TABLE tracker_links ADD COLUMN rewatch_from INTEGER CHECK (rewatch_from >=
 ///   The folder may hold the user's own files, so a placed path is the
 ///   only record of what Teno put there; the store refuses two
 ///   downloads of the same kind recording the same one.
-const V7: &str = r"
+const V8: &str = r"
 CREATE TABLE downloads (
     id                  INTEGER PRIMARY KEY,
     info_hash           BLOB NOT NULL UNIQUE CHECK (length(info_hash) IN (20, 32)),
@@ -334,7 +340,8 @@ const LIST: &[M<'static>] = &[
     M::up(V4).foreign_key_check(),
     M::up(V5),
     M::up(V6),
-    M::up(V7).foreign_key_check(),
+    M::up(V7),
+    M::up(V8).foreign_key_check(),
 ];
 
 /// Every migration, oldest first.
@@ -520,12 +527,16 @@ mod tests {
         assert_eq!(left, 1, "only the remote work's change is left");
     }
 
-    /// A version 6 database with something in every table, as a device
+    /// A version 7 database with something in every table, as a device
     /// that has read, synced and met a conflict would have.
-    fn realistic_v6() -> rusqlite::Connection {
+    ///
+    /// Version 7 is empty on this branch (see [`V7`]). When the entry
+    /// editing branch fills it, add rows to `entry_edits` and
+    /// `entry_conflicts` here and both tables to [`counts`].
+    fn realistic_v7() -> rusqlite::Connection {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        Migrations::from_slice(&LIST[..6])
+        Migrations::from_slice(&LIST[..7])
             .to_latest(&mut conn)
             .unwrap();
         conn.execute_batch(
@@ -562,7 +573,7 @@ mod tests {
         conn
     }
 
-    /// Row counts of every table that existed at version 6.
+    /// Row counts of every table that existed at version 7.
     fn counts(conn: &rusqlite::Connection) -> Vec<(&'static str, i64)> {
         [
             "folders",
@@ -587,8 +598,8 @@ mod tests {
     }
 
     #[test]
-    fn a_version_6_database_gains_downloads_and_keeps_every_row() {
-        let mut conn = realistic_v6();
+    fn a_version_7_database_gains_downloads_and_keeps_every_row() {
+        let mut conn = realistic_v7();
         let before = counts(&conn);
         let links: Vec<(i64, Option<i64>)> = conn
             .prepare("SELECT work_id, rewatch_from FROM tracker_links ORDER BY work_id")
@@ -634,8 +645,8 @@ mod tests {
     }
 
     #[test]
-    fn the_version_7_schema_refuses_what_a_download_cannot_be() {
-        let mut conn = realistic_v6();
+    fn the_version_8_schema_refuses_what_a_download_cannot_be() {
+        let mut conn = realistic_v7();
         MIGRATIONS.to_latest(&mut conn).unwrap();
         conn.execute_batch(
             "INSERT INTO downloads (id, info_hash, kind, name, magnet, release_title, work_id,
