@@ -107,7 +107,17 @@ CREATE TRIGGER works_fts_update AFTER UPDATE OF title ON works BEGIN
 END;
 ";
 
-const LIST: &[M<'static>] = &[M::up(V1).foreign_key_check()];
+/// Version 2: per-tracker session state that must outlive the settings
+/// file. `signed_out` marks a sign-out whose token the secret store may
+/// still hold, so it must not be loaded again.
+const V2: &str = r"
+CREATE TABLE tracker_state (
+    tracker    TEXT PRIMARY KEY,
+    signed_out INTEGER NOT NULL CHECK (signed_out IN (0, 1))
+) STRICT;
+";
+
+const LIST: &[M<'static>] = &[M::up(V1).foreign_key_check(), M::up(V2)];
 
 /// Every migration, oldest first.
 pub const MIGRATIONS: Migrations<'static> = Migrations::from_slice(LIST);
@@ -122,5 +132,36 @@ mod tests {
     #[test]
     fn migrations_are_valid() {
         MIGRATIONS.validate().unwrap();
+    }
+
+    #[test]
+    fn a_version_1_database_gains_the_tracker_state_and_keeps_its_data() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        Migrations::from_slice(&LIST[..1])
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute("INSERT INTO folders (path) VALUES (x'2f6c6962')", [])
+            .unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usize::try_from(version).unwrap(), LATEST);
+        let folders: i64 = conn
+            .query_row("SELECT count(*) FROM folders", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(folders, 1, "the data stays");
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM tracker_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "no tracker is signed out to begin with");
+        assert!(
+            conn.execute(
+                "INSERT INTO tracker_state (tracker, signed_out) VALUES ('t', 2)",
+                []
+            )
+            .is_err(),
+            "the flag is a boolean"
+        );
     }
 }
