@@ -181,6 +181,9 @@ pub struct Services {
     /// Works a page read showed not to be adult, so their favourite can
     /// be set without an entry.
     known_safe: BTreeSet<WorkKey>,
+    /// The titles of the works pages showed, so a question about an entry
+    /// no longer in the lists can still name its work.
+    known_titles: BTreeMap<WorkKey, tracker::Title>,
 }
 
 /// Why a work could not be added to the lists, or why it was taken off
@@ -268,6 +271,7 @@ impl Services {
             add_reads: BTreeSet::new(),
             entry_state: entry::EntryState::default(),
             known_safe: BTreeSet::new(),
+            known_titles: BTreeMap::new(),
         }
     }
 

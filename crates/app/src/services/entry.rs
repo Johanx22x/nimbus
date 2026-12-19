@@ -566,15 +566,34 @@ impl Services {
         Ok(owner)
     }
 
-    /// Notes that the work page read `media` and it is not adult, so an
-    /// unlisted work can be favourited ([`Services::can_favourite`]).
+    /// Notes that the work page read `media`: when it is not adult, an
+    /// unlisted work can be favourited ([`Services::can_favourite`]); its
+    /// title names it in [`Services::work_title`].
     pub fn note_work(&mut self, media: &tracker::Media) {
+        let key = WorkKey {
+            kind: media.kind,
+            id: media.id,
+        };
         if media.is_adult == Some(false) {
-            self.known_safe.insert(WorkKey {
-                kind: media.kind,
-                id: media.id,
-            });
+            self.known_safe.insert(key);
         }
+        self.known_titles.insert(key, media.title.clone());
+    }
+
+    /// The title of `key` in the user's language: from the lists, a work
+    /// being added, or a page read this session.
+    #[must_use]
+    pub fn work_title(&self, key: WorkKey) -> Option<String> {
+        let language = self.title_language();
+        self.remote
+            .entries
+            .iter()
+            .chain(self.adding.values())
+            .find(|e| e.media.kind == key.kind && e.media.id == key.id)
+            .map(|e| &e.media.title)
+            .or_else(|| self.known_titles.get(&key))
+            .and_then(|t| t.preferred_in(language))
+            .map(str::to_owned)
     }
 
     /// Changes one field of the entry of `key`, with its side effects

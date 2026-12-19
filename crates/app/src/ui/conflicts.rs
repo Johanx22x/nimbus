@@ -107,15 +107,8 @@ fn entry_work_of(c: &EntryConflict, services: &Services) -> (SharedString, Media
     let Some(key) = crate::services::entry::work_key(&c.key) else {
         return (SharedString::default(), MediaKind::Anime);
     };
-    let language = services.title_language();
-    let title = services
-        .remote()
-        .entries
-        .iter()
-        .find(|e| e.media.kind == key.kind && e.media.id == key.id)
-        .and_then(|e| e.media.title.preferred_in(language))
-        .unwrap_or_default();
-    (title.to_owned().into(), convert::remote_tab(key.kind))
+    let title = services.work_title(key).unwrap_or_default();
+    (title.into(), convert::remote_tab(key.kind))
 }
 
 /// What a field of an entry question is called.
@@ -142,7 +135,7 @@ fn field_label(field: &EntryField, tab: MediaKind, cx: &App) -> SharedString {
         EntryField::Hidden => cx.t("entry-hide"),
         EntryField::List(name) => name.clone().into(),
         EntryField::Delete => cx.t("conflict-entry-removal"),
-        EntryField::Favourite => cx.t("entry-favourite-off"),
+        EntryField::Favourite => cx.t("entry-favourite"),
     }
 }
 
@@ -444,14 +437,16 @@ impl ConflictDialog {
                     .items_baseline()
                     .gap(theme.spacing.sm)
                     .min_w_0()
-                    .child(
+                    .child({
+                        let selector = format!("conflict-entry-title:{title}");
                         div()
+                            .debug_selector(move || selector.clone())
                             .min_w_0()
                             .text_size(theme.text.body)
                             .font_weight(theme.weights.bold)
                             .truncate()
-                            .child(title),
-                    )
+                            .child(title)
+                    })
                     .child(
                         div()
                             .debug_selector(|| "conflict-entry-field".into())

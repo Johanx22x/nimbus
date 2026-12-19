@@ -23,6 +23,7 @@ once and goes through the sync worker and the entry outbox.
 | `entry_conflicts() -> &[EntryConflict]` | The entry questions of the signed-in account. |
 | `conflict_count()` | Reading questions plus entry questions, for the activity dot ("1 change needs you"). |
 | `edit_refusal(key) -> Option<&EditRefusal>` | Why the last edit did not stay. Dismiss it with `dismiss_edit_refusal(key, cx)`. |
+| `work_title(key) -> Option<String>` | The work's title in the user's language: from the lists, a work being added, or a page that called `note_work`. Names the work of an entry question when the lists no longer hold it. |
 
 `EntryView` has these fields:
 
