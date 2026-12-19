@@ -107,7 +107,11 @@ pub fn remote_state_as<V: 'static>(
     Some(images.update(cx, |cache, cx| {
         cache.request(
             key.clone(),
-            move || ImageInput::Job(art::remote_job(url, key, target, fetcher, generation)),
+            move || {
+                ImageInput::Job(art::remote_kind_job(
+                    url, key, kind, target, fetcher, generation,
+                ))
+            },
             cx,
         )
     }))
@@ -271,6 +275,7 @@ pub fn item_banner_wash<V: 'static>(
     banner_with(
         &item.title,
         item.list_banner(),
+        Kind::Banner,
         &cover_sources(item),
         false,
         images,
@@ -293,7 +298,31 @@ pub fn banner<V: 'static>(
     radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
-    banner_with(title, wide, covers, true, images, radius, cx)
+    banner_with(title, wide, Kind::Banner, covers, true, images, radius, cx)
+}
+
+/// [`banner`] for a banner drawn at the top of a card rather than across
+/// a page: the wide image is decoded at the card's size and cropped as
+/// the card shows it ([`Kind::CardBanner`]), so a screen of cards holds a
+/// fraction of what full-size banners would weigh.
+pub fn card_banner<V: 'static>(
+    title: &str,
+    wide: Option<&ImageUrl>,
+    covers: &[Art<'_>],
+    images: &Entity<ImageCache>,
+    radius: impl Into<Corners<Pixels>>,
+    cx: &mut Context<V>,
+) -> Banner {
+    banner_with(
+        title,
+        wide,
+        Kind::CardBanner,
+        covers,
+        true,
+        images,
+        radius,
+        cx,
+    )
 }
 
 /// [`banner`] whose backdrop is the darkened wash alone, without the
@@ -307,12 +336,14 @@ pub fn banner_wash<V: 'static>(
     radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> Banner {
-    banner_with(title, wide, covers, false, images, radius, cx)
+    banner_with(title, wide, Kind::Banner, covers, false, images, radius, cx)
 }
 
+#[allow(clippy::too_many_arguments)] // The variants above name them.
 fn banner_with<V: 'static>(
     title: &str,
     wide: Option<&ImageUrl>,
+    wide_kind: Kind,
     covers: &[Art<'_>],
     with_tile: bool,
     images: &Entity<ImageCache>,
@@ -321,7 +352,7 @@ fn banner_with<V: 'static>(
 ) -> Banner {
     let radius = radius.into();
     let mut sources: Vec<(Art<'_>, Kind)> = Vec::with_capacity(covers.len() + 1);
-    sources.extend(wide.map(|url| (Art::Remote(url), Kind::Banner)));
+    sources.extend(wide.map(|url| (Art::Remote(url), wide_kind)));
     sources.extend(covers.iter().map(|art| (*art, Kind::Backdrop)));
     let (art, shown) = pick(title, &sources, None, images, false, radius, cx);
     match shown.map(|i| sources[i]) {
@@ -487,7 +518,7 @@ fn pick<V: 'static>(
         match state_of(*source, *kind, images, cx) {
             Some(ImageState::Ready(image)) => {
                 #[cfg(test)]
-                testing::note(title, *kind, Some(image.size(0).width.0));
+                testing::note(title, *kind, Some(&image));
                 return (image_fill(image, radius).into_any_element(), Some(i));
             }
             Some(ImageState::Loading) => {
@@ -859,7 +890,8 @@ pub fn request_for(
             let fetcher = Covers::get(cx)?;
             let generation = fetcher.generation();
             let key = remote_key(url, kind, images);
-            let job = art::remote_job(url.clone(), key.clone(), target, fetcher, generation);
+            let job =
+                art::remote_kind_job(url.clone(), key.clone(), kind, target, fetcher, generation);
             Some((key.into(), job))
         }
         Art::File(file) => {
@@ -889,20 +921,28 @@ pub(crate) mod testing {
     use crate::services::covers::{CoverFetch, Covers};
 
     thread_local! {
-        /// What [`super::pick`] drew since [`drawn`] last took it: each
-        /// work's title, the kind of art and, once loaded, its width.
-        static DRAWN: std::cell::RefCell<Vec<(String, super::Kind, Option<i32>)>> =
+        /// What [`super::pick`] drew since [`drawn`] last took it.
+        static DRAWN: std::cell::RefCell<Vec<Drawn>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// Notes that art for `title` was drawn as `kind`, `width` wide, or
-    /// its placeholder while it loads.
-    pub(crate) fn note(title: &str, kind: super::Kind, width: Option<i32>) {
-        DRAWN.with(|d| d.borrow_mut().push((title.to_owned(), kind, width)));
+    /// Art [`super::pick`] drew: the work's title, the kind of art and,
+    /// once loaded, the image's width and the red of its first pixel.
+    pub(crate) type Drawn = (String, super::Kind, Option<(i32, u8)>);
+
+    /// Notes that art for `title` was drawn as `kind`: `image`, or its
+    /// placeholder while it loads.
+    pub(crate) fn note(title: &str, kind: super::Kind, image: Option<&gpui::RenderImage>) {
+        let shown = image.map(|image| {
+            // GPUI's pixels are BGRA.
+            let red = image.as_bytes(0).and_then(|b| b.get(2).copied());
+            (image.size(0).width.0, red.unwrap_or_default())
+        });
+        DRAWN.with(|d| d.borrow_mut().push((title.to_owned(), kind, shown)));
     }
 
     /// What was drawn since the last call, in order.
-    pub(crate) fn drawn() -> Vec<(String, super::Kind, Option<i32>)> {
+    pub(crate) fn drawn() -> Vec<Drawn> {
         DRAWN.with(|d| std::mem::take(&mut *d.borrow_mut()))
     }
 
