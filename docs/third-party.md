@@ -36,7 +36,8 @@ spike has proposed a change that the maintainer has not decided yet.
 | rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`) |
 | aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`) |
 | rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`) |
-| sha2 | MIT OR Apache-2.0 | Image cache file names and content checks (`fetch`); content hashes of scanned chapter files, so a moved file keeps its progress (app). Already in the tree through oo7 | in use (`fetch`, app) |
+| sha2 | MIT OR Apache-2.0 | Image cache file names and content checks (`fetch`); content hashes of scanned chapter files, so a moved file keeps its progress (app); v2 info hashes (`torrent`). Already in the tree through oo7 | in use (`fetch`, app, `torrent`) |
+| sha1 | MIT OR Apache-2.0 | v1 info hashes of .torrent files and fetched metadata. sha2's RustCrypto sibling, on the same `digest` crate, so it adds one package | in use (`torrent`) |
 | serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming | in use (`tracker`, app) |
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
@@ -58,6 +59,21 @@ AVIF only through libdav1d, a C library (BSD-2-Clause), and mp4parse
 (MPL-2.0); the licences fit, but the build would need a system C
 library. AVIF pages fail with a typed `DecodeError::UnsupportedFormat`
 until a milestone takes it up.
+
+Considered and left out: a bencode library for checking .torrent files
+and fetched metadata. The `torrent` crate decodes bencode itself
+(`crates/torrent/src/bencode.rs`, about 260 lines without its tests, no
+dependency)
+because the check must run before any third-party parser sees the
+bytes, and needs what general decoders do not promise together: a
+nesting cap enforced before recursion, a cap on the number of values,
+canonical integers and lengths, refused repeated keys, and the raw bytes
+of the info dictionary for the info hash. librqbit's own decoder
+(librqbit-bencode, Apache-2.0) comes with the engine in a later pull
+request and still parses what the engine receives; it is not used for the
+check, which must not depend on the code it protects. Other bencode
+crates on crates.io were not evaluated for this pull request: no
+dependency was needed.
 
 The licences above were read from each project's published metadata on
 2026-12-17; `cargo deny` re-checks the exact versions once they are added.
