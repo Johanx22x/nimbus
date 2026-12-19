@@ -880,6 +880,7 @@ format-one-shot = One-shot
 entry-status = Estado
 entry-score = Puntuación
 entry-no-score = Sin puntuación
+entry-score-clear = Quitar
 entry-score-disliked = No me gustó
 entry-score-neutral = Normal
 entry-score-liked = Me gustó
