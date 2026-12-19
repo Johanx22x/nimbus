@@ -19,8 +19,15 @@
 //! content maps onto the track: its top is the content's top, its bottom
 //! the content's bottom. A press on the track brings that point to the
 //! viewport's middle; a press on the thumb holds it where it is, and a
-//! drag then moves the content as far as the pointer moves along the
-//! track. Nothing eases, so reduced motion asks nothing more of it.
+//! drag then moves the thumb with the pointer: the thumb's range on the
+//! track is the content's whole scroll, so its ends are the content's.
+//! Nothing eases, so reduced motion asks nothing more of it.
+//!
+//! The strip the bar answers in, [`HIT_W`] wide at the viewport's right
+//! edge, takes every press: a container whose content would reach that
+//! edge keeps a right gutter of [`LANE`], always, so nothing it holds
+//! lies under the bar and its layout never jumps as the bar comes and
+//! goes. Pages keep it already: their side margin is at least as wide.
 //!
 //! The wheel still scrolls the container: the bar never takes it.
 //!
@@ -59,6 +66,15 @@ const EDGE: f32 = 3.0;
 /// The width of the strip at the viewport's right edge that answers the
 /// pointer: the track at its widest, and a little either side.
 pub const HIT_W: f32 = WIDE + 2.0 * EDGE;
+
+/// The lane a container keeps clear at its right edge for the bar, when
+/// what it holds would otherwise reach the edge: the strip takes every
+/// press there, and the bar is painted over it.
+pub const LANE: Pixels = px(HIT_W);
+
+/// How much of the muted text colour the track at rest is: enough to be
+/// seen on the surfaces menus and dialogs use, short of the thumb.
+const TRACK_ALPHA: f32 = 0.3;
 
 /// The least overflow that draws a bar: less is rounding, not content.
 const MIN_OVERFLOW: f32 = 1.0;
@@ -231,24 +247,54 @@ pub struct Grab {
     content: Bounds<Pixels>,
     view: Bounds<Pixels>,
     offset: Pixels,
-    /// How far down the track the pointer was from the point of the
-    /// content then in the viewport's middle: none for a press on the
-    /// track, which brings the point under it there.
-    anchor: f32,
+    /// For a press on the thumb, where the pointer went down and the room
+    /// the thumb has to move in: the thumb's own range, from the top of
+    /// the track to its bottom, is the content's whole scroll. `None` for
+    /// a press on the track, which brings the point under it to the middle.
+    thumb: Option<(Pixels, f32)>,
 }
 
 impl Grab {
+    /// How far the content scrolled when the drag began.
+    fn scroll(&self) -> f32 {
+        (self.content.size.height - self.view.size.height).as_f32()
+    }
+
+    /// The offset a thumb drag to `y` puts the content at, within the
+    /// scroll it had when the drag began.
+    fn thumb_offset(&self, y: Pixels) -> Option<f32> {
+        let (from, room) = self.thumb?;
+        let full = self.scroll();
+        let by = (y - from).as_f32() / room * full;
+        Some((self.offset.as_f32() - by).clamp(-full, 0.0))
+    }
+
     /// The fraction of the content a pointer at `y` brings to the middle.
     #[must_use]
     pub fn fraction(&self, y: Pixels) -> f32 {
-        (self.geometry.fraction(y) - self.anchor).clamp(0.0, 1.0)
+        match self.thumb_offset(y) {
+            Some(offset) => {
+                let middle = self.view.size.height.as_f32() / 2.0 - offset;
+                (middle / self.content.size.height.as_f32()).clamp(0.0, 1.0)
+            }
+            None => self.geometry.fraction(y),
+        }
     }
 
-    /// The offset that brings the point a pointer at `y` names to the
-    /// viewport's middle, for content that scrolls at most `max`.
+    /// The offset a pointer at `y` puts the content at, for content that
+    /// scrolls at most `max` now.
     #[must_use]
     pub fn seek(&self, y: Pixels, max: Pixels) -> Pixels {
-        seek_offset(self.content, self.view, self.offset, max, self.fraction(y))
+        match self.thumb_offset(y) {
+            Some(offset) => px(offset.clamp(-max.as_f32(), 0.0)),
+            None => seek_offset(
+                self.content,
+                self.view,
+                self.offset,
+                max,
+                self.geometry.fraction(y),
+            ),
+        }
     }
 }
 
@@ -395,6 +441,8 @@ impl Scrollbar {
 /// What a frame drew, kept for painting it and for its listeners.
 pub struct Drawn {
     hitbox: gpui::Hitbox,
+    /// Whether a bubble follows the pointer along the strip.
+    follows: bool,
     state: Rc<RefCell<ScrollbarState>>,
     geometry: Geometry,
     content: Bounds<Pixels>,
@@ -538,7 +586,11 @@ impl Element for Scrollbar {
         let name = &self.name;
         let mut parts = vec![(
             g.track,
-            bar(g.track, c.border, format!("{name}-scrollbar").into()),
+            bar(
+                g.track,
+                with_alpha(c.text_muted, TRACK_ALPHA),
+                format!("{name}-scrollbar").into(),
+            ),
         )];
         if let Some(f) = g.filled {
             parts.push((
@@ -569,6 +621,7 @@ impl Element for Scrollbar {
             drawn.push(part);
         }
         let bubble = self.overlay.as_ref().and_then(|o| o.bubble.clone());
+        let follows = bubble.is_some() && span.is_some();
         let named = state.borrow().hovered().filter(|_| span.is_some());
         if let (Some(y), Some(bubble), Some(f)) = (hover, bubble, named) {
             let mut el = bubble(f, cx);
@@ -587,6 +640,7 @@ impl Element for Scrollbar {
         let hitbox = window.insert_hitbox(strip, HitboxBehavior::BlockMouseExceptScroll);
         Some(Drawn {
             hitbox,
+            follows,
             state,
             geometry: g,
             content,
@@ -618,8 +672,9 @@ impl Element for Scrollbar {
             content: d.content,
             view: d.view,
             offset: d.offset,
-            anchor: 0.0,
+            thumb: None,
         };
+        let follows = d.follows;
         let seek = {
             let handle = self.handle.clone();
             move |grab: &Grab, y: Pixels| {
@@ -640,16 +695,12 @@ impl Element for Scrollbar {
                 }
                 let y = e.position.y;
                 let g = base.geometry;
-                // On the thumb, the drag holds the content where it is.
-                let anchor = if g.thumb.top() <= y && y <= g.thumb.bottom() {
-                    let middle = base.view.top() + base.view.size.height / 2.0;
-                    let shown =
-                        (middle - base.content.top()).as_f32() / base.content.size.height.as_f32();
-                    g.fraction(y) - shown
-                } else {
-                    0.0
-                };
-                let grab = Grab { anchor, ..base };
+                // On the thumb, the drag holds the content where it is and
+                // moves it as the thumb moves through its own range.
+                let room = (g.track.size.height - g.thumb.size.height).as_f32();
+                let thumb = (g.thumb.top() <= y && y <= g.thumb.bottom() && room > 0.0)
+                    .then_some((y, room));
+                let grab = Grab { thumb, ..base };
                 {
                     let mut s = state.borrow_mut();
                     s.grab = Some(grab);
@@ -679,7 +730,11 @@ impl Element for Scrollbar {
                 }
                 s.grab = None;
                 s.hover = hitbox.is_hovered(window).then_some(e.position.y);
-                if (s.hover, s.grab) != before {
+                // The view draws again when the pointer comes or goes, or
+                // the drag ends; along the strip, only for a bubble that
+                // follows the pointer.
+                let changed = before.1.is_some() || before.0.is_some() != s.hover.is_some();
+                if changed || (follows && s.hover.is_some() && s.hover != before.0) {
                     cx.notify(view);
                 }
             });

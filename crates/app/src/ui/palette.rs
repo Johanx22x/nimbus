@@ -746,6 +746,7 @@ impl Render for Palette {
                         .overflow_y_scroll()
                         .track_scroll(self.scroll.handle())
                         .p(px(6.0))
+                        .pr(super::scrollbar::LANE)
                         .children(list),
                 ),
             ))

@@ -250,6 +250,7 @@ impl Select {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .p(px(6.0))
+            .pr(super::scrollbar::LANE)
             .flex()
             .flex_col()
             .gap(theme.spacing.xxs)

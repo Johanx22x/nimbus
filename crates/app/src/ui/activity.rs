@@ -989,6 +989,7 @@ impl ActivityIndicator {
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(self.scroll.handle())
+                            .pr(super::scrollbar::LANE)
                             .flex()
                             .flex_col()
                             .child(Self::card_element(card, &theme, cx))

@@ -791,3 +791,49 @@ fn the_reveal_never_scrolls_above_the_page() {
     // One far down is brought to a third of the way down.
     assert_eq!(reveal_offset(view, 5300.0), 300.0 - 5300.0);
 }
+
+/// A thumb drag past either end of the track, on a page of 2 000 rows at
+/// a window `w` × `h`, reaches the page's very end and its very top;
+/// with `last`, the last row then shows.
+fn thumb_drags_to_the_ends(cx: &mut TestAppContext, window: (f32, f32), last: bool) {
+    let mut rig = runner_at(cx, 0, 2000, window);
+    let g = geometry(&mut rig);
+    assert!((g.thumb.size.height - px(scrollbar::MIN_THUMB)).abs() < px(0.5));
+    let max = rig
+        .view
+        .read_with(rig.cx, |v, _| v.scroll_handle().max_offset().y);
+    let at = g.thumb.center();
+    rig.cx
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    rig.draw();
+    let down = point(at.x, g.track.bottom() + px(40.0));
+    rig.cx
+        .simulate_mouse_move(down, MouseButton::Left, Modifiers::none());
+    rig.draw();
+    rig.draw();
+    assert_eq!(offset(&mut rig), -max, "the page's very end");
+    if last {
+        assert!(in_view(&mut rig, 2000), "episode 2000 shows");
+    }
+    let up = point(at.x, g.track.top() - px(40.0));
+    rig.cx
+        .simulate_mouse_move(up, MouseButton::Left, Modifiers::none());
+    rig.draw();
+    rig.draw();
+    assert_eq!(offset(&mut rig), px(0.0), "the page's very top");
+    rig.cx
+        .simulate_mouse_up(up, MouseButton::Left, Modifiers::none());
+    rig.draw();
+}
+
+#[gpui::test]
+fn a_thumb_drag_reaches_the_ends_of_2000_rows(cx: &mut TestAppContext) {
+    thumb_drags_to_the_ends(cx, (1600.0, 900.0), true);
+}
+
+#[gpui::test]
+fn a_thumb_drag_reaches_the_ends_of_2000_rows_at_the_smallest_window(cx: &mut TestAppContext) {
+    // The side panel goes below the list here: the page's end is past
+    // the last row.
+    thumb_drags_to_the_ends(cx, (880.0, 600.0), false);
+}

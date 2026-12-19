@@ -468,6 +468,7 @@ impl LibraryView {
             .id("library-lists")
             .debug_selector(|| "library-lists".into())
             .flex_none()
+            .pr(super::scrollbar::LANE)
             .flex()
             .gap(px(2.0))
             // Many lists in a short window: the column scrolls on its
@@ -546,11 +547,12 @@ impl LibraryView {
         // Too narrow for the list column beside a card (a docked reader,
         // a small window): the lists wrap in a row above the grid.
         let stacked = stacks(cb.width, &theme);
+        // Less the bar's lane: the last column stays clear of it.
         let grid_w = if stacked {
             cb.width
         } else {
             cb.width - theme.layout.lists - theme.spacing.xl
-        };
+        } - super::scrollbar::LANE;
         let grid = Grid::covers(grid_w, theme.layout.card_min, &theme);
         let (cols, card) = (grid.cols, grid.card);
         // Each row keeps the gap above its cards, so a card lifted under
@@ -1282,6 +1284,45 @@ pub(crate) mod tests {
                 assert!(card.right() <= content_r + px(0.5), "{card:?}");
             }
         }
+    }
+
+    /// The rightmost card of the grid's first row, at a window `w` × `h`
+    /// with a bar, opens from a press on its very right edge: it stays
+    /// clear of the bar's strip.
+    fn last_column_opens_at_its_edge(w: f32, h: f32, cx: &mut TestAppContext) {
+        let (_, view, cx) = beside_sidebar(many(60), w, h, cx);
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&opened);
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, _: &Navigate, _| count.set(count.get() + 1))
+                .detach();
+        });
+        let track = cx
+            .debug_bounds("library-grid-scrollbar")
+            .expect("the grid has a bar");
+        let last = (0..12)
+            .filter_map(|ix| cx.debug_bounds(sel(format!("card-{ix}"))))
+            .max_by(|a, b| a.right().partial_cmp(&b.right()).unwrap())
+            .expect("cards");
+        let strip = track.center().x - px(crate::ui::scrollbar::HIT_W / 2.0);
+        assert!(
+            last.right() <= strip,
+            "{last:?} clear of the strip at {strip:?}"
+        );
+        // Its cover's top, in view: the card runs below the window.
+        let edge = gpui::point(last.right() - px(1.0), last.top() + px(40.0));
+        cx.simulate_click(edge, gpui::Modifiers::none());
+        assert_eq!(opened.get(), 1, "the card opened");
+    }
+
+    #[gpui::test]
+    fn the_last_column_opens_at_its_edge_at_1000_by_700(cx: &mut TestAppContext) {
+        last_column_opens_at_its_edge(1000.0, 700.0, cx);
+    }
+
+    #[gpui::test]
+    fn the_last_column_opens_at_its_edge_at_the_minimum_window(cx: &mut TestAppContext) {
+        last_column_opens_at_its_edge(880.0, 600.0, cx);
     }
 
     #[gpui::test]
