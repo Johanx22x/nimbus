@@ -188,3 +188,104 @@ fn escape_closes_the_dialog_without_sending(cx: &mut TestAppContext) {
     assert!(r.root.read_with(r.cx, |r, _| r.entry_dialog().is_none()));
     assert_eq!(r.progress(), Some(0));
 }
+
+#[gpui::test]
+fn the_undo_line_sits_over_the_screen_with_focus_on_undo(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.open();
+    r.click("entry-delete");
+    r.click("entry-delete-yes");
+    r.draw();
+    let bar = r.cx.debug_bounds("entry-undo-bar").expect("the undo line");
+    let screen = r.cx.debug_bounds("screen").expect("the screen");
+    assert!(
+        bar.left() >= screen.left() && bar.right() <= screen.right(),
+        "{bar:?} clear of the sidebar, in {screen:?}"
+    );
+    let undo = r
+        .root
+        .read_with(r.cx, |r, _| r.undo_bar().cloned())
+        .unwrap();
+    assert!(
+        r.cx.update(|w, cx| undo.read(cx).focused(w)),
+        "Undo has focus"
+    );
+    r.cx.simulate_keystrokes("escape");
+    r.draw();
+    assert!(r.root.read_with(r.cx, |r, _| r.undo_bar().is_none()));
+    assert!(!r.listed(), "dismissed, still removed");
+}
+
+#[gpui::test]
+fn planning_one_more_and_back_to_planning_saves_as_shown(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.open();
+    r.click("entry-dialog-progress-plus");
+    let dialog = r
+        .root
+        .read_with(r.cx, |r, _| r.entry_dialog().cloned())
+        .unwrap();
+    dialog.update(r.cx, |d, cx| {
+        d.set_status(tracker::ListStatus::Planning, cx);
+    });
+    let shown = dialog.read_with(r.cx, |d, _| d.draft().clone());
+    r.click("entry-save:true");
+    let view = r
+        .services
+        .read_with(r.cx, |s, _| s.entry_view(KEY))
+        .unwrap();
+    assert_eq!(
+        view.values, shown,
+        "the services hold what the dialog showed"
+    );
+    assert_eq!(
+        view.values.status,
+        Some(domain::tracker::ListStatus::Planning)
+    );
+}
+
+#[gpui::test]
+fn a_save_on_an_entry_removed_meanwhile_keeps_the_dialog_and_says_why(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.open();
+    r.click("entry-dialog-progress-plus");
+    r.services
+        .update(r.cx, |s, cx| s.delete_entry(KEY, cx))
+        .expect("removed");
+    r.draw();
+    r.click("entry-save:true");
+    assert!(
+        r.root.read_with(r.cx, |r, _| r.entry_dialog().is_some()),
+        "still open"
+    );
+    assert!(
+        r.cx.debug_bounds("entry-dialog-error:entry-blocked-deleting")
+            .is_some()
+    );
+    let dialog = r
+        .root
+        .read_with(r.cx, |r, _| r.entry_dialog().cloned())
+        .unwrap();
+    assert_eq!(dialog.read_with(r.cx, |d, _| d.draft().progress), 1, "kept");
+}
+
+#[gpui::test]
+fn a_progress_moved_meanwhile_asks_which_to_keep(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.open();
+    r.click("entry-dialog-progress-plus");
+    r.click("entry-dialog-progress-plus");
+    // The header, or a sync, moved it to 5 behind the dialog.
+    r.services
+        .update(r.cx, |s, cx| {
+            s.edit_entry(KEY, &domain::entry::EntryChange::Progress(5), cx)
+        })
+        .expect("sent");
+    r.draw();
+    r.click("entry-save:true");
+    assert!(r.cx.debug_bounds("entry-progress-question").is_some());
+    assert_eq!(r.progress(), Some(5), "nothing sent before the answer");
+    r.click("entry-keep-mine");
+    assert!(r.root.read_with(r.cx, |r, _| r.entry_dialog().is_none()));
+    assert_eq!(r.progress(), Some(2), "the dialog's count");
+}
