@@ -1004,21 +1004,24 @@ impl Engine {
         }
     }
 
-    fn read_remote(&self, s: &Session) -> Result<RemoteSnapshot, Error> {
+    fn read_remote(
+        &self,
+        s: &Session,
+    ) -> Result<(RemoteSnapshot, Option<tracker::ScoreFormat>), Error> {
         let mut snap = RemoteSnapshot {
             owner: Some(s.viewer.id),
             ..RemoteSnapshot::default()
         };
-        let lists = self.tracker.capabilities().custom_lists;
         for kind in [MediaKind::Anime, MediaKind::Manga] {
             snap.entries
                 .extend(self.tracker.list(&s.token, s.viewer.id, kind)?);
-            if lists {
-                let names = self.tracker.custom_lists(&s.token, kind)?;
-                snap.custom_lists.insert(kind, names);
-            }
         }
-        Ok(snap)
+        // The list names and the score format, in one read.
+        let options = self.tracker.list_options(&s.token)?;
+        if self.tracker.capabilities().custom_lists {
+            snap.custom_lists = options.custom_lists;
+        }
+        Ok((snap, options.score_format))
     }
 
     /// Runs one pass.
@@ -1028,7 +1031,10 @@ impl Engine {
             Err(report) => return *report,
         };
         let remote = match self.read_remote(&s) {
-            Ok(r) => r,
+            Ok((r, format)) => {
+                self.entries.score_format = format;
+                r
+            }
             Err(e) => return self.failed(&e),
         };
         match self.reconcile(&s, remote, now) {
@@ -1323,6 +1329,30 @@ impl Engine {
             }
         }
 
+        // Entry edits, after the adds and progress above, so an entry
+        // added in this pass is there to edit.
+        let mut refused_edits = Vec::new();
+        let mut edit_unsure = false;
+        if stopped_by.is_none() {
+            let sent = entries::send(
+                &mut entries::Pass {
+                    store,
+                    tracker: self.tracker.as_ref(),
+                    key,
+                    account: &account,
+                    token: &s.token,
+                    user: s.viewer.id,
+                    backup_dir: &self.backup_dir,
+                    state: &mut self.entries,
+                },
+                &mut remote,
+                now,
+            )?;
+            refused_edits = sent.refused;
+            edit_unsure = sent.unsure;
+            stopped_by = sent.stopped_by;
+        }
+
         // Works waiting for the user, kept for the next start and the
         // indicator. Their links keep the base they were found against.
         let held: Vec<SyncConflict> = by_work
@@ -1414,7 +1444,7 @@ impl Engine {
             }
             // A refusal is not retried on a timer: the next pass, from
             // new progress or the user, tries again up to MAX_ATTEMPTS.
-            None if !plan.deferred.is_empty() || add_unsure => {
+            None if !plan.deferred.is_empty() || add_unsure || edit_unsure => {
                 (refusal.map(|e| e.to_string()), Some(Duration::from_mins(1)))
             }
             None => (refusal.map(|e| e.to_string()), None),
@@ -1426,7 +1456,7 @@ impl Engine {
             retry_in,
             reach,
             refused_adds,
-            refused_edits: Vec::new(),
+            refused_edits,
             entries_due_in: self.entries_due_in(now),
         })
     }

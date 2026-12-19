@@ -160,3 +160,14 @@ answers:
 - **Keep the tracker** is `Keep::Tracker`. The edit is dropped.
 
 Each field is held alone; the entry's other edits still go.
+
+## Limits to know
+
+- The lists kept for the next start leave out notes and dates, which
+  are private. Before the first pass of a run, those fields read as
+  empty. An edit made then is asked about if the tracker had a value;
+  it is never overwritten. Until a pass has read them, show these
+  fields as loading.
+- Score conversion between formats is the app's own: the tracker does
+  not document its rounding. It is used for ordering only. Scores are
+  always sent in the account's format.

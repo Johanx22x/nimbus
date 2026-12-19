@@ -284,3 +284,379 @@ impl Engine {
             .map(|at| at.duration_since(now).unwrap_or_default() + Duration::from_millis(100))
     }
 }
+
+/// What one pass's entry sends came to.
+#[derive(Debug, Default)]
+pub(super) struct Sent {
+    /// Edits taken back, for the screens.
+    pub(super) refused: Vec<EditRefusal>,
+    /// A failure that stops the sync for now: the session, or one that
+    /// may pass. Every edit not sent waits, without counting a try.
+    pub(super) stopped_by: Option<tracker::Error>,
+    /// An edit failed in a way that may pass: tried again soon.
+    pub(super) unsure: bool,
+}
+
+/// What [`send`] works with.
+pub(super) struct Pass<'a> {
+    pub(super) store: &'a storage::Store,
+    pub(super) tracker: &'a dyn tracker::Tracker,
+    pub(super) key: &'a domain::tracker::TrackerKey,
+    pub(super) account: &'a domain::tracker::AccountId,
+    pub(super) token: &'a tracker::AccessToken,
+    pub(super) user: UserId,
+    pub(super) backup_dir: &'a std::path::Path,
+    pub(super) state: &'a mut State,
+}
+
+/// How one failed call ends for the rows it carried.
+enum Failed {
+    /// Stop the pass; the rows wait.
+    Stop(tracker::Error),
+    /// Taken back for good.
+    Refused(String),
+    /// Counted as a try; tried again.
+    Retry(String),
+}
+
+fn failed(e: tracker::Error, attempts: u32) -> Failed {
+    if e.needs_login() || e.is_transient() {
+        Failed::Stop(e)
+    } else if super::refuses(&e) || attempts + 1 >= super::MAX_ATTEMPTS {
+        Failed::Refused(e.to_string())
+    } else {
+        Failed::Retry(e.to_string())
+    }
+}
+
+/// The write that sends `values`, one per field.
+fn write_of(
+    e: &tracker::ListEntry,
+    format: Option<ScoreFormat>,
+    sends: &[(EntryField, FieldValue)],
+    lists: Option<Vec<String>>,
+) -> tracker::EntryWrite {
+    use crate::services::entry::to_partial;
+    let mut w = tracker::EntryWrite::new(e.media.kind, e.media.id);
+    w.entry = e.entry_id;
+    w.account_format = format;
+    for (field, value) in sends {
+        match (field, value) {
+            (EntryField::Status, FieldValue::Status(Some(s))) => {
+                w.status = Some(crate::services::convert::to_remote_status(*s));
+            }
+            (EntryField::Progress, FieldValue::Count(n)) => w.progress = Some(*n),
+            (EntryField::Volumes, FieldValue::Count(n)) => w.volumes = Some(*n),
+            (EntryField::Repeat, FieldValue::Count(n)) => w.repeat = Some(*n),
+            (EntryField::Score, FieldValue::Score(s)) => w.score = Some(*s),
+            (EntryField::Started, FieldValue::Date(d)) => w.started = Some(d.map(to_partial)),
+            (EntryField::Completed, FieldValue::Date(d)) => w.completed = Some(d.map(to_partial)),
+            (EntryField::Notes, FieldValue::Text(t)) => w.notes = Some(t.clone()),
+            (EntryField::Private, FieldValue::Flag(b)) => w.private = Some(*b),
+            (EntryField::Hidden, FieldValue::Flag(b)) => w.hidden = Some(*b),
+            _ => {}
+        }
+    }
+    w.custom_lists = lists;
+    w
+}
+
+/// Sends the entry edits that are due, after the pass's other pushes,
+/// against a fresh read of each entry: per field, what only this device
+/// changed goes, what both changed is asked, and the rest is done (ADR
+/// 0016, entry fields). `remote` is kept as the tracker has it now.
+///
+/// # Errors
+///
+/// Database errors.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one work's send, in the order it runs, reads best whole"
+)]
+pub(super) fn send(
+    p: &mut Pass<'_>,
+    remote: &mut crate::services::model::RemoteSnapshot,
+    now: SystemTime,
+) -> storage::Result<Sent> {
+    let mut out = Sent::default();
+    let edits = p.store.entry_edits(p.key)?;
+    if edits.is_empty() {
+        return Ok(out);
+    }
+    let held = p.store.entry_conflicts(p.key)?;
+    let mut asked: Vec<EntryConflict> = held
+        .iter()
+        .filter(|c| edits.iter().any(|e| e.key == c.key && e.field == c.field))
+        .cloned()
+        .collect();
+    let waiting =
+        |e: &domain::entry::QueuedEdit| held.iter().any(|c| c.key == e.key && c.field == e.field);
+    let at = Timestamp::from_system_time(now);
+    let format = p.state.score_format;
+    // Works in the order their first edit was made.
+    let mut works: Vec<domain::entry::EntryKey> = Vec::new();
+    for e in &edits {
+        if !works.contains(&e.key) {
+            works.push(e.key.clone());
+        }
+    }
+    let take_back = |out: &mut Sent,
+                     key: &domain::entry::EntryKey,
+                     rows: &[&domain::entry::QueuedEdit],
+                     why: Refused|
+     -> storage::Result<()> {
+        for r in rows {
+            p.store.entry_edit_ack(r.id)?;
+        }
+        if let Some(wk) = crate::services::entry::work_key(key) {
+            out.refused.push(EditRefusal {
+                key: wk,
+                fields: rows.iter().map(|r| r.field.clone()).collect(),
+                why,
+            });
+        }
+        Ok(())
+    };
+    'works: for key in works {
+        let Some(wk) = crate::services::entry::work_key(&key) else {
+            continue;
+        };
+        let rows: Vec<&domain::entry::QueuedEdit> = edits
+            .iter()
+            .filter(|e| e.key == key && !waiting(e))
+            .collect();
+
+        // The favourite is not part of the entry: it goes first, alone.
+        if let Some(f) = rows.iter().find(|r| r.field == EntryField::Favourite) {
+            let FieldValue::Flag(on) = f.value else {
+                p.store.entry_edit_ack(f.id)?;
+                continue;
+            };
+            match p.tracker.set_favourite(p.token, wk.kind, wk.id, on) {
+                Ok(now) => {
+                    p.state.favourites.insert(wk, now.on);
+                    p.store.entry_edit_ack(f.id)?;
+                }
+                Err(e) => match failed(e, f.attempts) {
+                    Failed::Stop(e) => {
+                        out.stopped_by = Some(e);
+                        break 'works;
+                    }
+                    Failed::Refused(why) => {
+                        take_back(&mut out, &key, &[*f], Refused::Tracker(why))?;
+                    }
+                    Failed::Retry(why) => {
+                        p.store.entry_edit_fail(f.id, &why)?;
+                        out.unsure = true;
+                    }
+                },
+            }
+        }
+
+        let fields: Vec<&domain::entry::QueuedEdit> = rows
+            .iter()
+            .copied()
+            .filter(|r| r.field != EntryField::Favourite)
+            .collect();
+        if fields.is_empty() {
+            continue;
+        }
+        // A removal not due yet holds the entry: its undo window is open.
+        let delete = fields
+            .iter()
+            .find(|r| r.field == EntryField::Delete)
+            .copied();
+        if delete.is_some_and(|d| d.not_before.is_some_and(|nb| nb > at)) {
+            continue;
+        }
+        let fresh = match p.tracker.entry(p.token, p.user, wk.kind, wk.id) {
+            Ok(e) => e,
+            Err(e) => match failed(e, 0) {
+                Failed::Stop(e) => {
+                    out.stopped_by = Some(e);
+                    break;
+                }
+                Failed::Refused(_) | Failed::Retry(_) => {
+                    out.unsure = true;
+                    continue;
+                }
+            },
+        };
+
+        if let Some(d) = delete {
+            let Some(entry) = fresh else {
+                // Already gone: nothing to remove, nothing else to send.
+                p.store.entry_edits_drop_entry(p.key, p.account, &key)?;
+                remote
+                    .entries
+                    .retain(|e| !(e.media.kind == wk.kind && e.media.id == wk.id));
+                continue;
+            };
+            let now_values = values_of(&entry, format);
+            let print = FieldValue::Fingerprint(now_values.fingerprint());
+            if print != d.base {
+                // Changed on the tracker since the user chose to remove
+                // it: asked, never removed blind.
+                asked.push(EntryConflict {
+                    key: key.clone(),
+                    field: EntryField::Delete,
+                    base: d.base.clone(),
+                    device: d.value.clone(),
+                    device_at: d.enqueued_at,
+                    tracker: print,
+                    tracker_entry: Some(now_values),
+                    tracker_at: entry.updated_at.map(Timestamp::from_system_time),
+                });
+                remote.upsert(entry);
+                continue;
+            }
+            let editor = tracker::editor::ListEditor::new(p.tracker, p.token, p.user, p.backup_dir);
+            let op = tracker::editor::ListOp::RemoveEntry {
+                kind: wk.kind,
+                media: wk.id,
+            };
+            match editor.apply(&op) {
+                Ok(_) => {
+                    p.store.entry_edits_drop_entry(p.key, p.account, &key)?;
+                    remote
+                        .entries
+                        .retain(|e| !(e.media.kind == wk.kind && e.media.id == wk.id));
+                }
+                Err(e) => match failed(e, d.attempts) {
+                    Failed::Stop(e) => {
+                        out.stopped_by = Some(e);
+                        break;
+                    }
+                    Failed::Refused(why) => {
+                        take_back(&mut out, &key, &[d], Refused::Tracker(why))?;
+                        remote.upsert(entry);
+                    }
+                    Failed::Retry(why) => {
+                        p.store.entry_edit_fail(d.id, &why)?;
+                        out.unsure = true;
+                    }
+                },
+            }
+            continue;
+        }
+
+        let Some(entry) = fresh else {
+            // Removed on the tracker: there is nothing to edit.
+            take_back(
+                &mut out,
+                &key,
+                &fields,
+                Refused::Tracker("the entry is gone".into()),
+            )?;
+            continue;
+        };
+        let theirs = values_of(&entry, format);
+        let names = remote
+            .custom_lists
+            .get(&wk.kind)
+            .cloned()
+            .unwrap_or_default();
+        let mut sends: Vec<(EntryField, FieldValue)> = Vec::new();
+        let mut sent_rows: Vec<&domain::entry::QueuedEdit> = Vec::new();
+        let mut lists = theirs.lists.clone();
+        let mut lists_touched = false;
+        for r in &fields {
+            let tracker_value = theirs.get(&r.field);
+            let mut decision = domain::entry::decide(&r.field, &r.base, &r.value, &tracker_value);
+            // Moving a planned work to current gives way to the tracker
+            // moving it anywhere else.
+            if r.field == EntryField::Status
+                && r.base == FieldValue::Status(Some(domain::tracker::ListStatus::Planning))
+                && r.value == FieldValue::Status(Some(domain::tracker::ListStatus::Current))
+                && decision == domain::entry::Decision::Ask
+            {
+                decision = domain::entry::Decision::Done;
+            }
+            match decision {
+                domain::entry::Decision::Done => {
+                    p.store.entry_edit_ack(r.id)?;
+                }
+                domain::entry::Decision::Ask => asked.push(EntryConflict {
+                    key: key.clone(),
+                    field: r.field.clone(),
+                    base: r.base.clone(),
+                    device: r.value.clone(),
+                    device_at: r.enqueued_at,
+                    tracker: tracker_value,
+                    tracker_entry: None,
+                    tracker_at: entry.updated_at.map(Timestamp::from_system_time),
+                }),
+                domain::entry::Decision::Send(v) => {
+                    if let (EntryField::List(name), FieldValue::Flag(member)) = (&r.field, &v) {
+                        let exists = names.iter().any(|n| tracker::same_list_name(n, name));
+                        if *member && !exists {
+                            take_back(&mut out, &key, &[*r], Refused::ListGone)?;
+                            continue;
+                        }
+                        if *member {
+                            lists.insert(name.clone());
+                        } else {
+                            lists.retain(|n| !tracker::same_list_name(n, name));
+                        }
+                        lists_touched = true;
+                    } else {
+                        sends.push((r.field.clone(), v));
+                    }
+                    sent_rows.push(r);
+                }
+            }
+        }
+        if sent_rows.is_empty() {
+            remote.upsert(entry);
+            continue;
+        }
+        // Every list in the tracker's order; any it no longer has goes.
+        let lists = lists_touched.then(|| {
+            names
+                .iter()
+                .filter(|n| lists.iter().any(|l| tracker::same_list_name(l, n)))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let write = write_of(&entry, format, &sends, lists);
+        if write.is_empty() {
+            for r in &sent_rows {
+                p.store.entry_edit_ack(r.id)?;
+            }
+            remote.upsert(entry);
+            continue;
+        }
+        let attempts = sent_rows.iter().map(|r| r.attempts).max().unwrap_or(0);
+        match p.tracker.save_entry(p.token, &write) {
+            Ok(saved) => {
+                for r in &sent_rows {
+                    p.store.entry_edit_ack(r.id)?;
+                }
+                remote.upsert(saved);
+            }
+            Err(e) => {
+                remote.upsert(entry);
+                match failed(e, attempts) {
+                    Failed::Stop(e) => {
+                        out.stopped_by = Some(e);
+                        break;
+                    }
+                    Failed::Refused(why) => {
+                        take_back(&mut out, &key, &sent_rows, Refused::Tracker(why))?;
+                    }
+                    Failed::Retry(why) => {
+                        for r in &sent_rows {
+                            p.store.entry_edit_fail(r.id, &why)?;
+                        }
+                        out.unsure = true;
+                    }
+                }
+            }
+        }
+    }
+    p.store.set_entry_conflicts(p.key, p.account, asked)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;
