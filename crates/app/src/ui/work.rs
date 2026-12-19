@@ -37,7 +37,6 @@ use super::{
     kind_badge,
     layout::{self, ContentBox, page_row},
     library::progress_line,
-    lists::OpenListDialog,
     remote_work, status_badge,
     tracked::{Tracked, TrackedHost},
     work_details::{self as details, Load, Main, Part, Sections, Tab},
@@ -256,7 +255,6 @@ impl TrackedHost for WorkView {
 
 impl EventEmitter<Navigate> for WorkView {}
 impl EventEmitter<super::discover::OpenDiscover> for WorkView {}
-impl EventEmitter<OpenListDialog> for WorkView {}
 impl EventEmitter<OpenEntryDialog> for WorkView {}
 impl EventEmitter<Back> for WorkView {}
 impl EventEmitter<ReadChapter> for WorkView {}

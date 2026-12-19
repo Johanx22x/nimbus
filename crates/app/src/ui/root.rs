@@ -257,14 +257,6 @@ impl AppRoot {
         )
         .detach();
         Self::wire_reading(&reading, &work, cx);
-        cx.subscribe_in(
-            &work,
-            window,
-            |this, _, request: &OpenListDialog, window, cx| {
-                this.open_dialog(request.clone(), window, cx);
-            },
-        )
-        .detach();
         cx.subscribe(&inbox, |this, _, event: &LinkEvent, cx| match *event {
             // The first run shows the account panel itself.
             LinkEvent::Arrived(UriTarget::Auth) if Prefs::settings(cx).first_run.is_none() => {

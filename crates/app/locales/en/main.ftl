@@ -358,7 +358,6 @@ meta-chapters = { $count ->
 ## Lists
 
 list-new-title = New list
-list-add-title = Add to list
 list-name-note = Name, shown on your tracker too
 list-name-placeholder = Weekend reads
 list-check = Review
@@ -367,8 +366,6 @@ list-review-note = This is exactly what will be sent. Nothing has changed yet.
 list-review-backup = Your lists are backed up before the first change.
 list-confirm = Confirm
 list-applying = Sending…
-list-pick-note = Pick a list
-list-pick-none = This work is already in all your lists.
 list-untitled = Untitled list
 list-error-signed-out = Sign in to change your lists.
 list-error-expired = Your sign-in has expired. Sign in again to change your lists.

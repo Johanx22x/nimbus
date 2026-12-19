@@ -361,7 +361,6 @@ meta-chapters = { $count ->
 ## Lists
 
 list-new-title = Nueva lista
-list-add-title = Añadir a una lista
 list-name-note = Nombre, también visible en tu tracker
 list-name-placeholder = Para el finde
 list-check = Revisar
@@ -370,8 +369,6 @@ list-review-note = Esto es exactamente lo que se enviará. Todavía no ha cambia
 list-review-backup = Se hace una copia de tus listas antes del primer cambio.
 list-confirm = Confirmar
 list-applying = Enviando…
-list-pick-note = Elige una lista
-list-pick-none = Esta obra ya está en todas tus listas.
 list-untitled = Lista sin título
 list-error-signed-out = Inicia sesión para cambiar tus listas.
 list-error-expired = Tu sesión ha caducado. Vuelve a iniciar sesión para cambiar tus listas.
