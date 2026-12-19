@@ -72,6 +72,8 @@ pub enum Event {
     Status(SyncStatus),
     /// A scan started (`true`) or ended.
     Scanning(bool),
+    /// A catalogue read finished, with the covers it found.
+    Upstream(Vec<(tracker::sync::WorkKey, tracker::ImageUrl)>),
     /// A scan finished; this many entries in the folders were skipped.
     Skipped(usize),
 }

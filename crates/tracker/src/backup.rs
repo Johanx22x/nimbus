@@ -514,6 +514,7 @@ mod tests {
             Ok(Viewer {
                 id: UserId(7),
                 name: "Fictional".into(),
+                display_adult: None,
             })
         }
         fn list(

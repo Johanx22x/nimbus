@@ -79,10 +79,38 @@ fn viewer_is_read_and_sends_the_query() {
         v,
         Viewer {
             id: UserId(42),
-            name: "FictionalUser".into()
+            name: "FictionalUser".into(),
+            display_adult: None,
         }
     );
     assert_eq!(sent(&server, 0)["query"], queries::VIEWER);
+}
+
+#[test]
+fn the_viewer_carries_the_accounts_adult_option_when_it_says() {
+    let (c, _server) = client(vec![
+        Canned::json(
+            200,
+            r#"{"data":{"Viewer":{"id":1,"name":"A","options":{"displayAdultContent":true}}}}"#,
+        ),
+        Canned::json(
+            200,
+            r#"{"data":{"Viewer":{"id":1,"name":"A","options":{"displayAdultContent":false}}}}"#,
+        ),
+        Canned::json(
+            200,
+            r#"{"data":{"Viewer":{"id":1,"name":"A","options":{"displayAdultContent":null}}}}"#,
+        ),
+        Canned::json(
+            200,
+            r#"{"data":{"Viewer":{"id":1,"name":"A","options":null}}}"#,
+        ),
+    ]);
+    let read = |c: &Client| c.viewer(&token()).unwrap().display_adult;
+    assert_eq!(read(&c), Some(true));
+    assert_eq!(read(&c), Some(false));
+    assert_eq!(read(&c), None);
+    assert_eq!(read(&c), None);
 }
 
 #[test]

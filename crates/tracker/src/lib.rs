@@ -57,6 +57,11 @@ pub use token::AccessToken;
 /// store entry, so the app needs no adapter's name.
 pub const DEFAULT_ID: &str = anilist::ID;
 
+/// The hosts the image URLs of the [`default_client`] adapter may point
+/// to, for an image fetcher's allowlist, so the app needs no adapter's
+/// name.
+pub const DEFAULT_IMAGE_HOSTS: &[&str] = anilist::catalog::IMAGE_HOSTS;
+
 /// The adapter the app uses, with its registered client ids read from
 /// the environment (ADR 0006).
 #[must_use]

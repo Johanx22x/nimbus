@@ -6,15 +6,14 @@
 //! library" ranks local works and tracker entries as you type; "From the
 //! tracker" asks the [`SearchSource`](crate::services::search::SearchSource)
 //! once the typing pauses for [`DEBOUNCE`]; "Go to" lists the screens.
-//! A tracker hit outside the library shows greyed out: the page for such
-//! a work comes later.
+//! A tracker hit outside the library opens the work's read-only page.
 //!
 //! ↑ and ↓ move between the results that open, Enter opens, Esc or a
 //! click outside closes. Focus stays inside while it is open, and the
 //! root view puts it back where it was when it closes, or on the new
 //! screen when a result opened one.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -70,7 +69,7 @@ pub enum Row {
     /// library index.
     Library(usize),
     /// A work the tracker found that is not in the library: an index into
-    /// the tracker hits. Not openable until the app can show such a work.
+    /// the tracker hits. Opens the work's page from the tracker.
     Tracker(usize),
     /// A screen, with its label.
     Go(Route, &'static str),
@@ -221,7 +220,7 @@ impl Palette {
     fn route(&self, row: Row) -> Option<Route> {
         match row {
             Row::Library(ix) => self.item(ix).map(|i| Route::Work(i.key)),
-            Row::Tracker(_) => None,
+            Row::Tracker(ix) => self.hit(ix).map(|h| Route::Work(WorkKey::Remote(h.key))),
             Row::Go(route, _) => Some(route),
         }
     }
@@ -297,9 +296,20 @@ impl Palette {
         // keystroke's search runs.
         self.search = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
-            let hits = cx
-                .background_spawn(async move { source.search(&query) })
-                .await;
+            // On the source's own runner: a tracker search may wait for
+            // seconds, and must not hold one of GPUI's shared threads.
+            let (tx, rx) = async_channel::bounded(1);
+            let searcher = Arc::clone(&source);
+            source.run(Box::new(move || {
+                let _ = tx.send_blocking(searcher.search(&query));
+            }));
+            let Ok(hits) = rx.recv().await else {
+                // The search never ran or never answered: no tracker
+                // hits, and no longer searching.
+                tracing::warn!("a tracker search did not finish");
+                let _ = this.update(cx, |this, cx| this.apply_hits(generation, Vec::new(), cx));
+                return;
+            };
             let _ = this.update(cx, |this, cx| this.apply_hits(generation, hits, cx));
         }));
     }
@@ -424,8 +434,6 @@ impl Palette {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.open(ix, cx)))
             })
-            // Greyed out: the app cannot show this work yet.
-            .when(!openable, |d| d.opacity(0.55))
             .when_some(tab, |d, tab| d.child(kind_badge(tab, cx)))
             .when(tab.is_none(), |d| {
                 d.child(div().text_color(c.accent).child("→"))

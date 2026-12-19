@@ -8,7 +8,10 @@
 //! crate's secret store (ADR 0006), which never reads or writes a file.
 //! Tests hand in a token directly, or use a fake store.
 
-use std::time::SystemTime;
+use std::{
+    sync::{Arc, PoisonError, RwLock},
+    time::SystemTime,
+};
 
 use tracker::{
     AccessToken, Tracker, Viewer,
@@ -198,6 +201,30 @@ impl TokenSource for LazyKeyring {
     }
 }
 
+/// The sync worker's current session, shared read-only with the
+/// catalogue reads (search, airing, work pages) so they go out with the
+/// same token, or with none while there is no session. Kept in memory
+/// only, like the session itself.
+#[derive(Clone, Default)]
+pub struct SharedSession(Arc<RwLock<Option<Session>>>);
+
+impl SharedSession {
+    /// Replaces the session, or clears it with `None`.
+    pub fn set(&self, session: Option<Session>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = session;
+    }
+
+    /// The session, unless its token has expired by `now`.
+    #[must_use]
+    pub fn get(&self, now: SystemTime) -> Option<Session> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .filter(|s| !matches!(s.token.expiry(now), Expiry::Expired { .. }))
+    }
+}
+
 /// A secret store for tests: it keeps the token in memory, records what
 /// was saved and removed, and can be told to fail.
 #[cfg(test)]
@@ -269,5 +296,35 @@ impl TokenSource for FakeSecrets {
 
     fn persistent(&self) -> bool {
         !self.state().no_service
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use tracker::{UserId, Viewer};
+
+    use super::*;
+
+    #[test]
+    fn a_shared_session_is_not_handed_out_past_its_token_expiry() {
+        // A token that states it ends at 1 700 000 100 s.
+        let token =
+            AccessToken::parse("eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjE3MDAwMDAxMDB9.c2ln").unwrap();
+        let shared = SharedSession::default();
+        shared.set(Some(Session {
+            token,
+            viewer: Viewer {
+                id: UserId(7),
+                name: "example-reader".into(),
+                display_adult: Some(true),
+            },
+        }));
+        let at = |s| UNIX_EPOCH + Duration::from_secs(s);
+        assert!(shared.get(at(1_700_000_100 - 60)).is_some());
+        assert!(shared.get(at(1_700_000_100)).is_none(), "expired");
+        shared.set(None);
+        assert!(shared.get(at(0)).is_none());
     }
 }

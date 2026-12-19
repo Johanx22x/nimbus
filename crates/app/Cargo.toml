@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 domain = { path = "../domain" }
+fetch = { path = "../fetch" }
 parser = { path = "../parser" }
 reader = { path = "../reader" }
 storage = { path = "../storage" }

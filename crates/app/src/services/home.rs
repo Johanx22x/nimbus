@@ -4,9 +4,9 @@
 //! What Home shows, picked from the library: the Spotlight slides, the
 //! seven days of "This week" and "Recently added". Pure: no I/O, no GPUI.
 //!
-//! Airing times come through [`AiringSource`]. The tracker's airing query
-//! is not built yet, so the app uses [`NoAiring`] and the sections that
-//! need it stay quiet; tests use [`FixedAiring`].
+//! Airing times come through [`AiringSource`]: the catalogue's cache
+//! ([`super::airing::CatalogAiring`]) in the app, [`NoAiring`] without a
+//! tracker, and [`FixedAiring`] in tests.
 
 use std::time::SystemTime;
 
@@ -29,15 +29,15 @@ pub struct Airing {
 
 /// Where airing times come from.
 ///
-/// The real source will answer from what the sync worker last fetched, so
-/// a call never waits on the network and may be made on the UI thread.
+/// A call never waits on the network and may be made on the UI thread:
+/// the real source answers from memory and fetches in the background,
+/// and [`super::Changed::Upstream`] says when new times arrived.
 pub trait AiringSource: Send + Sync {
     /// The episodes of `works` that air in `from..until`, in any order.
     fn airings(&self, works: &[RemoteKey], from: SystemTime, until: SystemTime) -> Vec<Airing>;
 }
 
-/// No airing times: what the app uses until the tracker's airing query
-/// lands.
+/// No airing times: what the app uses without a tracker.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoAiring;
 

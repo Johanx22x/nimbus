@@ -80,6 +80,7 @@ pub(crate) fn fixture() -> Fixture {
     let fake = Arc::new(FakeTracker::new(Viewer {
         id: UserId(7),
         name: "example-reader".into(),
+        display_adult: None,
     }));
     fake.put_entry(fake::entry(
         MediaKind::Manga,
@@ -481,6 +482,7 @@ fn given_up_changes_never_crowd_out_new_ones() {
     let fake = Arc::new(FakeTracker::new(Viewer {
         id: OWNER,
         name: "example-reader".into(),
+        display_adult: None,
     }));
     for n in 1..=22 {
         fake.put_entry(fake::entry(
@@ -778,4 +780,30 @@ fn asking_for_a_sync_gives_given_up_changes_another_try() {
     let report = e.cycle(now());
     assert_eq!(update_counts(&f), [2]);
     assert_eq!((report.status.pending, report.status.refused), (0, 0));
+}
+
+#[test]
+fn the_shared_session_follows_every_change_at_once() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    let shared = crate::services::session::SharedSession::default();
+    e.share_session(shared.clone());
+    let open = |shared: &crate::services::session::SharedSession| shared.get(now()).is_some();
+    assert!(!open(&shared));
+    e.cycle(now());
+    assert!(open(&shared), "opened during the pass");
+    e.sign_out();
+    assert!(!open(&shared), "a sign-out clears it at once");
+    e.sign_in(&token());
+    assert!(!open(&shared), "a new sign-in waits for its check");
+    e.cycle(now());
+    assert!(open(&shared));
+    e.reset_session();
+    assert!(!open(&shared), "a reset clears it");
+    e.cycle(now());
+    assert!(open(&shared));
+    // The tracker refuses the token during a pass.
+    f.fake.fail_next(Error::Unauthorized);
+    e.cycle(now());
+    assert!(!open(&shared), "a refused token clears it");
 }

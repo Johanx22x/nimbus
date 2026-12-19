@@ -14,12 +14,17 @@
 //!   The source names the works it returns in [`Listing::title`], as they
 //!   need not be in the library.
 //!
-//! The call runs off the UI thread and may fail: a source backed by the
-//! network answers [`ScheduleError::Offline`] when it cannot reach the
-//! tracker. Until the tracker-backed source lands, the app uses
-//! [`FromAiring`] over Home's [`AiringSource`], which answers
-//! [`Query::Works`] and has nothing for [`Query::Everything`]; tests use
-//! [`FixedSchedule`].
+//! The call never blocks: a source backed by the network answers from
+//! what it has and says, in [`Schedule::pending`], that a read is still
+//! under way. The screen asks again when the services announce new data
+//! ([`super::Changed::Upstream`]). It may fail: such a source answers
+//! [`ScheduleError::Offline`] when it cannot reach the tracker, and marks
+//! an answer cut short with [`Schedule::truncated`].
+//!
+//! With a tracker the app uses the catalogue's source
+//! ([`super::airing::CatalogSchedule`]); without one, [`FromAiring`] over
+//! Home's [`AiringSource`], which answers [`Query::Works`] and has nothing
+//! for [`Query::Everything`]. Tests use [`FixedSchedule`].
 //!
 //! # Days and weeks
 //!
@@ -119,6 +124,33 @@ pub struct Listing {
     pub title: Option<String>,
 }
 
+/// What a source answered for one window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Schedule {
+    /// The episodes it has, in any order.
+    pub listings: Vec<Listing>,
+    /// A read for the window is still under way: the source will have
+    /// more, or newer, episodes when the services announce new data.
+    /// Without listings the screen shows that it is loading; with some it
+    /// draws them meanwhile.
+    pub pending: bool,
+    /// More episodes air in the window than the source could read: what
+    /// there is shows, with a note that it is incomplete.
+    pub truncated: bool,
+}
+
+impl Schedule {
+    /// A complete answer of `listings`.
+    #[must_use]
+    pub fn ready(listings: Vec<Listing>) -> Self {
+        Self {
+            listings,
+            pending: false,
+            truncated: false,
+        }
+    }
+}
+
 /// Why the schedule could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleError {
@@ -130,10 +162,11 @@ pub enum ScheduleError {
 
 /// Where the schedule's airing times come from.
 ///
-/// [`ScheduleSource::airing`] may block on the network: the screen calls
-/// it off the UI thread.
+/// [`ScheduleSource::airing`] never blocks: it answers from what the source
+/// has, and a source that reads the network starts the read elsewhere and
+/// says it is [`Schedule::pending`].
 pub trait ScheduleSource: Send + Sync {
-    /// The episodes that air in `from..until` for `query`, in any order.
+    /// The episodes that air in `from..until` for `query`.
     ///
     /// # Errors
     ///
@@ -143,7 +176,7 @@ pub trait ScheduleSource: Send + Sync {
         query: &Query,
         from: SystemTime,
         until: SystemTime,
-    ) -> Result<Vec<Listing>, ScheduleError>;
+    ) -> Result<Schedule, ScheduleError>;
 }
 
 /// The schedule from Home's [`AiringSource`]: the user's works only.
@@ -158,8 +191,8 @@ impl ScheduleSource for FromAiring {
         query: &Query,
         from: SystemTime,
         until: SystemTime,
-    ) -> Result<Vec<Listing>, ScheduleError> {
-        Ok(match query {
+    ) -> Result<Schedule, ScheduleError> {
+        Ok(Schedule::ready(match query {
             Query::Works(works) => self
                 .0
                 .airings(works, from, until)
@@ -170,7 +203,7 @@ impl ScheduleSource for FromAiring {
                 })
                 .collect(),
             Query::Everything => Vec::new(),
-        })
+        }))
     }
 }
 
@@ -185,17 +218,18 @@ impl ScheduleSource for FixedSchedule {
         query: &Query,
         from: SystemTime,
         until: SystemTime,
-    ) -> Result<Vec<Listing>, ScheduleError> {
-        Ok(self
-            .0
-            .iter()
-            .filter(|l| match query {
-                Query::Works(works) => works.contains(&l.airing.work),
-                Query::Everything => true,
-            })
-            .filter(|l| l.airing.at >= from && l.airing.at < until)
-            .cloned()
-            .collect())
+    ) -> Result<Schedule, ScheduleError> {
+        Ok(Schedule::ready(
+            self.0
+                .iter()
+                .filter(|l| match query {
+                    Query::Works(works) => works.contains(&l.airing.work),
+                    Query::Everything => true,
+                })
+                .filter(|l| l.airing.at >= from && l.airing.at < until)
+                .cloned()
+                .collect(),
+        ))
     }
 }
 
@@ -541,6 +575,11 @@ pub struct Timetable {
     pub count: usize,
     /// The episodes drawn, for the next redraw as one airs.
     pub drawn: Vec<Airing>,
+    /// The source is still reading the window ([`Schedule::pending`]).
+    pub pending: bool,
+    /// The source could not read all of the window
+    /// ([`Schedule::truncated`]).
+    pub truncated: bool,
 }
 
 /// Lays out what the source answered for `cursor`'s window. All of it, so
@@ -549,19 +588,15 @@ pub struct Timetable {
 pub fn build(
     items: &[Item],
     scope: Scope,
-    listings: &[Listing],
+    answer: &Schedule,
     cursor: Cursor,
     today: Date,
     tz: &TimeZone,
 ) -> Timetable {
     let Some((from, until)) = cursor.window(tz) else {
-        return Timetable {
-            layout: Layout::Week(Vec::new()),
-            count: 0,
-            drawn: Vec::new(),
-        };
+        return Timetable::empty();
     };
-    let all = entries(items, scope, listings, from, until);
+    let all = entries(items, scope, &answer.listings, from, until);
     let layout = match cursor.view {
         View::Week => Layout::Week(week(cursor.anchor, today, &all, tz)),
         View::Month => Layout::Month(month(cursor.anchor, today, &all, tz)),
@@ -582,13 +617,30 @@ pub fn build(
         layout,
         count: all.len(),
         drawn,
+        pending: answer.pending,
+        truncated: answer.truncated,
+    }
+}
+
+impl Timetable {
+    /// Nothing to draw, and nothing more to come.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            layout: Layout::Week(Vec::new()),
+            count: 0,
+            drawn: Vec::new(),
+            pending: false,
+            truncated: false,
+        }
     }
 }
 
 /// What the screen shows in place of, or with, the schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// The source has not answered yet.
+    /// The source has not answered yet, or has nothing yet and is still
+    /// reading.
     Loading,
     /// "My lists" without an account: offer "Everything".
     NeedsAccount,
@@ -613,6 +665,7 @@ pub fn state(
     }
     match answer {
         None => State::Loading,
+        Some(Ok(t)) if t.count == 0 && t.pending => State::Loading,
         Some(Err(_)) => State::Failed,
         Some(Ok(t)) if t.count == 0 => State::Empty(scope),
         Some(Ok(_)) => State::Ready,
@@ -813,7 +866,7 @@ mod tests {
         let t = build(
             &items,
             Scope::Mine,
-            &late,
+            &Schedule::ready(late.to_vec()),
             cursor,
             cursor.anchor,
             &TimeZone::UTC,
@@ -863,7 +916,7 @@ mod tests {
         let t = build(
             &items,
             Scope::Everything,
-            &listings,
+            &Schedule::ready(listings.clone()),
             cursor,
             cursor.anchor,
             &TimeZone::UTC,
@@ -885,7 +938,7 @@ mod tests {
         let t = build(
             &items,
             Scope::Mine,
-            &listings,
+            &Schedule::ready(listings.to_vec()),
             cursor,
             cursor.anchor,
             &TimeZone::UTC,
@@ -895,7 +948,7 @@ mod tests {
         let t = build(
             &items,
             Scope::Mine,
-            &listings,
+            &Schedule::ready(listings.to_vec()),
             cursor,
             cursor.anchor,
             &TimeZone::UTC,
@@ -1088,7 +1141,7 @@ mod tests {
             build(
                 &[],
                 Scope::Everything,
-                &listings,
+                &Schedule::ready(listings.clone()),
                 cursor,
                 cursor.anchor,
                 &TimeZone::UTC,
@@ -1108,6 +1161,18 @@ mod tests {
             State::Empty(Scope::Everything)
         );
         assert_eq!(state(Scope::Mine, &signed_in, Some(&failed)), State::Failed);
+        // Still reading: loading while there is nothing, drawn once there
+        // is something.
+        let reading =
+            |t: Result<Timetable, ScheduleError>| t.map(|t| Timetable { pending: true, ..t });
+        assert_eq!(
+            state(Scope::Mine, &signed_in, Some(&reading(none.clone()))),
+            State::Loading
+        );
+        assert_eq!(
+            state(Scope::Mine, &signed_in, Some(&reading(some.clone()))),
+            State::Ready
+        );
         assert_eq!(state(Scope::Mine, &out, Some(&some)), State::NeedsAccount);
         assert_eq!(state(Scope::Mine, &out, None), State::NeedsAccount);
         assert_eq!(state(Scope::Everything, &out, Some(&some)), State::Ready);
@@ -1123,9 +1188,9 @@ mod tests {
         let mine = fixed
             .airing(&Query::Works(vec![key(1)]), at(0), at(24))
             .unwrap();
-        assert_eq!(mine, [listing(1, 1, at(1), None)]);
+        assert_eq!(mine, Schedule::ready(vec![listing(1, 1, at(1), None)]));
         let all = fixed.airing(&Query::Everything, at(0), at(24)).unwrap();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.listings.len(), 2);
 
         let home = FromAiring(Arc::new(home::FixedAiring(vec![Airing {
             work: key(1),
@@ -1135,7 +1200,10 @@ mod tests {
         let mine = home
             .airing(&Query::Works(vec![key(1)]), at(0), at(24))
             .unwrap();
-        assert_eq!(mine, [listing(1, 4, at(5), None)]);
-        assert_eq!(home.airing(&Query::Everything, at(0), at(24)), Ok(vec![]));
+        assert_eq!(mine, Schedule::ready(vec![listing(1, 4, at(5), None)]));
+        assert_eq!(
+            home.airing(&Query::Everything, at(0), at(24)),
+            Ok(Schedule::default())
+        );
     }
 }

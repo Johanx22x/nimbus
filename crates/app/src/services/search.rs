@@ -5,8 +5,8 @@
 //! titles and synonyms, and [`SearchSource`], the seam for the tracker's
 //! search. Pure: no I/O, no GPUI.
 //!
-//! The tracker's search is not built yet, so the app uses [`NoSearch`];
-//! tests use [`FixedSearch`].
+//! The app uses [`super::tracker_search::TrackerSearch`], [`NoSearch`]
+//! without a tracker; tests use [`FixedSearch`].
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -50,9 +50,17 @@ impl RemoteHit {
 pub trait SearchSource: Send + Sync {
     /// Works matching `query`, best first.
     fn search(&self, query: &str) -> Vec<RemoteHit>;
+
+    /// Runs `job`, a call to [`SearchSource::search`], where this source
+    /// makes its blocking calls, so it never holds one of GPUI's shared
+    /// threads. The default runs it at once, for sources that answer
+    /// from memory.
+    fn run(&self, job: super::catalog::Job) {
+        job();
+    }
 }
 
-/// No tracker search: what the app uses until the real one lands.
+/// No tracker search: what the app uses without a tracker.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoSearch;
 

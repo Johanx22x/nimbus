@@ -67,8 +67,9 @@ macro_rules! list_option_fields {
         )
     };
 }
-/// Who the token belongs to.
-pub const VIEWER: &str = "query Viewer { Viewer { id name } }";
+/// Who the token belongs to, with the account's own adult content
+/// option, so the app can follow it.
+pub const VIEWER: &str = "query Viewer { Viewer { id name options { displayAdultContent } } }";
 
 /// A user's whole list of one type, grouped by status (and custom lists).
 pub const LIST: &str = concat!(

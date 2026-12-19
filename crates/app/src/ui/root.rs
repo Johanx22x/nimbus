@@ -22,6 +22,7 @@ use super::{
     login::LoginView,
     palette::{Palette, PaletteEvent, TogglePalette},
     reading::{CloseReading, Reading, ReadingEvent},
+    remote_work::RemoteWorkView,
     schedule::ScheduleView,
     settings::SettingsView,
     work::WorkView,
@@ -38,7 +39,11 @@ use crate::{
     nav::{History, Route, WorkKey},
     prefs::Prefs,
     reader_view::Presentation,
-    services::{Services, convert, library::ListSel, sync::Notice},
+    services::{
+        Services, convert,
+        library::{self as lib, ListSel},
+        sync::Notice,
+    },
     shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
     theme::Theme,
 };
@@ -52,6 +57,8 @@ pub struct AppRoot {
     schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
     work: Entity<WorkView>,
+    /// The page of a work outside the user's lists.
+    remote_work: Entity<RemoteWorkView>,
     reading: Entity<Reading>,
     login: Entity<LoginView>,
     account: Entity<Account>,
@@ -70,6 +77,17 @@ pub struct AppRoot {
 }
 
 impl AppRoot {
+    /// Goes where `screen` asks.
+    fn follow_navigation<V: gpui::EventEmitter<Navigate>>(
+        screen: &Entity<V>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(screen, |this, _, Navigate(route), cx| {
+            this.navigate(*route, cx);
+        })
+        .detach();
+    }
+
     /// Builds the screens and focuses the root, so shortcuts work at once.
     pub fn new(
         images: Entity<ImageCache>,
@@ -81,6 +99,9 @@ impl AppRoot {
         let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
         let schedule = cx.new(|cx| ScheduleView::new(services.clone(), images.clone(), cx));
+        let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
+        cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
+            .detach();
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
         let reading = cx.new(|cx| Reading::new(services.clone(), images, cx));
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
@@ -105,18 +126,9 @@ impl AppRoot {
         })
         .detach();
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&home, |this, _, Navigate(route), cx| {
-            this.navigate(*route, cx);
-        })
-        .detach();
-        cx.subscribe(&library, |this, _, Navigate(route), cx| {
-            this.navigate(*route, cx);
-        })
-        .detach();
-        cx.subscribe(&schedule, |this, _, Navigate(route), cx| {
-            this.navigate(*route, cx);
-        })
-        .detach();
+        Self::follow_navigation(&home, cx);
+        Self::follow_navigation(&library, cx);
+        Self::follow_navigation(&schedule, cx);
         cx.subscribe_in(
             &library,
             window,
@@ -125,10 +137,7 @@ impl AppRoot {
             },
         )
         .detach();
-        cx.subscribe(&work, |this, _, Navigate(route), cx| {
-            this.navigate(*route, cx);
-        })
-        .detach();
+        Self::follow_navigation(&work, cx);
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
         Self::wire_reading(&reading, &work, cx);
@@ -162,6 +171,7 @@ impl AppRoot {
             schedule,
             library,
             work,
+            remote_work,
             reading,
             login,
             account,
@@ -358,8 +368,25 @@ impl AppRoot {
         self.sync_seen(cx);
         if let Route::Work(work) = self.history.current() {
             let label = self.back_label(cx);
+            if let Some(remote) = self.remote_only(work, cx) {
+                let label = label.clone();
+                self.remote_work
+                    .update(cx, |w, cx| w.open(remote, label, cx));
+            }
             self.work.update(cx, |w, cx| w.open(work, label, cx));
         }
+    }
+
+    /// The tracker work behind `key` when it is not in the library or the
+    /// lists: it gets the read-only page.
+    fn remote_only(&self, key: WorkKey, cx: &gpui::App) -> Option<tracker::sync::WorkKey> {
+        let WorkKey::Remote(remote) = key else {
+            return None;
+        };
+        let s = self.services.read(cx);
+        lib::find(s.local(), s.remote(), key)
+            .is_none()
+            .then_some(remote)
     }
 
     /// Shows `route`. The reader is not a screen of the history: it opens
@@ -721,6 +748,9 @@ impl Render for AppRoot {
             Route::Home => self.home.clone().into_any_element(),
             Route::Schedule => self.schedule.clone().into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
+            Route::Work(key) if self.remote_only(key, cx).is_some() => {
+                self.remote_work.clone().into_any_element()
+            }
             Route::Work(_) => self.work.clone().into_any_element(),
             // Never in the history: the reader opens over the screen.
             Route::Reader(_) => gpui::Empty.into_any_element(),
@@ -1683,7 +1713,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn tracker_hits_outside_the_library_cannot_be_opened(cx: &mut TestAppContext) {
+    fn tracker_hits_outside_the_library_open_their_page(cx: &mut TestAppContext) {
         use crate::ui::palette::DEBOUNCE;
         let (root, _, cx) = palette_root(cx);
         cx.simulate_keystrokes("ctrl-k");
@@ -1691,18 +1721,125 @@ mod tests {
         cx.executor().advance_clock(DEBOUNCE);
         cx.run_until_parked();
         assert_eq!(rows(&root, cx)[2], "tracker Kite Runner Days");
-        cx.simulate_keystrokes("down down down");
+        cx.simulate_keystrokes("down down");
         assert_eq!(
             root.read_with(cx, |r, cx| r.palette().unwrap().read(cx).selected()),
-            1,
-            "the highlight skips it"
+            2,
+            "the highlight reaches it"
         );
         let hit = cx.debug_bounds("palette-row-2").expect("the hit is drawn");
         cx.simulate_click(hit.center(), gpui::Modifiers::none());
-        root.read_with(cx, |r, _| {
-            assert!(r.palette().is_some(), "a click on it does nothing");
-            assert_eq!(r.history().current(), Route::Home);
+        cx.run_until_parked();
+        let remote = crate::nav::WorkKey::Remote(tracker::sync::WorkKey {
+            kind: RKind::Anime,
+            id: tracker::RemoteId(50),
         });
+        root.read_with(cx, |r, _| {
+            assert!(r.palette().is_none(), "the click opened it");
+            assert_eq!(r.history().current(), Route::Work(remote));
+        });
+        assert!(
+            cx.debug_bounds("remote-work").is_some(),
+            "the tracker's page shows, not the library's"
+        );
+    }
+
+    /// A search that runs its calls only when the test says.
+    struct Queued {
+        inner: crate::services::search::FixedSearch,
+        jobs: std::sync::Mutex<Vec<crate::services::catalog::Job>>,
+    }
+
+    impl crate::services::search::SearchSource for Queued {
+        fn search(&self, query: &str) -> Vec<crate::services::search::RemoteHit> {
+            self.inner.search(query)
+        }
+
+        fn run(&self, job: crate::services::catalog::Job) {
+            self.jobs.lock().unwrap().push(job);
+        }
+    }
+
+    #[gpui::test]
+    fn the_tracker_search_runs_on_the_sources_runner(cx: &mut TestAppContext) {
+        use crate::{
+            services::{home::NoAiring, search::FixedSearch, upstream::Upstream},
+            ui::palette::DEBOUNCE,
+        };
+        let (root, _, cx) = palette_root(cx);
+        let catalogue = vec![
+            fake::entry(
+                RKind::Anime,
+                50,
+                "Kite Runner Days",
+                ListStatus::Planning,
+                0,
+            )
+            .media,
+        ];
+        let queued = Arc::new(Queued {
+            inner: FixedSearch::new(catalogue),
+            jobs: std::sync::Mutex::default(),
+        });
+        let source = queued.clone();
+        cx.update(|_, cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(NoAiring),
+                search: source,
+            });
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        let palette = root.read_with(cx, |r, _| r.palette().unwrap().clone());
+        assert!(palette.read_with(cx, |p, _| p.searching()), "still waiting");
+        assert_eq!(queued.inner.calls(), 0, "nothing ran on GPUI's pool");
+        let jobs = std::mem::take(&mut *queued.jobs.lock().unwrap());
+        assert_eq!(jobs.len(), 1);
+        for job in jobs {
+            job();
+        }
+        cx.run_until_parked();
+        assert!(
+            rows(&root, cx)
+                .iter()
+                .any(|r| r == "tracker Kite Runner Days")
+        );
+    }
+
+    /// A search whose runner drops every job.
+    struct Dropping;
+
+    impl crate::services::search::SearchSource for Dropping {
+        fn search(&self, _: &str) -> Vec<crate::services::search::RemoteHit> {
+            Vec::new()
+        }
+
+        fn run(&self, job: crate::services::catalog::Job) {
+            drop(job);
+        }
+    }
+
+    #[gpui::test]
+    fn a_search_the_runner_drops_stops_searching(cx: &mut TestAppContext) {
+        use crate::{
+            services::{home::NoAiring, upstream::Upstream},
+            ui::palette::DEBOUNCE,
+        };
+        let (root, _, cx) = palette_root(cx);
+        cx.update(|_, cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(NoAiring),
+                search: Arc::new(Dropping),
+            });
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        let palette = root.read_with(cx, |r, _| r.palette().unwrap().clone());
+        assert!(!palette.read_with(cx, |p, _| p.searching()));
     }
 
     #[gpui::test]

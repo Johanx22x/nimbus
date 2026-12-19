@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The data Home and the palette read from outside the library: airing
-//! times and tracker search, as one GPUI global. Until the real sources
-//! land, an app without the global gets empty ones; tests set fakes.
+//! The data Home, the palette and the Schedule read from outside the
+//! library: airing times and tracker search in one GPUI global, the
+//! Schedule's source in another. [`super::Services::start`] sets the real
+//! ones, over the tracker's catalogue, when there is a tracker; an app
+//! without the globals gets empty ones, and tests set fakes.
 
 use std::sync::Arc;
 
@@ -11,6 +13,7 @@ use gpui::{App, Global};
 
 use super::{
     home::{AiringSource, NoAiring},
+    schedule::{FromAiring, ScheduleSource},
     search::{NoSearch, SearchSource},
 };
 
@@ -39,5 +42,23 @@ impl Upstream {
     #[must_use]
     pub fn get(cx: &App) -> Self {
         cx.try_global::<Self>().cloned().unwrap_or_default()
+    }
+}
+
+/// The Schedule's source in use, as a global. Without it the screen reads
+/// Home's airing source through [`FromAiring`].
+#[derive(Clone)]
+pub struct Schedules(pub Arc<dyn ScheduleSource>);
+
+impl Global for Schedules {}
+
+impl Schedules {
+    /// The source in use.
+    #[must_use]
+    pub fn get(cx: &App) -> Arc<dyn ScheduleSource> {
+        cx.try_global::<Self>().map_or_else(
+            || Arc::new(FromAiring(Upstream::get(cx).airing)) as Arc<dyn ScheduleSource>,
+            |s| s.0.clone(),
+        )
     }
 }

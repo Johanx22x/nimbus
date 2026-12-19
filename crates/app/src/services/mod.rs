@@ -5,7 +5,12 @@
 //! and the sync worker, wired together. Everything slow runs on worker
 //! threads; [`Services`] is the GPUI entity the screens read.
 
+pub mod airing;
+pub mod catalog;
 pub mod convert;
+pub mod covers;
+#[cfg(test)]
+pub(crate) mod fake_catalog;
 pub mod home;
 pub mod library;
 pub mod model;
@@ -14,11 +19,12 @@ pub mod schedule;
 pub mod search;
 pub mod session;
 pub mod sync;
+pub mod tracker_search;
 pub mod upstream;
 pub mod worker;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
@@ -32,10 +38,14 @@ use async_channel::Receiver;
 use domain::{ids::ChapterId, progress::ChapterProgress, tracker::TrackerKey};
 use gpui::{App, Context, EventEmitter, Task};
 use storage::Store;
-use tracker::{AccessToken, PlannedMutation, Tracker, UserId};
+use tracker::{
+    AccessToken, ImageUrl, PlannedMutation, Tracker, UserId, sync::WorkKey as RemoteKey,
+};
 
+use airing::{AiringView, CatalogAiring, ScheduleScope, TimeWindow};
+use catalog::{Catalog, Runner};
 use model::{LocalSnapshot, RemoteSnapshot};
-use session::TokenSource;
+use session::{SharedSession, TokenSource};
 use sync::{Engine, ListEdit, ListError, SyncStatus};
 use worker::{Command, Event};
 
@@ -63,6 +73,20 @@ pub enum Changed {
     Library,
     /// The sync state.
     Status,
+    /// A catalogue read finished: airing times or covers. Screens that
+    /// show them ask again.
+    Upstream,
+}
+
+/// Points Home, the palette and the Schedule at the tracker's catalogue.
+fn set_sources(catalog: &Arc<Catalog>, cx: &mut App) {
+    cx.set_global(upstream::Upstream {
+        airing: Arc::new(CatalogAiring(Arc::clone(catalog))),
+        search: Arc::new(tracker_search::TrackerSearch::new(Arc::clone(catalog))),
+    });
+    cx.set_global(upstream::Schedules(Arc::new(airing::CatalogSchedule(
+        Arc::clone(catalog),
+    ))));
 }
 
 /// Progress handed to background writes and not yet written, by write.
@@ -112,9 +136,17 @@ pub struct Services {
     /// The one scan thread, in the running app.
     scanner: Option<worker::Scanner>,
     listener: Option<Task<()>>,
+    /// The tracker's catalogue, with a tracker.
+    catalog: Option<Arc<Catalog>>,
+    /// Covers the catalogue reads found, for works shown without a page
+    /// of their own.
+    cover_urls: HashMap<RemoteKey, ImageUrl>,
     in_flight: InFlight,
     next_write: AtomicU64,
 }
+
+/// Cover addresses kept at most; the map starts over when full.
+const MAX_COVER_URLS: usize = 20_000;
 
 impl EventEmitter<Changed> for Services {}
 
@@ -137,6 +169,8 @@ impl Services {
             threaded: true,
             scanner: None,
             listener: None,
+            catalog: None,
+            cover_urls: HashMap::new(),
             in_flight: InFlight::default(),
             next_write: AtomicU64::new(0),
         }
@@ -146,7 +180,10 @@ impl Services {
     pub fn start(config: Config, cx: &mut Context<Self>) -> Self {
         let folders = config.folders.clone();
         let debounce = config.debounce;
-        let (mut this, worker) = Self::prepare(config, cx);
+        let (mut this, worker) = Self::prepare(config, catalog::thread_runner(), cx);
+        if let Some(catalog) = &this.catalog {
+            set_sources(catalog, cx);
+        }
         if let Some((engine, commands, events)) = worker
             && let Err(e) = worker::spawn_sync(engine, commands, events, debounce)
         {
@@ -176,7 +213,7 @@ impl Services {
         cx: &mut Context<Self>,
     ) -> (Self, Option<worker::Inline>) {
         let folders = config.folders.clone();
-        let (mut this, worker) = Self::prepare(config, cx);
+        let (mut this, worker) = Self::prepare(config, catalog::inline_runner(), cx);
         this.threaded = false;
         this.rescan(folders);
         let inline =
@@ -187,6 +224,7 @@ impl Services {
     #[allow(clippy::type_complexity)]
     fn prepare(
         config: Config,
+        runner: Runner,
         cx: &mut Context<Self>,
     ) -> (
         Self,
@@ -205,6 +243,19 @@ impl Services {
                 }
             }
         }));
+        let shared = SharedSession::default();
+        if let Some(tracker) = &config.tracker {
+            let events = events.clone();
+            let notify: catalog::Notify = Arc::new(move |update| {
+                let _ = events.send_blocking(Event::Upstream(update.covers));
+            });
+            this.catalog = Some(Arc::new(Catalog::new(
+                Arc::clone(tracker),
+                shared.clone(),
+                runner,
+                notify,
+            )));
+        }
         let Some(store) = config.store else {
             return (this, None);
         };
@@ -215,7 +266,8 @@ impl Services {
         };
         this.tracker_key = Some(sync::tracker_key(tracker.as_ref()));
         this.tracker = Some(tracker.clone());
-        let engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
+        let mut engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
+        engine.share_session(shared);
         let (tx, commands) = mpsc::channel();
         this.sync = Some(tx);
         (this, Some((engine, commands, events)))
@@ -240,6 +292,13 @@ impl Services {
             Event::Scanning(on) => {
                 self.scanning = on;
                 Changed::Status
+            }
+            Event::Upstream(covers) => {
+                if self.cover_urls.len() + covers.len() > MAX_COVER_URLS {
+                    self.cover_urls.clear();
+                }
+                self.cover_urls.extend(covers);
+                Changed::Upstream
             }
             Event::Skipped(n) => {
                 self.skipped = n;
@@ -272,6 +331,43 @@ impl Services {
     #[must_use]
     pub fn scanning(&self) -> bool {
         self.scanning
+    }
+
+    /// The tracker's catalogue, for reads off the UI thread. `None`
+    /// without a tracker.
+    #[must_use]
+    pub fn catalog(&self) -> Option<&Arc<Catalog>> {
+        self.catalog.as_ref()
+    }
+
+    /// Uses `catalog`, for tests over detached services.
+    #[cfg(test)]
+    pub(crate) fn set_catalog(&mut self, catalog: Arc<Catalog>) {
+        self.catalog = Some(catalog);
+    }
+
+    /// The episodes of `scope` airing in `window`, earliest first.
+    ///
+    /// Answers at once from memory and never waits on the network, so a
+    /// screen may call it on every render. When the cache has nothing
+    /// fresh, the call starts a background fetch (one per request, not
+    /// one per call) and [`Changed::Upstream`] is emitted when it ends:
+    /// subscribe to it and ask again. [`AiringView::state`] says whether
+    /// the answer is fresh, loading, refreshing, failed or unavailable.
+    ///
+    /// Adult works follow the account's setting, and are left out when
+    /// signed out ([`catalog::adult_content`]).
+    #[must_use]
+    pub fn airing(&self, scope: &ScheduleScope, window: TimeWindow) -> AiringView {
+        self.catalog
+            .as_ref()
+            .map_or_else(AiringView::unavailable, |c| c.airing_view(scope, window))
+    }
+
+    /// The cover a catalogue read found for `work`, if any.
+    #[must_use]
+    pub fn cover_url(&self, work: RemoteKey) -> Option<&ImageUrl> {
+        self.cover_urls.get(&work)
     }
 
     /// How many entries the last scan skipped: files that are not
@@ -657,6 +753,64 @@ mod tests {
             ),
             "{writes:?}"
         );
+    }
+
+    #[gpui::test]
+    fn the_schedule_reads_the_catalogue_once_there_is_one(cx: &mut TestAppContext) {
+        use std::time::UNIX_EPOCH;
+
+        use crate::services::{
+            catalog::tests::catalog, fake_catalog, schedule::Query, upstream::Schedules,
+        };
+        let fake = fake_catalog::shared();
+        fake.put_work(tracker::MediaKind::Anime, 1, "Kite Season", false);
+        fake.put_airing(1, 4, 1_900_000_100);
+        let from = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let until = from + Duration::from_hours(24);
+        let everything = |cx: &mut TestAppContext| {
+            cx.update(|cx| Schedules::get(cx).airing(&Query::Everything, from, until))
+        };
+        // Without it, Home's source: nothing for Everything.
+        assert_eq!(everything(cx).unwrap().listings, []);
+        let catalog = catalog(&fake, None);
+        cx.update(|cx| set_sources(&catalog, cx));
+        everything(cx).unwrap();
+        let got = everything(cx).unwrap();
+        assert_eq!(got.listings.len(), 1);
+        assert_eq!(got.listings[0].title.as_deref(), Some("Kite Season"));
+    }
+
+    #[gpui::test]
+    fn the_catalogue_follows_the_session_the_worker_opens(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let fake = Arc::new(tracker::fake::FakeTracker::new(tracker::Viewer {
+            id: fixtures::OWNER,
+            name: "example-reader".into(),
+            display_adult: Some(true),
+        }));
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(fake),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let adult =
+            |cx: &mut TestAppContext| services.read_with(cx, |s, _| s.catalog().map(|c| c.adult()));
+        assert_eq!(
+            adult(cx),
+            Some(tracker::AdultContent::Exclude),
+            "no session yet"
+        );
+        worker.unwrap().pass();
+        assert_eq!(adult(cx), Some(tracker::AdultContent::Include));
     }
 
     #[gpui::test]

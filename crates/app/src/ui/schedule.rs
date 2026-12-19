@@ -8,18 +8,15 @@
 //! window on screen and draws what comes back.
 //!
 //! The source is the [`Schedules`] global, or, without it, Home's airing
-//! source through [`FromAiring`]. Results fade in; the system's
+//! source through [`crate::services::schedule::FromAiring`]. Results fade in; the system's
 //! reduce-motion setting turns the fade off.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant, SystemTime},
-};
+use std::time::{Duration, Instant, SystemTime};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
-    FontWeight, Global, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -31,14 +28,14 @@ use crate::{
     nav::{MediaKind, Route},
     services::{
         Changed, Services,
+        catalog::ReadTag,
         home::{self, Airing},
         library::{self, Item},
         schedule::{
-            self, Cursor, DayColumn, Entry, FromAiring, Layout, MonthCell, Query, ScheduleError,
-            ScheduleSource, Scope, State, Timetable, View,
+            self, Cursor, DayColumn, Entry, Layout, MonthCell, Query, ScheduleError, Scope, State,
+            Timetable, View,
         },
         session::SessionState,
-        upstream::Upstream,
     },
     theme::Theme,
 };
@@ -46,28 +43,29 @@ use crate::{
 /// How long a new answer fades in.
 pub const FADE: Duration = Duration::from_millis(200);
 
-/// The schedule source in use, as a global. Without it the screen reads
-/// Home's airing source through [`FromAiring`].
-#[derive(Clone)]
-pub struct Schedules(pub Arc<dyn ScheduleSource>);
-
-impl Global for Schedules {}
-
-impl Schedules {
-    /// The source in use.
-    #[must_use]
-    pub fn get(cx: &App) -> Arc<dyn ScheduleSource> {
-        cx.try_global::<Self>().map_or_else(
-            || Arc::new(FromAiring(Upstream::get(cx).airing)) as Arc<dyn ScheduleSource>,
-            |s| s.0.clone(),
-        )
-    }
-}
+pub use crate::services::upstream::Schedules;
 
 /// The fade a new answer gets, or none when the system asks for less
 /// motion.
 fn fade(cx: &App) -> Option<Animation> {
     (!cx.reduce_motion()).then(|| Animation::new(FADE))
+}
+
+/// Who an answer is for: the session, and what the catalogue reads
+/// under, which also changes with the account's own content setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Viewer {
+    session: SessionState,
+    tag: Option<ReadTag>,
+}
+
+impl Viewer {
+    fn of(services: &Services) -> Self {
+        Self {
+            session: services.status().session.clone(),
+            tag: services.catalog().map(|c| c.tag()),
+        }
+    }
 }
 
 /// The Schedule screen.
@@ -84,8 +82,12 @@ pub struct ScheduleView {
     fetch: Option<Task<()>>,
     /// Redraws when the next episode airs or the day changes.
     refresh: Option<Task<()>>,
-    /// The session the last request was made under.
-    session: SessionState,
+    /// Who the last request was made for.
+    session: Viewer,
+    /// Who the answer shown was made for: an answer for anyone else is
+    /// never drawn, as it may hold what they could see and the viewer now
+    /// may not.
+    answer_for: Option<Viewer>,
     /// Counts the answers that fade in: new windows and scopes only.
     fades: u64,
     /// The fade the last frame drew the schedule with, for tests.
@@ -126,17 +128,18 @@ impl ScheduleView {
     ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&services, |this, services, changed, cx| match changed {
-            Changed::Library => this.refresh_data(cx),
+            // The library changed, or new airing times may be in: ask
+            // again, from what the source now has.
+            Changed::Library | Changed::Upstream => this.refresh_data(cx),
             Changed::Status => {
-                let session = services.read(cx).status().session.clone();
-                if session != this.session {
+                if Viewer::of(services.read(cx)) != this.session {
                     this.refresh_data(cx);
                 }
                 cx.notify();
             }
         })
         .detach();
-        let session = services.read(cx).status().session.clone();
+        let session = Viewer::of(services.read(cx));
         let test_clock = fixed_now.map(|t| (t, cx.background_executor().now()));
         let today = home::local_date(fixed_now.unwrap_or_else(SystemTime::now), &tz)
             .unwrap_or_else(|| jiff::civil::date(1970, 1, 1));
@@ -151,6 +154,7 @@ impl ScheduleView {
             fetch: None,
             refresh: None,
             session,
+            answer_for: None,
             fades: 0,
             drawn_fade: None,
             visible: false,
@@ -162,8 +166,8 @@ impl ScheduleView {
         }
     }
 
-    /// The library or the session changed: ask again, or, while hidden,
-    /// note that the answer is out of date.
+    /// The library, the session or the catalogue changed: ask again, or,
+    /// while hidden, note that the answer is out of date.
     fn refresh_data(&mut self, cx: &mut Context<Self>) {
         if self.visible {
             self.load(false, cx);
@@ -246,18 +250,16 @@ impl ScheduleView {
         self.stale = false;
         self.generation += 1;
         let generation = self.generation;
-        self.session = self.services.read(cx).status().session.clone();
-        if clear {
+        self.session = Viewer::of(self.services.read(cx));
+        // Another viewer's answer goes at once, not when the new one comes.
+        if clear || (self.answer.is_some() && self.answer_for.as_ref() != Some(&self.session)) {
             self.answer = None;
             self.fades += 1;
         }
         cx.notify();
         let Some((from, until)) = self.cursor.window(&self.tz) else {
-            self.answer = Some(Ok(Timetable {
-                layout: Layout::Week(Vec::new()),
-                count: 0,
-                drawn: Vec::new(),
-            }));
+            self.answer = Some(Ok(Timetable::empty()));
+            self.answer_for = Some(self.session.clone());
             return;
         };
         let items = self.items(cx);
@@ -271,10 +273,8 @@ impl ScheduleView {
         self.fetch = Some(cx.spawn(async move |this, cx| {
             let answer = cx
                 .background_spawn(async move {
-                    let listings = source.airing(&query, from, until)?;
-                    Ok(schedule::build(
-                        &items, scope, &listings, cursor, today, &tz,
-                    ))
+                    let answer = source.airing(&query, from, until)?;
+                    Ok(schedule::build(&items, scope, &answer, cursor, today, &tz))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| this.apply(generation, answer, cx));
@@ -294,6 +294,7 @@ impl ScheduleView {
             tracing::warn!(?err, "the schedule could not be read");
         }
         self.answer = Some(answer);
+        self.answer_for = Some(self.session.clone());
         self.arm_refresh(cx);
         cx.notify();
     }
@@ -341,11 +342,18 @@ impl ScheduleView {
     /// What the screen shows now.
     #[must_use]
     pub fn state(&self, cx: &App) -> State {
+        let services = self.services.read(cx);
         schedule::state(
             self.scope,
-            &self.services.read(cx).status().session,
-            self.answer.as_ref(),
+            &services.status().session,
+            self.answer(services),
         )
+    }
+
+    /// The answer on hand, if it was made for who is looking now.
+    fn answer(&self, services: &Services) -> Option<&Result<Timetable, ScheduleError>> {
+        let current = self.answer_for.as_ref() == Some(&Viewer::of(services));
+        self.answer.as_ref().filter(|_| current)
     }
 
     /// The view and the date it is on.
@@ -921,17 +929,26 @@ impl ScheduleView {
             State::Empty(Scope::Everything) => {
                 message("schedule-empty-all", "schedule-empty-all", cx).into_any_element()
             }
-            State::Ready => match &self.answer {
-                Some(Ok(Timetable {
-                    layout: Layout::Week(days),
-                    ..
-                })) => self.week_view(days, cx),
-                Some(Ok(Timetable {
-                    layout: Layout::Month(cells),
-                    ..
-                })) => self.month_view(cells, cx),
-                _ => div().into_any_element(),
-            },
+            State::Ready => {
+                let Some(Ok(t)) = self.answer(self.services.read(cx)) else {
+                    return div().into_any_element();
+                };
+                let view = match &t.layout {
+                    Layout::Week(days) => self.week_view(days, cx),
+                    Layout::Month(cells) => self.month_view(cells, cx),
+                };
+                if !t.truncated {
+                    return view;
+                }
+                // Cut short by the source: what there is, and a quiet line.
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.spacing.md)
+                    .child(message("schedule-truncated", "schedule-truncated", cx))
+                    .child(view)
+                    .into_any_element()
+            }
         }
     }
 }
@@ -973,7 +990,10 @@ impl Render for ScheduleView {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use jiff::civil::date;
@@ -987,7 +1007,7 @@ mod tests {
         prefs::Prefs,
         services::{
             model::RemoteSnapshot,
-            schedule::{FixedSchedule, Listing},
+            schedule::{FixedSchedule, Listing, Schedule, ScheduleSource},
             sync::SyncStatus,
             worker::Event,
         },
@@ -1027,6 +1047,10 @@ mod tests {
         /// Answer with everything, whatever the window, as a broken
         /// source might.
         ignore_window: bool,
+        /// Say the read is still under way.
+        pending: AtomicBool,
+        /// Say the answer was cut short.
+        truncated: AtomicBool,
     }
 
     impl ScheduleSource for Switch {
@@ -1035,14 +1059,19 @@ mod tests {
             query: &Query,
             from: SystemTime,
             until: SystemTime,
-        ) -> Result<Vec<Listing>, ScheduleError> {
+        ) -> Result<Schedule, ScheduleError> {
             self.calls.lock().unwrap().push(query.clone());
-            match self.answer.lock().unwrap().clone() {
-                Some(Ok(all)) if self.ignore_window => Ok(all),
+            let answer = match self.answer.lock().unwrap().clone() {
+                Some(Ok(all)) if self.ignore_window => Ok(Schedule::ready(all)),
                 Some(Ok(all)) => FixedSchedule(all).airing(query, from, until),
                 Some(Err(e)) => Err(e),
-                None => Ok(Vec::new()),
-            }
+                None => Ok(Schedule::default()),
+            };
+            answer.map(|a| Schedule {
+                pending: self.pending.load(Ordering::SeqCst),
+                truncated: self.truncated.load(Ordering::SeqCst),
+                ..a
+            })
         }
     }
 
@@ -1404,6 +1433,126 @@ mod tests {
         assert!(r.drawn("schedule-entry-0-0"));
     }
 
+    fn announce_new_data(r: &mut Rig<'_>) {
+        let services = r.services.clone();
+        services.update(r.cx, |s, cx| s.apply(Event::Upstream(Vec::new()), cx));
+        r.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_read_under_way_loads_until_the_catalogue_brings_it(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(Vec::new()));
+        r.source.pending.store(true, Ordering::SeqCst);
+        r.cx.run_until_parked();
+        assert_eq!(r.state(), State::Loading, "nothing yet, still reading");
+        assert!(r.drawn("schedule-loading"));
+        *r.source.answer.lock().unwrap() = Some(Ok(timetable()));
+        r.source.pending.store(false, Ordering::SeqCst);
+        announce_new_data(&mut r);
+        assert_eq!(r.state(), State::Ready);
+        assert!(r.drawn("schedule-entry-0-0"));
+    }
+
+    #[gpui::test]
+    fn older_episodes_show_while_they_refresh(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.source.pending.store(true, Ordering::SeqCst);
+        r.cx.run_until_parked();
+        assert_eq!(r.state(), State::Ready);
+        assert!(r.drawn("schedule-entry-0-0"));
+        assert!(!r.drawn("schedule-loading"));
+    }
+
+    #[gpui::test]
+    fn a_cut_schedule_says_so_quietly(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        assert!(!r.drawn("schedule-truncated"));
+        r.source.truncated.store(true, Ordering::SeqCst);
+        announce_new_data(&mut r);
+        assert_eq!(r.state(), State::Ready);
+        assert!(r.drawn("schedule-truncated"));
+        assert!(r.drawn("schedule-entry-0-0"), "what there is still shows");
+    }
+
+    #[gpui::test]
+    fn new_data_while_hidden_is_asked_for_only_when_shown(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        r.cx.run_until_parked();
+        let calls = |r: &mut Rig<'_>| r.source.calls.lock().unwrap().len();
+        assert_eq!(calls(&mut r), 1);
+        announce_new_data(&mut r);
+        assert_eq!(calls(&mut r), 2, "shown: asked again");
+        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+        announce_new_data(&mut r);
+        announce_new_data(&mut r);
+        assert_eq!(calls(&mut r), 2, "hidden: nothing asked");
+        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+        r.cx.run_until_parked();
+        assert_eq!(calls(&mut r), 3, "one request on show");
+    }
+
+    /// Changes the session without letting the new request run.
+    fn change_session(r: &mut Rig<'_>, session: SessionState) {
+        let services = r.services.clone();
+        services.update(r.cx, |s, cx| {
+            s.apply(
+                Event::Status(SyncStatus {
+                    session,
+                    ..SyncStatus::default()
+                }),
+                cx,
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn the_last_sessions_answer_is_never_shown_after_a_change(cx: &mut TestAppContext) {
+        let mut r = rig(cx, Ok(timetable()));
+        set_session(&r.services.clone(), signed_in(), r.cx);
+        r.click("schedule-scope-all");
+        assert_eq!(r.state(), State::Ready);
+        // Signed out: the old answer goes before the new one comes.
+        change_session(&mut r, SessionState::SignedOut);
+        assert_eq!(r.state(), State::Loading);
+        r.cx.run_until_parked();
+        assert_eq!(r.state(), State::Ready, "the new answer");
+
+        // Hidden meanwhile: shown again, it does not draw the old answer
+        // while it asks.
+        r.view.update(r.cx, |v, cx| v.set_visible(false, cx));
+        change_session(&mut r, signed_in());
+        r.view.update(r.cx, |v, cx| v.set_visible(true, cx));
+        assert_eq!(r.state(), State::Loading);
+        r.cx.run_until_parked();
+        assert_eq!(r.state(), State::Ready);
+    }
+
+    #[gpui::test]
+    fn an_answer_for_another_tag_is_not_shown(cx: &mut TestAppContext) {
+        use crate::services::{catalog::tests::catalog, fake_catalog};
+        let mut r = rig(cx, Ok(timetable()));
+        r.click("schedule-scope-all");
+        assert_eq!(r.state(), State::Ready);
+        // The catalogue now reads under another tag, as when the account's
+        // content setting changed: the answer is not for this viewer.
+        let services = r.services.clone();
+        services.update(r.cx, |s, _| {
+            s.set_catalog(catalog(
+                &fake_catalog::shared(),
+                Some(crate::services::catalog::tests::session(Some(true))),
+            ));
+        });
+        assert_eq!(r.state(), State::Loading);
+        // The status that comes with it asks again, even with the same
+        // session state.
+        let before = r.source.calls.lock().unwrap().len();
+        let session = services.read_with(r.cx, |s, _| s.status().session.clone());
+        set_session(&services, session, r.cx);
+        assert_eq!(r.source.calls.lock().unwrap().len(), before + 1);
+        assert_eq!(r.state(), State::Ready);
+    }
+
     #[gpui::test]
     fn each_scope_has_its_own_empty_message(cx: &mut TestAppContext) {
         let mut r = rig(cx, Ok(Vec::new()));
@@ -1452,7 +1601,7 @@ mod tests {
             let late = schedule::build(
                 &[],
                 Scope::Everything,
-                &timetable(),
+                &Schedule::ready(timetable()),
                 Cursor::new(date(2026, 12, 17)),
                 date(2026, 12, 17),
                 &TimeZone::UTC,

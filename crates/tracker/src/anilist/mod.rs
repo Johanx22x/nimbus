@@ -32,7 +32,7 @@ use crate::{
     Media, MediaKind, Progress, RemoteId, Score, Title, Tracker, UserId, Viewer,
     error::clean,
     http::{self, Http},
-    text::single_line,
+    text::{MAX_LABELS, MAX_TITLE_CHARS, label},
 };
 
 /// [`Tracker::id`] of this adapter.
@@ -283,6 +283,13 @@ fn parse_status(s: &str) -> Result<ListStatus, Error> {
 struct WireViewer {
     id: u64,
     name: String,
+    options: Option<WireUserOptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireUserOptions {
+    display_adult_content: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -328,7 +335,11 @@ impl WireMedia {
         };
         // Titles are shown as they are: made single-line and free of
         // invisible or reordering characters first.
-        let line = |t: Option<String>| t.map(|t| single_line(&t)).filter(|t| !t.is_empty());
+        // Long ones are cut, so a hostile response cannot flood the UI.
+        let line = |t: Option<String>| {
+            t.map(|t| label(&t, MAX_TITLE_CHARS))
+                .filter(|t| !t.is_empty())
+        };
         let title = self.title.map_or_else(Title::default, |t| Title {
             romaji: line(t.romaji),
             english: line(t.english),
@@ -343,8 +354,9 @@ impl WireMedia {
                 .unwrap_or_default()
                 .into_iter()
                 .flatten()
-                .map(|s| single_line(&s))
+                .map(|s| label(&s, MAX_TITLE_CHARS))
                 .filter(|s| !s.is_empty())
+                .take(MAX_LABELS)
                 .collect(),
             episodes: self.episodes,
             chapters: self.chapters,
@@ -506,6 +518,7 @@ impl Tracker for Client {
         Ok(Viewer {
             id: UserId(v.id),
             name: v.name,
+            display_adult: v.options.and_then(|o| o.display_adult_content),
         })
     }
 

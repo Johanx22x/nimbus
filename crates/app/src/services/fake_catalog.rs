@@ -1,0 +1,327 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A tracker with a scripted catalogue, for tests: the list calls go to
+//! the tracker crate's fake, and the catalogue reads answer from works
+//! and episodes put in, recording what each call asked for.
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tracker::{
+    AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, CoverImages, EntryUpdate,
+    Error, ImageUrl, ListEntry, LoginFlow, Media, MediaCard, MediaDetails, MediaKind,
+    ReleaseStatus, RemoteId, ResultPage, SearchQuery, Title, Tracker, UserId, Viewer,
+    fake::FakeTracker, sync::WorkKey as RemoteKey,
+};
+
+use super::catalog::lock;
+
+/// The image host the fake's covers are on.
+pub(crate) const IMAGE_HOST: &str = "img.example.test";
+
+/// One catalogue call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Call {
+    /// `details`, `search` or `airing`.
+    pub what: &'static str,
+    /// Whether a token went with it.
+    pub token: bool,
+    /// The adult policy it carried.
+    pub adult: AdultContent,
+}
+
+#[derive(Default)]
+struct State {
+    works: Vec<MediaDetails>,
+    airing: Vec<AiringEpisode>,
+    failures: VecDeque<Error>,
+    calls: Vec<Call>,
+    /// Searches whose text contains this wait this long first.
+    slow: Option<(String, Duration)>,
+}
+
+/// The fake. Share it behind an [`Arc`].
+pub(crate) struct CatalogFake {
+    inner: FakeTracker,
+    state: Mutex<State>,
+}
+
+fn allowed(media: &Media, adult: AdultContent) -> bool {
+    adult == AdultContent::Include || media.is_adult == Some(false)
+}
+
+impl CatalogFake {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: FakeTracker::new(Viewer {
+                id: UserId(7),
+                name: "example-reader".into(),
+                display_adult: None,
+            }),
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// Adds a work and returns its key.
+    pub(crate) fn put_work(&self, kind: MediaKind, id: u64, title: &str, adult: bool) -> RemoteKey {
+        let media = Media {
+            id: RemoteId(id),
+            kind,
+            title: Title {
+                romaji: Some(title.to_owned()),
+                ..Title::default()
+            },
+            synonyms: Vec::new(),
+            episodes: (kind == MediaKind::Anime).then_some(12),
+            chapters: (kind == MediaKind::Manga).then_some(40),
+            volumes: None,
+            start_year: Some(2031),
+            is_adult: Some(adult),
+        };
+        let cover = CoverImages {
+            large: ImageUrl::parse(
+                &format!("https://{IMAGE_HOST}/cover/{id}.png"),
+                &[IMAGE_HOST],
+            ),
+            ..CoverImages::default()
+        };
+        lock(&self.state).works.push(MediaDetails {
+            card: MediaCard {
+                media,
+                format: None,
+                status: Some(ReleaseStatus::Releasing),
+                season: None,
+                season_year: None,
+                genres: vec!["Drama".into(), "Slice of Life".into()],
+                average_score: Some(80),
+                cover,
+                next_airing: None,
+            },
+            synopsis: Some(format!("The story of {title}.")),
+            banner: None,
+            started: None,
+            ended: None,
+            list_entry: None,
+        });
+        RemoteKey {
+            kind,
+            id: RemoteId(id),
+        }
+    }
+
+    /// Adds an episode of the work `id`, airing at `at` (Unix seconds).
+    pub(crate) fn put_airing(&self, id: u64, episode: u32, at: u64) {
+        let mut s = lock(&self.state);
+        let card = s
+            .works
+            .iter()
+            .find(|w| w.card.media.id == RemoteId(id))
+            .map(|w| w.card.clone());
+        s.airing.push(AiringEpisode {
+            media_id: RemoteId(id),
+            episode,
+            airing_at: at,
+            card,
+        });
+    }
+
+    /// The next catalogue call fails with `e`.
+    pub(crate) fn fail_next(&self, e: Error) {
+        lock(&self.state).failures.push_back(e);
+    }
+
+    /// Searches for text containing `text` wait `delay` first.
+    pub(crate) fn slow_search(&self, text: &str, delay: Duration) {
+        lock(&self.state).slow = Some((text.to_owned(), delay));
+    }
+
+    /// Every catalogue call so far.
+    pub(crate) fn calls(&self) -> Vec<Call> {
+        lock(&self.state).calls.clone()
+    }
+
+    /// Catalogue calls of one kind so far.
+    pub(crate) fn count(&self, what: &str) -> usize {
+        lock(&self.state)
+            .calls
+            .iter()
+            .filter(|c| c.what == what)
+            .count()
+    }
+
+    fn call(
+        &self,
+        what: &'static str,
+        token: Option<&AccessToken>,
+        adult: AdultContent,
+    ) -> Result<std::sync::MutexGuard<'_, State>, Error> {
+        let mut s = lock(&self.state);
+        s.calls.push(Call {
+            what,
+            token: token.is_some(),
+            adult,
+        });
+        match s.failures.pop_front() {
+            Some(e) => Err(e),
+            None => Ok(s),
+        }
+    }
+}
+
+impl Tracker for CatalogFake {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+
+    fn display_name(&self) -> &'static str {
+        self.inner.display_name()
+    }
+
+    fn authorize_url(&self, flow: LoginFlow, state: &str) -> Option<String> {
+        self.inner.authorize_url(flow, state)
+    }
+
+    fn viewer(&self, token: &AccessToken) -> Result<Viewer, Error> {
+        self.inner.viewer(token)
+    }
+
+    fn list(
+        &self,
+        token: &AccessToken,
+        user: UserId,
+        kind: MediaKind,
+    ) -> Result<Vec<ListEntry>, Error> {
+        self.inner.list(token, user, kind)
+    }
+
+    fn media(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+    ) -> Result<Media, Error> {
+        self.inner.media(token, kind, id)
+    }
+
+    fn search(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        title: &str,
+    ) -> Result<Vec<Media>, Error> {
+        self.inner.search(token, kind, title)
+    }
+
+    fn update_entry(&self, token: &AccessToken, update: &EntryUpdate) -> Result<ListEntry, Error> {
+        self.inner.update_entry(token, update)
+    }
+
+    fn entry(
+        &self,
+        token: &AccessToken,
+        user: UserId,
+        kind: MediaKind,
+        media: RemoteId,
+    ) -> Result<Option<ListEntry>, Error> {
+        self.inner.entry(token, user, kind, media)
+    }
+
+    fn media_details(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        adult: AdultContent,
+    ) -> Result<MediaDetails, Error> {
+        let s = self.call("details", token, adult)?;
+        let found = s
+            .works
+            .iter()
+            .find(|w| w.card.media.kind == kind && w.card.media.id == id)
+            .ok_or(Error::NotFound)?;
+        if !allowed(&found.card.media, adult) {
+            return Err(Error::AdultHidden);
+        }
+        Ok(found.clone())
+    }
+
+    fn search_page(
+        &self,
+        token: Option<&AccessToken>,
+        query: &SearchQuery,
+    ) -> Result<ResultPage<MediaCard>, Error> {
+        let s = self.call("search", token, query.adult)?;
+        let wait = s
+            .slow
+            .as_ref()
+            .filter(|(t, _)| query.text.contains(t.as_str()))
+            .map(|(_, d)| *d);
+        let needle = query.text.to_lowercase();
+        let items: Vec<MediaCard> = s
+            .works
+            .iter()
+            .map(|w| &w.card)
+            .filter(|c| c.media.kind == query.kind && allowed(&c.media, query.adult))
+            .filter(|c| {
+                c.media
+                    .title
+                    .preferred()
+                    .is_some_and(|t| t.to_lowercase().contains(&needle))
+            })
+            .take(usize::from(query.page.per_page))
+            .cloned()
+            .collect();
+        drop(s);
+        if let Some(d) = wait {
+            std::thread::sleep(d);
+        }
+        Ok(ResultPage {
+            items,
+            page: query.page.page,
+            has_next: false,
+            skipped: 0,
+        })
+    }
+
+    fn airing(
+        &self,
+        token: Option<&AccessToken>,
+        query: &AiringQuery,
+    ) -> Result<ResultPage<AiringEpisode>, Error> {
+        let s = self.call("airing", token, query.adult)?;
+        let mut all: Vec<AiringEpisode> = s
+            .airing
+            .iter()
+            .filter(|e| e.airing_at >= query.range.start && e.airing_at < query.range.end)
+            .filter(|e| match &query.scope {
+                AiringScope::All => true,
+                AiringScope::Media(ids) => ids.contains(&e.media_id),
+            })
+            .filter(|e| {
+                e.card
+                    .as_ref()
+                    .is_some_and(|c| allowed(&c.media, query.adult))
+            })
+            .cloned()
+            .collect();
+        all.sort_by_key(|e| e.airing_at);
+        let per = usize::from(query.page.per_page);
+        let skip = per * (query.page.page as usize - 1);
+        let items: Vec<_> = all.iter().skip(skip).take(per).cloned().collect();
+        Ok(ResultPage {
+            has_next: all.len() > skip + per,
+            items,
+            page: query.page.page,
+            skipped: 0,
+        })
+    }
+}
+
+/// Shared, as the services take it.
+pub(crate) fn shared() -> Arc<CatalogFake> {
+    Arc::new(CatalogFake::new())
+}
