@@ -6,10 +6,11 @@
 
 use std::fmt::Write as _;
 
+use domain::download::InfoHash;
+use domain::magnet::Magnet;
 use proptest::prelude::*;
 use sources::Limits;
 use sources::feed::{parse, parse_caps};
-use sources::magnet::{InfoHash, Magnet};
 use sources::size::parse_size;
 use sources::template::{ApiKey, TemplateValues, UrlTemplate};
 
@@ -57,7 +58,7 @@ fn torznab(releases: &[Release]) -> String {
         "<?xml version=\"1.0\"?><rss version=\"2.0\" xmlns:torznab=\"https://example.org/ns\"><channel><title>Example Feed</title>",
     );
     for r in releases {
-        let hash = InfoHash::from_bytes(r.hash).to_hex();
+        let hash = InfoHash::V1(r.hash).to_string();
         let peers = u64::from(r.seeders) + u64::from(r.peers_extra);
         let _ = write!(
             doc,
@@ -108,9 +109,9 @@ proptest! {
             let peers = u64::from(r.seeders) + u64::from(r.peers_extra);
             let peers = u32::try_from(peers).unwrap_or(u32::MAX);
             prop_assert_eq!(item.leechers, Some(peers.saturating_sub(r.seeders)));
-            prop_assert_eq!(item.infohash, Some(InfoHash::from_bytes(r.hash)));
+            prop_assert_eq!(item.infohash, Some(InfoHash::V1(r.hash)));
             let magnet = item.magnet.as_ref().unwrap();
-            prop_assert_eq!(magnet.info_hash(), InfoHash::from_bytes(r.hash));
+            prop_assert_eq!(magnet.info_hashes().primary(), InfoHash::V1(r.hash));
             prop_assert_eq!(magnet.display_name(), Some(r.path.as_str()));
         }
     }
@@ -163,18 +164,18 @@ proptest! {
 
     #[test]
     fn hashes_round_trip(bytes in any::<[u8; 20]>()) {
-        let hash = InfoHash::from_bytes(bytes);
-        prop_assert_eq!(InfoHash::parse(&hash.to_hex()), Some(hash));
-        prop_assert_eq!(InfoHash::parse(&hash.to_hex().to_uppercase()), Some(hash));
+        let hash = InfoHash::V1(bytes);
+        prop_assert_eq!(hash.to_string().parse::<InfoHash>().ok(), Some(hash));
+        prop_assert_eq!(hash.to_string().to_uppercase().parse::<InfoHash>().ok(), Some(hash));
         let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{hash}")).unwrap();
-        prop_assert_eq!(magnet.info_hash(), hash);
+        prop_assert_eq!(magnet.info_hashes().primary(), hash);
     }
 
     #[test]
     fn magnet_parse_never_panics(text in "\\PC{0,200}") {
         let _ = Magnet::parse(&text);
         let _ = Magnet::parse(&format!("magnet:?{text}"));
-        let _ = InfoHash::parse(&text);
+        let _ = text.parse::<InfoHash>();
     }
 
     #[test]
@@ -216,6 +217,28 @@ proptest! {
         prop_assert_eq!(pairs, want);
         let shown = format!("{url:?}");
         prop_assert!(!shown.contains("example-key"));
+    }
+
+    /// A value can never change the path: whatever goes into a path
+    /// segment stays that one segment, or the expansion is refused.
+    #[test]
+    fn path_values_never_change_the_path(query in "[./\\\\%a-z]{0,6}|\\PC{0,24}") {
+        let template = UrlTemplate::parse("https://indexer.example.org/rss/{query}/feed?x=1")
+            .unwrap();
+        if let Ok(url) = template.expand(&TemplateValues {
+            query: Some(&query),
+            ..TemplateValues::default()
+        }) {
+            let parsed = url::Url::parse(url.expose()).unwrap();
+            let segments: Vec<&str> = parsed.path_segments().unwrap().collect();
+            prop_assert_eq!(segments.len(), 3, "{}", url.expose());
+            prop_assert_eq!(segments[0], "rss");
+            prop_assert_eq!(segments[2], "feed");
+            prop_assert_eq!(parsed.query(), Some("x=1"));
+            prop_assert!(parsed.fragment().is_none());
+        } else {
+            prop_assert!(query.chars().all(|c| c == '.'), "{:?} refused", query);
+        }
     }
 
     #[test]

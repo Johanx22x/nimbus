@@ -4,8 +4,9 @@
 //! URL templates for user-added feeds.
 //!
 //! A template is an `http` or `https` URL with placeholders in its path or
-//! query: `{query}`, `{season}`, `{episode}`, `{category}` and `{apikey}`.
-//! `{{` and `}}` stand for literal braces. For example, a Torznab search:
+//! query: `{query}`, `{season}`, `{episode}`, `{category}` and `{apikey}`,
+//! the last only in the query. `{{` and `}}` stand for literal braces.
+//! For example, a Torznab search:
 //!
 //! ```text
 //! https://indexer.example.org/api?t=tvsearch&q={query}&season={season}&ep={episode}&apikey={apikey}
@@ -13,13 +14,25 @@
 //!
 //! Values are percent-encoded strictly: everything but the RFC 3986
 //! unreserved characters (`A-Z a-z 0-9 - . _ ~`) is escaped, so a value can
-//! never add a parameter, a path segment or a fragment. Placeholders are
-//! refused in the scheme, host and port, so a value can never change where
-//! the request goes.
+//! never add a parameter, a path segment or a fragment. A value that would
+//! make a path segment of only dots (`.`, `..`), which URL parsers resolve
+//! away, is refused, so a value can never change the path either.
+//! Placeholders are refused in the scheme, host and port, so a value can
+//! never change where the request goes.
 //!
-//! Neither [`UrlTemplate`] nor [`ExpandedUrl`] shows its path or query in
-//! `Debug`, and [`ApiKey`] never shows its value, so logging any of them
-//! cannot leak a key.
+//! [`UrlTemplate`] never shows its path or query in `Debug`;
+//! [`ExpandedUrl`] shows its path only when no value went into it, and
+//! never its query; [`ApiKey`] never shows its value. As `{apikey}` is
+//! accepted only in the query, logging any of them cannot leak a key.
+//!
+//! # Wiping the key
+//!
+//! The key, and every URL built with it, live in buffers that are wiped
+//! when dropped ([`Zeroizing`]), sized up front so that they never
+//! reallocate and leave a copy behind. What cannot be wiped from here:
+//! the text a key was read from before [`ApiKey::new`], a key typed into
+//! the template literally, the url crate's own short-lived buffers while
+//! it checks an expanded URL, and whatever the HTTP client copies.
 
 use std::fmt;
 
@@ -79,6 +92,13 @@ pub enum TemplateError {
     /// A placeholder in the scheme, host or port.
     #[error("placeholders are allowed only in the path and query")]
     PlaceholderInOrigin,
+    /// `{apikey}` in the path or the fragment.
+    #[error("the API key placeholder is allowed only in the query")]
+    ApiKeyOutsideQuery,
+    /// A path segment of only dots (`.`, `..`, or their escapes), in the
+    /// template or made by a value.
+    #[error("a path segment would be '.' or '..'")]
+    DotSegment,
     /// Not a valid absolute URL.
     #[error("the template is not a valid URL")]
     InvalidUrl,
@@ -111,6 +131,8 @@ pub struct UrlTemplate {
     raw: String,
     parts: Vec<Part>,
     origin: String,
+    /// The path as written, placeholders included, when it has any.
+    path_pattern: Option<String>,
 }
 
 impl UrlTemplate {
@@ -139,12 +161,32 @@ impl UrlTemplate {
         if raw[..origin_end].contains(['{', '}']) {
             return Err(TemplateError::PlaceholderInOrigin);
         }
-        let sample = render(&parts, |_| "x".to_owned());
+        let mut section = Section::Path;
+        let mut in_path = false;
+        for part in &parts {
+            match part {
+                Part::Literal(text) => section = section.after(text),
+                Part::Placeholder(Placeholder::ApiKey) if section != Section::Query => {
+                    return Err(TemplateError::ApiKeyOutsideQuery);
+                }
+                Part::Placeholder(_) => in_path |= section == Section::Path,
+            }
+        }
+        let mut sample = String::new();
+        render_into(&parts, &mut sample, |_, out| out.push('x'));
+        if has_dot_segment(&sample) {
+            return Err(TemplateError::DotSegment);
+        }
         let url = check_url(&sample)?;
+        let path_pattern = in_path.then(|| {
+            let rest = &raw[origin_end..];
+            rest[..rest.find(['?', '#']).unwrap_or(rest.len())].to_owned()
+        });
         Ok(Self {
             raw: raw.to_owned(),
             parts,
             origin: url.origin().ascii_serialization(),
+            path_pattern,
         })
     }
 
@@ -179,20 +221,51 @@ impl UrlTemplate {
         if self.uses(Placeholder::ApiKey) && values.api_key.is_none() {
             return Err(TemplateError::MissingApiKey);
         }
-        let text = Zeroizing::new(render(&self.parts, |placeholder| match placeholder {
-            Placeholder::Query => encode(values.query.unwrap_or("")),
-            Placeholder::Season => values.season.map_or_else(String::new, |n| n.to_string()),
-            Placeholder::Episode => values.episode.map_or_else(String::new, |n| n.to_string()),
-            Placeholder::Category => encode(values.category.unwrap_or("")),
-            Placeholder::ApiKey => values
-                .api_key
-                .map_or_else(String::new, |k| encode(k.expose())),
-        }));
+        // Room for every value at its longest encoding (three bytes per
+        // byte), so the buffer holding the key never reallocates.
+        let room = self
+            .parts
+            .iter()
+            .map(|part| match part {
+                Part::Literal(text) => text.len(),
+                Part::Placeholder(Placeholder::Query) => 3 * values.query.map_or(0, str::len),
+                Part::Placeholder(Placeholder::Category) => 3 * values.category.map_or(0, str::len),
+                Part::Placeholder(Placeholder::ApiKey) => {
+                    3 * values.api_key.map_or(0, |k| k.expose().len())
+                }
+                Part::Placeholder(Placeholder::Season | Placeholder::Episode) => 10,
+            })
+            .sum::<usize>();
+        let mut text = Zeroizing::new(String::with_capacity(room));
+        render_into(
+            &self.parts,
+            &mut text,
+            |placeholder, out| match placeholder {
+                Placeholder::Query => encode_into(values.query.unwrap_or(""), out),
+                Placeholder::Season => push_number(values.season, out),
+                Placeholder::Episode => push_number(values.episode, out),
+                Placeholder::Category => encode_into(values.category.unwrap_or(""), out),
+                Placeholder::ApiKey => {
+                    if let Some(key) = values.api_key {
+                        encode_into(key.expose(), out);
+                    }
+                }
+            },
+        );
+        if has_dot_segment(&text) {
+            return Err(TemplateError::DotSegment);
+        }
         let url = check_url(&text)?;
+        let path = match &self.path_pattern {
+            Some(pattern) => pattern.clone(),
+            None => url.path().to_owned(),
+        };
+        // The parsed URL's own buffer is moved out, not copied, so the one
+        // copy left is wiped on drop.
         Ok(ExpandedUrl {
             origin: self.origin.clone(),
-            path: url.path().to_owned(),
-            url: Zeroizing::new(url.as_str().to_owned()),
+            path,
+            url: Zeroizing::new(String::from(url)),
         })
     }
 }
@@ -257,7 +330,8 @@ impl fmt::Debug for ApiKey {
 }
 
 /// A template with its values filled in, ready to request. `Debug` shows
-/// only the origin and the path; the query, where keys live, is hidden.
+/// only the origin and the path, and the path as the template wrote it
+/// when values went into it; the query, where keys live, is hidden.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExpandedUrl {
     origin: String,
@@ -325,15 +399,63 @@ fn tokenize(raw: &str) -> Result<Vec<Part>, TemplateError> {
     Ok(parts)
 }
 
-fn render(parts: &[Part], mut value: impl FnMut(Placeholder) -> String) -> String {
-    let mut out = String::new();
+/// Where in the URL a part of the template sits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Path,
+    Query,
+    Fragment,
+}
+
+impl Section {
+    /// The section after a literal: a `?` starts the query, a `#` the
+    /// fragment. Values cannot hold either, as they are encoded.
+    fn after(self, literal: &str) -> Self {
+        let mut section = self;
+        for c in literal.chars() {
+            section = match (section, c) {
+                (Self::Path, '?') => Self::Query,
+                (Self::Path | Self::Query, '#') => Self::Fragment,
+                (section, _) => section,
+            };
+        }
+        section
+    }
+}
+
+fn render_into(parts: &[Part], out: &mut String, mut value: impl FnMut(Placeholder, &mut String)) {
     for part in parts {
         match part {
             Part::Literal(text) => out.push_str(text),
-            Part::Placeholder(p) => out.push_str(&value(*p)),
+            Part::Placeholder(p) => value(*p, out),
         }
     }
-    out
+}
+
+fn push_number(number: Option<u32>, out: &mut String) {
+    use fmt::Write as _;
+    if let Some(n) = number {
+        let _ = write!(out, "{n}");
+    }
+}
+
+/// Whether the path of an absolute URL has a segment that URL parsers
+/// resolve away: `.` or `..`, with any dot written `%2e`. Backslashes
+/// count as slashes, as they do in `http` URLs.
+fn has_dot_segment(text: &str) -> bool {
+    let Some(after_scheme) = text.find("://").map(|i| i + 3) else {
+        return false;
+    };
+    let rest = &text[after_scheme..];
+    let Some(start) = rest.find(['/', '\\', '?', '#']) else {
+        return false;
+    };
+    let path = &rest[start..];
+    let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
+    path.split(['/', '\\']).any(|segment| {
+        let dots = segment.to_ascii_lowercase().replace("%2e", ".");
+        dots == "." || dots == ".."
+    })
 }
 
 fn check_url(text: &str) -> Result<Url, TemplateError> {
@@ -351,9 +473,18 @@ fn check_url(text: &str) -> Result<Url, TemplateError> {
 }
 
 /// Percent-encodes everything but the RFC 3986 unreserved characters.
+///
+/// The result is an ordinary `String`, not wiped on drop: secrets go
+/// through [`UrlTemplate::expand`], which encodes them into a wiped buffer.
 #[must_use]
 pub fn encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+    let mut out = String::with_capacity(3 * value.len());
+    encode_into(value, &mut out);
+    out
+}
+
+/// [`encode`], appending to `out`.
+fn encode_into(value: &str, out: &mut String) {
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(byte));
@@ -363,7 +494,6 @@ pub fn encode(value: &str) -> String {
             out.push(char::from(b"0123456789ABCDEF"[usize::from(byte & 0xF)]));
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -491,6 +621,106 @@ mod tests {
         }
         let long = format!("https://a.example.org/{}", "a".repeat(MAX_TEMPLATE_BYTES));
         assert_eq!(UrlTemplate::parse(&long), Err(TemplateError::TooLong));
+    }
+
+    #[test]
+    fn the_key_goes_only_in_the_query() {
+        for template in [
+            "https://a.example.org/{apikey}/rss",
+            "https://a.example.org/rss/{apikey}?q={query}",
+            "https://a.example.org/rss?q={query}#{apikey}",
+        ] {
+            assert_eq!(
+                UrlTemplate::parse(template),
+                Err(TemplateError::ApiKeyOutsideQuery),
+                "{template}"
+            );
+        }
+        // A `?` written as a literal brace pair's neighbour still starts
+        // the query.
+        assert!(UrlTemplate::parse("https://a.example.org/{{x}}?k={apikey}").is_ok());
+    }
+
+    #[test]
+    fn debug_hides_values_in_the_path() {
+        let template =
+            UrlTemplate::parse("http://feed.example.com/rss/{season}/{query}?x=1").unwrap();
+        let url = template
+            .expand(&TemplateValues {
+                query: Some("private-search"),
+                season: Some(2),
+                ..TemplateValues::default()
+            })
+            .unwrap();
+        assert_eq!(
+            url.expose(),
+            "http://feed.example.com/rss/2/private-search?x=1"
+        );
+        let shown = format!("{url:?}");
+        assert!(!shown.contains("private-search"), "{shown}");
+        assert!(shown.contains("/rss/{season}/{query}"), "{shown}");
+        // With no value in the path, the path itself is shown.
+        let plain = UrlTemplate::parse("https://a.example.org/api?q={query}").unwrap();
+        let url = plain.expand(&TemplateValues::default()).unwrap();
+        assert!(format!("{url:?}").contains("\"/api\""));
+    }
+
+    #[test]
+    fn values_never_make_dot_segments() {
+        let template = UrlTemplate::parse("https://a.example.org/rss/{query}/feed").unwrap();
+        let dotted = UrlTemplate::parse("https://a.example.org/rss/.{query}/feed").unwrap();
+        for (t, value) in [
+            (&template, "."),
+            (&template, ".."),
+            (&dotted, "."),
+            (&dotted, ""),
+        ] {
+            assert_eq!(
+                t.expand(&TemplateValues {
+                    query: Some(value),
+                    ..TemplateValues::default()
+                }),
+                Err(TemplateError::DotSegment),
+                "{value:?}"
+            );
+        }
+        for value in ["...", "a..", "..a", "%2e%2e", "./..", "\\.."] {
+            let url = template
+                .expand(&TemplateValues {
+                    query: Some(value),
+                    ..TemplateValues::default()
+                })
+                .unwrap();
+            let parsed = Url::parse(url.expose()).unwrap();
+            assert_eq!(
+                parsed.path_segments().unwrap().count(),
+                3,
+                "{value:?} gave {}",
+                url.expose()
+            );
+        }
+        // Dots in the query are only text.
+        let query = UrlTemplate::parse("https://a.example.org/rss?q={query}").unwrap();
+        assert!(
+            query
+                .expand(&TemplateValues {
+                    query: Some(".."),
+                    ..TemplateValues::default()
+                })
+                .is_ok()
+        );
+        for literal in [
+            "https://a.example.org/a/../b",
+            "https://a.example.org/a/./b",
+            "https://a.example.org/a/%2E%2e/b",
+            "https://a.example.org/a\\..\\b",
+        ] {
+            assert_eq!(
+                UrlTemplate::parse(literal),
+                Err(TemplateError::DotSegment),
+                "{literal}"
+            );
+        }
     }
 
     #[test]

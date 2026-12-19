@@ -48,7 +48,7 @@ fn rss_items() {
     assert_eq!(first.seeders, Some(12));
     assert_eq!(first.leechers, Some(3));
     assert_eq!(
-        first.infohash.map(|h| h.to_hex()).as_deref(),
+        first.infohash.map(|h| h.to_string()).as_deref(),
         Some("0123456789abcdef0123456789abcdef01234567")
     );
     assert!(first.magnet.is_none());
@@ -59,7 +59,7 @@ fn rss_items() {
     assert!(second.link.is_none());
     let magnet = second.magnet.as_ref().unwrap();
     assert_eq!(magnet.display_name(), Some("Sample Title"));
-    assert_eq!(second.infohash, Some(magnet.info_hash()));
+    assert_eq!(second.infohash, Some(magnet.info_hashes().primary()));
     assert_eq!(second.published, None);
 
     let third = &feed.items[2];
@@ -141,9 +141,12 @@ fn torznab_attributes() {
     assert_eq!(first.download_volume_factor, Some(0.0));
     assert_eq!(first.upload_volume_factor, Some(1.0));
     assert_eq!(first.attributes, [("grabs".to_owned(), "7".to_owned())]);
-    assert_eq!(first.infohash.map(|h| h.to_hex()), Some("1".repeat(40)));
+    assert_eq!(first.infohash.map(|h| h.to_string()), Some("1".repeat(40)));
     assert_eq!(
-        first.magnet.as_ref().map(|m| m.info_hash().to_hex()),
+        first
+            .magnet
+            .as_ref()
+            .map(|m| m.info_hashes().primary().to_string()),
         Some("1".repeat(40))
     );
     assert_eq!(
@@ -154,7 +157,7 @@ fn torznab_attributes() {
     // A magnet that disagrees with the given info hash is dropped, and an
     // unreadable seeder count leaves peers as the leecher count.
     let second = &feed.items[1];
-    assert_eq!(second.infohash.map(|h| h.to_hex()), Some("2".repeat(40)));
+    assert_eq!(second.infohash.map(|h| h.to_string()), Some("2".repeat(40)));
     assert!(second.magnet.is_none());
     assert_eq!((second.seeders, second.leechers), (None, Some(9)));
 }

@@ -85,6 +85,82 @@ fn deep_nesting_is_refused() {
 }
 
 #[test]
+fn nesting_is_refused_exactly_past_the_limit() {
+    let limits = Limits {
+        max_depth: 6,
+        ..Limits::default()
+    };
+    // `rss`, `channel` and `item` are three levels; `x` elements add the
+    // rest.
+    let feed = |levels: usize| {
+        let extra = levels - 3;
+        format!(
+            "<rss><channel><item><title>Sample Title</title>{}{}</item></channel></rss>",
+            "<x>".repeat(extra),
+            "</x>".repeat(extra)
+        )
+    };
+    assert!(parse(feed(6).as_bytes(), "f", &limits).is_ok());
+    assert_eq!(
+        parse(feed(7).as_bytes(), "f", &limits),
+        Err(FeedError::TooDeep { limit: 6 })
+    );
+    let caps = |levels: usize| {
+        format!(
+            "<caps>{}{}</caps>",
+            "<x>".repeat(levels - 1),
+            "</x>".repeat(levels - 1)
+        )
+    };
+    assert!(parse_caps(caps(6).as_bytes(), &limits).is_ok());
+    assert!(matches!(
+        parse_caps(caps(7).as_bytes(), &limits),
+        Err(FeedError::TooDeep { limit: 6 })
+    ));
+}
+
+#[test]
+fn a_flood_of_magnet_attributes_stays_linear() {
+    let hash = |i: u32| format!("{i:040x}");
+    let mut attrs = String::new();
+    for i in 1..=160_000 {
+        let _ = write!(
+            attrs,
+            "<t:attr name=\"magneturl\" value=\"magnet:?xt=urn:btih:{}\"/>",
+            hash(i)
+        );
+    }
+    let doc =
+        format!("<rss><channel><item><title>Sample Title</title>{attrs}</item></channel></rss>");
+    let limits = Limits {
+        max_document_bytes: 32 * 1024 * 1024,
+        ..Limits::default()
+    };
+    let started = Instant::now();
+    let feed = parse(doc.as_bytes(), "f", &limits).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // The first `magneturl` is the one kept.
+    let magnet = feed.items[0].magnet.as_ref().unwrap();
+    assert_eq!(magnet.info_hashes().primary().to_string(), hash(1));
+}
+
+#[test]
+fn titles_lose_escapes_and_bidi_controls() {
+    let doc = "<rss><channel><title>Feed&#x1b;[2J</title><item>\
+        <title>Sample&#x1b;[31m Title&#x202e;10v\u{200b}</title>\
+        <category>Manga&#x7;</category><guid>id&#x202e;1</guid>\
+        <t:attr name=\"extra\" value=\"a&#x1b;b\"/>\
+        </item></channel></rss>";
+    let feed = parse(doc.as_bytes(), "f", &Limits::default()).unwrap();
+    assert_eq!(feed.title.as_deref(), Some("Feed [2J"));
+    let item = &feed.items[0];
+    assert_eq!(item.title, "Sample [31m Title10v");
+    assert_eq!(item.categories, ["Manga"]);
+    assert_eq!(item.guid.as_deref(), Some("id1"));
+    assert_eq!(item.attributes, [("extra".to_owned(), "a b".to_owned())]);
+}
+
+#[test]
 fn oversized_documents_are_refused_before_parsing() {
     let limits = Limits::default();
     let doc = vec![b' '; limits.max_document_bytes + 1];
