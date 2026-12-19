@@ -1713,7 +1713,12 @@ impl HomeView {
             .pt(theme.layout.page_top)
             .pb(theme.layout.page_bottom)
             .child(page_row(cb, column));
-        smooth_scroll(&self.scroll, content).into_any_element()
+        super::scrollbar::scrollbar(
+            "home",
+            self.scroll.handle(),
+            smooth_scroll(&self.scroll, content),
+        )
+        .into_any_element()
     }
 }
 

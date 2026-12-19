@@ -881,7 +881,7 @@ impl WorkView {
         }
     }
 
-    /// A card of grey bars where the chapters will be, while they load.
+    /// Rows of grey bars where the chapters will be, while they load.
     fn skeleton(width: Pixels, cx: &gpui::App) -> impl IntoElement {
         let theme = Theme::get(cx);
         let c = theme.colors;
@@ -890,10 +890,6 @@ impl WorkView {
             .w(width.min(px(episode_list::LIST_MAX)))
             .flex()
             .flex_col()
-            .rounded(theme.radii.lg)
-            .bg(c.surface)
-            .border_1()
-            .border_color(c.border)
             .children((0..SKELETON_ROWS).map(|i| {
                 div()
                     .h(px(episode_list::ROW_H))
@@ -965,7 +961,11 @@ impl WorkView {
                 ));
             return div()
                 .size_full()
-                .child(smooth_scroll(&self.scroll, page))
+                .child(
+                    self.tracked
+                        .nav()
+                        .page_bar(smooth_scroll(&self.scroll, page)),
+                )
                 .into_any_element();
         };
         // The page draws its own cover beside the banner: the wash alone.
@@ -1019,7 +1019,11 @@ impl WorkView {
         };
         div()
             .size_full()
-            .child(smooth_scroll(&self.scroll, page))
+            .child(
+                self.tracked
+                    .nav()
+                    .page_bar(smooth_scroll(&self.scroll, page)),
+            )
             .into_any_element()
     }
 
