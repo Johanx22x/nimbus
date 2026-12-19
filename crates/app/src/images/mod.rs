@@ -25,6 +25,15 @@
 //! evicted ones from GPUI's sprite atlas. Views observe the cache entity
 //! to redraw when an image arrives.
 //!
+//! What the screen shows is never evicted, whatever the budget: the keys
+//! asked for since the cache last told its views to redraw are the ones
+//! the frame on screen draws, and only the others make room. A screen
+//! whose images add up to more than the budget therefore keeps them all
+//! while it shows them, instead of evicting one to load another, which
+//! made the next frame ask for the evicted one again: images went blank
+//! and came back as fast as they loaded, the first ones drawn first, as
+//! they were the least recently used.
+//!
 //! A screen can ask for images it will likely show soon
 //! ([`ImageCache::prefetch`]), such as the rest of a grid: they load only
 //! when their lane has nothing else to do, in at most half its slots and
@@ -420,6 +429,16 @@ pub struct ImageCache {
     notifying: bool,
     /// Artwork jobs ended so far; see [`ImageCache::artwork_finished`].
     artwork_finished: usize,
+    /// Images larger than the budget evicted so far; see
+    /// [`ImageCache::evictions`].
+    evictions: usize,
+    /// The keys asked for since the views last heard from the cache: what
+    /// the screen draws now. None of them is evicted to make room for
+    /// another, even past the budget; see [`ImageCache::request`].
+    in_view: HashSet<SharedString>,
+    /// The cache told its views something changed since: the next request
+    /// starts a new frame's [`ImageCache::in_view`].
+    redrawing: bool,
     /// When each key loading now was first asked for, for the log. A key
     /// leaves when its image is held, it fails or it is forgotten.
     asked: HashMap<SharedString, Instant>,
@@ -460,6 +479,9 @@ impl ImageCache {
             scale: DEFAULT_SCALE,
             notifying: false,
             artwork_finished: 0,
+            evictions: 0,
+            in_view: HashSet::new(),
+            redrawing: false,
             asked: HashMap::new(),
         }
     }
@@ -557,6 +579,21 @@ impl ImageCache {
         self.artwork_finished
     }
 
+    /// Images evicted to keep the budget since the cache was made. It
+    /// only grows, like [`ImageCache::artwork_finished`].
+    #[must_use]
+    pub fn evictions(&self) -> usize {
+        self.ready.evicted() + self.evictions
+    }
+
+    /// Tells the views observing the cache that something changed. They
+    /// draw again, asking for what they show: those requests make up the
+    /// next [`ImageCache::in_view`].
+    fn notify_views(&mut self, cx: &mut Context<Self>) {
+        self.redrawing = true;
+        cx.notify();
+    }
+
     /// The display scale artwork is sized for.
     #[must_use]
     pub fn scale(&self) -> f32 {
@@ -574,6 +611,11 @@ impl ImageCache {
 
     /// The image under `key`, starting a load from `input` if it is
     /// neither cached nor loading. `input` is only called in that case.
+    ///
+    /// The key counts as on screen until the views are next told to
+    /// redraw, and is not evicted meanwhile (see the module docs): ask
+    /// only for what the frame draws, and use [`ImageCache::prefetch`]
+    /// for the rest.
     pub fn request(
         &mut self,
         key: impl Into<SharedString>,
@@ -581,6 +623,13 @@ impl ImageCache {
         cx: &mut Context<Self>,
     ) -> ImageState {
         let key = key.into();
+        if self.redrawing {
+            // The first request since the views were told to draw again:
+            // a new frame, which asks anew for everything it shows.
+            self.redrawing = false;
+            self.in_view.clear();
+        }
+        self.in_view.insert(key.clone());
         if let Some(image) = self.ready.get(&key) {
             let image = Arc::clone(image);
             // Prefetched from a copy due a check, and on screen now.
@@ -686,7 +735,7 @@ impl ImageCache {
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.notifying = false;
-                    cx.notify();
+                    this.notify_views(cx);
                 });
             })
             .detach();
@@ -932,7 +981,7 @@ impl ImageCache {
         self.pump(cx);
         // A prefetch is on no screen: its views have nothing to redraw.
         if !job.prefetch || deferred {
-            cx.notify();
+            self.notify_views(cx);
         }
     }
 
@@ -988,7 +1037,11 @@ impl ImageCache {
             }
             return false;
         }
-        for old in self.ready.insert_cold(key, Arc::new(image), bytes) {
+        let in_view = &self.in_view;
+        for old in self
+            .ready
+            .insert_keeping(key, Arc::new(image), bytes, true, |k| in_view.contains(k))
+        {
             cx.drop_image(old, None);
         }
         true
@@ -1051,10 +1104,15 @@ impl ImageCache {
             if self.oversized.len() > MAX_OVERSIZED
                 && let Some((_, old)) = self.oversized.pop_front()
             {
+                self.evictions += 1;
                 cx.drop_image(old, None);
             }
         } else {
-            for old in self.ready.insert(key, image, bytes) {
+            let in_view = &self.in_view;
+            for old in self
+                .ready
+                .insert_keeping(key, image, bytes, false, |k| in_view.contains(k))
+            {
                 cx.drop_image(old, None);
             }
         }
@@ -1904,6 +1962,51 @@ mod tests {
         });
         // A prefetched image is there at once.
         assert!(is_ready(&cache, "ahead-2", cx));
+    }
+
+    #[gpui::test]
+    fn a_screen_larger_than_the_budget_keeps_every_image_it_shows(cx: &mut TestAppContext) {
+        // Twelve on screen, a budget of eight: before, each image loaded
+        // evicted one the next frame asked for again, for ever.
+        let cache = cx.new(|_| ImageCache::new(SMALL * 8));
+        let grid: Vec<String> = (0..12).map(|i| format!("grid-{i}")).collect();
+        let frame =
+            |cx: &mut TestAppContext| grid.iter().filter(|key| is_ready(&cache, key, cx)).count();
+        let mut frames = 0;
+        while frame(cx) < grid.len() {
+            frames += 1;
+            assert!(frames < 50, "the images never settled");
+            cx.run_until_parked();
+        }
+        let still = |cx: &mut TestAppContext| {
+            cache.read_with(cx, |c, _| {
+                (c.artwork_finished(), c.evictions(), c.used_bytes())
+            })
+        };
+        let settled = still(cx);
+        assert_eq!(settled.1, 0, "nothing on screen was evicted");
+        assert_eq!(settled.2, SMALL * 12, "over the budget while shown");
+        // Idle frames load and evict nothing.
+        for _ in 0..10 {
+            assert_eq!(frame(cx), grid.len());
+            cx.run_until_parked();
+            assert_eq!(still(cx), settled);
+        }
+
+        // Another screen: what the first one showed makes room again, and
+        // the cache is back within its budget.
+        cache.update(cx, ImageCache::notify_views);
+        for i in 0..4 {
+            is_ready(&cache, &format!("next-{i}"), cx);
+        }
+        cx.run_until_parked();
+        cache.read_with(cx, |cache, _| {
+            assert!(cache.used_bytes() <= cache.budget());
+            assert_eq!(cache.evictions(), 8);
+        });
+        for i in 0..4 {
+            assert!(is_ready(&cache, &format!("next-{i}"), cx), "next-{i}");
+        }
     }
 
     #[gpui::test]

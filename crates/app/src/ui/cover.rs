@@ -486,9 +486,13 @@ fn pick<V: 'static>(
     for (i, (source, kind)) in sources.iter().enumerate() {
         match state_of(*source, *kind, images, cx) {
             Some(ImageState::Ready(image)) => {
+                #[cfg(test)]
+                testing::note(title, *kind, Some(image.size(0).width.0));
                 return (image_fill(image, radius).into_any_element(), Some(i));
             }
             Some(ImageState::Loading) => {
+                #[cfg(test)]
+                testing::note(title, *kind, None);
                 let fill = loading_fill(*source, *kind, tone, images.read(cx), cx);
                 let element = round(div().size_full(), radius).bg(fill).into_any_element();
                 return (element, Some(i));
@@ -883,6 +887,24 @@ pub(crate) mod testing {
     use tracker::{ImageUrl, ListEntry};
 
     use crate::services::covers::{CoverFetch, Covers};
+
+    thread_local! {
+        /// What [`super::pick`] drew since [`drawn`] last took it: each
+        /// work's title, the kind of art and, once loaded, its width.
+        static DRAWN: std::cell::RefCell<Vec<(String, super::Kind, Option<i32>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Notes that art for `title` was drawn as `kind`, `width` wide, or
+    /// its placeholder while it loads.
+    pub(crate) fn note(title: &str, kind: super::Kind, width: Option<i32>) {
+        DRAWN.with(|d| d.borrow_mut().push((title.to_owned(), kind, width)));
+    }
+
+    /// What was drawn since the last call, in order.
+    pub(crate) fn drawn() -> Vec<(String, super::Kind, Option<i32>)> {
+        DRAWN.with(|d| std::mem::take(&mut *d.borrow_mut()))
+    }
 
     /// The fictional image host of these helpers.
     pub(crate) const HOST: &str = "img.example.test";
