@@ -184,6 +184,13 @@ fn bad_input_is_refused_before_it_is_stored() {
     let mut d = torrent(4);
     d.name = "Example\u{202e}Series".into();
     cases.push((d, Vec::new()));
+    // Zero-width characters hide text too.
+    let mut d = torrent(4);
+    d.name = "Example\u{200b}Series".into();
+    cases.push((d, Vec::new()));
+    let mut d = torrent(4);
+    d.release_title = "Example\u{feff} Series".into();
+    cases.push((d, Vec::new()));
     let mut d = torrent(4);
     d.feed = Some("f".repeat(65));
     cases.push((d, Vec::new()));

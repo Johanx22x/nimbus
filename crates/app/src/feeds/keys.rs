@@ -37,16 +37,17 @@ pub const REDACTED: &str = "<redacted>";
 
 /// Checks a key as the user typed it, without its surrounding spaces.
 /// Use this rather than [`ApiKey::new`]: it also refuses invisible
-/// characters, which the fetcher's check does not (yet) look for.
+/// characters (`domain::text::is_hidden`), which the fetcher's check
+/// does not look for.
 ///
 /// # Errors
 ///
 /// [`KeyError::Invalid`] if it is empty, longer than [`MAX_KEY_LEN`]
 /// bytes, or has whitespace, control or invisible characters inside.
 pub fn parse_key(raw: &str) -> Result<ApiKey, KeyError> {
-    // TODO(m2/harden-parse): drop this once `ApiKey::new` uses the shared
-    // invisible-character filter moving into `domain`.
-    if raw.trim().chars().any(tracker::text::is_invisible) {
+    // `ApiKey::new` refuses whitespace and control characters only; the
+    // shared list also covers the invisible ones.
+    if raw.trim().chars().any(domain::text::is_hidden) {
         return Err(KeyError::Invalid);
     }
     ApiKey::new(raw).map_err(|_| KeyError::Invalid)

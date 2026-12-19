@@ -88,10 +88,12 @@ ADR 0017; this ADR is about what a feed is.
 - **No presets, no examples with real hosts.** Help text and tests use
   `.example` and `.test` hosts (RFC 2606).
 - **Transport:** HTTPS, plus plain HTTP only to this machine or a
-  private network: `localhost`, loopback addresses, RFC 1918 addresses,
-  the shared address space of RFC 6598 (`100.64.0.0/10`, where Tailscale
-  puts its nodes) and IPv6 unique local addresses (`fc00::/7`), written
-  as such in the template. Indexer proxies on the user's own machine or LAN usually
+  local network, as `domain::net` decides for every crate: loopback,
+  RFC 1918, link-local and IPv6 unique local addresses, the shared
+  address space of RFC 6598 (`100.64.0.0/10`, where Tailscale puts its
+  nodes), `localhost`, single-label names and local zones (`.local`,
+  `.lan`, `.internal`, `.home.arpa`). Numeric hosts that are not plain
+  addresses (`127.1`, `0x7f.0.0.1`) are refused. Indexer proxies on the user's own machine or LAN usually
   answer without TLS. The feed editor warns that anyone on that network
   can read the requests, key included. Other host names are not
   accepted over plain HTTP, since where they lead is only known once

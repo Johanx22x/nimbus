@@ -70,9 +70,9 @@ impl Placeholder {
 pub enum Transport {
     /// HTTPS.
     Https,
-    /// Plain HTTP to this machine or a private network address, a
-    /// carrier-grade NAT one (`100.64.0.0/10`, as Tailscale uses)
-    /// included. Anyone on that network can read the request, key
+    /// Plain HTTP to this machine or the local network
+    /// (`domain::net::is_local_host`), a carrier-grade NAT address
+    /// (`100.64.0.0/10`, as Tailscale uses) included. Anyone on that network can read the request, key
     /// included: the feed editor shows a warning.
     LocalHttp,
 }
@@ -240,31 +240,18 @@ enum Host<'a> {
 }
 
 impl Host<'_> {
-    /// This machine, or a private network: loopback, RFC 1918, the shared
-    /// address space of RFC 6598 (`100.64.0.0/10`, where Tailscale puts
-    /// its nodes), or an IPv6 unique local address (`fc00::/7`). Names
-    /// other than `localhost` are never local here, as their address is
+    /// This machine or the local network, as `domain::net` decides for
+    /// every crate: loopback, private, shared (`100.64.0.0/10`, where
+    /// Tailscale puts its nodes), link-local and unique local addresses,
+    /// `localhost`, single-label names and local zones such as `.local`
+    /// and `.lan`. Other names are never local here, as their address is
     /// not known until they resolve.
     fn is_local(&self) -> bool {
         match self {
-            Self::Name(name) => name.eq_ignore_ascii_case("localhost"),
-            Self::Ip(IpAddr::V4(ip)) => local_v4(*ip),
-            Self::Ip(IpAddr::V6(ip)) => local_v6(ip),
+            Self::Name(name) => domain::net::is_local_host(name),
+            Self::Ip(ip) => domain::net::is_local_ip(*ip),
         }
     }
-}
-
-fn local_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
-    let shared = a == 100 && (b & 0xc0) == 64;
-    ip.is_loopback() || ip.is_private() || shared
-}
-
-fn local_v6(ip: &Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return local_v4(v4);
-    }
-    ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
 fn parse_host(authority: &str) -> Result<Host<'_>, TemplateError> {
@@ -301,7 +288,9 @@ fn parse_host(authority: &str) -> Result<Host<'_>, TemplateError> {
             let valid = name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-            if !valid {
+            // `127.1`, `0x7f.0.0.1`: URL parsers read these as IPv4
+            // addresses, so they are neither names nor plain addresses.
+            if !valid || domain::net::is_ambiguous_ipv4(name) {
                 return Err(bad());
             }
             Host::Name(name)
@@ -484,6 +473,12 @@ mod tests {
             "http://100.64.0.1:9696/api",
             "http://100.101.102.103/api",
             "http://100.127.255.255/api",
+            // Link-local, single-label names and local zones.
+            "http://169.254.0.1/api",
+            "http://[fe80::1]/api",
+            "http://nas:9117/api",
+            "http://indexer.local/api",
+            "http://indexer.lan./api",
         ] {
             let t = UrlTemplate::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
             assert_eq!(t.transport(), Transport::LocalHttp, "{raw}");
@@ -493,11 +488,11 @@ mod tests {
             "http://indexer.localhost.example/rss",
             "http://172.32.0.1/api",
             "http://192.0.2.1/api",
-            "http://169.254.0.1/api",
             "http://[2001:db8::1]/api",
-            "http://[fe80::1]/api",
             "http://[::ffff:192.0.2.1]/api",
             "http://0x7f.1/api",
+            "http://127.1/api",
+            "http://2130706433/api",
             "http://100.63.255.255/api",
             "http://100.128.0.1/api",
         ] {

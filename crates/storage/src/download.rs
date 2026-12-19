@@ -682,28 +682,16 @@ fn cut_text(text: &str) -> String {
     text.chars().take(MAX_NAME_LEN).collect()
 }
 
-/// Names are shown to the user: not empty, bounded, and without control
-/// or bidirectional formatting characters, which could hide or reorder
-/// text. The caller sanitises (as `tracker::text` does); this refuses
-/// what it missed.
-///
-/// TODO(m2/harden-parse): zero-width and other invisible characters
-/// (U+200B..U+200D, U+2060, U+FEFF, ...) still get through. Use the
-/// shared invisible-character filter that is moving into `domain` once
-/// it lands, instead of growing this list on its own.
+/// Names are shown to the user: not empty, bounded, and without control,
+/// bidirectional formatting, zero-width or other hidden characters
+/// (`domain::text::is_hidden`, the one list every crate uses), which could
+/// hide or reorder text. The caller sanitises; this refuses what it
+/// missed.
 fn check_text(what: &str, text: &str) -> Result<()> {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            )
-    };
     let chars = text.chars().count();
-    if chars == 0 || chars > MAX_NAME_LEN || text.chars().any(hidden) {
+    if chars == 0 || chars > MAX_NAME_LEN || text.chars().any(domain::text::is_hidden) {
         return Err(Error::Invalid(format!(
-            "a {what} has 1 to {MAX_NAME_LEN} characters and no control or bidirectional formatting characters"
+            "a {what} has 1 to {MAX_NAME_LEN} characters and no control or hidden characters"
         )));
     }
     Ok(())
