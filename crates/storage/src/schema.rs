@@ -254,7 +254,9 @@ ALTER TABLE tracker_links ADD COLUMN rewatch_from INTEGER CHECK (rewatch_from >=
 
 /// Version 7: torrent downloads and their files (ADR 0020).
 ///
-/// - `downloads` has one row per info hash. `torrent` is the validated
+/// - `downloads` has one row per info hash. `kind` says which managed
+///   folder its placed paths are relative to: manga and anime each have
+///   their own. `torrent` is the validated
 ///   metainfo (a `.torrent`, or the metadata a magnet fetched), so a
 ///   restart resumes without the network; `magnet` is kept when the
 ///   download was added by one. `feed_id` names an entry of the feeds
@@ -271,10 +273,14 @@ ALTER TABLE tracker_links ADD COLUMN rewatch_from INTEGER CHECK (rewatch_from >=
 ///   engine folder, `placed_path` inside the downloads library folder;
 ///   volume numbers are thousandths, as `chapters.number`. A file not
 ///   selected is `skipped`; a placed file, and only one, has a path.
+///   The folder may hold the user's own files, so a placed path is the
+///   only record of what Teno put there; the store refuses two
+///   downloads of the same kind recording the same one.
 const V7: &str = r"
 CREATE TABLE downloads (
     id                  INTEGER PRIMARY KEY,
     info_hash           BLOB NOT NULL UNIQUE CHECK (length(info_hash) IN (20, 32)),
+    kind                TEXT NOT NULL CHECK (kind IN ('manga', 'anime')),
     name                TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 512),
     torrent             BLOB CHECK (length(torrent) BETWEEN 1 AND 8388608),
     magnet              TEXT CHECK (length(magnet) BETWEEN 1 AND 8192),
@@ -317,6 +323,8 @@ CREATE TABLE download_files (
     CHECK ((selected = 0) = (status = 'skipped')),
     CHECK ((placed_path IS NOT NULL) = (status = 'placed'))
 ) STRICT;
+CREATE INDEX download_files_placed ON download_files (placed_path)
+    WHERE placed_path IS NOT NULL;
 ";
 
 const LIST: &[M<'static>] = &[
@@ -630,9 +638,9 @@ mod tests {
         let mut conn = realistic_v6();
         MIGRATIONS.to_latest(&mut conn).unwrap();
         conn.execute_batch(
-            "INSERT INTO downloads (id, info_hash, name, magnet, release_title, work_id, state,
-                                    added_at)
-                 VALUES (1, zeroblob(20), 'Example Series v01', 'magnet:?xt=urn:btih:00',
+            "INSERT INTO downloads (id, info_hash, kind, name, magnet, release_title, work_id,
+                                    state, added_at)
+                 VALUES (1, zeroblob(20), 'manga', 'Example Series v01', 'magnet:?xt=urn:btih:00',
                          'Example Series v01', 1, 'queued', 200);
              INSERT INTO download_files (download_id, file_index, rel_path, size, selected,
                                          volume_from, volume_to, status)
@@ -642,30 +650,34 @@ mod tests {
         .unwrap();
         let row = |cols: &str, values: &str| {
             format!(
-                "INSERT INTO downloads (info_hash, name, magnet, release_title, state, added_at
-                     {cols}) VALUES (randomblob(20), 'n', 'm', 'r', 'queued', 1 {values})"
+                "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at
+                     {cols}) VALUES (randomblob(20), 'manga', 'n', 'm', 'r', 'queued', 1 {values})"
             )
         };
         let bad = [
             // An info hash of neither version.
-            "INSERT INTO downloads (info_hash, name, magnet, release_title, state, added_at)
-                 VALUES (zeroblob(21), 'n', 'm', 'r', 'queued', 1)"
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (zeroblob(21), 'manga', 'n', 'm', 'r', 'queued', 1)"
                 .to_owned(),
             // The same torrent twice.
-            "INSERT INTO downloads (info_hash, name, magnet, release_title, state, added_at)
-                 VALUES (zeroblob(20), 'n', 'm', 'r', 'queued', 1)"
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (zeroblob(20), 'manga', 'n', 'm', 'r', 'queued', 1)"
                 .to_owned(),
             // Neither a torrent nor a magnet.
-            "INSERT INTO downloads (info_hash, name, release_title, state, added_at)
-                 VALUES (randomblob(20), 'n', 'r', 'queued', 1)"
+            "INSERT INTO downloads (info_hash, kind, name, release_title, state, added_at)
+                 VALUES (randomblob(20), 'manga', 'n', 'r', 'queued', 1)"
+                .to_owned(),
+            // A kind outside the set.
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (randomblob(20), 'book', 'n', 'm', 'r', 'queued', 1)"
                 .to_owned(),
             // A state outside the set.
-            "INSERT INTO downloads (info_hash, name, magnet, release_title, state, added_at)
-                 VALUES (randomblob(20), 'n', 'm', 'r', 'finished', 1)"
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (randomblob(20), 'manga', 'n', 'm', 'r', 'finished', 1)"
                 .to_owned(),
             // Failed without a reason, a reason without a failure.
-            "INSERT INTO downloads (info_hash, name, magnet, release_title, state, added_at)
-                 VALUES (randomblob(20), 'n', 'm', 'r', 'failed', 1)"
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at)
+                 VALUES (randomblob(20), 'manga', 'n', 'm', 'r', 'failed', 1)"
                 .to_owned(),
             row(", error", ", 'why'"),
             // A tracker without its entry.

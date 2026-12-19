@@ -20,6 +20,10 @@
 //!   [`Store::download_purge`] drops it.
 //! - A file that was placed keeps its record: the file list can no longer
 //!   be replaced.
+//! - A managed folder may also hold the user's own files, so the placed
+//!   paths are the only record of what Teno put there. Two downloads of
+//!   the same kind never record the same placed path, so deleting one
+//!   download's library copy can never take a file another one placed.
 
 use domain::download::{
     Download, DownloadFile, DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash,
@@ -48,7 +52,8 @@ pub struct Added {
     pub created: bool,
 }
 
-const COLUMNS: &str = "id, info_hash, name, magnet, torrent IS NOT NULL, feed_id, release_title,
+const COLUMNS: &str =
+    "id, info_hash, kind, name, magnet, torrent IS NOT NULL, feed_id, release_title,
      tracker, remote_id, work_id, state, error, selected_bytes, downloaded, uploaded, added_at,
      completed_at, seed_until, delete_library_copy";
 
@@ -112,9 +117,9 @@ impl Store {
                 None => (None, None),
             };
             let id: i64 = tx.query_row(
-                "INSERT INTO downloads (info_hash, name, torrent, magnet, feed_id, release_title,
+                "INSERT INTO downloads (info_hash, kind, name, torrent, magnet, feed_id, release_title,
                                         tracker, remote_id, work_id, state, added_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id",
+                     VALUES (?1, ?12, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id",
                 params![
                     new.info_hash.as_bytes(),
                     new.name,
@@ -127,6 +132,7 @@ impl Store {
                     new.work.map(WorkId::raw),
                     state.as_str(),
                     new.added_at.as_millis(),
+                    new.kind.as_str(),
                 ],
                 |r| r.get(0),
             )?;
@@ -403,12 +409,14 @@ impl Store {
     }
 
     /// Records what placement did with the selected file `index`. A
-    /// placed path is relative to the downloads library folder.
+    /// placed path is relative to the managed folder of the download's
+    /// kind.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] if the file was not selected, the path is not
-    /// relative or holds `..`, or the download was removed;
+    /// relative or holds `..`, another file of a download of the same
+    /// kind already recorded that path, or the download was removed;
     /// [`Error::NotFound`] if the download or the file does not exist.
     pub fn download_mark_file(
         &self,
@@ -441,6 +449,13 @@ impl Store {
                     "file {index} of {id} was not selected"
                 ))),
                 Some(true) => {
+                    if let Some(path) = &path
+                        && placed_elsewhere(tx, id, index, path)?
+                    {
+                        return Err(Error::Invalid(
+                            "another download already placed a file at that path".into(),
+                        ));
+                    }
                     tx.execute(
                         "UPDATE download_files SET status = ?3, placed_path = ?4
                          WHERE download_id = ?1 AND file_index = ?2",
@@ -608,6 +623,23 @@ fn insert_files(tx: &Transaction<'_>, id: DownloadId, files: &[FileRow]) -> Resu
     Ok(())
 }
 
+/// Whether a file other than `index` of `id`, in any download of the
+/// same kind, recorded `path` as its placed path.
+fn placed_elsewhere(tx: &Transaction<'_>, id: DownloadId, index: u32, path: &[u8]) -> Result<bool> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM download_files f JOIN downloads d ON d.id = f.download_id
+             WHERE f.placed_path = ?3
+               AND d.kind = (SELECT kind FROM downloads WHERE id = ?1)
+               AND NOT (f.download_id = ?1 AND f.file_index = ?2)
+             LIMIT 1",
+            params![id.raw(), index, path],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
 fn state_in(tx: &Transaction<'_>, id: DownloadId) -> Result<Option<DownloadState>> {
     tx.query_row(
         "SELECT state FROM downloads WHERE id = ?1",
@@ -649,6 +681,7 @@ fn volumes_from_sql(from: Option<i64>, to: Option<i64>) -> Result<Option<VolumeR
 struct RawDownload {
     id: i64,
     info_hash: Vec<u8>,
+    kind: String,
     name: String,
     magnet: Option<String>,
     has_torrent: bool,
@@ -672,23 +705,24 @@ fn raw_download(r: &Row<'_>) -> rusqlite::Result<RawDownload> {
     Ok(RawDownload {
         id: r.get(0)?,
         info_hash: r.get(1)?,
-        name: r.get(2)?,
-        magnet: r.get(3)?,
-        has_torrent: r.get(4)?,
-        feed: r.get(5)?,
-        release_title: r.get(6)?,
-        tracker: r.get(7)?,
-        remote_id: r.get(8)?,
-        work: r.get(9)?,
-        state: r.get(10)?,
-        error: r.get(11)?,
-        selected_bytes: r.get(12)?,
-        downloaded: r.get(13)?,
-        uploaded: r.get(14)?,
-        added_at: r.get(15)?,
-        completed_at: r.get(16)?,
-        seed_until: r.get(17)?,
-        delete_library_copy: r.get(18)?,
+        kind: r.get(2)?,
+        name: r.get(3)?,
+        magnet: r.get(4)?,
+        has_torrent: r.get(5)?,
+        feed: r.get(6)?,
+        release_title: r.get(7)?,
+        tracker: r.get(8)?,
+        remote_id: r.get(9)?,
+        work: r.get(10)?,
+        state: r.get(11)?,
+        error: r.get(12)?,
+        selected_bytes: r.get(13)?,
+        downloaded: r.get(14)?,
+        uploaded: r.get(15)?,
+        added_at: r.get(16)?,
+        completed_at: r.get(17)?,
+        seed_until: r.get(18)?,
+        delete_library_copy: r.get(19)?,
     })
 }
 
@@ -706,6 +740,7 @@ impl RawDownload {
         Ok(Download {
             id: DownloadId::from_raw(self.id),
             info_hash: InfoHash::from_bytes(&self.info_hash).map_err(invalid)?,
+            kind: self.kind.parse().map_err(invalid)?,
             name: self.name,
             magnet: self.magnet,
             has_torrent: self.has_torrent,

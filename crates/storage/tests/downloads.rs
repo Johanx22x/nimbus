@@ -13,13 +13,14 @@ use domain::download::{
     Placement, VolumeRange,
 };
 use domain::ids::{DownloadId, WorkId};
-use domain::library::Number;
+use domain::library::{MediaKind, Number};
 use domain::tracker::{RemoteId, TrackerKey};
 use storage::{Error, Store};
 
 fn new(seed: u8, source: DownloadSource) -> NewDownload {
     NewDownload {
         info_hash: InfoHash::V1([seed; 20]),
+        kind: MediaKind::Manga,
         name: "Example Series v01-v02".into(),
         source,
         feed: Some("f-0001".into()),
@@ -402,4 +403,42 @@ fn downloads_survive_reopening_in_order() {
     assert_eq!(ids, [first, second], "oldest first");
     assert_eq!((all[0].downloaded, all[0].uploaded), (7, 3));
     assert_eq!(store.download_files(first).unwrap().len(), 3);
+}
+
+#[test]
+fn two_downloads_of_one_kind_never_claim_the_same_placed_file() {
+    let fx = Fixture::new();
+    let s = &fx.store;
+    let path = || Placement::Placed("Example Series/Example Series v01.cbz".into());
+    let first = add(s, &torrent(12), two_files());
+    let second = add(s, &torrent(13), two_files());
+    s.download_mark_file(first, 0, path()).unwrap();
+    // Recording it again for the same file is harmless.
+    s.download_mark_file(first, 0, path()).unwrap();
+    // Neither another file of the same download nor another download
+    // may claim it: deleting one library copy would take the other's.
+    assert!(matches!(
+        s.download_mark_file(first, 1, path()),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        s.download_mark_file(second, 0, path()),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        s.download_files(second).unwrap()[0].status,
+        FileStatus::Pending
+    );
+
+    // Anime has its own folder, so the same relative path is another file.
+    let mut anime = torrent(14);
+    anime.kind = MediaKind::Anime;
+    let third = add(s, &anime, two_files());
+    assert_eq!(s.download(third).unwrap().unwrap().kind, MediaKind::Anime);
+    s.download_mark_file(third, 0, path()).unwrap();
+
+    // Once the first download is purged, its path is free again.
+    s.download_remove(first, false).unwrap();
+    s.download_purge(first).unwrap();
+    s.download_mark_file(second, 0, path()).unwrap();
 }

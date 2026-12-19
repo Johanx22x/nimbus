@@ -47,22 +47,50 @@ layout into the second, and whether seeding can continue meanwhile.
   such operation for a running torrent; not verified further.
 - **Doing nothing:** the user moves files by hand.
 - **Where the folder is:** a Teno-managed folder (chosen); one of the
-  user's existing library folders, picked once (the app would write
-  where the user organises by hand); asking on every download (friction
-  each time). For the default, a visible folder under `~` or
+  user's existing library folders, picked once; asking on every
+  download (friction each time). For the default, `~/Manga` as it is
+  (chosen), a separate `~/Manga (Teno)` when `~/Manga` exists (keeps
+  the user's files apart, but two folders for one thing), or
   `$XDG_DATA_HOME/teno/library` (hidden from a user who wants to find
   their files).
 
 ## Decision
 
-- **Where:** a folder the app manages, shown and changeable in
-  Settings. The default is `~/Manga` when that path does not exist yet;
-  when it does, it may be the user's own folder, so the default becomes
-  `~/Manga (Teno)`. The app never writes into a library folder the user
-  added by hand. Changing the setting later moves nothing by itself.
+- **Where:** one managed folder per kind of media, each shown and
+  changeable in Settings: `~/Manga` for manga and `~/Anime` for anime
+  (M3), used as they are even when they already exist. The owner chose
+  this on 2026-12-18: downloads and the user's own files live in the
+  same folder, with no `~/Manga (Teno)` fallback. Anime follows the same
+  rules as manga below, with its own root; each download records its
+  kind, so its paths are read against the right root. Changing a
+  setting later moves nothing by itself.
+- **The folder may hold the user's own files**, so Teno only ever
+  touches files it placed itself, by these rules:
+  - **Never overwrite.** A file is placed with an operation that fails
+    when the target exists: a hard link, or for a copy a temp file
+    created new (`O_EXCL`) then renamed without replacing
+    (`renameat2` with `RENAME_NOREPLACE`, or a hard link of the temp
+    file). On a clash the name gets ` (2)`, ` (3)` and so on; an
+    existing file is never moved, renamed or truncated. Work folders
+    are created if missing and reused if present.
+  - **Record what was placed.** Each placed file's path, relative to
+    its root, is recorded in `download_files.placed_path` when the
+    placement succeeds, and no two downloads of the same kind may
+    record the same path (the store refuses it). Nothing else is ever
+    Teno's.
+  - **Delete only what was recorded, and only if it is still ours.**
+    "Also delete files" deletes only the recorded paths, never a
+    folder's other contents, and only a file that is still the one
+    placed: the same device and inode as the engine's copy while that
+    exists, otherwise the size recorded for it and the content hash
+    the scanner recorded for the chapter at that path. A file the user
+    replaced or edited is left. A work folder is removed only if it is
+    then empty and Teno created it.
 - **Two roots, one parent by default:** `<downloads>/.engine/<info hash>/`
   for the engine (0700, checked as S3 requires) and `<downloads>/` as a
-  library folder, recorded as managed (`library.downloads_folder`).
+  library folder, recorded as managed (`library.downloads_folder`, and
+  `library.anime_downloads_folder` for anime). If the user had already
+  added that folder to the library, it stays the same library folder.
   `.engine` is hidden, which the scanner already skips.
 - **Placement after verification:** each selected, readable file
   (`.cbz`, `.zip`, `.epub`) is opened with the reader's `BookLimits`
@@ -73,7 +101,8 @@ layout into the second, and whether seeding can continue meanwhile.
   names; at most 120 bytes), and `<name>` is `<work folder> v<NN>.<ext>`
   or `c<NNN>` from our parser, with the original stem kept only after
   sanitising, as a suffix, when our numbers are unsure. A clash adds
-  ` (2)`. Cross-device: copy to a temp name, fsync, rename.
+  ` (2)`. Cross-device: copy to a temp name, fsync, rename without
+  replacing (above).
 - **Image folders** inside a torrent are placed as folders the same way
   (hard link per image file).
 - **Link to the tracker:** after the rescan of that work folder, the
@@ -87,7 +116,10 @@ layout into the second, and whether seeding can continue meanwhile.
   not run and the download says why. A cap on the engine folder is a
   setting, off by default.
 - **Removal:** "remove download" stops seeding and deletes the engine
-  folder; the library copy stays unless "also delete files" is ticked.
+  folder; the library copy stays unless "also delete files" is ticked,
+  and then only the recorded, unchanged files go (above). The choice is
+  stored with the removed download, so a crash halfway through finishes
+  the same way on the next start.
 - **Engine cleanup:** when seeding ends, the engine folder is deleted;
   the hard-linked library file is unaffected.
 
@@ -97,7 +129,9 @@ layout into the second, and whether seeding can continue meanwhile.
   placed file went (`downloads`, `download_files` in
   `crates/storage/src/schema.rs`); the engine's own fast-resume files
   stay out of the database.
-
+- A user who already keeps manga in `~/Manga` sees downloads appear next
+  to their own series; a series folder of the same name is shared, and
+  Teno's files in it are told apart only by the database, not by name.
 - A user who reorganises the managed folder by hand breaks nothing: the
   scanner's content hashes keep progress (M1 behaviour).
 - On different file systems a seeding volume takes twice its size until
@@ -109,4 +143,4 @@ layout into the second, and whether seeding can continue meanwhile.
 
 - The owner wants downloads in an existing library folder of theirs:
   the same rules, another root.
-- Anime in M3, whose layout may differ.
+- Anime in M3, if its layout must differ from the manga one.

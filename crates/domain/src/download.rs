@@ -15,7 +15,7 @@ use std::str::FromStr;
 
 use crate::ParseError;
 use crate::ids::{DownloadId, WorkId};
-use crate::library::Number;
+use crate::library::{MediaKind, Number};
 use crate::time::Timestamp;
 use crate::tracker::{RemoteId, TrackerKey};
 
@@ -303,6 +303,8 @@ pub struct DownloadTarget {
 pub struct NewDownload {
     /// The torrent's info hash; at most one download per hash.
     pub info_hash: InfoHash,
+    /// Manga or anime: which managed folder its files go to.
+    pub kind: MediaKind,
     /// Name to show, sanitised by the caller: no control or bidirectional
     /// formatting characters.
     pub name: String,
@@ -343,6 +345,8 @@ pub struct Download {
     pub id: DownloadId,
     /// The torrent's info hash.
     pub info_hash: InfoHash,
+    /// Manga or anime: which managed folder its placed paths are in.
+    pub kind: MediaKind,
     /// Name to show.
     pub name: String,
     /// The magnet link, when it was added by one.
@@ -394,15 +398,18 @@ pub struct DownloadFile {
     pub volumes: Option<VolumeRange>,
     /// What became of it.
     pub status: FileStatus,
-    /// Where it was placed, relative to the downloads library folder;
-    /// only when [`FileStatus::Placed`].
+    /// Where it was placed, relative to the managed folder of the
+    /// download's kind; only when [`FileStatus::Placed`]. This is the
+    /// only record of what Teno put in a folder that may also hold the
+    /// user's own files: removal deletes nothing else.
     pub placed_path: Option<PathBuf>,
 }
 
 /// What placement did with a selected file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placement {
-    /// It is in the downloads library folder at this path, relative to it.
+    /// It is in the managed folder of the download's kind at this path,
+    /// relative to it, put there without replacing anything.
     Placed(PathBuf),
     /// It cannot be read, so it stays in the engine folder.
     Unreadable,
