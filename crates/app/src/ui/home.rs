@@ -365,7 +365,7 @@ impl HomeView {
         // Days and chips change at midnight and as episodes air.
         // A failed read is tried again by the cache after its back-off:
         // build again then, rather than at midnight.
-        let next = home::next_refresh(&airings, now, &tz);
+        let next = home::next_home_refresh(&airings, now, &tz);
         let next = if self.week_status == AiringStatus::Failed {
             Some(next.map_or(AIRING_RETRY, |w| w.min(AIRING_RETRY)))
         } else {

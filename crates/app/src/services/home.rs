@@ -319,8 +319,7 @@ pub fn week_span(now: SystemTime, tz: &TimeZone) -> Option<(SystemTime, SystemTi
 }
 
 /// How long until what Home shows goes out of date: the next local
-/// midnight, or the next airing after `now` if that comes first, or the
-/// moment an episode that just aired leaves "Airing" ([`JUST_AIRED`]).
+/// midnight, or the next airing after `now` if that comes first.
 #[must_use]
 pub fn next_refresh(
     airings: &[Airing],
@@ -331,12 +330,31 @@ pub fn next_refresh(
     let midnight = day_start(tomorrow, tz)?;
     let next = airings
         .iter()
-        .flat_map(|a| [Some(a.at), a.at.checked_add(JUST_AIRED)])
-        .flatten()
+        .map(|a| a.at)
         .filter(|at| *at > now)
         .min()
         .map_or(midnight, |at| at.min(midnight));
     next.duration_since(now).ok()
+}
+
+/// [`next_refresh`] for Home, whose "Airing" also changes when an episode
+/// that just aired leaves it ([`JUST_AIRED`]).
+#[must_use]
+pub fn next_home_refresh(
+    airings: &[Airing],
+    now: SystemTime,
+    tz: &TimeZone,
+) -> Option<std::time::Duration> {
+    let leaves = airings
+        .iter()
+        .filter_map(|a| a.at.checked_add(JUST_AIRED))
+        .filter(|at| *at > now)
+        .min()
+        .and_then(|at| at.duration_since(now).ok());
+    match (next_refresh(airings, now, tz), leaves) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Seven days from today, with the episodes of the user's works on each.
@@ -881,8 +899,11 @@ mod tests {
         };
         assert_eq!(next_refresh(&[at(30), at(3)], noon(), &tz), Some(HOUR * 3));
         assert_eq!(next_refresh(&[at(20)], noon(), &tz), Some(HOUR * 12));
-        // An episode that aired two hours ago leaves "Airing" in four.
-        assert_eq!(next_refresh(&[at(-2)], noon(), &tz), Some(HOUR * 4));
+        // An episode that aired two hours ago leaves "Airing" in four;
+        // the schedule has nothing to do then.
+        assert_eq!(next_home_refresh(&[at(-2)], noon(), &tz), Some(HOUR * 4));
+        assert_eq!(next_refresh(&[at(-2)], noon(), &tz), Some(HOUR * 12));
+        assert_eq!(next_home_refresh(&[at(3)], noon(), &tz), Some(HOUR * 3));
     }
 
     #[test]

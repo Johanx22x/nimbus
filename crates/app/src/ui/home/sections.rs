@@ -48,7 +48,7 @@ const PAIR_GAP: Pixels = px(40.0);
 const GRID_MIN: Pixels = px(84.0);
 
 /// Whether the two in-progress grids fit side by side in `width`: six
-/// cards of [`GRID_MIN`] each. Narrower, they stack.
+/// cards of 84 px each. Narrower, they stack.
 #[must_use]
 pub fn pair_fits(width: Pixels) -> bool {
     #[allow(clippy::cast_precision_loss)] // Six columns.
