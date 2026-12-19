@@ -4,8 +4,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Spikes are throwaway experiments with their own workspaces (docs/spikes/).
-exclude = ["spikes"]
+# Spikes are throwaway experiments with their own workspaces (docs/spikes/),
+# and the fuzz targets build on nightly with their own lock file (fuzz/).
+exclude = ["spikes", "fuzz"]
 
 [workspace.package]
 version = "0.0.0"
@@ -20,6 +21,9 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+# `cargo fuzz` builds with `--cfg fuzzing`; the hooks it turns on are
+# test seams only (CONTRIBUTING.md, "Fuzzing").
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

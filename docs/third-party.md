@@ -100,11 +100,15 @@ the About section's licence list leaves them out
 | proptest | MIT OR Apache-2.0 | Property tests | in use (`parser`, `reader` tests) |
 | tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `reader`, `storage` tests) |
 | fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
+| libfuzzer-sys | (MIT OR Apache-2.0) AND NCSA | Runs the fuzz targets; bundles LLVM's libFuzzer, which is NCSA | in use (`fuzz/`, its own workspace, never built into the app) |
+| arbitrary | MIT OR Apache-2.0 | Pulled in by libfuzzer-sys | in use (`fuzz/`) |
 
 Some libraries in the "Libraries" table are also dev-dependencies of
 other crates: zip and rusqlite in the app's tests. The licences above
-were read from the `Cargo.toml` of proptest 1.12.0, tempfile 3.27.0 and
-fluent-syntax 0.12.0 on 2026-12-18.
+were read from the `Cargo.toml` of proptest 1.12.0, tempfile 3.27.0,
+fluent-syntax 0.12.0, libfuzzer-sys 0.4.13 and arbitrary 1.5.0 on
+2026-12-18. `cargo deny` checks the main workspace only, so the fuzz
+crate's two are checked by hand here.
 
 ## External programs
 

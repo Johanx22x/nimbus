@@ -147,6 +147,14 @@ impl Client {
         }
     }
 
+    /// Fuzzing only: every later request of this client gets `status`
+    /// and `body` back, without the network.
+    #[cfg(fuzzing)]
+    #[doc(hidden)]
+    pub fn fuzz_respond(&self, status: u16, body: &[u8]) {
+        self.http.set_canned(status, body);
+    }
+
     /// Runs one operation and decodes its `data`.
     fn run<T: DeserializeOwned>(
         &self,
