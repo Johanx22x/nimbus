@@ -407,7 +407,7 @@ fn chip_text(chip: Chip, tab: MediaKind, cx: &App) -> SharedString {
     }
 }
 
-fn weekday(day: Weekday, cx: &App) -> SharedString {
+pub(super) fn weekday(day: Weekday, cx: &App) -> SharedString {
     cx.t(match day {
         Weekday::Monday => "weekday-mon",
         Weekday::Tuesday => "weekday-tue",

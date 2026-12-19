@@ -22,6 +22,7 @@ use super::{
     login::LoginView,
     palette::{Palette, PaletteEvent, TogglePalette},
     reading::{CloseReading, Reading, ReadingEvent},
+    schedule::ScheduleView,
     settings::SettingsView,
     work::WorkView,
 };
@@ -48,6 +49,7 @@ pub struct AppRoot {
     focus: FocusHandle,
     services: Entity<Services>,
     home: Entity<HomeView>,
+    schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
     work: Entity<WorkView>,
     reading: Entity<Reading>,
@@ -78,6 +80,7 @@ impl AppRoot {
         let inbox = cx.new(|_| LinkInbox::default());
         let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
+        let schedule = cx.new(|cx| ScheduleView::new(services.clone(), images.clone(), cx));
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
         let reading = cx.new(|cx| Reading::new(services.clone(), images, cx));
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
@@ -107,6 +110,10 @@ impl AppRoot {
         })
         .detach();
         cx.subscribe(&library, |this, _, Navigate(route), cx| {
+            this.navigate(*route, cx);
+        })
+        .detach();
+        cx.subscribe(&schedule, |this, _, Navigate(route), cx| {
             this.navigate(*route, cx);
         })
         .detach();
@@ -152,6 +159,7 @@ impl AppRoot {
             focus,
             services,
             home,
+            schedule,
             library,
             work,
             reading,
@@ -188,7 +196,7 @@ impl AppRoot {
                 ReadingEvent::Focus => this.focus_reader = true,
                 ReadingEvent::Release => this.focus_root = true,
             }
-            this.sync_home(cx);
+            this.sync_seen(cx);
             cx.notify();
         })
         .detach();
@@ -234,6 +242,12 @@ impl AppRoot {
     #[must_use]
     pub fn work_view(&self) -> &Entity<WorkView> {
         &self.work
+    }
+
+    /// The schedule screen, for tests.
+    #[must_use]
+    pub fn schedule_view(&self) -> &Entity<ScheduleView> {
+        &self.schedule
     }
 
     fn open_dialog(
@@ -328,18 +342,20 @@ impl AppRoot {
         }
     }
 
-    /// Tells Home whether it is seen: on top, with neither the first run
-    /// nor the full reader over it.
-    fn sync_home(&mut self, cx: &mut Context<Self>) {
-        let home = self.history.current() == Route::Home
-            && Prefs::settings(cx).first_run.is_none()
-            && !self.reader_full(cx);
+    /// Tells Home and the Schedule whether they are seen: on top, with
+    /// neither the first run nor the full reader over them.
+    fn sync_seen(&mut self, cx: &mut Context<Self>) {
+        let uncovered = Prefs::settings(cx).first_run.is_none() && !self.reader_full(cx);
+        let home = self.history.current() == Route::Home && uncovered;
         self.home.update(cx, |h, cx| h.set_visible(home, cx));
+        let schedule = self.history.current() == Route::Schedule && uncovered;
+        self.schedule
+            .update(cx, |s, cx| s.set_visible(schedule, cx));
     }
 
     /// Tells the screen now on top what it shows.
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
-        self.sync_home(cx);
+        self.sync_seen(cx);
         if let Route::Work(work) = self.history.current() {
             let label = self.back_label(cx);
             self.work.update(cx, |w, cx| w.open(work, label, cx));
@@ -703,7 +719,7 @@ impl Render for AppRoot {
         let reader = self.reading.update(cx, Reading::layer);
         let screen = match self.history.current() {
             Route::Home => self.home.clone().into_any_element(),
-            Route::Schedule => super::schedule::render(cx).into_any_element(),
+            Route::Schedule => self.schedule.clone().into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
             Route::Work(_) => self.work.clone().into_any_element(),
             // Never in the history: the reader opens over the screen.
