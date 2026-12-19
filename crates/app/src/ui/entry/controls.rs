@@ -96,11 +96,8 @@ fn step_button(
 ) -> Stateful<Div> {
     let theme = Theme::get(cx);
     let c = theme.colors;
-    let (bg, fg) = if plus {
-        (c.accent, c.on_accent)
-    } else {
-        (c.surface_raised, c.text)
-    };
+    // Both alike: a quiet outlined square; a step that cannot be taken
+    // is dimmed by `control`.
     let el = div()
         .id(id.into())
         .size(px(size))
@@ -108,19 +105,19 @@ fn step_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.0))
-        .bg(bg)
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(c.border_strong)
+        .bg(c.surface)
         .when(enabled, |d| {
-            d.hover(move |s| {
-                s.bg(if plus {
-                    c.accent_hover
-                } else {
-                    c.border_strong
-                })
-            })
-            .tooltip(crate::ui::activity::tooltip(label))
+            d.hover(move |s| s.bg(c.surface_raised).border_color(c.text_muted))
+                .tooltip(crate::ui::activity::tooltip(label))
         })
-        .child(icon(if plus { Icon::Plus } else { Icon::Minus }, 15.0, fg));
+        .child(icon(
+            if plus { Icon::Plus } else { Icon::Minus },
+            15.0,
+            c.text,
+        ));
     control(el, enabled, theme, on_click)
 }
 
@@ -229,7 +226,7 @@ impl Stepper {
             .items_center()
             .gap(px(8.0))
             .child(minus)
-            .child(div().w(px(72.0)).flex_none().child(value))
+            .child(div().flex_none().child(value))
             .child(plus)
             .when_some(self.of.clone(), |d, of| {
                 d.child(
@@ -516,6 +513,8 @@ pub fn slider(
         }
     };
     let id = SharedString::from(id.to_owned());
+    let (track_id, thumb_id) = (format!("{id}-track"), format!("{id}-thumb"));
+    let rail = slider_rail(fraction, record, thumb_id, cx);
     div()
         .id(ElementId::Name(id.clone()))
         .debug_selector(move || id.to_string())
@@ -531,12 +530,8 @@ pub fn slider(
                 .on_mouse_move(drag)
         })
         .child(
-            canvas(move |b, _, _| record.set(b), |_, (), _, _| {})
-                .absolute()
-                .inset_0(),
-        )
-        .child(
             div()
+                .debug_selector(move || track_id.clone())
                 .absolute()
                 .left_0()
                 .right_0()
@@ -544,6 +539,40 @@ pub fn slider(
                 .h(px(4.0))
                 .rounded(px(2.0))
                 .bg(c.border_strong),
+        )
+        // The fill from the track's very start: its first half-thumb,
+        // then the rail's part.
+        .when(fraction > 0.0, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(9.0))
+                    .w(px(THUMB / 2.0 + 2.0))
+                    .h(px(4.0))
+                    .rounded(px(2.0))
+                    .bg(c.accent),
+            )
+        })
+        .child(rail)
+}
+
+/// The slider's rail: the thumb's centre runs along it, a thumb's radius
+/// in from each end of the track, so the thumb stays wholly on the track
+/// at both ends. It holds the fill and the thumb, and records where it
+/// lies for the pointer.
+fn slider_rail(fraction: f32, record: Rc<Cell<Bounds<Pixels>>>, thumb_id: String, cx: &App) -> Div {
+    let c = Theme::get(cx).colors;
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(THUMB / 2.0))
+        .right(px(THUMB / 2.0))
+        .child(
+            canvas(move |b, _, _| record.set(b), |_, (), _, _| {})
+                .absolute()
+                .inset_0(),
         )
         .child(
             div()
@@ -557,11 +586,12 @@ pub fn slider(
         )
         .child(
             div()
+                .debug_selector(move || thumb_id.clone())
                 .absolute()
                 .top(px(3.0))
                 .left(relative(fraction))
-                .ml(px(-8.0))
-                .size(px(16.0))
+                .ml(px(-THUMB / 2.0))
+                .size(px(THUMB))
                 .rounded_full()
                 .bg(c.text)
                 .border_2()
@@ -569,7 +599,11 @@ pub fn slider(
         )
 }
 
-/// "No score": the quiet link that clears it.
+/// The slider's thumb, across.
+const THUMB: f32 = 16.0;
+
+/// "Clear": the small button that takes the score away, shown while
+/// there is one.
 pub fn no_score(
     id: impl Into<ElementId>,
     enabled: bool,
@@ -580,16 +614,23 @@ pub fn no_score(
     let c = theme.colors;
     let el = div()
         .id(id.into())
+        .debug_selector(|| "score-clear".into())
         .h(px(32.0))
-        .px(px(10.0))
+        .px(px(12.0))
         .flex()
         .flex_none()
         .items_center()
-        .rounded(theme.radii.chip)
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(c.border_strong)
         .text_size(theme.text.caption)
         .font_weight(theme.weights.semibold)
-        .text_color(c.accent_hover)
-        .when(enabled, |d| d.hover(move |s| s.bg(c.surface_raised)))
-        .child(cx.t("entry-no-score"));
+        .text_color(c.text_sub)
+        .when(enabled, |d| {
+            d.hover(move |s| s.bg(c.surface_raised).text_color(c.text))
+        })
+        .child(icon(Icon::Close, 13.0, c.text_sub))
+        .child(cx.t("entry-score-clear"));
     control(el, enabled, theme, on_click)
 }

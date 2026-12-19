@@ -618,7 +618,7 @@ impl EntryDialog {
         let theme = Theme::get(cx);
         div()
             .debug_selector(move || id.into())
-            .w_full()
+            .w(px(72.0))
             .child(field.clone())
             .text_size(theme.text.body)
             .font_weight(theme.weights.bold)
@@ -1511,19 +1511,19 @@ mod tests {
             900.0,
             cx,
         );
-        // Walk the tab order, pressing Space on each stop, until a list
-        // row takes it.
+        // Walk the tab order until the first list row takes focus.
+        let row = dialog.read_with(cx, |d, _| d.row_focus[0].clone());
         let mut found = false;
-        for _ in 0..40 {
+        for _ in 0..80 {
             cx.simulate_keystrokes("tab");
             draw(cx);
-            cx.simulate_keystrokes("space");
-            cx.simulate_event(gpui::KeyUpEvent {
-                keystroke: gpui::Keystroke::parse("space").unwrap(),
-            });
-            draw(cx);
-            if !dialog.read_with(cx, |d, _| d.draft.lists.is_empty()) {
-                found = true;
+            if cx.update(|w, _| row.is_focused(w)) {
+                cx.simulate_keystrokes("space");
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("space").unwrap(),
+                });
+                draw(cx);
+                found = !dialog.read_with(cx, |d, _| d.draft.lists.is_empty());
                 break;
             }
         }

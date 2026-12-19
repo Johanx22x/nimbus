@@ -872,6 +872,7 @@ format-one-shot = One-shot
 entry-status = Status
 entry-score = Score
 entry-no-score = No score
+entry-score-clear = Clear
 entry-score-disliked = Disliked
 entry-score-neutral = Neutral
 entry-score-liked = Liked

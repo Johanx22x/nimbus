@@ -90,7 +90,11 @@ impl ScoreEditor {
         score: Option<FormatScore>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let field = cx.new(|cx| TextField::new("–".into(), 5, cx));
+        let field = cx.new(|cx| {
+            TextField::new("–".into(), 5, cx)
+                .bare(px(FIELD_H - 2.0), px(14.0))
+                .centered()
+        });
         cx.subscribe(&field, |this, field, event, cx| {
             if this.syncing || *event != FieldEvent::Changed {
                 return;
@@ -259,29 +263,48 @@ impl ScoreEditor {
             more: step(1),
         };
         let focused = self.field.focus_handle(cx).is_focused(window);
+        // One frame: the field draws no box of its own, and focus shows
+        // on this one.
+        let shown = model::field_text(self.format, self.score);
+        let field_id = format!("{id}-field");
         let value = div()
-            .h(px(36.0))
+            .debug_selector(move || field_id.clone())
+            .h(px(FIELD_H))
+            .w(px(FIELD_W))
             .px(theme.spacing.sm)
             .flex()
             .items_center()
+            .justify_center()
             .rounded(px(8.0))
             .border_1()
             .border_color(if focused { c.accent } else { c.border_strong })
             .bg(c.background)
             .font_weight(theme.weights.bold)
+            .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
+                "tnum".into(),
+                1,
+            )])))
             .map(|d| {
                 if enabled {
                     d.child(self.field.clone())
                 } else {
                     d.opacity(DISABLED)
-                        .child(model::field_text(self.format, self.score))
+                        .text_color(if shown.is_empty() {
+                            c.text_muted
+                        } else {
+                            c.text
+                        })
+                        .child(if shown.is_empty() {
+                            "–".to_owned()
+                        } else {
+                            shown
+                        })
                 }
             });
         div()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(theme.spacing.sm)
+            .flex_col()
+            .gap(theme.spacing.md)
             .child(stepper.boxed(value, cx))
             .child(controls::slider(
                 &format!("{id}-slider"),
@@ -312,14 +335,28 @@ impl Render for ScoreEditor {
         } else {
             controls::score_buttons(&id, self.format, self.score, self.enabled, cx, &pick)
         };
-        let clear = controls::no_score(
-            gpui::ElementId::Name(format!("{id}-clear").into()),
-            self.enabled,
-            cx,
-            move |_, _, cx| {
-                let _ = this.update(cx, |t, cx| t.set(None, cx));
-            },
-        );
+        // Shown while there is a score to take away.
+        let clear = self.score.is_some().then(|| {
+            controls::no_score(
+                gpui::ElementId::Name(format!("{id}-clear").into()),
+                self.enabled,
+                cx,
+                move |_, window, cx| {
+                    let _ = this.update(cx, |t, cx| {
+                        t.set(None, cx);
+                        // Clear goes with the score: focus stays on the
+                        // control rather than falling out of it.
+                        if model::stepped(t.format) {
+                            let field = t.field.focus_handle(cx);
+                            window.focus(&field, cx);
+                        } else {
+                            window.focus(&t.focus, cx);
+                        }
+                    });
+                },
+            )
+        });
+        let stepped = model::stepped(self.format);
         let selector = format!(
             "{id}:{}",
             self.score.map_or_else(String::new, |s| s.to_string())
@@ -333,17 +370,33 @@ impl Render for ScoreEditor {
             .flex()
             .flex_col()
             .gap(theme.spacing.sm)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(theme.spacing.sm)
-                    .child(control)
-                    .child(clear),
-            )
+            .map(|d| {
+                if stepped {
+                    // The field's row, Clear at its end, then the slider.
+                    d.child(
+                        div().relative().child(control).children(
+                            clear.map(|c| div().absolute().top(px(1.0)).right_0().child(c)),
+                        ),
+                    )
+                } else {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(theme.spacing.sm)
+                            .child(control)
+                            .children(clear),
+                    )
+                }
+            })
     }
 }
+
+/// The number field's box: tall as the steppers, wide enough for
+/// "10.0" and "100".
+const FIELD_H: f32 = 34.0;
+const FIELD_W: f32 = 64.0;
 
 /// The header's score box: the score in the account's format, opening
 /// the control in a popover under it.
@@ -801,7 +854,8 @@ mod tests {
             .debug_bounds("entry-score-pop-slider")
             .expect("the slider");
         let y = track.center().y;
-        let x = |f: f32| track.left() + track.size.width * f;
+        // The thumb's centre runs a half thumb in from each end.
+        let x = |f: f32| track.left() + px(8.0) + (track.size.width - px(16.0)) * f;
         cx.simulate_mouse_down(gpui::point(x(0.2), y), MouseButton::Left, Modifiers::none());
         for f in [0.3, 0.4, 0.5, 0.6, 0.7] {
             cx.simulate_mouse_move(
@@ -842,5 +896,123 @@ mod tests {
         );
         menu.update(cx, ScoreMenu::close);
         assert_eq!(*seen.borrow(), [s(d, 60)]);
+    }
+
+    fn popover(
+        format: ScoreFormat,
+        score: Option<FormatScore>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<ScoreMenu>, &mut VisualTestContext) {
+        crate::ui::library::tests::init(cx);
+        let (menu, cx) = cx.add_window_view(move |_, cx| ScoreMenu::new(format, score, cx));
+        cx.simulate_resize(gpui::size(px(800.0), px(600.0)));
+        menu.update(cx, ScoreMenu::toggle);
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update(|w, cx| {
+                let _ = w.draw(cx);
+            });
+        }
+        (menu, cx)
+    }
+
+    fn at(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
+        let s: &'static str = Box::leak(selector.to_owned().into_boxed_str());
+        cx.debug_bounds(s)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+    }
+
+    fn inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>, what: &str) {
+        let e = px(0.5);
+        assert!(
+            inner.left() >= outer.left() - e
+                && inner.right() <= outer.right() + e
+                && inner.top() >= outer.top() - e
+                && inner.bottom() <= outer.bottom() + e,
+            "{what}: {inner:?} outside {outer:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_typed_formats_draw_one_field_frame_and_alike_steppers(cx: &mut TestAppContext) {
+        for format in [ScoreFormat::Point100, ScoreFormat::Point10Decimal] {
+            let (menu, cx) = popover(format, None, cx);
+            let pop = at(cx, "entry-score-popover");
+            let frame = at(cx, "entry-score-pop-field");
+            let (minus, plus) = (
+                at(cx, "entry-score-pop-step-minus"),
+                at(cx, "entry-score-pop-step-plus"),
+            );
+            assert_eq!(minus.size, plus.size, "{format:?}: the steppers alike");
+            assert_eq!(
+                minus.size.height, frame.size.height,
+                "{format:?}: one height"
+            );
+            assert!(frame.left() > minus.right() && plus.left() > frame.right());
+            // The field draws its text inside the one frame, with no box of
+            // its own: its line is the frame's height less the border.
+            let field = menu.read_with(cx, |m, cx| m.editor().read(cx).field().clone());
+            let text = field
+                .read_with(cx, |f, _| f.drawn_bounds())
+                .expect("the field is drawn");
+            assert!(
+                field.read_with(cx, |f, _| f.is_bare()),
+                "{format:?}: the field draws no box of its own"
+            );
+            inside(text, frame, "the text");
+            let centre = |b: Bounds<Pixels>| b.center();
+            let (t, f) = (centre(text), centre(frame));
+            assert!(
+                (t.x - f.x).abs() <= px(1.0) && (t.y - f.y).abs() <= px(1.0),
+                "{format:?}: the text centred in the frame: {text:?} in {frame:?}"
+            );
+            for part in [frame, minus, plus, at(cx, "entry-score-pop-slider")] {
+                inside(part, pop, "the popover");
+            }
+            assert!(cx.debug_bounds("score-clear").is_none(), "nothing to clear");
+        }
+    }
+
+    #[gpui::test]
+    fn the_thumb_stays_on_the_track_at_both_ends(cx: &mut TestAppContext) {
+        let h = ScoreFormat::Point100;
+        let (menu, cx) = popover(h, None, cx);
+        for score in [None, s(h, 10), s(h, 1000)] {
+            let editor = menu.read_with(cx, |m, _| m.editor().clone());
+            editor.update(cx, |e, cx| e.show(h, score, cx));
+            cx.run_until_parked();
+            cx.update(|w, cx| {
+                let _ = w.draw(cx);
+            });
+            let track = at(cx, "entry-score-pop-slider-track");
+            let thumb = at(cx, "entry-score-pop-slider-thumb");
+            assert!(
+                thumb.left() >= track.left() - px(0.5) && thumb.right() <= track.right() + px(0.5),
+                "{score:?}: {thumb:?} off {track:?}"
+            );
+        }
+        let max = at(cx, "entry-score-pop-slider-thumb");
+        let track = at(cx, "entry-score-pop-slider-track");
+        assert!((max.right() - track.right()).abs() <= px(0.5), "at the end");
+    }
+
+    #[gpui::test]
+    fn clear_shows_with_a_score_and_sits_clear_of_the_row(cx: &mut TestAppContext) {
+        for format in ScoreFormat::ALL {
+            let top = FormatScore::new(format, format.max_tenths());
+            let (_, cx) = popover(format, top, cx);
+            let pop = at(cx, "entry-score-popover");
+            let clear = at(cx, "score-clear");
+            inside(clear, pop, "Clear");
+            if model::stepped(format) {
+                let plus = at(cx, "entry-score-pop-step-plus");
+                assert!(clear.left() > plus.right(), "{format:?}: beside the row");
+                let slider = at(cx, "entry-score-pop-slider");
+                assert!(
+                    clear.bottom() <= slider.top(),
+                    "{format:?}: above the slider"
+                );
+            }
+        }
     }
 }

@@ -49,6 +49,8 @@ enum Look {
     Plain,
     /// The prototype's search box.
     Search,
+    /// A number box: the text centred while it fits.
+    Centered,
 }
 
 /// The dot a masked field shows for each character.
@@ -138,6 +140,25 @@ impl TextField {
     #[must_use]
     pub fn bare(mut self, height: Pixels, size: Pixels) -> Self {
         self.bare = Some((height, size));
+        self
+    }
+
+    /// Where the text was last drawn, for tests.
+    #[cfg(test)]
+    pub(crate) fn drawn_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.last_bounds
+    }
+
+    /// Whether it draws no box of its own, for tests.
+    #[cfg(test)]
+    pub(crate) fn is_bare(&self) -> bool {
+        self.bare.is_some()
+    }
+
+    /// Centres the text, the placeholder too, while it fits.
+    #[must_use]
+    pub fn centered(mut self) -> Self {
+        self.look = Look::Centered;
         self
     }
 
@@ -752,6 +773,11 @@ impl Element for TextLine {
             scroll_x = caret_x;
         }
         scroll_x = scroll_x.min((line.width - width).max(px(0.0))).max(px(0.0));
+        if field.look == Look::Centered && line.width <= width {
+            // A negative scroll moves the whole line right, so the
+            // caret, the selection and the mouse follow it.
+            scroll_x = (line.width - width) / 2.0;
+        }
         let left = bounds.left() - scroll_x;
         let selection = (!field.selected.is_empty()).then(|| {
             fill(
