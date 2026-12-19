@@ -55,7 +55,7 @@ pub fn parse_key(raw: &str) -> Result<ApiKey, KeyError> {
 /// Why a key cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyError {
-    /// Not a key this app accepts; see [`ApiKey::parse`].
+    /// Not a key this app accepts; see [`parse_key`].
     Invalid,
     /// The stored item is not a key this app wrote.
     Corrupt,
