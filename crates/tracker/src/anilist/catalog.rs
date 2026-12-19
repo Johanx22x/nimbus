@@ -646,6 +646,7 @@ impl Client {
             started: more.start_date.and_then(WireFuzzyDate::into_date),
             ended: more.end_date.and_then(WireFuzzyDate::into_date),
             list_entry,
+            favourite: None,
             updated_at: more.updated_at.and_then(|t| u64::try_from(t).ok()),
         })
     }

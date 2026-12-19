@@ -279,6 +279,7 @@ pub fn entry(kind: MediaKind, id: u64, title: &str, status: ListStatus, count: u
         status,
         progress: Progress { count, volumes: 0 },
         score: None,
+        format_score: None,
         updated_at: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
         custom_lists: Vec::new(),
         hidden_from_status_lists: false,
@@ -487,6 +488,8 @@ impl Tracker for FakeTracker {
         Capabilities {
             custom_lists: true,
             remove_entries: false,
+            edit_entries: true,
+            favourites: true,
         }
     }
 

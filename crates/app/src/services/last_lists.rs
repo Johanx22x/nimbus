@@ -147,6 +147,7 @@ impl StoredEntry {
                 volumes: self.volumes_read,
             },
             score: self.score.and_then(Score::new),
+            format_score: None,
             updated_at: self
                 .updated_at
                 .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
