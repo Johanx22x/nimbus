@@ -647,10 +647,7 @@ impl DiscoverView {
 
     /// The newest year the Year range reaches: next year.
     pub(super) fn newest_year(&self) -> u16 {
-        self.lists
-            .seasons()
-            .map_or(2026, |s| s.current.year)
-            .saturating_add(1)
+        self.this_year().saturating_add(1)
     }
 
     /// The controls of the bar besides the search: four for manga, which

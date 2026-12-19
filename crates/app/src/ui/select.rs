@@ -52,6 +52,8 @@ pub struct Select {
     dots: Vec<gpui::Rgba>,
     /// The trigger's height, when not the control height.
     height: Option<Pixels>,
+    /// Closes the menu when focus leaves: see [`super::close_on_focus_out`].
+    focus_out: Vec<gpui::Subscription>,
 }
 
 impl EventEmitter<SelectEvent> for Select {}
@@ -87,6 +89,7 @@ impl Select {
             compact: false,
             dots: Vec::new(),
             height: None,
+            focus_out: Vec::new(),
         }
     }
 
@@ -196,11 +199,6 @@ impl Select {
             (true, "up") => self.step_to(self.highlighted.saturating_sub(1), cx),
             (true, "home") => self.step_to(0, cx),
             (true, "end") => self.step_to(last, cx),
-            // Tab leaves the select; the menu goes with it.
-            (true, "tab") => {
-                self.close(cx);
-                return;
-            }
             _ => return,
         }
         cx.stop_propagation();
@@ -232,6 +230,26 @@ impl Select {
         cx.notify();
     }
 
+    /// What the trigger shows, and whether it is a choice rather than the
+    /// placeholder.
+    /// What the trigger shows: the label, whether it is a choice, and
+    /// the choice's dot.
+    fn shown(&self) -> (SharedString, bool, Option<gpui::Rgba>) {
+        let dot = self.selected.and_then(|ix| self.dots.get(ix).copied());
+        match self.selected.and_then(|ix| self.options.get(ix)) {
+            Some(label) => (label.clone(), true, dot),
+            None => (self.placeholder.clone(), false, None),
+        }
+    }
+
+    /// Closes the menu when focus leaves, from the first render on.
+    fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_out.is_empty() {
+            let focus = self.focus.clone();
+            self.focus_out = super::close_on_focus_out(&[focus], window, cx, Self::close);
+        }
+    }
+
     fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
@@ -252,8 +270,8 @@ impl Select {
                 .text_size(theme.text.body)
                 .line_height(relative(theme.line.control))
                 .text_color(if on { c.text } else { c.text_sub })
-                .when(lit, |d| d.bg(c.surface_raised))
-                .hover(move |s| s.bg(c.surface_raised).text_color(c.text))
+                .when(lit, |d| d.bg(c.border_strong))
+                .hover(move |s| s.bg(c.border_strong).text_color(c.text))
                 .cursor_pointer()
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
                     if this.highlighted != ix {
@@ -308,15 +326,12 @@ fn dot_of(color: gpui::Rgba) -> gpui::Div {
 
 impl Render for Select {
     #[allow(clippy::too_many_lines)] // The trigger in two looks, and its menu.
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.watch_focus(window, cx);
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let dot = self.selected.and_then(|ix| self.dots.get(ix).copied());
+        let (label, chosen, dot) = self.shown();
         let height = self.height.unwrap_or(theme.layout.control);
-        let (label, chosen) = match self.selected.and_then(|ix| self.options.get(ix)) {
-            Some(label) => (label.clone(), true),
-            None => (self.placeholder.clone(), false),
-        };
         let ring = super::focus_ring(&theme);
         let view = cx.entity();
         let selector = self.id.to_string();
@@ -475,6 +490,40 @@ mod tests {
         );
         cx.simulate_keystrokes("space home enter");
         assert_eq!(*seen.borrow(), [3, 0]);
+    }
+
+    #[gpui::test]
+    fn tab_closes_the_menu_under_the_window_root(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        cx.update(|cx| cx.bind_keys(crate::ui::focus_key_bindings()));
+        let options = ["Any", "TV", "Movie"].map(SharedString::from).to_vec();
+        let (host, cx) = cx.add_window_view(move |_, cx| crate::ui::testing::Rooted {
+            focus: cx.focus_handle(),
+            control: cx
+                .new(|cx| Select::new("format", options, Some(1), "Format".into(), cx))
+                .into(),
+        });
+        cx.simulate_resize(size(px(600.0), px(500.0)));
+        // Focus moves are reported only in an active window, as the app's.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let select = host.read_with(cx, |h, _| h.control.clone().downcast::<Select>().unwrap());
+        let seen = picks(&select, cx);
+        cx.update(|window, cx| window.focus(&select.read(cx).focus_handle(cx), cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(select.read_with(cx, |s, _| s.is_open()));
+        cx.simulate_keystrokes("tab");
+        // Focus moves are reported when the window draws.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert!(!select.read_with(cx, |s, _| s.is_open()), "Tab closes it");
+        let focused = cx.update(|window, cx| select.read(cx).focus_handle(cx).is_focused(window));
+        assert!(!focused, "and focus moved on");
+        assert!(seen.borrow().is_empty());
     }
 
     #[gpui::test]

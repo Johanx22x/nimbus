@@ -499,6 +499,85 @@ pub fn sent_year(tab: MediaKind, filters: &Filters, seasons: Option<Seasons>) ->
     }
 }
 
+/// What the Year control holds: one choice among its quick picks and its
+/// list of years.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YearPick {
+    /// No year.
+    Any,
+    /// Works not out yet, whatever their year: the release status "not
+    /// yet released" alone, with no year or season. The tracker counts a
+    /// work as upcoming by its status, not by a date, so this takes in
+    /// works later this year and works with no date yet, which a range
+    /// of years to come would leave out.
+    Upcoming,
+    /// Works that started in this year; "This year" is the current one.
+    Year(u16),
+}
+
+/// What the Year control shows for `filters` on `tab`: the year sent
+/// ([`sent_year`]), else Upcoming when the statuses are "not yet
+/// released" alone, else Any. Upcoming is the same filter however it
+/// was set, from this control or from Status.
+#[must_use]
+pub fn year_pick(tab: MediaKind, filters: &Filters, seasons: Option<Seasons>) -> YearPick {
+    match sent_year(tab, filters, seasons) {
+        Some(year) => YearPick::Year(year),
+        None if lone_upcoming(filters) => YearPick::Upcoming,
+        None => YearPick::Any,
+    }
+}
+
+/// Whether `filters` hold "not yet released" as their only status.
+fn lone_upcoming(filters: &Filters) -> bool {
+    filters.statuses == [ReleaseStatus::NotYetReleased]
+}
+
+/// Leaves Upcoming before a year or a season is picked: while the Year
+/// control shows Upcoming, the lone "not yet released" status it stands
+/// for goes, so the year or season picked is not narrowed by it unseen
+/// and Any reads back as Any.
+pub fn leave_upcoming(tab: MediaKind, filters: &mut Filters, seasons: Option<Seasons>) {
+    if year_pick(tab, filters, seasons) == YearPick::Upcoming {
+        filters.statuses.clear();
+    }
+}
+
+/// Applies `pick` from the Year control to `filters` on `tab`. A year
+/// keeps the season picked, which then goes with it; Any drops the
+/// season, which the tracker only takes with a year, and a lone "not yet
+/// released" status, which would read back as Upcoming; Upcoming drops
+/// year and season and sets the statuses to "not yet released" alone.
+/// The control shows one choice, so leaving Upcoming for a year clears
+/// the status it set ([`leave_upcoming`]). Other statuses are kept. The
+/// advanced panel's range of years is left as it is: the list is of
+/// works in both.
+pub fn apply_year_pick(
+    tab: MediaKind,
+    filters: &mut Filters,
+    seasons: Option<Seasons>,
+    pick: YearPick,
+) {
+    match pick {
+        YearPick::Any => {
+            filters.year = None;
+            filters.season = None;
+            if lone_upcoming(filters) {
+                filters.statuses.clear();
+            }
+        }
+        YearPick::Upcoming => {
+            filters.year = None;
+            filters.season = None;
+            filters.statuses = vec![ReleaseStatus::NotYetReleased];
+        }
+        YearPick::Year(year) => {
+            leave_upcoming(tab, filters, seasons);
+            filters.year = Some(year);
+        }
+    }
+}
+
 /// The genre and tag names a request may carry while adult works are
 /// left out: those the tracker said are not adult.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1809,6 +1888,107 @@ mod tests {
         let none = Vocabulary::default();
         let sent = query_for(&k, now(), &none, AdultContent::Include).1;
         assert_eq!(sent.year, sent_year(anime, &k.filters, Some(now())));
+    }
+
+    #[test]
+    fn the_year_picks_map_to_the_filters() {
+        let anime = MediaKind::Anime;
+        let seasons = Some(now());
+        let pick = |f: &Filters| year_pick(anime, f, seasons);
+        let apply = |f: &mut Filters, p: YearPick| apply_year_pick(anime, f, seasons, p);
+        let nyr = vec![ReleaseStatus::NotYetReleased];
+
+        // Upcoming: the status alone, no year, no season.
+        let mut f = Filters {
+            year: Some(2019),
+            season: Some(Season::Spring),
+            statuses: vec![ReleaseStatus::Finished, ReleaseStatus::Releasing],
+            ..Filters::default()
+        };
+        apply(&mut f, YearPick::Upcoming);
+        assert_eq!((f.year, f.season, &f.statuses), (None, None, &nyr));
+        assert_eq!(pick(&f), YearPick::Upcoming);
+        let sent = query_for(
+            &FeedKey {
+                tab: anime,
+                filters: f.clone(),
+            },
+            now(),
+            &Vocabulary::default(),
+            AdultContent::Include,
+        )
+        .1;
+        assert_eq!(
+            (sent.year, sent.season, sent.statuses),
+            (None, None, nyr.clone())
+        );
+
+        // This year, from Upcoming: the year, and the status goes.
+        apply(&mut f, YearPick::Year(2026));
+        assert_eq!((f.year, f.statuses.is_empty()), (Some(2026), true));
+        assert_eq!(pick(&f), YearPick::Year(2026));
+
+        // A year keeps the season; Any drops both.
+        f.season = Some(Season::Summer);
+        apply(&mut f, YearPick::Year(2011));
+        assert_eq!((f.year, f.season), (Some(2011), Some(Season::Summer)));
+        apply(&mut f, YearPick::Any);
+        assert_eq!((f.year, f.season), (None, None));
+        assert_eq!(pick(&f), YearPick::Any);
+
+        // Any from Upcoming clears the status; from anything else, the
+        // statuses picked in Status stay.
+        apply(&mut f, YearPick::Upcoming);
+        apply(&mut f, YearPick::Any);
+        assert_eq!(f.statuses, []);
+        f.statuses = vec![ReleaseStatus::NotYetReleased, ReleaseStatus::Hiatus];
+        assert_eq!(pick(&f), YearPick::Any, "not the status alone");
+        apply(&mut f, YearPick::Year(2027));
+        assert_eq!(f.statuses.len(), 2);
+
+        // Any also clears a lone "not yet released" under a year, which
+        // would otherwise read back as Upcoming.
+        let mut f = Filters {
+            year: Some(2027),
+            statuses: nyr.clone(),
+            ..Filters::default()
+        };
+        apply(&mut f, YearPick::Any);
+        assert_eq!((pick(&f), f.statuses.len()), (YearPick::Any, 0));
+
+        // A season picked while Upcoming drops its status first.
+        let mut f = Filters::default();
+        apply(&mut f, YearPick::Upcoming);
+        leave_upcoming(anime, &mut f, seasons);
+        f.season = Some(Season::Spring);
+        assert_eq!(f.statuses, []);
+        assert_eq!(pick(&f), YearPick::Year(2026));
+        // Not while a year is shown: the statuses are Status's.
+        let mut f = Filters {
+            year: Some(2027),
+            statuses: nyr.clone(),
+            ..Filters::default()
+        };
+        leave_upcoming(anime, &mut f, seasons);
+        assert_eq!(f.statuses, nyr);
+
+        // A season with no year shows its year, not Upcoming.
+        let f = Filters {
+            season: Some(Season::Fall),
+            statuses: nyr.clone(),
+            ..Filters::default()
+        };
+        assert_eq!(pick(&f), YearPick::Year(2026));
+
+        // The range of years is left alone.
+        let mut f = Filters::default();
+        f.advanced.years = CountRange {
+            min: Some(2000),
+            max: Some(2010),
+        };
+        apply(&mut f, YearPick::Upcoming);
+        apply(&mut f, YearPick::Year(2005));
+        assert_eq!(f.advanced.years.min, Some(2000));
     }
 
     #[test]

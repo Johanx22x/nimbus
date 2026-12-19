@@ -638,6 +638,41 @@ mod tests {
         assert_eq!(disk.get::<u32>("k", 11).map(|k| k.value), Some(1));
     }
 
+    #[test]
+    fn a_kept_row_whose_trailer_fails_its_check_reads_as_a_miss_and_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(
+            storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+        );
+        let meta = PutMeta {
+            now: 10,
+            fresh_until: 20,
+            version: None,
+            owner: None,
+            generation: disk.generation(),
+        };
+        let facts = tracker::WorkFacts {
+            trailer: Some(tracker::Trailer {
+                url: "https://video.example.test/watch?v=a1".into(),
+                thumbnail: None,
+            }),
+            ..tracker::WorkFacts::default()
+        };
+        disk.put("good", &facts, meta);
+        assert_eq!(
+            disk.get::<tracker::WorkFacts>("good", 11).map(|k| k.value),
+            Some(facts.clone())
+        );
+
+        // The same row as a hand edit of the file would leave it.
+        let mut edited = serde_json::to_value(&facts).unwrap();
+        edited["trailer"]["url"] = "file:///etc/passwd".into();
+        disk.put("edited", &edited, meta);
+        assert!(disk.size_of("edited").is_some());
+        assert!(disk.get::<tracker::WorkFacts>("edited", 11).is_none());
+        assert!(disk.size_of("edited").is_none(), "the row is dropped");
+    }
+
     fn tag(viewer: Option<u64>, adult: AdultContent) -> ReadTag {
         ReadTag {
             adult,

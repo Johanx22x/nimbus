@@ -597,10 +597,35 @@ spotlight-next-chapter = A continuación: capítulo { $number }
 spotlight-details = Detalles
 spotlight-play = Reproducir
 spotlight-continue-reading = Seguir leyendo
-home-week-sub = En emisión de tus listas
 home-week-failed = No se pudieron cargar los horarios de emisión. Se volverán a leer en breve.
-home-recent-sub = En tus carpetas
 home-recent-open = Biblioteca
+home-airing = En emisión
+home-airing-open = Abrir calendario
+home-airing-episode = Ep. { $episode }
+home-airing-out = Ya salió el ep. { $episode }
+home-airing-in-hours = en { $hours } h { $minutes } min
+home-airing-in-minutes = en { $minutes } min
+home-airing-ago-minutes = Emitido hace { $minutes } min
+home-airing-ago-hours = Emitido hace { $hours } h
+home-airing-tomorrow = Mañana { $time }
+home-airing-day = { $day } { $time }
+home-airing-behind = { $count ->
+    [one] 1 pendiente
+   *[other] { $count } pendientes
+}
+home-airing-finale = Final
+home-anime-progress = Anime en curso
+home-manga-progress = Manga en curso
+home-show-all = Ver todo
+home-progress-of = { $progress } / { $total }
+home-progress-chapter = Cap. { $progress }
+home-progress-new = { $count ->
+    [one] 1 nuevo
+   *[other] { $count } nuevos
+}
+home-section-airing = En emisión
+home-section-anime-progress = Anime en curso
+home-section-manga-progress = Manga en curso
 home-trending = Tendencias ahora
 home-trending-open = Ver todo
 trending-kind-anime = Anime
@@ -615,7 +640,6 @@ home-today = Hoy
 home-recent = Añadido recientemente
 home-empty = Las obras de tus carpetas y listas aparecen aquí.
 home-customize = Personalizar inicio
-home-customize-hint = Muestra, oculta y reordena las secciones del inicio.
 home-customize-done = Hecho
 home-section-spotlight = Destacados
 home-section-this-week = Esta semana
@@ -728,6 +752,9 @@ discover-names-filter = Filtrar géneros y etiquetas
 discover-names-clear = Quitar
 discover-names-none = Nada coincide
 discover-year = Año
+discover-year-this = Este año
+discover-year-upcoming = Próximos
+discover-year-decade = Años { $decade }
 discover-season = Temporada
 discover-format = Formato
 discover-status = Estado
