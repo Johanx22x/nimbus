@@ -33,6 +33,10 @@ path = [
     "crates/app/assets/icons/panel-left-open.svg",
     "crates/app/assets/icons/star.svg",
     "crates/app/assets/icons/sliders-horizontal.svg",
+    "crates/app/assets/icons/heart.svg",
+    "crates/app/assets/icons/pencil.svg",
+    "crates/app/assets/icons/eye-off.svg",
+    "crates/app/assets/icons/undo-2.svg",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Lucide Icons and Contributors"
@@ -57,6 +61,12 @@ path = [
     "crates/app/assets/icons/clock.svg",
     "crates/app/assets/icons/minus.svg",
     "crates/app/assets/icons/info.svg",
+    "crates/app/assets/icons/plus.svg",
+    "crates/app/assets/icons/trash-2.svg",
+    "crates/app/assets/icons/lock.svg",
+    "crates/app/assets/icons/smile.svg",
+    "crates/app/assets/icons/meh.svg",
+    "crates/app/assets/icons/frown.svg",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = [
