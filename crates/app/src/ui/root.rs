@@ -19,7 +19,9 @@ use super::{
     discover::{DiscoverView, OpenDiscover},
     entry::{
         dialog::{EditRequest, EntryDialog, EntryDialogEvent},
-        host::{OpenEntryDialog, deleted_text},
+        header as entry_header,
+        host::{self as entry_host, OpenEntryDialog, deleted_text},
+        model as entry_model,
         undo::{UndoBar, UndoEvent},
     },
     first_run::{Finished, FirstRunView},
@@ -523,17 +525,16 @@ impl AppRoot {
         cx.subscribe_in(
             &dialog,
             window,
-            move |this, _, event: &EntryDialogEvent, window, cx| {
+            move |this, dialog, event: &EntryDialogEvent, window, cx| {
                 match event {
                     EntryDialogEvent::Close => {}
-                    EntryDialogEvent::Save(changes) => {
-                        this.services.update(cx, |s, cx| {
-                            for change in changes {
-                                // One refused at once leaves the others
-                                // to go; the header shows what stayed.
-                                let _ = s.edit_entry(key, change, cx);
+                    EntryDialogEvent::Save(draft) => {
+                        if let Err(why) = this.save_entry(key, dialog, draft, cx) {
+                            if let Some(why) = why {
+                                dialog.update(cx, |d, cx| d.refuse(why, cx));
                             }
-                        });
+                            return;
+                        }
                     }
                     EntryDialogEvent::Delete => {
                         let deleted = this.services.update(cx, |s, cx| s.delete_entry(key, cx));
@@ -541,12 +542,14 @@ impl AppRoot {
                             let left = until
                                 .duration_since(std::time::SystemTime::now())
                                 .unwrap_or_default();
-                            this.show_undo(key, deleted_text(&title, cx), left, cx);
+                            this.show_undo(key, deleted_text(&title, cx), left, window, cx);
                         }
                     }
                 }
                 this.entry_dialog = None;
-                window.focus(&this.focus, cx);
+                if this.undo.is_none() {
+                    window.focus(&this.focus, cx);
+                }
                 cx.notify();
             },
         )
@@ -555,27 +558,84 @@ impl AppRoot {
         cx.notify();
     }
 
+    /// Sends what it takes to leave `key` as `draft`, the dialog's final
+    /// state. `Err` keeps the dialog open: with the reason to show, or
+    /// `None` when the dialog now asks which progress to keep.
+    fn save_entry(
+        &mut self,
+        key: tracker::sync::WorkKey,
+        dialog: &Entity<EntryDialog>,
+        draft: &domain::entry::EntryValues,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Option<&'static str>> {
+        let s = self.services.read(cx);
+        if let Err(blocked) = s.can_edit(key) {
+            return Err(Some(
+                entry_header::Blocked::of(blocked)
+                    .map_or("entry-blocked-not-listed", entry_header::Blocked::reason),
+            ));
+        }
+        let Some(view) = s
+            .entry_view(key)
+            .filter(|v| v.listed && v.deleting.is_none())
+        else {
+            return Err(Some("entry-blocked-not-listed"));
+        };
+        let base = dialog.read(cx).base().clone();
+        let fresh = view.values;
+        // Both moved the progress, to different counts: the user picks.
+        if draft.progress != base.progress
+            && fresh.progress != base.progress
+            && fresh.progress != draft.progress
+        {
+            dialog.update(cx, |d, cx| d.ask_progress(fresh.progress, cx));
+            return Err(None);
+        }
+        let goal = entry_model::target(&fresh, &base, draft);
+        let plan = match entry_model::today() {
+            Some(today) => entry_model::plan(&fresh, &goal, view.facts, today),
+            None => entry_model::changes(&fresh, &goal),
+        };
+        self.services.update(cx, |s, cx| {
+            for change in &plan {
+                s.edit_entry(key, change, cx)
+                    .map_err(|why| Some(entry_host::refusal_message(&why)))?;
+            }
+            Ok(())
+        })
+    }
+
     /// Offers to take back the removal of `key` for `left`.
     fn show_undo(
         &mut self,
         key: tracker::sync::WorkKey,
         text: SharedString,
         left: std::time::Duration,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let bar = cx.new(|cx| UndoBar::new(key, text, left, cx));
-        cx.subscribe(&bar, |this, bar, event: &UndoEvent, cx| match *event {
-            UndoEvent::Undo(key) => {
-                this.services.update(cx, |s, cx| s.undo_delete(key, cx));
-            }
-            UndoEvent::Gone => {
-                if this.undo.as_ref() == Some(&bar) {
-                    this.undo = None;
-                    cx.notify();
+        cx.subscribe_in(
+            &bar,
+            window,
+            |this, bar, event: &UndoEvent, window, cx| match *event {
+                UndoEvent::Undo(key) => {
+                    this.services.update(cx, |s, cx| s.undo_delete(key, cx));
                 }
-            }
-        })
+                UndoEvent::Gone => {
+                    if this.undo.as_ref() == Some(bar) {
+                        // Focus on Undo goes back to the screen with it.
+                        if bar.read(cx).focused(window) {
+                            window.focus(&this.focus, cx);
+                        }
+                        this.undo = None;
+                        cx.notify();
+                    }
+                }
+            },
+        )
         .detach();
+        bar.update(cx, |b, cx| b.focus(window, cx));
         self.undo = Some(bar);
         cx.notify();
     }
@@ -865,20 +925,7 @@ impl AppRoot {
         d: gpui::Stateful<gpui::Div>,
         theme: &Theme,
     ) -> gpui::Stateful<gpui::Div> {
-        d.when_some(self.undo.clone(), |d, bar| {
-            d.child(
-                div()
-                    .absolute()
-                    .bottom(theme.spacing.xl)
-                    .left_0()
-                    .right_0()
-                    .px(theme.layout.page_pad.0)
-                    .flex()
-                    .justify_center()
-                    .child(bar),
-            )
-        })
-        .when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
+        d.when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
             d.child(
                 div()
                     .id("entry-dialog-backdrop")
@@ -909,6 +956,37 @@ impl AppRoot {
                     .occlude()
                     .child(dialog),
             )
+        })
+    }
+
+    /// The undo line, over the screen it belongs to: centred at its foot,
+    /// or at its top while the mini reader rests in a bottom corner, so
+    /// it never covers the card, the sidebar or its activity. Dialogs and
+    /// the reader draw over it.
+    fn undo_layer(&self, theme: &Theme, cx: &gpui::App) -> Option<gpui::Div> {
+        let bar = self.undo.clone()?;
+        let mini_low = self.reading.read(cx).view().is_some_and(|v| {
+            let v = v.read(cx);
+            v.presentation() == crate::reader_view::Presentation::Mini
+                && matches!(
+                    v.corner(),
+                    crate::reader_view::Corner::BottomLeft
+                        | crate::reader_view::Corner::BottomRight
+                )
+        });
+        let layer = div()
+            .debug_selector(|| "entry-undo-layer".into())
+            .absolute()
+            .left_0()
+            .right_0()
+            .px(theme.layout.page_pad.0)
+            .flex()
+            .justify_center()
+            .child(bar);
+        Some(if mini_low {
+            layer.top(theme.spacing.xl)
+        } else {
+            layer.bottom(theme.spacing.xl)
         })
     }
 
@@ -1001,6 +1079,7 @@ impl Render for AppRoot {
         let sidebar = self.sidebar.read(cx).shown_width(window, cx);
         let reader = self.reading.update(cx, |r, cx| r.layer(sidebar, cx));
         let screen = self.screen(cx);
+        let undo = self.undo_layer(&theme, cx);
         div()
             .id("root")
             .track_focus(&self.focus)
@@ -1039,6 +1118,7 @@ impl Render for AppRoot {
             .child(
                 div()
                     .debug_selector(|| "screen".into())
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -1047,7 +1127,8 @@ impl Render for AppRoot {
                         this.child(Self::notice_bar(err, cx))
                     })
                     .children(reading_notice)
-                    .child(div().flex_1().min_h_0().child(screen)),
+                    .child(div().flex_1().min_h_0().child(screen))
+                    .children(undo),
             )
             .when_some(reader, |d, (_, reader)| d.child(reader))
             .when_some(self.dialog.clone(), |d, dialog| {

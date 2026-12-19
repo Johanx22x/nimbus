@@ -308,11 +308,10 @@ pub fn field_label(text: SharedString, cx: &App) -> Div {
         .child(text)
 }
 
-/// A switch row: the label and its description, then the track.
+/// A switch row: the label, then the track.
 pub fn switch_row(
     id: impl Into<ElementId>,
     label: SharedString,
-    desc: SharedString,
     on: bool,
     enabled: bool,
     cx: &App,
@@ -335,7 +334,7 @@ pub fn switch_row(
     let el = div()
         .id(id)
         .debug_selector(move || selector.clone())
-        .min_h(px(52.0))
+        .min_h(px(40.0))
         .px(px(6.0))
         .py(px(4.0))
         .flex()
@@ -347,19 +346,9 @@ pub fn switch_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
                 .text_size(theme.text.body)
                 .text_color(c.text)
-                .child(label)
-                .child(
-                    div()
-                        .text_size(theme.text.small)
-                        .line_height(relative(theme.line.base))
-                        .text_color(c.text_muted)
-                        .child(desc),
-                ),
+                .child(label),
         )
         .child(track);
     control(el, enabled, theme, on_click)

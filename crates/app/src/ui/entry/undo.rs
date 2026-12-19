@@ -4,12 +4,14 @@
 //! The line after a removal: "“Title” was removed from your lists." and
 //! Undo, for as long as the removal can still be taken back. The removal
 //! itself waits in the services as long; this only offers the way back.
+//!
+//! Undo takes focus when the line appears, and Escape dismisses it.
 
 use std::time::Duration;
 
 use gpui::{
-    Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, div, px,
+    Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use tracker::sync::WorkKey as RemoteKey;
 
@@ -33,6 +35,7 @@ pub struct UndoBar {
     key: RemoteKey,
     text: SharedString,
     used: bool,
+    focus: FocusHandle,
     _timer: Task<()>,
 }
 
@@ -55,6 +58,7 @@ impl UndoBar {
             key,
             text,
             used: false,
+            focus: cx.focus_handle().tab_stop(true),
             _timer: timer,
         }
     }
@@ -63,6 +67,22 @@ impl UndoBar {
     #[must_use]
     pub fn key(&self) -> RemoteKey {
         self.key
+    }
+
+    /// Moves focus to Undo.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+    }
+
+    /// Whether Undo has focus.
+    #[must_use]
+    pub fn focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    /// Closes the line, leaving the removal to go.
+    pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.close(cx);
     }
 
     /// Takes the removal back, once.
@@ -87,30 +107,36 @@ impl Render for UndoBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let undo = crate::ui::focusable(
-            div()
-                .id("entry-undo")
-                .debug_selector(|| "entry-undo".into())
-                .h(px(32.0))
-                .px(theme.spacing.md)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(theme.spacing.xs)
-                .rounded(theme.radii.lg)
-                .text_size(theme.text.body)
-                .font_weight(theme.weights.bold)
-                .text_color(c.accent)
-                .cursor_pointer()
-                .hover(move |s| s.bg(c.surface))
-                .on_click(cx.listener(|this, _, _, cx| this.undo(cx)))
-                .child(icon(Icon::Undo, 15.0, c.accent))
-                .child(cx.t("entry-undo")),
-            &theme,
-        );
+        let ring = crate::ui::focus_ring(&theme);
+        let undo = div()
+            .id("entry-undo")
+            .debug_selector(|| "entry-undo".into())
+            .track_focus(&self.focus)
+            .focus_visible(move |s| s.shadow(ring))
+            .h(px(32.0))
+            .px(theme.spacing.md)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme.spacing.xs)
+            .rounded(theme.radii.lg)
+            .text_size(theme.text.body)
+            .font_weight(theme.weights.bold)
+            .text_color(c.accent)
+            .cursor_pointer()
+            .hover(move |s| s.bg(c.surface))
+            .on_click(cx.listener(|this, _, _, cx| this.undo(cx)))
+            .child(icon(Icon::Undo, 15.0, c.accent))
+            .child(cx.t("entry-undo"));
         div()
             .id("entry-undo-bar")
             .debug_selector(|| "entry-undo-bar".into())
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    this.dismiss(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .occlude()
             .max_w(px(560.0))
             .min_w_0()
@@ -224,11 +250,22 @@ mod tests {
             Host(host, focus)
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| bar.update(cx, |b, cx| b.focus(window, cx)));
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| bar.read(cx).focused(window)));
         cx.simulate_keystrokes("space");
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("space").unwrap(),
         });
         assert_eq!(seen.borrow().first(), Some(&UndoEvent::Undo(key())));
+    }
+
+    #[gpui::test]
+    fn escape_dismisses_the_line_without_undoing(cx: &mut TestAppContext) {
+        let (bar, seen, cx) = bar(cx);
+        cx.update(|window, cx| bar.update(cx, |b, cx| b.focus(window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        assert_eq!(*seen.borrow(), [UndoEvent::Gone]);
     }
 }

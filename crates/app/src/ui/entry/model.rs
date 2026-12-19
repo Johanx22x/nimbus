@@ -269,6 +269,64 @@ pub fn changes(before: &EntryValues, after: &EntryValues) -> Vec<EntryChange> {
     out
 }
 
+/// The entry Save leaves: `fresh`, the entry as it is now, with every
+/// field the dialog changed from `base`, the entry it opened on, set as
+/// the dialog has it. A field left alone keeps what came in meanwhile;
+/// lists go one by one.
+#[must_use]
+pub fn target(fresh: &EntryValues, base: &EntryValues, draft: &EntryValues) -> EntryValues {
+    fn pick<T: PartialEq + Clone>(fresh: &T, base: &T, draft: &T) -> T {
+        if draft == base { fresh } else { draft }.clone()
+    }
+    let mut out = EntryValues {
+        status: pick(&fresh.status, &base.status, &draft.status),
+        progress: pick(&fresh.progress, &base.progress, &draft.progress),
+        volumes: pick(&fresh.volumes, &base.volumes, &draft.volumes),
+        score: pick(&fresh.score, &base.score, &draft.score),
+        started: pick(&fresh.started, &base.started, &draft.started),
+        completed: pick(&fresh.completed, &base.completed, &draft.completed),
+        repeat: pick(&fresh.repeat, &base.repeat, &draft.repeat),
+        notes: pick(&fresh.notes, &base.notes, &draft.notes),
+        private: pick(&fresh.private, &base.private, &draft.private),
+        hidden: pick(&fresh.hidden, &base.hidden, &draft.hidden),
+        lists: fresh.lists.clone(),
+    };
+    for name in draft.lists.difference(&base.lists) {
+        out.lists.insert(name.clone());
+    }
+    for name in base.lists.difference(&draft.lists) {
+        out.lists.remove(name);
+    }
+    out
+}
+
+/// The most changes a plan holds: every field twice over, and then some.
+const PLAN_MAX: usize = 48;
+
+/// The changes that leave `now` exactly as `target`, when each one also
+/// brings the side effects the services add: a change whose side effect
+/// moves a field already right is followed by one that sets it back. So
+/// "Planning, one more, back to Planning" stays Planning, and a finish
+/// date cleared after "Completed" stays clear.
+#[must_use]
+pub fn plan(
+    now: &EntryValues,
+    target: &EntryValues,
+    facts: WorkFacts,
+    today: FuzzyDate,
+) -> Vec<EntryChange> {
+    let mut sim = now.clone();
+    let mut out = Vec::new();
+    while out.len() < PLAN_MAX {
+        let Some(change) = changes(&sim, target).into_iter().next() else {
+            break;
+        };
+        edit(&mut sim, &change, facts, today);
+        out.push(change);
+    }
+    out
+}
+
 /// `d` as its field shows it for typing: "2026-10-04", "2026-10",
 /// "2026", or empty.
 #[must_use]
@@ -539,6 +597,91 @@ mod tests {
         edit(&mut v, &EntryChange::Progress(3), facts, day(2026, 12, 19));
         assert_eq!(v.status, Some(Dom::Completed));
         assert_eq!(v.completed, Some(day(2026, 12, 19)));
+    }
+
+    /// Lays `plan` on `now` as the services do, side effects included.
+    fn sent(now: &EntryValues, plan: &[EntryChange], facts: WorkFacts) -> EntryValues {
+        let mut v = now.clone();
+        for c in plan {
+            edit(&mut v, c, facts, day(2026, 12, 18));
+        }
+        v
+    }
+
+    #[test]
+    fn planning_one_more_and_back_to_planning_stays_planning() {
+        let facts = WorkFacts {
+            total: Some(12),
+            volumes: None,
+            manga: false,
+        };
+        let base = values();
+        let mut draft = base.clone();
+        edit(
+            &mut draft,
+            &EntryChange::Progress(1),
+            facts,
+            day(2026, 12, 18),
+        );
+        assert_eq!(draft.status, Some(Dom::Current), "the dialog followed");
+        draft.apply(&EntryChange::Status(Dom::Planning));
+        let goal = target(&base, &base, &draft);
+        let plan = plan(&base, &goal, facts, day(2026, 12, 18));
+        assert_eq!(sent(&base, &plan, facts), draft, "{plan:?}");
+    }
+
+    #[test]
+    fn a_finish_date_cleared_after_completed_stays_clear() {
+        let facts = WorkFacts {
+            total: Some(12),
+            volumes: None,
+            manga: false,
+        };
+        let base = EntryValues {
+            status: Some(Dom::Current),
+            progress: 5,
+            ..EntryValues::default()
+        };
+        let mut draft = base.clone();
+        edit(
+            &mut draft,
+            &EntryChange::Status(Dom::Completed),
+            facts,
+            day(2026, 12, 18),
+        );
+        assert_eq!(draft.completed, Some(day(2026, 12, 18)));
+        draft.completed = None;
+        let goal = target(&base, &base, &draft);
+        let plan = plan(&base, &goal, facts, day(2026, 12, 18));
+        let left = sent(&base, &plan, facts);
+        assert_eq!(left, draft, "{plan:?}");
+        assert_eq!(left.completed, None);
+    }
+
+    #[test]
+    fn save_keeps_what_came_in_for_fields_left_alone() {
+        let base = values();
+        let mut fresh = base.clone();
+        fresh.notes = "from the tracker".into();
+        fresh.lists.insert("Comfort".into());
+        let mut draft = base.clone();
+        draft.repeat = 2;
+        draft.lists.insert("Rewatch".into());
+        let goal = target(&fresh, &base, &draft);
+        assert_eq!(goal.notes, "from the tracker");
+        assert_eq!(goal.repeat, 2);
+        assert_eq!(
+            goal.lists.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["Comfort", "Rewatch"]
+        );
+        let facts = WorkFacts {
+            total: None,
+            volumes: None,
+            manga: false,
+        };
+        let plan = plan(&fresh, &goal, facts, day(2026, 12, 18));
+        assert_eq!(sent(&fresh, &plan, facts), goal);
+        assert_eq!(plan.len(), 2, "the rewatches and the list: {plan:?}");
     }
 
     #[test]

@@ -12,7 +12,12 @@
 //! scrolls, and the actions at the foot always in reach, never taller
 //! than the window. The custom lists scroll on their own past a few
 //! rows, so an account with dozens of lists does not push the switches
-//! out of sight. Every row is a tab stop that Space ticks.
+//! out of sight. Every row is a tab stop that Space ticks, and whatever
+//! takes focus is scrolled into view.
+//!
+//! Save hands the host the entry as the dialog shows it; the host sends
+//! what it takes to leave exactly that. When the host cannot, the dialog
+//! stays open with the edits and says why.
 
 use std::rc::Rc;
 
@@ -20,8 +25,8 @@ use domain::entry::{EntryChange, EntryValues, MAX_COUNT, MAX_NOTES, MAX_REPEAT, 
 use fluent_bundle::FluentArgs;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
     relative,
 };
 use tracker::ListStatus;
@@ -47,6 +52,7 @@ use crate::{
         lists::list_labels,
         scrollbar,
         select::{Select, SelectEvent},
+        text_area::TextArea,
     },
 };
 
@@ -91,8 +97,8 @@ pub struct EditRequest {
 pub enum EntryDialogEvent {
     /// Close it, nothing to send.
     Close,
-    /// Send these changes, one per field, in order.
-    Save(Vec<EntryChange>),
+    /// Leave the entry as this: the dialog's final state.
+    Save(Box<EntryValues>),
     /// Delete the entry.
     Delete,
 }
@@ -124,17 +130,28 @@ pub struct EntryDialog {
     repeat: Entity<TextField>,
     start: Entity<TextField>,
     finish: Entity<TextField>,
-    /// `None` when the notes hold line breaks: a one-line field would
-    /// turn them into spaces, so they are shown, not edited.
-    notes: Option<Entity<TextField>>,
+    notes: Entity<TextArea>,
     start_bad: bool,
     finish_bad: bool,
     /// Set while fields are rewritten from the draft.
     syncing: bool,
     scroll: SmoothScrollHandle,
-    lists_scroll: ScrollHandle,
+    lists_scroll: SmoothScrollHandle,
+    /// One per custom list row, so the row taking focus is scrolled to.
+    row_focus: Vec<FocusHandle>,
+    /// One per section of the body, for the same.
+    section_focus: [FocusHandle; SECTIONS],
+    /// Why the last Save did not go, as a message id.
+    error: Option<&'static str>,
+    /// The progress the tracker has now, when it changed since the
+    /// dialog opened and the dialog changed it too: the user picks.
+    question: Option<u32>,
     trap: FocusHandle,
+    _watch: Vec<Subscription>,
 }
+
+/// The body's sections: progress, dates, notes, lists and visibility.
+const SECTIONS: usize = 4;
 
 impl EventEmitter<EntryDialogEvent> for EntryDialog {}
 
@@ -243,20 +260,46 @@ impl EntryDialog {
         };
         let start = date(DateFieldKind::Start, cx);
         let finish = date(DateFieldKind::Finish, cx);
-        let notes = (!draft.notes.contains('\n')).then(|| {
-            let field = cx.new(|cx| TextField::new(cx.t("entry-notes-placeholder"), MAX_NOTES, cx));
-            cx.subscribe(&field, |this, field, event, cx| {
-                if !this.syncing && *event == FieldEvent::Changed {
-                    field.read(cx).text().clone_into(&mut this.draft.notes);
-                    cx.notify();
-                }
-            })
-            .detach();
-            field
-        });
+        let notes = cx.new(|cx| TextArea::new(SharedString::default(), MAX_NOTES, 8, cx));
+        cx.subscribe(&notes, |this, field, event, cx| match event {
+            FieldEvent::Changed if !this.syncing => {
+                field.read(cx).text().clone_into(&mut this.draft.notes);
+                cx.notify();
+            }
+            FieldEvent::Submit => this.save(cx),
+            _ => {}
+        })
+        .detach();
         let trap = cx.focus_handle();
         crate::ui::hold_focus(&trap, cx);
         window.focus(&trap, cx);
+        let row_focus: Vec<FocusHandle> = request
+            .available
+            .iter()
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
+        let section_focus: [FocusHandle; SECTIONS] = std::array::from_fn(|_| cx.focus_handle());
+        let mut watch: Vec<Subscription> = row_focus
+            .iter()
+            .enumerate()
+            .map(|(ix, h)| {
+                cx.on_focus(h, window, move |this, window, cx| {
+                    // A click lands on what is in view already.
+                    if window.last_input_was_keyboard() {
+                        this.lists_scroll.handle().scroll_to_item(ix);
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
+        watch.extend(section_focus.iter().enumerate().map(|(ix, h)| {
+            cx.on_focus_in(h, window, move |this, window, cx| {
+                if window.last_input_was_keyboard() {
+                    this.scroll.handle().scroll_to_item(ix);
+                    cx.notify();
+                }
+            })
+        }));
         let mut this = Self {
             request,
             images,
@@ -274,8 +317,13 @@ impl EntryDialog {
             finish_bad: false,
             syncing: false,
             scroll: SmoothScrollHandle::new(),
-            lists_scroll: ScrollHandle::new(),
+            lists_scroll: SmoothScrollHandle::new(),
+            row_focus,
+            section_focus,
+            error: None,
+            question: None,
             trap,
+            _watch: watch,
         };
         this.sync_fields(true, cx);
         this
@@ -285,6 +333,56 @@ impl EntryDialog {
     #[must_use]
     pub fn draft(&self) -> &EntryValues {
         &self.draft
+    }
+
+    /// The entry as it was when the dialog opened, or as the user took
+    /// the tracker's side since: what the draft is compared with.
+    #[must_use]
+    pub fn base(&self) -> &EntryValues {
+        &self.request.values
+    }
+
+    /// Why the last Save did not go, as a message id.
+    #[must_use]
+    pub fn error(&self) -> Option<&'static str> {
+        self.error
+    }
+
+    /// Whether the dialog asks which progress to keep.
+    #[must_use]
+    pub fn question(&self) -> Option<u32> {
+        self.question
+    }
+
+    /// Save did not go: says why, keeping the edits.
+    pub fn refuse(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.error = Some(message);
+        cx.notify();
+    }
+
+    /// The tracker's progress changed to `tracker` since the dialog
+    /// opened, and the dialog changed it too: asks which to keep.
+    pub fn ask_progress(&mut self, tracker: u32, cx: &mut Context<Self>) {
+        self.question = Some(tracker);
+        cx.notify();
+    }
+
+    /// Keeps the dialog's progress over the tracker's, and saves.
+    pub fn keep_mine(&mut self, cx: &mut Context<Self>) {
+        if let Some(tracker) = self.question.take() {
+            self.request.values.progress = tracker;
+            self.save(cx);
+        }
+    }
+
+    /// Takes the tracker's progress, and saves.
+    pub fn use_tracker(&mut self, cx: &mut Context<Self>) {
+        if let Some(tracker) = self.question.take() {
+            self.request.values.progress = tracker;
+            self.draft.progress = tracker;
+            self.sync_fields(false, cx);
+            self.save(cx);
+        }
     }
 
     /// Whether the delete confirmation is shown.
@@ -297,6 +395,12 @@ impl EntryDialog {
     #[cfg(test)]
     pub(crate) fn trap(&self) -> &FocusHandle {
         &self.trap
+    }
+
+    /// The notes field, for tests.
+    #[cfg(test)]
+    pub(crate) fn notes_field(&self) -> &Entity<TextArea> {
+        &self.notes
     }
 
     /// The fields, for tests: progress, volumes, rewatches, start and
@@ -332,9 +436,9 @@ impl EntryDialog {
             self.start_bad = false;
             self.finish_bad = false;
         }
-        if let Some(notes) = self.notes.clone() {
+        if self.notes.read(cx).text() != self.draft.notes {
             let text = self.draft.notes.clone();
-            set(&notes, text, cx);
+            self.notes.update(cx, |f, cx| f.set_text(&text, cx));
         }
         self.syncing = false;
     }
@@ -451,15 +555,16 @@ impl EntryDialog {
     /// Sends the edits, or just closes when there are none. A date that
     /// is not a date holds Save back.
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        if self.start_bad || self.finish_bad {
+        if self.start_bad || self.finish_bad || self.question.is_some() {
             return;
         }
-        let changes = model::changes(&self.request.values, &self.draft);
-        if changes.is_empty() {
+        self.error = None;
+        if self.draft == self.request.values {
             cx.emit(EntryDialogEvent::Close);
         } else {
-            cx.emit(EntryDialogEvent::Save(changes));
+            cx.emit(EntryDialogEvent::Save(Box::new(self.draft.clone())));
         }
+        cx.notify();
     }
 
     /// Closes without sending anything.
@@ -636,22 +741,16 @@ impl EntryDialog {
         let c = theme.colors;
         let available = &self.request.available;
         let labels = list_labels(available, cx);
-        let on = available
-            .iter()
-            .filter(|n| self.draft.lists.contains(*n))
-            .count();
-        let mut args = FluentArgs::new();
-        args.set("on", on);
-        args.set("total", available.len());
-        let count = (!available.is_empty()).then(|| cx.t_args("entry-lists-count", &args));
-        // The name's room: the row less its padding, the box, the swatch
-        // and the gaps between them.
+        let ring = crate::ui::focus_ring(&theme);
+        // The name's room: the row less its padding, the box, the swatch,
+        // the gaps between them and the bar's lane.
         let room = width - px(6.0 * 2.0 + 16.0 + 9.0 + 10.0 * 2.0) - scrollbar::LANE;
         let rows = available
             .iter()
             .zip(labels)
+            .zip(&self.row_focus)
             .enumerate()
-            .map(|(ix, (name, label))| {
+            .map(|(ix, ((name, label), focus))| {
                 let ticked = self.draft.lists.contains(name);
                 let cut = text_width(
                     &label,
@@ -661,9 +760,12 @@ impl EntryDialog {
                     &theme,
                 ) > room;
                 let name = name.clone();
-                let row = div()
+                let ring = ring.clone();
+                div()
                     .id(("entry-list", ix))
                     .debug_selector(move || format!("entry-list-{ix}:{ticked}"))
+                    .track_focus(focus)
+                    .focus_visible(move |s| s.shadow(ring))
                     .h(px(LIST_ROW))
                     .flex_none()
                     .px(px(6.0))
@@ -687,8 +789,7 @@ impl EntryDialog {
                             .rounded(px(3.0))
                             .bg(swatch(ix)),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(label));
-                crate::ui::focusable(row, &theme)
+                    .child(div().flex_1().min_w_0().truncate().child(label))
             });
         let body: AnyElement = if available.is_empty() {
             div()
@@ -702,7 +803,7 @@ impl EntryDialog {
                 .debug_selector(|| "entry-lists-scroll".into())
                 .max_h(px(LIST_ROW * LIST_ROWS_SHOWN))
                 .overflow_y_scroll()
-                .track_scroll(&self.lists_scroll)
+                .track_scroll(self.lists_scroll.handle())
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -711,7 +812,10 @@ impl EntryDialog {
                 .p(crate::ui::FOCUS_RING)
                 .pr(scrollbar::LANE)
                 .children(rows);
-            scrollbar::scrollbar("entry-lists", &self.lists_scroll, rows).into_any_element()
+            // Its own smooth scroll claims the wheel over the rows, so
+            // the body does not scroll with them.
+            let rows = smooth_scroll(&self.lists_scroll, rows);
+            scrollbar::scrollbar("entry-lists", self.lists_scroll.handle(), rows).into_any_element()
         };
         div()
             .debug_selector(|| "entry-lists-section".into())
@@ -720,31 +824,11 @@ impl EntryDialog {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(theme.spacing.sm)
-                    .child(controls::section_title(&cx.t("entry-section-lists"), cx))
-                    .when_some(count, |d, n| {
-                        d.child(
-                            div()
-                                .debug_selector(|| "entry-lists-count".into())
-                                .text_size(theme.text.small)
-                                .text_color(c.text_muted)
-                                .child(n),
-                        )
-                    }),
-            )
+            .child(controls::section_title(&cx.t("entry-section-lists"), cx))
             .child(body)
     }
 
     fn visibility(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Div {
-        let shown = self.draft.status.map_or(ListStatus::Planning, shown_status);
-        let status = status_label(shown, self.request.tab, cx);
-        let mut args = FluentArgs::new();
-        args.set("status", status.to_string());
         div()
             .w(width)
             .min_w_0()
@@ -758,7 +842,6 @@ impl EntryDialog {
             .child(controls::switch_row(
                 "entry-hide",
                 cx.t("entry-hide"),
-                cx.t_args("entry-hide-desc", &args),
                 self.draft.hidden,
                 true,
                 cx,
@@ -767,7 +850,6 @@ impl EntryDialog {
             .child(controls::switch_row(
                 "entry-private",
                 cx.t("entry-private"),
-                cx.t("entry-private-desc"),
                 self.draft.private,
                 true,
                 cx,
@@ -775,50 +857,65 @@ impl EntryDialog {
             ))
     }
 
-    fn notes(&self, cx: &mut Context<Self>) -> gpui::Div {
+    /// The question when the tracker's progress moved since the dialog
+    /// opened: keep the dialog's, or take the tracker's.
+    fn progress_question(&self, tracker: u32, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
-        let c = theme.colors;
-        let body = match &self.notes {
-            Some(field) => div()
-                .debug_selector(|| "entry-notes".into())
-                .child(field.clone())
-                .into_any_element(),
-            None => div()
-                .debug_selector(|| "entry-notes-locked".into())
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .p(theme.spacing.md)
-                        .rounded(theme.radii.lg)
-                        .border_1()
-                        .border_color(c.border_strong)
-                        .bg(c.background)
-                        .text_size(theme.text.body)
-                        .line_height(relative(theme.line.base))
-                        .text_color(c.text_sub)
-                        .whitespace_normal()
-                        .child(self.draft.notes.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(theme.text.small)
-                        .text_color(c.text_muted)
-                        .child(cx.t("entry-notes-multiline")),
-                )
-                .into_any_element(),
-        };
+        let mut on = FluentArgs::new();
+        on.set("tracker", tracker);
+        let mut mine = FluentArgs::new();
+        mine.set("count", self.draft.progress);
+        let mut theirs = FluentArgs::new();
+        theirs.set("count", tracker);
+        div()
+            .debug_selector(|| "entry-progress-question".into())
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .px(theme.spacing.md)
+            .py(theme.spacing.sm)
+            .rounded(theme.radii.lg)
+            .bg(theme.colors.surface_raised)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(160.0))
+                    .text_size(theme.text.caption)
+                    .text_color(theme.colors.text)
+                    .child(cx.t_args("entry-progress-changed", &on)),
+            )
+            .child(crate::ui::ghost_button(
+                "entry-use-tracker",
+                cx.t_args("entry-use-tracker", &theirs),
+                cx,
+                cx.listener(|this, _, _, cx| this.use_tracker(cx)),
+            ))
+            .child(crate::ui::primary_button(
+                "entry-keep-mine",
+                cx.t_args("entry-keep-mine", &mine),
+                cx,
+                cx.listener(|this, _, _, cx| this.keep_mine(cx)),
+            ))
+    }
+
+    fn notes(&self, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex()
             .flex_col()
             .gap(px(10.0))
             .child(controls::section_title(&cx.t("entry-section-notes"), cx))
-            .child(body)
+            .child(
+                div()
+                    .debug_selector(|| "entry-notes".into())
+                    .child(self.notes.clone()),
+            )
     }
 
-    /// The editor's body, `inner` wide.
-    fn editor(&self, inner: Pixels, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+    /// The editor's sections, `inner` wide, each tracking its focus so
+    /// a field taking it is scrolled to.
+    fn editor(&self, inner: Pixels, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let two = inner >= px(TWO_COLUMNS_FROM);
         let gap_x = px(16.0);
         let cell_w = if two { (inner - gap_x) / 2.0 } else { inner };
@@ -832,6 +929,11 @@ impl EntryDialog {
                 .child(controls::section_title(&title, cx))
                 .child(body)
         };
+        let score_reason = self
+            .request
+            .format
+            .is_none()
+            .then(|| cx.t("entry-score-waiting"));
         let progress = grid()
             .child(Self::cell(
                 cx.t("entry-status"),
@@ -870,9 +972,17 @@ impl EntryDialog {
             .child(Self::cell(
                 cx.t("entry-score"),
                 inner,
-                div().child(self.score.clone()),
+                div()
+                    .id("entry-dialog-score-cell")
+                    .when_some(score_reason, |d, why| {
+                        d.tooltip(crate::ui::activity::tooltip(why))
+                    })
+                    .child(self.score.clone()),
                 cx,
-            ));
+            ))
+            .when_some(self.question, |g, tracker| {
+                g.child(self.progress_question(tracker, cx))
+            });
         let dates = grid()
             .child(self.date(DateFieldKind::Start, cell_w, cx))
             .child(self.date(DateFieldKind::Finish, cell_w, cx));
@@ -880,14 +990,23 @@ impl EntryDialog {
             .gap_y(px(18.0))
             .child(self.lists(cell_w, window, cx))
             .child(self.visibility(cell_w, cx));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .child(section(cx.t("entry-section-progress"), progress, cx))
-            .child(section(cx.t("entry-section-dates"), dates, cx))
-            .child(self.notes(cx))
-            .child(bottom)
+        let parts = [
+            section(cx.t("entry-section-progress"), progress, cx),
+            section(cx.t("entry-section-dates"), dates, cx),
+            self.notes(cx),
+            bottom,
+        ];
+        parts
+            .into_iter()
+            .zip(&self.section_focus)
+            .map(|(part, focus)| {
+                div()
+                    .track_focus(focus)
+                    .pb(px(18.0))
+                    .child(part)
+                    .into_any_element()
+            })
+            .collect()
     }
 
     fn header(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -975,7 +1094,47 @@ impl EntryDialog {
                 .child(cx.t("entry-delete")),
             &theme,
         );
-        let can_save = !(self.start_bad || self.finish_bad);
+        let can_save = !(self.start_bad || self.finish_bad || self.question.is_some());
+        // A Save that cannot go is drawn, but is no button: no tab stop,
+        // no click.
+        let save = if can_save {
+            crate::ui::primary_button(
+                "entry-save",
+                cx.t("entry-save"),
+                cx,
+                cx.listener(|this, _, _, cx| this.save(cx)),
+            )
+            .into_any_element()
+        } else {
+            div()
+                .h(theme.layout.control)
+                .px(theme.spacing.lg)
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded(theme.radii.lg)
+                .border_1()
+                .border_color(c.accent)
+                .bg(c.accent)
+                .text_size(theme.text.body)
+                .font_weight(theme.weights.strong)
+                .text_color(c.on_accent)
+                .opacity(controls::DISABLED)
+                .child(cx.t("entry-save"))
+                .into_any_element()
+        };
+        let error = self.error.map(|id| {
+            div()
+                .debug_selector(move || format!("entry-dialog-error:{id}"))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .text_size(theme.text.caption)
+                .text_color(c.error)
+                .child(icon(Icon::Alert, 15.0, c.error))
+                .child(cx.t(id))
+        });
         div()
             .flex_none()
             .mx(px(22.0))
@@ -986,6 +1145,7 @@ impl EntryDialog {
             .flex_wrap()
             .items_center()
             .gap(theme.spacing.sm)
+            .children(error)
             .child(delete)
             .child(div().flex_1())
             .child(crate::ui::ghost_button(
@@ -997,13 +1157,7 @@ impl EntryDialog {
             .child(
                 div()
                     .debug_selector(move || format!("entry-save:{can_save}"))
-                    .when(!can_save, |d| d.opacity(controls::DISABLED))
-                    .child(crate::ui::primary_button(
-                        "entry-save",
-                        cx.t("entry-save"),
-                        cx,
-                        cx.listener(|this, _, _, cx| this.save(cx)),
-                    )),
+                    .child(save),
             )
     }
 
@@ -1018,13 +1172,6 @@ impl EntryDialog {
         let mut args = FluentArgs::new();
         args.set("title", self.request.title.clone());
         args.set("progress", progress);
-        let keep = |id: &str| {
-            div()
-                .flex()
-                .gap(theme.spacing.sm)
-                .child(icon(Icon::Check, 15.0, c.success))
-                .child(cx.t(id))
-        };
         div()
             .debug_selector(|| "entry-delete-confirm".into())
             .px(px(22.0))
@@ -1044,17 +1191,6 @@ impl EntryDialog {
                     .line_height(relative(theme.line.base))
                     .text_color(c.text_sub)
                     .child(cx.t_args("entry-delete-body", &args)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .text_size(theme.text.caption)
-                    .text_color(c.text_muted)
-                    .child(keep("entry-delete-keeps-favourite"))
-                    .child(keep("entry-delete-keeps-files"))
-                    .child(keep("entry-delete-offline")),
             )
             .child(
                 div()
@@ -1154,7 +1290,9 @@ impl Render for EntryDialog {
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.handle())
                 .px(px(22.0))
-                .child(editor),
+                .flex()
+                .flex_col()
+                .children(editor),
         );
         let body = scrollbar::scrollbar("entry-dialog-body", self.scroll.handle(), body);
         base.child(self.header(cx))
@@ -1242,6 +1380,8 @@ mod tests {
             Backdrop { focus, dialog }
         });
         cx.simulate_resize(size(px(w), px(h)));
+        // Focus events only reach an active window.
+        cx.update(|window, _| window.activate_window());
         let dialog = host.read_with(cx, |h, _| h.dialog.clone());
         let seen: Events = Rc::default();
         let sink = seen.clone();
@@ -1271,7 +1411,11 @@ mod tests {
     fn click(cx: &mut VisualTestContext, selector: &str) {
         let b = bounds(cx, selector);
         cx.simulate_click(b.center(), Modifiers::none());
-        draw(cx);
+        // Focus moving may scroll what took it into view: let it settle.
+        for _ in 0..3 {
+            cx.run_until_parked();
+            draw(cx);
+        }
     }
 
     fn within(inner: Bounds<Pixels>, outer: Bounds<Pixels>, what: &str) {
@@ -1340,13 +1484,13 @@ mod tests {
         let most = px(LIST_ROW * LIST_ROWS_SHOWN) + px(0.5);
         assert!(scroll.size.height <= most, "{scroll:?}");
         // Thirty rows do not fit in it: it scrolls.
-        let max = dialog.read_with(cx, |d, _| d.lists_scroll.max_offset());
+        let max = dialog.read_with(cx, |d, _| d.lists_scroll.handle().max_offset());
         assert!(max.y > px(LIST_ROW * 20.0), "{max:?}");
         // With the app's scrollbar, inside the box.
         draw(cx);
         let bar = bounds(cx, "entry-lists-scrollbar");
         within(bar, scroll, "the lists' bar");
-        assert!(cx.debug_bounds("entry-lists-count").is_some());
+        assert!(cx.debug_bounds("entry-lists-count").is_none(), "no count");
         // A long name is cut, not widening its row.
         let section = bounds(cx, "entry-lists-section");
         let row = bounds(cx, "entry-list-6:true");
@@ -1406,22 +1550,14 @@ mod tests {
         click(cx, "entry-dialog-progress-plus");
         click(cx, "entry-save:true");
         let sent = seen.borrow().last().cloned();
-        let Some(EntryDialogEvent::Save(changes)) = sent else {
+        let Some(EntryDialogEvent::Save(draft)) = sent else {
             panic!("{sent:?}");
         };
-        // One change per field touched, nothing else.
-        assert_eq!(
-            changes,
-            [
-                EntryChange::Progress(8),
-                EntryChange::Hidden(true),
-                EntryChange::List {
-                    name: lists[1].clone(),
-                    member: true
-                },
-            ]
-        );
-        let _ = dialog;
+        // The entry as the dialog shows it.
+        assert_eq!(*draft, dialog.read_with(cx, |d, _| d.draft().clone()));
+        assert_eq!(draft.progress, 8);
+        assert!(draft.hidden);
+        assert_eq!(draft.lists.iter().collect::<Vec<_>>(), [&lists[1]]);
     }
 
     #[gpui::test]
@@ -1459,9 +1595,24 @@ mod tests {
         assert!(cx.debug_bounds("entry-start-invalid").is_some());
         click(cx, "entry-save:false");
         assert!(seen.borrow().is_empty());
-        // Today mends it.
+        // Drawn, but no button: nothing to click or tab to.
+        assert!(cx.debug_bounds("entry-save").is_none());
+        let stops = |cx: &mut VisualTestContext| {
+            let focus = start.read_with(cx, gpui::Focusable::focus_handle);
+            cx.update(|w, cx| w.focus(&focus, cx));
+            (1..80)
+                .find(|_| {
+                    cx.simulate_keystrokes("tab");
+                    draw(cx);
+                    cx.update(|w, _| focus.is_focused(w))
+                })
+                .expect("the tab order comes round")
+        };
+        let held = stops(cx);
+        // Today mends it, and Save is a stop again.
         click(cx, "entry-start-today");
         assert!(cx.debug_bounds("entry-start-invalid").is_none());
+        assert_eq!(stops(cx), held + 1);
         assert_eq!(dialog.read_with(cx, |d, _| d.draft.started), today());
     }
 
@@ -1484,14 +1635,157 @@ mod tests {
     }
 
     #[gpui::test]
-    fn notes_with_line_breaks_are_shown_not_edited(cx: &mut TestAppContext) {
+    fn notes_take_line_breaks_and_ctrl_enter_saves(cx: &mut TestAppContext) {
         let mut req = request(Vec::new(), 0, MediaKind::Anime);
         req.values.notes = "One\nTwo".into();
-        let (_, seen, cx) = open(req, 1280.0, 900.0, cx);
-        assert!(cx.debug_bounds("entry-notes-locked").is_some());
-        assert!(cx.debug_bounds("entry-notes").is_none());
+        let (dialog, seen, cx) = open(req, 1280.0, 900.0, cx);
+        let notes = dialog.read_with(cx, |d, _| d.notes_field().clone());
+        assert_eq!(notes.read_with(cx, |f, _| f.text().to_owned()), "One\nTwo");
+        cx.update(|w, cx| w.focus(&gpui::Focusable::focus_handle(notes.read(cx), cx), cx));
+        notes.update(cx, |f, cx| f.set_text("One\nTwo", cx));
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("Three");
+        draw(cx);
+        assert_eq!(
+            dialog.read_with(cx, |d, _| d.draft.notes.clone()),
+            "One\nTwo\nThree"
+        );
+        assert!(seen.borrow().is_empty(), "Enter is a new line");
+        cx.simulate_keystrokes("ctrl-enter");
+        let sent = seen.borrow().last().cloned();
+        let Some(EntryDialogEvent::Save(draft)) = sent else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(draft.notes, "One\nTwo\nThree");
+    }
+
+    #[gpui::test]
+    fn the_wheel_over_the_lists_scrolls_them_not_the_body(cx: &mut TestAppContext) {
+        let clock = Rc::new(std::cell::Cell::new(std::time::Instant::now()));
+        let now = clock.clone();
+        cx.update(|cx| {
+            cx.set_global(crate::scroll::ScrollClock::new(move || now.get()));
+            cx.set_global(crate::scroll::ScrollMotion::default());
+        });
+        let (dialog, _, cx) = open(request(many_lists(), 3, MediaKind::Manga), 880.0, 600.0, cx);
+        let (body, lists) = dialog.read_with(cx, |d, _| (d.scroll.clone(), d.lists_scroll.clone()));
+        let max = body.handle().max_offset().y;
+        assert!(max > px(0.0), "the body scrolls too");
+        // Bring the lists up into the window, leaving the body room to
+        // move back.
+        body.handle().set_offset(gpui::point(px(0.0), -max));
+        draw(cx);
+        draw(cx);
+        let rows = bounds(cx, "entry-lists-scroll");
+        let shown = bounds(cx, "entry-dialog-body");
+        let top = rows.top().max(shown.top());
+        let bottom = rows.bottom().min(shown.bottom());
+        assert!(bottom > top + px(20.0), "{rows:?} in {shown:?}");
+        let at = gpui::point(rows.center().x, (top + bottom) / 2.0);
+        let body_before = body.handle().offset().y;
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        draw(cx);
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -1.0)),
+            ..Default::default()
+        });
+        for _ in 0..60 {
+            clock.set(clock.get() + std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            draw(cx);
+        }
+        eprintln!(
+            "DBG lists {:?} max {:?} body {:?} at {at:?}",
+            lists.handle().offset(),
+            lists.handle().max_offset(),
+            body.handle().offset()
+        );
+        assert!(lists.handle().offset().y < px(0.0), "the lists moved");
+        assert_eq!(body.handle().offset().y, body_before, "the body stayed");
+    }
+
+    #[gpui::test]
+    fn space_on_row_twelve_scrolls_it_into_view_and_ticks_it(cx: &mut TestAppContext) {
+        let (dialog, _, cx) = open(request(many_lists(), 0, MediaKind::Anime), 880.0, 600.0, cx);
+        let row = dialog.read_with(cx, |d, _| d.row_focus[12].clone());
+        let mut reached = false;
+        for _ in 0..60 {
+            cx.simulate_keystrokes("tab");
+            draw(cx);
+            if cx.update(|w, _| row.is_focused(w)) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "row 12 is a tab stop");
+        for _ in 0..3 {
+            cx.run_until_parked();
+            draw(cx);
+        }
+        let shown = bounds(cx, "entry-list-12:false");
+        within(
+            shown,
+            bounds(cx, "entry-lists-scroll"),
+            "row 12 in the lists",
+        );
+        within(shown, bounds(cx, "entry-dialog-body"), "row 12 in the body");
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        draw(cx);
+        let ticked = dialog.read_with(cx, |d, _| d.draft.lists.clone());
+        assert!(ticked.contains(&many_lists()[12]), "{ticked:?}");
+    }
+
+    #[gpui::test]
+    fn a_refused_save_keeps_the_edits_and_says_why(cx: &mut TestAppContext) {
+        let (dialog, seen, cx) = open(request(Vec::new(), 0, MediaKind::Anime), 1280.0, 900.0, cx);
+        click(cx, "entry-dialog-progress-plus");
+        dialog.update(cx, |d, cx| d.refuse("entry-blocked-not-listed", cx));
+        draw(cx);
+        assert!(
+            cx.debug_bounds("entry-dialog-error:entry-blocked-not-listed")
+                .is_some()
+        );
+        assert_eq!(dialog.read_with(cx, |d, _| d.draft.progress), 8, "kept");
+        // Saving again clears it until the host says otherwise.
         click(cx, "entry-save:true");
-        assert_eq!(*seen.borrow(), [EntryDialogEvent::Close]);
+        assert!(matches!(
+            seen.borrow().last(),
+            Some(EntryDialogEvent::Save(_))
+        ));
+        assert!(
+            cx.debug_bounds("entry-dialog-error:entry-blocked-not-listed")
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    fn a_progress_changed_on_the_tracker_asks_which_to_keep(cx: &mut TestAppContext) {
+        let (dialog, seen, cx) = open(request(Vec::new(), 0, MediaKind::Anime), 1280.0, 900.0, cx);
+        click(cx, "entry-dialog-progress-plus");
+        dialog.update(cx, |d, cx| d.ask_progress(10, cx));
+        draw(cx);
+        assert!(cx.debug_bounds("entry-progress-question").is_some());
+        // Save waits for the answer.
+        assert!(cx.debug_bounds("entry-save:false").is_some());
+        click(cx, "entry-use-tracker");
+        // The tracker's count, and nothing else changed: nothing to send.
+        assert_eq!(seen.borrow().last(), Some(&EntryDialogEvent::Close));
+        assert_eq!(dialog.read_with(cx, |d, _| d.draft.progress), 10);
+        // Asked again, keeping the dialog's count.
+        click(cx, "entry-dialog-progress-plus");
+        dialog.update(cx, |d, cx| d.ask_progress(12, cx));
+        draw(cx);
+        click(cx, "entry-keep-mine");
+        let sent = seen.borrow().last().cloned();
+        let Some(EntryDialogEvent::Save(draft)) = sent else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(draft.progress, 11);
+        assert_eq!(dialog.read_with(cx, |d, _| d.base().progress), 12);
     }
 
     #[gpui::test]
