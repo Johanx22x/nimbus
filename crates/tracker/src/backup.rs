@@ -505,6 +505,7 @@ mod tests {
             status,
             progress: Progress { count, volumes: 0 },
             score: Score::new(70),
+            format_score: None,
             updated_at: None,
             custom_lists: lists.iter().map(|s| (*s).to_owned()).collect(),
             hidden_from_status_lists: false,
@@ -583,6 +584,7 @@ mod tests {
             Capabilities {
                 custom_lists: true,
                 remove_entries: true,
+                ..Capabilities::default()
             }
         }
         fn entry(

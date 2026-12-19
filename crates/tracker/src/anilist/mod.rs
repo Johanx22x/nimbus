@@ -545,6 +545,7 @@ impl WireEntry {
                 volumes,
             },
             score: self.score.and_then(score),
+            format_score: None,
             updated_at: self
                 .updated_at
                 .and_then(|s| u64::try_from(s).ok())
@@ -847,6 +848,8 @@ impl Tracker for Client {
         Capabilities {
             custom_lists: true,
             remove_entries: true,
+            edit_entries: true,
+            favourites: true,
         }
     }
 

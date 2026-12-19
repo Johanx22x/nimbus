@@ -113,6 +113,10 @@ pub struct Report {
     pub reach: Reach,
     /// Adds the tracker refused, now off the lists.
     pub refused_adds: Vec<AddRefused>,
+    /// Entry edits that did not stay, now off the lists.
+    pub refused_edits: Vec<super::entry::EditRefusal>,
+    /// When a queued removal's undo window ends, for a pass then.
+    pub entries_due_in: Option<Duration>,
 }
 
 /// Why a list edit did not happen.
@@ -266,6 +270,9 @@ pub struct Engine {
     /// them ([`Engine::shown`]). They go when the add is sent or refused,
     /// and with the session.
     adds: BTreeMap<WorkKey, ListEntry>,
+    /// Entry edits: what the worker knows of the account's settings and
+    /// favourites, and the last request handled.
+    entries: entries::State,
 }
 
 /// A work to add to the user's lists, as its page or card knows it.
@@ -304,6 +311,7 @@ impl ListAdd {
             status: self.status,
             progress: Progress::default(),
             score: None,
+            format_score: None,
             updated_at: None,
             custom_lists: Vec::new(),
             hidden_from_status_lists: false,
@@ -514,6 +522,7 @@ impl Engine {
             },
             warm: false,
             adds: BTreeMap::new(),
+            entries: entries::State::default(),
         }
     }
 
@@ -1417,6 +1426,8 @@ impl Engine {
             retry_in,
             reach,
             refused_adds,
+            refused_edits: Vec::new(),
+            entries_due_in: self.entries_due_in(now),
         })
     }
 
@@ -1785,3 +1796,5 @@ fn retry_after(e: &Error) -> Duration {
 pub(crate) mod tests;
 #[cfg(test)]
 mod upgrade_tests;
+
+mod entries;
