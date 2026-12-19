@@ -218,7 +218,13 @@ impl Read for Deadline<'_> {
         }
         self.stream.set_read_timeout(Some(left))?;
         let mut stream = self.stream;
-        stream.read(buf)
+        // An expired `SO_RCVTIMEO` reads as `WouldBlock` on Unix.
+        stream.read(buf).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                io::Error::new(io::ErrorKind::TimedOut, "the message took too long")
+            }
+            _ => e,
+        })
     }
 }
 
