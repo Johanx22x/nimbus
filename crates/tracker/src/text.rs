@@ -238,26 +238,114 @@ fn named(name: &str) -> Option<char> {
     })
 }
 
-/// Invisible format characters that could hide or reorder text: the
-/// bidirectional marks, embeddings, overrides and isolates, zero-width
-/// spaces and joiners other than U+200D (which joins emoji sequences),
-/// word joiners and invisible operators, the byte order mark, and tag
-/// characters.
+/// Invisible characters that could hide or reorder text, or make a name
+/// look blank, removed wherever they are:
+///
+/// - the bidirectional marks, embeddings, overrides and isolates, and the
+///   deprecated format characters U+206A to U+206F;
+/// - zero-width spaces and the zero-width non-joiner, word joiners,
+///   invisible operators and the byte order mark;
+/// - the soft hyphen, the combining grapheme joiner and the Mongolian
+///   vowel separator;
+/// - the Hangul fillers and the Khmer inherent vowels, which render as
+///   nothing and are used for blank names;
+/// - the shorthand format controls and the musical symbol beam and slur
+///   controls;
+/// - the interlinear annotation characters, the tag characters, and the
+///   default-ignorable code points reserved around the tags and the
+///   variation selectors (U+E0080 to U+E00FF, U+E01F0 to U+E0FFF), which
+///   later versions of Unicode may fill with more invisible characters.
+///
+/// The joiner and the variation selectors are not here: they are removed
+/// only when nothing visible comes before them ([`is_modifier`]).
 #[must_use]
 pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{061c}'
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180e}'
             | '\u{200b}'
             | '\u{200c}'
             | '\u{200e}'
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{3164}'
             | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0080}'..='\u{e00ff}'
+            | '\u{e01f0}'..='\u{e0fff}'
     )
+}
+
+/// Characters that change the one before them: the zero-width joiner,
+/// which joins emoji sequences, and the variation selectors (VS1 to
+/// VS256 and the Mongolian free variation selectors), which pick an emoji,
+/// a standardized variant or an ideographic variant. After a visible
+/// character they are kept; with nothing visible before them they would
+/// only hide, and are removed.
+#[must_use]
+pub fn is_modifier(c: char) -> bool {
+    matches!(
+        c,
+        '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
+            | '\u{200d}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+/// Whether `s` shows nothing: empty, or only whitespace, control,
+/// invisible and modifier characters, or the blank Braille pattern
+/// (U+2800), which is kept in text but is no name.
+#[must_use]
+pub fn looks_blank(s: &str) -> bool {
+    s.chars().all(|c| {
+        c.is_whitespace() || c.is_control() || is_invisible(c) || is_modifier(c) || c == '\u{2800}'
+    })
+}
+
+/// One line of `s`, cleaned into `out`: invisible characters removed,
+/// modifiers kept only after a visible character, control characters and
+/// whitespace runs turned into one space, and the ends trimmed.
+fn clean_line(s: &str, out: &mut String) {
+    let mut space = false;
+    // Whether the last character kept is one a modifier can follow.
+    let mut base = false;
+    for c in s.chars() {
+        if is_invisible(c) {
+            continue;
+        }
+        if is_modifier(c) {
+            if base && !space {
+                out.push(c);
+            }
+            continue;
+        }
+        if c.is_whitespace() || c.is_control() {
+            space = true;
+            base = false;
+        } else {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            base = true;
+            out.push(c);
+        }
+    }
 }
 
 /// Longest title or synonym kept, in characters; the rest is cut.
@@ -266,6 +354,19 @@ pub const MAX_TITLE_CHARS: usize = 512;
 pub const MAX_GENRE_CHARS: usize = 64;
 /// Most genres, or synonyms, kept for one work.
 pub const MAX_LABELS: usize = 32;
+/// Longest account name kept, in characters; the rest is cut.
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// A custom list name as it is shown: [`label`] at
+/// [`MAX_LIST_NAME`](crate::MAX_LIST_NAME).
+///
+/// Only for display. A list's name is also how the tracker finds it, so
+/// the name as read is what writes send back; changing it here would
+/// rename the list on the next write.
+#[must_use]
+pub fn list_label(name: &str) -> String {
+    label(name, crate::MAX_LIST_NAME)
+}
 
 /// [`single_line`], cut to at most `max` characters.
 #[must_use]
@@ -284,21 +385,7 @@ pub fn label(s: &str, max: usize) -> String {
 #[must_use]
 pub fn single_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut space = false;
-    for c in s.chars() {
-        if is_invisible(c) {
-            continue;
-        }
-        if c.is_whitespace() || c.is_control() {
-            space = true;
-        } else {
-            if space && !out.is_empty() {
-                out.push(' ');
-            }
-            space = false;
-            out.push(c);
-        }
-    }
+    clean_line(s, &mut out);
     out
 }
 
@@ -307,21 +394,7 @@ fn tidy(raw: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for line in raw.split('\n') {
         let mut out = String::with_capacity(line.len());
-        let mut space = false;
-        for c in line.chars() {
-            if is_invisible(c) {
-                continue;
-            }
-            if c.is_whitespace() || c.is_control() {
-                space = true;
-            } else {
-                if space && !out.is_empty() {
-                    out.push(' ');
-                }
-                space = false;
-                out.push(c);
-            }
-        }
+        clean_line(line, &mut out);
         lines.push(out);
     }
     let mut text = String::with_capacity(raw.len());
@@ -342,7 +415,10 @@ fn tidy(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_INPUT, is_invisible, label, plain_text, single_line};
+    use super::{
+        MAX_INPUT, is_invisible, is_modifier, label, list_label, looks_blank, plain_text,
+        single_line,
+    };
 
     #[test]
     fn breaks_are_kept_and_tags_dropped() {
@@ -392,6 +468,15 @@ mod tests {
     }
 
     #[test]
+    fn references_are_read_up_to_the_longest_name() {
+        // A body of `MAX_ENTITY + 1` bytes, `#` included, is the longest
+        // read; one byte more and the reference is kept as written.
+        assert_eq!(plain_text("&#0000000065;"), "A");
+        assert_eq!(plain_text("&#x00000041;x"), "Ax");
+        assert_eq!(plain_text("&#00000000065;"), "&#00000000065;");
+    }
+
+    #[test]
     fn a_lone_angle_bracket_is_text() {
         assert_eq!(plain_text("1 < 2 and 3 > 2"), "1 < 2 and 3 > 2");
         assert_eq!(plain_text("x <3 y"), "x <3 y");
@@ -418,6 +503,115 @@ mod tests {
         for c in ['\u{200d}', 'a', '\u{2065}', '\u{2070}'] {
             assert!(!is_invisible(c), "{c:?}");
         }
+    }
+
+    #[test]
+    fn fillers_and_format_controls_are_removed() {
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180e}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffa}',
+            '\u{fffb}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0080}',
+            '\u{e00ff}',
+            '\u{e01f0}',
+            '\u{e0200}',
+            '\u{e0fff}',
+        ] {
+            assert!(is_invisible(c), "{c:?}");
+            assert_eq!(single_line(&format!("a{c}b")), "ab", "{c:?}");
+            assert_eq!(plain_text(&format!("a{c}b")), "ab", "{c:?}");
+        }
+        // A name made only of Hangul fillers is blank.
+        assert_eq!(label("\u{3164}\u{3164} \u{115f}", 16), "");
+        // Their neighbours are kept.
+        for c in [
+            '\u{00ac}',
+            '\u{00ae}',
+            '\u{034e}',
+            '\u{1161}',
+            '\u{17b6}',
+            '\u{2070}',
+            '\u{3165}',
+            '\u{fff8}',
+            '\u{fffc}',
+            '\u{1bca4}',
+            '\u{1d17b}',
+            '\u{2800}',
+            '\u{e1000}',
+        ] {
+            assert!(!is_invisible(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn selectors_and_joiners_are_kept_only_after_something_visible() {
+        // VS16 makes these emoji, VS15 asks for text, VS1 picks a
+        // standardized variant, VS17 an ideographic variant (葛󠄀), and the
+        // Mongolian selectors a letter form: all kept after their base, and
+        // so is the joiner in a joined sequence.
+        for s in [
+            "\u{2764}\u{fe0f}",
+            "\u{263a}\u{fe0f}",
+            "\u{2764}\u{fe0e}",
+            "1\u{fe0f}\u{20e3}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{2229}\u{fe00}",
+            "\u{845b}\u{e0100}",
+            "\u{1820}\u{180b}\u{180f}",
+        ] {
+            assert_eq!(single_line(s), s, "{s:?}");
+            assert_eq!(plain_text(s), s, "{s:?}");
+        }
+        // With nothing visible before them they only hide: removed.
+        for c in [
+            '\u{200d}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(is_modifier(c), "{c:?}");
+            assert_eq!(single_line(&format!("{c}{c}")), "", "{c:?}");
+            assert_eq!(single_line(&format!("a {c}b")), "a b", "{c:?}");
+            assert_eq!(plain_text(&format!("x<br>{c}y")), "x\ny", "{c:?}");
+        }
+    }
+
+    #[test]
+    fn blank_looking_names_are_told_apart() {
+        for s in [
+            "",
+            " ",
+            "\u{3164}",
+            "\u{e0200}",
+            "\u{2800}\u{2800}",
+            "\u{200d}\u{fe0f}",
+            "\u{115f} \u{7}",
+        ] {
+            assert!(looks_blank(s), "{s:?}");
+        }
+        for s in ["a", "\u{2800}a", "\u{2764}\u{fe0f}"] {
+            assert!(!looks_blank(s), "{s:?}");
+        }
+        // The blank Braille pattern stays in text.
+        assert_eq!(plain_text("a\u{2800}b"), "a\u{2800}b");
     }
 
     #[test]
@@ -497,5 +691,202 @@ mod tests {
         assert_eq!(label("Kite Season", 5), "Kite", "no trailing space");
         assert_eq!(label("äöü", 2), "äö");
         assert_eq!(label("short", 64), "short");
+    }
+
+    #[test]
+    fn list_names_are_shown_on_one_line_within_the_name_cap() {
+        assert_eq!(list_label("\u{202e}Shelf\u{200f}\n A\u{7}"), "Shelf A");
+        let long = "x".repeat(crate::MAX_LIST_NAME + 5);
+        assert_eq!(list_label(&long).chars().count(), crate::MAX_LIST_NAME);
+    }
+}
+
+/// Properties of the sanitiser over generated input: markup, references,
+/// invisible and control characters, and plain text, mixed.
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{MAX_ENTITY, MAX_INPUT, convert, label, plain_text, single_line, tidy};
+
+    /// Pieces the converter branches on, and characters it must remove.
+    const PIECES: &[&str] = &[
+        "<",
+        ">",
+        "/",
+        "<br>",
+        "<br/>",
+        "<p>",
+        "</p>",
+        "<div>",
+        "</div>",
+        "<b>",
+        "</b>",
+        "<a href=\"x\">",
+        "<script>",
+        "</script>",
+        "<style>",
+        "</style>",
+        "<!--",
+        "-->",
+        "<!x",
+        "&",
+        ";",
+        "#",
+        "&amp;",
+        "&lt;",
+        "&gt;",
+        "&nbsp;",
+        "&#38;",
+        "&#x26;",
+        "&#x202E;",
+        "&#27;",
+        "&#xFEFF;",
+        "&#1114112;",
+        "&hellip;",
+        "&bogus;",
+        "\n",
+        "\r\n",
+        " ",
+        "\t",
+        "\u{0}",
+        "\u{1b}",
+        "\u{85}",
+        "\u{2028}",
+        "\u{202e}",
+        "\u{2066}",
+        "\u{200b}",
+        "\u{200d}",
+        "\u{feff}",
+        "\u{ad}",
+        "\u{3164}",
+        "\u{115f}",
+        "\u{fe00}",
+        "\u{fe0f}",
+        "\u{fffa}",
+        "\u{e0041}",
+        "\u{e0100}",
+        "\u{180b}",
+        "\u{17b4}",
+        "\u{206a}",
+        "\u{1d173}",
+        "\u{2800}",
+        "a",
+        "Kite",
+        "é",
+        "語",
+        "\u{2764}",
+    ];
+
+    fn markup() -> impl Strategy<Value = String> {
+        let piece = prop_oneof![
+            3 => proptest::sample::select(PIECES).prop_map(str::to_owned),
+            1 => any::<char>().prop_map(String::from),
+        ];
+        proptest::collection::vec(piece, 0..120).prop_map(|p| p.concat())
+    }
+
+    /// Characters that must never come out, listed here rather than taken
+    /// from the code under test: bidirectional controls, zero-width
+    /// spaces and non-joiners, word joiners, the byte order mark, tag
+    /// characters and the blank fillers.
+    fn dangerous(c: char) -> bool {
+        matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'
+                | '\u{200c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'
+                | '\u{202b}'
+                | '\u{202c}'
+                | '\u{202d}'
+                | '\u{202e}'
+                | '\u{2060}'
+                | '\u{2066}'
+                | '\u{2067}'
+                | '\u{2068}'
+                | '\u{2069}'
+                | '\u{feff}'
+                | '\u{e0001}'
+                | '\u{e0020}'
+                ..='\u{e007f}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{00ad}'
+        )
+    }
+
+    /// Joiners and selectors, which may only follow something visible.
+    fn selector(c: char) -> bool {
+        matches!(
+            c,
+            '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{180b}'..='\u{180d}' | '\u{180f}'
+        )
+    }
+
+    /// No dangerous character, no control character but the line break,
+    /// no selector at the start of a line or after a space, and no more
+    /// than two line breaks in a row.
+    fn assert_clean(out: &str) -> Result<(), TestCaseError> {
+        let mut before: Option<char> = None;
+        for c in out.chars() {
+            prop_assert!(!dangerous(c), "{c:?} in {out:?}");
+            prop_assert!(c == '\n' || !c.is_control(), "{c:?} in {out:?}");
+            if selector(c) {
+                prop_assert!(
+                    before.is_some_and(|b| !b.is_whitespace()),
+                    "{c:?} with nothing before it in {out:?}"
+                );
+            }
+            before = Some(c);
+        }
+        prop_assert!(!out.contains("\n\n\n"), "{out:?}");
+        prop_assert_eq!(out, out.trim());
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn plain_text_is_clean_bounded_and_already_tidy(html in markup()) {
+            let out = plain_text(&html);
+            assert_clean(&out)?;
+            prop_assert!(out.len() <= html.len().min(MAX_INPUT));
+            // Sanitising the output again changes nothing.
+            prop_assert_eq!(tidy(&out), out.clone());
+            // Text with no markup, references or line breaks (which HTML
+            // reads as spaces) converts to itself.
+            if !out.contains(['<', '&', '\n']) {
+                prop_assert_eq!(plain_text(&out), out);
+            }
+        }
+
+        #[test]
+        fn input_past_the_cap_is_cut(html in markup(), pad in 0usize..8) {
+            let long = format!("{}{html}", "a".repeat(MAX_INPUT - pad));
+            let out = plain_text(&long);
+            assert_clean(&out)?;
+            prop_assert!(out.len() <= MAX_INPUT);
+        }
+
+        #[test]
+        fn the_work_is_linear(html in markup()) {
+            super::SCANNED.with(|c| c.set(0));
+            let _ = convert(&html);
+            let work = super::SCANNED.with(std::cell::Cell::get);
+            prop_assert!(work <= html.len() * (4 + MAX_ENTITY + 2));
+        }
+
+        #[test]
+        fn labels_are_one_clean_line_within_the_cap(s in markup(), max in 0usize..40) {
+            let line = single_line(&s);
+            assert_clean(&line)?;
+            prop_assert!(!line.contains('\n'));
+            prop_assert!(!line.contains("  "));
+            prop_assert_eq!(single_line(&line), line.clone());
+
+            let cut = label(&s, max);
+            prop_assert!(cut.chars().count() <= max);
+            prop_assert!(line.starts_with(&cut));
+            prop_assert_eq!(label(&cut, max), cut);
+        }
     }
 }

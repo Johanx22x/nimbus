@@ -18,10 +18,13 @@ pub struct Component {
     pub licence: String,
 }
 
-/// The components in use, in register order.
+/// The components in use, in register order. The register is read once,
+/// on first use, not on every frame About is drawn.
 #[must_use]
-pub fn components() -> Vec<Component> {
-    parse(REGISTER)
+pub fn components() -> &'static [Component] {
+    static PARSED: std::sync::LazyLock<Vec<Component>> =
+        std::sync::LazyLock::new(|| parse(REGISTER));
+    &PARSED
 }
 
 fn parse(register: &str) -> Vec<Component> {
@@ -82,5 +85,10 @@ mod tests {
             "{list:?}"
         );
         assert!(list.iter().all(|c| !c.licence.is_empty()));
+    }
+
+    #[test]
+    fn the_register_is_read_once() {
+        assert!(std::ptr::eq(components(), components()));
     }
 }

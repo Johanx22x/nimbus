@@ -87,6 +87,27 @@ fn viewer_is_read_and_sends_the_query() {
 }
 
 #[test]
+fn the_viewer_name_is_made_safe_to_show() {
+    let long = "N".repeat(MAX_NAME_CHARS + 10);
+    let (c, _server) = client(vec![
+        Canned::json(
+            200,
+            &json!({ "data": { "Viewer": { "id": 1, "name": "\u{202e}Fic\u{200b}tional\u{7}\nUser\u{3164}" } } })
+                .to_string(),
+        ),
+        Canned::json(
+            200,
+            &json!({ "data": { "Viewer": { "id": 1, "name": long } } }).to_string(),
+        ),
+    ]);
+    assert_eq!(c.viewer(&token()).unwrap().name, "Fictional User");
+    assert_eq!(
+        c.viewer(&token()).unwrap().name.chars().count(),
+        MAX_NAME_CHARS
+    );
+}
+
+#[test]
 fn the_viewer_carries_the_accounts_adult_option_when_it_says() {
     let (c, _server) = client(vec![
         Canned::json(

@@ -122,6 +122,7 @@ list-confirm = Confirmar
 list-applying = Enviando…
 list-pick-note = Elige una lista
 list-pick-none = Esta obra ya está en todas tus listas.
+list-untitled = Lista sin título
 list-error-signed-out = Inicia sesión para cambiar tus listas.
 list-error-expired = Tu sesión ha caducado. Vuelve a iniciar sesión para cambiar tus listas.
 list-error-offline = No se puede contactar con tu tracker. Inténtalo más tarde.

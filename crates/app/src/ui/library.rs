@@ -7,7 +7,7 @@
 //! the chips. The grid is virtualised by rows, so a list of thousands
 //! scrolls as smoothly as a short one.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
@@ -99,6 +99,9 @@ pub struct LibraryView {
     lists: HashMap<MediaKind, ListSel>,
     filter: Filter,
     items: Vec<Item>,
+    /// What the grid shows, as indices into `items`: worked out when the
+    /// items, the list or the filter change, not on every frame.
+    shown: Rc<[usize]>,
     grid: UniformListScrollHandle,
     smooth: SmoothScrollHandle,
 }
@@ -130,6 +133,7 @@ impl LibraryView {
             lists: HashMap::new(),
             filter: Filter::All,
             items: Vec::new(),
+            shown: Rc::from([]),
             grid,
             smooth,
         };
@@ -140,6 +144,11 @@ impl LibraryView {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let s = self.services.read(cx);
         self.items = library::items(s.local(), s.remote(), self.tab);
+        self.reselect();
+    }
+
+    fn reselect(&mut self) {
+        self.shown = library::select_indices(&self.items, &self.list(), self.filter).into();
     }
 
     /// The media tab shown.
@@ -174,19 +183,21 @@ impl LibraryView {
     pub fn select_list(&mut self, tab: MediaKind, list: ListSel, cx: &mut Context<Self>) {
         self.lists.insert(tab, list);
         self.set_tab(tab, cx);
+        self.reselect();
         cx.notify();
     }
 
     /// Turns on a filter chip.
     pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filter = filter;
+        self.reselect();
         cx.notify();
     }
 
     /// The works the grid shows, in order.
     #[must_use]
     pub fn visible(&self) -> Vec<&Item> {
-        library::select(&self.items, &self.list(), self.filter)
+        self.shown.iter().map(|ix| &self.items[*ix]).collect()
     }
 
     /// What the work page's back button says when it returns here: the
@@ -194,11 +205,23 @@ impl LibraryView {
     pub fn back_label(&self, cx: &gpui::App) -> SharedString {
         let list = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
-            ListSel::Custom(name) => name.into(),
+            ListSel::Custom(name) => self.custom_label(&name, cx),
         };
         let mut args = FluentArgs::new();
         args.set("list", list.to_string());
         cx.t_args("back-to-library-list", &args)
+    }
+
+    /// The custom list `name` of this tab, as the sidebar shows it.
+    fn custom_label(&self, name: &str, cx: &gpui::App) -> SharedString {
+        let kind = convert::tab_kind(self.tab);
+        let s = self.services.read(cx);
+        let names = s
+            .remote()
+            .custom_lists
+            .get(&kind)
+            .map_or(&[][..], Vec::as_slice);
+        super::lists::list_label_in(names, name, cx)
     }
 
     fn list_row(
@@ -287,15 +310,17 @@ impl LibraryView {
             .get(&kind)
             .cloned()
             .unwrap_or_default();
+        let labels = super::lists::list_labels(&names, cx);
         let custom_rows: Vec<_> = names
             .iter()
+            .zip(labels)
             .enumerate()
-            .map(|(i, name)| {
+            .map(|(i, (name, label))| {
                 let sel = ListSel::Custom(name.clone());
                 let n = library::count(&self.items, &sel);
                 self.list_row(
                     format!("list-custom-{i}").into(),
-                    name.clone().into(),
+                    label,
                     n,
                     sel,
                     Some(swatch(i)),
@@ -370,13 +395,13 @@ impl Render for LibraryView {
         let (cols, card) = Self::grid_geometry(window, &theme);
         let cover_h = card * 1.5;
         let row_h = cover_h + px(92.0);
-        let visible: Vec<Item> = self.visible().into_iter().cloned().collect();
-        let count = visible.len();
+        let shown = Rc::clone(&self.shown);
+        let count = shown.len();
         let rows = count.div_ceil(cols);
 
         let list_name = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
-            ListSel::Custom(n) => n.into(),
+            ListSel::Custom(n) => self.custom_label(&n, cx),
         };
         let mut args = FluentArgs::new();
         args.set("count", count);
@@ -408,12 +433,12 @@ impl Render for LibraryView {
                 let theme = Theme::get(cx).clone();
                 range
                     .map(|row| {
-                        let cards: Vec<_> = visible
+                        let cards: Vec<_> = shown
                             .iter()
                             .enumerate()
                             .skip(row * cols)
                             .take(cols)
-                            .map(|(ix, item)| this.card(ix, item, card, cover_h, cx))
+                            .map(|(ix, at)| this.card(ix, &this.items[*at], card, cover_h, cx))
                             .collect();
                         div()
                             .h(row_h)
@@ -651,6 +676,85 @@ pub(crate) mod tests {
             assert_eq!(titles(v), ["Glass Orchard"]);
             assert_eq!(v.back_label(cx), "Library · Weekend reads");
         });
+    }
+
+    #[gpui::test]
+    fn custom_list_names_are_shown_without_hidden_characters(cx: &mut TestAppContext) {
+        init(cx);
+        // Made on the tracker's site, so never checked by Teno.
+        let raw = "\u{202e}Weekend\u{200b} reads\u{3164}";
+        let mut snap = remote();
+        snap.entries[2].custom_lists = vec![raw.into()];
+        snap.custom_lists = [(RKind::Manga, vec![raw.into()])].into();
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Manga, ListSel::Custom(raw.into()), cx);
+        });
+        view.read_with(cx, |v, cx| {
+            // The list is still found by its name as the tracker has it.
+            assert_eq!(v.visible().len(), 1);
+            assert_eq!(v.back_label(cx), "Library · Weekend reads");
+        });
+    }
+
+    #[gpui::test]
+    fn the_sidebar_tells_apart_lists_that_look_the_same(cx: &mut TestAppContext) {
+        init(cx);
+        let names: Vec<String> = ["Weekend reads", "Weekend\u{200b} reads", "\u{3164}"]
+            .map(str::to_owned)
+            .into();
+        let mut snap = remote();
+        snap.entries[2].custom_lists = vec![names[1].clone()];
+        snap.custom_lists = [(RKind::Manga, names.clone())].into();
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Manga, ListSel::Custom(names[1].clone()), cx);
+        });
+        view.read_with(cx, |v, cx| {
+            // The raw name still finds the list's works.
+            assert_eq!(v.visible().len(), 1);
+            assert_eq!(v.back_label(cx), "Library · Weekend reads (2)");
+        });
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Manga, ListSel::Custom(names[2].clone()), cx);
+        });
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.visible().len(), 0);
+            assert_eq!(v.back_label(cx), "Library · Untitled list");
+        });
+    }
+
+    #[gpui::test]
+    fn frames_draw_the_grid_without_selecting_again(cx: &mut TestAppContext) {
+        use crate::services::library::calls;
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        cx.run_until_parked();
+        let before = calls::get().select;
+        for _ in 0..3 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert_eq!(calls::get().select, before, "no selection per frame");
+        // A filter change selects again, once.
+        view.update(cx, |v, cx| v.set_filter(Filter::OnDisk, cx));
+        assert_eq!(calls::get().select, before + 1);
+        view.read_with(cx, |v, _| assert_eq!(v.visible().len(), 0));
     }
 
     #[gpui::test]

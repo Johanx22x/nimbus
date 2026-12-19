@@ -24,6 +24,7 @@ use super::{
 };
 use crate::{
     i18n::Translate,
+    scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Services,
         sync::{ListEdit, ListError},
@@ -89,6 +90,7 @@ pub struct ListDialog {
     field: Option<Entity<TextField>>,
     hint: Option<SharedString>,
     task: Option<Task<()>>,
+    scroll: SmoothScrollHandle,
 }
 
 impl EventEmitter<DialogEvent> for ListDialog {}
@@ -114,6 +116,63 @@ pub fn error_text(e: &ListError, cx: &gpui::App) -> SharedString {
         }
     };
     cx.t(id)
+}
+
+/// `s` with every character that shows nothing or reorders text written
+/// as `\u{…}`: invisible and bidirectional characters, joiners and
+/// selectors, and control characters other than the line break. The dry
+/// run shows exactly what would be sent, so none of it may hide.
+#[must_use]
+pub fn escape_hidden(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let hidden = tracker::text::is_invisible(c)
+            || tracker::text::is_modifier(c)
+            || (c.is_control() && c != '\n');
+        if hidden {
+            let _ = write!(out, "\\u{{{:04x}}}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// How custom list names are shown, in order: cleaned of hidden
+/// characters, a placeholder for a name that shows nothing, and " (2)",
+/// " (3)" and so on for a label already shown. Only for display: the
+/// names as read are what goes back to the tracker.
+pub fn list_labels(names: &[String], cx: &gpui::App) -> Vec<SharedString> {
+    // Every label given out so far, numbered ones included, so a number
+    // never repeats a label another list already has.
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    names
+        .iter()
+        .map(|name| {
+            let mut base = tracker::text::list_label(name);
+            if tracker::text::looks_blank(&base) {
+                base = cx.t("list-untitled").to_string();
+            }
+            let mut label = base.clone();
+            let mut n = 1;
+            while used.contains(&label) {
+                n += 1;
+                label = format!("{base} ({n})");
+            }
+            used.insert(label.clone());
+            label.into()
+        })
+        .collect()
+}
+
+/// The label of `name` among `names`, as [`list_labels`] shows it; for a
+/// name not among them, its label alone.
+pub fn list_label_in(names: &[String], name: &str, cx: &gpui::App) -> SharedString {
+    match names.iter().position(|n| n == name) {
+        Some(ix) => list_labels(names, cx).swap_remove(ix),
+        None => list_labels(&[name.to_owned()], cx).swap_remove(0),
+    }
 }
 
 impl ListDialog {
@@ -152,6 +211,7 @@ impl ListDialog {
             field,
             hint: None,
             task: None,
+            scroll: SmoothScrollHandle::new(),
         }
     }
 
@@ -306,10 +366,12 @@ impl ListDialog {
                 else {
                     return div().into_any_element();
                 };
+                let labels = list_labels(available, cx);
                 let free: Vec<_> = available
                     .iter()
-                    .filter(|n| !current.contains(n))
-                    .cloned()
+                    .zip(labels)
+                    .filter(|(n, _)| !current.contains(n))
+                    .map(|(n, l)| (n.clone(), l))
                     .collect();
                 if free.is_empty() {
                     return note(cx.t("list-pick-none")).into_any_element();
@@ -319,8 +381,7 @@ impl ListDialog {
                     .flex_col()
                     .gap(px(2.0))
                     .child(note(cx.t("list-pick-note")))
-                    .children(free.into_iter().enumerate().map(|(i, name)| {
-                        let label = name.clone();
+                    .children(free.into_iter().enumerate().map(|(i, (name, label))| {
                         div()
                             .id(("pick", i))
                             .min_h(px(40.0))
@@ -355,7 +416,9 @@ impl ListDialog {
                 .gap(theme.spacing.md)
                 .child(note(cx.t("list-review-note")))
                 .children(planned.iter().map(|m| {
-                    let vars = serde_json::to_string_pretty(&m.variables).unwrap_or_default();
+                    let vars = escape_hidden(
+                        &serde_json::to_string_pretty(&m.variables).unwrap_or_default(),
+                    );
                     div()
                         .flex()
                         .flex_col()
@@ -445,11 +508,12 @@ impl Render for ListDialog {
             ),
             _ => None,
         };
-        div()
+        let dialog = div()
             .id("list-dialog")
             .w(px(460.0))
             .max_h(px(620.0))
             .overflow_y_scroll()
+            .track_scroll(self.scroll.handle())
             .p(px(22.0))
             .flex()
             .flex_col()
@@ -474,7 +538,8 @@ impl Render for ListDialog {
                     .gap(theme.spacing.sm)
                     .child(cancel)
                     .children(actions),
-            )
+            );
+        smooth_scroll(&self.scroll, dialog)
     }
 }
 
@@ -557,5 +622,77 @@ mod tests {
             assert!(d.hint.is_some());
             assert!(matches!(d.step, Step::Edit));
         });
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_a_long_dialog_smoothly(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let request = OpenListDialog::AddTo {
+            kind: MediaKind::Manga,
+            media: RemoteId(10),
+            current: Vec::new(),
+            available: (1..=30).map(|n| format!("Shelf {n}")).collect(),
+        };
+        let (dialog, cx) =
+            cx.add_window_view(|window, cx| ListDialog::new(services.clone(), request, window, cx));
+        let scroll = dialog.read_with(cx, |d, _| d.scroll.clone());
+        crate::scroll::testing::assert_wheel_is_eased(
+            cx,
+            &scroll,
+            gpui::point(px(230.0), px(300.0)),
+        );
+    }
+
+    #[gpui::test]
+    fn blank_and_repeated_list_names_are_told_apart(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let names: Vec<String> = [
+            "Shelf",
+            "\u{202e}Shelf",
+            "\u{3164}",
+            "\u{2800}\u{200b}",
+            "Sh\u{200b}elf",
+            "Other",
+        ]
+        .map(str::to_owned)
+        .into();
+        let labels = cx.update(|cx| list_labels(&names, cx));
+        assert_eq!(
+            labels,
+            [
+                "Shelf",
+                "Shelf (2)",
+                "Untitled list",
+                "Untitled list (2)",
+                "Shelf (3)",
+                "Other"
+            ]
+        );
+        // A number never gives a label another list already has.
+        let taken: Vec<String> = ["Shelf", "Sh\u{200b}elf", "Shelf (2)", "Shelf"]
+            .map(str::to_owned)
+            .into();
+        let labels = cx.update(|cx| list_labels(&taken, cx));
+        assert_eq!(labels, ["Shelf", "Shelf (2)", "Shelf (2) (2)", "Shelf (3)"]);
+        let one = cx.update(|cx| list_label_in(&names, "\u{3164}", cx));
+        assert_eq!(one, "Untitled list");
+        let missing = cx.update(|cx| list_label_in(&names, "\u{202e}New", cx));
+        assert_eq!(missing, "New");
+        // A reserved default-ignorable code point shows nothing either.
+        let reserved = cx.update(|cx| list_labels(&["\u{e0200}".to_owned()], cx));
+        assert_eq!(reserved, ["Untitled list"]);
+        cx.update(|cx| cx.set_global(crate::i18n::I18n::new("es")));
+        let es = cx.update(|cx| list_labels(&names[2..3], cx));
+        assert_eq!(es, ["Lista sin título"]);
+    }
+
+    #[test]
+    fn the_dry_run_shows_hidden_characters() {
+        assert_eq!(
+            escape_hidden("{\n  \"name\": \"\u{202e}Shelf\u{200b}\u{fe0f}\u{7}\"\n}"),
+            "{\n  \"name\": \"\\u{202e}Shelf\\u{200b}\\u{fe0f}\\u{0007}\"\n}"
+        );
+        assert_eq!(escape_hidden("Weekend reads 語"), "Weekend reads 語");
     }
 }

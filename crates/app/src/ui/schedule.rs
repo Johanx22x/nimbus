@@ -26,6 +26,7 @@ use crate::{
     i18n::Translate,
     images::ImageCache,
     nav::{MediaKind, Route},
+    scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Changed, Services,
         catalog::ReadTag,
@@ -104,6 +105,7 @@ pub struct ScheduleView {
     /// from the instant it was read. The system clock without it.
     test_clock: Option<(SystemTime, Instant)>,
     tz: TimeZone,
+    scroll: SmoothScrollHandle,
 }
 
 impl EventEmitter<Navigate> for ScheduleView {}
@@ -163,6 +165,7 @@ impl ScheduleView {
             ticks: 0,
             test_clock,
             tz,
+            scroll: SmoothScrollHandle::new(),
         }
     }
 
@@ -885,14 +888,14 @@ impl ScheduleView {
             .into_any_element()
     }
 
-    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&self, state: State, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let message = |id: &'static str, key: &str, cx: &mut Context<Self>| {
             div()
                 .debug_selector(move || id.to_owned())
                 .child(muted(cx.t(key), cx))
         };
-        match self.state(cx) {
+        match state {
             State::Loading => {
                 message("schedule-loading", "schedule-loading", cx).into_any_element()
             }
@@ -969,10 +972,11 @@ impl Render for ScheduleView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let header = self.header(cx);
-        let body = self.body(cx);
+        let state = self.state(cx);
+        let body = self.body(state, cx);
         // A new window or scope fades in; a quiet refresh of the same one
         // does not, nor anything under reduced motion.
-        let animation = (self.state(cx) == State::Ready).then(|| fade(cx)).flatten();
+        let animation = (state == State::Ready).then(|| fade(cx)).flatten();
         self.drawn_fade = animation.as_ref().map(|_| self.fades);
         let body = match animation {
             Some(animation) => div()
@@ -985,10 +989,11 @@ impl Render for ScheduleView {
                 .into_any_element(),
             None => body,
         };
-        div()
+        let content = div()
             .id("schedule")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(self.scroll.handle())
             .flex()
             .flex_col()
             .gap(theme.spacing.lg)
@@ -996,7 +1001,10 @@ impl Render for ScheduleView {
             .pt(px(26.0))
             .pb(px(40.0))
             .child(header)
-            .child(body)
+            .child(body);
+        div()
+            .size_full()
+            .child(smooth_scroll(&self.scroll, content))
     }
 }
 
@@ -1189,6 +1197,23 @@ mod tests {
             self.cx.run_until_parked();
             self.cx.debug_bounds(selector).is_some()
         }
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_the_schedule_smoothly(cx: &mut TestAppContext) {
+        // Forty episodes today: a column taller than the window.
+        let many = (1..=40)
+            .map(|n| listing(1, n, noon() + Duration::from_secs(u64::from(n) * 60), None))
+            .collect();
+        let r = rig(cx, Ok(many));
+        r.cx.run_until_parked();
+        assert_eq!(r.view.read_with(r.cx, ScheduleView::state), State::Ready);
+        let scroll = r.view.read_with(r.cx, |v, _| v.scroll.clone());
+        crate::scroll::testing::assert_wheel_is_eased(
+            r.cx,
+            &scroll,
+            gpui::point(px(600.0), px(400.0)),
+        );
     }
 
     #[gpui::test]

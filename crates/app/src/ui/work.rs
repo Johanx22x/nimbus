@@ -7,7 +7,7 @@
 //! button names the screen it returns to; alt+left and the mouse's back
 //! button do the same through the root.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use domain::ids::WorkId;
 use fluent_bundle::FluentArgs;
@@ -40,6 +40,42 @@ use crate::{
 
 /// Most episode rows drawn for a work with nothing on disk.
 const MAX_EPISODE_ROWS: u32 = 500;
+
+/// The height of a chapter or episode row, and of a group's heading. Both
+/// are fixed so the rows can be drawn only near the viewport.
+const ROW_H: f32 = 44.0;
+
+/// The page's children before the groups, whose bounds the scroll handle
+/// records: banner, header and the section's title.
+const GROUPS_CHILD: usize = 3;
+
+/// The rows of each group that fall within `from..to`, in pixels down the
+/// column of groups. Each group is a heading and its rows, `ROW_H` each,
+/// with `gap` between groups.
+#[must_use]
+pub fn rows_in_view(lens: &[usize], gap: f32, from: f32, to: f32) -> Vec<std::ops::Range<usize>> {
+    let mut top = 0.0;
+    lens.iter()
+        .map(|&len| {
+            let rows_top = top + ROW_H;
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "row counts are small, and the values are clamped first"
+            )]
+            let range = {
+                let first = ((from - rows_top) / ROW_H).floor().clamp(0.0, len as f32) as usize;
+                let end = ((to - rows_top) / ROW_H).ceil().clamp(0.0, len as f32) as usize;
+                first..end.max(first)
+            };
+            #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+            let height = ROW_H * (len as f32 + 1.0);
+            top += height + gap;
+            range
+        })
+        .collect()
+}
 
 /// Where a chapter or episode stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +222,13 @@ pub fn episode_groups(total: u32, watched: u32, cx: &gpui::App) -> Vec<Group> {
     }]
 }
 
+/// The space `rows` rows take, drawn as nothing.
+fn spacer(rows: usize) -> gpui::Div {
+    #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+    let h = px(ROW_H * rows as f32);
+    div().h(h).flex_none()
+}
+
 /// The work page.
 pub struct WorkView {
     services: Entity<Services>,
@@ -193,6 +236,19 @@ pub struct WorkView {
     key: Option<WorkKey>,
     back_label: SharedString,
     chapters: Vec<ChapterRow>,
+    /// The work open, from the library: worked out when it changes, not
+    /// on every frame.
+    item: Option<Item>,
+    /// Its rows, grouped, and the language they were written in; `None`
+    /// when the work or its chapters changed since.
+    groups: Option<(&'static str, Rc<Vec<Group>>)>,
+    /// The rows of each group the last frame drew, and the spans down the
+    /// groups every frame drew them for, for tests.
+    drawn: Vec<std::ops::Range<usize>>,
+    drawn_spans: Vec<(f32, f32)>,
+    /// A new work was opened: the layout the scroll handle recorded is
+    /// the last work's, so the next frame must not trust it.
+    layout_stale: bool,
     scroll: SmoothScrollHandle,
     load: Option<Task<()>>,
 }
@@ -212,6 +268,7 @@ impl WorkView {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&services, |this, _, changed, cx| {
             if *changed == Changed::Library {
+                this.refresh_item(cx);
                 this.reload(cx);
             }
             cx.notify();
@@ -223,6 +280,11 @@ impl WorkView {
             key: None,
             back_label: SharedString::default(),
             chapters: Vec::new(),
+            item: None,
+            groups: None,
+            drawn: Vec::new(),
+            drawn_spans: Vec::new(),
+            layout_stale: false,
             scroll: SmoothScrollHandle::new(),
             load: None,
         }
@@ -234,8 +296,10 @@ impl WorkView {
             self.key = Some(key);
             self.chapters.clear();
             self.scroll.handle().set_offset(gpui::Point::default());
+            self.layout_stale = true;
         }
         self.back_label = back_label;
+        self.refresh_item(cx);
         self.reload(cx);
         cx.notify();
     }
@@ -265,7 +329,10 @@ impl WorkView {
             let rows = read.await;
             let _ = this.update(cx, |this, cx| {
                 match rows {
-                    Ok(rows) if this.key == Some(WorkKey::Local(id)) => this.chapters = rows,
+                    Ok(rows) if this.key == Some(WorkKey::Local(id)) => {
+                        this.chapters = rows;
+                        this.groups = None;
+                    }
                     Ok(_) => {}
                     Err(e) => tracing::warn!("cannot read the chapters: {e}"),
                 }
@@ -274,9 +341,60 @@ impl WorkView {
         }));
     }
 
-    fn item(&self, cx: &gpui::App) -> Option<Item> {
+    /// Looks the work up again in the library.
+    fn refresh_item(&mut self, cx: &gpui::App) {
         let s = self.services.read(cx);
-        library::find(s.local(), s.remote(), self.key?)
+        self.item = self
+            .key
+            .and_then(|key| library::find(s.local(), s.remote(), key));
+        self.groups = None;
+    }
+
+    /// The rows of `item`, grouped; built again only when the work, its
+    /// chapters or the language changed.
+    fn groups(&mut self, item: &Item, cx: &gpui::App) -> Rc<Vec<Group>> {
+        let language = cx.global::<crate::i18n::I18n>().language();
+        if let Some((built_in, groups)) = &self.groups
+            && *built_in == language
+        {
+            return Rc::clone(groups);
+        }
+        let groups = Rc::new(if item.local.is_some() {
+            chapter_groups(&self.chapters, item.progress, cx)
+        } else if item.tab == MediaKind::Anime {
+            item.total
+                .map_or_default(|t| episode_groups(t, item.progress, cx))
+        } else {
+            Vec::new()
+        });
+        self.groups = Some((language, Rc::clone(&groups)));
+        groups
+    }
+
+    /// Where the viewport falls within the column of groups, from the last
+    /// frame's layout, widened by a viewport each way so a frame of
+    /// scrolling never shows a gap. Before the first layout of a work, the
+    /// window from the top: the page opens at the top, and the groups
+    /// start below it, so that covers whatever shows.
+    fn groups_in_view(&self, window: &Window) -> (f32, f32) {
+        let handle = self.scroll.handle();
+        if self.layout_stale {
+            let height = window.viewport_size().height.as_f32();
+            return (-height, 2.0 * height);
+        }
+        let view = handle.bounds();
+        let height = if view.size.height > px(0.0) {
+            view.size.height
+        } else {
+            window.viewport_size().height
+        }
+        .as_f32();
+        let top = handle
+            .bounds_for_item(GROUPS_CHILD)
+            .map_or(0.0, |b| (b.top() - view.top()).as_f32());
+        let scrolled = -handle.offset().y.as_f32();
+        let from = scrolled - top;
+        (from - height, from + 2.0 * height)
     }
 
     fn meta(item: &Item, cx: &gpui::App) -> SharedString {
@@ -353,6 +471,7 @@ impl WorkView {
             )
             .children(item.custom_lists.iter().map(|name| {
                 let ix = available.iter().position(|n| n == name).unwrap_or(0);
+                let label = super::lists::list_label_in(&available, name, cx);
                 div()
                     .h(px(32.0))
                     .px(px(11.0))
@@ -363,7 +482,7 @@ impl WorkView {
                     .bg(c.surface_raised)
                     .text_size(theme.text.small)
                     .child(div().size(px(9.0)).rounded(px(3.0)).bg(swatch(ix)))
-                    .child(name.clone())
+                    .child(label)
             }))
             .when_some(add, |d, request| {
                 d.child(
@@ -387,10 +506,12 @@ impl WorkView {
             })
     }
 
-    /// One volume's rows. With `opener`, chapter rows open the reader.
+    /// One volume's rows; only those in `shown` are drawn, with space kept
+    /// for the rest. With `opener`, chapter rows open the reader.
     fn group_box(
         group: &Group,
         ix: usize,
+        shown: std::ops::Range<usize>,
         opener: Option<&(WeakEntity<Self>, WorkId)>,
         cx: &gpui::App,
     ) -> impl IntoElement {
@@ -413,10 +534,11 @@ impl WorkView {
             .overflow_hidden()
             .child(
                 div()
+                    .h(px(ROW_H))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .px(theme.spacing.lg)
-                    .py(px(10.0))
                     .child(
                         div()
                             .flex_1()
@@ -430,68 +552,88 @@ impl WorkView {
                             .child(cx.t_args("work-read-of", &args)),
                     ),
             )
-            .children(group.rows.iter().enumerate().map(|(j, row)| {
-                let (ring, fill, text) = match row.state {
-                    RowState::Done => (c.success, Some(c.success), c.text_muted),
-                    RowState::Current => (c.accent, None, c.text),
-                    RowState::Unread => (gpui::rgb(0x0055_5c63), None, c.text),
-                };
-                let right: Option<(SharedString, gpui::Rgba)> = match row.state {
-                    RowState::Current => row.page.map(|p| {
-                        let mut a = FluentArgs::new();
-                        a.set("page", p);
-                        (cx.t_args("work-page", &a), c.accent)
-                    }),
-                    _ => None,
-                };
-                let open = opener.cloned().zip(row.chapter);
+            .child(spacer(shown.start))
+            .children(
+                group.rows[shown.clone()]
+                    .iter()
+                    .zip(shown.clone())
+                    .map(|(row, j)| Self::row(row, ix * 100_000 + j, opener, cx)),
+            )
+            .child(spacer(group.rows.len() - shown.end))
+    }
+
+    /// One chapter or episode row. With `opener`, it opens the reader.
+    fn row(
+        row: &Row,
+        id: usize,
+        opener: Option<&(WeakEntity<Self>, WorkId)>,
+        cx: &gpui::App,
+    ) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let (ring, fill, text) = match row.state {
+            RowState::Done => (c.success, Some(c.success), c.text_muted),
+            RowState::Current => (c.accent, None, c.text),
+            RowState::Unread => (gpui::rgb(0x0055_5c63), None, c.text),
+        };
+        let right: Option<(SharedString, gpui::Rgba)> = match row.state {
+            RowState::Current => row.page.map(|p| {
+                let mut a = FluentArgs::new();
+                a.set("page", p);
+                (cx.t_args("work-page", &a), c.accent)
+            }),
+            _ => None,
+        };
+        let open = opener.cloned().zip(row.chapter);
+        div()
+            .id(("work-row", id))
+            .h(px(ROW_H))
+            .flex_none()
+            .overflow_hidden()
+            .px(theme.spacing.lg)
+            .flex()
+            .items_center()
+            .gap(theme.spacing.md)
+            .border_t_1()
+            .border_color(c.border)
+            .text_size(theme.text.body)
+            .text_color(text)
+            .when_some(open, |d, ((view, work), chapter)| {
+                let hover = c.surface_raised;
+                let id = format!("work-chapter-{}", chapter.raw());
+                d.debug_selector(move || id.clone())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |_, cx| {
+                            cx.emit(ReadChapter { work, chapter });
+                        });
+                    })
+            })
+            .child(
                 div()
-                    .id(("work-row", ix * 100_000 + j))
-                    .min_h(px(44.0))
-                    .px(theme.spacing.lg)
-                    .flex()
-                    .items_center()
-                    .gap(theme.spacing.md)
-                    .border_t_1()
-                    .border_color(c.border)
-                    .text_size(theme.text.body)
-                    .text_color(text)
-                    .when_some(open, |d, ((view, work), chapter)| {
-                        let hover = c.surface_raised;
-                        let id = format!("work-chapter-{}", chapter.raw());
-                        d.debug_selector(move || id.clone())
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |_, cx| {
-                                    cx.emit(ReadChapter { work, chapter });
-                                });
-                            })
-                    })
-                    .child(
-                        div()
-                            .size(px(18.0))
-                            .flex_none()
-                            .rounded_full()
-                            .border_2()
-                            .border_color(ring)
-                            .when_some(fill, gpui::Styled::bg)
-                            .when(row.state == RowState::Current, |d| {
-                                d.child(
-                                    div()
-                                        .size_full()
-                                        .rounded_full()
-                                        .border_4()
-                                        .border_color(c.accent)
-                                        .opacity(0.35),
-                                )
-                            }),
-                    )
-                    .child(div().flex_1().child(row.label.clone()))
-                    .when_some(right, |d, (t, color)| {
-                        d.child(div().text_size(theme.text.small).text_color(color).child(t))
-                    })
-            }))
+                    .size(px(18.0))
+                    .flex_none()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ring)
+                    .when_some(fill, gpui::Styled::bg)
+                    .when(row.state == RowState::Current, |d| {
+                        d.child(
+                            div()
+                                .size_full()
+                                .rounded_full()
+                                .border_4()
+                                .border_color(c.accent)
+                                .opacity(0.35),
+                        )
+                    }),
+            )
+            // One line, so every row has the same height.
+            .child(div().flex_1().min_w_0().truncate().child(row.label.clone()))
+            .when_some(right, |d, (t, color)| {
+                d.child(div().text_size(theme.text.small).text_color(color).child(t))
+            })
     }
 
     fn info(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {
@@ -586,62 +728,63 @@ impl WorkView {
             )
     }
 
+    /// The section's title, then its groups: two children of the page, so
+    /// the scroll handle records where the groups start
+    /// ([`GROUPS_CHILD`]).
     fn chapters_section(
         item: &Item,
         groups: &[Group],
+        shown: &[std::ops::Range<usize>],
         opener: Option<&(WeakEntity<Self>, WorkId)>,
         cx: &gpui::App,
-    ) -> impl IntoElement {
+    ) -> [gpui::AnyElement; 2] {
         let theme = Theme::get(cx);
         let side = theme.spacing.xl + px(16.0);
-        div()
+        let title = div()
             .px(side)
             .mt(px(34.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .text_size(theme.text.title)
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .child(cx.t(if item.tab == MediaKind::Anime {
-                        "work-episodes"
-                    } else {
-                        "work-chapters"
-                    })),
-            )
-            .child(if groups.is_empty() {
-                super::muted(
-                    cx.t(
-                        if item.local.is_none()
-                            && item.remote.map(|r| r.kind) == Some(RemoteKind::Manga)
-                        {
-                            "work-nothing-on-disk"
-                        } else {
-                            "work-no-episodes"
-                        },
-                    ),
-                    cx,
-                )
-                .into_any_element()
+            .text_size(theme.text.title)
+            .font_weight(FontWeight::EXTRA_BOLD)
+            .child(cx.t(if item.tab == MediaKind::Anime {
+                "work-episodes"
             } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(theme.spacing.lg)
-                    .children(
-                        groups
-                            .iter()
-                            .enumerate()
-                            .map(|(i, g)| Self::group_box(g, i, opener, cx)),
+                "work-chapters"
+            }))
+            .into_any_element();
+        let body =
+            div()
+                .debug_selector(|| "work-groups".into())
+                .px(side)
+                .mt(px(14.0))
+                .child(if groups.is_empty() {
+                    super::muted(
+                        cx.t(
+                            if item.local.is_none()
+                                && item.remote.map(|r| r.kind) == Some(RemoteKind::Manga)
+                            {
+                                "work-nothing-on-disk"
+                            } else {
+                                "work-no-episodes"
+                            },
+                        ),
+                        cx,
                     )
                     .into_any_element()
-            })
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme.spacing.lg)
+                        .children(
+                            groups.iter().zip(shown).enumerate().map(|(i, (g, rows))| {
+                                Self::group_box(g, i, rows.clone(), opener, cx)
+                            }),
+                        )
+                        .into_any_element()
+                });
+        [title, body.into_any_element()]
     }
-}
 
-impl WorkView {
-    /// The glass button that names where it returns.
     fn back_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         div()
@@ -664,10 +807,10 @@ impl WorkView {
 }
 
 impl Render for WorkView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let Some(item) = self.item(cx) else {
+        let Some(item) = self.item.clone() else {
             // Nothing to show, but the way back is always there.
             return div()
                 .p(theme.spacing.xl)
@@ -688,16 +831,22 @@ impl Render for WorkView {
             WorkKey::Local(work) if item.tab == MediaKind::Manga => Some((cx.weak_entity(), work)),
             _ => None,
         };
-        let groups = if item.local.is_some() {
-            chapter_groups(&self.chapters, item.progress, cx)
-        } else if item.tab == MediaKind::Anime {
-            item.total
-                .map_or_default(|t| episode_groups(t, item.progress, cx))
-        } else {
-            Vec::new()
-        };
+        let groups = self.groups(&item, cx);
+        let (from, to) = self.groups_in_view(window);
+        let lens: Vec<usize> = groups.iter().map(|g| g.rows.len()).collect();
+        let shown = rows_in_view(&lens, theme.spacing.lg.as_f32(), from, to);
+        self.drawn.clone_from(&shown);
+        if cfg!(test) {
+            self.drawn_spans.push((from, to));
+        }
+        if self.layout_stale {
+            // Draw again once this work's own layout is known.
+            self.layout_stale = false;
+            window.request_animation_frame();
+        }
         let content = div()
             .id("work-page")
+            .debug_selector(|| "work-page".into())
             .size_full()
             .overflow_y_scroll()
             .track_scroll(self.scroll.handle())
@@ -742,7 +891,13 @@ impl Render for WorkView {
                     )
                     .child(self.info(&item, cx)),
             )
-            .child(Self::chapters_section(&item, &groups, opener.as_ref(), cx));
+            .children(Self::chapters_section(
+                &item,
+                &groups,
+                &shown,
+                opener.as_ref(),
+                cx,
+            ));
         div()
             .size_full()
             .child(smooth_scroll(&self.scroll, content))
@@ -856,5 +1011,207 @@ mod tests {
         cx.run_until_parked();
         assert!(recorder.asked(&url("list-cover/4.png")));
         assert!(recorder.asked(&url("list-banner/4.png")));
+    }
+
+    #[test]
+    fn only_the_rows_in_view_are_drawn() {
+        // Two groups of 100 rows, 16 px apart: the second group's heading
+        // starts at 101 rows plus the gap.
+        let lens = [100, 100];
+        assert_eq!(rows_in_view(&lens, 16.0, 0.0, 440.0), [0..9, 0..0]);
+        assert_eq!(rows_in_view(&lens, 16.0, 440.0, 880.0), [9..19, 0..0]);
+        let second = 101.0 * ROW_H + 16.0 + ROW_H;
+        assert_eq!(
+            rows_in_view(&lens, 16.0, second - 10.0, second + 100.0),
+            [100..100, 0..3]
+        );
+        // Far above or below the column: nothing.
+        assert_eq!(rows_in_view(&lens, 16.0, -900.0, -100.0), [0..0, 0..0]);
+        assert_eq!(
+            rows_in_view(&lens, 16.0, 1.0e6, 2.0e6),
+            [100..100, 100..100]
+        );
+    }
+
+    /// A window over a listed anime with `episodes` episodes, open.
+    fn long_page(
+        cx: &mut TestAppContext,
+        episodes: u32,
+    ) -> (
+        Entity<WorkView>,
+        Entity<Services>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use std::sync::Arc;
+
+        use gpui::AppContext as _;
+        use tracker::{ListStatus, MediaKind as RKind, fake, sync::WorkKey as RemoteKey};
+
+        use crate::services::{model::RemoteSnapshot, worker::Event};
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        // Two works of that length: 4 is opened, 5 is there to open next.
+        let entries = [(4, "Kite Season"), (5, "Quiet Station")]
+            .map(|(id, title)| {
+                let mut entry = fake::entry(RKind::Anime, id, title, ListStatus::Current, 1);
+                entry.media.episodes = Some(episodes);
+                entry
+            })
+            .into();
+        let remote = RemoteSnapshot {
+            entries,
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let s = services.clone();
+        let (view, cx) = cx.add_window_view(|_, cx| WorkView::new(s, images, cx));
+        let key = WorkKey::Remote(RemoteKey {
+            kind: RKind::Anime,
+            id: tracker::RemoteId(4),
+        });
+        view.update(cx, |v, cx| v.open(key, "Home".into(), cx));
+        draw(cx);
+        (view, services, cx)
+    }
+
+    fn draw(cx: &mut gpui::VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn a_long_episode_list_draws_only_what_is_near_the_viewport(cx: &mut TestAppContext) {
+        let (view, _, cx) = long_page(cx, 500);
+        let drawn = view.read_with(cx, |v, _| v.drawn.clone());
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(drawn[0].start, 0);
+        assert!(
+            !drawn[0].is_empty() && drawn[0].len() < 100,
+            "drew {:?} of 500",
+            drawn[0]
+        );
+        // The page is as tall as with every row drawn.
+        let scroll = view.read_with(cx, |v, _| v.scroll.clone());
+        let max = scroll.handle().max_offset().y;
+        let tall = max + scroll.handle().bounds().size.height;
+        assert!(tall > px(501.0 * ROW_H), "{tall:?}");
+        // At the bottom, the last rows are drawn.
+        scroll.handle().set_offset(gpui::point(px(0.0), -max));
+        view.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        let drawn = view.read_with(cx, |v, _| v.drawn.clone());
+        assert_eq!(drawn[0].end, 500, "{drawn:?}");
+        assert!(drawn[0].start > 400, "{drawn:?}");
+    }
+
+    /// The span down the groups that the frame just drawn should cover:
+    /// what the page shows of them, and a viewport more each way, from
+    /// where the frame put the page and the groups.
+    fn expected_span(cx: &mut gpui::VisualTestContext) -> (f32, f32) {
+        let page = cx.debug_bounds("work-page").expect("the page is drawn");
+        let groups = cx
+            .debug_bounds("work-groups")
+            .expect("the groups are drawn");
+        let from = (page.top() - groups.top()).as_f32();
+        let h = page.size.height.as_f32();
+        (from - h, from + 2.0 * h)
+    }
+
+    fn assert_span(view: &Entity<WorkView>, cx: &mut gpui::VisualTestContext) {
+        let span = view.read_with(cx, |v, _| *v.drawn_spans.last().expect("drawn"));
+        let want = expected_span(cx);
+        assert!(
+            (span.0 - want.0).abs() < 1.0 && (span.1 - want.1).abs() < 1.0,
+            "drew for {span:?}, should be {want:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_rows_drawn_cover_the_viewport_and_one_more_each_way(cx: &mut TestAppContext) {
+        let (view, _, cx) = long_page(cx, 500);
+        let scroll = view.read_with(cx, |v, _| v.scroll.clone());
+        for y in [0.0, -3000.0, -9000.0] {
+            scroll.handle().set_offset(gpui::point(px(0.0), px(y)));
+            view.update(cx, |_, cx| cx.notify());
+            draw(cx);
+            assert_span(&view, cx);
+        }
+    }
+
+    #[gpui::test]
+    fn a_new_work_does_not_use_the_last_ones_layout(cx: &mut TestAppContext) {
+        let (view, _, cx) = long_page(cx, 500);
+        let scroll = view.read_with(cx, |v, _| v.scroll.clone());
+        scroll
+            .handle()
+            .set_offset(gpui::point(px(0.0), px(-3000.0)));
+        view.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        let other = WorkKey::Remote(tracker::sync::WorkKey {
+            kind: tracker::MediaKind::Anime,
+            id: tracker::RemoteId(5),
+        });
+        let before = view.read_with(cx, |v, _| v.drawn_spans.len());
+        view.update(cx, |v, cx| v.open(other, "Home".into(), cx));
+        draw(cx);
+        // Its first frame draws from the top, a window and more...
+        let window = cx.update(|window, _| window.viewport_size().height.as_f32());
+        let spans = view.read_with(cx, |v, _| v.drawn_spans[before..].to_vec());
+        assert_eq!(spans[0], (-window, 2.0 * window));
+        // ...and asks for another, which uses its own layout.
+        assert!(spans.len() > 1, "{spans:?}");
+        assert_span(&view, cx);
+    }
+
+    #[gpui::test]
+    fn the_rows_follow_a_change_of_language(cx: &mut TestAppContext) {
+        let (view, _, cx) = long_page(cx, 3);
+        let title = |view: &Entity<WorkView>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |v, _| {
+                let groups = &v.groups.as_ref().expect("grouped").1;
+                (
+                    groups[0].title.to_string(),
+                    groups[0].rows[0].label.to_string(),
+                )
+            })
+        };
+        assert_eq!(title(&view, cx), ("Episodes".into(), "Episode 1".into()));
+        cx.update(|_, cx| cx.set_global(crate::i18n::I18n::new("es")));
+        view.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        assert_eq!(title(&view, cx), ("Episodios".into(), "Episodio 1".into()));
+    }
+
+    #[gpui::test]
+    fn frames_do_not_look_the_work_up_again(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use tracker::{ListStatus, MediaKind as RKind, fake};
+
+        use crate::services::{library::calls, model::RemoteSnapshot, worker::Event};
+        let (view, services, cx) = long_page(cx, 12);
+        let before = calls::get().find;
+        for _ in 0..3 {
+            view.update(cx, |_, cx| cx.notify());
+            draw(cx);
+        }
+        assert_eq!(calls::get().find, before, "no lookup per frame");
+        // A library change is picked up.
+        let entry = fake::entry(RKind::Anime, 4, "Kite Season", ListStatus::Current, 7);
+        let remote = RemoteSnapshot {
+            entries: vec![entry],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        draw(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.item.as_ref().map(|i| i.progress), Some(7));
+            let groups = &v.groups.as_ref().expect("grouped").1;
+            assert_eq!(groups[0].rows[6].state, RowState::Done);
+            assert_eq!(groups[0].rows[7].state, RowState::Current);
+        });
     }
 }

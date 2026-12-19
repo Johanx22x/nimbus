@@ -652,4 +652,46 @@ mod tests {
             .collect();
         assert_eq!(added, ["New", "Middle"]);
     }
+
+    #[test]
+    fn a_show_that_is_caught_up_is_not_behind() {
+        let items = vec![anime(1, "Kite Season", ListStatus::Current, 3)];
+        let airings = vec![Airing {
+            work: key(1),
+            episode: 3,
+            at: noon() - HOUR,
+        }];
+        let slides = spotlight(&items, &airings, noon(), &TimeZone::UTC);
+        assert_eq!(slides[0].chip, Chip::UpNext(4), "no \"0 behind\" chip");
+    }
+
+    #[test]
+    fn a_rewatch_is_in_progress_and_can_be_behind() {
+        let items = vec![
+            anime(1, "Second Lap", ListStatus::Repeating, 2),
+            anime(2, "Catching Up", ListStatus::Repeating, 1),
+        ];
+        let airings = vec![Airing {
+            work: key(2),
+            episode: 4,
+            at: noon() - HOUR,
+        }];
+        let slides = spotlight(&items, &airings, noon(), &TimeZone::UTC);
+        assert_eq!(titles(&slides), ["Catching Up", "Second Lap"]);
+        assert_eq!(slides[0].chip, Chip::Behind(3));
+        // In progress with no news: still a slide.
+        assert_eq!(slides[1].chip, Chip::UpNext(3));
+    }
+
+    #[test]
+    fn a_tracker_only_work_is_never_recently_added() {
+        let mut remote = anime(4, "Tracker only", ListStatus::Current, 1);
+        remote.added = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(99));
+        let items = vec![manga(1, "On disk", 1, 0, 10), remote];
+        let added: Vec<_> = recently_added(&items, 5)
+            .into_iter()
+            .map(|i| i.title)
+            .collect();
+        assert_eq!(added, ["On disk"]);
+    }
 }

@@ -197,3 +197,14 @@ fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("settings-refused").is_some());
 }
+
+#[gpui::test]
+fn the_wheel_scrolls_settings_smoothly(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    // About lists every third-party library: longer than the window.
+    view.update(cx, |v, cx| v.show(Section::About, cx));
+    let scroll = view.read_with(cx, |v, _| v.scroll.clone());
+    crate::scroll::testing::assert_wheel_is_eased(cx, &scroll, gpui::point(px(600.0), px(300.0)));
+}

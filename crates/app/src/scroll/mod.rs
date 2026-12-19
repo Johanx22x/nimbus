@@ -325,3 +325,55 @@ fn push(
 #[cfg(test)]
 #[allow(clippy::float_cmp)]
 mod tests;
+
+/// A check for views that their scroll container is wrapped in
+/// [`smooth_scroll`].
+#[cfg(test)]
+pub(crate) mod testing {
+    use gpui::{Pixels, Point, ScrollDelta, ScrollEvent, VisualTestContext, point};
+
+    use super::{ScrollClock, ScrollMotion, SmoothScrollHandle};
+
+    /// Sends one wheel notch down at `at`, with the scroll clock stopped,
+    /// and checks that it is eased: the target moves a notch, the offset
+    /// shown does not move yet. A plain scroll container moves the whole
+    /// notch at once, so this fails without the wrapper.
+    pub(crate) fn assert_wheel_is_eased(
+        cx: &mut VisualTestContext,
+        scroll: &SmoothScrollHandle,
+        at: Point<Pixels>,
+    ) {
+        let stopped = std::time::Instant::now();
+        cx.update(|_, cx| {
+            cx.set_global(ScrollMotion::default());
+            cx.set_global(ScrollClock::new(move || stopped));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let before = scroll.handle().offset().y;
+        assert!(
+            scroll.handle().max_offset().y > Pixels::ZERO,
+            "the view must have something to scroll"
+        );
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Lines(point(0.0, -1.0)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            scroll.target().y < before,
+            "the notch did not reach the view's smooth scroll"
+        );
+        assert_eq!(
+            scroll.handle().offset().y,
+            before,
+            "the notch was applied at once, not eased"
+        );
+    }
+}
