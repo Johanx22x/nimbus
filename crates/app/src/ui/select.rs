@@ -46,6 +46,12 @@ pub struct Select {
     scroll: ScrollHandle,
     /// Drawn inline, as the prototype's Sort control: no box, 13 px.
     compact: bool,
+    /// A coloured dot before each option, by index, and before the
+    /// chosen one in the trigger: for options told apart by colour too,
+    /// as list statuses.
+    dots: Vec<gpui::Rgba>,
+    /// The trigger's height, when not the control height.
+    height: Option<Pixels>,
 }
 
 impl EventEmitter<SelectEvent> for Select {}
@@ -79,7 +85,30 @@ impl Select {
             focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             compact: false,
+            dots: Vec::new(),
+            height: None,
         }
+    }
+
+    /// Puts a dot of `dots[i]` before option `i`, in the menu and in the
+    /// trigger when it is chosen. The label stays: colour is never alone.
+    #[must_use]
+    pub fn with_dots(mut self, dots: Vec<gpui::Rgba>) -> Self {
+        self.dots = dots;
+        self
+    }
+
+    /// Draws the trigger `height` tall instead of the control height.
+    #[must_use]
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    /// Replaces the dots, as [`Select::with_dots`].
+    pub fn set_dots(&mut self, dots: Vec<gpui::Rgba>, cx: &mut Context<Self>) {
+        self.dots = dots;
+        cx.notify();
     }
 
     /// Draws the trigger inline: the value and its chevron in 13 px
@@ -235,6 +264,7 @@ impl Select {
                     this.pick(ix, cx);
                     window.focus(&this.focus, cx);
                 }))
+                .when_some(self.dots.get(ix).copied(), |d, dot| d.child(dot_of(dot)))
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                 .when(on, |d| {
                     d.child(div().flex_none().text_color(c.accent).child("✓"))
@@ -269,10 +299,18 @@ impl Select {
     }
 }
 
+/// The 9 px dot of an option.
+fn dot_of(color: gpui::Rgba) -> gpui::Div {
+    div().flex_none().size(px(9.0)).rounded_full().bg(color)
+}
+
 impl Render for Select {
+    #[allow(clippy::too_many_lines)] // The trigger in two looks, and its menu.
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
+        let dot = self.selected.and_then(|ix| self.dots.get(ix).copied());
+        let height = self.height.unwrap_or(theme.layout.control);
         let (label, chosen) = match self.selected.and_then(|ix| self.options.get(ix)) {
             Some(label) => (label.clone(), true),
             None => (self.placeholder.clone(), false),
@@ -309,7 +347,7 @@ impl Render for Select {
                     .line_height(relative(theme.line.control))
                     .text_color(if chosen { c.text } else { c.text_muted })
                     .when(!compact, |d| {
-                        d.h(theme.layout.control)
+                        d.h(height)
                             .px(theme.spacing.md)
                             .gap(theme.spacing.sm)
                             .rounded(theme.radii.lg)
@@ -331,6 +369,7 @@ impl Render for Select {
                     })
                     .focus_visible(move |s| s.shadow(ring))
                     .cursor_pointer()
+                    .when_some(dot, |d, dot| d.child(dot_of(dot)))
                     .child(
                         div()
                             .when(!compact, Styled::flex_1)
