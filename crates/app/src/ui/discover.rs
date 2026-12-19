@@ -57,6 +57,7 @@ use super::{
     multi_select::{self, MultiSelect, MultiSelectEvent},
     muted,
     select::{Select, SelectEvent},
+    year_picker::{YearEvent, YearLabels, YearPicker},
 };
 use crate::{
     i18n::Translate,
@@ -69,7 +70,7 @@ use crate::{
         convert, covers,
         discover::{
             self, Discover, Failure, Feed, FeedKey, FeedState, Filters, MAX_ITEMS,
-            MAX_SEARCH_CHARS, Request, STATUSES, StudioPick, StudioRequest, StudioWorks,
+            MAX_SEARCH_CHARS, Request, STATUSES, StudioPick, StudioRequest, StudioWorks, YearPick,
             seasons_at,
         },
         library::Item,
@@ -232,7 +233,7 @@ fn formats(tab: MediaKind) -> &'static [MediaFormat] {
 struct Controls {
     search: Entity<TextField>,
     names: Entity<MultiSelect>,
-    year: Entity<Select>,
+    year: Entity<YearPicker>,
     season: Entity<Select>,
     format: Entity<MultiSelect>,
     status: Entity<MultiSelect>,
@@ -572,7 +573,29 @@ impl DiscoverView {
             let any = any.clone();
             cx.new(|cx| Select::new(id, vec![any.clone()], Some(0), any, cx))
         };
-        let year = select("discover-year", cx);
+        let year_labels = YearLabels {
+            any: any.clone(),
+            this_year: cx.t("discover-year-this"),
+            upcoming: cx.t("discover-year-upcoming"),
+            upcoming_note: cx.t("discover-year-upcoming-note"),
+            now: cx.t("discover-year-now"),
+        };
+        let year = cx.new(|cx| {
+            YearPicker::new(
+                "discover-year",
+                year_labels,
+                |decade, cx| {
+                    let mut args = FluentArgs::new();
+                    args.set("decade", decade.to_string());
+                    cx.t_args("discover-year-decade", &args)
+                },
+                cx,
+            )
+        });
+        cx.subscribe(&year, |this, _, YearEvent::Picked(pick), cx| {
+            this.pick_year(*pick, cx);
+        })
+        .detach();
         let season = select("discover-season", cx);
         let sort = cx.new(|cx| {
             Select::new(
@@ -612,10 +635,9 @@ impl DiscoverView {
         let search = cx.new(|cx| TextField::new(hint, MAX_SEARCH_CHARS, cx).search());
         for (select, pick) in [
             (
-                &year,
-                Self::pick_year as fn(&mut Self, usize, &mut Context<Self>),
+                &season,
+                Self::pick_season as fn(&mut Self, usize, &mut Context<Self>),
             ),
-            (&season, Self::pick_season),
             (&sort, Self::pick_sort),
         ] {
             cx.subscribe(select, move |this, _, SelectEvent::Picked(ix), cx| {
@@ -1051,19 +1073,10 @@ impl DiscoverView {
         self.set_search(&text, cx);
     }
 
-    /// Picks the year; "Any" also drops the season, which the tracker
-    /// only takes with a year.
-    fn pick_year(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let year = ix.checked_sub(1).and_then(|i| self.years.get(i).copied());
-        self.update_filters(
-            |f| {
-                f.year = year;
-                if year.is_none() {
-                    f.season = None;
-                }
-            },
-            cx,
-        );
+    /// Picks from the Year control: see [`discover::apply_year_pick`].
+    fn pick_year(&mut self, pick: YearPick, cx: &mut Context<Self>) {
+        let (tab, seasons) = (self.tab, self.lists.seasons());
+        self.update_filters(|f| discover::apply_year_pick(tab, f, seasons, pick), cx);
     }
 
     /// Picks the season; with no year picked, the year it is sent with
@@ -1117,10 +1130,8 @@ impl DiscoverView {
             labels.insert(0, any.clone());
             labels
         };
-        let year_labels = with_any(self.years.iter().map(|y| y.to_string().into()).collect());
-        let year_ix = sent
-            .and_then(|y| self.years.iter().position(|o| *o == y))
-            .map_or(0, |i| i + 1);
+        let current = self.lists.seasons().map_or(2026, |s| s.current.year);
+        let year_pick = discover::year_pick(tab, &f, self.lists.seasons());
         let season_labels = with_any(SEASON_NAMES.iter().map(|s| cx.t(season_name(*s))).collect());
         let season_ix = f
             .season
@@ -1132,15 +1143,15 @@ impl DiscoverView {
             .iter()
             .position(|s| std::mem::discriminant(s) == std::mem::discriminant(&f.sort));
         let c = &self.controls;
-        for (select, labels, ix) in [
-            (&c.year, year_labels, year_ix),
-            (&c.season, season_labels, season_ix),
-        ] {
-            select.update(cx, |s, cx| {
-                s.set_options(labels, cx);
-                s.set_selected(Some(ix), cx);
-            });
-        }
+        let years = self.years.clone();
+        c.year.update(cx, |p, cx| {
+            p.set_years(years, current, cx);
+            p.set_chosen(year_pick, cx);
+        });
+        c.season.update(cx, |s, cx| {
+            s.set_options(season_labels, cx);
+            s.set_selected(Some(season_ix), cx);
+        });
         c.sort.update(cx, |s, cx| {
             s.set_options(sort_labels, cx);
             s.set_selected(sort_ix, cx);
@@ -1568,7 +1579,7 @@ impl DiscoverView {
         let c = &self.controls;
         let names = c.names.read(cx).label().map(|l| l.to_string());
         [
-            pick(&c.year),
+            c.year.read(cx).label().to_string(),
             pick(&c.season),
             names.unwrap_or_default(),
             self.caption(cx).to_string(),
@@ -2668,7 +2679,7 @@ mod tests {
                 v.caption(cx),
                 "Most popular · Spring 2026 · Not yet released"
             );
-            assert_eq!(drawn(&v.controls.year, cx), "2026");
+            assert_eq!(drawn_year(&v.controls.year, cx), "2026");
         });
 
         // Each tab keeps its own filters.
@@ -2757,7 +2768,7 @@ mod tests {
         };
         // Year: the newest offered is the next year, then this one.
         click(cx, "discover-year");
-        click(cx, "discover-year-option-2");
+        click(cx, "discover-year-year-2026");
         click(cx, "discover-format");
         click(cx, "discover-format-option-0-2");
         click(cx, "discover-status");
@@ -2795,12 +2806,72 @@ mod tests {
         assert_eq!(ids(&view, cx), [1, 2]);
     }
 
+    /// What the Year control draws: the year, "Any" or "Upcoming".
+    fn drawn_year(year: &Entity<YearPicker>, cx: &App) -> String {
+        year.read(cx).label().to_string()
+    }
+
     /// What a select draws: its chosen option, or "Any".
     fn drawn(select: &Entity<Select>, cx: &App) -> String {
         let s = select.read(cx);
         s.selected()
             .and_then(|ix| s.options().get(ix))
             .map_or_else(String::new, ToString::to_string)
+    }
+
+    #[gpui::test]
+    fn the_year_quick_picks_set_the_filters_they_say(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=2);
+        let (view, cx) = windowed(&f, cx);
+        cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let b = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector}"));
+            cx.simulate_click(b.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        // Upcoming: not yet released, in any year, and said so.
+        click(cx, "discover-year");
+        let menu = cx.debug_bounds("discover-year-menu").expect("the menu");
+        assert!(menu.bottom() <= px(600.0), "inside the window: {menu:?}");
+        click(cx, "discover-year-upcoming");
+        settle_in(cx);
+        let sent = f.fake.browses().pop().unwrap().filters;
+        assert_eq!(
+            (sent.year, sent.season, sent.statuses),
+            (None, None, vec![tracker::ReleaseStatus::NotYetReleased])
+        );
+        view.read_with(cx, |v, cx| {
+            assert_eq!(drawn_year(&v.controls.year, cx), "Upcoming");
+            assert_eq!(v.caption(cx), "Trending now · Not yet released");
+            let chips: Vec<String> = v.chips(cx).iter().map(|c| c.label.to_string()).collect();
+            assert_eq!(chips, ["Status: Not yet released"]);
+        });
+        // This year: the current one, and Upcoming's status goes.
+        click(cx, "discover-year");
+        click(cx, "discover-year-this-year");
+        settle_in(cx);
+        let sent = f.fake.browses().pop().unwrap().filters;
+        assert_eq!((sent.year, sent.statuses.is_empty()), (Some(2026), true));
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.caption(cx), "Trending now · 2026");
+        });
+        // The menu opens on it, in view, in the narrow window.
+        click(cx, "discover-year");
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let list = cx.debug_bounds("discover-year-list").expect("the list");
+        let row = cx.debug_bounds("discover-year-year-2026").expect("the row");
+        assert!(row.top() >= list.top() && row.bottom() <= list.bottom() + px(0.5));
+        // Any clears it.
+        click(cx, "discover-year-any");
+        view.read_with(cx, |v, _| assert_eq!(v.filters(), Filters::default()));
     }
 
     #[gpui::test]
@@ -2818,24 +2889,26 @@ mod tests {
             cx.simulate_click(b.center(), gpui::Modifiers::none());
             cx.run_until_parked();
         };
-        let pick = |cx: &mut VisualTestContext, select: &'static str, ix: usize| {
+        let pick = |cx: &mut VisualTestContext, select: &'static str, option: &str| {
             click(cx, select);
             // Selectors are static; a test may leak a few.
-            click(cx, format!("{select}-option-{ix}").leak());
+            click(cx, format!("{select}-{option}").leak());
             settle_in(cx);
         };
         // The Year control, the caption and the query agree.
         let check = |cx: &mut VisualTestContext, year: &str, caption: &str| {
             let sent = f.fake.browses().pop().unwrap().filters;
             view.read_with(cx, |v, cx| {
-                assert_eq!(drawn(&v.controls.year, cx), year, "{caption}");
+                assert_eq!(drawn_year(&v.controls.year, cx), year, "{caption}");
                 assert_eq!(v.caption(cx), caption);
                 let shown = year.parse::<u16>().ok();
                 assert_eq!(sent.year, shown, "{caption}");
                 assert_eq!(v.filters().year, shown, "{caption}: filled in");
             });
         };
-        view.read_with(cx, |v, cx| assert_eq!(drawn(&v.controls.year, cx), "Any"));
+        view.read_with(cx, |v, cx| {
+            assert_eq!(drawn_year(&v.controls.year, cx), "Any");
+        });
         // 2026-12-18, Year "Any": each season is its last start.
         for (ix, year, caption) in [
             (4, "2026", "Trending now · Fall 2026"),
@@ -2844,39 +2917,39 @@ mod tests {
             (1, "2026", "Trending now · Winter 2026"),
         ] {
             // From no year each time: "Any" also drops the season.
-            pick(cx, "discover-year", 0);
+            pick(cx, "discover-year", "any");
             view.read_with(cx, |v, _| assert_eq!(v.filters().season, None));
-            pick(cx, "discover-season", ix);
+            pick(cx, "discover-season", &format!("option-{ix}"));
             check(cx, year, caption);
         }
         // Changing the year keeps the season: options run 2027, 2026,
         // 2025...
-        pick(cx, "discover-year", 3);
+        pick(cx, "discover-year", "year-2025");
         check(cx, "2025", "Trending now · Winter 2025");
         // Another season keeps the year picked.
-        pick(cx, "discover-season", 4);
+        pick(cx, "discover-season", "option-4");
         check(cx, "2025", "Trending now · Fall 2025");
         // No season keeps the year alone.
-        pick(cx, "discover-season", 0);
+        pick(cx, "discover-season", "option-0");
         check(cx, "2025", "Trending now · 2025");
         // A season, then "Any" year: both go.
-        pick(cx, "discover-season", 4);
-        pick(cx, "discover-year", 0);
+        pick(cx, "discover-season", "option-4");
+        pick(cx, "discover-year", "any");
         view.read_with(cx, |v, cx| {
             assert_eq!((v.filters().year, v.filters().season), (None, None));
             assert_eq!(drawn(&v.controls.season, cx), "Any");
             assert_eq!(v.caption(cx), "Trending now · from the tracker");
         });
         // Manga keeps its own filters and has no season.
-        pick(cx, "discover-season", 4);
+        pick(cx, "discover-season", "option-4");
         view.update(cx, |v, cx| v.set_tab(MediaKind::Manga, cx));
         settle_in(cx);
         view.read_with(cx, |v, cx| {
             assert_eq!(v.filters(), Filters::default());
-            assert_eq!(drawn(&v.controls.year, cx), "Any");
+            assert_eq!(drawn_year(&v.controls.year, cx), "Any");
         });
         assert!(cx.debug_bounds("discover-season").is_none());
-        pick(cx, "discover-year", 2);
+        pick(cx, "discover-year", "year-2026");
         view.read_with(cx, |v, cx| {
             assert_eq!(v.filters().year, Some(2026));
             assert_eq!(v.caption(cx), "Trending now · 2026");
@@ -2887,7 +2960,7 @@ mod tests {
         settle_in(cx);
         assert_eq!(f.fake.count("browse"), reads, "nothing read again");
         view.read_with(cx, |v, cx| {
-            assert_eq!(drawn(&v.controls.year, cx), "2026");
+            assert_eq!(drawn_year(&v.controls.year, cx), "2026");
             assert_eq!(v.caption(cx), "Trending now · Fall 2026");
             assert_eq!(
                 (v.filters().season, v.filters().year),
@@ -3586,7 +3659,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(year(&f), Some(2027), "this spring, once it began");
         view.read_with(cx, |v, cx| {
-            assert_eq!(drawn(&v.controls.year, cx), "2027");
+            assert_eq!(drawn_year(&v.controls.year, cx), "2027");
             assert_eq!(v.caption(cx), "Trending now · Spring 2027");
         });
     }

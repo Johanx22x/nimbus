@@ -37,6 +37,7 @@ pub mod tracked;
 pub mod work;
 pub mod work_details;
 pub mod work_header;
+pub mod year_picker;
 
 use gpui::{
     App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement,
