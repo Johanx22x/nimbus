@@ -439,12 +439,12 @@ pub trait Tracker: Send + Sync {
     /// Makes a work one of the user's favourites, or not, and returns the
     /// state after. Idempotent: the state is read first and changed only
     /// when it differs, and read again after, so asking twice changes it
-    /// once.
+    /// once. A change made elsewhere at the same moment can leave the
+    /// state read after other than `on`: the caller tries again later.
     ///
     /// # Errors
     ///
-    /// - [`Error::Conflict`] when the tracker blocks it, or the state
-    ///   read after is not the one asked for.
+    /// - [`Error::Conflict`] when the tracker blocks it.
     /// - [`Error::Unsupported`] without [`Capabilities::favourites`].
     fn set_favourite(
         &self,

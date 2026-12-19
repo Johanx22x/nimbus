@@ -66,8 +66,14 @@ pub struct EntryEdits {
 /// What one request asks the worker for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryRequest {
-    /// Queue these changes, side effects included, in order.
-    Edit(Vec<EntryChange>),
+    /// Queue the user's change and its side effects, which are sent only
+    /// with it ([`domain::entry::with_side_effects`]).
+    Edit {
+        /// What the user changed.
+        change: EntryChange,
+        /// What it comes with.
+        effects: Vec<EntryChange>,
+    },
     /// Queue the removal, not to be sent before `not_before`.
     Delete {
         /// The end of the undo window.
@@ -176,6 +182,25 @@ pub enum Refused {
     ListGone,
     /// The undo came too late: the removal was already sent.
     TooLate,
+    /// The work is hidden from the account (adult content).
+    Hidden,
+    /// Its removal is queued: nothing else is.
+    Deleting,
+    /// The work is not in the lists.
+    NotListed,
+}
+
+impl From<EditBlocked> for Refused {
+    fn from(b: EditBlocked) -> Self {
+        match b {
+            EditBlocked::Hidden => Self::Hidden,
+            EditBlocked::Deleting => Self::Deleting,
+            EditBlocked::NotListed => Self::NotListed,
+            EditBlocked::Unavailable | EditBlocked::SignedOut | EditBlocked::Unconfirmed => {
+                Self::SignedOut
+            }
+        }
+    }
 }
 
 /// An edit taken back: its fields show the tracker's values again.
@@ -247,7 +272,7 @@ pub fn to_fuzzy(d: Option<PartialDate>) -> Option<FuzzyDate> {
 #[must_use]
 pub fn to_partial(d: FuzzyDate) -> PartialDate {
     PartialDate {
-        year: Some(d.year()),
+        year: d.year(),
         month: d.month(),
         day: d.day(),
     }
@@ -568,24 +593,29 @@ impl Services {
         change: &EntryChange,
         cx: &mut Context<Self>,
     ) -> Result<(), Refused> {
-        let owner = self.can_edit(key).map_err(|_| Refused::SignedOut)?;
+        let owner = self.can_edit(key).map_err(Refused::from)?;
         let view = self.entry_view(key).ok_or(Refused::SignedOut)?;
         domain::entry::check(change, view.facts, &view.lists, view.format)
             .map_err(Refused::Invalid)?;
         let today = today().ok_or(Refused::Store)?;
-        let changes: Vec<EntryChange> =
-            domain::entry::with_side_effects(change, &view.values, view.facts, today)
-                .into_iter()
-                .filter(|c| view.values.get(&c.field()) != c.value())
-                .collect();
-        if changes.is_empty() {
+        if view.values.get(&change.field()) == change.value() {
             return Ok(());
         }
-        let shown = changes
-            .iter()
+        let effects: Vec<EntryChange> =
+            domain::entry::with_side_effects(change, &view.values, view.facts, today)
+                .into_iter()
+                .skip(1)
+                .filter(|c| view.values.get(&c.field()) != c.value())
+                .collect();
+        let shown = std::iter::once(change)
+            .chain(&effects)
             .map(|c| Unanswered::Set(c.field(), c.value()))
             .collect();
-        self.request(owner, key, EntryRequest::Edit(changes), shown, cx)
+        let request = EntryRequest::Edit {
+            change: change.clone(),
+            effects,
+        };
+        self.request(owner, key, request, shown, cx)
     }
 
     /// Queues the removal of the entry of `key`: it leaves the lists at
@@ -601,7 +631,7 @@ impl Services {
         key: WorkKey,
         cx: &mut Context<Self>,
     ) -> Result<SystemTime, Refused> {
-        let owner = self.can_edit(key).map_err(|_| Refused::SignedOut)?;
+        let owner = self.can_edit(key).map_err(Refused::from)?;
         let until = SystemTime::now() + UNDO_WINDOW;
         let not_before = Timestamp::from_system_time(until);
         self.request(
@@ -664,7 +694,7 @@ impl Services {
         on: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), Refused> {
-        let owner = self.can_favourite(key).map_err(|_| Refused::SignedOut)?;
+        let owner = self.can_favourite(key).map_err(Refused::from)?;
         self.request(
             owner,
             key,

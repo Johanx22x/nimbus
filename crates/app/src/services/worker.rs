@@ -268,7 +268,7 @@ fn handle(
             let _ = events.send_blocking(Event::Status(engine.current_status()));
             match request {
                 // Steppers and typing come in bursts: one write for them.
-                super::entry::EntryRequest::Edit(_) => schedule.debounce(now, ENTRY_QUIET),
+                super::entry::EntryRequest::Edit { .. } => schedule.debounce(now, ENTRY_QUIET),
                 // Sent once the undo window is over.
                 super::entry::EntryRequest::Delete { .. } => {
                     schedule.retry(now, super::entry::UNDO_WINDOW + ENTRY_QUIET);
@@ -398,11 +398,18 @@ fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule
         reach: report.reach,
         retry_in: report.retry_in,
     });
-    if let Some(delay) = report.retry_in {
+    if let Some(delay) = next_pass(report.retry_in, report.entries_due_in) {
         schedule.retry(Instant::now(), delay);
     }
-    if let Some(delay) = report.entries_due_in {
-        schedule.retry(Instant::now(), delay);
+}
+
+/// When the next pass is due after one: the pass's own retry, or the end
+/// of an undo window, but never sooner than the retry (a rate limit's
+/// backoff, say).
+fn next_pass(retry_in: Option<Duration>, entries_due_in: Option<Duration>) -> Option<Duration> {
+    match (retry_in, entries_due_in) {
+        (Some(r), Some(d)) => Some(r.max(d)),
+        (r, d) => r.or(d),
     }
 }
 
@@ -759,6 +766,16 @@ impl Inline {
 mod tests {
     use super::*;
     use domain::progress::ChapterProgress;
+
+    #[test]
+    fn an_undo_window_never_brings_a_pass_before_the_backoff() {
+        let s = Duration::from_secs;
+        // A rate limit asks for a minute: a removal due in 3 s waits.
+        assert_eq!(next_pass(Some(s(60)), Some(s(3))), Some(s(60)));
+        assert_eq!(next_pass(None, Some(s(3))), Some(s(3)));
+        assert_eq!(next_pass(Some(s(60)), None), Some(s(60)));
+        assert_eq!(next_pass(None, None), None);
+    }
 
     fn passes(rx: &async_channel::Receiver<Event>) -> Vec<Pass> {
         let mut out = Vec::new();

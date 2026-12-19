@@ -29,7 +29,9 @@
 //!   orders and compares scores.
 //! - `ToggleFavourite` flips the favourite: it is not idempotent. It is
 //!   only ever sent after a fresh read of `Media.isFavourite` that differs
-//!   from what is wanted, and the state is read again after it.
+//!   from what is wanted, and the state is read again after it: a toggle
+//!   made elsewhere at the same moment shows there, and the caller tries
+//!   again from a fresh read.
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -212,10 +214,8 @@ impl Client {
             &toggle_vars(kind, media),
             Some(token),
         )?;
-        let after = self.read_favourite(token, kind, media)?;
-        if after.on != on {
-            return Err(Error::Conflict("the favourite did not change as asked"));
-        }
-        Ok(after)
+        // Read back: a toggle elsewhere at the same moment undoes this
+        // one. What the caller gets is the state now, to try again on.
+        self.read_favourite(token, kind, media)
     }
 }

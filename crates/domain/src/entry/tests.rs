@@ -189,13 +189,28 @@ fn dates_are_checked_and_round_trip() {
     );
     assert!("2026-03-02-1".parse::<FuzzyDate>().is_err());
     assert!("x".parse::<FuzzyDate>().is_err());
-    // From the tracker: a day without a month is dropped, no year is no date.
+    // From the tracker: a day without a month is dropped; a month and
+    // day without a year are a date the user set, kept as it is.
     assert_eq!(
         FuzzyDate::from_parts(Some(2026), None, Some(4)),
         Some(FuzzyDate::new(2026, None, None).unwrap())
     );
-    assert_eq!(FuzzyDate::from_parts(None, Some(3), Some(4)), None);
+    let no_year = FuzzyDate::from_parts(None, Some(3), Some(4)).unwrap();
+    assert_eq!(
+        (no_year.year(), no_year.month(), no_year.day()),
+        (None, Some(3), Some(4))
+    );
+    assert_eq!(no_year.to_string(), "--03-04");
+    assert_eq!(FuzzyDate::from_parts(None, None, Some(4)), None);
+    assert_eq!(FuzzyDate::from_parts(None, None, None), None);
     assert_eq!(FuzzyDate::from_parts(Some(2026), Some(2), Some(30)), None);
+    // Without a year the 29th of February may be.
+    assert!(FuzzyDate::partial(None, Some(2), Some(29)).is_ok());
+    for d in [no_year, FuzzyDate::partial(None, Some(11), None).unwrap()] {
+        assert_eq!(d.to_string().parse::<FuzzyDate>().unwrap(), d);
+    }
+    assert!("--".parse::<FuzzyDate>().is_err());
+    assert!("---03".parse::<FuzzyDate>().is_err());
 }
 
 #[test]
@@ -409,10 +424,27 @@ fn completing_fills_an_empty_finish_date_only() {
         c,
         [
             EntryChange::Status(ListStatus::Completed),
+            EntryChange::Progress(12),
             EntryChange::Completed(Some(today()))
         ]
     );
+    // A date known only in part is not empty: it is never overwritten.
+    let partly = EntryValues {
+        progress: 12,
+        completed: FuzzyDate::partial(None, Some(5), Some(1)).ok(),
+        ..now.clone()
+    };
+    assert_eq!(
+        with_side_effects(
+            &EntryChange::Status(ListStatus::Completed),
+            &partly,
+            twelve(),
+            today()
+        ),
+        [EntryChange::Status(ListStatus::Completed)]
+    );
     let set = EntryValues {
+        progress: 12,
         completed: Some(FuzzyDate::ymd(2025, 1, 1).unwrap()),
         ..now.clone()
     };
@@ -575,11 +607,12 @@ fn a_field_changed_on_one_side_takes_that_side() {
 #[test]
 fn counts_that_both_went_up_take_the_higher() {
     let c = FieldValue::Count;
-    for f in [
-        EntryField::Progress,
-        EntryField::Volumes,
-        EntryField::Repeat,
-    ] {
+    // Two rewatches counted apart are not one: repeats ask.
+    assert_eq!(
+        decide(&EntryField::Repeat, &c(1), &c(2), &c(3)),
+        Decision::Ask
+    );
+    for f in [EntryField::Progress, EntryField::Volumes] {
         assert_eq!(decide(&f, &c(3), &c(7), &c(5)), Decision::Send(c(7)));
         assert_eq!(decide(&f, &c(3), &c(5), &c(7)), Decision::Done);
         // The tracker went down: ask.
@@ -629,4 +662,47 @@ fn scores_dates_and_flags_follow_the_three_way_rule() {
         );
         assert_eq!(decide(&f, &b(false), &b(true), &b(true)), Decision::Done);
     }
+}
+
+#[test]
+fn completing_a_manga_fills_its_chapters_and_volumes_never_lowering_them() {
+    let manga = WorkFacts {
+        total: Some(40),
+        volumes: Some(5),
+        manga: true,
+    };
+    let now = EntryValues {
+        status: Some(ListStatus::Current),
+        progress: 12,
+        volumes: 5,
+        completed: Some(today()),
+        ..EntryValues::default()
+    };
+    assert_eq!(
+        with_side_effects(
+            &EntryChange::Status(ListStatus::Completed),
+            &now,
+            manga,
+            today()
+        ),
+        [
+            EntryChange::Status(ListStatus::Completed),
+            EntryChange::Progress(40)
+        ]
+    );
+    // Its length unknown: nothing is guessed.
+    let unknown = WorkFacts {
+        total: None,
+        volumes: None,
+        manga: true,
+    };
+    assert_eq!(
+        with_side_effects(
+            &EntryChange::Status(ListStatus::Completed),
+            &now,
+            unknown,
+            today()
+        ),
+        [EntryChange::Status(ListStatus::Completed)]
+    );
 }

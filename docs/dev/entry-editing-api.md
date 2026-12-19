@@ -85,10 +85,14 @@ services.resolve_entry_conflict(shown.clone(), Keep::Device);      // or Keep::T
 `InvalidEdit` is one of `TooHigh`, `NotManga`, `BadNotes`, `UnknownList` or
 `WrongFormat`.
 
-Then it adds the approved side effects, each queued and sent as its own
-field:
+Then it adds the approved side effects. Each one is queued as its own
+field, tied to the edit that caused it, and sent only with that edit.
+If the cause is asked, the side effect waits with it. If the cause keeps
+the tracker's value, the side effect is dropped. A side effect never
+asks and never overwrites a value the tracker has.
 
-- Completed fills an empty finish date with today.
+- Completed fills an empty finish date with today. When the length is
+  known, it also fills the progress, and a manga's volumes, up to it.
 - Current fills an empty start date.
 - The first progress on a Planning work makes it Current and fills the
   start date.
@@ -106,6 +110,14 @@ themselves. `Refused` is one of:
 - `Tracker(String)`: the tracker refused it for good.
 - `ListGone`: the list was deleted on the tracker.
 - `TooLate`: the undo arrived after the removal was sent.
+- `Hidden`: an adult work, on an account that hides them.
+- `Deleting`: a removal is queued for the work, so no other edit is.
+- `NotListed`: the work is not in the lists, or was removed on the
+  tracker.
+
+The text in `Tracker(String)` is our own wording of the failure, such as
+"not kept" or "refused by the tracker (400)". It is never the tracker's
+message.
 
 ## Scores
 
@@ -136,7 +148,9 @@ which is also the only thread that sends it, so the two never race. If the
 removal was already sent, the entry goes again and `Refused::TooLate`
 arrives.
 
-A quit inside the window still removes the entry the user saw go.
+Quitting inside the window cancels the removal: at the next start the
+entry is back. Only a removal whose window ran out while the app was
+open is sent, even after a restart.
 
 The tracker side keeps a backup first. An entry with section scores is
 refused, as `remove_entry` always does.
@@ -171,3 +185,6 @@ Each field is held alone; the entry's other edits still go.
 - Score conversion between formats is the app's own: the tracker does
   not document its rounding. It is used for ordering only. Scores are
   always sent in the account's format.
+- A date can be known only in part: a year, a year and month, or a
+  month and day with no year. `FuzzyDate::year()` is an `Option`. A
+  partial date is a value, not an empty one, so it is shown as it is.

@@ -234,16 +234,17 @@ fn a_favourite_is_toggled_once_and_read_back() {
 }
 
 #[test]
-fn a_toggle_that_did_not_take_is_an_error() {
-    let (c, _server) = client(vec![
+fn a_toggle_undone_elsewhere_reports_the_state_now() {
+    let (c, server) = client(vec![
         Canned::json(200, &favourite_body(true)),
         Canned::json(200, TOGGLED),
         Canned::json(200, &favourite_body(true)),
     ]);
-    assert!(
-        c.set_favourite(&token(), MediaKind::Anime, RemoteId(9), false)
-            .is_err()
-    );
+    let f = c
+        .set_favourite(&token(), MediaKind::Anime, RemoteId(9), false)
+        .unwrap();
+    assert!(f.on, "the caller sees it did not take");
+    assert_eq!(server.requests().len(), 3, "toggled once, never again");
 }
 
 #[test]

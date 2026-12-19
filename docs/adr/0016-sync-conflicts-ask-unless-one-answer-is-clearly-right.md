@@ -136,23 +136,43 @@ decides per field, against the base the edit was made from:
 | changed | as the base | sent |
 | changed | changed to the same value | done |
 | changed | changed to another value | **asked** |
-| progress, volumes or repeat went up | went up too | the higher one |
+| progress or volumes went up | went up too | the higher one |
+| repeat count changed | changed too | **asked**: two rewatches counted apart are not one |
 | score changed | the same score in another format | done |
 | ticked or unticked list A | ticked or unticked list B | both, merged |
 | ticked a list | the list was deleted | taken back, with a reason |
-| Planning to Current (a side effect) | moved elsewhere | the tracker's |
+| a side effect (below) | set otherwise | the tracker's; never asked |
+| a side effect | its cause is asked | waits with it |
+| a side effect | its cause kept the tracker's value | dropped |
+| a status the user picked | changed to another | **asked** |
 
 Only the fields decided "sent" go, in one save. A field that is asked
 waits for the user and does not hold the entry's others. Unanswered,
 nothing is overwritten. The rows of the dialog are the same: one per
 field, with both values.
 
-Side effects of an edit are queued as edits of their own, so they follow
-the same rules. Setting Completed fills an empty finish date. Current
-fills an empty start date. The first progress on a planned work makes it
-Current. Progress reaching the total makes it Completed. The tracker
-documents none of these on its side, so they are sent explicitly. A
-tracker that also applied one would find it already set.
+Side effects of an edit are queued as edits of their own, each naming
+its cause (`cause`), and are sent only with it:
+
+- Setting Completed fills an empty finish date. When the work's length
+  is known, it also fills the progress, and a manga's volumes, up to it.
+- Current fills an empty start date.
+- The first progress on a planned work makes it Current.
+- Progress reaching the total makes it Completed.
+
+A side effect only fills in. If the tracker answered otherwise, its
+value stays and nothing is asked. A higher progress there is never
+lowered. A date known only in part (a month and day with no year) is a
+value, never an empty one. A newer edit of the cause, or the tracker's
+value kept for it, drops its side effects. The tracker documents none
+of these on its side, so they are sent explicitly. A tracker that also
+applied one would find it already set.
+
+The answer to a save must hold what was sent. A field the tracker did
+not keep is taken back, with a reason. A refusal is kept and logged as a
+kind of failure, never as the tracker's text, which can echo what was
+sent. A read or a save that keeps failing gives up after the tries every
+change gets.
 
 The score is sent in the account's own format and read back in it, so
 the tracker shows exactly what was picked. If the format changed
@@ -161,14 +181,31 @@ between the edit and the send, the 100-point value is sent instead.
 **Removal.** A removal is queued at once, with an undo window of ten
 seconds (`not_before`). Only the worker thread sends rows or takes them
 back, so an undo and a send never race. An undo after the send is told
-"too late". A quit inside the window still removes the entry the user
-saw go. The removal carries a fingerprint of the entry as it was shown.
-If the tracker changed the entry since, the removal is asked, never
-done blind. As with every list edit, the backup comes first.
+"too late".
+
+Each pass arms the removals whose window ran out while the app was
+open, even a pass the tracker fails, by clearing `not_before`. At start,
+a removal not armed is cancelled and the entry stays. So quitting inside
+the window cancels it, and nothing destructive happens unless the
+window ran out with the app open.
+
+The removal carries a fingerprint of the entry as it was shown, or of
+what its queued add makes. If the tracker changed the entry since, the
+removal is asked, never done blind. As with every list edit, the backup
+comes first. Once the entry is removed, its other edits and questions go
+with it, except the favourite.
+
+An open window schedules a pass for when it ends. That pass is never
+sooner than the pass's own retry, so a rate limit's backoff still holds.
+A removal waiting for the user or for the tracker schedules nothing of
+its own.
 
 **Favourite.** The favourite is not part of the entry and is never
 asked: the last value the user picked wins. The tracker's call flips the
-favourite, so it is read first and sent only when it differs.
+favourite, so it is read first and sent only when it differs, then read
+again. A toggle made elsewhere at the same moment shows in that read.
+It is then tried again from a fresh read on the next pass, up to the
+usual tries.
 
 **One account.** Conflicts are read, replaced and settled only for the
 account that owns the sync state now, and shown only while it is

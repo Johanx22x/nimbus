@@ -47,8 +47,23 @@ fn ask(e: &mut Engine, key: WorkKey, request: EntryRequest) -> Result<(), Refuse
     .map_err(|r| r.why)
 }
 
+fn one(change: EntryChange) -> EntryRequest {
+    EntryRequest::Edit {
+        change,
+        effects: Vec::new(),
+    }
+}
+
+/// The user's changes, one request each, with no side effects.
 fn edit(e: &mut Engine, changes: Vec<EntryChange>) {
-    ask(e, KITE, EntryRequest::Edit(changes)).unwrap();
+    for c in changes {
+        ask(e, KITE, one(c)).unwrap();
+    }
+}
+
+/// One change and the side effects it comes with.
+fn edit_with(e: &mut Engine, change: EntryChange, effects: Vec<EntryChange>) {
+    ask(e, KITE, EntryRequest::Edit { change, effects }).unwrap();
 }
 
 /// A signed-in engine after its first pass.
@@ -185,7 +200,7 @@ fn another_accounts_request_is_refused() {
             seq: 2,
             owner: UserId(8),
             key: KITE,
-            request: EntryRequest::Edit(vec![EntryChange::Repeat(3)]),
+            request: one(EntryChange::Repeat(3)),
         },
         at(0),
     );
@@ -195,11 +210,7 @@ fn another_accounts_request_is_refused() {
     let mut e = engine(&f, false);
     e.cycle(at(0));
     assert_eq!(
-        ask(
-            &mut e,
-            KITE,
-            EntryRequest::Edit(vec![EntryChange::Repeat(3)])
-        ),
+        ask(&mut e, KITE, one(EntryChange::Repeat(3))),
         Err(Refused::SignedOut)
     );
     assert!(e.entry_edits(0).owner.is_none());
@@ -388,12 +399,8 @@ fn a_removal_waits_for_its_undo_window_and_can_be_taken_back() {
     let mut e = ready(&f);
     delete(&mut e, 10).unwrap();
     assert_eq!(
-        ask(
-            &mut e,
-            KITE,
-            EntryRequest::Edit(vec![EntryChange::Repeat(1)])
-        ),
-        Err(Refused::SignedOut),
+        ask(&mut e, KITE, one(EntryChange::Repeat(1))),
+        Err(Refused::Deleting),
         "no edits while it goes"
     );
     let report = e.cycle(at(1));
@@ -507,12 +514,10 @@ fn a_work_finished_on_the_device_while_planned_gives_way_to_the_tracker() {
         0,
     ));
     let mut e = ready(&f);
-    edit(
+    edit_with(
         &mut e,
-        vec![
-            EntryChange::Status(domain::tracker::ListStatus::Current),
-            EntryChange::Progress(1),
-        ],
+        EntryChange::Progress(1),
+        vec![EntryChange::Status(domain::tracker::ListStatus::Current)],
     );
     let mut there = kite(&f);
     there.status = ListStatus::Paused;
@@ -521,4 +526,287 @@ fn a_work_finished_on_the_device_while_planned_gives_way_to_the_tracker() {
     let s = saves(&f);
     assert_eq!((s[0].status, s[0].progress), (None, Some(1)));
     assert_eq!(e.entry_edits(0).conflicts, Vec::new());
+}
+
+#[test]
+fn a_removal_waiting_for_the_user_schedules_no_pass_of_its_own() {
+    let f = fixture();
+    let mut e = ready(&f);
+    delete(&mut e, 10).unwrap();
+    notes_on_the_site(&f, "changed there");
+    let report = e.cycle(at(11));
+    assert_eq!(e.entry_edits(0).conflicts.len(), 1, "asked");
+    assert_eq!(report.entries_due_in, None, "no 100 ms loop");
+    // Nor one that the tracker failed: the pass's own retry covers it.
+    let f = fixture();
+    let mut e = ready(&f);
+    delete(&mut e, 10).unwrap();
+    f.fake
+        .refuse_updates(RemoteId(12), Error::Decode("unreadable".into()));
+    let report = e.cycle(at(11));
+    assert_eq!(removals(&f), 0);
+    assert_eq!(report.entries_due_in, None);
+    assert!(report.retry_in.is_some());
+}
+
+#[test]
+fn quitting_inside_the_undo_window_cancels_the_removal() {
+    let f = fixture();
+    let mut e = ready(&f);
+    delete(&mut e, 10).unwrap();
+    e.cycle(at(1));
+    drop(e);
+    // The next start, after the window would have run out.
+    let mut e = ready(&f);
+    e.cycle(at(20));
+    assert_eq!(removals(&f), 0);
+    assert!(f.fake.listed(MediaKind::Anime, RemoteId(12)).is_some());
+    assert_eq!(e.entry_edits(0).edits, Vec::new());
+}
+
+#[test]
+fn a_removal_whose_window_ran_out_goes_even_after_a_restart() {
+    let f = fixture();
+    let mut e = ready(&f);
+    delete(&mut e, 10).unwrap();
+    // The window runs out while the app is open, but offline.
+    f.fake.set_offline(true);
+    e.cycle(at(11));
+    drop(e);
+    f.fake.set_offline(false);
+    let mut e = ready(&f);
+    e.cycle(at(30));
+    assert_eq!(removals(&f), 1);
+}
+
+#[test]
+fn questions_about_a_removed_entry_go_with_it() {
+    let f = fixture();
+    let mut e = ready(&f);
+    edit(&mut e, vec![EntryChange::Notes("mine".into())]);
+    notes_on_the_site(&f, "theirs");
+    e.cycle(at(1));
+    assert_eq!(e.entry_edits(0).conflicts.len(), 1);
+    delete(&mut e, 10).unwrap();
+    e.cycle(at(11));
+    assert_eq!(removals(&f), 1);
+    assert_eq!(e.entry_edits(0).conflicts, Vec::new());
+    e.cycle(at(12));
+    assert_eq!(e.entry_edits(0).conflicts, Vec::new());
+}
+
+#[test]
+fn removing_a_work_just_added_does_not_ask() {
+    let f = fixture();
+    let mut e = ready(&f);
+    let add = super::super::tests::add_of(OWNER, ListStatus::Planning);
+    e.queue_add(&add, at(0)).unwrap();
+    ask(
+        &mut e,
+        add.key(),
+        EntryRequest::Delete {
+            not_before: Timestamp::from_system_time(at(10)),
+        },
+    )
+    .unwrap();
+    e.cycle(at(11));
+    assert_eq!(e.entry_edits(0).conflicts, Vec::new());
+    assert_eq!(removals(&f), 1);
+    assert!(f.fake.listed(MediaKind::Anime, RemoteId(40)).is_none());
+}
+
+#[test]
+fn a_raced_favourite_is_tried_again_and_settles_on_the_users_value() {
+    let f = fixture();
+    let mut e = ready(&f);
+    f.fake.race_toggles(1);
+    ask(&mut e, KITE, EntryRequest::Favourite(true)).unwrap();
+    let report = e.cycle(at(1));
+    assert_eq!(report.refused_edits, Vec::new(), "not rolled back");
+    assert!(report.retry_in.is_some());
+    assert!(!f.fake.is_favourite(MediaKind::Anime, RemoteId(12)));
+    e.cycle(at(2));
+    assert!(f.fake.is_favourite(MediaKind::Anime, RemoteId(12)));
+    assert_eq!(e.entry_edits(0).edits, Vec::new());
+    // Raced every time: given up after the usual tries.
+    let f = fixture();
+    let mut e = ready(&f);
+    f.fake.race_toggles(100);
+    ask(&mut e, KITE, EntryRequest::Favourite(true)).unwrap();
+    let mut refused = Vec::new();
+    for i in 0..super::super::MAX_ATTEMPTS {
+        refused.extend(e.cycle(at(u64::from(i) + 1)).refused_edits);
+    }
+    assert_eq!(refused.len(), 1);
+    assert_eq!(e.entry_edits(0).edits, Vec::new());
+}
+
+fn status_on_the_site(f: &Fixture, status: ListStatus) {
+    let mut there = kite(f);
+    there.status = status;
+    f.fake.put_entry(there);
+}
+
+fn completed_with_its_date(e: &mut Engine) {
+    edit_with(
+        e,
+        EntryChange::Status(domain::tracker::ListStatus::Completed),
+        vec![EntryChange::Completed(
+            domain::entry::FuzzyDate::ymd(2026, 12, 18).ok(),
+        )],
+    );
+}
+
+#[test]
+fn a_side_effect_waits_for_its_asked_cause_and_goes_with_it() {
+    let f = fixture();
+    let mut e = ready(&f);
+    completed_with_its_date(&mut e);
+    status_on_the_site(&f, ListStatus::Dropped);
+    e.cycle(at(1));
+    let held = e.entry_edits(0).conflicts.clone();
+    assert_eq!(held.len(), 1, "the status only");
+    assert_eq!(held[0].field, EntryField::Status);
+    assert_eq!(saves(&f), Vec::new(), "the date waits with it");
+    assert!(
+        e.resolve_entry_conflict(&held[0], Keep::Device, at(2))
+            .unwrap()
+    );
+    e.cycle(at(3));
+    let s = saves(&f);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].status, Some(ListStatus::Completed));
+    assert!(s[0].completed.is_some(), "sent together");
+}
+
+#[test]
+fn a_side_effect_drops_when_its_cause_keeps_the_trackers_value() {
+    let f = fixture();
+    let mut e = ready(&f);
+    completed_with_its_date(&mut e);
+    status_on_the_site(&f, ListStatus::Dropped);
+    e.cycle(at(1));
+    let held = e.entry_edits(0).conflicts[0].clone();
+    e.resolve_entry_conflict(&held, Keep::Tracker, at(2))
+        .unwrap();
+    e.cycle(at(3));
+    assert_eq!(saves(&f), Vec::new());
+    assert_eq!(e.entry_edits(0).edits, Vec::new(), "the date went too");
+}
+
+#[test]
+fn a_status_the_user_picked_never_gives_way_silently() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Anime,
+        12,
+        "Kite Season",
+        ListStatus::Planning,
+        0,
+    ));
+    let mut e = ready(&f);
+    edit(
+        &mut e,
+        vec![EntryChange::Status(domain::tracker::ListStatus::Current)],
+    );
+    status_on_the_site(&f, ListStatus::Dropped);
+    e.cycle(at(1));
+    let held = e.entry_edits(0).conflicts.clone();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].field, EntryField::Status);
+}
+
+#[test]
+fn a_date_known_only_in_part_on_the_tracker_is_never_filled_over() {
+    let f = fixture();
+    let mut e = ready(&f);
+    completed_with_its_date(&mut e);
+    // Meanwhile on the site: a finish date with no year.
+    let mut there = kite(&f);
+    there.details.completed = Some(tracker::PartialDate {
+        year: None,
+        month: Some(5),
+        day: None,
+    });
+    f.fake.put_entry(there);
+    e.cycle(at(1));
+    let s = saves(&f);
+    assert_eq!(s.len(), 1);
+    assert_eq!(
+        (s[0].status, s[0].completed),
+        (Some(ListStatus::Completed), None)
+    );
+    assert_eq!(e.entry_edits(0).conflicts, Vec::new());
+}
+
+#[test]
+fn a_value_the_tracker_did_not_keep_is_taken_back() {
+    let f = fixture();
+    let mut e = ready(&f);
+    f.fake.ignore_saves(1);
+    edit(&mut e, vec![EntryChange::Repeat(4)]);
+    let report = e.cycle(at(1));
+    assert_eq!(report.refused_edits.len(), 1);
+    assert_eq!(
+        report.refused_edits[0].why,
+        Refused::Tracker("not kept".into())
+    );
+    assert_eq!(e.entry_edits(0).edits, Vec::new());
+}
+
+#[test]
+fn an_entry_that_cannot_be_read_is_given_up_after_the_usual_tries() {
+    let f = fixture();
+    let mut e = ready(&f);
+    f.fake
+        .fail_reads(RemoteId(12), Error::Decode("unreadable".into()));
+    edit(&mut e, vec![EntryChange::Repeat(4)]);
+    let mut refused = Vec::new();
+    for i in 0..super::super::MAX_ATTEMPTS {
+        let report = e.cycle(at(u64::from(i) + 1));
+        refused.extend(report.refused_edits);
+    }
+    assert_eq!(refused.len(), 1);
+    assert_eq!(saves(&f), Vec::new());
+    assert_eq!(e.entry_edits(0).edits, Vec::new());
+}
+
+#[test]
+fn a_refusal_never_keeps_the_trackers_text() {
+    let f = fixture();
+    let mut e = ready(&f);
+    f.fake.refuse_updates(
+        RemoteId(12),
+        Error::Server {
+            status: 400,
+            message: "Validation: notes 'very private words'".into(),
+        },
+    );
+    edit(
+        &mut e,
+        vec![EntryChange::Notes("very private words".into())],
+    );
+    let report = e.cycle(at(1));
+    let Refused::Tracker(why) = &report.refused_edits[0].why else {
+        panic!("a tracker refusal")
+    };
+    assert!(!why.contains("private"), "{why}");
+}
+
+#[test]
+fn a_work_hidden_from_the_account_cannot_be_edited() {
+    let f = fixture();
+    let mut adult = fake::entry(MediaKind::Anime, 13, "Night Garden", ListStatus::Current, 1);
+    adult.media.is_adult = None;
+    f.fake.put_entry(adult);
+    let mut e = ready(&f);
+    let key = WorkKey {
+        kind: MediaKind::Anime,
+        id: RemoteId(13),
+    };
+    assert_eq!(
+        ask(&mut e, key, one(EntryChange::Repeat(1))),
+        Err(Refused::Hidden)
+    );
+    assert_eq!(e.entry_edits(0).edits, Vec::new());
 }

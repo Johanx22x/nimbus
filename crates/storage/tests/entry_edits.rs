@@ -34,6 +34,7 @@ fn edit(work: &str, field: EntryField, value: FieldValue, base: FieldValue) -> N
         value,
         base,
         not_before: None,
+        cause: None,
     }
 }
 
@@ -254,4 +255,86 @@ fn a_removal_keeps_its_undo_window_and_questions_belong_to_the_owner() {
     );
     s.claim_tracker(&tracker(), &account("1"), at(4)).unwrap();
     assert_eq!(s.entry_edits(&tracker()).unwrap().len(), 1);
+}
+
+#[test]
+fn side_effects_go_with_the_edit_that_caused_them() {
+    let f = claimed("1");
+    let s = &f.store;
+    let status = |v: &str| FieldValue::Text(v.into());
+    let queue = |edits: Vec<NewEdit>| {
+        s.entry_edit_queue(&tracker(), &account("1"), edits, at(2))
+            .unwrap()
+    };
+    queue(vec![
+        edit(
+            "5",
+            EntryField::Status,
+            status("completed"),
+            status("current"),
+        ),
+        NewEdit {
+            cause: Some(EntryField::Status),
+            ..edit("5", EntryField::Completed, status("today"), status(""))
+        },
+    ]);
+    let rows = s.entry_edits(&tracker()).unwrap();
+    assert_eq!(rows[1].cause, Some(EntryField::Status));
+    // The user changes the status again: the old one's date goes.
+    queue(vec![edit(
+        "5",
+        EntryField::Status,
+        status("paused"),
+        status("current"),
+    )]);
+    let fields: Vec<_> = s
+        .entry_edits(&tracker())
+        .unwrap()
+        .into_iter()
+        .map(|r| r.field)
+        .collect();
+    assert_eq!(fields, [EntryField::Status]);
+    // And dropping a cause drops what it brought.
+    queue(vec![NewEdit {
+        cause: Some(EntryField::Status),
+        ..edit("5", EntryField::Started, status("today"), status(""))
+    }]);
+    assert_eq!(
+        s.entry_edits_drop_caused(&tracker(), &account("1"), &key("5"), &EntryField::Status)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn removals_not_armed_are_cancelled_and_armed_ones_stay() {
+    let f = claimed("1");
+    let s = &f.store;
+    let removal = |work: &str, until: i64| NewEdit {
+        not_before: Some(at(until)),
+        ..edit(
+            work,
+            EntryField::Delete,
+            FieldValue::Flag(true),
+            FieldValue::Fingerprint(1),
+        )
+    };
+    s.entry_edit_queue(
+        &tracker(),
+        &account("1"),
+        vec![removal("5", 10), removal("6", 100)],
+        at(2),
+    )
+    .unwrap();
+    assert_eq!(s.entry_removals_arm(&tracker(), at(50)).unwrap(), 1);
+    let rows = s.entry_edits(&tracker()).unwrap();
+    assert_eq!(rows[0].not_before, None, "armed");
+    assert_eq!(s.entry_removals_cancel_unarmed(&tracker()).unwrap(), 1);
+    let left: Vec<_> = s
+        .entry_edits(&tracker())
+        .unwrap()
+        .into_iter()
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(left, [key("5")]);
 }
