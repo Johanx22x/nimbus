@@ -577,8 +577,6 @@ impl DiscoverView {
             any: any.clone(),
             this_year: cx.t("discover-year-this"),
             upcoming: cx.t("discover-year-upcoming"),
-            upcoming_note: cx.t("discover-year-upcoming-note"),
-            now: cx.t("discover-year-now"),
         };
         let year = cx.new(|cx| {
             YearPicker::new(

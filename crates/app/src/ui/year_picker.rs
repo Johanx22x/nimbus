@@ -6,7 +6,7 @@
 //! the years under it, newest first, in a list that scrolls.
 //!
 //! The list marks the year chosen with the accent and a tick, and this
-//! year with a quiet note; a light label opens each decade, so a long
+//! year with a small dot; a light label opens each decade, so a long
 //! list reads at a glance. The menu opens with the year chosen in view,
 //! as tall as the window lets it, under the trigger or above it, and as
 //! wide as its labels. It closes when the trigger moves, as a select's.
@@ -39,9 +39,11 @@ const MENU_MAX: Pixels = px(440.0);
 const LIST_MIN: Pixels = px(96.0);
 
 /// What the menu takes above the list: its padding and the quick picks
-/// with their rule, and the note under them when it shows.
+/// with their rule.
 const HEAD_H: Pixels = px(58.0);
-const NOTE_H: Pixels = px(24.0);
+
+/// The dot that marks this year.
+const NOW_DOT: Pixels = px(6.0);
 
 /// Space kept between the menu and the window's edge.
 const EDGE: Pixels = px(12.0);
@@ -79,10 +81,6 @@ pub struct YearLabels {
     pub this_year: SharedString,
     /// The third quick pick, and the trigger when it is chosen.
     pub upcoming: SharedString,
-    /// What Upcoming means, under the quick picks while it is chosen.
-    pub upcoming_note: SharedString,
-    /// The quiet note on this year's row.
-    pub now: SharedString,
 }
 
 /// Names a decade by its first year.
@@ -375,13 +373,7 @@ impl YearPicker {
         let below = viewport - self.trigger.bottom();
         let above = self.trigger.top();
         let room = (below.max(above) - EDGE - px(6.0)).min(MENU_MAX);
-        let head = HEAD_H
-            + if self.chosen == YearPick::Upcoming {
-                NOTE_H
-            } else {
-                px(0.0)
-            };
-        (room - head).max(LIST_MIN)
+        (room - HEAD_H).max(LIST_MIN)
     }
 
     fn quick_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -448,16 +440,6 @@ impl YearPicker {
             .border_b_1()
             .border_color(c.border)
             .child(div().flex().gap(px(6.0)).children(pills))
-            .when(self.chosen == YearPick::Upcoming, |d| {
-                d.child(
-                    div()
-                        .px(px(2.0))
-                        .text_size(theme.text.small)
-                        .line_height(relative(1.3))
-                        .text_color(c.text_muted)
-                        .child(self.labels.upcoming_note.clone()),
-                )
-            })
     }
 
     fn list(&self, max_h: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
@@ -543,17 +525,19 @@ impl YearPicker {
                 this.pick(YearPick::Year(year), cx);
                 window.focus(&this.focus, cx);
             }))
-            .child(div().flex_1().min_w_0().child(year.to_string()))
+            .child(div().flex_none().child(year.to_string()))
             .when(now, |d| {
+                let selector = format!("{}-now", self.id);
                 d.child(
                     div()
+                        .debug_selector(move || selector.clone())
                         .flex_none()
-                        .text_size(theme.text.micro)
-                        .font_weight(theme.weights.medium)
-                        .text_color(c.text_muted)
-                        .child(self.labels.now.clone()),
+                        .size(NOW_DOT)
+                        .rounded_full()
+                        .bg(c.accent),
                 )
             })
+            .child(div().flex_1())
             .child(
                 // Kept when off, so the years line up.
                 div().flex_none().w(px(14.0)).when(on, |d| {

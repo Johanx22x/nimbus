@@ -32,8 +32,6 @@ fn labels() -> YearLabels {
         any: "Any".into(),
         this_year: "This year".into(),
         upcoming: "Upcoming".into(),
-        upcoming_note: "Not yet released, in any year".into(),
-        now: "this year".into(),
     }
 }
 
@@ -134,15 +132,16 @@ fn the_quick_picks_report_their_choice(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_note_says_what_upcoming_means(cx: &mut TestAppContext) {
+fn this_year_is_marked_by_a_dot_and_no_words(cx: &mut TestAppContext) {
     let (_, cx) = hosted(YearPick::Upcoming, 20.0, (600.0, 600.0), cx);
     open(cx);
+    let dot = cx.debug_bounds("year-now").expect("the dot");
+    let row = cx.debug_bounds("year-year-2026").expect("this year's row");
+    assert!(row.contains(&dot.center()), "{dot:?} in {row:?}");
+    // Nothing but the rule between the quick picks and the years.
     let pill = cx.debug_bounds("year-upcoming").expect("the pill");
     let list = cx.debug_bounds("year-list").expect("the list");
-    assert!(
-        list.top() > pill.bottom() + px(20.0),
-        "the note sits between"
-    );
+    assert!(list.top() < pill.bottom() + px(20.0), "no note between");
 }
 
 #[gpui::test]
