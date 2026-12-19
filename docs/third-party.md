@@ -30,8 +30,8 @@ spike has proposed a change that the maintainer has not decided yet.
 | quick-xml | MIT | Scanning EPUB page markup for images | in use (`reader`) |
 | thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`) |
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
-| oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006 | in use (`tracker`) |
-| futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`) |
+| oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006; feed API keys, ADR 0018 | in use (`tracker`, app) |
+| futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`, app) |
 | ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API and cover images | in use (`tracker`, `fetch`) |
 | rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`) |
 | aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`) |
@@ -40,7 +40,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming | in use (`tracker`, app) |
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
-| getrandom | MIT OR Apache-2.0 | Login state from the OS random source | in use (`tracker`) |
+| getrandom | MIT OR Apache-2.0 | Login state and feed ids from the OS random source | in use (`tracker`, app) |
 | zeroize | Apache-2.0 OR MIT | Wipes tokens and received login links from memory | in use (`tracker`, app) |
 | directories | MIT OR Apache-2.0 | XDG paths: the database (`storage` crate) and app settings | in use (M1) |
 | toml | MIT OR Apache-2.0 | Config | in use (app settings) |

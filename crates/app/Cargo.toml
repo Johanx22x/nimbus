@@ -28,11 +28,17 @@ tracker = { path = "../tracker" }
 async-channel = "2.5"
 directories = "6"
 fluent-bundle = "0.16"
+# Feed API keys in the Secret Service (ADR 0018), as the tracker token
+# (ADR 0006): same versions and runtime feature as the tracker crate.
+futures-lite = "2"
+# Random feed ids; already in the tree through the tracker crate.
+getrandom = "0.3"
 # Pinned exactly: GPUI upgrades are deliberate (ADR 0002). Features as in spike S1.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
 # Local days and times for the airing schedule; already in the tree through GPUI.
 jiff = "0.2"
+oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rustix = { version = "1", features = ["net", "process"] }
 serde = { version = "1", features = ["derive"] }
