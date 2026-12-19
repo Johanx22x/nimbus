@@ -12,8 +12,10 @@ pub mod config;
 pub mod keys;
 pub mod template;
 
-pub use config::{Feed, FeedDraft, FeedError, FeedId, FeedKind, FeedMedia, FeedsStore, FileState};
-pub use keys::{ApiKey, FeedKeys, KeyError, REDACTED, SecretUrl, redact};
+pub use config::{
+    Feed, FeedDraft, FeedError, FeedId, FeedKind, FeedMedia, FeedsStore, FileState, SaveError,
+};
+pub use keys::{ApiKey, FeedKeys, KeyError, REDACTED, SecretUrl, parse_key, redact};
 pub use template::{Placeholder, TemplateError, Transport, UrlTemplate};
 
 /// Why [`delete_feed`] did not finish.
@@ -26,7 +28,7 @@ pub enum DeleteError {
     Key(KeyError),
     /// The feed and its key are gone in memory, but the file could not be
     /// written.
-    Save(std::io::Error),
+    Save(SaveError),
 }
 
 impl std::fmt::Display for DeleteError {
@@ -34,7 +36,7 @@ impl std::fmt::Display for DeleteError {
         match self {
             Self::Feed(e) => e.fmt(f),
             Self::Key(e) => write!(f, "the feed's key could not be removed: {e}"),
-            Self::Save(e) => write!(f, "the feeds file could not be written: {e}"),
+            Self::Save(e) => e.fmt(f),
         }
     }
 }
@@ -107,7 +109,7 @@ mod tests {
 
         fake.go_down(None);
         delete_feed(&mut store, &mut k, &id).unwrap();
-        assert_eq!(fake.stored(), []);
+        assert_eq!(fake.stored(), Vec::<String>::new());
         assert_eq!(FeedsStore::load(path).feeds(), []);
         assert!(matches!(
             delete_feed(&mut store, &mut k, &id),

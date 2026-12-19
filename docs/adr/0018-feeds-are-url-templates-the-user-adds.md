@@ -51,12 +51,19 @@ ADR 0017; this ADR is about what a feed is.
   `{season}`, `{episode}`, `{category}`, `{apikey}`. Values are
   percent-encoded when the URL is built; a placeholder in the host or
   scheme is refused; unknown placeholders are refused when the feed is
-  saved. A template without `{query}` is a plain feed: its items are
-  filtered on the client.
+  saved; `{{` and `}}` are literal braces. A template without `{query}`
+  is a plain feed: its items are filtered on the client. A host may be
+  an internationalised name, checked in its punycode form.
 - **Storage:** `$XDG_CONFIG_HOME/teno/feeds.toml`, mode 0600 (its folder
   0700 when the app creates it), with a
-  `version` key; temp file and rename on write; a file that does not
-  parse is kept untouched and the Feeds screen says so.
+  `version` key; written to a new temporary file with a random name
+  (created exclusively, never through a link), synced, renamed, and the
+  folder synced. Just before the rename the file is read again: if its
+  size, modification time or content hash changed since it was loaded,
+  nothing is written and the caller reloads and redoes the edit. Fields
+  this build does not know, in the file or in a feed, are kept on save.
+  A file that does not parse is kept untouched and the Feeds screen
+  says so.
 - **Keys:** in the Secret Service through oo7, one item per feed, with
   the attributes `application` (the app id, ADR 0003), `kind =
   feed-api-key` and `feed = <the feed's random id>`, labelled
@@ -64,7 +71,11 @@ ADR 0017; this ADR is about what a feed is.
   never the key; a template that gives a key parameter (`apikey`,
   `api_key`, `api-key`, `passkey`) a literal value is refused. The
   expanded URL lives only in memory, and every log line, error or
-  displayed URL has the key redacted, raw and percent-encoded. Deleting
+  displayed URL has the key redacted in every form a URL gives it: raw,
+  percent-encoded in either case, form-encoded, or any mix of these. A
+  key is 1 to 256 bytes, the feed fetcher's limit, and the same type
+  (`sources::template::ApiKey`). The keyring access is the tracker
+  token's own item store (`tracker::secret`), with these attributes. Deleting
   a feed deletes its key first; if the keyring cannot be reached, the
   feed is kept so no key is left behind under an id nothing uses.
 - **No secret service:** keys stay in memory for the session only, as
@@ -77,9 +88,10 @@ ADR 0017; this ADR is about what a feed is.
 - **No presets, no examples with real hosts.** Help text and tests use
   `.example` and `.test` hosts (RFC 2606).
 - **Transport:** HTTPS, plus plain HTTP only to this machine or a
-  private network: `localhost`, loopback addresses, RFC 1918 addresses
-  and IPv6 unique local addresses (`fc00::/7`), written as such in the
-  template. Indexer proxies on the user's own machine or LAN usually
+  private network: `localhost`, loopback addresses, RFC 1918 addresses,
+  the shared address space of RFC 6598 (`100.64.0.0/10`, where Tailscale
+  puts its nodes) and IPv6 unique local addresses (`fc00::/7`), written
+  as such in the template. Indexer proxies on the user's own machine or LAN usually
   answer without TLS. The feed editor warns that anyone on that network
   can read the requests, key included. Other host names are not
   accepted over plain HTTP, since where they lead is only known once

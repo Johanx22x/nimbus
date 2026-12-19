@@ -12,60 +12,44 @@
 //! `<redacted>`, and [`SecretUrl`] holds an address with a key in it next
 //! to the same address with the key redacted, which is all it prints.
 //!
+//! The key type and its length limit are the feed fetcher's
+//! (`sources::template::ApiKey`), so a key accepted here is one a template
+//! can be filled with. The keyring itself is the tracker's item store
+//! (`tracker::secret`), with this module's own attributes.
+//!
 //! Every [`FeedKeys`] call blocks on D-Bus and may show the unlock
 //! prompt: run it off the UI thread.
 
 use std::collections::HashMap;
 use std::fmt;
 
-use tracker::secret::{StoreStatus, Unavailable};
+pub use sources::template::ApiKey;
+use tracker::secret::{Backend, ItemKey, StoreStatus, Unavailable};
 use zeroize::Zeroizing;
 
 use super::config::FeedId;
 
-/// Longest key accepted, in bytes.
-pub const MAX_KEY_LEN: usize = 512;
+/// Longest key accepted, in bytes: the feed fetcher's limit.
+pub const MAX_KEY_LEN: usize = sources::template::MAX_API_KEY_BYTES;
 
 /// What a key, or the address it is in, prints as.
 pub const REDACTED: &str = "<redacted>";
 
-/// A feed's API key. Wiped from memory when dropped; prints as
-/// [`REDACTED`] and has no `Display`.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ApiKey(Zeroizing<String>);
-
-impl ApiKey {
-    /// Checks a key as the user typed it, without its surrounding spaces.
-    ///
-    /// # Errors
-    ///
-    /// [`KeyError::Invalid`] if it is empty, longer than [`MAX_KEY_LEN`]
-    /// bytes, or has whitespace or control characters inside.
-    pub fn parse(raw: &str) -> Result<Self, KeyError> {
-        let key = raw.trim();
-        let valid = !key.is_empty()
-            && key.len() <= MAX_KEY_LEN
-            && !key
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || tracker::text::is_invisible(c));
-        if valid {
-            Ok(Self(Zeroizing::new(key.to_owned())))
-        } else {
-            Err(KeyError::Invalid)
-        }
+/// Checks a key as the user typed it, without its surrounding spaces.
+/// Use this rather than [`ApiKey::new`]: it also refuses invisible
+/// characters, which the fetcher's check does not (yet) look for.
+///
+/// # Errors
+///
+/// [`KeyError::Invalid`] if it is empty, longer than [`MAX_KEY_LEN`]
+/// bytes, or has whitespace, control or invisible characters inside.
+pub fn parse_key(raw: &str) -> Result<ApiKey, KeyError> {
+    // TODO(m2/harden-parse): drop this once `ApiKey::new` uses the shared
+    // invisible-character filter moving into `domain`.
+    if raw.trim().chars().any(tracker::text::is_invisible) {
+        return Err(KeyError::Invalid);
     }
-
-    /// The key itself, to fill a template in. Never log or show it.
-    #[must_use]
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for ApiKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ApiKey({REDACTED})")
-    }
+    ApiKey::new(raw).map_err(|_| KeyError::Invalid)
 }
 
 /// Why a key cannot be used.
@@ -94,41 +78,57 @@ impl fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
-/// `text` with every copy of `key` replaced by [`REDACTED`]: the key as
-/// it is, and percent-encoded, with upper- or lowercase hex digits, as it
-/// appears in a URL built from a template.
+/// `text` with every copy of `key` replaced by [`REDACTED`], in any of
+/// the forms it takes in a URL: as it is, percent-encoded with upper- or
+/// lowercase hex digits, form-encoded (a space as `+`), or any mix of
+/// these within one copy, as a client that encodes only some characters
+/// produces.
 #[must_use]
 pub fn redact(text: &str, key: &ApiKey) -> String {
-    let raw = key.expose();
-    let upper = percent_encode(raw, true);
-    let lower = percent_encode(raw, false);
-    let mut out = text.replace(raw, REDACTED);
-    for form in [&*upper, &*lower] {
-        if form != raw {
-            out = out.replace(form, REDACTED);
+    let key = key.expose().as_bytes();
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(end) = match_key(bytes, at, key) {
+            out.extend_from_slice(REDACTED.as_bytes());
+            at = end;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
         }
     }
-    out
+    // A match starts at a key's first byte or at '%', and covers whole
+    // characters, so the bytes left are still UTF-8.
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Percent-encodes everything but RFC 3986's unreserved characters.
-fn percent_encode(s: &str, upper: bool) -> Zeroizing<String> {
-    let digits: &[u8; 16] = if upper {
-        b"0123456789ABCDEF"
-    } else {
-        b"0123456789abcdef"
-    };
-    let mut out = Zeroizing::new(String::with_capacity(s.len() * 3));
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(digits[usize::from(b >> 4)]));
-            out.push(char::from(digits[usize::from(b & 0xf)]));
+/// Where a copy of `key` that starts at `at` in `text` ends, if one does.
+/// Each byte of the key may appear as itself or as `%XX` (either case);
+/// a space also as `+`.
+fn match_key(text: &[u8], at: usize, key: &[u8]) -> Option<usize> {
+    if key.is_empty() {
+        return None;
+    }
+    let mut i = at;
+    for &k in key {
+        match text.get(i)? {
+            &b if b == k => i += 1,
+            b'+' if k == b' ' => i += 1,
+            b'%' => {
+                let hex = text.get(i + 1..i + 3)?;
+                let value = std::str::from_utf8(hex)
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())?;
+                if value != k {
+                    return None;
+                }
+                i += 3;
+            }
+            _ => return None,
         }
     }
-    out
+    Some(i)
 }
 
 /// An address that may hold a key: the full address for the HTTP client
@@ -176,42 +176,16 @@ impl fmt::Display for SecretUrl {
     }
 }
 
-/// One feed key's identity in the secret store.
-#[derive(Debug, Clone)]
-pub(crate) struct ItemKey {
-    label: String,
-    attributes: Vec<(&'static str, String)>,
-}
-
-impl ItemKey {
-    fn feed(id: &FeedId, name: &str) -> Self {
-        Self {
-            label: format!("{} feed key: {name}", domain::product::NAME),
-            attributes: Self::attributes(domain::product::APP_ID, id),
-        }
-    }
-
-    fn attributes(app: &str, id: &FeedId) -> Vec<(&'static str, String)> {
+/// The keyring item of the feed `id`'s key, for the app `app`.
+fn feed_item(app: &str, id: &FeedId, name: &str) -> ItemKey {
+    ItemKey::new(
+        format!("{} feed key: {name}", domain::product::NAME),
         vec![
             ("application", app.to_owned()),
             ("kind", "feed-api-key".to_owned()),
             ("feed", id.as_str().to_owned()),
-        ]
-    }
-
-    fn attrs(&self) -> Vec<(&str, &str)> {
-        self.attributes
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect()
-    }
-}
-
-/// The secret store behind [`FeedKeys`]; faked in tests.
-pub(crate) trait Backend: Send {
-    fn save(&self, key: &ItemKey, secret: &str) -> Result<(), Unavailable>;
-    fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<String>>, Unavailable>;
-    fn delete(&self, key: &ItemKey) -> Result<(), Unavailable>;
+        ],
+    )
 }
 
 /// The keys of every feed, in the secret store or, failing that, in
@@ -238,7 +212,11 @@ impl FeedKeys {
     /// unavailable the status is [`StoreStatus::MemoryOnly`].
     #[must_use]
     pub fn open() -> Self {
-        Self::with_backend(domain::product::APP_ID, Oo7::connect(), Oo7::connect)
+        Self::with_backend(
+            domain::product::APP_ID,
+            tracker::secret::connect(),
+            tracker::secret::connect,
+        )
     }
 
     fn with_backend(
@@ -260,9 +238,7 @@ impl FeedKeys {
     }
 
     fn item(&self, id: &FeedId, name: &str) -> ItemKey {
-        let mut item = ItemKey::feed(id, name);
-        item.attributes = ItemKey::attributes(self.app, id);
-        item
+        feed_item(self.app, id, name)
     }
 
     /// Where keys live right now, for the UI.
@@ -317,7 +293,9 @@ impl FeedKeys {
             match b.load(&self.item(id, name)) {
                 Ok(None) => return Ok(None),
                 Ok(Some(raw)) => {
-                    return ApiKey::parse(&raw).map(Some).map_err(|_| KeyError::Corrupt);
+                    // A secret that is not UTF-8 is not ours.
+                    let text = std::str::from_utf8(&raw).map_err(|_| KeyError::Corrupt)?;
+                    return parse_key(text).map(Some).map_err(|_| KeyError::Corrupt);
                 }
                 Err(why) => self.fall_back(id, why),
             }
@@ -355,157 +333,17 @@ impl FeedKeys {
     }
 }
 
-/// The Secret Service (or the portal) through oo7, as the tracker token's
-/// store does (`tracker::secret`).
-struct Oo7 {
-    keyring: oo7::Keyring,
-}
-
-impl Oo7 {
-    fn connect() -> Result<Box<dyn Backend>, Unavailable> {
-        futures_lite::future::block_on(async {
-            let keyring = oo7::Keyring::new().await.map_err(classify)?;
-            Ok(Box::new(Self { keyring }) as Box<dyn Backend>)
-        })
-    }
-}
-
-impl Backend for Oo7 {
-    fn save(&self, key: &ItemKey, secret: &str) -> Result<(), Unavailable> {
-        futures_lite::future::block_on(async {
-            self.keyring.unlock().await.map_err(classify)?;
-            self.keyring
-                .create_item(&key.label, &key.attrs(), secret.as_bytes(), true)
-                .await
-                .map_err(classify)
-        })
-    }
-
-    fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<String>>, Unavailable> {
-        futures_lite::future::block_on(async {
-            self.keyring.unlock().await.map_err(classify)?;
-            let items = self
-                .keyring
-                .search_items(&key.attrs())
-                .await
-                .map_err(classify)?;
-            let Some(item) = items.first() else {
-                return Ok(None);
-            };
-            let secret = item.secret().await.map_err(classify)?;
-            // A secret that is not UTF-8 is not ours: an empty text, which
-            // `ApiKey::parse` refuses, so the caller sees it as corrupt.
-            let text = std::str::from_utf8(secret.as_bytes()).unwrap_or_default();
-            Ok(Some(Zeroizing::new(text.to_owned())))
-        })
-    }
-
-    fn delete(&self, key: &ItemKey) -> Result<(), Unavailable> {
-        futures_lite::future::block_on(async {
-            self.keyring.unlock().await.map_err(classify)?;
-            self.keyring.delete(&key.attrs()).await.map_err(classify)
-        })
-    }
-}
-
-/// Maps oo7's errors to what the UI can act on, as `tracker::secret`
-/// does. D-Bus errors carry no secret bytes.
-fn classify(e: oo7::Error) -> Unavailable {
-    match e {
-        oo7::Error::DBus(
-            oo7::dbus::Error::Dismissed
-            | oo7::dbus::Error::Service(oo7::dbus::ServiceError::IsLocked(_)),
-        ) => Unavailable::Locked,
-        other => {
-            let text = other.to_string();
-            if text.contains("ServiceUnknown")
-                || text.contains("NameHasNoOwner")
-                || text.contains("PortalNotFound")
-            {
-                Unavailable::NoService
-            } else {
-                Unavailable::Failed(tracker::text::label(&text, 200))
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
 
+    pub(crate) use tracker::secret::fake::Fake;
+
     pub(crate) const KEY: &str = "FICTIONAL-feed-key/0001+x";
 
     type Attributes = Vec<(String, String)>;
-
-    /// An in-memory secret store whose availability tests switch.
-    #[derive(Clone, Default)]
-    pub(crate) struct Fake {
-        items: Arc<Mutex<Vec<(Attributes, String, String)>>>,
-        down: Arc<Mutex<Option<Unavailable>>>,
-    }
-
-    impl Fake {
-        fn check(&self) -> Result<(), Unavailable> {
-            self.down.lock().unwrap().clone().map_or(Ok(()), Err)
-        }
-        fn attrs(key: &ItemKey) -> Attributes {
-            key.attrs()
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect()
-        }
-        pub(crate) fn go_down(&self, why: Option<Unavailable>) {
-            *self.down.lock().unwrap() = why;
-        }
-        /// (label, secret) of every item.
-        pub(crate) fn stored(&self) -> Vec<(String, String)> {
-            self.items
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|i| (i.1.clone(), i.2.clone()))
-                .collect()
-        }
-        fn attributes(&self) -> Vec<Attributes> {
-            self.items
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|i| i.0.clone())
-                .collect()
-        }
-    }
-
-    impl Backend for Fake {
-        fn save(&self, key: &ItemKey, secret: &str) -> Result<(), Unavailable> {
-            self.check()?;
-            let a = Self::attrs(key);
-            let mut items = self.items.lock().unwrap();
-            items.retain(|i| i.0 != a);
-            items.push((a, key.label.clone(), secret.to_owned()));
-            Ok(())
-        }
-        fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<String>>, Unavailable> {
-            self.check()?;
-            let a = Self::attrs(key);
-            Ok(self
-                .items
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|i| i.0 == a)
-                .map(|i| Zeroizing::new(i.2.clone())))
-        }
-        fn delete(&self, key: &ItemKey) -> Result<(), Unavailable> {
-            self.check()?;
-            let a = Self::attrs(key);
-            self.items.lock().unwrap().retain(|i| i.0 != a);
-            Ok(())
-        }
-    }
 
     fn no_service() -> Result<Box<dyn Backend>, Unavailable> {
         Err(Unavailable::NoService)
@@ -520,7 +358,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn key() -> ApiKey {
-        ApiKey::parse(KEY).unwrap()
+        parse_key(KEY).unwrap()
     }
 
     #[test]
@@ -532,17 +370,13 @@ pub(crate) mod tests {
             k.set(&id(1), "My indexer", &key()),
             &StoreStatus::Persistent
         );
-        k.set(&id(2), "Other", &ApiKey::parse("FICTIONAL-two").unwrap());
+        k.set(&id(2), "Other", &parse_key("FICTIONAL-two").unwrap());
         assert_eq!(fake.stored().len(), 2);
         assert_eq!(k.get(&id(1), "My indexer").unwrap(), Some(key()));
         // Saving again replaces; a rename updates the label.
         k.set(&id(1), "Renamed", &key());
         assert_eq!(fake.stored().len(), 2);
-        assert!(
-            fake.stored()
-                .iter()
-                .any(|(l, _)| l == "Teno feed key: Renamed")
-        );
+        assert!(fake.labels().iter().any(|l| l == "Teno feed key: Renamed"));
         k.delete(&id(1)).unwrap();
         assert_eq!(k.get(&id(1), "Renamed").unwrap(), None);
         assert_eq!(
@@ -563,8 +397,9 @@ pub(crate) mod tests {
             ("feed".into(), id(7).as_str().into()),
         ];
         assert_eq!(fake.attributes(), vec![expect]);
-        let real = ItemKey::feed(&id(7), "My indexer");
+        let real = feed_item(domain::product::APP_ID, &id(7), "My indexer");
         assert_eq!(real.attrs()[0], ("application", domain::product::APP_ID));
+        assert_eq!(real.label(), "Teno feed key: My indexer");
     }
 
     #[test]
@@ -582,11 +417,7 @@ pub(crate) mod tests {
     fn a_key_kept_in_memory_wins_and_is_written_later() {
         let fake = Fake::default();
         let mut k = keys(&fake);
-        k.set(
-            &id(1),
-            "My indexer",
-            &ApiKey::parse("FICTIONAL-old").unwrap(),
-        );
+        k.set(&id(1), "My indexer", &parse_key("FICTIONAL-old").unwrap());
         fake.go_down(Some(Unavailable::Locked));
         assert_eq!(
             k.set(&id(1), "My indexer", &key()),
@@ -596,7 +427,7 @@ pub(crate) mod tests {
         fake.go_down(None);
         assert_eq!(k.get(&id(1), "My indexer").unwrap(), Some(key()));
         assert_eq!(k.status(), &StoreStatus::Persistent);
-        assert_eq!(fake.stored()[0].1, KEY);
+        assert_eq!(fake.stored()[0], KEY);
     }
 
     #[test]
@@ -618,14 +449,14 @@ pub(crate) mod tests {
         let mut k = keys(&fake);
         fake.save(&k.item(&id(1), "x"), "two words").unwrap();
         assert_eq!(k.get(&id(1), "x").unwrap_err(), KeyError::Corrupt);
+        // Not UTF-8: refused, not read with replacement characters.
+        fake.save_bytes(&k.item(&id(1), "x"), b"FICTIONAL\xff");
+        assert_eq!(k.get(&id(1), "x").unwrap_err(), KeyError::Corrupt);
     }
 
     #[test]
     fn keys_are_checked() {
-        assert_eq!(
-            ApiKey::parse("  FICTIONAL  ").unwrap().expose(),
-            "FICTIONAL"
-        );
+        assert_eq!(parse_key("  FICTIONAL  ").unwrap().expose(), "FICTIONAL");
         for bad in [
             "",
             "   ",
@@ -634,8 +465,12 @@ pub(crate) mod tests {
             "a\u{200b}b",
             &"x".repeat(MAX_KEY_LEN + 1),
         ] {
-            assert_eq!(ApiKey::parse(bad).unwrap_err(), KeyError::Invalid);
+            assert_eq!(parse_key(bad).unwrap_err(), KeyError::Invalid);
         }
+        // One limit with the fetcher: what it takes, this takes.
+        assert_eq!(MAX_KEY_LEN, 256);
+        assert!(parse_key(&"x".repeat(256)).is_ok());
+        assert!(parse_key(&"x".repeat(257)).is_err());
     }
 
     #[test]
@@ -667,6 +502,38 @@ pub(crate) mod tests {
         }
         let plain = SecretUrl::new("https://feeds.example/rss".into(), None);
         assert_eq!(plain.to_string(), "https://feeds.example/rss");
+    }
+
+    #[test]
+    fn redaction_covers_mixed_and_form_encodings() {
+        let k = key();
+        for url in [
+            // Only some characters encoded, in either case.
+            "https://indexer.example/api?apikey=FICTIONAL-feed-key/0001%2Bx&q=a",
+            "https://indexer.example/api?apikey=FICTIONAL-feed-key%2F0001+x&q=a",
+            "https://indexer.example/api?apikey=FICTIONAL-feed-key%2f0001%2Bx&q=a",
+            // Unreserved characters needlessly encoded.
+            "https://indexer.example/api?apikey=%46ICTIONAL-feed-key%2f0001%2bx&q=a",
+            "https://indexer.example/api?apikey=%46%49CTIONAL%2Dfeed-key/0001+x&q=a",
+        ] {
+            assert_eq!(
+                redact(url, &k),
+                "https://indexer.example/api?apikey=<redacted>&q=a",
+                "{url}"
+            );
+        }
+        // Twice in one address, and next to text that only looks like it.
+        let twice = format!("a={KEY}&b=FICTIONAL-feed-key%2F0001%2Bx&c=FICTIONAL-feed");
+        assert_eq!(
+            redact(&twice, &k),
+            "a=<redacted>&b=<redacted>&c=FICTIONAL-feed"
+        );
+        // A '+' in the key stands for itself, not a space; a space in a
+        // key (none are accepted, but the matcher allows it) as '+'.
+        let spaced = ApiKey::new("FICTIONAL").unwrap();
+        assert_eq!(redact("x=FICTIONAL%20", &spaced), "x=<redacted>%20");
+        // Text that is not a URL, with other characters around it.
+        assert_eq!(redact("é FICTIONAL é", &spaced), "é <redacted> é");
     }
 
     #[test]
