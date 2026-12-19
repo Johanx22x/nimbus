@@ -23,7 +23,7 @@ use crate::{
     services::{self, Services, session::LazyKeyring},
     settings::{Settings, SettingsStore, WindowGeometry},
     theme::{FONT_PREFERENCE, Theme, pick_font},
-    ui::{palette::TogglePalette, root::AppRoot},
+    ui::{palette::TogglePalette, reading::CloseReading, root::AppRoot},
 };
 
 actions!(
@@ -44,18 +44,22 @@ actions!(
     ]
 );
 
-/// The default key bindings. `alt-left`/`alt-right` match browsers and file
-/// managers; the mouse's back and forward buttons work too.
+/// The default key bindings, the reader's included. `alt-left`/`alt-right`
+/// match browsers and file managers; the mouse's back and forward buttons
+/// work too.
 #[must_use]
 pub fn key_bindings() -> Vec<KeyBinding> {
-    vec![
+    let mut bindings = vec![
         KeyBinding::new("alt-left", GoBack, None),
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-1", ShowLibrary, None),
         KeyBinding::new("ctrl-k", TogglePalette, None),
         KeyBinding::new("ctrl-,", ShowSettings, None),
         KeyBinding::new("ctrl-q", Quit, None),
-    ]
+        KeyBinding::new("escape", CloseReading, None),
+    ];
+    bindings.extend(crate::reader_view::key_bindings());
+    bindings
 }
 
 /// Default window size when nothing was saved.
