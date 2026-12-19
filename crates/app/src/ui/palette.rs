@@ -732,18 +732,23 @@ impl Render for Palette {
                     .child(icon(Icon::Search, 18.0, c.text_muted))
                     .child(div().flex_1().min_w_0().child(self.field.clone())),
             )
-            .child(smooth_scroll(
-                &self.scroll,
-                div()
-                    .id("palette-results")
-                    .debug_selector(|| "palette-results".into())
-                    .flex_1()
-                    .min_h_0()
-                    .max_h(height * 0.5)
-                    .overflow_y_scroll()
-                    .track_scroll(self.scroll.handle())
-                    .p(px(6.0))
-                    .children(list),
+            .child(super::scrollbar::scrollbar(
+                "palette-results",
+                self.scroll.handle(),
+                smooth_scroll(
+                    &self.scroll,
+                    div()
+                        .id("palette-results")
+                        .debug_selector(|| "palette-results".into())
+                        .flex_1()
+                        .min_h_0()
+                        .max_h(height * 0.5)
+                        .overflow_y_scroll()
+                        .track_scroll(self.scroll.handle())
+                        .p(px(6.0))
+                        .pr(super::scrollbar::LANE)
+                        .children(list),
+                ),
             ))
             .child(
                 div()

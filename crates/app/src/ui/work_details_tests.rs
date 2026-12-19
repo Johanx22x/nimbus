@@ -1213,7 +1213,7 @@ fn the_arrows_page_the_row_to_its_end_and_back(cx: &mut TestAppContext) {
 
 /// The page over [`fake_with_many`] `w` × `h`, with its related works'
 /// row.
-fn many_rig(cx: &mut TestAppContext, w: f32, h: f32) -> (Rig<'_>, CoverRow) {
+pub(crate) fn many_rig(cx: &mut TestAppContext, w: f32, h: f32) -> (Rig<'_>, CoverRow) {
     let fake = fake_with_many();
     let rig = rig_with(cx, &fake, inline_runner(), w, h, key(MediaKind::Anime, 1));
     let row = rig

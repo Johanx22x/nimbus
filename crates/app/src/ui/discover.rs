@@ -2265,7 +2265,11 @@ impl DiscoverView {
                     }
                 }),
             )
-            .child(smooth_scroll(&self.smooth, list))
+            .child(super::scrollbar::scrollbar(
+                "discover-grid",
+                self.smooth.handle(),
+                smooth_scroll(&self.smooth, list),
+            ))
             .into_any_element()
     }
 }
@@ -3097,6 +3101,23 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(f.fake.count("browse"), 2);
         assert_eq!(ids(&view, cx).len(), 60);
+    }
+
+    #[gpui::test]
+    fn a_grid_that_overflows_has_a_scrollbar(cx: &mut TestAppContext) {
+        let f = fixture(None, cx);
+        anime(&f, 1..=60);
+        let (view, cx) = windowed(&f, cx);
+        cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+        view.update(cx, |v, cx| v.set_visible(true, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let grid = cx.debug_bounds("discover-grid-scrollbar").expect("a bar");
+        let view_right = cx.update(|window, _| window.viewport_size().width);
+        assert!(grid.right() <= view_right, "{grid:?}");
     }
 
     #[gpui::test]
