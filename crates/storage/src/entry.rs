@@ -221,6 +221,8 @@ pub struct NewEdit {
     pub base: FieldValue,
     /// Not sent before this time.
     pub not_before: Option<Timestamp>,
+    /// The field whose edit this one is a side effect of.
+    pub cause: Option<EntryField>,
 }
 
 type EditRow = (
@@ -231,20 +233,23 @@ type EditRow = (
     String,
     String,
     Option<i64>,
+    Option<String>,
     i64,
     i64,
     Option<String>,
 );
 
 fn edit_from(r: EditRow) -> Result<QueuedEdit> {
-    let (id, kind, rid, field, value, base, not_before, at, attempts, error) = r;
+    let (id, kind, rid, field, value, base, not_before, cause, at, attempts, error) = r;
+    let field_of = |f: &str| EntryField::from_key(f).map_err(|_| invalid("an unknown field"));
     Ok(QueuedEdit {
         id: EditId::from_raw(id),
         key: key_of(&kind, &rid)?,
-        field: EntryField::from_key(&field).map_err(|_| invalid("an unknown field"))?,
+        field: field_of(&field)?,
         value: decode(&value)?,
         base: decode(&base)?,
         not_before: not_before.map(Timestamp::from_millis),
+        cause: cause.as_deref().map(field_of).transpose()?,
         enqueued_at: Timestamp::from_millis(at),
         attempts: to_u32(attempts, "attempts")?,
         last_error: error,
@@ -290,8 +295,8 @@ impl Store {
     pub fn entry_edits(&self, tracker: &TrackerKey) -> Result<Vec<QueuedEdit>> {
         self.read(|tx| {
             let mut stmt = tx.prepare(&format!(
-                "SELECT id, remote_kind, remote_id, field, value, base, not_before, enqueued_at,
-                        attempts, last_error
+                "SELECT id, remote_kind, remote_id, field, value, base, not_before, cause,
+                        enqueued_at, attempts, last_error
                  FROM entry_edits WHERE tracker = ?1 AND {OWNED} ORDER BY id"
             ))?;
             let rows = stmt
@@ -307,6 +312,7 @@ impl Store {
                         r.get(7)?,
                         r.get(8)?,
                         r.get(9)?,
+                        r.get(10)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<EditRow>>>()?;
@@ -575,8 +581,14 @@ fn queue_in(
         )
         .optional()?;
     let value = encode(&e.value);
+    let cause = e.cause.as_ref().map(EntryField::key);
     let base = match &pending {
         Some((id, old, _)) if *old == value => {
+            // The user set by hand what a side effect had set: it is the
+            // user's now, and no longer waits for its cause.
+            if cause.is_none() {
+                tx.execute("UPDATE entry_edits SET cause = NULL WHERE id = ?1", [id])?;
+            }
             return Ok(EditQueued::Unchanged(EditId::from_raw(*id)));
         }
         Some((_, _, base)) => base.clone(),
@@ -584,6 +596,8 @@ fn queue_in(
     };
     if let Some((id, _, _)) = pending {
         tx.execute("DELETE FROM entry_edits WHERE id = ?1", [id])?;
+        // The side effects of the edit replaced go with it.
+        drop_caused_in(tx, tracker, owner, &e.key, &field)?;
     }
     // A removal always goes: its base is a fingerprint, never its value.
     if value == base {
@@ -591,8 +605,8 @@ fn queue_in(
     }
     let id: i64 = tx.query_row(
         "INSERT INTO entry_edits (tracker, owner, remote_kind, remote_id, field, value, base,
-                                  not_before, enqueued_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
+                                  not_before, cause, enqueued_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
         params![
             tracker.as_str(),
             owner.as_str(),
@@ -602,11 +616,99 @@ fn queue_in(
             value,
             base,
             e.not_before.map(Timestamp::as_millis),
+            cause,
             at.as_millis(),
         ],
         |r| r.get(0),
     )?;
     Ok(EditQueued::Queued(EditId::from_raw(id)))
+}
+
+/// Removes the side effects of `cause` queued for `key`.
+fn drop_caused_in(
+    tx: &Transaction<'_>,
+    tracker: &TrackerKey,
+    owner: &AccountId,
+    key: &EntryKey,
+    cause: &str,
+) -> Result<usize> {
+    Ok(tx.execute(
+        "DELETE FROM entry_edits WHERE tracker = ?1 AND owner = ?2 AND remote_kind = ?3
+             AND remote_id = ?4 AND cause = ?5",
+        params![
+            tracker.as_str(),
+            owner.as_str(),
+            key.kind.as_str(),
+            key.id.as_str(),
+            cause
+        ],
+    )?)
+}
+
+impl Store {
+    /// Removes the side effects of the edit of `cause` queued for `key`:
+    /// its cause was dropped, or gave way to the tracker. Returns how
+    /// many went.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub fn entry_edits_drop_caused(
+        &self,
+        tracker: &TrackerKey,
+        owner: &AccountId,
+        key: &EntryKey,
+        cause: &EntryField,
+    ) -> Result<usize> {
+        let (tracker, owner, key, cause) =
+            (tracker.clone(), owner.clone(), key.clone(), cause.key());
+        self.write(move |tx| drop_caused_in(tx, &tracker, &owner, &key, &cause))
+    }
+
+    /// Arms the removals whose undo window ended by `now`, while the app
+    /// is open: they are sent from now on, even after a restart. Returns
+    /// how many.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub fn entry_removals_arm(&self, tracker: &TrackerKey, now: Timestamp) -> Result<usize> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            Ok(tx.execute(
+                "UPDATE entry_edits SET not_before = NULL
+                 WHERE tracker = ?1 AND field = 'delete' AND not_before <= ?2",
+                params![tracker.as_str(), now.as_millis()],
+            )?)
+        })
+    }
+
+    /// Cancels every removal whose undo window had not run out when the
+    /// app last closed: at start, before any pass. The entry stays; any
+    /// account's, since the window ran in an earlier run. Returns how many.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub fn entry_removals_cancel_unarmed(&self, tracker: &TrackerKey) -> Result<usize> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            let n = tx.execute(
+                "DELETE FROM entry_edits
+                 WHERE tracker = ?1 AND field = 'delete' AND not_before IS NOT NULL",
+                [tracker.as_str()],
+            )?;
+            tx.execute(
+                "DELETE FROM entry_conflicts WHERE tracker = ?1 AND field = 'delete'
+                     AND NOT EXISTS (SELECT 1 FROM entry_edits e WHERE e.tracker = ?1
+                         AND e.owner = entry_conflicts.owner AND e.field = 'delete'
+                         AND e.remote_kind = entry_conflicts.remote_kind
+                         AND e.remote_id = entry_conflicts.remote_id)",
+                [tracker.as_str()],
+            )?;
+            Ok(n)
+        })
+    }
 }
 
 #[cfg(test)]

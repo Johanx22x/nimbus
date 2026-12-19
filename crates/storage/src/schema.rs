@@ -257,7 +257,9 @@ ALTER TABLE tracker_links ADD COLUMN rewatch_from INTEGER CHECK (rewatch_from >=
 /// - `entry_edits` is the entry outbox: one row per work, account and
 ///   field, with the value to set, the tracker's value when the user
 ///   first changed it (`base`) and, for a removal, the end of its undo
-///   window (`not_before`). Values are encoded by `storage::entry`.
+///   window (`not_before`, cleared once the window ran out while the app
+///   was open). A side effect names the field that caused it (`cause`).
+///   Values are encoded by `storage::entry`.
 ///   A newer edit of the same field replaces the row with a new id at the
 ///   back of the queue, keeping the base. An edit back to the base
 ///   deletes the row. A removal (`field = 'delete'`) and a favourite
@@ -278,6 +280,7 @@ CREATE TABLE entry_edits (
     value       TEXT NOT NULL,
     base        TEXT NOT NULL,
     not_before  INTEGER,
+    cause       TEXT CHECK (cause IS NULL OR length(cause) BETWEEN 1 AND 1024),
     enqueued_at INTEGER NOT NULL,
     attempts    INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     last_error  TEXT,

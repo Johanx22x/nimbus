@@ -32,6 +32,7 @@ fn queued(id: i64, work: u64, field: EntryField, value: FieldValue) -> QueuedEdi
         value,
         base: FieldValue::Flag(false),
         not_before: None,
+        cause: None,
         enqueued_at: Timestamp::EPOCH,
         attempts: 0,
         last_error: None,

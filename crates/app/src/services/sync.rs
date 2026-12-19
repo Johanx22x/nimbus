@@ -492,6 +492,14 @@ impl Engine {
         };
         // Whether an account was signed in when the last run stopped: if
         // not, nobody is until a session opens, whatever token is kept.
+        // A removal whose undo window was still open when the app last
+        // closed is cancelled: nothing is removed without its window
+        // running out while the app is open.
+        match store.entry_removals_cancel_unarmed(&key) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("{n} removals were cancelled at start"),
+            Err(e) => tracing::warn!("cannot cancel the removals left from the last run: {e}"),
+        }
         let open = store.tracker_session_open(&key).unwrap_or_else(|e| {
             tracing::error!("cannot read whether a session is open: {e}");
             false
@@ -1026,6 +1034,7 @@ impl Engine {
 
     /// Runs one pass.
     pub fn cycle(&mut self, now: SystemTime) -> Report {
+        self.arm_removals(now);
         let s = match self.ensure_session(now) {
             Ok(s) => s,
             Err(report) => return *report,

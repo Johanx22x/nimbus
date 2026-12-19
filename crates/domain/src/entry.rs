@@ -363,11 +363,12 @@ impl fmt::Display for FormatScore {
 // ---------------------------------------------------------------------------
 // Dates.
 
-/// A date the user may know only in part: a year, a year and month, or
-/// a whole date. A day needs its month.
+/// A date the user may know only in part: a year, a year and month, a
+/// whole date, or a month (and day) without its year, as the tracker
+/// allows. A day needs its month.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FuzzyDate {
-    year: u16,
+    year: Option<u16>,
     month: Option<u8>,
     day: Option<u8>,
 }
@@ -380,14 +381,30 @@ impl FuzzyDate {
     /// [`ParseError`] for a year outside 1900 to 2200, a month outside 1
     /// to 12, a day the month does not have, or a day without a month.
     pub fn new(year: u16, month: Option<u8>, day: Option<u8>) -> Result<Self, ParseError> {
-        let bad = || ParseError::new("date", &format!("{year}-{month:?}-{day:?}"));
-        if !(1900..=2200).contains(&year) {
+        Self::partial(Some(year), month, day)
+    }
+
+    /// A checked date whose year may be unknown; it then needs a month.
+    ///
+    /// # Errors
+    ///
+    /// As [`FuzzyDate::new`], and for a date with neither year nor month.
+    pub fn partial(
+        year: Option<u16>,
+        month: Option<u8>,
+        day: Option<u8>,
+    ) -> Result<Self, ParseError> {
+        let bad = || ParseError::new("date", &format!("{year:?}-{month:?}-{day:?}"));
+        if year.is_some_and(|y| !(1900..=2200).contains(&y)) || (year.is_none() && month.is_none())
+        {
             return Err(bad());
         }
+        // Without a year, the 29th of February may be any leap year's.
+        let leap = year.unwrap_or(2000);
         match (month, day) {
             (None, Some(_)) => return Err(bad()),
             (Some(m), _) if !(1..=12).contains(&m) => return Err(bad()),
-            (Some(m), Some(d)) if d == 0 || d > days_in_month(year, m) => return Err(bad()),
+            (Some(m), Some(d)) if d == 0 || d > days_in_month(leap, m) => return Err(bad()),
             _ => {}
         }
         Ok(Self { year, month, day })
@@ -403,16 +420,17 @@ impl FuzzyDate {
     }
 
     /// A date as the tracker sends it, any part possibly missing: `None`
-    /// without a year or when the parts do not make a date; a day without
-    /// its month is dropped.
+    /// with no part, or when the parts do not make a date; a day without
+    /// its month is dropped. A month without its year is kept: it is a
+    /// date the user set, not an empty one.
     #[must_use]
     pub fn from_parts(year: Option<u16>, month: Option<u8>, day: Option<u8>) -> Option<Self> {
-        Self::new(year?, month, month.and(day)).ok()
+        Self::partial(year, month, month.and(day)).ok()
     }
 
-    /// The year.
+    /// The year, if known.
     #[must_use]
-    pub const fn year(self) -> u16 {
+    pub const fn year(self) -> Option<u16> {
         self.year
     }
 
@@ -430,9 +448,13 @@ impl FuzzyDate {
 }
 
 impl fmt::Display for FuzzyDate {
-    /// `2026`, `2026-03` or `2026-03-02`.
+    /// `2026`, `2026-03` or `2026-03-02`; without a year, `--03` or
+    /// `--03-02`, as ISO 8601 writes them.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:04}", self.year)?;
+        match self.year {
+            Some(y) => write!(f, "{y:04}")?,
+            None => write!(f, "-")?,
+        }
         if let Some(m) = self.month {
             write!(f, "-{m:02}")?;
         }
@@ -450,7 +472,14 @@ impl std::str::FromStr for FuzzyDate {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let bad = || ParseError::new("date", s);
         let mut parts = s.split('-');
-        let year = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+        let year = match parts.next().ok_or_else(bad)? {
+            // `--MM`: the first part is empty, and so is the year's.
+            "" if s.starts_with("--") => {
+                parts.next();
+                None
+            }
+            y => Some(y.parse().map_err(|_| bad())?),
+        };
         let mut next = || -> Result<Option<u8>, ParseError> {
             parts
                 .next()
@@ -461,7 +490,7 @@ impl std::str::FromStr for FuzzyDate {
         if parts.next().is_some() {
             return Err(bad());
         }
-        Self::new(year, month, day)
+        Self::partial(year, month, day)
     }
 }
 
@@ -883,7 +912,9 @@ pub fn check(
 /// The changes one edit comes to, its side effects included (approved
 /// with the entry editor's design):
 ///
-/// - Completed fills the finish date with `today` when it is empty.
+/// - Completed fills the finish date with `today` when it is empty, and
+///   the progress (and a manga's volumes) to the known length when it is
+///   lower.
 /// - Current (watching, reading) fills the start date when it is empty.
 /// - The first progress on a planned work makes it Current and fills the
 ///   start date when it is empty.
@@ -897,6 +928,9 @@ pub fn check(
 /// and sent explicitly with the edit: if the tracker fills a field by
 /// itself, it finds it set already, and nothing is applied twice. `now`
 /// is the entry as shown, pending edits included.
+///
+/// The first change is `change` itself; the rest are its side effects,
+/// each sent only with it.
 #[must_use]
 pub fn with_side_effects(
     change: &EntryChange,
@@ -916,6 +950,13 @@ pub fn with_side_effects(
         .then_some(EntryChange::Completed(Some(today)));
     match change {
         EntryChange::Status(ListStatus::Completed) if now.status != Some(ListStatus::Completed) => {
+            // Finished means all of it, when its length is known.
+            if let Some(t) = work.total.filter(|t| *t > now.progress) {
+                out.push(EntryChange::Progress(t));
+            }
+            if let Some(v) = work.volumes.filter(|v| work.manga && *v > now.volumes) {
+                out.push(EntryChange::Volumes(v));
+            }
             out.extend(finish);
         }
         EntryChange::Status(ListStatus::Current) if now.status != Some(ListStatus::Current) => {
@@ -989,8 +1030,13 @@ pub struct QueuedEdit {
     pub value: FieldValue,
     /// The tracker's value when the user first changed the field.
     pub base: FieldValue,
-    /// Not sent before this time: a removal's undo window.
+    /// Not sent before this time: a removal's undo window. `None` for a
+    /// removal whose window ran out while the app was open.
     pub not_before: Option<Timestamp>,
+    /// The field whose edit this one is a side effect of
+    /// ([`with_side_effects`]); `None` for one the user made. It is sent
+    /// only with its cause, and goes when its cause is dropped.
+    pub cause: Option<EntryField>,
     /// When the user last changed the field.
     pub enqueued_at: Timestamp,
     /// Failed send attempts so far.
@@ -1043,9 +1089,9 @@ pub enum Decision {
 ///
 /// - the tracker has this device's value: done;
 /// - only this device changed it (the tracker still has the base): send;
-/// - both changed it: progress, volumes and repeats that both went up
-///   take the higher (sent only when it is this device's); anything else
-///   asks.
+/// - both changed it: progress and volumes that both went up take the
+///   higher (sent only when it is this device's); anything else asks,
+///   repeats included (two rewatches counted apart are not one).
 ///
 /// Two-valued fields (private, hidden, membership of one list) can never
 /// ask: when both sides changed one, both changed it to the same value.
@@ -1064,7 +1110,7 @@ pub fn decide(
         return Decision::Send(device.clone());
     }
     if let (
-        EntryField::Progress | EntryField::Volumes | EntryField::Repeat,
+        EntryField::Progress | EntryField::Volumes,
         FieldValue::Count(b),
         FieldValue::Count(d),
         FieldValue::Count(t),

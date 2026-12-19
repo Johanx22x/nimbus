@@ -96,6 +96,13 @@ struct State {
     pages: BTreeMap<RemoteId, WorkPage>,
     score_format: Option<ScoreFormat>,
     favourites: BTreeMap<(MediaKind, RemoteId), bool>,
+    /// The next favourite toggles are undone at once, as by a toggle
+    /// made elsewhere at the same moment.
+    raced_toggles: u32,
+    /// Reads of one entry fail with this.
+    failed_reads: BTreeMap<RemoteId, Error>,
+    /// The next saves answer but keep nothing.
+    ignored_saves: u32,
 }
 
 /// What the work page's reads answer for one work.
@@ -229,6 +236,23 @@ impl FakeTracker {
         self.lock().favourites.insert((kind, media), on);
     }
 
+    /// The next `n` favourite toggles are undone by another at the same
+    /// moment: the state read after is the one before.
+    pub fn race_toggles(&self, n: u32) {
+        self.lock().raced_toggles = n;
+    }
+
+    /// Every read of the entry for `media` fails with `error`, until
+    /// cleared with [`clear_refusals`](Self::clear_refusals).
+    pub fn fail_reads(&self, media: RemoteId, error: Error) {
+        self.lock().failed_reads.insert(media, error);
+    }
+
+    /// The next `n` saves answer as if made, but keep nothing.
+    pub fn ignore_saves(&self, n: u32) {
+        self.lock().ignored_saves = n;
+    }
+
     /// Whether a work is a favourite now.
     #[must_use]
     pub fn is_favourite(&self, kind: MediaKind, media: RemoteId) -> bool {
@@ -265,7 +289,9 @@ impl FakeTracker {
 
     /// Ends every [`refuse_updates`](Self::refuse_updates).
     pub fn clear_refusals(&self) {
-        self.lock().refused.clear();
+        let mut s = self.lock();
+        s.refused.clear();
+        s.failed_reads.clear();
     }
 
     /// While set, every list read fails with `error`; other calls go
@@ -551,6 +577,9 @@ impl Tracker for FakeTracker {
         media: RemoteId,
     ) -> Result<Option<ListEntry>, Error> {
         let mut s = self.call()?;
+        if let Some(e) = s.failed_reads.get(&media) {
+            return Err(e.clone());
+        }
         Ok(find(&mut s, kind, media).cloned())
     }
 
@@ -612,6 +641,12 @@ impl Tracker for FakeTracker {
             let mut new = entry(w.kind, w.media.0, "Untitled", ListStatus::Planning, 0);
             new.entry_id = Some(EntryId(id));
             s.lists.entry(w.kind).or_default().push(new);
+        }
+        if s.ignored_saves > 0 {
+            s.ignored_saves -= 1;
+            return find(&mut s, w.kind, w.media)
+                .cloned()
+                .ok_or(Error::NotFound);
         }
         let format = s.score_format;
         let e = find(&mut s, w.kind, w.media).ok_or(Error::NotFound)?;
@@ -689,9 +724,17 @@ impl Tracker for FakeTracker {
         let now = s.favourites.get(&(kind, media)).copied().unwrap_or(false);
         if now != on {
             s.writes.push(FakeWrite::ToggleFavourite { kind, media });
-            s.favourites.insert((kind, media), on);
+            if s.raced_toggles > 0 {
+                s.raced_toggles -= 1;
+            } else {
+                s.favourites.insert((kind, media), on);
+            }
         }
-        Ok(Favourite { on, blocked: false })
+        let after = s.favourites.get(&(kind, media)).copied().unwrap_or(false);
+        Ok(Favourite {
+            on: after,
+            blocked: false,
+        })
     }
 
     fn create_custom_list(
