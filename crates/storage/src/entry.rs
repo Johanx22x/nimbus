@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The entry outbox: edits of the user's own list entries waiting for a
-//! tracker, one row per work, account and field (schema version 8), and
+//! tracker, one row per work, account and field (schema version 7), and
 //! the questions about them (ADR 0016, entry fields).
 //!
 //! Like the progress outbox, delivery is at least once and every row

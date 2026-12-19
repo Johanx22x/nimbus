@@ -252,14 +252,7 @@ const V6: &str = r"
 ALTER TABLE tracker_links ADD COLUMN rewatch_from INTEGER CHECK (rewatch_from >= 0);
 ";
 
-/// Version 7 is the M2 downloads migration, on its own branch. Until it
-/// merges this placeholder holds its number. It changes nothing. Version 8
-/// below must stay 8, so the merge replaces this line with the real
-/// migration, and no database migrated on this branch alone is ever
-/// released.
-const V7: &str = "";
-
-/// Version 8: editing the user's own entry (ADR 0016, entry fields).
+/// Version 7: editing the user's own entry (ADR 0016, entry fields).
 ///
 /// - `entry_edits` is the entry outbox: one row per work, account and
 ///   field, with the value to set, the tracker's value when the user
@@ -274,7 +267,7 @@ const V7: &str = "";
 ///   values: one row per work, account and field, with the base, both
 ///   values and when each changed. A removal's question also keeps the
 ///   tracker's entry as it is now (`remote_entry`).
-const V8: &str = r"
+const V7: &str = r"
 CREATE TABLE entry_edits (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     tracker     TEXT NOT NULL,
@@ -316,7 +309,6 @@ const LIST: &[M<'static>] = &[
     M::up(V5),
     M::up(V6),
     M::up(V7),
-    M::up(V8),
 ];
 
 /// Every migration, oldest first.

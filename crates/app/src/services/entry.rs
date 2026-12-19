@@ -6,7 +6,7 @@
 //! the rest), and how a queued edit shows before the tracker has it.
 //!
 //! Every edit goes through the sync worker into the entry outbox
-//! (`entry_edits`, schema version 8), so it is kept offline, sent and
+//! (`entry_edits`, schema version 7), so it is kept offline, sent and
 //! retried like reading progress (ADR 0007), and settled by the entry
 //! rows of ADR 0016. It shows at once: the services lay the edits the
 //! worker holds, and the ones it has not answered yet, over the lists

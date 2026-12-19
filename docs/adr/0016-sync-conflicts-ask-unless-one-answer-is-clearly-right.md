@@ -122,7 +122,7 @@ once more, so it is not taken for a change made on the tracker.
 
 **Entry fields (the work page's editor).** Every other field of an
 entry the user can set is queued as its own row (`entry_edits`, schema
-version 8): status, progress, volumes, score, start and finish dates,
+version 7): status, progress, volumes, score, start and finish dates,
 repeat, notes, private, hidden from status lists, and one row per custom
 list ticked or unticked, by name. A newer edit of the same field
 replaces the row and keeps the first one's base; one back to the base
@@ -210,11 +210,8 @@ and image addresses are checked again against the adapter's hosts.
 - A start shows the lists of the last pass immediately; they can be as
   old as that pass.
 - Database version 5 adds two tables, and this device's side of the
-  base to the links; version 6 adds the rewatch; version 8 adds the
-  entry edits and their questions. Version 7 is the M2 downloads
-  migration, which lives on its own branch. Until the two meet, the
-  entry branch carries an empty placeholder in its place. No database
-  migrated by one without the other is released. The folder is private to the user (0700) and the
+  base to the links; version 6 adds the rewatch; version 7 adds the
+  entry edits and their questions. The folder is private to the user (0700) and the
   database files 0600, tightened on every open. The lists kept leave
   out each entry's notes and other details: no screen needs them on
   the first frame. An edit made before the first pass of a run takes

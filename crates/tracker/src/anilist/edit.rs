@@ -11,7 +11,7 @@
 //!   is left out is not changed. `score` is "in the user's chosen scoring
 //!   method", `scoreRaw` the 100-point value; `repeat` is 0 to 1000 and
 //!   `notes` up to 6000 characters. A date is a `FuzzyDateInput` whose
-//!   parts may all be null, which is how open clients (Taiga, MAL-Sync)
+//!   parts may all be null, which is how other open-source clients
 //!   clear one; that it clears is inferred from them, not documented.
 //! - No server-side side effect is documented: nothing says the server
 //!   fills a start or finish date, moves a planned entry to current, sets
@@ -24,9 +24,9 @@
 //!   own format, and read back both in that format (`ownScore: score`,
 //!   which "returns the score in the provided format", the owner's when
 //!   none is given) and on the 100-point scale. The app's own conversion
-//!   ([`domain::entry::FormatScore::to_points`]) follows Taiga's
-//!   `anilist_ratings.cpp` and `anilist_util.cpp`, and only orders and
-//!   compares scores.
+//!   ([`domain::entry::FormatScore::to_points`]) uses the same thresholds
+//!   as other open-source clients (no code taken from them), and only
+//!   orders and compares scores.
 //! - `ToggleFavourite` flips the favourite: it is not idempotent. It is
 //!   only ever sent after a fresh read of `Media.isFavourite` that differs
 //!   from what is wanted, and the state is read again after it.
