@@ -295,8 +295,8 @@ pub struct DiscoverView {
     /// The focus of the controls that show their tooltip under them
     /// while focused from the keyboard, by name.
     hint_focus: HashMap<SharedString, gpui::FocusHandle>,
-    /// Where each slider's track was drawn, for a press on it.
-    tracks: Rc<std::cell::RefCell<HashMap<filters::Slider, Bounds<Pixels>>>>,
+    /// Each slider's drag, between frames.
+    sliders: std::cell::RefCell<HashMap<filters::Slider, crate::ui::slider::SliderState>>,
 }
 
 impl EventEmitter<Navigate> for DiscoverView {}
@@ -560,7 +560,7 @@ impl DiscoverView {
             studio_read: None,
             studio_resume: None,
             hint_focus: HashMap::new(),
-            tracks: Rc::default(),
+            sliders: std::cell::RefCell::default(),
         };
         this.reindex(cx);
         this.follow_title_language(cx);

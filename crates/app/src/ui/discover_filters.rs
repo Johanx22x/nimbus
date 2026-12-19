@@ -23,13 +23,12 @@
 //! height, and chips are laid out in rows here from their measured text
 //! rather than left to wrap.
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, DragMoveEvent, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
+    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px, relative,
 };
 use tracker::{CountRange, Country, SourceMaterial};
@@ -46,6 +45,7 @@ use crate::{
     ui::{
         focusable,
         icons::{Icon, icon},
+        slider::Phase,
     },
 };
 
@@ -79,10 +79,8 @@ const OPTION_GAP: Pixels = px(6.0);
 /// Between a panel cell's label and its control.
 const CELL_GAP: Pixels = px(10.0);
 
-/// A range: its track and the line of its ends under it.
-const TRACK_H: Pixels = px(22.0);
+/// The line of a range's ends under its track.
 const ENDS_H: Pixels = px(16.0);
-const KNOB: Pixels = px(16.0);
 
 /// The "In my lists" switch.
 const PRESENCE_H: Pixels = px(44.0);
@@ -129,20 +127,6 @@ pub enum Knob {
     Lo,
     /// The upper end.
     Hi,
-}
-
-/// A knob being dragged.
-#[derive(Clone, Copy, Debug)]
-struct Dragged(Slider, Knob);
-
-/// What a dragged knob draws under the pointer: nothing, the knob itself
-/// moves.
-struct NoGhost;
-
-impl Render for NoGhost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
 }
 
 impl Slider {
@@ -253,14 +237,6 @@ pub fn value_at(slider: Slider, frac: f32, newest_year: u16) -> u32 {
     )] // Spans of a few thousand at most.
     let step = ((hi - lo) as f32 * frac.clamp(0.0, 1.0)).round() as u32;
     lo + step
-}
-
-/// The fraction of `slider`'s track at `value`.
-fn frac_of(slider: Slider, value: u32, newest_year: u16) -> f32 {
-    let (lo, hi) = slider.bounds(newest_year);
-    #[allow(clippy::cast_precision_loss)] // Spans of a few thousand at most.
-    let f = (value.clamp(lo, hi) - lo) as f32 / (hi - lo).max(1) as f32;
-    f
 }
 
 /// The value a range shows: "12 – 26", "150+" at an open top, the unit
@@ -1392,14 +1368,67 @@ impl DiscoverView {
         )
     }
 
+    /// The track of `slider`, its knobs at `range`. A drag is drawn as
+    /// it goes; the filters change once, at the release.
+    fn slider_track(
+        &self,
+        slider: Slider,
+        range: CountRange,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (lo, hi) = slider.bounds(self.newest_year());
+        let state = self.sliders.borrow_mut().entry(slider).or_default().clone();
+        let values = if slider == Slider::TagRank {
+            vec![range.min.unwrap_or(lo) - lo]
+        } else {
+            vec![range.min.unwrap_or(lo) - lo, range.max.unwrap_or(hi) - lo]
+        };
+        let this = cx.entity().downgrade();
+        crate::ui::slider::Slider {
+            id: format!("discover-slider-{}", slider.id()).into(),
+            names: if slider == Slider::TagRank {
+                &["lo"]
+            } else {
+                &["lo", "hi"]
+            },
+            max: hi - lo,
+            values,
+            big_step: 10,
+            enabled: true,
+            on,
+            keyboard: true,
+            state,
+            on_slide: Rc::new(move |k, at, phase, _, cx| {
+                let knob = if k == 0 { Knob::Lo } else { Knob::Hi };
+                let _ = this.update(cx, |this, cx| match phase {
+                    // The list reads once, at the release.
+                    Phase::Commit => this.set_slider(slider, knob, lo + at, cx),
+                    Phase::Live | Phase::Cancel => cx.notify(),
+                });
+            }),
+        }
+        .render(cx)
+    }
+
     /// A range slider, or the tag rank's single knob.
-    #[allow(clippy::too_many_lines)] // The label line, the track and its ends.
     fn slider(&self, slider: Slider, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let f = self.filters();
+        let mut f = self.filters();
         let newest = self.newest_year();
         let (lo, hi) = slider.bounds(newest);
+        // A knob being dragged shows where it is: the filters change at
+        // the release.
+        let dragged = self
+            .sliders
+            .borrow()
+            .get(&slider)
+            .and_then(crate::ui::slider::SliderState::dragging);
+        if let Some((k, at)) = dragged {
+            let knob = if k == 0 { Knob::Lo } else { Knob::Hi };
+            set_knob(&mut f, slider, knob, lo + at, newest);
+        }
         let range = slider.range(&f);
         let on = !range.is_open();
         let value = if slider == Slider::TagRank {
@@ -1411,6 +1440,7 @@ impl DiscoverView {
         } else {
             range_text(slider, range, newest, cx)
         };
+        let track = self.slider_track(slider, range, on, cx);
         let unit = |v: u32, top: bool| -> SharedString {
             let text = if top && slider != Slider::Years && slider != Slider::TagRank {
                 format!("{v}+")
@@ -1431,140 +1461,6 @@ impl DiscoverView {
                 _ => text.into(),
             }
         };
-        let knobs: Vec<(Knob, f32)> = if slider == Slider::TagRank {
-            vec![(Knob::Lo, frac_of(slider, range.min.unwrap_or(lo), newest))]
-        } else {
-            vec![
-                (Knob::Lo, frac_of(slider, range.min.unwrap_or(lo), newest)),
-                (Knob::Hi, frac_of(slider, range.max.unwrap_or(hi), newest)),
-            ]
-        };
-        let (from, to) = if slider == Slider::TagRank {
-            (0.0, knobs[0].1)
-        } else {
-            (knobs[0].1, knobs[1].1)
-        };
-        let fill = if on { c.accent } else { c.border_strong };
-        let tracks = self.tracks.clone();
-        let track_id = format!("discover-slider-{}", slider.id());
-        let knob_els: Vec<AnyElement> = knobs
-            .iter()
-            .map(|(knob, frac)| {
-                let (knob, frac) = (*knob, *frac);
-                let selector = format!("{track_id}-{}", if knob == Knob::Lo { "lo" } else { "hi" });
-                let id = SharedString::from(selector.clone());
-                let step = |v: u32, down: bool, (lo, hi): (u32, u32)| {
-                    if down {
-                        v.saturating_sub(1).max(lo)
-                    } else {
-                        (v + 1).min(hi)
-                    }
-                };
-                let el = div()
-                    .id(id)
-                    .debug_selector(move || selector.clone())
-                    .absolute()
-                    .top(px(3.0))
-                    .left(relative(frac))
-                    .ml(-KNOB / 2.0)
-                    .size(KNOB)
-                    .rounded_full()
-                    .bg(c.text)
-                    .border_2()
-                    .border_color(if on { c.accent } else { c.border_strong })
-                    .cursor_pointer()
-                    .on_drag(Dragged(slider, knob), |_, _, _, cx| cx.new(|_| NoGhost))
-                    .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                        let down = match e.keystroke.key.as_str() {
-                            "left" | "down" => true,
-                            "right" | "up" => false,
-                            _ => return,
-                        };
-                        let f = this.filters();
-                        let newest = this.newest_year();
-                        let bounds = slider.bounds(newest);
-                        let r = slider.range(&f);
-                        let now = match knob {
-                            Knob::Lo => r.min.unwrap_or(bounds.0),
-                            Knob::Hi => r.max.unwrap_or(bounds.1),
-                        };
-                        this.set_slider(slider, knob, step(now, down, bounds), cx);
-                        cx.stop_propagation();
-                    }));
-                focusable(el, &theme).into_any_element()
-            })
-            .collect();
-        let track = div()
-            .id(SharedString::from(track_id.clone()))
-            .debug_selector(move || track_id.clone())
-            .relative()
-            .h(TRACK_H)
-            .w_full()
-            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<Dragged>, _, cx| {
-                let Dragged(s, knob) = *e.drag(cx);
-                if s != slider {
-                    return;
-                }
-                let b = e.bounds;
-                let frac = (e.event.position.x - b.left()) / b.size.width.max(px(1.0));
-                let value = value_at(slider, frac, this.newest_year());
-                this.set_slider(slider, knob, value, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let Some(b) = this.tracks.borrow().get(&slider).copied() else {
-                        return;
-                    };
-                    let frac = (e.position.x - b.left()) / b.size.width.max(px(1.0));
-                    let newest = this.newest_year();
-                    let value = value_at(slider, frac, newest);
-                    // The nearer knob moves to where the track was pressed.
-                    let f = this.filters();
-                    let r = slider.range(&f);
-                    let (lo, hi) = slider.bounds(newest);
-                    let knob = if slider == Slider::TagRank
-                        || value.abs_diff(r.min.unwrap_or(lo))
-                            <= value.abs_diff(r.max.unwrap_or(hi))
-                    {
-                        Knob::Lo
-                    } else {
-                        Knob::Hi
-                    };
-                    this.set_slider(slider, knob, value, cx);
-                }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(9.0))
-                    .h(px(4.0))
-                    .rounded(px(2.0))
-                    .bg(c.border_strong),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(9.0))
-                    .h(px(4.0))
-                    .left(relative(from))
-                    .w(relative((to - from).max(0.0)))
-                    .rounded(px(2.0))
-                    .bg(fill),
-            )
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        tracks.borrow_mut().insert(slider, bounds);
-                    },
-                    |_, (), _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .children(knob_els);
         let value_el = div()
             .flex_none()
             .font_weight(theme.weights.semibold)

@@ -106,6 +106,13 @@ impl SliderState {
         out
     }
 
+    /// Focuses thumb `knob`, as Tab would.
+    #[cfg(test)]
+    pub fn focus_for_test(&self, knob: usize, window: &mut Window, cx: &mut App) {
+        let focus = self.focus(knob, cx);
+        window.focus(&focus, cx);
+    }
+
     /// The focus handle of thumb `knob`, made on first use.
     fn focus(&self, knob: usize, cx: &mut App) -> FocusHandle {
         let mut inner = self.0.borrow_mut();
