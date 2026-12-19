@@ -372,3 +372,101 @@ fn after_a_drag_the_keys_still_walk_the_row_from_the_card_pressed(cx: &mut TestA
     rig.draw();
     assert_eq!(focused(&mut rig), Some(3));
 }
+
+#[gpui::test]
+fn another_button_mid_drag_ends_it_and_the_left_let_go_opens_nothing(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    let routes = routes(&mut rig);
+    let _now = clock(&mut rig);
+    let from = card_centre(&mut rig, 2);
+    let to = from - point(px(60.0), px(0.0));
+    press(&mut rig, from);
+    drag_to(&mut rig, to);
+    assert_eq!(row.scroll().offset().x, px(-60.0));
+    rig.cx
+        .simulate_mouse_down(to, MouseButton::Right, Modifiers::none());
+    rig.cx
+        .simulate_mouse_up(to, MouseButton::Right, Modifiers::none());
+    rig.draw();
+    rig.cx.simulate_mouse_move(to, None, Modifiers::none());
+    rig.draw();
+    release(&mut rig, to);
+    assert!(
+        routes.lock().unwrap().is_empty(),
+        "the left let-go opened nothing"
+    );
+    assert_eq!(
+        row.scroll().offset().x,
+        px(-60.0),
+        "the row stays where the drag left it"
+    );
+}
+
+#[gpui::test]
+fn a_press_on_a_card_cut_off_at_the_edge_does_not_pull_it_in_while_dragging(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    let _now = clock(&mut rig);
+    // The first card half out past the row's start.
+    let card = rig.bounds("work-related-0").expect("the first card");
+    let half = -card.size.width / 2.0;
+    row.scroll().set_offset(point(half, px(0.0)));
+    rig.view.update(rig.cx, |_, cx| cx.notify());
+    rig.draw();
+    let strip = rig.bounds("work-related-row-strip").expect("the strip");
+    let card = rig.bounds("work-related-0").expect("the first card");
+    assert!(card.left() < strip.left(), "{card:?} starts out of view");
+    let from = point(card.right() - px(10.0), card.top() + px(20.0));
+    press(&mut rig, from);
+    assert_eq!(
+        row.scroll().offset().x,
+        half,
+        "the press did not pull it in"
+    );
+    drag_to(&mut rig, from - point(px(30.0), px(0.0)));
+    assert_eq!(
+        row.scroll().offset().x,
+        half - px(30.0),
+        "the row follows the pointer only"
+    );
+    release(&mut rig, from - point(px(30.0), px(0.0)));
+    rig.draw();
+    assert_eq!(
+        row.scroll().offset().x,
+        half - px(30.0),
+        "nor after the let-go"
+    );
+}
+
+#[gpui::test]
+fn a_release_lost_outside_the_window_leaves_the_row_be(cx: &mut TestAppContext) {
+    let (mut rig, row) = many_rig(cx, 1600.0, 3200.0);
+    let routes = routes(&mut rig);
+    let _now = clock(&mut rig);
+    let from = card_centre(&mut rig, 2);
+    press(&mut rig, from);
+    drag_to(&mut rig, from - point(px(60.0), px(0.0)));
+    // The button let go outside the window: no up event, and the pointer
+    // comes back with no button held.
+    rig.cx
+        .simulate_mouse_move(from - point(px(200.0), px(0.0)), None, Modifiers::none());
+    rig.draw();
+    assert_eq!(row.scroll().offset().x, px(-60.0), "the row stayed put");
+    rig.cx
+        .simulate_mouse_move(from - point(px(400.0), px(0.0)), None, Modifiers::none());
+    rig.draw();
+    assert_eq!(
+        row.scroll().offset().x,
+        px(-60.0),
+        "a plain move drags nothing"
+    );
+    let at = card_centre(&mut rig, 3);
+    rig.cx.simulate_click(at, Modifiers::none());
+    rig.draw();
+    assert_eq!(
+        routes.lock().unwrap().len(),
+        1,
+        "the next click opens a card"
+    );
+}

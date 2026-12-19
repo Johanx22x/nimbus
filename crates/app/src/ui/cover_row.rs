@@ -759,8 +759,15 @@ fn on_move(
                 cx.notify(view);
                 return;
             }
-            if !held && g.press.take().is_some_and(|p| p.dragging) {
-                cx.notify(view);
+            if !held && let Some(p) = g.press.take() {
+                // A release lost outside the window, or another button
+                // pressed mid-drag (the platform then reports only that
+                // one): the press is over. If it dragged, the left
+                // let-go still to come must not click the card.
+                g.swallow = p.dragging || p.caught;
+                if p.dragging {
+                    cx.notify(view);
+                }
             }
             if let Some(p) = g.press.as_mut() {
                 if !p.dragging && (e.position.x - p.pointer).abs() > DRAG_SLOP {
@@ -791,14 +798,19 @@ fn on_let_go(row: &CoverRow, view: EntityId, window: &mut Window) {
     window.on_mouse_event({
         let row = row.clone();
         move |e: &MouseUpEvent, phase, window, cx| {
-            if e.button != MouseButton::Left {
-                return;
-            }
+            let left = e.button == MouseButton::Left;
             let mut g = row.grip.borrow_mut();
             if phase == DispatchPhase::Bubble {
-                if std::mem::take(&mut g.swallow) {
+                // GPUI fires a card's click on the release of any button
+                // after a left press on it, so another button let go
+                // mid-drag would open the card too.
+                let mid_drag = g.press.as_ref().is_some_and(|p| p.dragging || p.caught);
+                if std::mem::take(&mut g.swallow) || (!left && mid_drag) {
                     cx.stop_propagation();
                 }
+                return;
+            }
+            if !left {
                 return;
             }
             if g.bar.take().is_some() {
