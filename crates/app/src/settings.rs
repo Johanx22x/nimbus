@@ -10,7 +10,9 @@
 //! left alone: the app runs with defaults and does not overwrite it.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write as _},
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -472,7 +474,9 @@ impl SettingsStore {
     }
 
     /// Writes the file atomically: a temporary file in the same directory,
-    /// then a rename. Does nothing if the file on disk did not parse.
+    /// flushed to disk, then a rename. Does nothing if the file on disk
+    /// did not parse. The file is private (0600), as is a folder created
+    /// for it (0700): it lists the library folders and what was read.
     ///
     /// # Errors
     ///
@@ -483,9 +487,23 @@ impl SettingsStore {
         }
         let text = toml::to_string_pretty(&self.settings).map_err(io::Error::other)?;
         let dir = self.path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         let tmp = self.path.with_extension("toml.tmp");
-        fs::write(&tmp, text)?;
+        // A leftover from a crash is replaced, never written through.
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
         fs::rename(&tmp, &self.path)
     }
 }
@@ -493,6 +511,29 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_and_a_folder_made_for_it_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("made").join("settings.toml");
+        // A stale temporary file from a crash, readable by anyone.
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, "stale").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        let store = SettingsStore::load(path.clone());
+        store.save().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert!(!tmp.exists());
+
+        let fresh = dir.path().join("new").join("deeper").join("settings.toml");
+        SettingsStore::load(fresh.clone()).save().unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        assert_eq!(mode(fresh.parent().unwrap()), 0o700);
+    }
 
     #[test]
     fn settings_round_trip_through_the_file() {
