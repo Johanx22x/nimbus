@@ -34,7 +34,7 @@ macro_rules! card_fields {
 macro_rules! entry_fields {
     () => {
         concat!(
-            "id status progress progressVolumes score(format: POINT_100) updatedAt ",
+            "id status progress progressVolumes score(format: POINT_100) ownScore: score updatedAt ",
             "hiddenFromStatusLists customLists repeat priority private notes advancedScores ",
             "startedAt { year month day } completedAt { year month day } media { ",
             media_fields!(),
@@ -125,7 +125,7 @@ pub const LIST_OPTIONS: &str = concat!(
 pub const MEDIA_DETAILS: &str = concat!(
     "query MediaDetails($id: Int!, $type: MediaType!) { Media(id: $id, type: $type) { ",
     card_fields!(),
-    " description(asHtml: false) bannerImage updatedAt ",
+    " description(asHtml: false) bannerImage updatedAt isFavourite ",
     "startDate { year month day } endDate { year month day } ",
     "mediaListEntry { ",
     entry_fields!(),
@@ -195,15 +195,32 @@ pub const TAGS: &str = "query Tags { MediaTagCollection { name category isAdult 
 // schema check validates them by introspection only.
 
 /// Creates or changes one list entry. Variables that are left out are not
-/// changed.
+/// changed. `$score` is in the account's own format, `$scoreRaw` the
+/// 100-point copy (sent only when the format changed since the edit); a
+/// date is cleared by a `FuzzyDateInput` whose parts are all null.
 pub const SAVE_ENTRY: &str = concat!(
     "mutation Save($id: Int, $mediaId: Int!, $status: MediaListStatus, $progress: Int, ",
-    "$progressVolumes: Int, $customLists: [String]) { ",
+    "$progressVolumes: Int, $customLists: [String], $score: Float, $scoreRaw: Int, ",
+    "$repeat: Int, $notes: String, $private: Boolean, $hiddenFromStatusLists: Boolean, ",
+    "$startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) { ",
     "SaveMediaListEntry(id: $id, mediaId: $mediaId, status: $status, progress: $progress, ",
-    "progressVolumes: $progressVolumes, customLists: $customLists) { ",
+    "progressVolumes: $progressVolumes, customLists: $customLists, score: $score, ",
+    "scoreRaw: $scoreRaw, repeat: $repeat, notes: $notes, private: $private, ",
+    "hiddenFromStatusLists: $hiddenFromStatusLists, startedAt: $startedAt, ",
+    "completedAt: $completedAt) { ",
     entry_fields!(),
     " } }"
 );
+
+/// Whether the logged-in user has a work among their favourites.
+pub const FAVOURITE: &str = "query Favourite($id: Int!, $type: MediaType!) { \
+    Media(id: $id, type: $type) { id isFavourite isFavouriteBlocked } }";
+
+/// Flips one work's favourite. A toggle, never idempotent: always read
+/// [`FAVOURITE`] first and after.
+pub const TOGGLE_FAVOURITE: &str = "mutation ToggleFavourite($animeId: Int, $mangaId: Int) { \
+    ToggleFavourite(animeId: $animeId, mangaId: $mangaId) { \
+    anime(page: 1, perPage: 1) { pageInfo { total } } } }";
 
 /// Writes the list options of both kinds, each sent whole as just read,
 /// with only the intended `customLists` changed. Always preceded and
@@ -224,7 +241,7 @@ pub const DELETE_ENTRY: &str =
     "mutation DeleteEntry($id: Int!) { DeleteMediaListEntry(id: $id) { deleted } }";
 
 /// Every operation, with its name, for the schema check.
-pub const ALL: [(&str, &str); 16] = [
+pub const ALL: [(&str, &str); 18] = [
     ("VIEWER", VIEWER),
     ("LIST", LIST),
     ("MEDIA", MEDIA),
@@ -241,4 +258,6 @@ pub const ALL: [(&str, &str); 16] = [
     ("SET_LIST_OPTIONS", SET_LIST_OPTIONS),
     ("DELETE_CUSTOM_LIST", DELETE_CUSTOM_LIST),
     ("DELETE_ENTRY", DELETE_ENTRY),
+    ("FAVOURITE", FAVOURITE),
+    ("TOGGLE_FAVOURITE", TOGGLE_FAVOURITE),
 ];

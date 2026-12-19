@@ -78,6 +78,8 @@ struct StoredEntry {
     count: u32,
     volumes_read: u32,
     score: Option<u8>,
+    /// The score in the account's own format, in tenths.
+    format_score: Option<u16>,
     updated_at: Option<u64>,
     custom_lists: Vec<String>,
     hidden: bool,
@@ -109,6 +111,7 @@ impl StoredEntry {
             count: e.progress.count,
             volumes_read: e.progress.volumes,
             score: e.score.map(Score::points),
+            format_score: e.format_score,
             updated_at: e.updated_at.and_then(millis),
             custom_lists: e.custom_lists.clone(),
             hidden: e.hidden_from_status_lists,
@@ -147,7 +150,7 @@ impl StoredEntry {
                 volumes: self.volumes_read,
             },
             score: self.score.and_then(Score::new),
-            format_score: None,
+            format_score: self.format_score.filter(|t| (1..=1000).contains(t)),
             updated_at: self
                 .updated_at
                 .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
@@ -223,6 +226,7 @@ mod tests {
         let mut entry = fake::entry(MediaKind::Anime, 12, "Kite Season", ListStatus::Current, 3);
         entry.cover = ImageUrl::parse("https://img.example.test/cover/12.jpg", HOSTS);
         entry.score = Score::new(80);
+        entry.format_score = Some(80);
         entry.cover_color = Some(tracker::Rgb(0x12, 0xab, 0xef));
         entry.updated_at = Some(UNIX_EPOCH + Duration::from_millis(1_700_000_000_123));
         let mut lists = RemoteSnapshot {

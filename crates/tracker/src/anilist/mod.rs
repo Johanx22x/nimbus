@@ -18,6 +18,7 @@
 
 pub mod catalog;
 pub mod details;
+mod edit;
 mod lists;
 pub mod queries;
 #[cfg(test)]
@@ -432,6 +433,8 @@ struct WireEntry {
     progress: Option<u32>,
     progress_volumes: Option<u32>,
     score: Option<f64>,
+    /// The score in the list owner's own format (`ownScore: score`).
+    own_score: Option<f64>,
     updated_at: Option<i64>,
     hidden_from_status_lists: Option<bool>,
     /// A map from list name to "is in it" (the documented default shape);
@@ -545,7 +548,7 @@ impl WireEntry {
                 volumes,
             },
             score: self.score.and_then(score),
-            format_score: None,
+            format_score: self.own_score.and_then(own_score),
             updated_at: self
                 .updated_at
                 .and_then(|s| u64::try_from(s).ok())
@@ -581,6 +584,28 @@ fn score(points: f64) -> Option<Score> {
     )]
     Score::new(points.round() as u8)
 }
+
+/// The owner-format score in tenths, rounded; 0 means "not scored".
+fn own_score(value: f64) -> Option<u16> {
+    if !(0.05..=100.0).contains(&value) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the range is checked first"
+    )]
+    Some((value * 10.0).round() as u16)
+}
+
+/// The account's score format enum, by name.
+pub(crate) const SCORE_FORMATS: [(&str, crate::ScoreFormat); 5] = [
+    ("POINT_100", crate::ScoreFormat::Point100),
+    ("POINT_10_DECIMAL", crate::ScoreFormat::Point10Decimal),
+    ("POINT_10", crate::ScoreFormat::Point10),
+    ("POINT_5", crate::ScoreFormat::Point5),
+    ("POINT_3", crate::ScoreFormat::Point3),
+];
 
 impl Tracker for Client {
     fn id(&self) -> &'static str {
@@ -916,6 +941,51 @@ impl Tracker for Client {
         Ok(lists::names(&self.read_options(token)?, kind))
     }
 
+    fn list_options(&self, token: &AccessToken) -> Result<crate::ListOptions, Error> {
+        let opts = self.read_options(token)?;
+        let score_format = opts["scoreFormat"].as_str().and_then(|name| {
+            SCORE_FORMATS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, f)| *f)
+        });
+        Ok(crate::ListOptions {
+            score_format,
+            custom_lists: [MediaKind::Anime, MediaKind::Manga]
+                .into_iter()
+                .map(|k| (k, lists::names(&opts, k)))
+                .collect(),
+        })
+    }
+
+    fn save_entry(
+        &self,
+        token: &AccessToken,
+        write: &crate::EntryWrite,
+    ) -> Result<ListEntry, Error> {
+        let vars = edit::save_vars(write)?;
+        self.save(token, write.kind, vars)
+    }
+
+    fn favourite(
+        &self,
+        token: &AccessToken,
+        kind: MediaKind,
+        media: RemoteId,
+    ) -> Result<crate::Favourite, Error> {
+        self.read_favourite(token, kind, media)
+    }
+
+    fn set_favourite(
+        &self,
+        token: &AccessToken,
+        kind: MediaKind,
+        media: RemoteId,
+        on: bool,
+    ) -> Result<crate::Favourite, Error> {
+        self.write_favourite(token, kind, media, on)
+    }
+
     fn create_custom_list(
         &self,
         token: &AccessToken,
@@ -1016,6 +1086,8 @@ fn saved_entry(kind: MediaKind, data: Value) -> Result<ListEntry, Error> {
 mod catalog_tests;
 #[cfg(test)]
 mod details_tests;
+#[cfg(test)]
+mod edit_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]

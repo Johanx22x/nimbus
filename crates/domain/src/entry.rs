@@ -267,7 +267,7 @@ impl FormatScore {
     /// and 35, 60, 85 for the faces.
     ///
     /// The tracker's own conversion is not documented; these are the
-    /// values of a long-standing open client (Taiga), and
+    /// values other open-source clients use, and
     /// [`FormatScore::from_points`] reads each of them back as the score
     /// it came from. The tracker shows the score in the account's own
     /// format, which is what the app shows and sends, so this copy never

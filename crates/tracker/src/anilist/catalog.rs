@@ -251,6 +251,7 @@ struct WireDetails {
     end_date: Option<WireFuzzyDate>,
     media_list_entry: Option<WireEntry>,
     updated_at: Option<i64>,
+    is_favourite: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -646,7 +647,9 @@ impl Client {
             started: more.start_date.and_then(WireFuzzyDate::into_date),
             ended: more.end_date.and_then(WireFuzzyDate::into_date),
             list_entry,
-            favourite: None,
+            // Only the token's account has favourites; without one the
+            // flag says nothing.
+            favourite: token.and(more.is_favourite),
             updated_at: more.updated_at.and_then(|t| u64::try_from(t).ok()),
         })
     }

@@ -113,3 +113,11 @@ fn entries_and_values_convert_both_ways() {
         FormatScore::new(ScoreFormat::Point5, 40)
     );
 }
+
+#[test]
+fn without_a_sync_worker_nothing_can_be_edited() {
+    let s = Services::detached();
+    assert_eq!(s.can_edit(key(1)), Err(EditBlocked::Unavailable));
+    assert_eq!(s.can_favourite(key(1)), Err(EditBlocked::Unavailable));
+    assert_eq!(s.entry_view(key(1)), None);
+}
