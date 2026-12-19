@@ -574,6 +574,7 @@ impl Render for ListDialog {
                 .px(px(22.0))
                 .child(body),
         );
+        let body = super::scrollbar::scrollbar("list-dialog-body", self.scroll.handle(), body);
         super::focus_trap(div().id("list-dialog"), &self.trap)
             .debug_selector(|| "list-dialog".into())
             .w_full()

@@ -1765,7 +1765,11 @@ impl ScheduleView {
             .child(page_row(cb, content));
         div()
             .size_full()
-            .child(smooth_scroll(&self.scroll, scroller))
+            .child(super::scrollbar::scrollbar(
+                "schedule",
+                self.scroll.handle(),
+                smooth_scroll(&self.scroll, scroller),
+            ))
             .into_any_element()
     }
 }

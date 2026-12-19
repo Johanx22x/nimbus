@@ -42,6 +42,8 @@ pub struct LoginView {
     /// Where the account's profile picture is loaded; without it the
     /// card shows the initial only.
     images: Option<Entity<ImageCache>>,
+    /// The login screen's scroll, when the window is too short for it.
+    scroll: gpui::ScrollHandle,
 }
 
 impl LoginView {
@@ -81,6 +83,7 @@ impl LoginView {
             field,
             last_phase: Phase::Idle,
             images: None,
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -535,10 +538,13 @@ fn header_lines(
 /// window at any size, scrolling when the window is too short for it.
 pub fn screen(login: &Entity<LoginView>, cx: &gpui::App) -> gpui::AnyElement {
     let theme = Theme::get(cx);
-    div()
+    let scroll = login.read(cx).scroll.clone();
+    let page = div()
         .id("login-screen")
+        .debug_selector(|| "login-screen".into())
         .size_full()
         .overflow_y_scroll()
+        .track_scroll(&scroll)
         .child(
             div()
                 .min_h_full()
@@ -561,8 +567,8 @@ pub fn screen(login: &Entity<LoginView>, cx: &gpui::App) -> gpui::AnyElement {
                         .child(hint(cx.t("login-pitch"), cx))
                         .child(login.clone()),
                 ),
-        )
-        .into_any_element()
+        );
+    super::scrollbar::scrollbar("login-screen", &scroll, page).into_any_element()
 }
 
 /// The message id naming `language`.

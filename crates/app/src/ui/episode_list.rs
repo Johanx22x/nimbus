@@ -10,14 +10,16 @@
 //!
 //! - up to [`PLAIN_MAX`] rows, or any list the viewport holds whole: the
 //!   rows alone, the next one marked in its own row;
-//! - up to [`FULL_FROM`] less one: a scrollbar beside the rows and a
-//!   button to the next one;
+//! - up to [`FULL_FROM`] less one: the page's scrollbar marks the list
+//!   and names the row under the pointer, and a button goes to the next
+//!   one;
 //! - longer: also a field to jump to a number and a menu of runs of
 //!   [`RANGE`] rows.
 //!
-//! The list scrolls with the page: no scroll container of its own. The
-//! [`super::scrollbar`] beside it maps the whole list onto the
-//! part of its track in view.
+//! The rows are part of the page: no box and no scroll container of their
+//! own. The page's [`super::scrollbar`] is the list's: [`EpisodeNav::overlay`]
+//! hands it where the rows are, the progress and the next row to mark, and
+//! the bubble that names a row.
 
 use std::{
     cell::{Cell, RefCell},
@@ -37,7 +39,7 @@ use super::{
     ButtonKind, action_button,
     icons::{Icon, icon},
     input::{FieldEvent, TextField},
-    scrollbar::{self, Marks, ScrollbarState},
+    scrollbar::{self, Marks, Overlay, ScrollbarState},
     select::{Select, SelectEvent},
     tracked::TrackedHost,
 };
@@ -69,9 +71,6 @@ pub const FULL_FROM: usize = 101;
 /// The rows in each run of the menu.
 pub const RANGE: usize = 100;
 
-/// The width of the scrollbar's column.
-pub const BAR_W: f32 = 30.0;
-
 /// The widest the list gets: rows run no wider than the prototype's.
 pub const LIST_MAX: f32 = 1100.0;
 
@@ -83,7 +82,8 @@ const JUMP_CHARS: usize = 6;
 pub enum Tier {
     /// The rows alone.
     Plain,
-    /// A scrollbar and the button to the next row.
+    /// The list marked on the page's scrollbar, and the button to the
+    /// next row.
     Bar,
     /// Also the jump field and the menu of runs.
     Full,
@@ -284,7 +284,11 @@ pub struct EpisodeNav {
     field: Entity<TextField>,
     range: Entity<Select>,
     focus: FocusHandle,
+    /// The page's scrollbar's state.
     bar: Rc<RefCell<ScrollbarState>>,
+    /// What the list asks of the page's scrollbar, from the last time it
+    /// was drawn: taken by the page that draws the bar.
+    overlay: RefCell<Option<Overlay>>,
     /// Where the last frame painted the rows' top, and the page's offset
     /// then: with them, a row's place on the page.
     at: Rc<Cell<Option<(f32, f32)>>>,
@@ -337,6 +341,7 @@ impl EpisodeNav {
             range,
             focus: cx.focus_handle().tab_stop(true),
             bar: ScrollbarState::shared(),
+            overlay: RefCell::default(),
             at: Rc::default(),
             items: RefCell::default(),
             flash: Cell::new(None),
@@ -374,10 +379,30 @@ impl EpisodeNav {
         &self.focus
     }
 
-    /// The scrollbar's state.
+    /// The page's scrollbar's state: the page's bar keeps it here, so
+    /// the list's bubble and tests read the pointer and the drag.
     #[must_use]
     pub fn bar(&self) -> &Rc<RefCell<ScrollbarState>> {
         &self.bar
+    }
+
+    /// What the list drawn in this render asks of the page's scrollbar:
+    /// where its rows are, what to mark and the bubble. `None` when it was
+    /// not drawn, or drawn plain. Taken: a render that does not draw the
+    /// list leaves none.
+    #[must_use]
+    pub fn overlay(&self) -> Option<Overlay> {
+        self.overlay.take()
+    }
+
+    /// The page's scrollbar, drawn over `page`, the page's scroll
+    /// container (or what holds it): the list's, while it is drawn with
+    /// more than its rows ([`Tier::Bar`] and longer).
+    #[must_use]
+    pub fn page_bar(&self, page: impl IntoElement) -> scrollbar::Scrollbar {
+        scrollbar::scrollbar("work-page", &self.scroll, page)
+            .state(&self.bar)
+            .overlay(self.overlay())
     }
 
     /// The row a jump lit, if any.
@@ -420,8 +445,7 @@ impl EpisodeNav {
     }
 
     /// Takes `items` to draw in a viewport `view_h` tall, and returns
-    /// their tier. New items put out the lit row and the pointer's place;
-    /// rows drawn without the scrollbar forget it.
+    /// their tier. New items put out the lit row and the pointer's place.
     fn take(&self, items: &Rc<Vec<Item>>, view_h: Pixels) -> Tier {
         if !Rc::ptr_eq(&self.items.borrow(), items) {
             self.flash.set(None);
@@ -431,9 +455,6 @@ impl EpisodeNav {
         let rows = items.iter().filter(|i| i.row().is_some()).count();
         let tier = tier(rows, items.len(), view_h.as_f32());
         self.tier.set(Some(tier));
-        if tier == Tier::Plain {
-            self.bar.borrow_mut().clear();
-        }
         tier
     }
 
@@ -566,7 +587,6 @@ pub struct Parts {
 /// The list `l`, with the tools of `nav`, drawn by `V`.
 pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> Parts {
     let theme = Theme::get(cx).clone();
-    let c = theme.colors;
     let items = Rc::clone(&l.items);
     let len = items.len();
     let tier = nav.take(&items, l.view_h);
@@ -577,7 +597,7 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
     let dated = items
         .iter()
         .any(|i| i.row().is_some_and(|r| r.date.is_some()));
-    let bar = tier != Tier::Plain;
+    let marked = tier != Tier::Plain;
     let flash = nav.flash.get();
     let row_els: Vec<AnyElement> = items[from..to]
         .iter()
@@ -605,7 +625,7 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         #[cfg(test)]
         log: (Rc::clone(&nav.frames), from, to),
     };
-    let mut body = div()
+    let body = div()
         .debug_selector(|| "work-list-rows".into())
         .relative()
         .w_full()
@@ -615,20 +635,8 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         .child(measure)
         .child(div().flex_none().h(px(px_of(from))))
         .children(row_els);
-    if bar {
-        body = body.pr(px(BAR_W)).child(
-            div()
-                .debug_selector(|| "work-scrollbar".into())
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_0()
-                .w(px(BAR_W))
-                .border_l_1()
-                .border_color(c.border)
-                .child(track(nav, &items, l.kind, next, view)),
-        );
-    }
+    nav.overlay
+        .replace(marked.then(|| overlay(nav, &items, l.kind, next)));
     let focus = nav.focus.clone();
     let list = div()
         .id("work-list")
@@ -644,14 +652,10 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         .max_w_full()
         .flex()
         .flex_col()
-        .rounded(theme.radii.lg)
-        .bg(c.surface)
-        .border_1()
-        .border_color(c.border)
-        .child(columns(l.kind, dated, bar, cx))
+        .child(columns(l.kind, dated, cx))
         .child(body);
     let list = super::focusable(list, &theme).into_any_element();
-    let tools = bar.then(|| tools(nav, &items, tier, l.kind, next, cx));
+    let tools = marked.then(|| tools(nav, &items, tier, l.kind, next, cx));
     if tier == Tier::Full {
         sync_range(nav, &items, from, cx);
     }
@@ -847,26 +851,31 @@ fn reveal_offset(view: Bounds<Pixels>, row: f32) -> f32 {
     (want - row).min(0.0)
 }
 
-/// The scrollbar: the list's progress filled in, a tick at the next row,
-/// and a bubble naming the row under the pointer.
-fn track(
+/// What the list asks of the page's scrollbar: its rows' place, read
+/// once the page has placed them; the progress filled in and a tick at
+/// the next row; and a bubble naming the row under the pointer.
+fn overlay(
     nav: &EpisodeNav,
     items: &Rc<Vec<Item>>,
     kind: RemoteKind,
     next: Option<usize>,
-    view: EntityId,
-) -> impl IntoElement {
+) -> Overlay {
     let len = items.len();
     let marks = Marks {
         filled: filled(items),
         tick: next.map(|ix| fraction(ix, len)),
     };
+    let at = Rc::clone(&nav.at);
+    let height = px(px_of(len));
+    let span: scrollbar::Span = Rc::new(move || at.get().map(|(top, _)| (px(top), height)));
     let (items, state) = (Rc::clone(items), Rc::clone(&nav.bar));
     let bubble: scrollbar::Bubble =
         Rc::new(move |f, cx| bubble(row_at(&items, f), kind, state.borrow().dragging(), cx));
-    scrollbar::scrollbar(&nav.scroll, &nav.bar, view)
-        .marks(marks)
-        .bubble(bubble)
+    Overlay {
+        span,
+        marks,
+        bubble: Some(bubble),
+    }
 }
 
 /// The bubble for `row`: "Ep 471" and when it aired.
@@ -994,7 +1003,7 @@ fn tools<V: TrackedHost>(
 }
 
 /// The column titles over the rows.
-fn columns(kind: RemoteKind, dated: bool, bar: bool, cx: &App) -> AnyElement {
+fn columns(kind: RemoteKind, dated: bool, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let c = theme.colors;
     div()
@@ -1003,7 +1012,6 @@ fn columns(kind: RemoteKind, dated: bool, bar: bool, cx: &App) -> AnyElement {
         .flex()
         .items_center()
         .px(px(16.0))
-        .when(bar, |d| d.pr(px(16.0 + BAR_W)))
         .border_b_1()
         .border_color(c.border)
         .text_size(theme.text.small)

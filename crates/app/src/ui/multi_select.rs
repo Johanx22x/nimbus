@@ -533,6 +533,7 @@ impl MultiSelect {
         )
         .track_scroll(&self.list)
         .h(list_h);
+        let rows = with_bar(&id, &self.list, rows);
         div()
             .id("menu")
             .debug_selector(move || menu_selector.clone())
@@ -740,6 +741,21 @@ impl Render for MultiSelect {
                 )
             })
     }
+}
+
+/// The rows of the menu `id` scrolled by `list`, with their scrollbar and
+/// the lane it keeps clear.
+fn with_bar(
+    id: &str,
+    list: &UniformListScrollHandle,
+    rows: gpui::UniformList,
+) -> super::scrollbar::Scrollbar {
+    let handle = list.0.borrow().base_handle.clone();
+    super::scrollbar::scrollbar(
+        format!("{id}-rows"),
+        &handle,
+        rows.pr(super::scrollbar::LANE),
+    )
 }
 
 #[cfg(test)]

@@ -402,7 +402,11 @@ impl RemoteWorkView {
             .child(page_row(cb, body));
         div()
             .size_full()
-            .child(smooth_scroll(&self.scroll, content))
+            .child(
+                self.tracked
+                    .nav()
+                    .page_bar(smooth_scroll(&self.scroll, content)),
+            )
             .into_any_element()
     }
 

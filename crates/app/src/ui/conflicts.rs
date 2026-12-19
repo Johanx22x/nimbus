@@ -297,6 +297,7 @@ impl Render for ConflictDialog {
                 )
                 .children(rows),
         );
+        let body = super::scrollbar::scrollbar("conflict-dialog-body", self.scroll.handle(), body);
         super::focus_trap(div().id("conflict-dialog"), &self.trap)
             .debug_selector(|| "conflict-dialog".into())
             .on_key_down(cx.listener(|_, e: &KeyDownEvent, _, cx| {
