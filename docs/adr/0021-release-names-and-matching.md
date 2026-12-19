@@ -1,0 +1,90 @@
+<!--
+SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+# ADR-0021: Manga release names are parsed by our own parser
+
+- **Status:** Accepted
+- **Date:** 2026-12-18
+- **Type:** Two-way door: parsing sits behind `parser`'s functions, and
+  matching behind one scoring function
+
+## Context
+
+[ADR-0002](0002-technology-stack.md) and the
+[third-party register](../third-party.md) plan anitomy-ng for
+release-name parsing in M2. M2 only needs manga: a feed item's title
+must give the series title, the volume and chapter ranges, extras, and
+tags such as "digital" or "colour", and must be matched to one tracker
+work. [`crates/parser/src/manga.rs`](../../crates/parser/src/manga.rs)
+already reads volume and chapter numbers and ranges with a confidence,
+from file and folder names.
+
+Checked on 2026-12-18: anitomy-ng 1.0.10 (crates.io, MPL-2.0, pure
+Rust, `#![forbid(unsafe_code)]`, one dependency, `regex` without Unicode
+tables) is an anime filename parser. Its elements include `Volume` but
+no chapter, and its tests are anime names. 4,580 downloads, one
+maintainer. Its files carry the plain MPL-2.0 header, without the
+"Incompatible With Secondary Licenses" notice.
+
+## Criteria
+
+1. Volume and chapter ranges are right on the shapes the library scanner
+   already handles, plus release-level text (brackets, tags).
+2. No panics, bounded time on any input (fuzzed).
+3. Licence obligations we can meet without extra process.
+4. Matching never picks a work silently when it is unsure.
+
+## Alternatives
+
+- **anitomy-ng for everything.** Mature for anime names, weak for manga
+  chapters (no element for them); a second parser for numbers would
+  still be needed.
+- **Our parser, extended with release fields.** Builds on tested code
+  and its proptests; a new release format means our own work.
+- **anitomy-ng for the bracketed fields, ours for numbers.** Two parsers
+  that may disagree on the same name.
+- **Doing nothing:** parse numbers only and show raw titles; matching
+  by title would be poor.
+
+## Decision
+
+- **M2 uses our parser:** a new `parser::release` module on top of
+  `manga.rs`: title (text before the first number, cleaned), volume and
+  chapter ranges, kind, tags (a fixed list of generic words: digital,
+  scan, colour, omnibus, complete, batch, extras), and an opaque group
+  string taken from leading or trailing brackets. Group strings are
+  never matched against a list in code. Inputs over 1 KiB are cut;
+  fuzzed.
+- **anitomy-ng stays planned for M3 (anime)**, behind the same module
+  boundary. MPL-2.0 is file-level copyleft and allowed in `deny.toml`:
+  using it unmodified in a GPL-3.0-or-later program is permitted by
+  MPL-2.0 section 3.3; with a binary we must keep its notices and
+  tell recipients where its source is (MPL-2.0 section 3.2(a)): the
+  bundled licence notices name the crate, version and source address,
+  and the release's source archive includes vendored dependencies. If we ever
+  modify its files, those files stay MPL-2.0. docs/third-party.md
+  changes its row from "planned (M2)" to "planned (M3)".
+- **Matching:** normalise both sides with the auto-link normaliser
+  (`crates/app/src/services/sync.rs`, `normalise`), score the release title against
+  each of the work's titles (romaji, English, native, and synonyms once
+  the tracker query fetches them) by token overlap (Jaccard on word
+  tokens, with an exact-match bonus); keep the best. Thresholds: ≥ 0.8
+  shown as a match, 0.5–0.8 under "weak matches", below dropped. The
+  user always picks: nothing downloads on a score alone in M2.
+- **Coverage:** a release's volume range is compared with the library's
+  volumes for that work, to mark "new", "partly new" and "owned".
+
+## Consequences
+
+- One parser to test and fuzz for manga; anitomy-ng's licence work is
+  deferred to M3.
+- Release formats we do not parse well show as weak matches and still
+  work by hand.
+
+## What would reopen it
+
+- Our parser falling behind on real names the maintainer tests locally
+  (not in the repo), measured as wrong volume ranges.
+- M3's anime evaluation of anitomy-ng finding it also good for manga.
