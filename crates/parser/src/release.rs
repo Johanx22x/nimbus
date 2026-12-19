@@ -10,9 +10,11 @@
 //! group, the tags and the release-level cleanup around them.
 //!
 //! Names come from feeds the user added and are untrusted: input is cut
-//! to [`MAX_INPUT`] bytes, control, bidi and zero-width characters are
-//! dropped, and every step is linear in the input. The group is opaque
+//! to [`MAX_INPUT`] bytes, control and invisible characters are dropped
+//! ([`domain::text`]), and every step is linear in the input. The group is opaque
 //! text for display only: it is never compared with a list in code.
+
+use domain::text::{is_hidden, is_invisible, is_modifier};
 
 use crate::manga::{self, Kind, Parsed};
 
@@ -127,7 +129,9 @@ impl ReleaseName {
 /// ```
 #[must_use]
 pub fn parse(name: &str) -> ReleaseName {
-    let mut chars = sanitise(cut(name, MAX_INPUT));
+    // The extension goes first, so a group bracket before it is still at
+    // the end of the name: `... [Group A].cbz`.
+    let mut chars = sanitise(manga::strip_extension(cut(name, MAX_INPUT)));
     let spans = brackets(&chars);
 
     let group = group_span(&chars, &spans).and_then(|span| {
@@ -138,24 +142,37 @@ pub fn parse(name: &str) -> ReleaseName {
         text
     });
 
-    let mut tags = Vec::new();
-    let mut added_extras = false;
-    let words = words(&chars);
     let mut bracketed = vec![false; chars.len()];
     for span in &spans {
         bracketed[span.open..=span.close].fill(true);
     }
-    let first_digit = chars
-        .iter()
-        .zip(&bracketed)
-        .position(|(c, inside)| c.is_ascii_digit() && !inside);
+    let core = rewrite_plurals(&chars);
+    let (mut parsed, title_end) = manga::parse_with_end(&core);
+    let words = words(&chars);
+
+    // Outside brackets a tag word counts only after the title, which ends
+    // at the first number: before it, the word belongs to the title (`The
+    // Complete Atlas v01`). Tag words right before a volume or chapter
+    // marker are the exception (`Sample Title Complete v01-10`), as long
+    // as some title is left before them.
+    let mut tags_from = title_end.map_or(chars.len(), manga::TitleEnd::at);
+    if let Some(manga::TitleEnd::Marker(at)) = title_end {
+        let run = tag_run_before(&chars, &bracketed, &words, at);
+        if run < at {
+            tags_from = run;
+            let mut blanked: Vec<char> = core.chars().collect();
+            blanked[run..at].fill(' ');
+            parsed.title = manga::parse_name(&blanked.iter().collect::<String>()).title;
+        }
+    }
+
+    let mut tags = Vec::new();
+    let mut added_extras = false;
     for (k, word) in words.iter().enumerate() {
         let Some(tag) = tag_of(&word.text) else {
             continue;
         };
-        // Outside brackets a tag word counts only after the first number:
-        // before it, the word belongs to the title (`The Complete Atlas`).
-        if !bracketed[word.start] && first_digit.is_none_or(|d| word.start < d) {
+        if !bracketed[word.start] && word.start < tags_from {
             continue;
         }
         if tag == Tag::Extras && k > 0 && words[k - 1].joined_by_plus {
@@ -166,8 +183,6 @@ pub fn parse(name: &str) -> ReleaseName {
     tags.sort_unstable();
     tags.dedup();
 
-    let core = rewrite_plurals(&chars);
-    let parsed = manga::parse_name(core.trim());
     let covers_range = [parsed.volume, parsed.chapter, parsed.unmarked]
         .into_iter()
         .flatten()
@@ -198,6 +213,30 @@ pub fn parse(name: &str) -> ReleaseName {
     }
 }
 
+/// Where the run of tag words that ends right before `at` starts, or `at`
+/// when there is none. Only spaces and `-`, `,` or `.` may sit between
+/// them, none may be in brackets, and some title text must come first.
+fn tag_run_before(chars: &[char], bracketed: &[bool], words: &[Word], at: usize) -> usize {
+    let separators = |range: std::ops::Range<usize>| {
+        chars[range]
+            .iter()
+            .all(|c| c.is_whitespace() || matches!(c, '-' | ',' | '.'))
+    };
+    let mut run = at;
+    for word in words.iter().rev().filter(|w| w.start < at) {
+        let end = word.start + word.text.chars().count();
+        if bracketed[word.start] || tag_of(&word.text).is_none() || !separators(end..run) {
+            break;
+        }
+        run = word.start;
+    }
+    let title_left = chars[..run]
+        .iter()
+        .zip(bracketed)
+        .any(|(c, inside)| !inside && c.is_alphanumeric());
+    if title_left { run } else { at }
+}
+
 /// `name` cut to at most `max` bytes, at a character boundary.
 fn cut(name: &str, max: usize) -> &str {
     if name.len() <= max {
@@ -210,35 +249,22 @@ fn cut(name: &str, max: usize) -> &str {
     &name[..end]
 }
 
-/// The name as chars, with control, bidi and zero-width characters
-/// replaced by spaces, and full-width ASCII and underscores mapped as
-/// [`manga`] maps them, so bracket positions agree with its own.
+/// The name as chars: control characters and line separators replaced
+/// by spaces; invisible characters, variation selectors and joiners
+/// ([`domain::text`]: bidi controls, zero-width characters, Hangul
+/// fillers, tag characters) removed; and full-width ASCII and
+/// underscores mapped as [`manga`] maps them, so bracket positions agree
+/// with its own.
 fn sanitise(name: &str) -> Vec<char> {
     name.chars()
+        .filter(|&c| !is_invisible(c) && !is_modifier(c))
         .map(|c| match c {
             '_' | '\u{3000}' => ' ',
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
-            c if is_invisible(c) => ' ',
+            c if is_hidden(c) => ' ',
             c => c,
         })
         .collect()
-}
-
-/// Control characters, bidi controls and zero-width characters: never
-/// shown, and able to make text read in another order than it is stored.
-fn is_invisible(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}'
-                | '\u{061c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-        )
 }
 
 /// A top-level bracketed part: the indices of its opening and closing
@@ -396,7 +422,8 @@ fn words(chars: &[char]) -> Vec<Word> {
 }
 
 /// The name as a string with plural unit words (`Vols.`, `Chapters`)
-/// rewritten to markers [`manga`] reads.
+/// rewritten to markers [`manga`] reads, padded with spaces in front so
+/// that the string has as many chars as `chars`.
 fn rewrite_plurals(chars: &[char]) -> String {
     let mut out = String::with_capacity(chars.len());
     let mut i = 0;
@@ -412,6 +439,9 @@ fn rewrite_plurals(chars: &[char]) -> String {
                         .all(|(c, p)| c.to_ascii_lowercase() == p)
                     && !chars.get(i + len).is_some_and(|c| c.is_alphabetic());
                 if matches {
+                    // Padded in front, so every char keeps its index.
+                    let pad = len - marker.len();
+                    out.extend(std::iter::repeat_n(' ', pad));
                     out.push_str(marker);
                     i += len;
                     continue 'outer;
@@ -468,6 +498,8 @@ mod tests {
     #[test]
     fn plurals_become_markers() {
         let chars: Vec<char> = "Vols. 1-3, chapters 4-6, Volumesque".chars().collect();
-        assert_eq!(rewrite_plurals(&chars), "Vol. 1-3, Ch 4-6, Volumesque");
+        let rewritten = rewrite_plurals(&chars);
+        assert_eq!(rewritten, " Vol. 1-3,       Ch 4-6, Volumesque");
+        assert_eq!(rewritten.chars().count(), chars.len());
     }
 }

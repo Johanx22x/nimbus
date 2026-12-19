@@ -27,13 +27,17 @@ pub use caps::{Caps, CapsCategory, CapsLimits, SearchCapability, parse_caps};
 use jiff::Timestamp;
 use quick_xml::events::{BytesStart, Event};
 
+use domain::download::InfoHash;
+use domain::magnet::Magnet;
+
 use crate::Limits;
-use crate::magnet::{InfoHash, Magnet};
 use crate::size::parse_size;
 use crate::text::{self, Capped};
 
 /// Most categories kept per item.
 const MAX_CATEGORIES: usize = 16;
+/// Most link candidates, and most magnet candidates, kept per item.
+const MAX_CANDIDATES: usize = 8;
 /// Longest attribute name kept, in bytes.
 const MAX_NAME_BYTES: usize = 64;
 
@@ -79,9 +83,11 @@ pub struct FeedItem {
     /// enclosure first, then any enclosure, then the item link.
     pub link: Option<String>,
     /// A valid magnet link, if the item has one consistent with
-    /// `infohash`.
+    /// `infohash`: the first Torznab `magneturl` attribute is preferred,
+    /// then the others in document order.
     pub magnet: Option<Magnet>,
-    /// The info hash: given by the item, or else taken from the magnet.
+    /// The info hash: given by the item (v1 or v2), or else the magnet's
+    /// primary one.
     pub infohash: Option<InfoHash>,
     /// Size in bytes.
     pub size: Option<u64>,
@@ -209,8 +215,12 @@ struct Capture {
 struct RawItem {
     title: Option<String>,
     title_html: bool,
-    /// Link candidates with their rank (lower wins).
+    /// Link candidates with their rank (lower wins), at most
+    /// [`MAX_CANDIDATES`].
     links: Vec<(u8, String)>,
+    /// The first Torznab `magneturl` attribute, preferred over the rest.
+    preferred_magnet: Option<String>,
+    /// Other magnet candidates, at most [`MAX_CANDIDATES`].
     magnets: Vec<String>,
     guid: Option<String>,
     published: Option<String>,
@@ -543,9 +553,15 @@ impl<'a> Parser<'a> {
 impl RawItem {
     fn add_link(&mut self, rank: u8, url: String) {
         if url.len() >= 7 && url[..7].eq_ignore_ascii_case("magnet:") {
-            self.magnets.push(url);
-        } else if self.links.len() < 8 {
+            self.add_magnet(url);
+        } else if self.links.len() < MAX_CANDIDATES {
             self.links.push((rank, url));
+        }
+    }
+
+    fn add_magnet(&mut self, magnet: String) {
+        if self.magnets.len() < MAX_CANDIDATES {
+            self.magnets.push(magnet);
         }
     }
 
@@ -571,7 +587,10 @@ impl RawItem {
             "leechers" => self.leechers = Some(value),
             "peers" => self.peers = Some(value),
             "infohash" => self.infohash = Some(value),
-            "magneturl" => self.magnets.insert(0, value),
+            "magneturl" if self.preferred_magnet.is_none() => {
+                self.preferred_magnet = Some(value);
+            }
+            "magneturl" => self.add_magnet(value),
             "category" => self.add_category(value),
             "downloadvolumefactor" => self.download_volume_factor = Some(value),
             "uploadvolumefactor" => self.upload_volume_factor = Some(value),
@@ -614,7 +633,7 @@ impl RawItem {
             Field::InfoHash => {
                 self.infohash.get_or_insert(value);
             }
-            Field::Magnet => self.magnets.push(value),
+            Field::Magnet => self.add_magnet(value),
             Field::Description => {}
         }
     }
@@ -622,13 +641,17 @@ impl RawItem {
     fn build(mut self, source_feed: &str) -> FeedItem {
         self.links.sort_by_key(|(rank, _)| *rank);
         let link = self.links.iter().find_map(|(_, url)| http_url(url));
-        let given_hash = self.infohash.as_deref().and_then(InfoHash::parse);
+        let given_hash = self
+            .infohash
+            .as_deref()
+            .and_then(|h| h.trim().parse::<InfoHash>().ok());
         let magnet = self
-            .magnets
+            .preferred_magnet
             .iter()
+            .chain(&self.magnets)
             .filter_map(|m| Magnet::parse(m).ok())
-            .find(|m| given_hash.is_none_or(|h| h == m.info_hash()));
-        let infohash = given_hash.or_else(|| magnet.as_ref().map(Magnet::info_hash));
+            .find(|m| given_hash.is_none_or(|h| m.info_hashes().contains(h)));
+        let infohash = given_hash.or_else(|| magnet.as_ref().map(|m| m.info_hashes().primary()));
         self.sizes.sort_by_key(|(rank, _)| *rank);
         let size = self.sizes.iter().find_map(|(_, s)| parse_size(s));
         let seeders = self.seeders.as_deref().and_then(count);

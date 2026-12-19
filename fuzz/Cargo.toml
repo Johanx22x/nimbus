@@ -18,6 +18,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+domain = { path = "../crates/domain" }
 sources = { path = "../crates/sources" }
 
 # Its own workspace, so it is not a member of the one above.

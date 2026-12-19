@@ -12,6 +12,9 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Info hashes, magnet links and the hidden-character list, shared with
+# the torrent crate.
+domain = { path = "../domain" }
 # All four are already in the tree; ADR 0017 explains the XML choice.
 jiff = "0.2"
 quick-xml = "0.42.0"

@@ -96,6 +96,23 @@ already.
 - **Torznab** `attr` elements and extension elements (`size`,
   `seeders`, `leechers`, `peers`, `infoHash`, `magnetURI`) are matched by
   local name, so the namespace prefix a feed picks does not matter.
+  Link and magnet candidates are capped at eight per item; the first
+  `magneturl` attribute is kept apart as the preferred magnet.
+- **Shared types.** Info hashes and magnet links are the `domain` crate's
+  (`domain::download::InfoHash`, `domain::magnet::Magnet`), the same ones
+  the torrent crate checks .torrent files and magnets with; there is one
+  magnet parser. Magnets keep only their hashes, display name and
+  trackers, and trackers on this machine or the local network are
+  dropped.
+- **Clean text.** Every text field goes through
+  `domain::text::single_line`: control characters become spaces and
+  invisible ones (bidi controls, zero-width characters, Hangul fillers,
+  tag characters) are removed, also after HTML in a title is stripped.
+- **URL templates.** `{apikey}` is accepted only in the query; a value
+  that would make a `.` or `..` path segment is refused, so values never
+  change the path; `Debug` never shows the query or a value placed in
+  the path. The key and expanded URLs are kept in wiped buffers; the
+  `template` module lists the copies that cannot be wiped.
 - Decoding: UTF-8 and UTF-16 with a byte-order mark exactly; a
   declaration naming ISO-8859-1 or Windows-1252 is read as Latin-1;
   anything else as UTF-8 with replacement characters.

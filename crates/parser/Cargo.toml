@@ -11,6 +11,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+# The hidden-character list shared with the other crates.
+domain = { path = "../domain" }
+
 [dev-dependencies]
 proptest = "1.12.0"
 

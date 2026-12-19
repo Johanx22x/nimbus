@@ -38,6 +38,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "domain"
+version = "0.0.0"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -371,6 +375,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 name = "sources"
 version = "0.0.0"
 dependencies = [
+ "domain",
  "jiff",
  "quick-xml",
  "thiserror",
@@ -421,6 +426,7 @@ dependencies = [
 name = "teno-fuzz"
 version = "0.0.0"
 dependencies = [
+ "domain",
  "libfuzzer-sys",
  "sources",
 ]

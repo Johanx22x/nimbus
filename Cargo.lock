@@ -1409,6 +1409,9 @@ dependencies = [
 [[package]]
 name = "domain"
 version = "0.0.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "downcast-rs"
@@ -4118,6 +4121,7 @@ dependencies = [
 name = "parser"
 version = "0.0.0"
 dependencies = [
+ "domain",
  "proptest",
 ]
 
@@ -5523,6 +5527,7 @@ dependencies = [
 name = "sources"
 version = "0.0.0"
 dependencies = [
+ "domain",
  "jiff",
  "proptest",
  "quick-xml 0.42.0",
@@ -6028,6 +6033,8 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 name = "torrent"
 version = "0.0.0"
 dependencies = [
+ "domain",
+ "icu_normalizer",
  "proptest",
  "sha1",
  "sha2",
