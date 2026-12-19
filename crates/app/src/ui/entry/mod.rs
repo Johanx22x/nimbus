@@ -1,0 +1,11 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Editing the user's own entry of a work, on both work pages: the
+//! header's controls, which act at once (status, progress, score, the
+//! favourite heart), and the "Edit entry" dialog with the rest, saved
+//! together.
+
+pub mod controls;
+pub mod model;
+pub mod score;
