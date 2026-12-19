@@ -330,7 +330,12 @@ impl HomeView {
             .collect();
         let now = self.now(cx);
         let tz = TimeZone::system();
+        // To the end of the week, and at least a week and a day ahead:
+        // "Airing" needs a weekly show's next episode on its air day too.
         let answer = home::week_span(now, &tz).map_or_default(|(_, until)| {
+            let until = now
+                .checked_add(home::AIRING_AHEAD)
+                .map_or(until, |ahead| ahead.max(until));
             Upstream::get(cx).airing.answer(
                 &home::airing_works(&items),
                 now.checked_sub(LOOKBACK).unwrap_or(now),
@@ -1485,15 +1490,13 @@ impl HomeView {
                 .map(|ix| Self::trending_skeleton(ix, grid.card, cx))
                 .collect(),
             TrendingState::Ready => {
-                // Works already in the user's lists are left out.
+                // Works already in the user's lists are left out; lists
+                // kept from another account hide nothing.
+                let services = self.services.read(cx);
                 let mut shown: Vec<MediaCard> = self
                     .trending_cards(cx)
                     .into_iter()
-                    .filter(|card| {
-                        self.index
-                            .get(&discover::key_of(card))
-                            .is_none_or(|item| item.entry.is_none())
-                    })
+                    .filter(|card| services.listed(discover::key_of(card)).is_none())
                     .collect();
                 shown.truncate(grid.cols);
                 shown
@@ -2875,10 +2878,26 @@ mod tests {
         assert_eq!(seen.1, 1);
     }
 
+    /// Signs `services` in as account 7 and gives them the lists of
+    /// `owner`, holding works 1 to `n`.
+    fn lists_of(owner: u64, n: u64, services: &Entity<Services>, cx: &mut TestAppContext) {
+        use crate::services::{catalog::tests::session, session::SharedSession};
+        let shared = SharedSession::default();
+        shared.set(Some(session(None)));
+        services.update(cx, |s, cx| {
+            s.share_session(shared);
+            let lists = RemoteSnapshot {
+                owner: Some(tracker::UserId(owner)),
+                ..remote(n)
+            };
+            s.apply(Event::Remote(Arc::new(lists)), cx);
+        });
+    }
+
     #[gpui::test]
     fn trending_leaves_out_works_in_the_lists(cx: &mut TestAppContext) {
         let (services, _) = trending_fixture(&[(1, false), (2, false)], false, cx);
-        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(1))), cx));
+        lists_of(7, 1, &services, cx);
         let (view, cx) = sized(services, 1600.0, 900.0, cx);
         assert_eq!(view.read_with(cx, |v, cx| v.trending_cards(cx).len()), 2);
         let drawn: Vec<bool> = (0..2)
@@ -2886,6 +2905,39 @@ mod tests {
             .collect();
         assert_eq!(drawn, [true, false], "only the work not listed");
         assert!(cx.debug_bounds("trending-0-status").is_none());
+    }
+
+    #[gpui::test]
+    fn another_accounts_kept_lists_hide_no_trending_work(cx: &mut TestAppContext) {
+        let (services, _) = trending_fixture(&[(1, false), (2, false)], false, cx);
+        lists_of(8, 1, &services, cx);
+        let (_view, cx) = sized(services, 1600.0, 900.0, cx);
+        assert!(cx.debug_bounds("trending-0").is_some());
+        assert!(cx.debug_bounds("trending-1").is_some(), "both shown");
+    }
+
+    /// A weekly show whose episode today is watched keeps its card on
+    /// its own air day: the next episode, a week on, is read too.
+    #[gpui::test]
+    fn a_weekly_show_stays_in_airing_on_its_air_day(cx: &mut TestAppContext) {
+        let tz = TimeZone::system();
+        let today = Timestamp::try_from(SystemTime::now())
+            .unwrap()
+            .to_zoned(tz.clone())
+            .date();
+        let wall = SystemTime::from(today.at(20, 0, 0, 0).to_zoned(tz).unwrap().timestamp());
+        let aired = wall - Duration::from_hours(7);
+        let entries = vec![entry(RKind::Anime, 1, ListStatus::Current, 5)];
+        let airings = vec![
+            on_air(1, 5, aired),
+            on_air(1, 6, aired + Duration::from_hours(168)),
+        ];
+        let (view, cx) = arranged(entries, airings, wall, 1600.0, cx);
+        let shown = view.read_with(cx, |v, _| {
+            v.airing.iter().map(|c| c.episode).collect::<Vec<_>>()
+        });
+        assert_eq!(shown, [6]);
+        assert!(cx.debug_bounds("airing-0").is_some());
     }
 
     fn entry(kind: RKind, id: u64, status: ListStatus, progress: u32) -> tracker::ListEntry {

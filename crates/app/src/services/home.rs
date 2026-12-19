@@ -407,6 +407,10 @@ pub fn recently_added(items: &[Item], limit: usize) -> Vec<Item> {
 /// "Airing", before the card moves on to the next episode.
 pub const JUST_AIRED: std::time::Duration = std::time::Duration::from_hours(6);
 
+/// How far ahead Home reads airing times at least: a week and a day, so
+/// a weekly show whose episode today is watched still has its next one.
+pub const AIRING_AHEAD: std::time::Duration = std::time::Duration::from_hours(8 * 24);
+
 /// How many cards an in-progress grid holds: two rows of six.
 pub const IN_PROGRESS_MAX: usize = 12;
 
@@ -510,12 +514,16 @@ fn airing_card(item: &Item, airings: &[Airing], now: SystemTime) -> Option<Airin
         .min_by_key(|a| a.episode);
     let next = mine.iter().filter(|a| a.at > now).min_by_key(|a| a.at);
     let shown = just.or(next)?;
+    // What has aired is at least everything before the episode shown,
+    // even when it aired before the airing times read: the badge then
+    // agrees with the bar after a long break.
+    let aired = latest.max(shown.episode.saturating_sub(1));
     Some(AiringCard {
         item: item.clone(),
         episode: shown.episode,
         at: shown.at,
-        aired: latest.max(shown.episode.saturating_sub(1)),
-        behind: latest.saturating_sub(item.progress),
+        aired,
+        behind: aired.saturating_sub(item.progress),
     })
 }
 
@@ -579,7 +587,12 @@ pub fn feed(
         .collect();
     let all_airing = airing(&items, airings, now);
     let airing_keys: HashSet<WorkKey> = all_airing.iter().map(|c| c.item.key).collect();
-    let anime = in_progress_of(&items, MediaKind::Anime, &airing_keys);
+    // An airing show leaves "Anime in progress" only for "Airing".
+    let anime = if on(HomeSection::Airing) {
+        in_progress_of(&items, MediaKind::Anime, &airing_keys)
+    } else {
+        in_progress_of(&items, MediaKind::Anime, &HashSet::new())
+    };
     let manga = in_progress_of(&items, MediaKind::Manga, &HashSet::new());
     let days = week(&items, airings, now, tz);
     let mut above: HashSet<WorkKey> = HashSet::new();
@@ -1094,14 +1107,18 @@ mod tests {
         let kite = &feed.airing[1];
         assert_eq!((kite.episode, kite.aired, kite.behind), (9, 8, 1));
         assert_eq!(kite.watched(), Some(7.0 / 8.0));
-        // With Airing hidden, the show still is not in Anime in progress.
+        // With Airing hidden, its shows are in Anime in progress: a hidden
+        // section takes no works from the others.
         let without: Vec<_> = ALL
             .into_iter()
             .filter(|s| *s != HomeSection::Airing)
             .collect();
         let feed = super::feed(&items, &airings, noon(), &TimeZone::UTC, &without, 16);
         assert_eq!(feed.airing, []);
-        assert_eq!(keys(&feed.anime, |c| &c.item), ["Quiet Station"]);
+        assert_eq!(
+            keys(&feed.anime, |c| &c.item),
+            ["Second Lap", "Quiet Station", "Kite Season"]
+        );
     }
 
     #[test]
@@ -1121,6 +1138,37 @@ mod tests {
         // Watched: on to the next one at once.
         let watched = vec![anime(1, "Snow Gorge", ListStatus::Current, 6)];
         assert_eq!(airing(&watched, &airings, noon())[0].episode, 7);
+    }
+
+    #[test]
+    fn a_just_aired_episode_is_gone_at_exactly_six_hours() {
+        let items = vec![anime(1, "Snow Gorge", ListStatus::Current, 5)];
+        let aired = noon() - HOUR;
+        let airings = vec![on_air(1, 6, aired), on_air(1, 7, aired + HOUR * 168)];
+        let edge = aired + JUST_AIRED;
+        let before = edge - Duration::from_nanos(1);
+        assert_eq!(airing(&items, &airings, before)[0].episode, 6);
+        assert_eq!(
+            airing(&items, &airings, edge)[0].episode,
+            7,
+            "at the refresh instant itself the card has moved on"
+        );
+        assert_eq!(
+            next_home_refresh(&airings, aired, &TimeZone::UTC),
+            Some(JUST_AIRED),
+            "Home builds again then"
+        );
+    }
+
+    #[test]
+    fn behind_counts_what_aired_before_a_long_break() {
+        // Watched 3; the read starts after episode 7, so the last aired
+        // one is not in it. The next is episode 8.
+        let items = vec![anime(1, "Long Break", ListStatus::Current, 3)];
+        let card = &airing(&items, &[on_air(1, 8, noon() + HOUR)], noon())[0];
+        assert_eq!(card.aired, 7);
+        assert_eq!(card.behind, 4, "the badge agrees with the bar");
+        assert_eq!(card.watched(), Some(3.0 / 7.0));
     }
 
     #[test]
