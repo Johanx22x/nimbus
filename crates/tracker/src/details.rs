@@ -131,10 +131,50 @@ pub struct RelatedWork {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Trailer {
     /// The page that plays it, for the browser: always `https`, on a
-    /// host the adapter lists, with an id of plain characters.
+    /// host the adapter lists, with an id of plain characters. Read back
+    /// from a cache, it is checked again with [`Trailer::is_page_url`],
+    /// since it is handed to the system's URL opener.
+    #[serde(deserialize_with = "page_url")]
     pub url: String,
     /// A still of it, if it passes the image checks.
     pub thumbnail: Option<ImageUrl>,
+}
+
+impl Trailer {
+    /// Whether `url` has the shape every trailer page has: `https`, a
+    /// plain host name with no user info or port, and a path and query
+    /// of visible ASCII. Anything else, such as a `file` URL or another
+    /// scheme a hand-edited cache could hold, is never opened.
+    #[must_use]
+    pub fn is_page_url(url: &str) -> bool {
+        const MAX_LEN: usize = 512;
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        let host_end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (host, tail) = rest.split_at(host_end);
+        let plain_host = !host.is_empty()
+            && !host.starts_with(['.', '-'])
+            && !host.ends_with(['.', '-'])
+            && !host.contains("..")
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+        let plain_tail = tail.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'\\' | b'`' | b'#')
+        });
+        url.len() <= MAX_LEN && plain_host && plain_tail
+    }
+}
+
+/// Reads a trailer URL, refusing one that fails [`Trailer::is_page_url`].
+fn page_url<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let url = <String as serde::Deserialize>::deserialize(d)?;
+    if Trailer::is_page_url(&url) {
+        Ok(url)
+    } else {
+        Err(serde::de::Error::custom("not a trailer page URL"))
+    }
 }
 
 /// The facts, tags and links of a work's page.
@@ -237,4 +277,34 @@ pub struct EpisodeInfo {
     pub title: Option<String>,
     /// When it aired or airs, in seconds since the Unix epoch (UTC).
     pub airing_at: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cached_trailer_is_checked_again_when_read() {
+        let good = r#"{"url":"https://video.example.test/watch?v=a-1_B","thumbnail":null}"#;
+        assert!(serde_json::from_str::<Trailer>(good).is_ok());
+        for bad in [
+            "file:///etc/passwd",
+            "http://video.example.test/x",
+            "https://user@video.example.test/x",
+            "https://video.example.test:8080/x",
+            "https://video.example.test/a b",
+            "https://VIDEO.example.test/x",
+            "https://.example.test/x",
+            "https:///x",
+            "teno://auth#access_token=x",
+            "javascript:alert(1)",
+        ] {
+            let json = format!(r#"{{"url":{},"thumbnail":null}}"#, serde_json::json!(bad));
+            assert!(
+                serde_json::from_str::<Trailer>(&json).is_err(),
+                "{bad} passed"
+            );
+            assert!(!Trailer::is_page_url(bad), "{bad} passed");
+        }
+    }
 }
