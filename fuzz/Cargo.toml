@@ -4,7 +4,7 @@
 # Fuzz targets for the code that reads untrusted input. Built by
 # `cargo fuzz`, which needs a nightly compiler and sets `--cfg fuzzing`;
 # kept out of the main workspace so stable builds never see it.
-# Run one with `cargo +nightly fuzz run feed` from the repository root.
+# How to run them: CONTRIBUTING.md, "Fuzzing".
 
 [package]
 name = "teno-fuzz"
@@ -18,14 +18,84 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+serde_json = "1"
+app = { path = "../crates/app" }
 domain = { path = "../crates/domain" }
+fetch = { path = "../crates/fetch" }
+parser = { path = "../crates/parser" }
+reader = { path = "../crates/reader" }
 sources = { path = "../crates/sources" }
+tracker = { path = "../crates/tracker" }
+# Not used directly. The fuzz build turns debug assertions on for the
+# crates but not for proc macros, and GPUI's macros only define the
+# inspector macro its own code calls under debug assertions or this
+# feature.
+gpui = { version = "=0.3.0", features = ["inspector"] }
+
+[package.metadata.cargo-machete]
+ignored = ["gpui"]
 
 # Its own workspace, so it is not a member of the one above.
 [workspace]
 
 [profile.release]
 debug = 1
+
+[[bin]]
+name = "parser_name"
+path = "fuzz_targets/parser_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cbz"
+path = "fuzz_targets/cbz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "epub"
+path = "fuzz_targets/epub.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_decode"
+path = "fuzz_targets/image_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "thumb_header"
+path = "fuzz_targets/thumb_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tracker_response"
+path = "fuzz_targets/tracker_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tracker_text"
+path = "fuzz_targets/tracker_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fetch_url"
+path = "fuzz_targets/fetch_url.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "feed"

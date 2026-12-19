@@ -113,6 +113,10 @@ pub struct Report {
     pub reach: Reach,
     /// Adds the tracker refused, now off the lists.
     pub refused_adds: Vec<AddRefused>,
+    /// Entry edits that did not stay, now off the lists.
+    pub refused_edits: Vec<super::entry::EditRefusal>,
+    /// When a queued removal's undo window ends, for a pass then.
+    pub entries_due_in: Option<Duration>,
 }
 
 /// Why a list edit did not happen.
@@ -266,6 +270,9 @@ pub struct Engine {
     /// them ([`Engine::shown`]). They go when the add is sent or refused,
     /// and with the session.
     adds: BTreeMap<WorkKey, ListEntry>,
+    /// Entry edits: what the worker knows of the account's settings and
+    /// favourites, and the last request handled.
+    entries: entries::State,
 }
 
 /// A work to add to the user's lists, as its page or card knows it.
@@ -304,6 +311,7 @@ impl ListAdd {
             status: self.status,
             progress: Progress::default(),
             score: None,
+            format_score: None,
             updated_at: None,
             custom_lists: Vec::new(),
             hidden_from_status_lists: false,
@@ -484,6 +492,14 @@ impl Engine {
         };
         // Whether an account was signed in when the last run stopped: if
         // not, nobody is until a session opens, whatever token is kept.
+        // A removal whose undo window was still open when the app last
+        // closed is cancelled: nothing is removed without its window
+        // running out while the app is open.
+        match store.entry_removals_cancel_unarmed(&key) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("{n} removals were cancelled at start"),
+            Err(e) => tracing::warn!("cannot cancel the removals left from the last run: {e}"),
+        }
         let open = store.tracker_session_open(&key).unwrap_or_else(|e| {
             tracing::error!("cannot read whether a session is open: {e}");
             false
@@ -514,6 +530,7 @@ impl Engine {
             },
             warm: false,
             adds: BTreeMap::new(),
+            entries: entries::State::default(),
         }
     }
 
@@ -995,31 +1012,38 @@ impl Engine {
         }
     }
 
-    fn read_remote(&self, s: &Session) -> Result<RemoteSnapshot, Error> {
+    fn read_remote(
+        &self,
+        s: &Session,
+    ) -> Result<(RemoteSnapshot, Option<tracker::ScoreFormat>), Error> {
         let mut snap = RemoteSnapshot {
             owner: Some(s.viewer.id),
             ..RemoteSnapshot::default()
         };
-        let lists = self.tracker.capabilities().custom_lists;
         for kind in [MediaKind::Anime, MediaKind::Manga] {
             snap.entries
                 .extend(self.tracker.list(&s.token, s.viewer.id, kind)?);
-            if lists {
-                let names = self.tracker.custom_lists(&s.token, kind)?;
-                snap.custom_lists.insert(kind, names);
-            }
         }
-        Ok(snap)
+        // The list names and the score format, in one read.
+        let options = self.tracker.list_options(&s.token)?;
+        if self.tracker.capabilities().custom_lists {
+            snap.custom_lists = options.custom_lists;
+        }
+        Ok((snap, options.score_format))
     }
 
     /// Runs one pass.
     pub fn cycle(&mut self, now: SystemTime) -> Report {
+        self.arm_removals(now);
         let s = match self.ensure_session(now) {
             Ok(s) => s,
             Err(report) => return *report,
         };
         let remote = match self.read_remote(&s) {
-            Ok(r) => r,
+            Ok((r, format)) => {
+                self.entries.score_format = format;
+                r
+            }
             Err(e) => return self.failed(&e),
         };
         match self.reconcile(&s, remote, now) {
@@ -1314,6 +1338,30 @@ impl Engine {
             }
         }
 
+        // Entry edits, after the adds and progress above, so an entry
+        // added in this pass is there to edit.
+        let mut refused_edits = Vec::new();
+        let mut edit_unsure = false;
+        if stopped_by.is_none() {
+            let sent = entries::send(
+                &mut entries::Pass {
+                    store,
+                    tracker: self.tracker.as_ref(),
+                    key,
+                    account: &account,
+                    token: &s.token,
+                    user: s.viewer.id,
+                    backup_dir: &self.backup_dir,
+                    state: &mut self.entries,
+                },
+                &mut remote,
+                now,
+            )?;
+            refused_edits = sent.refused;
+            edit_unsure = sent.unsure;
+            stopped_by = sent.stopped_by;
+        }
+
         // Works waiting for the user, kept for the next start and the
         // indicator. Their links keep the base they were found against.
         let held: Vec<SyncConflict> = by_work
@@ -1405,7 +1453,7 @@ impl Engine {
             }
             // A refusal is not retried on a timer: the next pass, from
             // new progress or the user, tries again up to MAX_ATTEMPTS.
-            None if !plan.deferred.is_empty() || add_unsure => {
+            None if !plan.deferred.is_empty() || add_unsure || edit_unsure => {
                 (refusal.map(|e| e.to_string()), Some(Duration::from_mins(1)))
             }
             None => (refusal.map(|e| e.to_string()), None),
@@ -1417,6 +1465,8 @@ impl Engine {
             retry_in,
             reach,
             refused_adds,
+            refused_edits,
+            entries_due_in: self.entries_due_in(now),
         })
     }
 
@@ -1785,3 +1835,5 @@ fn retry_after(e: &Error) -> Duration {
 pub(crate) mod tests;
 #[cfg(test)]
 mod upgrade_tests;
+
+mod entries;

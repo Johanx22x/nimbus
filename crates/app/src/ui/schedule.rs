@@ -127,6 +127,9 @@ pub struct ScheduleView {
     /// The countdowns the last frame drew, for tests.
     #[cfg(test)]
     drawn_countdowns: std::cell::RefCell<Vec<String>>,
+    /// How many frames drew the screen, for tests.
+    #[cfg(test)]
+    renders: std::cell::Cell<usize>,
 }
 
 impl EventEmitter<Navigate> for ScheduleView {}
@@ -213,6 +216,8 @@ impl ScheduleView {
             scroll: SmoothScrollHandle::new(),
             #[cfg(test)]
             drawn_countdowns: std::cell::RefCell::default(),
+            #[cfg(test)]
+            renders: std::cell::Cell::default(),
         }
     }
 
@@ -895,7 +900,7 @@ impl ScheduleView {
         // The banner is the card's top: only its top corners are the
         // card's, and nothing is drawn under it.
         let frame = ArtFrame::new(art_frame::top(theme.radii.card));
-        let art = cover::banner(
+        let art = cover::card_banner(
             &e.title,
             e.banner.as_ref(),
             &cover::sources(e.cover.as_deref(), e.cover_url.as_ref()),
@@ -1726,7 +1731,10 @@ impl ScheduleView {
         let theme = Theme::get(cx).clone();
         let cb = ContentBox::in_window(area, window, &theme);
         #[cfg(test)]
-        self.drawn_countdowns.borrow_mut().clear();
+        {
+            self.drawn_countdowns.borrow_mut().clear();
+            self.renders.set(self.renders.get() + 1);
+        }
         let header = self.header(cx);
         let legend = self.legend(cx);
         let state = self.state(cx);
@@ -1934,6 +1942,17 @@ mod tests {
         left: Option<gpui::Pixels>,
         now: SystemTime,
     ) -> Rig<'_> {
+        rig_cached(cx, answer, left, now, 1024 * 1024)
+    }
+
+    /// [`rig_at`] with an image cache of `budget` bytes.
+    fn rig_cached(
+        cx: &mut TestAppContext,
+        answer: Result<Vec<Listing>, ScheduleError>,
+        left: Option<gpui::Pixels>,
+        now: SystemTime,
+        budget: usize,
+    ) -> Rig<'_> {
         init(cx);
         let source = Arc::new(Switch::default());
         *source.answer.lock().unwrap() = Some(answer);
@@ -1951,7 +1970,7 @@ mod tests {
             ..RemoteSnapshot::default()
         };
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
-        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let images = cx.new(|_| ImageCache::new(budget));
         let s = services.clone();
         let (view, cx) = match left {
             None => cx.add_window_view(|_, cx| {
@@ -3185,5 +3204,191 @@ mod tests {
         assert!(r.drawn("schedule-premiere-1"));
         assert!(!r.drawn("schedule-premiere-1-add"));
         assert!(!r.drawn("schedule-premiere-0-add"));
+    }
+
+    /// Serves every work its own art, `Work <id>` getting a banner
+    /// [`BANNER_WIDTH`] + id pixels wide, as wide as the tracker's (about
+    /// 3 MB decoded at full size), and a cover [`COVER_WIDTH`] + id wide,
+    /// both of a colour whose red is the id; counts what it serves.
+    struct Gallery {
+        made: Mutex<std::collections::HashMap<(u64, bool), Vec<u8>>>,
+        served: std::sync::atomic::AtomicUsize,
+    }
+
+    const BANNER_WIDTH: u32 = 1840;
+    const COVER_WIDTH: u32 = 200;
+
+    /// The work an address of [`busy_art_week`] is for, and whether it is
+    /// its banner.
+    fn art_of(url: &tracker::ImageUrl) -> (u64, bool) {
+        let path = url.as_str().rsplit('/').next().unwrap();
+        let id = path.trim_end_matches(".png").parse().unwrap();
+        (id, url.as_str().contains("/banner/"))
+    }
+
+    impl crate::services::covers::CoverFetch for Gallery {
+        fn fetch(&self, url: &tracker::ImageUrl) -> Result<Vec<u8>, String> {
+            self.served.fetch_add(1, Ordering::SeqCst);
+            let (id, banner) = art_of(url);
+            let extra = u32::try_from(id).unwrap();
+            let (w, h) = if banner {
+                (BANNER_WIDTH + extra, 400)
+            } else {
+                (COVER_WIDTH + extra, 300)
+            };
+            let red = u8::try_from(id).unwrap();
+            Ok(self
+                .made
+                .lock()
+                .unwrap()
+                .entry((id, banner))
+                .or_insert_with(|| {
+                    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([red, 7, 9, 255]));
+                    let mut out = Vec::new();
+                    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                        .unwrap();
+                    out
+                })
+                .clone())
+        }
+    }
+
+    /// This week, Monday 14 to Sunday 20 December, with `per_day` episodes
+    /// a day, each work with its own banner and cover, as the tracker's
+    /// busy weeks have.
+    fn busy_art_week(per_day: u32) -> Vec<Listing> {
+        use crate::ui::cover::testing::url;
+        let monday = noon() - HOUR * 72;
+        (0..7_u32)
+            .flat_map(|d| {
+                (0..per_day).map(move |k| {
+                    let id = u64::from(100 + d * per_day + k);
+                    Listing {
+                        cover: Some(url(&format!("cover/{id}.png"))),
+                        banner: Some(url(&format!("banner/{id}.png"))),
+                        episodes: Some(12),
+                        format: Some(MediaFormat::Tv),
+                        ..listing(
+                            id,
+                            if k == 0 { 1 } else { 5 },
+                            monday + HOUR * (24 * d) + Duration::from_secs(300 * u64::from(k)),
+                            Some(&format!("Work {id}")),
+                        )
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Runs what is due, at most `limit` steps; whether everything
+    /// settled. An image cache that keeps evicting what the screen shows
+    /// never does: each image loaded pushes out another the next frame
+    /// asks for again.
+    fn settle(cx: &mut VisualTestContext, limit: usize) -> bool {
+        for _ in 0..limit {
+            if !cx.executor().tick() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[gpui::test]
+    fn a_full_week_of_banners_loads_once_and_stays_still(cx: &mut TestAppContext) {
+        use crate::images::{
+            DEFAULT_BUDGET,
+            art::{CARD_BANNER_SLOT, Kind},
+        };
+        // 63 cards at the owner's window, and 154, a very busy week, at a
+        // wide one: before, the first evicted the banners it showed, and
+        // the second, at full size, held more than the whole budget.
+        for (per_day, w, h) in [(9, 1600.0, 1044.0), (22, 2560.0, 1440.0)] {
+            let gallery = Arc::new(Gallery {
+                made: Mutex::default(),
+                served: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let fetch: Arc<dyn crate::services::covers::CoverFetch> = gallery.clone();
+            cx.update(|cx| cx.set_global(crate::services::covers::Covers::with(fetch)));
+            let week = busy_art_week(per_day);
+            let banners = week.len();
+            let mut r = rig_cached(cx, Ok(week), None, noon(), DEFAULT_BUDGET);
+            r.cx.simulate_resize(gpui::size(px(w), px(h)));
+            r.view
+                .update(r.cx, |v, cx| v.set_scope(Scope::Everything, cx));
+            assert!(settle(r.cx, 50_000), "{banners} at {w}: never settled");
+            r.cx.run_until_parked();
+            let images = r.view.read_with(r.cx, |v, _| v.images.clone());
+            let (held, scale) = images.read_with(r.cx, |c, _| (c.used_bytes(), c.scale()));
+            // The cards' banners are decoded at the card's size: well
+            // within the budget, with nothing evicted.
+            assert!(
+                held <= DEFAULT_BUDGET,
+                "{banners} at {w}: {held} bytes held"
+            );
+
+            // Frame after frame, nothing loads, nothing goes, and every
+            // card draws its own work's banner, at the card's size.
+            let counts = |r: &mut Rig<'_>| {
+                let (loads, evictions) =
+                    images.read_with(r.cx, |c, _| (c.artwork_finished(), c.evictions()));
+                (loads, evictions, gallery.served.load(Ordering::SeqCst))
+            };
+            let before = counts(&mut r);
+            assert_eq!(before.1, 0, "{banners} at {w}: nothing evicted");
+            assert_eq!(
+                before.2,
+                banners + 7,
+                "{banners} at {w}: each banner and premiere's cover downloaded once"
+            );
+            let slot = Kind::CardBanner.target(scale);
+            assert_eq!(
+                slot.max_width,
+                CARD_BANNER_SLOT.0 * 2,
+                "at the tests' scale"
+            );
+            let card_width = i32::try_from(slot.max_width).unwrap();
+            crate::ui::cover::testing::drawn();
+            for frame in 0..3 {
+                r.cx.update(|window, _| window.refresh());
+                r.cx.run_until_parked();
+                assert_eq!(
+                    counts(&mut r),
+                    before,
+                    "{banners} at {w}: frame {frame} loaded or evicted"
+                );
+                let mut cards = 0;
+                for (title, kind, shown) in crate::ui::cover::testing::drawn() {
+                    let id: u32 = title.trim_start_matches("Work ").parse().unwrap();
+                    let width = match kind {
+                        Kind::CardBanner => {
+                            cards += 1;
+                            card_width
+                        }
+                        Kind::Cover => i32::try_from(COVER_WIDTH + id).unwrap(),
+                        Kind::Banner | Kind::Backdrop => panic!("{title} drawn as {kind:?}"),
+                    };
+                    let red = u8::try_from(id).unwrap();
+                    assert_eq!(
+                        shown,
+                        Some((width, red)),
+                        "{banners} at {w}: {title} as {kind:?}"
+                    );
+                }
+                assert_eq!(cards, banners, "{banners} at {w}: every card is drawn");
+            }
+
+            // Idle, the screen does not draw again by itself.
+            let renders = r.view.read_with(r.cx, |v, _| v.renders.get());
+            for _ in 0..20 {
+                r.cx.executor().advance_clock(Duration::from_millis(500));
+                r.cx.run_until_parked();
+            }
+            assert_eq!(
+                r.view.read_with(r.cx, |v, _| v.renders.get()),
+                renders,
+                "{banners} at {w}: idle frames"
+            );
+            assert_eq!(counts(&mut r), before, "{banners} at {w}: idle loads");
+        }
     }
 }

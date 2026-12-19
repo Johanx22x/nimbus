@@ -46,6 +46,14 @@ pub struct Select {
     scroll: ScrollHandle,
     /// Drawn inline, as the prototype's Sort control: no box, 13 px.
     compact: bool,
+    /// A coloured dot before each option, by index, and before the
+    /// chosen one in the trigger: for options told apart by colour too,
+    /// as list statuses.
+    dots: Vec<gpui::Rgba>,
+    /// The trigger's height, when not the control height.
+    height: Option<Pixels>,
+    /// Closes the menu when focus leaves: see [`super::close_on_focus_out`].
+    focus_out: Vec<gpui::Subscription>,
 }
 
 impl EventEmitter<SelectEvent> for Select {}
@@ -79,7 +87,31 @@ impl Select {
             focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             compact: false,
+            dots: Vec::new(),
+            height: None,
+            focus_out: Vec::new(),
         }
+    }
+
+    /// Puts a dot of `dots[i]` before option `i`, in the menu and in the
+    /// trigger when it is chosen. The label stays: colour is never alone.
+    #[must_use]
+    pub fn with_dots(mut self, dots: Vec<gpui::Rgba>) -> Self {
+        self.dots = dots;
+        self
+    }
+
+    /// Draws the trigger `height` tall instead of the control height.
+    #[must_use]
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    /// Replaces the dots, as [`Select::with_dots`].
+    pub fn set_dots(&mut self, dots: Vec<gpui::Rgba>, cx: &mut Context<Self>) {
+        self.dots = dots;
+        cx.notify();
     }
 
     /// Draws the trigger inline: the value and its chevron in 13 px
@@ -167,11 +199,6 @@ impl Select {
             (true, "up") => self.step_to(self.highlighted.saturating_sub(1), cx),
             (true, "home") => self.step_to(0, cx),
             (true, "end") => self.step_to(last, cx),
-            // Tab leaves the select; the menu goes with it.
-            (true, "tab") => {
-                self.close(cx);
-                return;
-            }
             _ => return,
         }
         cx.stop_propagation();
@@ -203,6 +230,26 @@ impl Select {
         cx.notify();
     }
 
+    /// What the trigger shows, and whether it is a choice rather than the
+    /// placeholder.
+    /// What the trigger shows: the label, whether it is a choice, and
+    /// the choice's dot.
+    fn shown(&self) -> (SharedString, bool, Option<gpui::Rgba>) {
+        let dot = self.selected.and_then(|ix| self.dots.get(ix).copied());
+        match self.selected.and_then(|ix| self.options.get(ix)) {
+            Some(label) => (label.clone(), true, dot),
+            None => (self.placeholder.clone(), false, None),
+        }
+    }
+
+    /// Closes the menu when focus leaves, from the first render on.
+    fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_out.is_empty() {
+            let focus = self.focus.clone();
+            self.focus_out = super::close_on_focus_out(&[focus], window, cx, Self::close);
+        }
+    }
+
     fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
@@ -223,8 +270,8 @@ impl Select {
                 .text_size(theme.text.body)
                 .line_height(relative(theme.line.control))
                 .text_color(if on { c.text } else { c.text_sub })
-                .when(lit, |d| d.bg(c.surface_raised))
-                .hover(move |s| s.bg(c.surface_raised).text_color(c.text))
+                .when(lit, |d| d.bg(c.border_strong))
+                .hover(move |s| s.bg(c.border_strong).text_color(c.text))
                 .cursor_pointer()
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
                     if this.highlighted != ix {
@@ -235,6 +282,7 @@ impl Select {
                     this.pick(ix, cx);
                     window.focus(&this.focus, cx);
                 }))
+                .when_some(self.dots.get(ix).copied(), |d, dot| d.child(dot_of(dot)))
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                 .when(on, |d| {
                     d.child(div().flex_none().text_color(c.accent).child("✓"))
@@ -271,14 +319,19 @@ impl Select {
     }
 }
 
+/// The 9 px dot of an option.
+fn dot_of(color: gpui::Rgba) -> gpui::Div {
+    div().flex_none().size(px(9.0)).rounded_full().bg(color)
+}
+
 impl Render for Select {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    #[allow(clippy::too_many_lines)] // The trigger in two looks, and its menu.
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.watch_focus(window, cx);
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let (label, chosen) = match self.selected.and_then(|ix| self.options.get(ix)) {
-            Some(label) => (label.clone(), true),
-            None => (self.placeholder.clone(), false),
-        };
+        let (label, chosen, dot) = self.shown();
+        let height = self.height.unwrap_or(theme.layout.control);
         let ring = super::focus_ring(&theme);
         let view = cx.entity();
         let selector = self.id.to_string();
@@ -311,7 +364,7 @@ impl Render for Select {
                     .line_height(relative(theme.line.control))
                     .text_color(if chosen { c.text } else { c.text_muted })
                     .when(!compact, |d| {
-                        d.h(theme.layout.control)
+                        d.h(height)
                             .px(theme.spacing.md)
                             .gap(theme.spacing.sm)
                             .rounded(theme.radii.lg)
@@ -333,6 +386,7 @@ impl Render for Select {
                     })
                     .focus_visible(move |s| s.shadow(ring))
                     .cursor_pointer()
+                    .when_some(dot, |d, dot| d.child(dot_of(dot)))
                     .child(
                         div()
                             .when(!compact, Styled::flex_1)
@@ -436,6 +490,40 @@ mod tests {
         );
         cx.simulate_keystrokes("space home enter");
         assert_eq!(*seen.borrow(), [3, 0]);
+    }
+
+    #[gpui::test]
+    fn tab_closes_the_menu_under_the_window_root(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        cx.update(|cx| cx.bind_keys(crate::ui::focus_key_bindings()));
+        let options = ["Any", "TV", "Movie"].map(SharedString::from).to_vec();
+        let (host, cx) = cx.add_window_view(move |_, cx| crate::ui::testing::Rooted {
+            focus: cx.focus_handle(),
+            control: cx
+                .new(|cx| Select::new("format", options, Some(1), "Format".into(), cx))
+                .into(),
+        });
+        cx.simulate_resize(size(px(600.0), px(500.0)));
+        // Focus moves are reported only in an active window, as the app's.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let select = host.read_with(cx, |h, _| h.control.clone().downcast::<Select>().unwrap());
+        let seen = picks(&select, cx);
+        cx.update(|window, cx| window.focus(&select.read(cx).focus_handle(cx), cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(select.read_with(cx, |s, _| s.is_open()));
+        cx.simulate_keystrokes("tab");
+        // Focus moves are reported when the window draws.
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        assert!(!select.read_with(cx, |s, _| s.is_open()), "Tab closes it");
+        let focused = cx.update(|window, cx| select.read(cx).focus_handle(cx).is_focused(window));
+        assert!(!focused, "and focus moved on");
+        assert!(seen.borrow().is_empty());
     }
 
     #[gpui::test]

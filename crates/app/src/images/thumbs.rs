@@ -431,6 +431,14 @@ fn parse(mut bytes: Vec<u8>) -> Option<Thumb> {
     })
 }
 
+/// Fuzzing only: [`parse`], for the fuzz targets (`fuzz/`).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+#[must_use]
+pub fn fuzz_parse(bytes: Vec<u8>) -> Option<Thumb> {
+    parse(bytes)
+}
+
 /// The file name of `key`.
 fn name(key: &str) -> String {
     use std::fmt::Write as _;

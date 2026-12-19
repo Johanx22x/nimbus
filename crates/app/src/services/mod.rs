@@ -14,6 +14,7 @@ mod catalog_cache_tests;
 pub mod convert;
 pub mod covers;
 pub mod discover;
+pub mod entry;
 #[cfg(test)]
 pub(crate) mod fake_catalog;
 pub mod home;
@@ -174,6 +175,15 @@ pub struct Services {
     add_failed: BTreeMap<WorkKey, AddFailure>,
     /// Works whose page is being read before they are added.
     add_reads: BTreeSet<WorkKey>,
+    /// Entry edits: the worker's queue, the requests it has not handled
+    /// yet, refusals, and the lists before the edits are laid over them.
+    entry_state: entry::EntryState,
+    /// Works a page read showed not to be adult, so their favourite can
+    /// be set without an entry.
+    known_safe: BTreeSet<WorkKey>,
+    /// The titles of the works pages showed, so a question about an entry
+    /// no longer in the lists can still name its work.
+    known_titles: BTreeMap<WorkKey, tracker::Title>,
 }
 
 /// Why a work could not be added to the lists, or why it was taken off
@@ -259,6 +269,9 @@ impl Services {
             adding: BTreeMap::new(),
             add_failed: BTreeMap::new(),
             add_reads: BTreeSet::new(),
+            entry_state: entry::EntryState::default(),
+            known_safe: BTreeSet::new(),
+            known_titles: BTreeMap::new(),
         }
     }
 
@@ -385,8 +398,8 @@ impl Services {
                 // run carry the language they were shown in, which holds
                 // until a session says otherwise.
                 self.warm_language = remote.title_language;
-                self.remote = remote;
-                self.show_adding();
+                self.entry_state.raw = remote;
+                self.relayer();
                 self.revalidate_list_pages();
                 Changed::Library
             }
@@ -410,6 +423,12 @@ impl Services {
                 self.sync_activity.session_ended();
                 self.adding.clear();
                 self.add_failed.clear();
+                self.entry_state = entry::EntryState {
+                    raw: std::mem::take(&mut self.entry_state.raw),
+                    seq: self.entry_state.seq,
+                    ..entry::EntryState::default()
+                };
+                self.known_safe.clear();
                 if ended.account_gone {
                     self.forget_accounts();
                 }
@@ -431,6 +450,14 @@ impl Services {
             Event::Downloads(downloads) => {
                 self.downloads = downloads;
                 Changed::Status
+            }
+            Event::Entries(edits) => {
+                self.take_entry_edits(edits);
+                Changed::Library
+            }
+            Event::EditRefused(refusal) => {
+                self.take_refusal(refusal);
+                Changed::Library
             }
             Event::AddRefused(refused) => {
                 tracing::info!("the tracker refused an add: {}", refused.error);

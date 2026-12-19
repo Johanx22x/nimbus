@@ -120,6 +120,93 @@ read and the write is overwritten. The fresh read narrows that window to
 one request; it does not close it. A write whose answer is lost is read
 once more, so it is not taken for a change made on the tracker.
 
+**Entry fields (the work page's editor).** Every other field of an
+entry the user can set is queued as its own row (`entry_edits`, schema
+version 7): status, progress, volumes, score, start and finish dates,
+repeat, notes, private, hidden from status lists, and one row per custom
+list ticked or unticked, by name. A newer edit of the same field
+replaces the row and keeps the first one's base; one back to the base
+drops it. Rows belong to one account, like the outbox's.
+
+Each pass, after the progress pushes, reads every edited entry fresh and
+decides per field, against the base the edit was made from:
+
+| This device | The tracker | Result |
+|---|---|---|
+| changed | as the base | sent |
+| changed | changed to the same value | done |
+| changed | changed to another value | **asked** |
+| progress or volumes went up | went up too | the higher one |
+| repeat count changed | changed too | **asked**: two rewatches counted apart are not one |
+| score changed | the same score in another format | done |
+| ticked or unticked list A | ticked or unticked list B | both, merged |
+| ticked a list | the list was deleted | taken back, with a reason |
+| a side effect (below) | set otherwise | the tracker's; never asked |
+| a side effect | its cause is asked | waits with it |
+| a side effect | its cause kept the tracker's value | dropped |
+| a status the user picked | changed to another | **asked** |
+
+Only the fields decided "sent" go, in one save. A field that is asked
+waits for the user and does not hold the entry's others. Unanswered,
+nothing is overwritten. The rows of the dialog are the same: one per
+field, with both values.
+
+Side effects of an edit are queued as edits of their own, each naming
+its cause (`cause`), and are sent only with it:
+
+- Setting Completed fills an empty finish date. When the work's length
+  is known, it also fills the progress, and a manga's volumes, up to it.
+- Current fills an empty start date.
+- The first progress on a planned work makes it Current.
+- Progress reaching the total makes it Completed.
+
+A side effect only fills in. If the tracker answered otherwise, its
+value stays and nothing is asked. A higher progress there is never
+lowered. A date known only in part (a month and day with no year) is a
+value, never an empty one. A newer edit of the cause, or the tracker's
+value kept for it, drops its side effects. The tracker documents none
+of these on its side, so they are sent explicitly. A tracker that also
+applied one would find it already set.
+
+The answer to a save must hold what was sent. A field the tracker did
+not keep is taken back, with a reason. A refusal is kept and logged as a
+kind of failure, never as the tracker's text, which can echo what was
+sent. A read or a save that keeps failing gives up after the tries every
+change gets.
+
+The score is sent in the account's own format and read back in it, so
+the tracker shows exactly what was picked. If the format changed
+between the edit and the send, the 100-point value is sent instead.
+
+**Removal.** A removal is queued at once, with an undo window of ten
+seconds (`not_before`). Only the worker thread sends rows or takes them
+back, so an undo and a send never race. An undo after the send is told
+"too late".
+
+Each pass arms the removals whose window ran out while the app was
+open, even a pass the tracker fails, by clearing `not_before`. At start,
+a removal not armed is cancelled and the entry stays. So quitting inside
+the window cancels it, and nothing destructive happens unless the
+window ran out with the app open.
+
+The removal carries a fingerprint of the entry as it was shown, or of
+what its queued add makes. If the tracker changed the entry since, the
+removal is asked, never done blind. As with every list edit, the backup
+comes first. Once the entry is removed, its other edits and questions go
+with it, except the favourite.
+
+An open window schedules a pass for when it ends. That pass is never
+sooner than the pass's own retry, so a rate limit's backoff still holds.
+A removal waiting for the user or for the tracker schedules nothing of
+its own.
+
+**Favourite.** The favourite is not part of the entry and is never
+asked: the last value the user picked wins. The tracker's call flips the
+favourite, so it is read first and sent only when it differs, then read
+again. A toggle made elsewhere at the same moment shows in that read.
+It is then tried again from a fresh read on the next pass, up to the
+usual tries.
+
 **One account.** Conflicts are read, replaced and settled only for the
 account that owns the sync state now, and shown only while it is
 signed in. Another account's stay, untouched, until it signs in again,
@@ -154,21 +241,25 @@ and image addresses are checked again against the adapter's hosts.
 - This device never lowers progress through the outbox, so today the
   "went down" row only arises on the tracker's side; the rules treat
   both sides alike for when it can.
-- Nothing on the device edits scores yet, and the tracker interface has
-  no score in its updates, so the score row is a rule with tests that
-  no pass can reach yet.
+- The work page edits scores and the entry's other fields (above), so
+  the score row is now reached. The progress outbox still never lowers
+  progress; the editor can lower it, as an entry edit.
 - A start shows the lists of the last pass immediately; they can be as
   old as that pass.
 - Database version 5 adds two tables, and this device's side of the
-  base to the links; version 6 adds the rewatch. The folder is private to the user (0700) and the
+  base to the links; version 6 adds the rewatch; version 7 adds the
+  entry edits and their questions. The folder is private to the user (0700) and the
   database files 0600, tightened on every open. The lists kept leave
   out each entry's notes and other details: no screen needs them on
-  the first frame.
+  the first frame. An edit made before the first pass of a run takes
+  its base from these lists, so a note or date edited then reads as
+  changed on both sides and is asked, never overwritten.
 - A library from before this device's base asks once about every work
   this device has read further than the tracker shows; those answers
   are the price of never guessing which side moved.
 
 ## What would reopen it
 
-A device that edits scores or lowers progress, several accounts signed
-in at once, or users finding the questions too frequent.
+Several accounts signed in at once, users finding the questions too
+frequent, or a tracker that documents a conditional write or its own
+side effects.

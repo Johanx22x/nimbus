@@ -252,11 +252,57 @@ const V6: &str = r"
 ALTER TABLE tracker_links ADD COLUMN rewatch_from INTEGER CHECK (rewatch_from >= 0);
 ";
 
-/// Version 7: reserved for editing the user's own entry
-/// (`entry_edits`, `entry_conflicts`), which lands on its own branch
-/// first. Empty here so that downloads keep version 8 whatever order the
-/// branches merge in; the merge takes the other branch's SQL.
-const V7: &str = "";
+/// Version 7: editing the user's own entry (ADR 0016, entry fields).
+///
+/// - `entry_edits` is the entry outbox: one row per work, account and
+///   field, with the value to set, the tracker's value when the user
+///   first changed it (`base`) and, for a removal, the end of its undo
+///   window (`not_before`, cleared once the window ran out while the app
+///   was open). A side effect names the field that caused it (`cause`).
+///   Values are encoded by `storage::entry`.
+///   A newer edit of the same field replaces the row with a new id at the
+///   back of the queue, keeping the base. An edit back to the base
+///   deletes the row. A removal (`field = 'delete'`) and a favourite
+///   (`'favourite'`) are rows of their own. Rows are kept, like the
+///   outbox's, until their account has them: another account's are held.
+/// - `entry_conflicts` holds the fields both sides changed to different
+///   values: one row per work, account and field, with the base, both
+///   values and when each changed. A removal's question also keeps the
+///   tracker's entry as it is now (`remote_entry`).
+const V7: &str = r"
+CREATE TABLE entry_edits (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    tracker     TEXT NOT NULL,
+    owner       TEXT NOT NULL CHECK (length(owner) BETWEEN 1 AND 128),
+    remote_kind TEXT NOT NULL CHECK (remote_kind IN ('manga', 'anime')),
+    remote_id   TEXT NOT NULL CHECK (length(remote_id) BETWEEN 1 AND 256),
+    field       TEXT NOT NULL CHECK (length(field) BETWEEN 1 AND 1024),
+    value       TEXT NOT NULL,
+    base        TEXT NOT NULL,
+    not_before  INTEGER,
+    cause       TEXT CHECK (cause IS NULL OR length(cause) BETWEEN 1 AND 1024),
+    enqueued_at INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error  TEXT,
+    UNIQUE (tracker, owner, remote_kind, remote_id, field)
+) STRICT;
+CREATE INDEX entry_edits_owner ON entry_edits (tracker, owner);
+
+CREATE TABLE entry_conflicts (
+    tracker      TEXT NOT NULL,
+    owner        TEXT NOT NULL CHECK (length(owner) BETWEEN 1 AND 128),
+    remote_kind  TEXT NOT NULL CHECK (remote_kind IN ('manga', 'anime')),
+    remote_id    TEXT NOT NULL CHECK (length(remote_id) BETWEEN 1 AND 256),
+    field        TEXT NOT NULL CHECK (length(field) BETWEEN 1 AND 1024),
+    base         TEXT NOT NULL,
+    local        TEXT NOT NULL,
+    local_at     INTEGER NOT NULL,
+    remote       TEXT NOT NULL,
+    remote_entry TEXT,
+    remote_at    INTEGER,
+    PRIMARY KEY (tracker, owner, remote_kind, remote_id, field)
+) STRICT;
+";
 
 /// Version 8: torrent downloads and their files (ADR 0020).
 ///
@@ -595,11 +641,8 @@ mod tests {
     }
 
     /// A version 7 database with something in every table, as a device
-    /// that has read, synced and met a conflict would have.
-    ///
-    /// Version 7 is empty on this branch (see [`V7`]). When the entry
-    /// editing branch fills it, add rows to `entry_edits` and
-    /// `entry_conflicts` here and both tables to [`counts`].
+    /// that has read, synced, edited its entries and met a conflict would
+    /// have.
     fn realistic_v7() -> rusqlite::Connection {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
@@ -634,7 +677,20 @@ mod tests {
                  VALUES ('manga', '103', 1, 't', 0, 'planning', 150, 'a');
              INSERT INTO sync_conflicts VALUES
                  ('t', 'a', 1, 2, 'current', 2, 4, 'current', 160, 0, 'current', 161, 1, 0, 0);
-             INSERT INTO remote_lists VALUES ('t', 'a', '[]', 170);",
+             INSERT INTO remote_lists VALUES ('t', 'a', '[]', 170);
+             INSERT INTO entry_edits (tracker, owner, remote_kind, remote_id, field, value,
+                                      base, not_before, cause, enqueued_at, attempts,
+                                      last_error)
+                 VALUES ('t', 'a', 'manga', '101', 'score', 'c:point100:850', 'c:point100:800',
+                         NULL, NULL, 180, 0, NULL),
+                        ('t', 'a', 'manga', '101', 'completed', 'd:2026-12-01', 'd:', NULL,
+                         'status', 181, 1, 'timed out'),
+                        ('t', 'a', 'manga', '102', 'delete', 'b:1', 'b:0', 300, NULL, 182, 0,
+                         NULL);
+             INSERT INTO entry_conflicts (tracker, owner, remote_kind, remote_id, field, base,
+                                          local, local_at, remote, remote_entry, remote_at)
+                 VALUES ('t', 'a', 'anime', '201', 'notes', 't:', 't:mine', 190, 't:theirs',
+                         NULL, 191);",
         )
         .unwrap();
         conn
@@ -653,6 +709,8 @@ mod tests {
             "outbox",
             "sync_conflicts",
             "remote_lists",
+            "entry_edits",
+            "entry_conflicts",
         ]
         .into_iter()
         .map(|t| {

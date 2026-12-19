@@ -4,6 +4,7 @@
 // Tests of Discover's filter bar, advanced panel and chips. Included into
 // `discover.rs`'s test module, whose helpers they use.
 
+use gpui::{Bounds, MouseButton, Pixels, point};
 use tracker::{CountRange, Country, StudioId};
 
 use crate::ui::discover::filters::{BarPlan, ChipAction, ChipLook, Knob, Slider, set_knob, value_at};
@@ -887,5 +888,193 @@ fn a_studio_collected_only_in_part_is_read_again_by_the_next_run(cx: &mut TestAp
         f.fake.studio_reads().len(),
         4,
         "not kept: both pages read again"
+    );
+}
+
+/// Draws the frames a pointer event asks for.
+fn redraw(cx: &mut VisualTestContext) {
+    for _ in 0..2 {
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+    }
+}
+
+fn bounds_of(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
+    cx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+        .unwrap_or_else(|| panic!("{selector}"))
+}
+
+#[gpui::test]
+fn a_slider_drag_reads_the_list_once_at_the_release(cx: &mut TestAppContext) {
+    let f = fixture(None, cx);
+    anime(&f, 1..=2);
+    let (view, _, cx) = beside_sidebar(&f, 1600.0, 1000.0, cx);
+    click(cx, "discover-more-filters");
+    settle_in(cx);
+    let reads = f.fake.browses().len();
+    let track = bounds_of(cx, "discover-slider-episodes");
+    let y = track.center().y;
+    // A knob centre runs a half knob in from each end.
+    let at = |frac: f32| track.left() + px(8.0) + (track.size.width - px(16.0)) * frac;
+    let lo = bounds_of(cx, "discover-slider-episodes-lo");
+    cx.simulate_mouse_down(lo.center(), MouseButton::Left, gpui::Modifiers::none());
+    redraw(cx);
+    for frac in [0.1, 0.2, 0.3, 0.4] {
+        cx.simulate_mouse_move(
+            point(at(frac), y),
+            Some(MouseButton::Left),
+            gpui::Modifiers::none(),
+        );
+        redraw(cx);
+        settle_in(cx);
+        let knob = bounds_of(cx, "discover-slider-episodes-lo");
+        assert!((knob.center().x - at(frac)).abs() <= px(2.0), "the knob follows");
+    }
+    // Below the panel, far from the track: still followed.
+    cx.simulate_mouse_move(point(at(0.5), px(990.0)), Some(MouseButton::Left), gpui::Modifiers::none());
+    redraw(cx);
+    settle_in(cx);
+    assert!(view.read_with(cx, |v, _| v.filters().advanced.episodes.is_open()), "not set yet");
+    assert_eq!(f.fake.browses().len(), reads, "nothing read while dragging");
+    cx.simulate_mouse_up(point(at(0.5), px(990.0)), MouseButton::Left, gpui::Modifiers::none());
+    redraw(cx);
+    settle_in(cx);
+    assert_eq!(f.fake.browses().len(), reads + 1, "one read for the drag");
+    let set = view.read_with(cx, |v, _| v.filters().advanced.episodes);
+    assert_eq!(set.max, None);
+    let min = set.min.expect("the low end set");
+    assert!((74..=76).contains(&min), "{min}");
+    assert_eq!(last_sent(&f).episodes.min, Some(min));
+}
+
+#[gpui::test]
+fn a_range_knob_stops_at_the_other_and_escape_puts_it_back(cx: &mut TestAppContext) {
+    let f = fixture(None, cx);
+    anime(&f, 1..=2);
+    let (view, _, cx) = beside_sidebar(&f, 1600.0, 1000.0, cx);
+    view.update(cx, |v, cx| {
+        v.update_filters(
+            |f| {
+                f.advanced.years = CountRange {
+                    min: Some(1990),
+                    max: Some(2000),
+                };
+            },
+            cx,
+        );
+    });
+    click(cx, "discover-more-filters");
+    settle_in(cx);
+    let track = bounds_of(cx, "discover-slider-years");
+    let y = track.center().y;
+    // The ends' knobs lie wholly on the track.
+    let reads = f.fake.browses().len();
+    // The low knob pushed past the high one stops at it.
+    let lo = bounds_of(cx, "discover-slider-years-lo");
+    cx.simulate_mouse_down(lo.center(), MouseButton::Left, gpui::Modifiers::none());
+    redraw(cx);
+    cx.simulate_mouse_move(point(track.right(), y), Some(MouseButton::Left), gpui::Modifiers::none());
+    redraw(cx);
+    let (lo, hi) = (
+        bounds_of(cx, "discover-slider-years-lo"),
+        bounds_of(cx, "discover-slider-years-hi"),
+    );
+    assert!((lo.center().x - hi.center().x).abs() <= px(0.5), "stopped at the other");
+    // Escape: back where it was, nothing set or read.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(point(track.right(), y), MouseButton::Left, gpui::Modifiers::none());
+    redraw(cx);
+    settle_in(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.filters().advanced.years),
+        CountRange {
+            min: Some(1990),
+            max: Some(2000)
+        }
+    );
+    assert_eq!(f.fake.browses().len(), reads);
+    // Pushed for real, it stops there: one year, both ends.
+    let lo = bounds_of(cx, "discover-slider-years-lo");
+    cx.simulate_mouse_down(lo.center(), MouseButton::Left, gpui::Modifiers::none());
+    redraw(cx);
+    cx.simulate_mouse_move(point(track.right(), y), Some(MouseButton::Left), gpui::Modifiers::none());
+    redraw(cx);
+    cx.simulate_mouse_up(point(track.right(), y), MouseButton::Left, gpui::Modifiers::none());
+    redraw(cx);
+    settle_in(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.filters().advanced.years),
+        CountRange {
+            min: Some(2000),
+            max: Some(2000)
+        }
+    );
+    assert_eq!(f.fake.browses().len(), reads + 1);
+}
+
+#[gpui::test]
+fn the_end_knobs_lie_on_their_tracks(cx: &mut TestAppContext) {
+    let f = fixture(None, cx);
+    anime(&f, 1..=2);
+    let (_, _, cx) = beside_sidebar(&f, 1600.0, 1000.0, cx);
+    click(cx, "discover-more-filters");
+    settle_in(cx);
+    for id in ["years", "episodes", "duration"] {
+        let track = bounds_of(cx, &format!("discover-slider-{id}-track"));
+        for end in ["lo", "hi"] {
+            let knob = bounds_of(cx, &format!("discover-slider-{id}-{end}"));
+            assert!(
+                knob.left() >= track.left() - px(0.5) && knob.right() <= track.right() + px(0.5),
+                "{id}-{end}: {knob:?} off {track:?}"
+            );
+        }
+    }
+    let track = bounds_of(cx, "discover-slider-tag-rank-track");
+    let knob = bounds_of(cx, "discover-slider-tag-rank-lo");
+    assert!(knob.left() >= track.left() - px(0.5));
+}
+
+#[gpui::test]
+fn each_range_knob_takes_keys(cx: &mut TestAppContext) {
+    let f = fixture(None, cx);
+    anime(&f, 1..=2);
+    let (view, _, cx) = beside_sidebar(&f, 1600.0, 1000.0, cx);
+    click(cx, "discover-more-filters");
+    settle_in(cx);
+    let lo = view.read_with(cx, |v, _| {
+        v.sliders.borrow().get(&Slider::Episodes).cloned().expect("drawn")
+    });
+    // Focus the low knob, then step.
+    cx.update(|w, cx| {
+        w.activate_window();
+        lo.focus_for_test(0, w, cx);
+    });
+    cx.simulate_keystrokes("pageup");
+    settle_in(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.filters().advanced.episodes.min),
+        Some(11)
+    );
+    // Tab between the knobs is the app root's: the slider's own tests
+    // walk it.
+    cx.update(|w, cx| lo.focus_for_test(1, w, cx));
+    cx.simulate_keystrokes("end");
+    settle_in(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.filters().advanced.episodes),
+        CountRange {
+            min: Some(11),
+            max: None
+        },
+        "the high knob at its end leaves the top open"
+    );
+    cx.simulate_keystrokes("home");
+    settle_in(cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.filters().advanced.episodes.max),
+        Some(11),
+        "stopped at the low knob"
     );
 }

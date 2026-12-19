@@ -20,20 +20,23 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use tracker::MediaKind as RemoteKind;
 
 use super::{
     Back, BadgeOn, ButtonKind, Navigate, ReadChapter, action_button, cover,
+    entry::{
+        header::EntryHeader,
+        host::{self as entry_host, OpenEntryDialog},
+    },
     episode_list::{self, Item as ListItem, Row as ListRow, State},
     icons::{Icon, icon},
     kind_badge,
     layout::{self, ContentBox, page_row},
-    library::{progress_line, swatch},
-    lists::OpenListDialog,
+    library::progress_line,
     remote_work, status_badge,
     tracked::{Tracked, TrackedHost},
     work_details::{self as details, Load, Main, Part, Sections, Tab},
@@ -48,7 +51,6 @@ use crate::{
         Changed, Services,
         library::{self, Item},
         model::{self, ChapterRow},
-        session::SessionState,
     },
     theme::Theme,
 };
@@ -234,6 +236,8 @@ pub struct WorkView {
     /// The tracker's page of the work and its sections, when it has an
     /// entry there.
     tracked: Tracked,
+    /// The entry's controls, for a work the tracker knows.
+    entry_header: Entity<EntryHeader>,
 }
 
 impl TrackedHost for WorkView {
@@ -251,7 +255,7 @@ impl TrackedHost for WorkView {
 
 impl EventEmitter<Navigate> for WorkView {}
 impl EventEmitter<super::discover::OpenDiscover> for WorkView {}
-impl EventEmitter<OpenListDialog> for WorkView {}
+impl EventEmitter<OpenEntryDialog> for WorkView {}
 impl EventEmitter<Back> for WorkView {}
 impl EventEmitter<ReadChapter> for WorkView {}
 
@@ -286,7 +290,15 @@ impl WorkView {
         .detach();
         let scroll = SmoothScrollHandle::new();
         let tracked = Tracked::new(services.clone(), scroll.clone(), cx);
+        let entry_header = cx.new(EntryHeader::new);
+        entry_host::wire(
+            &entry_header,
+            services.clone(),
+            |this: &Self, _| this.entry_target(),
+            cx,
+        );
         Self {
+            entry_header,
             services,
             images,
             key: None,
@@ -429,6 +441,22 @@ impl WorkView {
         }));
     }
 
+    /// The work open, as the "Edit entry" dialog names it.
+    fn entry_target(&self) -> Option<OpenEntryDialog> {
+        let item = self.item.as_ref()?;
+        Some(OpenEntryDialog {
+            key: item.remote?,
+            title: item.title.clone(),
+            cover: item.entry.as_ref().and_then(|e| e.cover.clone()),
+        })
+    }
+
+    /// The entry's controls, for tests.
+    #[must_use]
+    pub fn entry_header(&self) -> &Entity<EntryHeader> {
+        &self.entry_header
+    }
+
     /// Looks the work up again in the library.
     fn refresh_item(&mut self, cx: &gpui::App) {
         let s = self.services.read(cx);
@@ -511,93 +539,6 @@ impl WorkView {
         parts.join(" · ").into()
     }
 
-    /// A read-only fact beside the status badge, such as the score.
-    fn fact(label: SharedString, cx: &gpui::App) -> impl IntoElement {
-        let theme = Theme::get(cx);
-        div()
-            .debug_selector(|| "work-score".into())
-            .h(px(24.0))
-            .px(theme.spacing.sm)
-            .flex()
-            .flex_none()
-            .items_center()
-            .rounded(theme.radii.pill)
-            .bg(theme.colors.surface_raised)
-            .text_size(theme.text.small)
-            .font_weight(theme.weights.bold)
-            .text_color(theme.colors.text_sub)
-            .whitespace_nowrap()
-            .child(label)
-    }
-
-    fn lists_row(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
-        let s = self.services.read(cx);
-        let signed_in = matches!(s.status().session, SessionState::SignedIn { .. });
-        let available = item
-            .remote
-            .and_then(|r| s.remote().custom_lists.get(&r.kind).cloned())
-            .unwrap_or_default();
-        let add = item
-            .remote
-            .filter(|_| signed_in)
-            .map(|r| OpenListDialog::AddTo {
-                kind: r.kind,
-                media: r.id,
-                current: item.custom_lists.clone(),
-                available: available.clone(),
-            });
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(theme.spacing.sm)
-            .child(
-                div()
-                    .text_size(theme.text.caption)
-                    .text_color(c.text_muted)
-                    .child(cx.t("work-in-lists")),
-            )
-            .children(item.custom_lists.iter().map(|name| {
-                let ix = available.iter().position(|n| n == name).unwrap_or(0);
-                let label = super::lists::list_label_in(&available, name, cx);
-                div()
-                    .h(px(32.0))
-                    .px(px(11.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .rounded(theme.radii.chip)
-                    .bg(c.surface_raised)
-                    .text_size(theme.text.caption)
-                    .child(div().size(px(9.0)).rounded(px(3.0)).bg(swatch(ix)))
-                    .child(label)
-            }))
-            .when_some(add, |d, request| {
-                d.child(super::focusable(
-                    div()
-                        .id("work-add-to-list")
-                        .debug_selector(|| "work-add-to-list".into())
-                        .h(px(32.0))
-                        .px(px(11.0))
-                        .flex()
-                        .items_center()
-                        .rounded(theme.radii.chip)
-                        .border_1()
-                        .border_dashed()
-                        .border_color(c.border_strong)
-                        .text_color(c.accent)
-                        .text_size(theme.text.caption)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(c.surface).border_color(c.accent))
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(request.clone())))
-                        .child(cx.t("work-add-to-list")),
-                    &theme,
-                ))
-            })
-    }
-
     /// A figure of the stats line: `value` in bold ink, then `label`.
     fn stat(value: SharedString, label: SharedString, cx: &gpui::App) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -672,20 +613,34 @@ impl WorkView {
         &self,
         item: &Item,
         header: Header,
+        width: Pixels,
         synopsis: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let key = item.key;
         let can_continue = item.local.is_some() && item.tab == MediaKind::Manga;
-        let status = item.entry.as_ref().map(|_| {
+        // A work the tracker knows has its entry's controls; one only on
+        // disk, its status alone.
+        let controls = item.remote.map(|key| {
+            let data = entry_host::header_data(
+                self.services.read(cx),
+                key,
+                item.entry.as_ref().map(|e| &e.media),
+                item.entry.as_ref(),
+                self.tracked.details().and_then(|d| d.favourite),
+                width,
+            );
+            self.entry_header.update(cx, |h, cx| h.set(data, cx));
+            div()
+                .debug_selector(|| "work-status".into())
+                .w_full()
+                .child(self.entry_header.clone())
+                .children(entry_host::refusal_line(&self.services, key, cx))
+        });
+        let status = item.entry.as_ref().filter(|_| controls.is_none()).map(|_| {
             status_badge(item.status, item.tab, BadgeOn::Surface, cx)
                 .debug_selector(|| "work-status".into())
-        });
-        let score = item.entry.as_ref().and_then(|e| e.score).map(|s| {
-            let mut a = FluentArgs::new();
-            a.set("score", s.points());
-            cx.t_args("work-score", &a)
         });
         let continue_button = can_continue.then(|| {
             let mut a = FluentArgs::new();
@@ -734,10 +689,9 @@ impl WorkView {
                     .gap(theme.spacing.md)
                     .mt(theme.spacing.xs)
                     .children(continue_button)
-                    .children(status)
-                    .when_some(score, |d, s| d.child(Self::fact(s, cx))),
+                    .children(status),
             )
-            .when(item.remote.is_some(), |d| d.child(self.lists_row(item, cx)))
+            .children(controls)
             .child(Self::stats(item, cx))
             .into_any_element()
     }
@@ -1003,7 +957,7 @@ impl WorkView {
                 let width = details::synopsis_width(cb.width, header);
                 details::synopsis(text, width, &self.tracked, window, cx)
             });
-        let info = self.info(&item, header, synopsis, cx);
+        let info = self.info(&item, header, header.info_width(cb.width), synopsis, cx);
         let page = page
             .child(work_header::banner_band(banner_art, back, cb, cx))
             .child(page_row(cb, work_header::top(header, cover_art, info, cx)));

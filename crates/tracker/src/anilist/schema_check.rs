@@ -397,6 +397,56 @@ pub(super) fn discover_argument_drift(schema: &Schema) -> Vec<String> {
     out
 }
 
+/// Where entry editing no longer fits the schema: the score formats
+/// must be the adapter's table exactly (a new one would read as unknown
+/// and block score edits), every `SaveMediaListEntry` argument the
+/// adapter may send must exist, and so must the date input's parts, the
+/// favourite fields and the toggle's arguments. Variables carry these, so
+/// the operation check alone would not see a renamed input field.
+pub(super) fn entry_edit_drift(schema: &Schema) -> Vec<String> {
+    use super::{SCORE_FORMATS, edit::SAVE_ARGS};
+    let mut out = Vec::new();
+    let ours: BTreeSet<String> = SCORE_FORMATS.iter().map(|(n, _)| (*n).to_owned()).collect();
+    let have = schema.enum_values("ScoreFormat");
+    if have != ours {
+        out.push(format!("ScoreFormat is now {have:?}"));
+    }
+    let format = schema.field_type("MediaListOptions", "scoreFormat");
+    if format != Some("ScoreFormat") {
+        out.push(format!("MediaListOptions.scoreFormat is now {format:?}"));
+    }
+    let mutation = schema.mutation.clone().unwrap_or_default();
+    let save = schema.field_args(&mutation, "SaveMediaListEntry");
+    for a in SAVE_ARGS {
+        if !save.contains(a) {
+            out.push(format!("SaveMediaListEntry has no argument {a}"));
+        }
+    }
+    let date = schema.input_field_names("FuzzyDateInput");
+    for part in ["year", "month", "day"] {
+        if !date.contains(part) {
+            out.push(format!("FuzzyDateInput has no {part}"));
+        }
+    }
+    let score = schema.field_type("MediaList", "score");
+    if score != Some("Float") {
+        out.push(format!("MediaList.score is now {score:?}"));
+    }
+    for f in ["isFavourite", "isFavouriteBlocked"] {
+        let ty = schema.field_type("Media", f);
+        if ty != Some("Boolean") {
+            out.push(format!("Media.{f} is now {ty:?}"));
+        }
+    }
+    let toggle = schema.field_args(&mutation, "ToggleFavourite");
+    for a in ["animeId", "mangaId"] {
+        if !toggle.contains(a) {
+            out.push(format!("ToggleFavourite has no argument {a}"));
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Operations.
 
@@ -1175,6 +1225,132 @@ mod tests {
     }
 
     #[test]
+    fn the_save_sends_exactly_the_listed_arguments() {
+        use super::super::{edit::SAVE_ARGS, queries::SAVE_ENTRY};
+        let op = parse(SAVE_ENTRY).unwrap();
+        let save = op
+            .selections
+            .iter()
+            .find(|s| s.name == "SaveMediaListEntry")
+            .expect("a save");
+        let sent: BTreeSet<&str> = save.args.iter().map(|(n, _)| n.as_str()).collect();
+        let listed: BTreeSet<&str> = SAVE_ARGS.into_iter().collect();
+        assert_eq!(sent, listed);
+    }
+
+    /// A fictional schema with what entry editing needs, less whatever is
+    /// named `drop` (a field, an argument, an input field or an enum value).
+    fn editing_schema(drop: &str) -> Schema {
+        use super::super::{SCORE_FORMATS, edit::SAVE_ARGS};
+        let keep = |n: &str| n != drop;
+        let args = |names: &[&str]| -> Value {
+            names
+                .iter()
+                .filter(|n| keep(n))
+                .map(|a| json!({ "name": a, "defaultValue": null, "type": named("SCALAR", "Int") }))
+                .collect()
+        };
+        let pick = |f: Vec<(&str, Value)>| -> Value {
+            f.into_iter()
+                .filter(|(n, _)| keep(n))
+                .map(|(_, v)| v)
+                .collect()
+        };
+        let formats: Vec<Value> = SCORE_FORMATS
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|n| keep(n))
+            .map(|n| json!({ "name": n, "isDeprecated": false }))
+            .collect();
+        let parts: Vec<Value> = ["year", "month", "day"]
+            .iter()
+            .filter(|n| keep(n))
+            .map(|n| json!({ "name": n }))
+            .collect();
+        let mutation = pick(vec![
+            (
+                "SaveMediaListEntry",
+                field(
+                    "SaveMediaListEntry",
+                    named("OBJECT", "MediaList"),
+                    args(&SAVE_ARGS),
+                ),
+            ),
+            (
+                "ToggleFavourite",
+                field(
+                    "ToggleFavourite",
+                    named("OBJECT", "Favourites"),
+                    args(&["animeId", "mangaId", "characterId"]),
+                ),
+            ),
+        ]);
+        let options = pick(vec![(
+            "scoreFormat",
+            field("scoreFormat", named("ENUM", "ScoreFormat"), json!([])),
+        )]);
+        let list = pick(vec![(
+            "score",
+            field("score", named("SCALAR", "Float"), json!([])),
+        )]);
+        let media = pick(vec![
+            (
+                "isFavourite",
+                field(
+                    "isFavourite",
+                    non_null(named("SCALAR", "Boolean")),
+                    json!([]),
+                ),
+            ),
+            (
+                "isFavouriteBlocked",
+                field("isFavouriteBlocked", named("SCALAR", "Boolean"), json!([])),
+            ),
+        ]);
+        let data = json!({ "__schema": {
+            "queryType": { "name": "Query" },
+            "mutationType": { "name": "Mutation" },
+            "types": [
+                { "name": "Query", "kind": "OBJECT", "enumValues": null, "fields": [] },
+                { "name": "Mutation", "kind": "OBJECT", "enumValues": null, "fields": mutation },
+                { "name": "ScoreFormat", "kind": "ENUM", "fields": null, "enumValues": formats },
+                { "name": "MediaListOptions", "kind": "OBJECT", "enumValues": null,
+                  "fields": options },
+                { "name": "MediaList", "kind": "OBJECT", "enumValues": null, "fields": list },
+                { "name": "Media", "kind": "OBJECT", "enumValues": null, "fields": media },
+                { "name": "FuzzyDateInput", "kind": "INPUT_OBJECT", "enumValues": null,
+                  "fields": null, "inputFields": parts },
+            ]
+        }});
+        Schema::from_introspection(&data).unwrap()
+    }
+
+    #[test]
+    fn the_entry_edit_check_catches_drift() {
+        assert_eq!(entry_edit_drift(&editing_schema("")), Vec::<String>::new());
+        for (drop, says) in [
+            ("POINT_3", "ScoreFormat is now"),
+            ("scoreFormat", "MediaListOptions.scoreFormat is now None"),
+            ("notes", "SaveMediaListEntry has no argument notes"),
+            ("scoreRaw", "SaveMediaListEntry has no argument scoreRaw"),
+            (
+                "completedAt",
+                "SaveMediaListEntry has no argument completedAt",
+            ),
+            ("day", "FuzzyDateInput has no day"),
+            ("score", "MediaList.score is now None"),
+            ("isFavourite", "Media.isFavourite is now None"),
+            ("mangaId", "ToggleFavourite has no argument mangaId"),
+        ] {
+            let drift = entry_edit_drift(&editing_schema(drop));
+            assert!(
+                drift.iter().any(|d| d.starts_with(says)),
+                "{drop}: {drift:?}"
+            );
+        }
+    }
+
+    #[test]
     fn our_operations_parse() {
         let ours = super::super::queries::ALL
             .iter()
@@ -1243,6 +1419,7 @@ mod live {
         failures.extend(catalogue_enum_drift(&schema));
         failures.extend(discover_argument_drift(&schema));
         failures.extend(details::enum_drift(&schema));
+        failures.extend(entry_edit_drift(&schema));
         let kinds = schema.enum_values("MediaType");
         if !(kinds.contains("ANIME") && kinds.contains("MANGA")) {
             failures.push(format!("MediaType is now {kinds:?}"));

@@ -383,7 +383,7 @@ fn put_line(k: &str, e: &Entry) -> String {
 /// reads as empty; a line that does not parse, or the unterminated last
 /// line a crash can leave, is skipped. Skipped entries' files are then
 /// swept.
-fn replay(bytes: &[u8]) -> HashMap<Key, Entry> {
+pub(crate) fn replay(bytes: &[u8]) -> HashMap<Key, Entry> {
     let mut entries = HashMap::new();
     let mut lines = bytes.split_inclusive(|b| *b == b'\n');
     let header = format!("{INDEX_HEADER}\n");

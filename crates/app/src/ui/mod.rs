@@ -11,6 +11,7 @@ pub mod conflicts;
 pub mod cover;
 pub mod cover_row;
 pub mod discover;
+pub mod entry;
 pub mod episode_list;
 pub mod first_run;
 pub mod folders;
@@ -31,12 +32,15 @@ pub mod scrollbar;
 pub mod select;
 pub mod settings;
 pub mod sidebar;
+pub mod slider;
+pub mod text_area;
 #[cfg(test)]
 mod title_language_tests;
 pub mod tracked;
 pub mod work;
 pub mod work_details;
 pub mod work_header;
+pub mod year_picker;
 
 use gpui::{
     App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement,
@@ -94,6 +98,31 @@ pub fn focus_key_bindings() -> Vec<gpui::KeyBinding> {
 pub fn with_focus_keys<E: InteractiveElement>(root: E) -> E {
     root.on_action(|_: &FocusNext, window, cx| step_focus(true, window, cx))
         .on_action(|_: &FocusPrevious, window, cx| step_focus(false, window, cx))
+}
+
+/// Closes a control's menu when focus leaves the control: `handles` are
+/// where its focus may be, the trigger and any field in its menu. Tab
+/// moves focus through the window root's binding ([`with_focus_keys`])
+/// before the control sees the key, so this is what closes a menu on
+/// Tab, as on any other move of focus away. Made on the control's first
+/// render, where the window is at hand; keep the subscriptions.
+pub fn close_on_focus_out<T: 'static>(
+    handles: &[FocusHandle],
+    window: &mut Window,
+    cx: &mut gpui::Context<T>,
+    close: fn(&mut T, &mut gpui::Context<T>),
+) -> Vec<gpui::Subscription> {
+    handles
+        .iter()
+        .map(|handle| {
+            let all = handles.to_vec();
+            cx.on_focus_out(handle, window, move |this, _, window, cx| {
+                if !all.iter().any(|h| h.contains_focused(window, cx)) {
+                    close(this, cx);
+                }
+            })
+        })
+        .collect()
 }
 
 /// The modals open now, the latest last: each is the focus handle its
@@ -617,9 +646,33 @@ pub fn media_switch(
 /// a dialog, for focus tests.
 #[cfg(test)]
 pub(crate) mod testing {
-    use gpui::{AnyView, Context, FocusHandle, IntoElement, ParentElement, Render, Window};
+    use gpui::{AnyView, Context, FocusHandle, IntoElement, ParentElement, Render, Window, px};
 
-    use super::{InteractiveElement as _, Styled as _, chip, div, with_focus_keys};
+    use super::{InteractiveElement as _, Styled as _, chip, div, window_root, with_focus_keys};
+    use crate::theme::Theme;
+
+    /// A control under the app's window root, with its Tab handling,
+    /// between two chips to Tab to: the focus keys must be bound. A field
+    /// in a menu is drawn last, so Tab from it wraps to the first chip.
+    pub(crate) struct Rooted {
+        pub(crate) focus: FocusHandle,
+        pub(crate) control: AnyView,
+    }
+
+    impl Render for Rooted {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::get(cx).clone();
+            window_root(div().track_focus(&self.focus), &theme)
+                .size_full()
+                .p(px(20.0))
+                .flex()
+                .gap(px(8.0))
+                .items_start()
+                .child(chip("before", "Before".into(), false, cx, |_, _, _| {}))
+                .child(div().w(px(200.0)).child(self.control.clone()))
+                .child(chip("after", "After".into(), false, cx, |_, _, _| {}))
+        }
+    }
 
     pub(crate) struct Host {
         pub(crate) focus: FocusHandle,

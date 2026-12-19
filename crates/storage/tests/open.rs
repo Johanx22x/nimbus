@@ -58,6 +58,8 @@ fn migrates_an_empty_database_to_the_latest_schema() {
             "download_files",
             "download_folders",
             "downloads",
+            "entry_conflicts",
+            "entry_edits",
             "folders",
             "outbox",
             "remote_lists",
