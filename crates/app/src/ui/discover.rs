@@ -133,6 +133,9 @@ pub const VOCABULARY_RETRY: Duration = Duration::from_secs(5);
 /// The longest wait before reading the genres or tags again.
 pub const VOCABULARY_RETRY_MAX: Duration = Duration::from_secs(300);
 
+/// This year for a clock the seasons do not cover.
+const EPOCH_YEAR: u16 = 1970;
+
 /// The earliest year offered.
 const FIRST_YEAR: u16 = 1940;
 
@@ -1079,12 +1082,16 @@ impl DiscoverView {
 
     /// Picks the season; with no year picked, the year it is sent with
     /// ([`discover::sent_year`]) is filled in, so the Year control shows
-    /// it and it can be changed.
+    /// it and it can be changed. Picked while the Year control shows
+    /// Upcoming, it leaves Upcoming ([`discover::leave_upcoming`]).
     fn pick_season(&mut self, ix: usize, cx: &mut Context<Self>) {
         let season = ix.checked_sub(1).and_then(|i| SEASON_NAMES.get(i).copied());
         let (tab, seasons) = (self.tab, self.lists.seasons());
         self.update_filters(
             |f| {
+                if season.is_some() {
+                    discover::leave_upcoming(tab, f, seasons);
+                }
                 f.season = season;
                 f.year = discover::sent_year(tab, f, seasons);
             },
@@ -1108,6 +1115,13 @@ impl DiscoverView {
         out
     }
 
+    /// This year, by the screen's clock: the current season's year. A
+    /// clock the seasons do not cover, before 1970 or past year 65535,
+    /// counts as 1970, so the list of years stays short.
+    pub(super) fn this_year(&self) -> u16 {
+        self.lists.seasons().map_or(EPOCH_YEAR, |s| s.current.year)
+    }
+
     /// Sets the controls to show the filters of the tab shown.
     fn sync_controls(&mut self, cx: &mut Context<Self>) {
         let f = self.filters();
@@ -1116,19 +1130,14 @@ impl DiscoverView {
         let sent = discover::sent_year(tab, &f, self.lists.seasons());
         // A year picked outside the usual range (a work page's season far
         // ahead or long ago) is offered too, so the control shows it.
-        let newest = self
-            .lists
-            .seasons()
-            .map_or(2026, |s| s.current.year)
-            .saturating_add(1)
-            .max(sent.unwrap_or(0));
+        let current = self.this_year();
+        let newest = current.saturating_add(1).max(sent.unwrap_or(0));
         let first = FIRST_YEAR.min(sent.unwrap_or(FIRST_YEAR));
         self.years = (first..=newest).rev().collect();
         let with_any = |mut labels: Vec<SharedString>| {
             labels.insert(0, any.clone());
             labels
         };
-        let current = self.lists.seasons().map_or(2026, |s| s.current.year);
         let year_pick = discover::year_pick(tab, &f, self.lists.seasons());
         let season_labels = with_any(SEASON_NAMES.iter().map(|s| cx.t(season_name(*s))).collect());
         let season_ix = f
@@ -2874,6 +2883,29 @@ mod tests {
         // Any clears it.
         click(cx, "discover-year-any");
         view.read_with(cx, |v, _| assert_eq!(v.filters(), Filters::default()));
+
+        // Upcoming, then a season: the season's year, without the status
+        // Upcoming stood for; then Any reads back as Any.
+        click(cx, "discover-year");
+        click(cx, "discover-year-upcoming");
+        click(cx, "discover-season");
+        click(cx, "discover-season-option-2");
+        settle_in(cx);
+        let sent = f.fake.browses().pop().unwrap().filters;
+        assert_eq!(
+            (sent.season, sent.year, sent.statuses),
+            (Some(Season::Spring), Some(2026), vec![])
+        );
+        view.read_with(cx, |v, cx| {
+            assert_eq!(drawn_year(&v.controls.year, cx), "2026");
+            assert_eq!(v.caption(cx), "Trending now · Spring 2026");
+        });
+        click(cx, "discover-year");
+        click(cx, "discover-year-any");
+        view.read_with(cx, |v, cx| {
+            assert_eq!(drawn_year(&v.controls.year, cx), "Any");
+            assert_eq!(v.filters(), Filters::default());
+        });
     }
 
     #[gpui::test]
