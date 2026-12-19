@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<!--
+SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Fictional test data (ADR 0004).
+-->
+<rss version="2.0"><channel><title>Example Feed</title>
+<item><title>Sample & Title - 01</titel><link>https://files.example.org/1.torrent</link></item>
+<item><title>Sample Title - 02</title></channel><link>https://files.example.org/2.torrent</link></item>
+</rss></extra>
