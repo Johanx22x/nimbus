@@ -32,7 +32,9 @@ use super::instance::{EventSink, Request, deliver};
 /// The largest message accepted, and the most lines in it.
 const MAX_MESSAGE: u64 = 64 * 1024;
 const MAX_LINES: usize = 64;
-/// How long a client may take to send its message.
+/// How long one read or write may wait, and how long a client may take
+/// to send its whole message: the instance serves one client at a time,
+/// so a client trickling bytes must not hold the others off.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Where the lock and the socket live.
@@ -180,11 +182,44 @@ fn serve_one(mut stream: UnixStream, sink: &EventSink) -> io::Result<()> {
             "the peer runs as another user",
         ));
     }
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let request = read_request(BufReader::new((&stream).take(MAX_MESSAGE + 1)))?;
+    let within = Deadline::new(&stream, IO_TIMEOUT);
+    let request = read_request(BufReader::new(within.take(MAX_MESSAGE + 1)))?;
     deliver(request, sink);
     stream.write_all(b"ok\n")
+}
+
+/// Reads from a socket until a deadline for the whole message, not only
+/// for each read.
+struct Deadline<'a> {
+    stream: &'a UnixStream,
+    end: std::time::Instant,
+}
+
+impl<'a> Deadline<'a> {
+    fn new(stream: &'a UnixStream, budget: Duration) -> Self {
+        Self {
+            stream,
+            end: std::time::Instant::now() + budget,
+        }
+    }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self
+            .end
+            .saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the message took too long",
+            ));
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        let mut stream = self.stream;
+        stream.read(buf)
+    }
 }
 
 /// Sends `request` to the running instance and waits for its answer.
@@ -412,6 +447,29 @@ mod tests {
         std::os::unix::fs::symlink(elsewhere.path(), paths.dir()).unwrap();
         let (sink, _) = channel_sink();
         assert!(try_serve(&paths, sink).is_err());
+    }
+
+    #[test]
+    fn a_trickling_client_runs_out_of_time_for_the_whole_message() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let writer = thread::spawn(move || {
+            // Each byte comes well within a single read's timeout.
+            for _ in 0..40 {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = std::time::Instant::now();
+        let mut within = Deadline::new(&server, Duration::from_millis(200));
+        let mut got = Vec::new();
+        let err = within.read_to_end(&mut got).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(600));
+        assert!(got.len() < 40, "read {} bytes", got.len());
+        drop(server);
+        writer.join().unwrap();
     }
 
     #[test]
