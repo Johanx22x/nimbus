@@ -217,20 +217,21 @@ fn home_draws_the_accounts_title(cx: &mut TestAppContext) {
     let images = cx.new(|_| ImageCache::new(1024 * 1024));
     let (view, cx) =
         cx.add_window_view(|window, cx| HomeView::new(services.clone(), images, window, cx));
-    // Tall enough for "Trending now", and seen, so it reads it.
+    // Tall enough for every section, and seen.
     cx.simulate_resize(gpui::size(gpui::px(1600.0), gpui::px(2000.0)));
     view.update(cx, |v, cx| v.set_visible(true, cx));
     cx.run_until_parked();
     assert_eq!(drawn("spot-title", cx), Some(NATIVE));
-    // "Trending now", read from the catalogue, which has the same work.
-    assert_eq!(drawn("trending-0-title", cx), Some(NATIVE));
+    // "Anime in progress" has the same work ("Trending now" leaves out
+    // works in the lists).
+    assert_eq!(drawn("anime-ip-0-title", cx), Some(NATIVE));
     sign_in(&shared, Some(TitleLanguage::Romaji));
     tell(&services, cx);
     assert_eq!(drawn("spot-title", cx), Some(ROMAJI));
-    assert_eq!(drawn("trending-0-title", cx), Some(ROMAJI));
+    assert_eq!(drawn("anime-ip-0-title", cx), Some(ROMAJI));
     sign_in(&shared, Some(TitleLanguage::English));
     tell(&services, cx);
-    assert_eq!(drawn("trending-0-title", cx), Some(ENGLISH));
+    assert_eq!(drawn("anime-ip-0-title", cx), Some(ENGLISH));
 }
 
 #[gpui::test]

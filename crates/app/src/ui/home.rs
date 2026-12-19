@@ -1,9 +1,14 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Home, as the approved prototype draws it: the Spotlight carousel, "This
-//! week", "Recently added", and a quiet "Customize home" link at the
-//! bottom. Both kinds mix here, anime first.
+//! Home, as arrangement A draws it: the Spotlight carousel, "Airing",
+//! "Anime in progress" beside "Manga in progress", "Recently added",
+//! "Trending now", and a quiet "Customize home" link at the bottom. "This
+//! week" is still there to turn on. Both kinds mix here, anime first.
+//!
+//! "Airing" counts down to each episode. Its text changes once a minute
+//! at most, so it redraws on a timer to the next change
+//! ([`home::next_tick`]), never every frame.
 //!
 //! The Spotlight moves on every [`INTERVAL`] and holds still while the
 //! pointer is over it; the current thumbnail fills up as the slide's time
@@ -29,8 +34,13 @@ use jiff::{
 };
 use tracker::{MediaCard, sync::WorkKey as RemoteKey};
 
+mod sections;
+
+pub use sections::pair_fits;
+
 use super::{
     ButtonKind, Navigate, action_button, art_frame, cover,
+    cover_row::CoverRow,
     icons::{Icon, icon},
     kind_badge,
     layout::{self, CardFocus, ContentBox, Grid, page_row},
@@ -44,7 +54,7 @@ use crate::{
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Changed, Services, discover,
-        home::{self, AiringStatus, Chip, Day, LOOKBACK, Slide},
+        home::{self, AiringCard, AiringStatus, Chip, Day, LOOKBACK, ProgressCard, Slide},
         library::{self, Item},
         trending::{Trending, TrendingState},
         upstream::Upstream,
@@ -131,6 +141,23 @@ pub struct HomeView {
     /// Whether the week's airing times are known yet.
     week_status: AiringStatus,
     recent: Vec<Item>,
+    /// "Airing", soonest first.
+    airing: Vec<AiringCard>,
+    /// "Anime in progress" and "Manga in progress".
+    anime: Vec<ProgressCard>,
+    manga: Vec<ProgressCard>,
+    /// The layout the sections were picked for: which sections show
+    /// decides which works the others leave out.
+    built_layout: Vec<(HomeSection, bool)>,
+    airing_row: CoverRow,
+    /// Redraws "Airing" when its countdowns change.
+    tick: Option<Task<()>>,
+    /// The wall clock, for tests: a time and the executor's instant it
+    /// stood at, so the clock moves with the test executor. `None` reads
+    /// the system's.
+    clock: Option<(SystemTime, Instant)>,
+    /// Frames drawn, for tests.
+    frames: usize,
     /// The library's works by tracker key, for "Trending now".
     index: HashMap<RemoteKey, Item>,
     /// "Trending now", shared with the other screens that show it.
@@ -216,6 +243,10 @@ impl HomeView {
         })
         .detach();
         cx.observe_global::<Prefs>(|this, cx| {
+            // Which sections show decides what the others leave out.
+            if Prefs::settings(cx).home.layout() != this.built_layout {
+                this.refresh_data(cx);
+            }
             this.sync_playing(cx);
             this.ensure_trending(cx);
             cx.notify();
@@ -239,6 +270,14 @@ impl HomeView {
             days: Vec::new(),
             week_status: AiringStatus::Ready,
             recent: Vec::new(),
+            airing: Vec::new(),
+            anime: Vec::new(),
+            manga: Vec::new(),
+            built_layout: Vec::new(),
+            airing_row: CoverRow::new(),
+            tick: None,
+            clock: None,
+            frames: 0,
             index: HashMap::new(),
             trending,
             carousel: Carousel {
@@ -289,9 +328,14 @@ impl HomeView {
             .into_iter()
             .flat_map(|tab| library::items(s.local(), s.remote(), tab))
             .collect();
-        let now = SystemTime::now();
+        let now = self.now(cx);
         let tz = TimeZone::system();
+        // To the end of the week, and at least a week and a day ahead:
+        // "Airing" needs a weekly show's next episode on its air day too.
         let answer = home::week_span(now, &tz).map_or_default(|(_, until)| {
+            let until = now
+                .checked_add(home::AIRING_AHEAD)
+                .map_or(until, |ahead| ahead.max(until));
             Upstream::get(cx).airing.answer(
                 &home::airing_works(&items),
                 now.checked_sub(LOOKBACK).unwrap_or(now),
@@ -301,10 +345,21 @@ impl HomeView {
         self.week_status = answer.status;
         let airings = answer.episodes;
         let old = self.slides.get(self.carousel.index).map(|s| s.item.key);
-        self.slides = home::spotlight(&items, &airings, now, &tz);
-        self.days = home::week(&items, &airings, now, &tz);
+        let layout = Prefs::settings(cx).home.layout();
+        let shown: Vec<HomeSection> = layout
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(s, _)| *s)
+            .collect();
+        let feed = home::feed(&items, &airings, now, &tz, &shown, RECENT);
+        self.built_layout = layout;
+        self.slides = feed.slides;
+        self.days = feed.days;
+        self.airing = feed.airing;
+        self.anime = feed.anime;
+        self.manga = feed.manga;
         let before: Vec<_> = self.recent.iter().map(|i| i.key).collect();
-        self.recent = home::recently_added(&items, RECENT);
+        self.recent = feed.recent;
         let after: Vec<_> = self.recent.iter().map(|i| i.key).collect();
         self.recent_focus.remap(&before, &after);
         self.recent_shown = None;
@@ -315,7 +370,7 @@ impl HomeView {
         // Days and chips change at midnight and as episodes air.
         // A failed read is tried again by the cache after its back-off:
         // build again then, rather than at midnight.
-        let next = home::next_refresh(&airings, now, &tz);
+        let next = home::next_home_refresh(&airings, now, &tz);
         let next = if self.week_status == AiringStatus::Failed {
             Some(next.map_or(AIRING_RETRY, |w| w.min(AIRING_RETRY)))
         } else {
@@ -341,6 +396,51 @@ impl HomeView {
             self.carousel.elapsed = Duration::ZERO;
             self.schedule(cx);
         }
+        self.schedule_tick(cx);
+    }
+
+    /// The wall clock: the system's, or the test's.
+    fn now(&self, cx: &App) -> SystemTime {
+        match self.clock {
+            Some((wall, at)) => wall + cx.background_executor().now().saturating_duration_since(at),
+            None => SystemTime::now(),
+        }
+    }
+
+    /// Sets the wall clock to `wall` from now on, moving with the test
+    /// executor, and builds again.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&mut self, wall: SystemTime, cx: &mut Context<Self>) {
+        self.clock = Some((wall, cx.background_executor().now()));
+        self.rebuild(cx);
+    }
+
+    /// Frames Home drew, for tests.
+    #[must_use]
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Redraws "Airing" when the next of its countdowns changes, while it
+    /// is seen. A little late rather than early, so the text has changed
+    /// when it draws.
+    fn schedule_tick(&mut self, cx: &mut Context<Self>) {
+        self.tick = None;
+        if !self.visible || !section_shown(HomeSection::Airing, cx) {
+            return;
+        }
+        let now = self.now(cx);
+        let Some(wait) = self.airing.iter().map(|c| home::next_tick(c.at, now)).min() else {
+            return;
+        };
+        let wait = wait + Duration::from_millis(10);
+        self.tick = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                cx.notify();
+                this.schedule_tick(cx);
+            });
+        }));
     }
 
     /// The Spotlight's slides.
@@ -483,6 +583,7 @@ impl HomeView {
         }
         self.ensure_trending(cx);
         self.schedule(cx);
+        self.schedule_tick(cx);
         cx.notify();
     }
 
@@ -581,6 +682,24 @@ fn section_ids(s: HomeSection) -> (&'static str, &'static str, &'static str, &'s
             "home-toggle-spotlight",
             "home-up-spotlight",
             "home-down-spotlight",
+        ),
+        HomeSection::Airing => (
+            "home-section-airing",
+            "home-toggle-airing",
+            "home-up-airing",
+            "home-down-airing",
+        ),
+        HomeSection::AnimeInProgress => (
+            "home-section-anime-progress",
+            "home-toggle-anime-progress",
+            "home-up-anime-progress",
+            "home-down-anime-progress",
+        ),
+        HomeSection::MangaInProgress => (
+            "home-section-manga-progress",
+            "home-toggle-manga-progress",
+            "home-up-manga-progress",
+            "home-down-manga-progress",
         ),
         HomeSection::ThisWeek => (
             "home-section-this-week",
@@ -708,11 +827,10 @@ fn side_row(
 }
 
 impl HomeView {
-    /// A section's heading: the title, a muted line, and a link on the
-    /// right, as the prototype's `.sh`.
+    /// A section's heading: the title and a link on the right, as the
+    /// prototype's `.sh`.
     fn section_header(
         title: SharedString,
-        subtitle: Option<SharedString>,
         link: Option<(&'static str, SharedString, Route)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -724,14 +842,6 @@ impl HomeView {
             .items_baseline()
             .gap(theme.spacing.md)
             .child(super::section_title(title, cx))
-            .when_some(subtitle, |d, sub| {
-                d.child(
-                    div()
-                        .text_size(theme.text.caption)
-                        .text_color(c.text_muted)
-                        .child(sub),
-                )
-            })
             .when_some(link, |d, (id, label, route)| {
                 d.child(
                     super::focusable(
@@ -1301,7 +1411,6 @@ impl HomeView {
             .gap(px(14.0))
             .child(Self::section_header(
                 cx.t("home-week"),
-                Some(cx.t("home-week-sub")),
                 Some(("home-week-open", cx.t("home-week-open"), Route::Schedule)),
                 cx,
             ))
@@ -1357,7 +1466,6 @@ impl HomeView {
                 .gap(px(14.0))
                 .child(Self::section_header(
                     cx.t("home-recent"),
-                    Some(cx.t("home-recent-sub")),
                     Some(("home-recent-open", cx.t("home-recent-open"), Route::Library)),
                     cx,
                 ))
@@ -1382,7 +1490,14 @@ impl HomeView {
                 .map(|ix| Self::trending_skeleton(ix, grid.card, cx))
                 .collect(),
             TrendingState::Ready => {
-                let mut shown = self.trending_cards(cx);
+                // Works already in the user's lists are left out; lists
+                // kept from another account hide nothing.
+                let services = self.services.read(cx);
+                let mut shown: Vec<MediaCard> = self
+                    .trending_cards(cx)
+                    .into_iter()
+                    .filter(|card| services.listed(discover::key_of(card)).is_none())
+                    .collect();
                 shown.truncate(grid.cols);
                 shown
                     .iter()
@@ -1404,7 +1519,6 @@ impl HomeView {
                 .gap(px(14.0))
                 .child(Self::section_header(
                     cx.t("home-trending"),
-                    None,
                     Some((
                         "home-trending-open",
                         cx.t("home-trending-open"),
@@ -1611,7 +1725,6 @@ impl HomeView {
                             .font_weight(FontWeight::BOLD)
                             .child(cx.t("home-customize")),
                     )
-                    .child(muted(cx.t("home-customize-hint"), cx))
                     .children(rows)
                     .child(
                         div()
@@ -1632,6 +1745,7 @@ impl HomeView {
 
 impl Render for HomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.frames += 1;
         // Laid out in the width the screen really has: the window less the
         // sidebar and any docked reader.
         let view = cx.entity();
@@ -1657,16 +1771,45 @@ impl HomeView {
         let spot_h = spotlight_height(window.viewport_size().height);
         let layout = Prefs::settings(cx).home.layout();
         let mut sections: Vec<AnyElement> = Vec::new();
-        let empty = self.slides.is_empty() && self.recent.is_empty();
+        let empty = self.slides.is_empty()
+            && self.recent.is_empty()
+            && self.airing.is_empty()
+            && self.anime.is_empty()
+            && self.manga.is_empty();
         if empty {
             sections.push(Self::empty_state(cx));
         }
-        for (section, shown) in layout {
-            if !shown {
-                continue;
-            }
+        let shown: Vec<HomeSection> = layout
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(s, _)| s)
+            .collect();
+        let mut at = 0;
+        while let Some(&section) = shown.get(at) {
+            at += 1;
             let element = match section {
                 HomeSection::Spotlight => self.spotlight(width, spot_h, cx),
+                HomeSection::Airing => self.airing(width, cx),
+                HomeSection::AnimeInProgress | HomeSection::MangaInProgress => {
+                    // The two side by side when they follow each other.
+                    let other = if section == HomeSection::AnimeInProgress {
+                        HomeSection::MangaInProgress
+                    } else {
+                        HomeSection::AnimeInProgress
+                    };
+                    if shown.get(at) == Some(&other) {
+                        at += 1;
+                        sections.extend(self.progress_pair(width, cx));
+                        None
+                    } else {
+                        let tab = if section == HomeSection::AnimeInProgress {
+                            MediaKind::Anime
+                        } else {
+                            MediaKind::Manga
+                        };
+                        self.progress_grid(tab, width, cx)
+                    }
+                }
                 HomeSection::ThisWeek => Some(self.this_week(width, cx)),
                 HomeSection::RecentlyAdded => self.recently_added(width, window, cx),
                 HomeSection::Trending => self.trending(width, cx),
@@ -1880,6 +2023,9 @@ mod tests {
     fn customize_hides_and_reorders_sections_and_saves_them(cx: &mut TestAppContext) {
         let (view, cx) = home(cx, 2);
         assert!(cx.debug_bounds("spotlight").is_some());
+        // Tall enough for the link at the bottom of the page.
+        cx.simulate_resize(gpui::size(px(1600.0), px(2400.0)));
+        cx.run_until_parked();
         let link = cx
             .debug_bounds("home-customize")
             .expect("the link is drawn");
@@ -1894,17 +2040,34 @@ mod tests {
         assert_eq!(
             layout,
             [
-                (HomeSection::ThisWeek, true),
+                (HomeSection::Airing, true),
                 (HomeSection::Spotlight, false),
+                (HomeSection::AnimeInProgress, true),
+                (HomeSection::MangaInProgress, true),
+                (HomeSection::ThisWeek, false),
                 (HomeSection::RecentlyAdded, true),
                 (HomeSection::Trending, true)
             ]
+        );
+        // This week, hidden at first, comes back; Anime in progress goes.
+        for id in ["home-toggle-this-week", "home-toggle-anime-progress"] {
+            let b = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+            cx.simulate_click(b.center(), Modifiers::none());
+        }
+        assert!(
+            cx.debug_bounds("home-toggle-airing").is_some()
+                && cx.debug_bounds("home-up-manga-progress").is_some(),
+            "a row for each new section"
         );
         let done = cx.debug_bounds("home-customize-done").unwrap();
         cx.simulate_click(done.center(), Modifiers::none());
         assert!(!view.read_with(cx, |v, _| v.customizing()));
         assert!(cx.debug_bounds("spotlight").is_none(), "hidden");
         assert!(cx.debug_bounds("home-week-open").is_some());
+        assert!(cx.debug_bounds("home-anime-ip").is_none());
+        let saved = cx.update(|_, cx| Prefs::settings(cx).home.clone());
+        assert_eq!(saved.shown, ["this_week"]);
+        assert!(saved.hidden.contains(&"anime_in_progress".to_owned()));
     }
 
     #[gpui::test]
@@ -2139,6 +2302,12 @@ mod tests {
         assert_eq!(rebuilds(cx), before + 1, "nothing changed: not built");
     }
 
+    /// Turns "This week" on: it starts hidden.
+    fn show_week(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| Prefs::update(cx, |s| s.home.toggle(HomeSection::ThisWeek)));
+        cx.run_until_parked();
+    }
+
     fn sel(s: String) -> &'static str {
         Box::leak(s.into_boxed_str())
     }
@@ -2228,6 +2397,7 @@ mod tests {
         let (services, _) = trending_fixture(&works, false, cx);
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(6))), cx));
         let (view, cx) = sized(services, 2560.0, 1440.0, cx);
+        show_week(cx);
         view.update(cx, |v, cx| {
             v.recent = v.slides.iter().map(|s| s.item.clone()).collect();
             cx.notify();
@@ -2284,6 +2454,7 @@ mod tests {
     fn at_the_minimum_window_nothing_overflows(cx: &mut TestAppContext) {
         let services = with_remote(6, cx);
         let (view, cx) = sized(services, 880.0, 600.0, cx);
+        show_week(cx);
         view.update(cx, |v, cx| {
             v.recent = v.slides.iter().map(|s| s.item.clone()).collect();
             cx.notify();
@@ -2375,6 +2546,7 @@ mod tests {
         let services = cx.new(|_| Services::detached());
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(1))), cx));
         let (view, cx) = sized(services.clone(), 1600.0, 900.0, cx);
+        show_week(cx);
         assert_eq!(
             view.read_with(cx, |v, _| v.week_status),
             AiringStatus::Loading
@@ -2419,6 +2591,7 @@ mod tests {
         let services = cx.new(|_| Services::detached());
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(1))), cx));
         let (view, cx) = sized(services.clone(), 1600.0, 900.0, cx);
+        show_week(cx);
         services.update(cx, |s, cx| s.apply(Event::Upstream, cx));
         cx.run_until_parked();
         assert_eq!(
@@ -2474,7 +2647,13 @@ mod tests {
         };
         services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
         // Hide the Spotlight: the cover is then asked for by the week alone.
-        cx.update(|cx| Prefs::update(cx, |s| s.home.toggle(HomeSection::Spotlight)));
+        cx.update(|cx| {
+            Prefs::update(cx, |s| {
+                s.home.toggle(HomeSection::Spotlight);
+                s.home.toggle(HomeSection::Airing);
+                s.home.toggle(HomeSection::ThisWeek);
+            });
+        });
         let (_view, cx) = sized(services, 1600.0, 900.0, cx);
         let ep = (0..7)
             .find_map(|d| cx.debug_bounds(sel(format!("week-episode-{d}-0"))))
@@ -2704,15 +2883,306 @@ mod tests {
         assert_eq!(seen.1, 1);
     }
 
+    /// Signs `services` in as account 7 and gives them the lists of
+    /// `owner`, holding works 1 to `n`.
+    fn lists_of(owner: u64, n: u64, services: &Entity<Services>, cx: &mut TestAppContext) {
+        use crate::services::{catalog::tests::session, session::SharedSession};
+        let shared = SharedSession::default();
+        shared.set(Some(session(None)));
+        services.update(cx, |s, cx| {
+            s.share_session(shared);
+            let lists = RemoteSnapshot {
+                owner: Some(tracker::UserId(owner)),
+                ..remote(n)
+            };
+            s.apply(Event::Remote(Arc::new(lists)), cx);
+        });
+    }
+
     #[gpui::test]
-    fn trending_cards_of_listed_works_show_their_status(cx: &mut TestAppContext) {
+    fn trending_leaves_out_works_in_the_lists(cx: &mut TestAppContext) {
         let (services, _) = trending_fixture(&[(1, false), (2, false)], false, cx);
-        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote(1))), cx));
+        lists_of(7, 1, &services, cx);
+        let (view, cx) = sized(services, 1600.0, 900.0, cx);
+        assert_eq!(view.read_with(cx, |v, cx| v.trending_cards(cx).len()), 2);
+        let drawn: Vec<bool> = (0..2)
+            .map(|ix| cx.debug_bounds(sel(format!("trending-{ix}"))).is_some())
+            .collect();
+        assert_eq!(drawn, [true, false], "only the work not listed");
+        assert!(cx.debug_bounds("trending-0-status").is_none());
+    }
+
+    #[gpui::test]
+    fn another_accounts_kept_lists_hide_no_trending_work(cx: &mut TestAppContext) {
+        let (services, _) = trending_fixture(&[(1, false), (2, false)], false, cx);
+        lists_of(8, 1, &services, cx);
         let (_view, cx) = sized(services, 1600.0, 900.0, cx);
+        assert!(cx.debug_bounds("trending-0").is_some());
+        assert!(cx.debug_bounds("trending-1").is_some(), "both shown");
+    }
+
+    /// A weekly show whose episode today is watched keeps its card on
+    /// its own air day: the next episode, a week on, is read too.
+    #[gpui::test]
+    fn a_weekly_show_stays_in_airing_on_its_air_day(cx: &mut TestAppContext) {
+        let tz = TimeZone::system();
+        let today = Timestamp::try_from(SystemTime::now())
+            .unwrap()
+            .to_zoned(tz.clone())
+            .date();
+        let wall = SystemTime::from(today.at(20, 0, 0, 0).to_zoned(tz).unwrap().timestamp());
+        let aired = wall - Duration::from_hours(7);
+        let entries = vec![entry(RKind::Anime, 1, ListStatus::Current, 5)];
+        let airings = vec![
+            on_air(1, 5, aired),
+            on_air(1, 6, aired + Duration::from_hours(168)),
+        ];
+        let (view, cx) = arranged(entries, airings, wall, 1600.0, cx);
+        let shown = view.read_with(cx, |v, _| {
+            v.airing.iter().map(|c| c.episode).collect::<Vec<_>>()
+        });
+        assert_eq!(shown, [6]);
+        assert!(cx.debug_bounds("airing-0").is_some());
+    }
+
+    fn entry(kind: RKind, id: u64, status: ListStatus, progress: u32) -> tracker::ListEntry {
+        fake::entry(kind, id, &format!("Work {id}"), status, progress)
+    }
+
+    /// Home at `w` x 900 over `entries`, with `airings` as the timetable
+    /// and the clock at `wall`.
+    fn arranged(
+        entries: Vec<tracker::ListEntry>,
+        airings: Vec<crate::services::home::Airing>,
+        wall: SystemTime,
+        w: f32,
+        cx: &mut TestAppContext,
+    ) -> (Entity<HomeView>, &mut VisualTestContext) {
+        use crate::services::{home::FixedAiring, search::NoSearch};
+        init(cx);
+        cx.update(|cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(FixedAiring(airings)),
+                search: Arc::new(NoSearch),
+            });
+        });
+        let services = cx.new(|_| Services::detached());
+        let snap = RemoteSnapshot {
+            entries,
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let (view, cx) = sized(services, w, 900.0, cx);
+        view.update(cx, |v, cx| v.set_clock(wall, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn on_air(id: u64, episode: u32, at: SystemTime) -> crate::services::home::Airing {
+        crate::services::home::Airing {
+            work: tracker::sync::WorkKey {
+                kind: RKind::Anime,
+                id: tracker::RemoteId(id),
+            },
+            episode,
+            at,
+        }
+    }
+
+    /// Spotlight, Airing, the two grids side by side, no This week; a
+    /// work airing and watched only in Airing, a paused one nowhere.
+    #[gpui::test]
+    fn home_is_arrangement_a_and_shows_each_work_once(cx: &mut TestAppContext) {
+        let wall = SystemTime::now();
+        let entries = vec![
+            entry(RKind::Anime, 1, ListStatus::Current, 3),
+            entry(RKind::Anime, 2, ListStatus::Current, 5),
+            entry(RKind::Anime, 3, ListStatus::Paused, 1),
+            entry(RKind::Manga, 4, ListStatus::Current, 12),
+        ];
+        let airings = vec![
+            on_air(1, 4, wall + Duration::from_secs(3600)),
+            on_air(3, 2, wall + Duration::from_mins(30)),
+        ];
+        let (view, cx) = arranged(entries, airings, wall, 1600.0, cx);
+        let b = |cx: &mut VisualTestContext, id: &str| {
+            cx.debug_bounds(sel(id.to_owned()))
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+        };
+        let spot = b(cx, "spotlight");
+        let airing = b(cx, "home-airing-row");
+        let anime = b(cx, "home-anime-ip");
+        let manga = b(cx, "home-manga-ip");
+        assert!(spot.bottom() <= airing.top(), "{spot:?} {airing:?}");
+        assert!(airing.bottom() <= anime.top(), "{airing:?} {anime:?}");
+        assert!((anime.top() - manga.top()).abs() < px(0.5), "side by side");
+        assert!(anime.right() < manga.left());
         assert!(
-            cx.debug_bounds("trending-0-status").is_some(),
-            "in the list"
+            cx.debug_bounds("home-week-row").is_none(),
+            "This week is off"
         );
-        assert!(cx.debug_bounds("trending-1-status").is_none(), "not listed");
+        assert!(cx.debug_bounds("airing-0").is_some());
+        assert!(
+            cx.debug_bounds("airing-1").is_none(),
+            "the paused show is out"
+        );
+        assert!(cx.debug_bounds("anime-ip-0").is_some());
+        assert!(
+            cx.debug_bounds("anime-ip-1").is_none(),
+            "the airing show is not in Anime in progress"
+        );
+        assert!(cx.debug_bounds("manga-ip-0").is_some());
+        let (airing_ids, anime_ids, slides) = view.read_with(cx, |v, _| {
+            (
+                v.airing
+                    .iter()
+                    .map(|c| c.item.title.clone())
+                    .collect::<Vec<_>>(),
+                v.anime
+                    .iter()
+                    .map(|c| c.item.title.clone())
+                    .collect::<Vec<_>>(),
+                v.slides
+                    .iter()
+                    .map(|s| s.item.title.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(airing_ids, ["Work 1"]);
+        assert_eq!(anime_ids, ["Work 2"]);
+        assert!(!slides.contains(&"Work 3".to_owned()), "{slides:?}");
+        // A card opens its work.
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, Navigate(route), _| {
+                seen.lock().unwrap().push(*route);
+            })
+            .detach();
+        });
+        cx.simulate_resize(gpui::size(px(1600.0), px(2400.0)));
+        cx.run_until_parked();
+        let card = b(cx, "anime-ip-0");
+        cx.simulate_click(card.center(), Modifiers::none());
+        let key = view.read_with(cx, |v, _| v.anime[0].item.key);
+        assert_eq!(opened.lock().unwrap().as_slice(), [Route::Work(key)]);
+    }
+
+    fn many(kind: RKind, from: u64, n: u64) -> Vec<tracker::ListEntry> {
+        (from..from + n)
+            .map(|id| entry(kind, id, ListStatus::Current, 1))
+            .collect()
+    }
+
+    #[gpui::test]
+    fn the_grids_hold_two_rows_of_six_side_by_side_at_1600(cx: &mut TestAppContext) {
+        let mut entries = many(RKind::Anime, 1, 20);
+        entries.extend(many(RKind::Manga, 100, 20));
+        let (_view, cx) = arranged(entries, Vec::new(), SystemTime::now(), 1600.0, cx);
+        assert!(cx.debug_bounds("home-in-progress-pair").is_some());
+        for name in ["anime-ip", "manga-ip"] {
+            let at = |cx: &mut VisualTestContext, ix: usize| {
+                cx.debug_bounds(sel(format!("{name}-{ix}")))
+            };
+            let first = at(cx, 0).unwrap();
+            let sixth = at(cx, 5).unwrap();
+            let seventh = at(cx, 6).unwrap();
+            assert!(
+                (first.top() - sixth.top()).abs() < px(0.5),
+                "{name}: six in a row"
+            );
+            assert!(seventh.top() > first.bottom(), "{name}: a second row");
+            assert!(
+                at(cx, 11).is_some() && at(cx, 12).is_none(),
+                "{name}: two rows"
+            );
+        }
+        let anime = cx.debug_bounds("home-anime-ip").unwrap();
+        let manga = cx.debug_bounds("home-manga-ip").unwrap();
+        let column = cx.debug_bounds("home-column").unwrap();
+        assert!(manga.right() <= column.right() + px(0.5), "{manga:?}");
+        assert!(anime.right() < manga.left());
+    }
+
+    #[gpui::test]
+    fn the_grids_stack_at_880(cx: &mut TestAppContext) {
+        let mut entries = many(RKind::Anime, 1, 20);
+        entries.extend(many(RKind::Manga, 100, 20));
+        let (_view, cx) = arranged(entries, Vec::new(), SystemTime::now(), 880.0, cx);
+        assert!(cx.debug_bounds("home-in-progress-pair").is_none());
+        let anime = cx.debug_bounds("home-anime-ip").unwrap();
+        let manga = cx.debug_bounds("home-manga-ip").unwrap();
+        assert!(manga.top() >= anime.bottom(), "{anime:?} {manga:?}");
+        let column = cx.debug_bounds("home-column").unwrap();
+        assert!((anime.size.width - column.size.width).abs() < px(0.5));
+        let first = cx.debug_bounds("manga-ip-0").unwrap();
+        let sixth = cx.debug_bounds("manga-ip-5").unwrap();
+        assert!(
+            (first.top() - sixth.top()).abs() < px(0.5),
+            "still six across"
+        );
+        assert!(sixth.right() <= column.right() + px(0.5));
+    }
+
+    #[gpui::test]
+    fn the_countdown_says_how_long_in_hours_and_minutes(cx: &mut TestAppContext) {
+        use crate::services::home::When;
+        init(cx);
+        let m = |n: u64| Duration::from_secs(60 * n);
+        let text = |w: When, cx: &mut TestAppContext| {
+            cx.update(|cx| sections::when_text(w, cx)).to_string()
+        };
+        assert_eq!(text(When::In(m(130)), cx), "in 2h 10m");
+        assert_eq!(text(When::In(m(302)), cx), "in 5h 02m");
+        assert_eq!(
+            text(When::In(m(44) + Duration::from_secs(30)), cx),
+            "in 45m"
+        );
+        assert_eq!(text(When::In(Duration::from_secs(5)), cx), "in 1m");
+        assert_eq!(text(When::Ago(m(20)), cx), "Aired 20 min ago");
+        assert_eq!(text(When::Ago(m(190)), cx), "Aired 3h ago");
+        let sat = text(When::Day(Weekday::Saturday, SystemTime::now()), cx);
+        assert!(sat.starts_with("Sat "), "{sat}");
+        let tomorrow = text(When::Tomorrow(SystemTime::now()), cx);
+        assert!(tomorrow.starts_with("Tomorrow "), "{tomorrow}");
+    }
+
+    /// The countdown changes once a minute, and Home draws only then:
+    /// nothing redraws it in between.
+    #[gpui::test]
+    fn the_countdown_ticks_once_a_minute_and_idles_between(cx: &mut TestAppContext) {
+        let wall = SystemTime::now();
+        let at = wall + Duration::from_mins(130);
+        let entries = vec![entry(RKind::Anime, 1, ListStatus::Current, 3)];
+        let (view, cx) = arranged(entries, vec![on_air(1, 4, at)], wall, 1600.0, cx);
+        assert!(cx.debug_bounds("airing-when-0:in 2h 10m").is_some());
+        let frames = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.frames());
+        let start = frames(cx);
+        wait(cx, Duration::from_secs(30));
+        assert_eq!(frames(cx), start, "nothing to draw between minutes");
+        wait(cx, Duration::from_secs(31));
+        assert_eq!(frames(cx), start + 1, "one frame for the new minute");
+        assert!(cx.debug_bounds("airing-when-0:in 2h 09m").is_some());
+        wait(cx, Duration::from_mins(5));
+        assert_eq!(frames(cx), start + 6, "one a minute");
+        assert!(cx.debug_bounds("airing-when-0:in 2h 04m").is_some());
+        // Hidden, Home draws nothing.
+        view.update(cx, |v, cx| v.set_visible(false, cx));
+        cx.run_until_parked();
+        let hidden = frames(cx);
+        wait(cx, Duration::from_mins(5));
+        assert_eq!(frames(cx), hidden);
+    }
+
+    #[test]
+    fn the_explanatory_captions_are_gone() {
+        for (code, ftl) in [
+            ("en", include_str!("../../locales/en/main.ftl")),
+            ("es", include_str!("../../locales/es/main.ftl")),
+        ] {
+            for id in ["home-week-sub", "home-recent-sub", "home-customize-hint"] {
+                assert!(!ftl.contains(&format!("\n{id} =")), "{code}: {id}");
+            }
+        }
     }
 }
