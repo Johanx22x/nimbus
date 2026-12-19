@@ -56,6 +56,10 @@ id!(
     /// An entry in the sync outbox.
     OutboxId
 );
+id!(
+    /// A torrent download.
+    DownloadId
+);
 
 #[cfg(test)]
 mod tests {

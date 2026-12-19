@@ -7,6 +7,7 @@ use std::error::Error;
 use std::fmt;
 
 pub mod conflict;
+pub mod download;
 pub mod ids;
 pub mod library;
 pub mod outbox;
