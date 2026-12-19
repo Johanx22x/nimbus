@@ -26,8 +26,14 @@ fuzz_target!(|data: &[u8]| {
             assert!(item.attributes.len() <= limits.max_attributes);
             assert!(item.link.as_deref().is_none_or(|l| l.starts_with("http")));
             if let (Some(magnet), Some(hash)) = (&item.magnet, item.infohash) {
-                assert_eq!(magnet.info_hash(), hash);
+                assert!(magnet.info_hashes().contains(hash));
             }
+            assert!(
+                !item
+                    .title
+                    .chars()
+                    .any(|c| c.is_control() || domain::text::is_invisible(c))
+            );
         }
     }
     if let Ok(caps) = parse_caps(data, &limits) {
