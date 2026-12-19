@@ -12,7 +12,7 @@
 //! The engine should be handed [`Metainfo::to_torrent`], not the bytes
 //! received: it holds the validated info dictionary byte for byte (so the
 //! info hash is unchanged) and only the trackers that passed
-//! [`crate::magnet::check_tracker`]. Web seeds and other top-level keys
+//! [`domain::magnet::check_tracker`]. Web seeds and other top-level keys
 //! are dropped.
 
 use std::collections::HashSet;
@@ -21,10 +21,11 @@ use std::fmt;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 
+use domain::download::InfoHashes;
+use domain::magnet::{MAX_TRACKERS, check_tracker};
+
 use crate::bencode::{self, DecodeError, Dict, Value};
-use crate::magnet::{MAX_TRACKERS, check_tracker};
-use crate::names::{NameError, check_component};
-use crate::{InfoHash, InfoHashes};
+use crate::names::{NameError, check_component, collision_key};
 
 /// Caps applied to one torrent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,8 +97,9 @@ pub enum MetainfoError {
     TotalSize,
     /// A file or folder name breaks a rule.
     Name(NameError),
-    /// Two files with the same path (compared without ASCII case), or a
-    /// file whose path is another file's folder.
+    /// Two files with the same path (compared without case and
+    /// normalisation, as [`crate::names`] folds them), or a file whose
+    /// path is another file's folder.
     DuplicatePath,
     /// A symbolic link entry.
     Symlink,
@@ -208,6 +210,15 @@ impl Metainfo {
         let mut metainfo = validate_info(info, limits)?;
         if let Some(layers) = root.get("piece layers") {
             check_piece_layers(layers, info, metainfo.piece_length)?;
+        } else if metainfo.info_hashes.v2().is_some()
+            && metainfo
+                .files
+                .iter()
+                .any(|f| !f.pad && f.length > metainfo.piece_length)
+        {
+            // BEP 52: a file larger than a piece needs its layer, or its
+            // pieces cannot be checked.
+            return Err(MetainfoError::Missing("piece layers"));
         }
         metainfo.trackers = trackers(root);
         Ok(metainfo)
@@ -327,7 +338,10 @@ fn validate_info(info: &Dict<'_>, limits: &Limits) -> Result<Metainfo, MetainfoE
         None
     };
 
-    if let (Some((v1, _)), Some((v2, _))) = (&v1_files, &v2_files) {
+    if let (Some((v1, v1_multi)), Some((v2, v2_multi))) = (&v1_files, &v2_files) {
+        if v1_multi != v2_multi {
+            return Err(MetainfoError::HybridMismatch);
+        }
         let real: Vec<(&[String], u64)> = v1
             .iter()
             .filter(|f| !f.pad)
@@ -359,10 +373,11 @@ fn validate_info(info: &Dict<'_>, limits: &Limits) -> Result<Metainfo, MetainfoE
     if has_v1 {
         check_v1_pieces(info, total_size, piece_length)?;
     }
-    let info_hashes = InfoHashes {
-        v1: has_v1.then(|| InfoHash::V1(Sha1::digest(info.raw).into())),
-        v2: has_v2.then(|| InfoHash::V2(Sha256::digest(info.raw).into())),
-    };
+    let info_hashes = InfoHashes::new(
+        has_v1.then(|| Sha1::digest(info.raw).into()),
+        has_v2.then(|| Sha256::digest(info.raw).into()),
+    )
+    .ok_or(MetainfoError::Missing("pieces"))?;
 
     Ok(Metainfo {
         info_hashes,
@@ -491,9 +506,13 @@ fn v2_files(
     name: &str,
     limits: &Limits,
 ) -> Result<(Vec<File>, bool), MetainfoError> {
-    // A single-file v2 torrent has a tree of one file named as the torrent.
+    // A single-file v2 torrent has a tree of one file named as the
+    // torrent: one entry, whose node holds the empty key and nothing else.
+    // Anything more is a folder and is walked, so every name in it is
+    // checked.
     if let [(key, Value::Dict(node))] = tree.entries.as_slice()
         && *key == name.as_bytes()
+        && node.entries.len() == 1
         && node.get("").is_some()
     {
         let file = v2_leaf(node, vec![name.to_owned()], 0)?;
@@ -571,8 +590,8 @@ fn v2_leaf(node: &Dict<'_>, path: Vec<String>, index: usize) -> Result<File, Met
 }
 
 /// Paths: depth and length caps, and no two files on the same path or one
-/// inside another, compared without ASCII case so they stay distinct on
-/// case-insensitive file systems.
+/// inside another, compared by [`collision_key`] so they stay distinct on
+/// file systems that ignore case or Unicode normalisation.
 fn check_paths(files: &[File], folder: Option<&str>, limits: &Limits) -> Result<(), MetainfoError> {
     let mut seen: HashSet<Vec<String>> = HashSet::with_capacity(files.len());
     let mut folders: HashSet<Vec<String>> = HashSet::new();
@@ -588,7 +607,7 @@ fn check_paths(files: &[File], folder: Option<&str>, limits: &Limits) -> Result<
         if bytes > limits.max_path_bytes {
             return Err(MetainfoError::PathTooLong);
         }
-        let key: Vec<String> = file.path.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let key: Vec<String> = file.path.iter().map(|c| collision_key(c)).collect();
         for depth in 1..key.len() {
             folders.insert(key[..depth].to_vec());
         }

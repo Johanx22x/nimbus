@@ -10,9 +10,12 @@ pub mod conflict;
 pub mod download;
 pub mod ids;
 pub mod library;
+pub mod magnet;
+pub mod net;
 pub mod outbox;
 pub mod product;
 pub mod progress;
+pub mod text;
 pub mod time;
 pub mod tracker;
 
