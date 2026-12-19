@@ -28,6 +28,12 @@ pub enum Error {
         /// The database file.
         path: PathBuf,
     },
+    /// Another process holds the writer lock: another instance of the app
+    /// is running.
+    InUse {
+        /// The lock file.
+        path: PathBuf,
+    },
     /// The database was written by a newer version of the app.
     TooNew {
         /// The database file.
@@ -95,6 +101,12 @@ impl fmt::Display for Error {
                 f,
                 "the library database {} is locked by another process; \
                  close other copies of the app and try again",
+                path.display()
+            ),
+            Self::InUse { path } => write!(
+                f,
+                "the library is already in use by another running copy of the app \
+                 (lock {}); close it and try again",
                 path.display()
             ),
             Self::TooNew {

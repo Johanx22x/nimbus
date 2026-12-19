@@ -4,16 +4,29 @@
 //! Reading progress.
 
 use domain::ids::{ChapterId, WorkId};
+use domain::library::Number;
 use domain::outbox::ProgressUpdate;
 use domain::progress::{ChapterProgress, WorkProgress};
 use domain::time::Timestamp;
-use domain::tracker::TrackerKey;
+use domain::tracker::{AccountId, TrackerKey};
 use rusqlite::{OptionalExtension, params};
 
 use crate::codec::{number_from_sql, to_u32};
 use crate::error::{Error, Result};
-use crate::outbox::{Enqueued, enqueue_in};
+use crate::outbox::{Enqueued, enqueue_in, tag_for};
 use crate::store::Store;
+
+/// A tracker update to queue with a progress write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queue {
+    /// The tracker.
+    pub tracker: TrackerKey,
+    /// The account the update was worked out for; see
+    /// [`Store::outbox_enqueue_for`].
+    pub owner: Option<AccountId>,
+    /// The update.
+    pub update: ProgressUpdate,
+}
 
 impl Store {
     /// Records progress in a chapter. Returns `false`, and changes nothing,
@@ -39,7 +52,7 @@ impl Store {
         &self,
         chapter: ChapterId,
         progress: ChapterProgress,
-        queue: Option<(TrackerKey, ProgressUpdate)>,
+        queue: Option<Queue>,
     ) -> Result<(bool, Option<Enqueued>)> {
         self.progress_and_enqueue(chapter, progress, queue, false)
     }
@@ -57,7 +70,7 @@ impl Store {
         &self,
         chapter: ChapterId,
         progress: ChapterProgress,
-        queue: Option<(TrackerKey, ProgressUpdate)>,
+        queue: Option<Queue>,
     ) -> Result<(bool, Option<Enqueued>)> {
         self.progress_and_enqueue(chapter, progress, queue, true)
     }
@@ -66,14 +79,19 @@ impl Store {
         &self,
         chapter: ChapterId,
         progress: ChapterProgress,
-        queue: Option<(TrackerKey, ProgressUpdate)>,
+        queue: Option<Queue>,
         sticky: bool,
     ) -> Result<(bool, Option<Enqueued>)> {
         self.write(move |tx| {
             if !set_progress_in(tx, chapter, progress, sticky)? {
                 return Ok((false, None));
             }
-            let Some((tracker, update)) = queue else {
+            let Some(Queue {
+                tracker,
+                owner,
+                update,
+            }) = queue
+            else {
                 return Ok((true, None));
             };
             let work: i64 = tx.query_row(
@@ -81,10 +99,12 @@ impl Store {
                 [chapter.raw()],
                 |r| r.get(0),
             )?;
+            let owner = tag_for(tx, &tracker, owner)?;
             let queued = enqueue_in(
                 tx,
                 WorkId::from_raw(work),
                 &tracker,
+                owner.as_ref(),
                 update,
                 progress.updated_at,
             )?;
@@ -173,6 +193,33 @@ impl Store {
     }
 }
 
+impl Store {
+    /// The highest chapter of `work` finished at or after `since`, missing
+    /// chapters included, as [`WorkProgress::highest_completed`] counts.
+    /// Finishing a chapter again counts; opening one finished earlier
+    /// does not.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn highest_completed_since(
+        &self,
+        work: WorkId,
+        since: Timestamp,
+    ) -> Result<Option<Number>> {
+        self.read(|tx| {
+            let highest: Option<i64> = tx.query_row(
+                "SELECT max(c.number) FROM chapters c
+                 JOIN chapter_progress p ON p.chapter_id = c.id
+                 WHERE c.work_id = ?1 AND p.completed = 1 AND p.completed_at >= ?2",
+                params![work.raw(), since.as_millis()],
+                |row| row.get(0),
+            )?;
+            number_from_sql(highest)
+        })
+    }
+}
+
 /// [`Store::set_progress`] inside a write transaction. With `sticky`, a
 /// stored completion is kept.
 fn set_progress_in(
@@ -194,13 +241,19 @@ fn set_progress_in(
             id: chapter.raw(),
         });
     }
+    // `completed_at` moves only when this write finishes the chapter; a
+    // kept completion keeps its time.
     let changed = tx.execute(
-        "INSERT INTO chapter_progress (chapter_id, page, completed, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO chapter_progress (chapter_id, page, completed, updated_at, completed_at)
+         VALUES (?1, ?2, ?3, ?4, CASE WHEN ?3 THEN ?4 END)
          ON CONFLICT (chapter_id) DO UPDATE SET
              page = excluded.page,
              completed = excluded.completed OR (?5 AND chapter_progress.completed),
-             updated_at = excluded.updated_at
+             updated_at = excluded.updated_at,
+             completed_at = CASE
+                 WHEN excluded.completed THEN excluded.updated_at
+                 WHEN ?5 AND chapter_progress.completed THEN chapter_progress.completed_at
+             END
          WHERE excluded.updated_at >= chapter_progress.updated_at",
         params![
             chapter.raw(),

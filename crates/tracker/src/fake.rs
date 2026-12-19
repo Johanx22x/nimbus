@@ -5,7 +5,8 @@
 //! `test-support` feature. It never touches the network, so tests that
 //! sync or edit lists can never reach a real account.
 //!
-//! It keeps one user's lists, applies writes the way a tracker would, and
+//! It keeps one signed-in user's lists ([`FakeTracker::switch_account`]
+//! signs another in), applies writes the way a tracker would, and
 //! records every write in [`FakeTracker::writes`]. Failures are scripted:
 //! [`FakeTracker::fail_next`] fails the next call, and
 //! [`FakeTracker::set_offline`] fails every call with a transport error.
@@ -47,10 +48,18 @@ pub enum FakeWrite {
     },
 }
 
+/// One account's lists and list names.
+type Account = (
+    BTreeMap<MediaKind, Vec<ListEntry>>,
+    BTreeMap<MediaKind, Vec<String>>,
+);
+
 #[derive(Default)]
 struct State {
     lists: BTreeMap<MediaKind, Vec<ListEntry>>,
     custom: BTreeMap<MediaKind, Vec<String>>,
+    /// The lists of the accounts not signed in.
+    others: BTreeMap<u64, Account>,
     failures: VecDeque<Error>,
     refused: BTreeMap<RemoteId, Error>,
     offline: bool,
@@ -61,7 +70,7 @@ struct State {
 
 /// The fake. Cheap to share behind an `Arc`.
 pub struct FakeTracker {
-    viewer: Viewer,
+    viewer: Mutex<Viewer>,
     state: Mutex<State>,
 }
 
@@ -71,7 +80,7 @@ impl FakeTracker {
     #[must_use]
     pub fn new(viewer: Viewer) -> Self {
         Self {
-            viewer,
+            viewer: Mutex::new(viewer),
             state: Mutex::new(State {
                 next_entry: 1,
                 ..State::default()
@@ -81,6 +90,28 @@ impl FakeTracker {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn current(&self) -> Viewer {
+        self.viewer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Every token is taken as `viewer`'s from now on, as when another
+    /// account signs in. Each account keeps its own lists: the one signed
+    /// in before gets them back when it signs in again, and a new one
+    /// starts empty. The write log is shared.
+    pub fn switch_account(&self, viewer: Viewer) {
+        let mut current = self.viewer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut s = self.lock();
+        let mine = (std::mem::take(&mut s.lists), std::mem::take(&mut s.custom));
+        s.others.insert(current.id.0, mine);
+        let (lists, custom) = s.others.remove(&viewer.id.0).unwrap_or_default();
+        s.lists = lists;
+        s.custom = custom;
+        *current = viewer;
     }
 
     /// Counts a call and returns the scripted failure, if any.
@@ -231,7 +262,7 @@ impl Tracker for FakeTracker {
 
     fn viewer(&self, _token: &AccessToken) -> Result<Viewer, Error> {
         drop(self.call()?);
-        Ok(self.viewer.clone())
+        Ok(self.current())
     }
 
     fn list(
@@ -241,7 +272,7 @@ impl Tracker for FakeTracker {
         kind: MediaKind,
     ) -> Result<Vec<ListEntry>, Error> {
         let s = self.call()?;
-        if user != self.viewer.id {
+        if user != self.current().id {
             return Err(Error::NotFound);
         }
         Ok(s.lists.get(&kind).cloned().unwrap_or_default())

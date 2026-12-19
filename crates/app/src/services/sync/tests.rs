@@ -21,7 +21,7 @@ use tracker::{
 };
 
 use super::*;
-use crate::services::session::Fixed;
+use crate::services::session::{FakeSecrets, Fixed, Signed};
 
 pub(crate) struct Fixture {
     pub dir: tempfile::TempDir,
@@ -119,6 +119,28 @@ pub(crate) fn engine(f: &Fixture, signed_in: bool) -> Engine {
         Box::new(Fixed(signed_in.then(token))),
         f.backups.clone(),
     )
+}
+
+/// An engine whose token is kept in `secrets`, which outlive it.
+fn engine_with(f: &Fixture, secrets: &FakeSecrets) -> Engine {
+    Engine::new(
+        f.store.clone(),
+        f.fake.clone(),
+        Box::new(secrets.clone()),
+        f.backups.clone(),
+    )
+}
+
+/// Signs in with the fixture's token, as whoever the fake has signed in,
+/// as the login screen does after it checked the account.
+pub(crate) fn sign_in(f: &Fixture, e: &mut Engine) -> SignedIn {
+    try_sign_in(f, e).expect("the sign-in is kept")
+}
+
+/// [`sign_in`], which may be refused.
+fn try_sign_in(f: &Fixture, e: &mut Engine) -> Result<SignedIn, SignInRefused> {
+    let viewer = f.fake.viewer(&token()).unwrap();
+    e.sign_in(&token(), &viewer, now())
 }
 
 fn chapters_of(store: &Store, title: &str) -> Vec<ChapterId> {
@@ -794,7 +816,7 @@ fn the_shared_session_follows_every_change_at_once() {
     assert!(open(&shared), "opened during the pass");
     e.sign_out();
     assert!(!open(&shared), "a sign-out clears it at once");
-    e.sign_in(&token());
+    sign_in(&f, &mut e);
     assert!(!open(&shared), "a new sign-in waits for its check");
     e.cycle(now());
     assert!(open(&shared));
@@ -806,4 +828,646 @@ fn the_shared_session_follows_every_change_at_once() {
     f.fake.fail_next(Error::Unauthorized);
     e.cycle(now());
     assert!(!open(&shared), "a refused token clears it");
+}
+
+/// The second account of the two-account tests.
+const OTHER: UserId = UserId(8);
+
+fn viewer(id: UserId, name: &str) -> Viewer {
+    Viewer {
+        id,
+        name: name.into(),
+        display_adult: None,
+    }
+}
+
+/// Finished reading, at the real time: after a switch only chapters
+/// finished since it count.
+fn read_now() -> ChapterProgress {
+    ChapterProgress {
+        page: 20,
+        completed: true,
+        updated_at: Timestamp::from_system_time(now()),
+    }
+}
+
+fn pushed_since(f: &Fixture, from: usize) -> Vec<EntryUpdate> {
+    f.fake
+        .writes()
+        .into_iter()
+        .skip(from)
+        .filter_map(|w| match w {
+            FakeWrite::UpdateEntry(u) => Some(u),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first account reads the whole of "Lantern Atlas" (four chapters):
+/// three reach its list, the fourth is still queued when it signs out.
+/// Then the second account, whose list has the same work at 0, signs in.
+/// Returns how many writes the tracker had before the switch.
+fn switch_to_the_second_account(f: &Fixture, e: &mut Engine) -> usize {
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    e.cycle(now());
+    assert_eq!(update_counts(f), [3], "the first account's own list");
+    assert!(e.record_progress(chapters[3], read(20)).unwrap());
+    assert_eq!(e.current_status().pending, 1);
+    e.sign_out();
+    assert_eq!(e.take_ended().map(|x| x.account_gone), Some(true));
+
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Planning,
+        0,
+    ));
+    let before = f.fake.writes().len();
+    sign_in(f, e);
+    before
+}
+
+#[test]
+fn another_account_gets_nothing_of_the_last_ones() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    let before = switch_to_the_second_account(&f, &mut e);
+    let report = e.cycle(now());
+    e.cycle(now());
+
+    assert_eq!(
+        report.status.session,
+        SessionState::SignedIn {
+            name: "second-reader".into()
+        }
+    );
+    assert_eq!(f.fake.writes().len(), before, "nothing was written to it");
+    let list = f.fake.entries(MediaKind::Manga);
+    assert_eq!(list.len(), 1, "no entry was created");
+    assert_eq!(list[0].progress.count, 0, "its progress is its own");
+    assert_eq!(list[0].status, ListStatus::Planning);
+    assert_eq!(f.fake.entries(MediaKind::Anime), []);
+    // The queued change is held for the first account, not sent.
+    assert_eq!((report.status.pending, report.status.held), (0, 1));
+    // The link is the second account's now: its entry, its state.
+    let work = f.store.works(None).unwrap()[0].id;
+    let link = f.store.link(work, e.key()).unwrap().unwrap();
+    assert_eq!(
+        (link.status, link.remote_progress),
+        (Some(domain::tracker::ListStatus::Planning), Some(0))
+    );
+    assert_eq!(e.take_ended().map(|x| x.account_gone), Some(true));
+    let remote = report.remote.unwrap();
+    assert_eq!(remote.owner, Some(OTHER));
+    assert_eq!(remote.entries.len(), 1);
+}
+
+#[test]
+fn another_account_gets_only_what_it_reads_itself() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    let before = switch_to_the_second_account(&f, &mut e);
+    e.cycle(now());
+    // It reads chapter 2 again: that much is its own reading, chapter 4
+    // of the first account is not.
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(e.record_progress(chapters[1], read_now()).unwrap());
+    let report = e.cycle(now());
+    let pushed = pushed_since(&f, before);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].progress.map(|p| p.count), Some(2));
+    assert_eq!(pushed[0].status, None, "no status of the first account");
+    assert_eq!((report.status.pending, report.status.held), (0, 1));
+}
+
+#[test]
+fn the_first_account_back_gets_its_held_changes() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    switch_to_the_second_account(&f, &mut e);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    e.record_progress(chapters[1], read_now()).unwrap();
+    e.cycle(now());
+
+    // The second account signs out, the first signs in again.
+    e.sign_out();
+    f.fake.switch_account(viewer(OWNER, "example-reader"));
+    let before = f.fake.writes().len();
+    sign_in(&f, &mut e);
+    let report = e.cycle(now());
+    let pushed = pushed_since(&f, before);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].media, RemoteId(10));
+    assert_eq!(
+        pushed[0].progress.map(|p| p.count),
+        Some(4),
+        "its chapter 4"
+    );
+    let list = f.fake.entries(MediaKind::Manga);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].progress.count, 4);
+    // Nothing of the second account's is pending for it either.
+    assert_eq!((report.status.pending, report.status.held), (0, 0));
+}
+
+#[test]
+fn a_refused_token_or_a_sign_out_ends_the_session_for_the_screens() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    assert_eq!(e.take_ended(), None, "the first account adopts the state");
+    f.fake.fail_next(Error::Unauthorized);
+    e.cycle(now());
+    assert_eq!(
+        e.take_ended(),
+        Some(Ended {
+            account_gone: false,
+            adult: false
+        })
+    );
+    e.sign_out();
+    assert_eq!(
+        e.take_ended(),
+        Some(Ended {
+            account_gone: true,
+            adult: false
+        })
+    );
+    assert_eq!(e.take_ended(), None);
+}
+
+#[test]
+fn a_session_never_opened_in_this_run_may_have_shown_adult_works() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.sign_out();
+    assert_eq!(e.take_ended().map(|x| x.adult), Some(true), "unknown");
+}
+
+#[test]
+fn an_adult_work_in_the_lists_counts_whatever_the_setting() {
+    let f = fixture();
+    let mut adult = fake::entry(MediaKind::Anime, 13, "Night Shift", ListStatus::Current, 1);
+    adult.media.is_adult = Some(true);
+    f.fake.put_entry(adult);
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    assert_eq!(e.take_ended().map(|x| x.adult), Some(true));
+
+    // Without one, a setting that says no means no.
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    assert_eq!(e.take_ended().map(|x| x.adult), Some(false));
+}
+
+#[test]
+fn without_an_owner_on_record_no_session_opens() {
+    let f = fixture();
+    // The owner cannot be written; the sign-out note still reads.
+    sql(
+        &f,
+        "CREATE TRIGGER no_owner BEFORE INSERT ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    let shared = crate::services::session::SharedSession::default();
+    let mut e = engine(&f, true);
+    e.share_session(shared.clone());
+    let report = e.cycle(now());
+    assert_eq!(report.status.session, SessionState::Unverified);
+    assert!(report.status.last_error.is_some());
+    assert!(report.retry_in.is_some(), "tried again later");
+    assert!(report.remote.is_none(), "no lists read");
+    assert!(shared.get(now()).is_none(), "no session for the catalogue");
+    let work = f.store.works(None).unwrap()[0].id;
+    assert_eq!(f.store.link(work, e.key()).unwrap(), None, "nothing linked");
+}
+
+#[test]
+fn a_pass_stops_if_the_state_changed_hands_under_its_session() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    // Another owner on record, behind the kept session's back.
+    sql(
+        &f,
+        "UPDATE tracker_state SET owner = '99'; DELETE FROM tracker_links;",
+    );
+    let report = e.cycle(now());
+    assert!(report.status.last_error.is_some());
+    assert!(!report.links_changed);
+    let work = f.store.works(None).unwrap()[0].id;
+    assert_eq!(
+        f.store.link(work, e.key()).unwrap(),
+        None,
+        "the session's lists are not linked into another account's state"
+    );
+}
+
+#[test]
+fn the_catch_up_after_a_switch_goes_to_the_new_account() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    sign_in(&f, &mut e);
+    e.cycle(now());
+    // Read by the second account before its list has the work.
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(
+        !e.record_progress(chapters[1], read_now()).unwrap(),
+        "unlinked"
+    );
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Planning,
+        0,
+    ));
+    let before = f.fake.writes().len();
+    let report = e.cycle(now());
+    let pushed = pushed_since(&f, before);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].progress.map(|p| p.count), Some(2));
+    assert_eq!(report.status.held, 0);
+}
+
+#[test]
+fn reading_right_after_a_sign_in_is_the_new_accounts_never_the_last_ones() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Planning,
+        0,
+    ));
+    sign_in(&f, &mut e);
+    // The second account reads before any pass has run.
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    e.record_progress(chapters[1], read_now()).unwrap();
+    assert_eq!(e.current_status().held, 0, "nothing queued for the first");
+
+    // Its first pass sends it its own reading.
+    let before = f.fake.writes().len();
+    e.cycle(now());
+    let pushed = pushed_since(&f, before);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].progress.map(|p| p.count), Some(2));
+
+    // The first account back gets nothing of it.
+    e.sign_out();
+    f.fake.switch_account(viewer(OWNER, "example-reader"));
+    let before = f.fake.writes().len();
+    sign_in(&f, &mut e);
+    let report = e.cycle(now());
+    assert_eq!(pushed_since(&f, before), Vec::<EntryUpdate>::new());
+    assert_eq!(f.fake.entries(MediaKind::Manga)[0].progress.count, 1);
+    assert_eq!((report.status.pending, report.status.held), (0, 0));
+}
+
+#[test]
+fn reading_while_nobody_is_signed_in_goes_to_no_one() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        0,
+    ));
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Planning,
+        0,
+    ));
+    sign_in(&f, &mut e);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    e.record_progress(chapters[1], read_now()).unwrap();
+    e.cycle(now());
+    e.sign_out();
+    // Nobody is signed in: chapter 1 is read, and kept on the device only.
+    assert!(!e.record_progress(chapters[0], read_now()).unwrap());
+    let status = e.current_status();
+    assert_eq!((status.pending, status.held), (0, 0));
+
+    // The first account takes the state back: it gets neither that
+    // chapter nor the second account's chapter 2.
+    f.fake.switch_account(viewer(OWNER, "example-reader"));
+    let before = f.fake.writes().len();
+    sign_in(&f, &mut e);
+    e.cycle(now());
+    assert_eq!(pushed_since(&f, before), Vec::<EntryUpdate>::new());
+    assert_eq!(f.fake.entries(MediaKind::Manga)[0].progress.count, 0);
+}
+
+#[test]
+fn a_sign_in_whose_claim_fails_is_refused_and_keeps_nothing() {
+    let f = fixture();
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(token());
+    let mut e = engine_with(&f, &secrets);
+    e.cycle(now());
+    e.sign_out();
+    let saves = secrets.state().saves;
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    sql(
+        &f,
+        "CREATE TRIGGER keep_owner BEFORE UPDATE OF owner ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    assert_eq!(try_sign_in(&f, &mut e), Err(SignInRefused));
+    assert_eq!(secrets.state().saves, saves, "no token kept");
+    assert!(secrets.state().token.is_none());
+    assert_eq!(
+        e.signed_in_account().get(),
+        Signed::Nobody,
+        "still signed out"
+    );
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(!e.record_progress(chapters[2], read_now()).unwrap());
+    let status = e.current_status();
+    assert_eq!((status.pending, status.held), (0, 0));
+    // Still signed out: a pass opens no session.
+    let before = f.fake.writes().len();
+    e.cycle(now());
+    assert_eq!(pushed_since(&f, before), Vec::<EntryUpdate>::new());
+}
+
+#[test]
+fn after_a_sign_in_a_restart_queues_reading_for_the_account_whose_token_is_kept() {
+    let f = fixture();
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(token());
+    let mut e = engine_with(&f, &secrets);
+    e.cycle(now());
+    e.sign_out();
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Planning,
+        0,
+    ));
+    sign_in(&f, &mut e);
+    assert!(secrets.state().token.is_some(), "the token kept");
+    e.cycle(now());
+    drop(e);
+
+    // The next start: not known yet who is signed in, so the owner on
+    // record counts, and that is the account whose token is kept.
+    let mut e = engine_with(&f, &secrets);
+    assert_eq!(e.signed_in_account().get(), Signed::OnRecord);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(e.record_progress(chapters[1], read_now()).unwrap());
+    let before = f.fake.writes().len();
+    let report = e.cycle(now());
+    let pushed = pushed_since(&f, before);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].progress.map(|p| p.count), Some(2));
+    assert_eq!(report.status.held, 0, "nothing for the first account");
+}
+
+#[test]
+fn a_crash_after_the_claim_and_before_the_token_is_kept_is_harmless() {
+    let f = fixture();
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(token());
+    let mut e = engine_with(&f, &secrets);
+    e.cycle(now());
+    e.sign_out();
+    // The second account's sign-in claimed the state, then the app died
+    // before the token was kept: no token, the sign-out still noted.
+    f.store
+        .claim_tracker(
+            e.key(),
+            &account_id(OTHER),
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    drop(e);
+    // The next start finds no token: nobody is signed in.
+    let mut e = engine_with(&f, &secrets);
+    e.cycle(now());
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(!e.record_progress(chapters[0], read_now()).unwrap());
+
+    // The user signs in as the second account again.
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Planning,
+        0,
+    ));
+    assert!(sign_in(&f, &mut e).kept);
+    // Not linked for it yet: its first pass links the work and catches up.
+    assert!(!e.record_progress(chapters[1], read_now()).unwrap());
+    let before = f.fake.writes().len();
+    let report = e.cycle(now());
+    let pushed = pushed_since(&f, before);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0].progress.map(|p| p.count), Some(2));
+    assert_eq!((report.status.pending, report.status.held), (0, 0));
+
+    // The first account's list never moved.
+    f.fake.switch_account(viewer(OWNER, "example-reader"));
+    assert_eq!(f.fake.entries(MediaKind::Manga)[0].progress.count, 1);
+}
+
+#[test]
+fn a_start_after_a_noted_sign_out_knows_nobody_is_signed_in() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    drop(e);
+    let e = engine(&f, true);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(!e.record_progress(chapters[3], read_now()).unwrap());
+}
+
+#[test]
+fn a_sign_in_under_way_queues_nothing_until_the_worker_finishes_it() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let signed = e.signed_in_account();
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    // Asked for, not yet handled: a pass meanwhile does not undo it.
+    let signing_in = signed.begin_sign_in();
+    e.cycle(now());
+    assert_eq!(signed.get(), Signed::SigningIn);
+    assert!(!e.record_progress(chapters[1], read_now()).unwrap());
+    sign_in(&f, &mut e);
+    assert_eq!(signed.get(), Signed::SigningIn, "until the worker is done");
+    drop(signing_in);
+    assert_eq!(signed.get(), Signed::Account(account_id(OWNER)));
+    assert!(e.record_progress(chapters[2], read_now()).unwrap());
+}
+
+#[test]
+fn a_restart_after_a_sign_out_queues_nothing_before_any_pass() {
+    let f = fixture();
+    let secrets = FakeSecrets::default();
+    secrets.state().token = Some(token());
+    let mut e = engine_with(&f, &secrets);
+    e.cycle(now());
+    e.sign_out();
+    assert!(!f.store.signed_out(e.key()).unwrap(), "the note is done");
+    drop(e);
+
+    let e = engine_with(&f, &secrets);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(!e.record_progress(chapters[1], read_now()).unwrap());
+    assert_eq!(e.current_status().pending, 0);
+}
+
+#[test]
+fn a_restart_while_signed_in_queues_for_that_account_before_any_pass() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    drop(e);
+
+    let e = engine(&f, true);
+    assert_eq!(e.signed_in_account().get(), Signed::OnRecord);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(e.record_progress(chapters[1], read_now()).unwrap());
+    let status = e.current_status();
+    assert_eq!((status.pending, status.held), (1, 0));
+}
+
+#[test]
+fn a_restart_after_a_refused_token_queues_nothing_before_any_pass() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    f.fake.fail_next(Error::Unauthorized);
+    e.cycle(now());
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    drop(e);
+
+    let e = engine(&f, true);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(!e.record_progress(chapters[1], read_now()).unwrap());
+}
+
+/// Whether the database says a session is open, as the next start reads.
+fn session_open(f: &Fixture, e: &Engine) -> bool {
+    f.store.tracker_session_open(e.key()).unwrap()
+}
+
+#[test]
+fn a_token_that_ran_out_while_the_app_was_closed_closes_the_session() {
+    let f = fixture();
+    let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    let start = || {
+        Engine::new(
+            f.store.clone(),
+            f.fake.clone(),
+            Box::new(Fixed(Some(expiring_token()))),
+            f.backups.clone(),
+        )
+    };
+    let mut e = start();
+    e.cycle(at(1_700_000_100 - 60));
+    assert!(session_open(&f, &e));
+    drop(e);
+
+    // The next start, after the token ran out.
+    let mut e = start();
+    assert_eq!(e.signed_in_account().get(), Signed::OnRecord);
+    let report = e.cycle(at(1_700_000_100 + 1));
+    assert_eq!(report.status.session, SessionState::Expired);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    assert!(!session_open(&f, &e));
+    drop(e);
+    assert_eq!(start().signed_in_account().get(), Signed::Nobody);
+}
+
+#[test]
+fn a_kept_session_whose_token_runs_out_closes_the_session() {
+    let f = fixture();
+    let mut e = Engine::new(
+        f.store.clone(),
+        f.fake.clone(),
+        Box::new(Fixed(Some(expiring_token()))),
+        f.backups.clone(),
+    );
+    let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    e.cycle(at(1_700_000_100 - 60));
+    assert!(session_open(&f, &e));
+    let calls = f.fake.calls();
+    e.cycle(at(1_700_000_100 + 1));
+    assert_eq!(
+        f.fake.calls(),
+        calls,
+        "the kept session ran out, not a new one"
+    );
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    assert!(!session_open(&f, &e));
+}
+
+#[test]
+fn a_token_the_tracker_refuses_as_the_session_opens_closes_the_session() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    assert!(session_open(&f, &e));
+    // The next pass opens a new session, and the tracker refuses it.
+    e.reset_session();
+    f.fake.fail_next(Error::Unauthorized);
+    let report = e.cycle(now());
+    assert_eq!(report.status.session, SessionState::Expired);
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    assert!(!session_open(&f, &e));
+}
+
+#[test]
+fn a_sign_out_whose_note_cannot_be_written_still_closes_the_session() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    assert!(session_open(&f, &e));
+    sql(
+        &f,
+        "CREATE TRIGGER keep_notes BEFORE UPDATE OF signed_out ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    e.sign_out();
+    assert!(
+        !f.store.signed_out(e.key()).unwrap(),
+        "the note was not written"
+    );
+    assert_eq!(e.signed_in_account().get(), Signed::Nobody);
+    assert!(!session_open(&f, &e));
 }

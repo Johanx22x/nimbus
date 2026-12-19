@@ -225,6 +225,94 @@ impl SharedSession {
     }
 }
 
+/// Who is signed in, for the reading recorded now: the account the
+/// update it queues belongs to (ADR 0007). Set by the sync worker at
+/// sign-in, before the reply and before any pass, at sign-out, and when a
+/// session opens; read by the progress writes. While a sign-in is under
+/// way, from the moment it is asked for until the worker has claimed the
+/// sync state or refused it, it reads [`Signed::SigningIn`].
+#[derive(Clone, Default)]
+pub struct SignedInAccount(Arc<RwLock<Known>>);
+
+#[derive(Default)]
+struct Known {
+    signed: Signed,
+    /// Sign-ins asked for and not yet finished by the worker.
+    signing_in: usize,
+}
+
+/// A sign-in under way ([`SignedInAccount::begin_sign_in`]); dropping it
+/// finishes it.
+pub struct SigningIn(SignedInAccount);
+
+impl Drop for SigningIn {
+    fn drop(&mut self) {
+        let mut known = (self.0).0.write().unwrap_or_else(PoisonError::into_inner);
+        known.signing_in = known.signing_in.saturating_sub(1);
+    }
+}
+
+impl std::fmt::Debug for SigningIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SigningIn")
+    }
+}
+
+/// What [`SignedInAccount`] knows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Signed {
+    /// This run has not opened a session or seen a sign-in yet, and the
+    /// database says an account was signed in when the last run stopped:
+    /// the token kept is the one of the account on record, which a
+    /// sign-in claims before it keeps the token.
+    #[default]
+    OnRecord,
+    /// Nobody is signed in: reading stays on the device and is queued for
+    /// no account. The first account to sign in on the device still gets
+    /// it, as it adopts all the reading there.
+    Nobody,
+    /// This account is signed in.
+    Account(domain::tracker::AccountId),
+    /// A sign-in is under way: whose the reading is will be known once
+    /// the worker claims the sync state, so none is queued.
+    SigningIn,
+}
+
+impl SignedInAccount {
+    /// Records who is signed in.
+    pub fn set(&self, signed: Signed) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .signed = signed;
+    }
+
+    /// Notes a sign-in asked for: until the returned guard is dropped,
+    /// this reads [`Signed::SigningIn`], whatever the worker sets
+    /// meanwhile. The guard travels with the sign-in command, so the
+    /// sign-in finishes however the command ends: handled, refused,
+    /// never sent, dropped unhandled or lost in a panic.
+    #[must_use = "the sign-in finishes when the guard is dropped"]
+    pub fn begin_sign_in(&self) -> SigningIn {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .signing_in += 1;
+        SigningIn(self.clone())
+    }
+
+    /// Who is signed in.
+    #[must_use]
+    pub fn get(&self) -> Signed {
+        let known = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if known.signing_in > 0 {
+            Signed::SigningIn
+        } else {
+            known.signed.clone()
+        }
+    }
+}
+
 /// A secret store for tests: it keeps the token in memory, records what
 /// was saved and removed, and can be told to fail.
 #[cfg(test)]

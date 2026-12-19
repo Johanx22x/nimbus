@@ -25,7 +25,7 @@ use tracker::{AccessToken, PlannedMutation, UserId};
 use super::{
     model::{self, LocalSnapshot, RemoteSnapshot},
     scan,
-    sync::{Engine, ListEdit, ListError, SyncStatus},
+    sync::{Ended, Engine, ListEdit, ListError, SyncStatus},
 };
 
 /// Quiet time after a progress change before a pass runs.
@@ -55,8 +55,14 @@ pub enum Command {
         Vec<PlannedMutation>,
         Sender<Result<(), ListError>>,
     ),
-    /// Keep a new, already checked token; replies with where it went.
-    SignIn(AccessToken, Sender<super::sync::SignedIn>),
+    /// Keep a new token, already checked to be this account's; replies
+    /// with where it went.
+    SignIn(
+        AccessToken,
+        tracker::Viewer,
+        super::session::SigningIn,
+        Sender<Result<super::sync::SignedIn, super::sync::SignInRefused>>,
+    ),
     /// Remove the token and end the session.
     SignOut(Sender<super::sync::SignOut>),
 }
@@ -76,6 +82,9 @@ pub enum Event {
     Upstream,
     /// A scan finished; this many entries in the folders were skipped.
     Skipped(usize),
+    /// A session ended. An [`Event::Remote`] with empty lists comes
+    /// before it.
+    Ended(Ended),
 }
 
 /// When the next pass is due, if one is.
@@ -190,19 +199,39 @@ fn handle(
                 });
             let _ = reply.send_blocking(result);
         }
-        Command::SignIn(token, reply) => {
-            let stored = engine.sign_in(&token);
+        Command::SignIn(token, viewer, signing_in, reply) => {
+            let signed_in = engine.sign_in(&token, &viewer, SystemTime::now());
+            // Whose the reading is is known now: finish the sign-in before
+            // anyone hears of it.
+            drop(signing_in);
             // The old session's state goes first, so nothing reads it as
             // the new one's.
+            send_ended(engine, events);
             let _ = events.send_blocking(Event::Status(engine.current_status()));
-            let _ = reply.send_blocking(stored);
+            let _ = reply.send_blocking(signed_in);
         }
         Command::SignOut(reply) => {
             let removed = engine.sign_out();
+            send_ended(engine, events);
             let _ = events.send_blocking(Event::Status(engine.current_status()));
             let _ = reply.send_blocking(removed);
         }
     }
+    // A list edit can find the token refused.
+    send_ended(engine, events);
+}
+
+/// Tells the screens a session ended, if one did: its lists go first,
+/// and the library again, since its links may be gone.
+fn send_ended(engine: &mut Engine, events: &Sender<Event>) {
+    let Some(ended) = engine.take_ended() else {
+        return;
+    };
+    let _ = events.send_blocking(Event::Remote(Arc::new(RemoteSnapshot::default())));
+    if ended.account_gone {
+        send_local(engine, events);
+    }
+    let _ = events.send_blocking(Event::Ended(ended));
 }
 
 fn send_local(engine: &Engine, events: &Sender<Event>) {
@@ -216,6 +245,9 @@ fn send_local(engine: &Engine, events: &Sender<Event>) {
 
 fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule) {
     let report = engine.cycle(SystemTime::now());
+    // Before the new lists: an account that took over must not see the
+    // last one's lists, even for a moment, nor have them cleared later.
+    send_ended(engine, events);
     if let Some(remote) = report.remote {
         let _ = events.send_blocking(Event::Remote(remote));
     }
@@ -601,6 +633,117 @@ mod tests {
         assert!(s.take_due(t0 + Duration::from_secs(30)));
     }
 
+    #[test]
+    fn an_account_switch_clears_the_old_lists_before_the_new_ones_show() {
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let mut engine = fixtures::engine(&f, true);
+        let (tx, rx) = async_channel::unbounded();
+        let mut schedule = Schedule::default();
+        run_pass(&mut engine, &tx, &mut schedule);
+        while rx.try_recv().is_ok() {}
+
+        f.fake.switch_account(tracker::Viewer {
+            id: tracker::UserId(8),
+            name: "second-reader".into(),
+            display_adult: None,
+        });
+        fixtures::sign_in(&f, &mut engine);
+        run_pass(&mut engine, &tx, &mut schedule);
+        let mut order = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Event::Remote(r) => order.push(match r.owner {
+                    None => "cleared",
+                    Some(tracker::UserId(8)) => "new lists",
+                    Some(_) => "old lists",
+                }),
+                Event::Ended(_) => order.push("ended"),
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["cleared", "ended", "new lists"]);
+    }
+
+    #[test]
+    fn a_sign_in_as_another_account_ends_the_old_session_before_its_status() {
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let mut engine = fixtures::engine(&f, true);
+        let (tx, rx) = async_channel::unbounded();
+        let mut schedule = Schedule::default();
+        run_pass(&mut engine, &tx, &mut schedule);
+        while rx.try_recv().is_ok() {}
+
+        let viewer = tracker::Viewer {
+            id: tracker::UserId(8),
+            name: "second-reader".into(),
+            display_adult: None,
+        };
+        f.fake.switch_account(viewer.clone());
+        let (reply, answer) = async_channel::bounded(1);
+        let signing_in = engine.signed_in_account().begin_sign_in();
+        handle(
+            &mut engine,
+            Command::SignIn(fixtures::token(), viewer, signing_in, reply),
+            &tx,
+            &mut schedule,
+            Duration::ZERO,
+        );
+        assert!(matches!(answer.try_recv(), Ok(Ok(_))));
+        let mut order = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Event::Remote(_) => order.push("cleared"),
+                Event::Ended(_) => order.push("ended"),
+                Event::Status(_) => order.push("status"),
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["cleared", "ended", "status"]);
+    }
+
+    #[test]
+    fn a_sign_in_dropped_unhandled_is_no_longer_under_way() {
+        use crate::services::session::Signed;
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let engine = fixtures::engine(&f, true);
+        let signed = engine.signed_in_account();
+        let viewer = tracker::Tracker::viewer(f.fake.as_ref(), &fixtures::token()).unwrap();
+        let (reply, _answer) = async_channel::bounded(1);
+        let command = Command::SignIn(fixtures::token(), viewer, signed.begin_sign_in(), reply);
+        assert_eq!(signed.get(), Signed::SigningIn);
+        // A worker that stopped, or panicked, drops what it had.
+        drop(command);
+        assert_ne!(signed.get(), Signed::SigningIn);
+    }
+
+    #[test]
+    fn a_sign_in_is_under_way_until_the_worker_has_handled_it() {
+        use crate::services::session::Signed;
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let mut engine = fixtures::engine(&f, true);
+        let signed = engine.signed_in_account();
+        let (tx, _rx) = async_channel::unbounded();
+        let mut schedule = Schedule::default();
+        let viewer = tracker::Tracker::viewer(f.fake.as_ref(), &fixtures::token()).unwrap();
+        let (reply, answer) = async_channel::bounded(1);
+        handle(
+            &mut engine,
+            Command::SignIn(fixtures::token(), viewer, signed.begin_sign_in(), reply),
+            &tx,
+            &mut schedule,
+            Duration::ZERO,
+        );
+        assert!(matches!(answer.try_recv(), Ok(Ok(_))));
+        assert_eq!(
+            signed.get(),
+            Signed::Account(crate::services::sync::account_id(fixtures::OWNER))
+        );
+    }
+
     /// Waits up to five seconds for an event that `want` accepts.
     fn wait_for<T>(rx: &async_channel::Receiver<Event>, want: impl Fn(&Event) -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -640,7 +783,9 @@ mod tests {
             completed: true,
             updated_at: Timestamp::from_millis(5),
         };
-        let queued = crate::services::sync::record_progress(&f.store, &key, last.id, read).unwrap();
+        let signed = crate::services::session::SignedInAccount::default();
+        let queued =
+            crate::services::sync::record_progress(&f.store, &key, &signed, last.id, read).unwrap();
         assert!(queued);
         tx.send(Command::ProgressSaved { queued }).unwrap();
         // First the queued change shows, then the debounced pass sends it.

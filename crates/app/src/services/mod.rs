@@ -102,11 +102,12 @@ fn lock(
 fn write_progress(
     store: &Store,
     key: Option<&TrackerKey>,
+    signed: &session::SignedInAccount,
     chapter: ChapterId,
     progress: ChapterProgress,
 ) -> bool {
     let written = match key {
-        Some(key) => sync::record_progress(store, key, chapter, progress),
+        Some(key) => sync::record_progress(store, key, signed, chapter, progress),
         None => store
             .record_reading_progress(chapter, progress, None)
             .map(|_| false),
@@ -128,6 +129,8 @@ pub struct Services {
     store: Option<Store>,
     tracker: Option<Arc<dyn Tracker>>,
     tracker_key: Option<TrackerKey>,
+    /// Who is signed in, as the sync worker says, for progress writes.
+    signed: session::SignedInAccount,
     sync: Option<mpsc::Sender<Command>>,
     events: Option<async_channel::Sender<Event>>,
     /// Whether scans run on their own thread; screen tests run them inline.
@@ -157,6 +160,7 @@ impl Services {
             store: None,
             tracker: None,
             tracker_key: None,
+            signed: session::SignedInAccount::default(),
             sync: None,
             events: None,
             threaded: true,
@@ -260,6 +264,7 @@ impl Services {
         this.tracker = Some(tracker.clone());
         let mut engine = Engine::new(store, tracker, config.tokens, config.backup_dir);
         engine.share_session(shared);
+        this.signed = engine.signed_in_account();
         let (tx, commands) = mpsc::channel();
         this.sync = Some(tx);
         (this, Some((engine, commands, events)))
@@ -290,9 +295,33 @@ impl Services {
                 self.skipped = n;
                 Changed::Status
             }
+            Event::Ended(ended) => {
+                Self::session_ended(ended, cx);
+                Changed::Upstream
+            }
         };
         cx.emit(changed);
         cx.notify();
+    }
+
+    /// A session ended; its lists, and the covers they pointed to, are
+    /// already gone ([`Event::Remote`]). Covers are public images, so the
+    /// disk cache keeps them when the account goes, unless adult works
+    /// may have been shown: then it is emptied, so no trace of them
+    /// outlives the session.
+    fn session_ended(ended: sync::Ended, cx: &mut Context<Self>) {
+        if ended.account_gone
+            && ended.adult
+            && let Some(fetch) = covers::Covers::get(cx)
+        {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = fetch.clear() {
+                        tracing::warn!("cannot empty the cover cache: {e}");
+                    }
+                })
+                .detach();
+        }
     }
 
     /// The local library.
@@ -392,12 +421,13 @@ impl Services {
         let id = self.next_write.fetch_add(1, Ordering::Relaxed);
         lock(&self.in_flight).insert(id, (chapter, progress));
         let key = self.tracker_key.clone();
+        let signed = self.signed.clone();
         let in_flight = Arc::clone(&self.in_flight);
         let sync = self.sync.clone();
         let events = self.events.clone();
         cx.background_executor()
             .spawn(async move {
-                let queued = write_progress(&store, key.as_ref(), chapter, progress);
+                let queued = write_progress(&store, key.as_ref(), &signed, chapter, progress);
                 lock(&in_flight).remove(&id);
                 let told = sync
                     .as_ref()
@@ -430,17 +460,35 @@ impl Services {
     /// pass sends what was queued.
     pub fn save_progress_now(&self, chapter: ChapterId, progress: ChapterProgress) {
         if let Some(store) = &self.store {
-            write_progress(store, self.tracker_key.as_ref(), chapter, progress);
+            write_progress(
+                store,
+                self.tracker_key.as_ref(),
+                &self.signed,
+                chapter,
+                progress,
+            );
         }
     }
 
-    /// Keeps a new, already checked token in the secret store. The reply
-    /// says where it went. `None` without a tracker or a library database.
+    /// Keeps a new token, already checked to belong to `viewer`, in the
+    /// secret store; the sync state is `viewer`'s from then on. The reply
+    /// says where it went, or that the sign-in was refused because the
+    /// sync state could not be claimed for `viewer`. `None` without a tracker or a library database.
     /// Call [`Services::sync_now`] after it.
     #[must_use]
-    pub fn sign_in(&self, token: AccessToken) -> Option<Receiver<sync::SignedIn>> {
+    pub fn sign_in(
+        &self,
+        token: AccessToken,
+        viewer: tracker::Viewer,
+    ) -> Option<Receiver<Result<sync::SignedIn, sync::SignInRefused>>> {
         let (tx, rx) = async_channel::bounded(1);
-        self.send(Command::SignIn(token, tx)).then_some(rx)
+        // Nothing read from now on is queued until the worker has claimed
+        // the sync state for `viewer` or refused the sign-in.
+        // The guard goes with the command: the sign-in finishes when the
+        // worker is done with it, or when the command is dropped.
+        let signing_in = self.signed.begin_sign_in();
+        self.send(Command::SignIn(token, viewer, signing_in, tx))
+            .then_some(rx)
     }
 
     /// Removes the token from the secret store and ends the session.
@@ -733,6 +781,190 @@ mod tests {
             ),
             "{writes:?}"
         );
+    }
+
+    /// What any screen could show of the tracker's lists: entries, list
+    /// names, and the status and progress links mirror.
+    fn shown_of_the_lists(s: &Services) -> (usize, usize, Vec<String>) {
+        let items: Vec<_> = crate::nav::MediaKind::ALL
+            .into_iter()
+            .flat_map(|tab| library::items(s.local(), s.remote(), tab))
+            .collect();
+        let entries = items.iter().filter(|i| i.entry.is_some()).count();
+        let mirrored: Vec<_> = s
+            .local()
+            .works
+            .iter()
+            .filter_map(|w| w.link.as_ref())
+            .filter(|l| l.status.is_some() || l.remote_progress.is_some())
+            .map(|l| l.remote_id.to_string())
+            .collect();
+        (entries, s.remote().custom_lists.len(), mirrored)
+    }
+
+    #[gpui::test]
+    fn after_a_sign_out_no_screen_shows_the_lists(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(
+            services.read_with(cx, |s, _| shown_of_the_lists(s)),
+            (3, 2, vec!["10".to_owned()]),
+            "signed in, the lists show"
+        );
+
+        let reply = services.read_with(cx, |s, _| s.sign_out()).unwrap();
+        worker.pump();
+        cx.run_until_parked();
+        assert!(reply.try_recv().is_ok());
+        assert_eq!(
+            services.read_with(cx, |s, _| shown_of_the_lists(s)),
+            (0, 0, Vec::new())
+        );
+        assert_eq!(services.read_with(cx, |s, _| s.remote().owner), None);
+    }
+
+    #[gpui::test]
+    fn reading_during_a_sign_in_waits_for_the_worker_to_claim(cx: &mut TestAppContext) {
+        use crate::services::session::Signed;
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        let viewer = f.fake.viewer(&fixtures::token()).unwrap();
+        let reply = services
+            .read_with(cx, |s, _| s.sign_in(fixtures::token(), viewer))
+            .unwrap();
+        // Asked for, not yet handled by the worker.
+        let signed = services.read_with(cx, |s, _| s.signed.clone());
+        assert_eq!(signed.get(), Signed::SigningIn);
+        worker.pump();
+        assert!(matches!(reply.try_recv(), Ok(Ok(_))));
+        assert_eq!(
+            signed.get(),
+            Signed::Account(sync::account_id(fixtures::OWNER))
+        );
+    }
+
+    /// Counts how often the cover cache was emptied.
+    #[derive(Default)]
+    struct Clears(std::sync::atomic::AtomicUsize);
+
+    impl covers::CoverFetch for Clears {
+        fn fetch(&self, _: &tracker::ImageUrl) -> Result<Vec<u8>, String> {
+            Err("no downloads in tests".into())
+        }
+
+        fn clear(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Signs in an account with `adult` set as its setting, signs it
+    /// out, and says how often the cover cache was emptied.
+    fn clears_after_sign_out(adult: Option<bool>, cx: &mut TestAppContext) -> usize {
+        let f = fixtures::fixture();
+        let fake = Arc::new(tracker::fake::FakeTracker::new(tracker::Viewer {
+            id: fixtures::OWNER,
+            name: "example-reader".into(),
+            display_adult: adult,
+        }));
+        let clears = Arc::new(Clears::default());
+        let fetch: Arc<dyn covers::CoverFetch> = clears.clone();
+        cx.update(|cx| cx.set_global(covers::Covers::with(fetch)));
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(fake),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(clears.0.load(Ordering::Relaxed), 0, "kept while signed in");
+        let _reply = services.read_with(cx, |s, _| s.sign_out());
+        worker.pump();
+        cx.run_until_parked();
+        clears.0.load(Ordering::Relaxed)
+    }
+
+    #[gpui::test]
+    fn a_sign_out_after_adult_works_empties_the_cover_cache(cx: &mut TestAppContext) {
+        assert_eq!(clears_after_sign_out(Some(true), cx), 1);
+    }
+
+    #[gpui::test]
+    fn a_sign_out_without_adult_works_keeps_the_cover_cache(cx: &mut TestAppContext) {
+        assert_eq!(clears_after_sign_out(Some(false), cx), 0);
+        assert_eq!(clears_after_sign_out(None, cx), 0, "not shown: excluded");
+    }
+
+    #[gpui::test]
+    fn a_refused_token_takes_the_lists_off_the_screens(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(services.read_with(cx, |s, _| s.remote().entries.len()), 3);
+        f.fake.fail_next(tracker::Error::Unauthorized);
+        worker.pass();
+        cx.run_until_parked();
+        services.read_with(cx, |s, _| {
+            assert_eq!(s.status().session, SessionState::Expired);
+            assert_eq!(s.remote(), &RemoteSnapshot::default());
+        });
     }
 
     #[gpui::test]

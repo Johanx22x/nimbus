@@ -81,13 +81,17 @@ pub fn remote_state<V: 'static>(
     cx: &mut Context<V>,
 ) -> Option<ImageState> {
     let fetcher = Covers::get(cx)?;
+    // Noted now, not when the load runs: a load waiting in the queue when
+    // the cache is emptied must not fill it again.
+    let generation = fetcher.generation();
     let url = url.clone();
     let key = format!("cover-url:{url}");
     Some(images.update(cx, |cache, cx| {
         cache.request(
             key,
             move || {
-                let load: Loader = Arc::new(move || shrink(&fetcher.fetch(&url)?));
+                let load: Loader =
+                    Arc::new(move || shrink(&fetcher.fetch_since(&url, generation)?));
                 ImageInput::Load(load)
             },
             cx,
@@ -375,6 +379,45 @@ mod tests {
     }
 
     struct Probe;
+
+    /// Notes the generation each load was asked at.
+    #[derive(Default)]
+    struct Generations {
+        now: std::sync::atomic::AtomicU64,
+        asked: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl crate::services::covers::CoverFetch for Generations {
+        fn fetch(&self, _: &ImageUrl) -> Result<Vec<u8>, String> {
+            Err("use fetch_since".into())
+        }
+
+        fn generation(&self) -> u64 {
+            self.now.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn fetch_since(&self, _: &ImageUrl, generation: u64) -> Result<Vec<u8>, String> {
+            self.asked.lock().unwrap().push(generation);
+            Err("noted".into())
+        }
+    }
+
+    #[gpui::test]
+    fn a_cover_load_carries_the_generation_of_its_request(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let fetch = Arc::new(Generations::default());
+        let global: Arc<dyn crate::services::covers::CoverFetch> = fetch.clone();
+        cx.update(|cx| cx.set_global(Covers::with(global)));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let probe = cx.new(|_| Probe);
+        let url =
+            ImageUrl::parse("https://img.example.test/c/2.png", &["img.example.test"]).unwrap();
+        probe.update(cx, |_, cx| remote_state(&url, &images, cx));
+        // The cache is emptied while the load waits.
+        fetch.now.store(1, std::sync::atomic::Ordering::SeqCst);
+        cx.run_until_parked();
+        assert_eq!(*fetch.asked.lock().unwrap(), [0]);
+    }
 
     fn state_with(
         fetch: Option<Fixed>,

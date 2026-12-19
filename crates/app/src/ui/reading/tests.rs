@@ -189,6 +189,8 @@ struct App<'a> {
     work: WorkId,
     chapters: Vec<ChapterId>,
     dir: tempfile::TempDir,
+    fake: std::sync::Arc<tracker::fake::FakeTracker>,
+    services: Entity<Services>,
 }
 
 fn app(cx: &mut TestAppContext) -> App<'_> {
@@ -253,6 +255,8 @@ fn app(cx: &mut TestAppContext) -> App<'_> {
         work,
         chapters,
         dir: f.dir,
+        fake: f.fake,
+        services,
     }
 }
 
@@ -824,4 +828,62 @@ fn a_chapter_that_cannot_be_opened_says_so(cx: &mut TestAppContext) {
     app.cx.simulate_click(dismiss.center(), Modifiers::none());
     app.draw();
     assert!(!reading.read_with(app.cx, |r, _| r.failed()));
+}
+
+#[gpui::test]
+fn opening_a_chapter_the_last_account_finished_reads_nothing_for_the_next(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    // The first account finished chapter 4 on this device.
+    let finished = ChapterProgress {
+        page: 4,
+        completed: true,
+        updated_at: Timestamp::from_system_time(std::time::SystemTime::now()),
+    };
+    app.store.set_progress(app.chapters[3], finished).unwrap();
+    // It signs out; another account, with the work at 0, signs in.
+    let services = app.services.clone();
+    let _out = services.read_with(app.cx, |s, _| s.sign_out());
+    app.pump();
+    app.fake.switch_account(tracker::Viewer {
+        id: tracker::UserId(8),
+        name: "second-reader".into(),
+        display_adult: None,
+    });
+    app.fake.put_entry(tracker::fake::entry(
+        tracker::MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        tracker::ListStatus::Planning,
+        0,
+    ));
+    let viewer = tracker::Tracker::viewer(app.fake.as_ref(), &fixtures::token()).unwrap();
+    let _in = services.read_with(app.cx, |s, _| s.sign_in(fixtures::token(), viewer));
+    app.pump();
+    app.worker.pass();
+    app.draw();
+    let writes = app.fake.writes().len();
+
+    // It opens chapter 4 and turns a page.
+    app.reading().update(app.cx, |r, cx| {
+        r.open(WorkKey::Local(app.work), Some(app.chapters[3]), cx);
+    });
+    app.draw();
+    app.keys("pagedown");
+    app.cx.executor().advance_clock(PROGRESS_DEBOUNCE * 2);
+    app.draw();
+    app.pump();
+    app.worker.pass();
+    app.draw();
+    assert_eq!(
+        app.stored(3).map(|p| (p.page, p.completed)),
+        Some((1, true))
+    );
+    assert_eq!(app.queued(), None, "nothing queued for it");
+    assert_eq!(app.fake.writes().len(), writes, "nothing sent to it");
+    assert_eq!(
+        app.fake.entries(tracker::MediaKind::Manga)[0]
+            .progress
+            .count,
+        0
+    );
 }

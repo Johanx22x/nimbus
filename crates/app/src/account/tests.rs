@@ -732,7 +732,9 @@ fn an_unreadable_note_loads_nothing_and_removes_nothing(cx: &mut TestAppContext)
     // The note can be read again, and says nothing: the token loads.
     break_db(
         &h.f,
-        "CREATE TABLE tracker_state (tracker TEXT PRIMARY KEY, signed_out INTEGER NOT NULL) STRICT",
+        "CREATE TABLE tracker_state (tracker TEXT PRIMARY KEY, signed_out INTEGER NOT NULL,
+             owner TEXT, owner_since INTEGER, adopted_by TEXT,
+             session_open INTEGER NOT NULL DEFAULT 0) STRICT",
     );
     h.worker.pass();
     cx.run_until_parked();
@@ -747,7 +749,7 @@ fn a_sign_in_the_database_cannot_record_says_so_and_holds_for_this_run(cx: &mut 
     h.f.store.set_signed_out(&key, true).unwrap();
     break_db(
         &h.f,
-        "CREATE TRIGGER keep_notes BEFORE UPDATE ON tracker_state
+        "CREATE TRIGGER keep_notes BEFORE UPDATE OF signed_out ON tracker_state
          BEGIN SELECT RAISE(ABORT, 'refused'); END;",
     );
     signed_in(&mut h, cx);
@@ -758,6 +760,28 @@ fn a_sign_in_the_database_cannot_record_says_so_and_holds_for_this_run(cx: &mut 
     settle(&mut h, cx);
     assert!(loaded(&h, cx));
     assert!(h.secrets.state().token.is_some());
+}
+
+#[gpui::test]
+fn a_sign_in_whose_account_cannot_be_recorded_is_refused(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    break_db(
+        &h.f,
+        "CREATE TRIGGER keep_owner BEFORE INSERT ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;
+         CREATE TRIGGER keep_owner_too BEFORE UPDATE OF owner ON tracker_state
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    let state = connect(&h, LoginFlow::Redirect, cx);
+    deliver(&h, &link(&state), cx);
+    settle(&mut h, cx);
+    assert_eq!(problem(&h, cx), Some(Problem::Unavailable));
+    assert!(!matches!(
+        h.services.read_with(cx, |s, _| s.status().session.clone()),
+        SessionState::SignedIn { .. }
+    ));
+    assert!(h.secrets.state().token.is_none(), "no token kept");
+    assert_eq!(h.secrets.state().saves, 0);
 }
 
 #[gpui::test]
