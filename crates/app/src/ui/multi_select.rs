@@ -146,6 +146,9 @@ pub struct MultiSelect {
     cycle: bool,
     list: UniformListScrollHandle,
     _filter_events: Subscription,
+    /// Closes the menu when focus leaves the trigger and the filter: see
+    /// [`super::close_on_focus_out`].
+    focus_out: Vec<Subscription>,
 }
 
 impl EventEmitter<MultiSelectEvent> for MultiSelect {}
@@ -197,6 +200,7 @@ impl MultiSelect {
             cycle: false,
             list: UniformListScrollHandle::new(),
             _filter_events: filter_events,
+            focus_out: Vec::new(),
         };
         this.refilter(cx);
         this
@@ -414,10 +418,6 @@ impl MultiSelect {
                 self.close(cx);
                 window.focus(&self.focus, cx);
             }
-            "tab" => {
-                self.close(cx);
-                return;
-            }
             _ => return,
         }
         cx.stop_propagation();
@@ -486,8 +486,8 @@ impl MultiSelect {
                     .line_height(relative(theme.line.control))
                     .text_color(fg)
                     .when_some(tint, |d, t| d.bg(gpui::Rgba { a: 0.08, ..t }))
-                    .when(lit, |d| d.bg(c.surface_raised))
-                    .hover(move |s| s.bg(c.surface_raised))
+                    .when(lit, |d| d.bg(c.border_strong))
+                    .hover(move |s| s.bg(c.border_strong))
                     .cursor_pointer()
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.highlighted != Some(ix) {
@@ -658,7 +658,11 @@ fn legend(words: &[SharedString; 2], selector: String, theme: &Theme) -> impl In
 }
 
 impl Render for MultiSelect {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_out.is_empty() {
+            let handles = [self.focus.clone(), self.filter.focus_handle(cx)];
+            self.focus_out = super::close_on_focus_out(&handles, window, cx, Self::close);
+        }
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let (label, chosen) = match self.label() {
@@ -808,6 +812,50 @@ mod tests {
             .detach();
         });
         (select, seen, cx)
+    }
+
+    #[gpui::test]
+    fn tab_closes_the_menu_from_the_filter_and_from_the_trigger(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        cx.update(|cx| cx.bind_keys(crate::ui::focus_key_bindings()));
+        for filterable in [true, false] {
+            let groups = vec![group("Genres", &["Comedy", "Drama"], &[])];
+            let (host, cx) = cx.add_window_view(move |_, cx| crate::ui::testing::Rooted {
+                focus: cx.focus_handle(),
+                control: cx
+                    .new(|cx| {
+                        let labels = Labels {
+                            placeholder: "Any".into(),
+                            ..Labels::default()
+                        };
+                        let s = MultiSelect::new("genres", groups, labels, cx);
+                        if filterable { s } else { s.without_filter() }
+                    })
+                    .into(),
+            });
+            cx.simulate_resize(size(px(600.0), px(500.0)));
+            // Focus moves are reported only in an active window.
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            let select = host.read_with(cx, |h, _| {
+                h.control.clone().downcast::<MultiSelect>().unwrap()
+            });
+            cx.update(|window, cx| window.focus(&select.read(cx).focus_handle(cx), cx));
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(select.read_with(cx, |s, _| s.is_open()), "{filterable}");
+            cx.simulate_keystrokes("tab");
+            // Focus moves are reported when the window draws.
+            cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+            assert!(
+                !select.read_with(cx, |s, _| s.is_open()),
+                "{filterable}: Tab closes it"
+            );
+        }
     }
 
     #[gpui::test]

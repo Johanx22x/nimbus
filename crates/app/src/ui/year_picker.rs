@@ -33,20 +33,17 @@ use crate::{
 };
 
 /// The tallest the menu gets, quick picks included.
-const MENU_MAX: Pixels = px(440.0);
+pub const MENU_MAX: Pixels = px(440.0);
 
-/// The shortest the list of years gets, however little room there is.
-const LIST_MIN: Pixels = px(96.0);
-
-/// What the menu takes above the list: its padding and the quick picks
-/// with their rule.
-const HEAD_H: Pixels = px(58.0);
+/// The shortest the menu gets, however little room there is: the quick
+/// picks and a few years.
+const MENU_MIN: Pixels = px(160.0);
 
 /// The dot that marks this year.
 const NOW_DOT: Pixels = px(6.0);
 
 /// Space kept between the menu and the window's edge.
-const EDGE: Pixels = px(12.0);
+pub const EDGE: Pixels = px(12.0);
 
 /// A year's row and a decade's label.
 const ROW_H: Pixels = px(34.0);
@@ -58,9 +55,9 @@ const MENU_MIN_W: Pixels = px(220.0);
 /// How long a pause in typing digits starts the year over.
 pub const TYPE_RESET: Duration = Duration::from_millis(1000);
 
-/// Rows of the chosen year's above it when the menu opens, so it is not
-/// pressed against the top.
-const OPEN_CONTEXT: usize = 3;
+/// Rows above the chosen year when the menu opens, so it is not pressed
+/// against the top. One, so it is in view in the shortest menu too.
+const OPEN_CONTEXT: usize = 1;
 
 /// The quick picks, in their order.
 const QUICK: usize = 3;
@@ -123,6 +120,8 @@ pub struct YearPicker {
     /// The digits typed so far, and the pause that clears them.
     typed: String,
     typing: Option<Task<()>>,
+    /// Closes the menu when focus leaves: see [`super::close_on_focus_out`].
+    focus_out: Vec<gpui::Subscription>,
 }
 
 impl EventEmitter<YearEvent> for YearPicker {}
@@ -160,6 +159,7 @@ impl YearPicker {
             scroll: ScrollHandle::new(),
             typed: String::new(),
             typing: None,
+            focus_out: Vec::new(),
         }
     }
 
@@ -337,11 +337,6 @@ impl YearPicker {
             }
             (true, _, "home") if !self.years.is_empty() => self.move_to(Cursor::Year(0), cx),
             (true, _, "end") if !self.years.is_empty() => self.move_to(Cursor::Year(last), cx),
-            // Tab leaves the control; the menu goes with it.
-            (true, _, "tab") => {
-                self.close(cx);
-                return;
-            }
             (true, _, digit) if digit.len() == 1 && digit.chars().all(|c| c.is_ascii_digit()) => {
                 if let Some(d) = digit.chars().next() {
                     self.type_digit(d, cx);
@@ -366,14 +361,14 @@ impl YearPicker {
         cx.notify();
     }
 
-    /// The tallest the list can be: the room on the roomier side of the
-    /// trigger, less what is above the list.
-    fn list_max(&self, window: &Window) -> Pixels {
+    /// The tallest the menu can be: the room on the roomier side of the
+    /// trigger, `gap` away from it and [`EDGE`] from the window's edge.
+    /// The list of years takes what the quick picks leave.
+    fn menu_max(&self, gap: Pixels, window: &Window) -> Pixels {
         let viewport = window.viewport_size().height;
         let below = viewport - self.trigger.bottom();
         let above = self.trigger.top();
-        let room = (below.max(above) - EDGE - px(6.0)).min(MENU_MAX);
-        (room - HEAD_H).max(LIST_MIN)
+        (below.max(above) - EDGE - gap).clamp(MENU_MIN, MENU_MAX)
     }
 
     fn quick_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -405,7 +400,7 @@ impl YearPicker {
                 .line_height(relative(theme.line.control))
                 .when(on, |d| {
                     d.border_color(c.accent)
-                        .bg(with_alpha(c.accent, if lit { 0.2 } else { 0.14 }))
+                        .bg(with_alpha(c.accent, if lit { 0.26 } else { 0.14 }))
                         .text_color(c.accent_hover)
                         .font_weight(theme.weights.semibold)
                 })
@@ -413,8 +408,8 @@ impl YearPicker {
                     d.border_color(c.border_strong)
                         .text_color(if lit { c.text } else { c.text_sub })
                         .font_weight(theme.weights.medium)
-                        .when(lit, |d| d.bg(c.surface_raised))
-                        .hover(move |s| s.bg(c.surface_raised).text_color(c.text))
+                        .when(lit, |d| d.bg(c.border_strong))
+                        .hover(move |s| s.bg(c.border_strong).text_color(c.text))
                 })
                 .cursor_pointer()
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -442,7 +437,7 @@ impl YearPicker {
             .child(div().flex().gap(px(6.0)).children(pills))
     }
 
-    fn list(&self, max_h: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+    fn list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let id = self.id.clone();
@@ -471,17 +466,21 @@ impl YearPicker {
             })
             .collect();
         let selector = format!("{id}-list");
-        div()
+        // It shrinks to what the menu's height leaves, and scrolls.
+        let list = div()
             .id("years")
             .debug_selector(move || selector.clone())
+            .flex_shrink_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(2.0))
             .pt(px(2.0))
-            .max_h(max_h)
+            .pr(super::scrollbar::LANE)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .children(rows)
+            .children(rows);
+        super::scrollbar::scrollbar(format!("{id}-list"), &self.scroll, list)
     }
 
     fn year_row(&self, ix: usize, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -505,14 +504,14 @@ impl YearPicker {
             .text_size(theme.text.body)
             .line_height(relative(theme.line.control))
             .when(on, |d| {
-                d.bg(with_alpha(c.accent, if lit { 0.16 } else { 0.1 }))
+                d.bg(with_alpha(c.accent, if lit { 0.24 } else { 0.1 }))
                     .text_color(c.accent_hover)
                     .font_weight(theme.weights.semibold)
             })
             .when(!on, |d| {
                 d.text_color(if ahead { c.text_muted } else { c.text })
-                    .when(lit, |d| d.bg(c.surface_raised))
-                    .hover(move |s| s.bg(c.surface_raised).text_color(c.text))
+                    .when(lit, |d| d.bg(c.border_strong))
+                    .hover(move |s| s.bg(c.border_strong).text_color(c.text))
             })
             .cursor_pointer()
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -554,12 +553,13 @@ impl YearPicker {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let selector = format!("{}-menu", self.id);
-        let list_max = self.list_max(window);
+        let max_h = self.menu_max(theme.spacing.xs, window);
         div()
             .id("menu")
             .debug_selector(move || selector.clone())
             .occlude()
             .min_w(self.trigger.size.width.max(MENU_MIN_W))
+            .max_h(max_h)
             .p(px(6.0))
             .flex()
             .flex_col()
@@ -577,7 +577,7 @@ impl YearPicker {
                 }
             }))
             .child(self.quick_row(cx))
-            .child(self.list(list_max, cx))
+            .child(self.list(cx))
     }
 }
 
@@ -598,6 +598,10 @@ fn rows_of(years: &[u16]) -> Vec<Row> {
 
 impl Render for YearPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_out.is_empty() {
+            let focus = self.focus.clone();
+            self.focus_out = super::close_on_focus_out(&[focus], window, cx, Self::close);
+        }
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let chosen = self.chosen != YearPick::Any;

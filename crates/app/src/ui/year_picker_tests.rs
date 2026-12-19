@@ -11,19 +11,32 @@ use gpui::{
 
 use super::*;
 
-/// The control `top` down a window of `w` by `h`.
+/// The control `top` down a window, under the app's window root and its
+/// Tab handling, with a control after it.
 struct Host {
     picker: Entity<YearPicker>,
     top: Pixels,
+    focus: gpui::FocusHandle,
 }
 
 impl Render for Host {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        crate::ui::window_root(div().track_focus(&self.focus), &theme)
             .size_full()
             .pt(self.top)
             .pl(px(20.0))
+            .flex()
+            .gap(px(8.0))
+            .items_start()
             .child(div().w(px(160.0)).child(self.picker.clone()))
+            .child(crate::ui::chip(
+                "after",
+                "After".into(),
+                false,
+                cx,
+                |_, _, _| {},
+            ))
     }
 }
 
@@ -38,11 +51,23 @@ fn labels() -> YearLabels {
 fn hosted(
     chosen: YearPick,
     top: f32,
-    (w, h): (f32, f32),
+    size_: (f32, f32),
     cx: &mut TestAppContext,
 ) -> (Entity<YearPicker>, &mut VisualTestContext) {
+    let (_, picker, cx) = hosted_in(chosen, top, size_, cx);
+    (picker, cx)
+}
+
+fn hosted_in(
+    chosen: YearPick,
+    top: f32,
+    (w, h): (f32, f32),
+    cx: &mut TestAppContext,
+) -> (Entity<Host>, Entity<YearPicker>, &mut VisualTestContext) {
     crate::ui::library::tests::init(cx);
+    cx.update(|cx| cx.bind_keys(crate::ui::focus_key_bindings()));
     let (host, cx) = cx.add_window_view(move |_, cx| Host {
+        focus: cx.focus_handle(),
         picker: cx.new(|cx| {
             let mut p = YearPicker::new("year", labels(), |d, _| format!("{d}s").into(), cx);
             p.set_years((1940..=2027).rev().collect(), 2026, cx);
@@ -52,10 +77,12 @@ fn hosted(
         top: px(top),
     });
     cx.simulate_resize(size(px(w), px(h)));
+    // Focus moves are reported only in an active window, as the app's.
+    cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     let picker = host.read_with(cx, |h, _| h.picker.clone());
     cx.update(|window, cx| window.focus(&picker.read(cx).focus_handle(cx), cx));
-    (picker, cx)
+    (host, picker, cx)
 }
 
 fn picks(picker: &Entity<YearPicker>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec<YearPick>>> {
@@ -192,9 +219,9 @@ fn typing_digits_goes_to_a_year(cx: &mut TestAppContext) {
     assert!(in_view(cx, "year-year-1999"));
     cx.simulate_keystrokes("8 5 enter");
     assert_eq!(*seen.borrow(), [YearPick::Year(1985)]);
-    // A pause starts over: "2" alone is 2027.
+    // A pause starts over: "2" alone is 2027, not 1982.
     open(cx);
-    cx.simulate_keystrokes("1 9");
+    cx.simulate_keystrokes("1 9 8");
     cx.executor().advance_clock(TYPE_RESET);
     cx.run_until_parked();
     cx.simulate_keystrokes("2 enter");
@@ -236,6 +263,73 @@ fn a_narrow_window_keeps_the_menu_inside_it(cx: &mut TestAppContext) {
         assert!(upcoming.right() <= menu.right(), "{upcoming:?} {menu:?}");
         cx.simulate_keystrokes("escape");
     }
+}
+
+#[gpui::test]
+fn tab_closes_the_menu_and_moves_on(cx: &mut TestAppContext) {
+    let (picker, cx) = hosted(YearPick::Year(2001), 20.0, (600.0, 600.0), cx);
+    let seen = picks(&picker, cx);
+    open(cx);
+    assert!(picker.read_with(cx, |p, _| p.is_open()));
+    cx.simulate_keystrokes("tab");
+    // Focus moves are reported when the window draws, as the app's does
+    // at once.
+    cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    assert!(!picker.read_with(cx, |p, _| p.is_open()), "Tab closes it");
+    assert!(cx.debug_bounds("year-menu").is_none());
+    let focused = cx.update(|window, cx| picker.read(cx).focus_handle(cx).is_focused(window));
+    assert!(!focused, "and focus moved on");
+    assert!(seen.borrow().is_empty(), "without a pick");
+}
+
+#[gpui::test]
+fn the_menu_keeps_to_its_height_and_the_window_edge(cx: &mut TestAppContext) {
+    // A tall window: the menu stops at its tallest.
+    let (_, cx) = hosted(YearPick::Year(1990), 20.0, (600.0, 900.0), cx);
+    open(cx);
+    let menu = cx.debug_bounds("year-menu").expect("the menu");
+    assert!(menu.size.height <= MENU_MAX + px(0.5), "{menu:?}");
+    assert!(
+        menu.size.height >= MENU_MAX - px(1.0),
+        "it uses the room: {menu:?}"
+    );
+    assert!(
+        cx.debug_bounds("year-list-scrollbar").is_some(),
+        "a scrollbar"
+    );
+    // A short window, the trigger mid-way: the roomier side, kept EDGE
+    // from the window's edge, and the year still in view.
+    let (_, cx) = hosted(YearPick::Year(1990), 200.0, (880.0, 460.0), cx);
+    open(cx);
+    let menu = cx.debug_bounds("year-menu").expect("the menu");
+    let trigger = cx.debug_bounds("year").expect("the trigger");
+    assert!(menu.top() >= trigger.bottom(), "below, the roomier side");
+    assert!(menu.bottom() <= px(460.0) - EDGE + px(0.5), "{menu:?}");
+    assert!(
+        menu.bottom() >= px(460.0) - EDGE - px(2.0),
+        "and it fills the room: {menu:?}"
+    );
+    assert!(in_view(cx, "year-year-1990"));
+}
+
+#[gpui::test]
+fn the_menu_closes_when_its_trigger_moves(cx: &mut TestAppContext) {
+    let (host, picker, cx) = hosted_in(YearPick::Year(2010), 20.0, (600.0, 600.0), cx);
+    open(cx);
+    // A redraw in place keeps it open.
+    host.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(picker.read_with(cx, |p, _| p.is_open()));
+    host.update(cx, |h, cx| {
+        h.top = px(120.0);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!picker.read_with(cx, |p, _| p.is_open()));
 }
 
 #[test]
