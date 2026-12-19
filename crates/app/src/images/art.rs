@@ -25,7 +25,9 @@
 //! The decoded pixels go to GPUI as they are ([`super::decode::from_rgba`]),
 //! with no encoding in between.
 
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{io::Cursor, path::Path, sync::Arc, time::Instant};
+
+use image::ImageReader;
 
 use tracker::ImageUrl;
 
@@ -47,6 +49,11 @@ pub const COVER_SLOT: (u32, u32) = (240, 360);
 /// are smaller still, so they keep their own size.
 pub const BANNER_BOX: (u32, u32) = (2560, 1440);
 
+/// The slot a banner drawn in a card fills, in logical pixels: the 16:9
+/// top of the widest card that draws one, the schedule's agenda cards
+/// being at most about 410 wide and its week columns about 200.
+pub const CARD_BANNER_SLOT: (u32, u32) = (240, 135);
+
 /// The box of a cover standing in for a banner: so small that scaling it
 /// up to the band blurs it, which is how it should be drawn.
 pub const BACKDROP_BOX: (u32, u32) = (40, 60);
@@ -66,6 +73,12 @@ pub enum Kind {
     Cover,
     /// A wide banner, at most [`BANNER_BOX`].
     Banner,
+    /// A banner drawn at the top of a card: cropped to the card's slot,
+    /// [`CARD_BANNER_SLOT`] times the display scale, as the card would
+    /// crop it, so it weighs what the card shows and not the whole band.
+    /// A tracker banner of 1900 × 400 is 3 MB decoded as a [`Kind::Banner`]
+    /// and half a megabyte as this at a scale of 2.
+    CardBanner,
     /// A cover drawn as a banner's blurred backdrop, at most
     /// [`BACKDROP_BOX`].
     Backdrop,
@@ -82,6 +95,13 @@ impl Kind {
                 (side(COVER_SLOT.0, step), side(COVER_SLOT.1, step))
             }
             Self::Banner => BANNER_BOX,
+            Self::CardBanner => {
+                let step = step(scale);
+                (
+                    side(CARD_BANNER_SLOT.0, step),
+                    side(CARD_BANNER_SLOT.1, step),
+                )
+            }
             Self::Backdrop => BACKDROP_BOX,
         };
         reader::TargetSize {
@@ -90,10 +110,18 @@ impl Kind {
         }
     }
 
+    /// Whether this kind fills its box as a cover-fitted slot would, its
+    /// overflow cropped off ([`fill`]), rather than fitting inside it.
+    #[must_use]
+    pub fn fills(self) -> bool {
+        self == Self::CardBanner
+    }
+
     fn tag(self) -> &'static str {
         match self {
             Self::Cover => "cover",
             Self::Banner => "banner",
+            Self::CardBanner => "card-banner",
             Self::Backdrop => "backdrop",
         }
     }
@@ -147,6 +175,56 @@ pub fn shrink(bytes: &[u8], target: reader::TargetSize) -> Result<image::RgbaIma
         .ok_or_else(|| DecodeError::Invalid("the image has the wrong size".into()))
 }
 
+/// Decodes `bytes` within the artwork limits and scales the image to
+/// cover `target`, as an image cover-fitted into a slot of that size is
+/// drawn, never scaling it up; then crops what lies outside the slot off
+/// both sides equally, as the slot would.
+///
+/// # Errors
+///
+/// As [`shrink`].
+pub fn fill(bytes: &[u8], target: reader::TargetSize) -> Result<image::RgbaImage, DecodeError> {
+    let (width, height) = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((target.max_width, target.max_height));
+    let (w, h) = (f64::from(width), f64::from(height));
+    let scale = (f64::from(target.max_width) / w)
+        .max(f64::from(target.max_height) / h)
+        .min(1.0);
+    // At most the source's own sides, which are u32: no truncation.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cover = reader::TargetSize {
+        max_width: (w * scale).ceil() as u32,
+        max_height: (h * scale).ceil() as u32,
+    };
+    let image = shrink(bytes, cover)?;
+    let (cw, ch) = (
+        image.width().min(target.max_width),
+        image.height().min(target.max_height),
+    );
+    if (cw, ch) == image.dimensions() {
+        return Ok(image);
+    }
+    let (x, y) = ((image.width() - cw) / 2, (image.height() - ch) / 2);
+    Ok(image::imageops::crop_imm(&image, x, y, cw, ch).to_image())
+}
+
+/// [`fill`] when `fills`, else [`shrink`].
+fn resize(
+    bytes: &[u8],
+    target: reader::TargetSize,
+    fills: bool,
+) -> Result<image::RgbaImage, DecodeError> {
+    if fills {
+        fill(bytes, target)
+    } else {
+        shrink(bytes, target)
+    }
+}
+
 /// The limits a resized copy read back from disk is decoded with: it is
 /// no larger than the largest box.
 fn thumb_limits() -> DecodeLimits {
@@ -163,6 +241,8 @@ struct Remote {
     url: ImageUrl,
     key: String,
     target: reader::TargetSize,
+    /// Fill `target` and crop, rather than fit inside it; see [`fill`].
+    fills: bool,
     fetch: Arc<dyn CoverFetch>,
     /// The cover cache's generation when the image was asked for.
     generation: u64,
@@ -215,10 +295,36 @@ pub fn remote_job(
     fetch: Arc<dyn CoverFetch>,
     generation: u64,
 ) -> Job {
+    remote_job_as(url, key, target, false, fetch, generation)
+}
+
+/// [`remote_job`] for an image drawn as `kind`: one that fills its box
+/// ([`Kind::fills`]) is cropped to it.
+#[must_use]
+pub fn remote_kind_job(
+    url: ImageUrl,
+    key: String,
+    kind: Kind,
+    target: reader::TargetSize,
+    fetch: Arc<dyn CoverFetch>,
+    generation: u64,
+) -> Job {
+    remote_job_as(url, key, target, kind.fills(), fetch, generation)
+}
+
+fn remote_job_as(
+    url: ImageUrl,
+    key: String,
+    target: reader::TargetSize,
+    fills: bool,
+    fetch: Arc<dyn CoverFetch>,
+    generation: u64,
+) -> Job {
     let remote = Arc::new(Remote {
         url,
         key,
         target,
+        fills,
         fetch,
         generation,
     });
@@ -298,7 +404,7 @@ fn from_original(r: Arc<Remote>) -> Result<Step, DecodeError> {
         && let Ok(bytes) = super::read_capped(&p.path, fetch::DEFAULT_MAX_BODY)
     {
         let at = Instant::now();
-        let pixels = shrink(&bytes, r.target)?;
+        let pixels = resize(&bytes, r.target, r.fills)?;
         stage(&r.key, "original_resize", at);
         r.keep(&pixels, &p.version);
         let image = decode::from_rgba(pixels);
@@ -325,7 +431,7 @@ fn download(r: Arc<Remote>, shown: Option<String>) -> Job {
         // Step 3: decoded in its own lane, so the download slot is free.
         Ok(Step::Then(Job::new(Lane::Art, move || {
             let at = Instant::now();
-            let pixels = shrink(&got.bytes, r.target)?;
+            let pixels = resize(&got.bytes, r.target, r.fills)?;
             stage(&r.key, "original_resize", at);
             if let Some(version) = &got.version {
                 r.keep(&pixels, version);
@@ -435,6 +541,40 @@ mod tests {
         assert_eq!(cover, "cover@240x360:url:a");
         assert_ne!(cover, hidpi);
         assert_ne!(cover, banner);
+    }
+
+    #[test]
+    fn a_card_banner_is_cropped_to_the_cards_slot() {
+        let t = Kind::CardBanner.target(2.0);
+        assert_eq!((t.max_width, t.max_height), (480, 270));
+        assert_eq!(Kind::CardBanner.target(1.0).max_width, 240);
+        assert!(Kind::CardBanner.fills() && !Kind::Banner.fills());
+        // Its own key: never the full banner's pixels.
+        assert_ne!(
+            key(Kind::CardBanner, t, "url:a"),
+            key(Kind::Banner, Kind::Banner.target(2.0), "url:a")
+        );
+        // A tracker banner: scaled to the slot's height, its sides
+        // cropped, the middle kept.
+        let source = image::RgbaImage::from_fn(1900, 400, |x, _| {
+            image::Rgba([u8::from(x >= 950), 0, 0, 255])
+        });
+        let mut bytes = Vec::new();
+        source
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let card = fill(&bytes, t).unwrap();
+        assert_eq!(card.dimensions(), (480, 270));
+        assert_eq!(card.get_pixel(0, 0)[0], 0, "the left half stays left");
+        assert_eq!(card.get_pixel(479, 0)[0], 1, "the right half stays right");
+        assert!(
+            card.as_raw().len() * 5 < 1900 * 400 * 4,
+            "a fifth of the full banner"
+        );
+        // Taller than the slot: cropped top and bottom.
+        assert_eq!(fill(&png(600, 600), t).unwrap().dimensions(), (480, 270));
+        // Smaller than the slot: never scaled up, nor cropped.
+        assert_eq!(fill(&png(300, 100), t).unwrap().dimensions(), (300, 100));
     }
 
     fn png(w: u32, h: u32) -> Vec<u8> {
