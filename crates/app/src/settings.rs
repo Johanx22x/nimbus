@@ -10,7 +10,9 @@
 //! left alone: the app runs with defaults and does not overwrite it.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write as _},
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -519,7 +521,9 @@ impl SettingsStore {
     }
 
     /// Writes the file atomically: a temporary file in the same directory,
-    /// then a rename. Does nothing if the file on disk did not parse.
+    /// flushed to disk, then a rename. Does nothing if the file on disk
+    /// did not parse. The file is private (0600), as is a folder created
+    /// for it (0700): it lists the library folders and what was read.
     ///
     /// # Errors
     ///
@@ -530,16 +534,73 @@ impl SettingsStore {
         }
         let text = toml::to_string_pretty(&self.settings).map_err(io::Error::other)?;
         let dir = self.path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         let tmp = self.path.with_extension("toml.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &self.path)
+        // A leftover from a crash is replaced, never written through.
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, &self.path)?;
+        // The rename itself lasts only once the folder is on disk.
+        fs::File::open(dir)?.sync_all()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saves under `mask` as the process umask, restoring it after; the
+    /// modes asked for must come out whatever the umask lets through.
+    fn save_under_umask(mask: u32) {
+        use rustix::fs::Mode;
+        use std::os::unix::fs::PermissionsExt as _;
+        let before = rustix::process::umask(Mode::from_raw_mode(mask));
+        let result = std::panic::catch_unwind(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+            // A stale temporary file from a crash, readable by anyone.
+            let path = dir.path().join("made").join("settings.toml");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let tmp = path.with_extension("toml.tmp");
+            fs::write(&tmp, "stale").unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+            SettingsStore::load(path.clone()).save().unwrap();
+            assert_eq!(mode(&path), 0o600, "umask {mask:o}");
+            assert!(!tmp.exists());
+
+            let fresh = dir.path().join("new").join("deeper").join("settings.toml");
+            SettingsStore::load(fresh.clone()).save().unwrap();
+            assert_eq!(mode(&fresh), 0o600, "umask {mask:o}");
+            for folder in [fresh.parent().unwrap(), &dir.path().join("new")] {
+                assert_eq!(mode(folder), 0o700, "umask {mask:o}: {folder:?}");
+            }
+        });
+        rustix::process::umask(before);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn the_file_and_the_folders_made_for_it_are_private_under_any_umask() {
+        // 000 lets everything through; 077 is the usual private one.
+        for mask in [0o000, 0o077] {
+            save_under_umask(mask);
+        }
+    }
 
     #[test]
     fn settings_round_trip_through_the_file() {

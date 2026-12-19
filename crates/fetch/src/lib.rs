@@ -52,6 +52,49 @@ mod url;
 #[cfg(test)]
 mod test_support;
 
+/// Entry points for the fuzz targets (`fuzz/`), built only under
+/// `cargo fuzz`, which sets `--cfg fuzzing`. Not an API.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    /// Checks `url` against `hosts` as a fetch does; the normalised URL
+    /// and its host when it passes.
+    #[must_use]
+    pub fn check(url: &str, hosts: &[String]) -> Option<(String, String)> {
+        crate::url::check(url, hosts, crate::url::HTTPS)
+            .ok()
+            .map(|t| (t.url, t.host))
+    }
+
+    /// Follows `location` from `from`, the URL a fetch started at, as a
+    /// redirect is followed; the URL it leads to when it is allowed.
+    #[must_use]
+    pub fn follow(location: &str, from: &str, hosts: &[String]) -> Option<String> {
+        let origin = crate::url::check(from, hosts, crate::url::HTTPS).ok()?;
+        crate::url::follow(location, &origin, &origin, hosts, crate::url::HTTPS)
+            .ok()
+            .map(|t| t.url)
+    }
+
+    /// The cache key a URL is stored under.
+    #[must_use]
+    pub fn normalise(url: &str) -> String {
+        crate::url::normalise(url, crate::url::HTTPS)
+    }
+
+    /// Replays a cache index log; how many entries it leaves.
+    #[must_use]
+    pub fn replay(bytes: &[u8]) -> usize {
+        crate::cache::replay(bytes).len()
+    }
+
+    /// The image type of a body's first bytes.
+    #[must_use]
+    pub fn sniff(head: &[u8]) -> Option<crate::MediaType> {
+        crate::sniff::sniff(head)
+    }
+}
+
 use std::time::Duration;
 
 pub use error::{Error, Result};

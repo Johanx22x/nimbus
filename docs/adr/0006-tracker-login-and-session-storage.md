@@ -37,7 +37,7 @@ keeping the session on Linux. Four of its findings change ADR-0002:
 | Topic | Decision |
 |---|---|
 | Login | OAuth implicit grant. The client's redirect is `teno://auth`, handled by our own `.desktop` registration. |
-| CSRF | A one-shot 256-bit `state` is required. If the tracker turns out not to echo it, a redirect without one is accepted only while a login is pending and only after the user confirms the account name. |
+| CSRF | A one-shot 256-bit `state` is required. If the tracker turns out not to echo it, a redirect without one is accepted only while a login is pending and only after the user confirms the account name. The tracker does echo it, so the fallback was never built: a redirect without `state` is always refused (`crates/tracker/src/login.rs`). The confirmation applies to a pasted bare token in the PIN flow. |
 | Fallback | A second client whose redirect is the tracker's PIN page, plus a field that takes either the token or the whole `teno://` address. |
 | Handoff | D-Bus activation (`DBusActivatable`), so the URI travels over the session bus rather than in argv. The 0600 Unix socket, with the peer uid checked, remains the `Exec` fallback. |
 | Storage | The Secret Service via `oo7`, which is already in GPUI's dependency tree and uses the Secret portal under Flatpak. |

@@ -95,6 +95,9 @@ pub(crate) struct Http {
     max_body: u64,
     limiter: Mutex<Limiter>,
     clock: Arc<dyn Clock>,
+    /// Fuzzing only: the response every call gets, with no network.
+    #[cfg(fuzzing)]
+    canned: Mutex<Option<(u16, Result<Value, String>)>>,
 }
 
 impl Http {
@@ -131,7 +134,17 @@ impl Http {
             max_body: settings.max_body,
             limiter: Mutex::new(Limiter::new(per_minute, now)),
             clock: settings.clock,
+            #[cfg(fuzzing)]
+            canned: Mutex::new(None),
         }
+    }
+
+    /// Fuzzing only: every later call answers `status` with `body`, read
+    /// as JSON as a real response is, and the network is never used.
+    #[cfg(fuzzing)]
+    pub fn set_canned(&self, status: u16, body: &[u8]) {
+        let body = serde_json::from_slice::<Value>(body).map_err(|e| e.to_string());
+        *self.canned.lock().unwrap_or_else(PoisonError::into_inner) = Some((status, body));
     }
 
     /// Waits for the limiter, or fails if the wait is too long.
@@ -156,6 +169,15 @@ impl Http {
 
     /// POSTs `body` as JSON, with the token as a bearer header if given.
     pub fn post_json(&self, body: &Value, token: Option<&AccessToken>) -> Result<Response, Error> {
+        #[cfg(fuzzing)]
+        if let Some((status, body)) = self
+            .canned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Ok(Response { status, body });
+        }
         for _attempt in 0..=MAX_RETRIES {
             self.acquire()?;
             let mut req = self
