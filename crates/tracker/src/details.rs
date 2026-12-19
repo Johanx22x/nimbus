@@ -298,6 +298,16 @@ mod tests {
             "https:///x",
             "teno://auth#access_token=x",
             "javascript:alert(1)",
+            "https://a..b.example.test/x",
+            "https://video.example.test./x",
+            "https://video.example.test-/x",
+            "https://-video.example.test/x",
+            "https://video.example.test/a#b",
+            "https://video.example.test/a\"b",
+            "https://video.example.test/a'b",
+            "https://video.example.test/a<b",
+            "https://video.example.test/a\\b",
+            "https://video.example.test/a`b",
         ] {
             let json = format!(r#"{{"url":{},"thumbnail":null}}"#, serde_json::json!(bad));
             assert!(
@@ -306,5 +316,9 @@ mod tests {
             );
             assert!(!Trailer::is_page_url(bad), "{bad} passed");
         }
+        let longest = format!("https://video.example.test/{}", "a".repeat(512 - 27));
+        assert_eq!(longest.len(), 512);
+        assert!(Trailer::is_page_url(&longest));
+        assert!(!Trailer::is_page_url(&format!("{longest}a")));
     }
 }
