@@ -75,6 +75,19 @@ impl Header {
             },
         }
     }
+
+    /// The details column's width in a page box `width` wide: beside the
+    /// cover, what the cover leaves; under it, the box; at most
+    /// [`INFO_MAX`] either way.
+    #[must_use]
+    pub fn info_width(self, width: Pixels) -> Pixels {
+        let room = if self.stacked {
+            width
+        } else {
+            width - self.cover - px(COVER_GAP)
+        };
+        room.min(px(INFO_MAX)).max(px(0.0))
+    }
 }
 
 /// The back button: a 36 px glass button with a chevron and `short`
