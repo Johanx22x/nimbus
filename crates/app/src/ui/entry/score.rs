@@ -71,6 +71,9 @@ pub struct ScoreEditor {
     /// Set while the field is rewritten from the score, so the rewrite
     /// is not read back as typing.
     syncing: bool,
+    /// The number box's and the step buttons' height.
+    box_h: Pixels,
+    slider: crate::ui::slider::SliderState,
     focus: FocusHandle,
 }
 
@@ -90,9 +93,20 @@ impl ScoreEditor {
         score: Option<FormatScore>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::sized(id, format, score, px(FIELD_H), cx)
+    }
+
+    /// The control with its number box and step buttons `height` tall.
+    pub fn sized(
+        id: impl Into<SharedString>,
+        format: ScoreFormat,
+        score: Option<FormatScore>,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let field = cx.new(|cx| {
             TextField::new("–".into(), 5, cx)
-                .bare(px(FIELD_H - 2.0), px(14.0))
+                .bare(height - px(2.0), px(14.0))
                 .centered()
         });
         cx.subscribe(&field, |this, field, event, cx| {
@@ -116,6 +130,8 @@ impl ScoreEditor {
             enabled: true,
             field,
             syncing: false,
+            box_h: height,
+            slider: crate::ui::slider::SliderState::new(),
             focus: cx.focus_handle(),
         };
         this.sync_field(cx);
@@ -233,14 +249,6 @@ impl ScoreEditor {
         let id = self.id.clone();
         let enabled = self.enabled;
         let this = cx.entity().downgrade();
-        let set = {
-            let this = this.clone();
-            Rc::new(
-                move |s: Option<FormatScore>, _: &mut Window, cx: &mut App| {
-                    let _ = this.update(cx, |t, cx| t.set(s, cx));
-                },
-            ) as controls::OnScore
-        };
         let step = |by: i32| {
             let this = this.clone();
             Rc::new(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
@@ -269,7 +277,7 @@ impl ScoreEditor {
         let field_id = format!("{id}-field");
         let value = div()
             .debug_selector(move || field_id.clone())
-            .h(px(FIELD_H))
+            .h(self.box_h)
             .w(px(FIELD_W))
             .px(theme.spacing.sm)
             .flex()
@@ -305,15 +313,44 @@ impl ScoreEditor {
             .flex()
             .flex_col()
             .gap(theme.spacing.md)
-            .child(stepper.boxed(value, cx))
-            .child(controls::slider(
-                &format!("{id}-slider"),
-                self.format,
-                self.score,
-                enabled,
-                cx,
-                &set,
-            ))
+            .child(stepper.boxed(value, self.box_h, cx))
+            .child(self.slider_el(&id, enabled, cx))
+    }
+}
+
+impl ScoreEditor {
+    /// The slider along the whole scale, a step per stepper step. It
+    /// shows each step while dragged and keeps the value at the release.
+    fn slider_el(
+        &self,
+        id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let format = self.format;
+        let step = format.step_tenths().max(1);
+        let pos = self
+            .score
+            .and_then(|s| s.in_format(format))
+            .map_or(0, |s| u32::from(s.tenths() / step));
+        let this = cx.entity().downgrade();
+        crate::ui::slider::Slider {
+            id: format!("{id}-slider").into(),
+            names: &["thumb"],
+            max: u32::from(format.max_tenths() / step),
+            values: vec![pos],
+            big_step: 10,
+            enabled,
+            on: self.score.is_some(),
+            keyboard: false,
+            state: self.slider.clone(),
+            on_slide: Rc::new(move |_, at, _, _, cx| {
+                let tenths = u16::try_from(at).unwrap_or(0).saturating_mul(step);
+                let score = FormatScore::new(format, tenths);
+                let _ = this.update(cx, |t, cx| t.set(score, cx));
+            }),
+        }
+        .render(cx)
     }
 }
 
@@ -393,10 +430,12 @@ impl Render for ScoreEditor {
     }
 }
 
-/// The number field's box: tall as the steppers, wide enough for
-/// "10.0" and "100".
+/// The popover's number box: tall as its step buttons. In the dialog
+/// the box is as tall as the dialog's other number boxes.
 const FIELD_H: f32 = 34.0;
-const FIELD_W: f32 = 64.0;
+/// The number box's width: wide enough for "10.0" and "100", and the
+/// width of the dialog's other number boxes.
+const FIELD_W: f32 = 72.0;
 
 /// The header's score box: the score in the account's format, opening
 /// the control in a popover under it.
@@ -536,13 +575,18 @@ impl ScoreMenu {
         cx.stop_propagation();
     }
 
+    /// Follows the trigger. The popover closes when the trigger moves,
+    /// as the page under it did, but not when it only grows or shrinks:
+    /// the score it shows changes width as the popover edits it, and
+    /// closing then ended every drag at its first step.
     fn place(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         if self.trigger == bounds {
             return;
         }
         let placed = self.trigger != Bounds::default();
+        let moved = self.trigger.origin != bounds.origin;
         self.trigger = bounds;
-        if self.open && placed {
+        if self.open && placed && moved {
             self.close(cx);
         }
         cx.notify();
@@ -844,32 +888,102 @@ mod tests {
 
     #[gpui::test]
     fn one_drag_along_the_slider_is_one_edit(cx: &mut TestAppContext) {
-        crate::ui::library::tests::init(cx);
         let h = ScoreFormat::Point100;
-        let (menu, cx) = cx.add_window_view(move |_, cx| ScoreMenu::new(h, s(h, 500), cx));
+        let (menu, cx) = popover(h, s(h, 500), cx);
         let seen = menu_sets(&menu, cx);
-        menu.update(cx, ScoreMenu::toggle);
-        cx.run_until_parked();
-        let track = cx
-            .debug_bounds("entry-score-pop-slider")
-            .expect("the slider");
+        let track = at(cx, "entry-score-pop-slider");
         let y = track.center().y;
         // The thumb's centre runs a half thumb in from each end.
         let x = |f: f32| track.left() + px(8.0) + (track.size.width - px(16.0)) * f;
-        cx.simulate_mouse_down(gpui::point(x(0.2), y), MouseButton::Left, Modifiers::none());
-        for f in [0.3, 0.4, 0.5, 0.6, 0.7] {
+        let field = menu.read_with(cx, |m, cx| m.editor().read(cx).field().clone());
+        let redraw = |cx: &mut VisualTestContext| {
+            for _ in 0..2 {
+                cx.run_until_parked();
+                cx.update(|w, cx| {
+                    let _ = w.draw(cx);
+                });
+            }
+        };
+        // A press on the thumb grabs it: nothing moves.
+        cx.simulate_mouse_down(gpui::point(x(0.5), y), MouseButton::Left, Modifiers::none());
+        redraw(cx);
+        assert_eq!(field.read_with(cx, |f, _| f.text().to_owned()), "50");
+        // The trigger's score changes width as it goes: the popover stays
+        // open, and the field shows every step.
+        for (f, shown) in [(0.55, "55"), (0.6, "60"), (0.7, "70")] {
             cx.simulate_mouse_move(
                 gpui::point(x(f), y),
                 Some(MouseButton::Left),
                 Modifiers::none(),
             );
+            redraw(cx);
+            assert!(
+                menu.read_with(cx, |m, _| m.is_open()),
+                "open while dragging"
+            );
+            assert_eq!(field.read_with(cx, |f, _| f.text().to_owned()), shown);
         }
         assert!(seen.borrow().is_empty(), "nothing while dragging");
         cx.simulate_mouse_up(gpui::point(x(0.7), y), MouseButton::Left, Modifiers::none());
+        redraw(cx);
         assert_eq!(*seen.borrow(), [s(h, 700)], "one edit, the last value");
         // Closing sends nothing more.
         menu.update(cx, ScoreMenu::close);
         assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_popover_stays_open_as_its_trigger_grows(cx: &mut TestAppContext) {
+        let d = ScoreFormat::Point10Decimal;
+        let (menu, cx) = popover(d, None, cx);
+        let before = at(cx, "entry-score:No score");
+        let track = at(cx, "entry-score-pop-slider");
+        let y = track.center().y;
+        cx.simulate_mouse_down(
+            gpui::point(track.right() - px(2.0), y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update(|w, cx| {
+                let _ = w.draw(cx);
+            });
+        }
+        let after = at(cx, "entry-score:10.0");
+        assert_ne!(before.size, after.size, "the trigger changed width");
+        assert!(menu.read_with(cx, |m, _| m.is_open()), "still open");
+    }
+
+    #[gpui::test]
+    fn escape_during_a_drag_keeps_the_score_and_the_popover(cx: &mut TestAppContext) {
+        let h = ScoreFormat::Point100;
+        let (menu, cx) = popover(h, s(h, 300), cx);
+        let seen = menu_sets(&menu, cx);
+        cx.update(|w, cx| w.focus(&menu.focus_handle(cx), cx));
+        let track = at(cx, "entry-score-pop-slider");
+        let y = track.center().y;
+        let x = |f: f32| track.left() + px(8.0) + (track.size.width - px(16.0)) * f;
+        cx.simulate_mouse_down(gpui::point(x(0.3), y), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            gpui::point(x(0.8), y),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.simulate_mouse_up(gpui::point(x(0.8), y), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            menu.read_with(cx, |m, _| m.is_open()),
+            "Escape went to the drag"
+        );
+        assert_eq!(
+            menu.read_with(cx, |m, cx| m.editor().read(cx).score()),
+            s(h, 300)
+        );
+        menu.update(cx, ScoreMenu::close);
+        assert!(seen.borrow().is_empty(), "nothing sent");
     }
 
     #[gpui::test]
@@ -898,13 +1012,25 @@ mod tests {
         assert_eq!(*seen.borrow(), [s(d, 60)]);
     }
 
+    struct Row(Entity<ScoreMenu>);
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().flex().items_start().child(self.0.clone())
+        }
+    }
+
     fn popover(
         format: ScoreFormat,
         score: Option<FormatScore>,
         cx: &mut TestAppContext,
     ) -> (Entity<ScoreMenu>, &mut VisualTestContext) {
         crate::ui::library::tests::init(cx);
-        let (menu, cx) = cx.add_window_view(move |_, cx| ScoreMenu::new(format, score, cx));
+        let menu = gpui::AppContext::new(cx, |cx| ScoreMenu::new(format, score, cx));
+        let inner = menu.clone();
+        // In a row, as the header holds it: the trigger is as wide as
+        // its score.
+        let (_, cx) = cx.add_window_view(move |_, _| Row(inner));
         cx.simulate_resize(gpui::size(px(800.0), px(600.0)));
         menu.update(cx, ScoreMenu::toggle);
         for _ in 0..2 {

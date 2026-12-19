@@ -10,13 +10,12 @@
 //! with no hover, no click and no tab stop, and the caller says why next
 //! to it.
 
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClickEvent, Div, ElementId, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder as _, px,
-    relative,
+    App, ClickEvent, Div, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 
 use super::model::{self, FormatScore, ScoreButton, ScoreFormat, ScoreLabel, Smiley, face_label};
@@ -216,11 +215,11 @@ impl Stepper {
             .child(plus)
     }
 
-    /// The dialog's stepper: 34 px buttons either side of `value`, the
-    /// field the number is typed in, then "of N".
-    pub fn boxed(&self, value: impl IntoElement, cx: &App) -> Div {
+    /// The boxed stepper: `size` square buttons either side of `value`,
+    /// the box the number is typed in, as tall as them, then "of N".
+    pub fn boxed(&self, value: impl IntoElement, size: Pixels, cx: &App) -> Div {
         let theme = Theme::get(cx);
-        let (minus, plus) = self.buttons(34.0, cx);
+        let (minus, plus) = self.buttons(f32::from(size), cx);
         div()
             .flex()
             .items_center()
@@ -467,140 +466,6 @@ pub fn score_buttons(
             control(el, enabled, theme, move |_, w, cx| pick(Some(value), w, cx))
         }))
 }
-
-/// A track to drag a score along its whole scale: `score` fills it, and
-/// a press or a drag on it sets the score with `on_set`, on the
-/// format's steps.
-pub fn slider(
-    id: &str,
-    format: ScoreFormat,
-    score: Option<FormatScore>,
-    enabled: bool,
-    cx: &App,
-    on_set: &OnScore,
-) -> Stateful<Div> {
-    let theme = Theme::get(cx);
-    let c = theme.colors;
-    let fraction = model::fraction(format, score);
-    let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::default();
-    let at = {
-        let bounds = bounds.clone();
-        move |x: Pixels| {
-            let b = bounds.get();
-            if b.size.width <= px(0.0) {
-                return None;
-            }
-            Some(model::at_fraction(format, (x - b.left()) / b.size.width))
-        }
-    };
-    let record = bounds.clone();
-    let down = {
-        let (at, set) = (at.clone(), on_set.clone());
-        move |e: &MouseDownEvent, w: &mut Window, cx: &mut App| {
-            if let Some(p) = at(e.position.x) {
-                set(p, w, cx);
-            }
-        }
-    };
-    let drag = {
-        let set = on_set.clone();
-        move |e: &MouseMoveEvent, w: &mut Window, cx: &mut App| {
-            if e.pressed_button == Some(MouseButton::Left)
-                && let Some(p) = at(e.position.x)
-            {
-                set(p, w, cx);
-            }
-        }
-    };
-    let id = SharedString::from(id.to_owned());
-    let (track_id, thumb_id) = (format!("{id}-track"), format!("{id}-thumb"));
-    let rail = slider_rail(fraction, record, thumb_id, cx);
-    div()
-        .id(ElementId::Name(id.clone()))
-        .debug_selector(move || id.to_string())
-        .relative()
-        .w(px(200.0))
-        .max_w_full()
-        .h(px(22.0))
-        .flex_none()
-        .when(!enabled, |d| d.opacity(DISABLED))
-        .when(enabled, |d| {
-            d.cursor_pointer()
-                .on_mouse_down(MouseButton::Left, down)
-                .on_mouse_move(drag)
-        })
-        .child(
-            div()
-                .debug_selector(move || track_id.clone())
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(px(9.0))
-                .h(px(4.0))
-                .rounded(px(2.0))
-                .bg(c.border_strong),
-        )
-        // The fill from the track's very start: its first half-thumb,
-        // then the rail's part.
-        .when(fraction > 0.0, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(9.0))
-                    .w(px(THUMB / 2.0 + 2.0))
-                    .h(px(4.0))
-                    .rounded(px(2.0))
-                    .bg(c.accent),
-            )
-        })
-        .child(rail)
-}
-
-/// The slider's rail: the thumb's centre runs along it, a thumb's radius
-/// in from each end of the track, so the thumb stays wholly on the track
-/// at both ends. It holds the fill and the thumb, and records where it
-/// lies for the pointer.
-fn slider_rail(fraction: f32, record: Rc<Cell<Bounds<Pixels>>>, thumb_id: String, cx: &App) -> Div {
-    let c = Theme::get(cx).colors;
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left(px(THUMB / 2.0))
-        .right(px(THUMB / 2.0))
-        .child(
-            canvas(move |b, _, _| record.set(b), |_, (), _, _| {})
-                .absolute()
-                .inset_0(),
-        )
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .top(px(9.0))
-                .h(px(4.0))
-                .w(relative(fraction))
-                .rounded(px(2.0))
-                .bg(c.accent),
-        )
-        .child(
-            div()
-                .debug_selector(move || thumb_id.clone())
-                .absolute()
-                .top(px(3.0))
-                .left(relative(fraction))
-                .ml(px(-THUMB / 2.0))
-                .size(px(THUMB))
-                .rounded_full()
-                .bg(c.text)
-                .border_2()
-                .border_color(with_alpha(c.accent, 0.35)),
-        )
-}
-
-/// The slider's thumb, across.
-const THUMB: f32 = 16.0;
 
 /// "Clear": the small button that takes the score away, shown while
 /// there is one.

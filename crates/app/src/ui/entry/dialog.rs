@@ -202,7 +202,10 @@ impl EntryDialog {
             .unwrap_or(ScoreFormat::Point100);
         let can_score = request.format.is_some();
         let score = cx.new(|cx| {
-            let mut e = ScoreEditor::new("entry-dialog-score", shown_format, draft.score, cx);
+            // Its number box as tall as the dialog's other ones.
+            let height = Theme::get(cx).layout.control;
+            let mut e =
+                ScoreEditor::sized("entry-dialog-score", shown_format, draft.score, height, cx);
             e.set_enabled(can_score, cx);
             e
         });
@@ -662,7 +665,11 @@ impl EntryDialog {
             less: step(-1),
             more: step(1),
         }
-        .boxed(Self::number_box(id, field, cx), cx)
+        .boxed(
+            Self::number_box(id, field, cx),
+            Theme::get(cx).layout.control,
+            cx,
+        )
     }
 
     fn date(&self, which: DateFieldKind, width: Pixels, cx: &mut Context<Self>) -> gpui::Div {
@@ -974,6 +981,7 @@ impl EntryDialog {
                 inner,
                 div()
                     .id("entry-dialog-score-cell")
+                    .debug_selector(|| "entry-dialog-score-cell".into())
                     .when_some(score_reason, |d, why| {
                         d.tooltip(crate::ui::activity::tooltip(why))
                     })
@@ -1470,6 +1478,44 @@ mod tests {
         let lists = bounds(cx, "entry-lists-section");
         let hide = bounds(cx, "entry-hide:false");
         assert!(hide.left() > lists.right(), "{lists:?} {hide:?}");
+    }
+
+    #[gpui::test]
+    fn the_number_boxes_are_alike_and_the_slider_spans_the_score_column(cx: &mut TestAppContext) {
+        let (_, _, cx) = open(
+            request(many_lists(), 3, MediaKind::Anime),
+            2560.0,
+            1440.0,
+            cx,
+        );
+        let control = cx.update(|_, cx| Theme::get(cx).layout.control);
+        let boxes = [
+            "entry-dialog-progress",
+            "entry-dialog-repeat",
+            "entry-dialog-score-field",
+        ]
+        .map(|s| bounds(cx, s));
+        for b in &boxes {
+            assert_eq!(b.size, boxes[0].size, "{boxes:?}");
+        }
+        assert_eq!(boxes[0].size.height, control);
+        for which in [
+            "entry-dialog-progress",
+            "entry-dialog-repeat",
+            "entry-dialog-score-step",
+        ] {
+            for side in ["minus", "plus"] {
+                let b = bounds(cx, &format!("{which}-{side}"));
+                assert_eq!(b.size, gpui::size(control, control), "{which}-{side}");
+            }
+        }
+        let cell = bounds(cx, "entry-dialog-score-cell");
+        let slider = bounds(cx, "entry-dialog-score-slider");
+        assert!(
+            (slider.left() - cell.left()).abs() <= px(0.5)
+                && (slider.right() - cell.right()).abs() <= px(0.5),
+            "{slider:?} spans {cell:?}"
+        );
     }
 
     #[gpui::test]
