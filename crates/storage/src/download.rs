@@ -10,34 +10,58 @@
 //!
 //! Rules kept here, whatever the caller does:
 //!
-//! - One download per info hash. Adding a torrent that is already there
-//!   changes nothing and hands back the existing download.
+//! - One live download per info hash. Adding a torrent that is already
+//!   there changes nothing and hands back the existing download. Adding
+//!   one whose download was removed, but not purged yet, starts a new
+//!   download: the removed row keeps its records (its placed files, and
+//!   whether to delete them) until its cleanup is done, exactly as if the
+//!   torrent had not been added again. Both use the same engine folder,
+//!   `.engine/<info hash>`: the download service finishes deleting the
+//!   removed one's engine folder before it starts the new one.
 //! - `downloaded` and `uploaded` count bytes over the download's whole
 //!   life, and never go down: a lower total, as an engine that restarted
 //!   its own count would report, is ignored.
 //! - A removed download is final. It keeps its row until the engine
 //!   folder, and the placed files if the user asked, are deleted; then
 //!   [`Store::download_purge`] drops it.
-//! - A file that was placed keeps its record: the file list can no longer
-//!   be replaced.
+//! - Placement records its intent first: the path it is about to
+//!   create ([`Store::download_intend_placement`]), then links or copies
+//!   the file, then confirms ([`Store::download_mark_file`]). A crash in
+//!   between leaves the intent, which the next start reconciles: a file at
+//!   that path that is the engine's copy (same device and inode for a
+//!   link, same size and content hash for a copy) is confirmed, otherwise
+//!   the intent is dropped and the file left alone.
+//! - A file that was placed keeps its record, unchanged, until its
+//!   download is removed: its status cannot change and the file list can
+//!   no longer be replaced. The schema enforces it as well.
 //! - A managed folder may also hold the user's own files, so the placed
-//!   paths are the only record of what Teno put there. Two downloads of
-//!   the same kind never record the same placed path, so deleting one
+//!   paths are the only record of what Teno put there. No two files of
+//!   the same kind, in any download, removed ones included, record the
+//!   same intended or placed path (a unique index), so deleting one
 //!   download's library copy can never take a file another one placed.
+//!   Paths are compared as exact bytes, which is what Linux file names
+//!   are; see the schema notes for case-insensitive file systems.
+//! - The work folders Teno created are recorded
+//!   ([`Store::download_folder_created`]), so removal can tell them from
+//!   the user's: it may delete a work folder only if it is recorded and
+//!   empty.
+
+use std::path::{Path, PathBuf};
 
 use domain::download::{
     Download, DownloadFile, DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash,
     MAX_ERROR_LEN, MAX_FEED_ID_LEN, MAX_FILES, MAX_MAGNET_LEN, MAX_NAME_LEN, MAX_TORRENT_BYTES,
-    NewDownload, NewFile, Placement, VolumeRange,
+    NewDownload, NewFile, PlacedFile, Placement, VolumeRange,
 };
 use domain::ids::{DownloadId, WorkId};
-use domain::library::Number;
+use domain::library::{MediaKind, Number};
 use domain::time::Timestamp;
 use domain::tracker::{RemoteId, TrackerKey};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::codec::{
-    blob_to_path, normalize_relative, path_to_blob, size_from_sql, size_to_sql, to_u32,
+    blob_to_path, hash_from_blob, normalize_relative, path_to_blob, size_from_sql, size_to_sql,
+    to_u32,
 };
 use crate::error::{Error, Result};
 use crate::store::Store;
@@ -46,9 +70,9 @@ use crate::tracker::require_work;
 /// What [`Store::download_add`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Added {
-    /// The download with that info hash.
+    /// The live download with that info hash.
     pub id: DownloadId,
-    /// `false` if it was already there, and nothing changed.
+    /// `false` if a live one was already there, and nothing changed.
     pub created: bool,
 }
 
@@ -63,13 +87,24 @@ impl Store {
     /// torrent, with `files` as its file list (empty until a magnet's
     /// metadata arrives; see [`Store::download_set_files`]).
     ///
+    /// A name or release title over [`MAX_NAME_LEN`] characters is cut to
+    /// it, on a character boundary: a feed may carry titles of up to
+    /// 4 KiB, and refusing the download for a long title would help no
+    /// one.
+    ///
+    /// A removed download of the same torrent that was not purged yet
+    /// stays as it is, with its own records, and a new download starts.
+    ///
     /// # Errors
     ///
-    /// - [`Error::Invalid`] if a field is empty, too long or holds control
-    ///   characters, or the file list breaks the rules of
-    ///   [`Store::download_set_files`].
+    /// - [`Error::Invalid`] if a field is empty, too long (other than the
+    ///   two texts above) or holds control characters, or the file list
+    ///   breaks the rules of [`Store::download_set_files`].
     /// - [`Error::NotFound`] if `new.work` does not exist.
     pub fn download_add(&self, new: &NewDownload, files: Vec<NewFile>) -> Result<Added> {
+        let mut new = new.clone();
+        new.name = cut_text(&new.name);
+        new.release_title = cut_text(&new.release_title);
         check_text("name", &new.name)?;
         check_text("release title", &new.release_title)?;
         if let Some(feed) = &new.feed
@@ -94,11 +129,10 @@ impl Store {
             }
         };
         let files = check_files(files)?;
-        let new = new.clone();
         self.write(move |tx| {
             let existing: Option<i64> = tx
                 .query_row(
-                    "SELECT id FROM downloads WHERE info_hash = ?1",
+                    "SELECT id FROM downloads WHERE info_hash = ?1 AND state != 'removed'",
                     [new.info_hash.as_bytes()],
                     |r| r.get(0),
                 )
@@ -221,8 +255,8 @@ impl Store {
     /// # Errors
     ///
     /// [`Error::Invalid`] if the list has more than [`MAX_FILES`] files,
-    /// the same index twice, or a path that is absolute, empty or holds
-    /// `..`; if a file of the download was already placed; or if the
+    /// the same index or path twice, or a path that is absolute, empty or
+    /// holds `..`; if a file of the download was already placed; or if the
     /// download was removed. [`Error::NotFound`] if it does not exist.
     pub fn download_set_files(&self, id: DownloadId, files: Vec<NewFile>) -> Result<()> {
         let files = check_files(files)?;
@@ -255,38 +289,27 @@ impl Store {
         self.read(|tx| {
             let mut stmt = tx.prepare(
                 "SELECT file_index, rel_path, size, selected, volume_from, volume_to, status,
-                        placed_path
+                        intent_path, placed_path, placed_modified, placed_hash
                  FROM download_files WHERE download_id = ?1 ORDER BY file_index",
             )?;
             let raws = stmt
                 .query_map([id.raw()], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, bool>(3)?,
-                        r.get::<_, Option<i64>>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, Option<Vec<u8>>>(7)?,
-                    ))
+                    Ok(RawFile {
+                        index: r.get(0)?,
+                        rel_path: r.get(1)?,
+                        size: r.get(2)?,
+                        selected: r.get(3)?,
+                        volume_from: r.get(4)?,
+                        volume_to: r.get(5)?,
+                        status: r.get(6)?,
+                        intent: r.get(7)?,
+                        placed_path: r.get(8)?,
+                        placed_modified: r.get(9)?,
+                        placed_hash: r.get(10)?,
+                    })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            raws.into_iter()
-                .map(|(index, path, size, selected, from, to, status, placed)| {
-                    Ok(DownloadFile {
-                        index: to_u32(index, "file index")?,
-                        rel_path: blob_to_path(path),
-                        size: size_from_sql(size)?,
-                        selected,
-                        volumes: volumes_from_sql(from, to)?,
-                        status: status
-                            .parse::<FileStatus>()
-                            .map_err(|e| Error::Invalid(e.to_string()))?,
-                        placed_path: placed.map(blob_to_path),
-                    })
-                })
-                .collect()
+            raws.into_iter().map(RawFile::into_file).collect()
         })
     }
 
@@ -373,7 +396,8 @@ impl Store {
         })
     }
 
-    /// Sets, or clears, when seeding stops under the policy (ADR 0019).
+    /// Sets, or clears, when seeding stops under the seeding policy
+    /// (planned as ADR 0019, not written yet).
     ///
     /// # Errors
     ///
@@ -408,62 +432,189 @@ impl Store {
         })
     }
 
-    /// Records what placement did with the selected file `index`. A
-    /// placed path is relative to the managed folder of the download's
-    /// kind.
+    /// Records the path placement is about to create for the selected,
+    /// pending file `index`, relative to the managed folder of the
+    /// download's kind, before it links or copies the file there. Calling
+    /// it again replaces the intent, as after a name clash.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] if the file was not selected, the path is not
-    /// relative or holds `..`, another file of a download of the same
-    /// kind already recorded that path, or the download was removed;
+    /// [`Error::Invalid`] if the file is not pending (skipped, placed or
+    /// unreadable), the path is not relative or holds `..`, another file
+    /// of the same kind already holds that path (as an intent or placed),
+    /// or the download was removed; [`Error::NotFound`] if the download or
+    /// the file does not exist.
+    pub fn download_intend_placement(&self, id: DownloadId, index: u32, path: &Path) -> Result<()> {
+        let path = path_to_blob(&normalize_relative(path)?);
+        self.write(move |tx| {
+            live_state(tx, id)?;
+            let current = file_state(tx, id, index)?;
+            if current.status != FileStatus::Pending {
+                return Err(Error::Invalid(format!(
+                    "file {index} of {id} is {}, not pending",
+                    current.status.as_str()
+                )));
+            }
+            if path_taken(tx, id, index, &path)? {
+                return Err(taken());
+            }
+            tx.execute(
+                "UPDATE download_files SET intent_path = ?3
+                 WHERE download_id = ?1 AND file_index = ?2",
+                params![id.raw(), index, path],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Drops the intent of a pending file, as when the next start finds
+    /// nothing of ours at the intended path. Returns whether there was one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the download was removed;
     /// [`Error::NotFound`] if the download or the file does not exist.
+    pub fn download_drop_intent(&self, id: DownloadId, index: u32) -> Result<bool> {
+        self.write(move |tx| {
+            live_state(tx, id)?;
+            let current = file_state(tx, id, index)?;
+            if current.intent.is_none() {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE download_files SET intent_path = NULL
+                 WHERE download_id = ?1 AND file_index = ?2",
+                params![id.raw(), index],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Records what placement did with the selected, pending file
+    /// `index`. [`Placement::Placed`] confirms the file's intent: its path
+    /// must be the one [`Store::download_intend_placement`] recorded.
+    /// A placed file is final: recording the same placement again is
+    /// harmless, any other change is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the file was not selected, was already placed
+    /// (differently) or found unreadable, a placed path is not the
+    /// recorded intent, or the download was removed; [`Error::NotFound`]
+    /// if the download or the file does not exist.
     pub fn download_mark_file(
         &self,
         id: DownloadId,
         index: u32,
         placement: Placement,
     ) -> Result<()> {
-        let (status, path) = match placement {
-            Placement::Placed(path) => (
-                FileStatus::Placed,
-                Some(path_to_blob(&normalize_relative(&path)?)),
-            ),
-            Placement::Unreadable => (FileStatus::Unreadable, None),
+        let placed = match placement {
+            Placement::Placed(p) => Some((
+                path_to_blob(&normalize_relative(&p.path)?),
+                p.modified.as_millis(),
+                p.hash.as_bytes().to_vec(),
+            )),
+            Placement::Unreadable => None,
         };
         self.write(move |tx| {
             live_state(tx, id)?;
-            let selected: Option<bool> = tx
-                .query_row(
-                    "SELECT selected FROM download_files WHERE download_id = ?1 AND file_index = ?2",
-                    params![id.raw(), index],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match selected {
-                None => Err(Error::NotFound {
-                    what: "download file",
-                    id: i64::from(index),
-                }),
-                Some(false) => Err(Error::Invalid(format!(
+            let current = file_state(tx, id, index)?;
+            match (current.status, &placed) {
+                (FileStatus::Skipped, _) => Err(Error::Invalid(format!(
                     "file {index} of {id} was not selected"
                 ))),
-                Some(true) => {
-                    if let Some(path) = &path
-                        && placed_elsewhere(tx, id, index, path)?
-                    {
-                        return Err(Error::Invalid(
-                            "another download already placed a file at that path".into(),
-                        ));
+                (FileStatus::Placed, Some(new)) if current.placed.as_ref() == Some(new) => Ok(()),
+                (FileStatus::Placed, _) => Err(Error::Invalid(format!(
+                    "file {index} of {id} was placed, and its record stays as it is"
+                ))),
+                (FileStatus::Unreadable, None) => Ok(()),
+                (FileStatus::Unreadable, Some(_)) => Err(Error::Invalid(format!(
+                    "file {index} of {id} was found unreadable"
+                ))),
+                (FileStatus::Pending, None) => {
+                    tx.execute(
+                        "UPDATE download_files SET status = 'unreadable', intent_path = NULL
+                         WHERE download_id = ?1 AND file_index = ?2",
+                        params![id.raw(), index],
+                    )?;
+                    Ok(())
+                }
+                (FileStatus::Pending, Some((path, modified, hash))) => {
+                    if current.intent.as_ref() != Some(path) {
+                        return Err(Error::Invalid(format!(
+                            "file {index} of {id} was placed at a path it did not record first"
+                        )));
                     }
                     tx.execute(
-                        "UPDATE download_files SET status = ?3, placed_path = ?4
+                        "UPDATE download_files SET status = 'placed', intent_path = NULL,
+                             placed_path = ?3, placed_modified = ?4, placed_hash = ?5
                          WHERE download_id = ?1 AND file_index = ?2",
-                        params![id.raw(), index, status.as_str(), path],
+                        params![id.raw(), index, path, modified, hash],
                     )?;
                     Ok(())
                 }
             }
+        })
+    }
+
+    /// Records that Teno created the work folder `path`, relative to the
+    /// managed folder of `kind`. Call it right after creating the folder,
+    /// and never for one that was already there: a crash in between then
+    /// leaves at worst an empty folder Teno will not remove, never a
+    /// folder of the user's that Teno would. Recording it again keeps the
+    /// first time.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the path is not relative or holds `..`.
+    pub fn download_folder_created(
+        &self,
+        kind: MediaKind,
+        path: &Path,
+        at: Timestamp,
+    ) -> Result<()> {
+        let path = path_to_blob(&normalize_relative(path)?);
+        self.write(move |tx| {
+            tx.execute(
+                "INSERT INTO download_folders (kind, path, created_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO NOTHING",
+                params![kind.as_str(), path, at.as_millis()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The work folders Teno created in the managed folder of `kind`, in
+    /// byte order.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub fn download_folders_created(&self, kind: MediaKind) -> Result<Vec<PathBuf>> {
+        self.read(move |tx| {
+            let mut stmt =
+                tx.prepare("SELECT path FROM download_folders WHERE kind = ?1 ORDER BY path")?;
+            let paths = stmt
+                .query_map([kind.as_str()], |r| r.get::<_, Vec<u8>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(paths.into_iter().map(blob_to_path).collect())
+        })
+    }
+
+    /// Forgets a work folder Teno created, once it was removed (or the
+    /// user took it over). Returns whether it was recorded.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the path is not relative or holds `..`.
+    pub fn download_folder_forget(&self, kind: MediaKind, path: &Path) -> Result<bool> {
+        let path = path_to_blob(&normalize_relative(path)?);
+        self.write(move |tx| {
+            let gone = tx.execute(
+                "DELETE FROM download_folders WHERE kind = ?1 AND path = ?2",
+                params![kind.as_str(), path],
+            )?;
+            Ok(gone > 0)
         })
     }
 
@@ -472,6 +623,11 @@ impl Store {
     /// the engine folder (and the placed files, when asked), then calls
     /// [`Store::download_purge`]. Removing a removed download again keeps
     /// the first choice, unless this one also deletes the library copy.
+    ///
+    /// With the library copy deleted, the service deletes each placed
+    /// path only if the file there still has the recorded size,
+    /// modification time and content hash, and then each recorded work
+    /// folder ([`Store::download_folders_created`]) that is left empty.
     ///
     /// # Errors
     ///
@@ -521,23 +677,21 @@ fn not_found(id: DownloadId) -> Error {
     }
 }
 
-/// Names are shown to the user: not empty, bounded, and without control
-/// or bidirectional formatting characters, which could hide or reorder
-/// text. The caller sanitises (as `tracker::text` does); this refuses
-/// what it missed.
+/// `text` cut to [`MAX_NAME_LEN`] characters, on a character boundary.
+fn cut_text(text: &str) -> String {
+    text.chars().take(MAX_NAME_LEN).collect()
+}
+
+/// Names are shown to the user: not empty, bounded, and without control,
+/// bidirectional formatting, zero-width or other hidden characters
+/// (`domain::text::is_hidden`, the one list every crate uses), which could
+/// hide or reorder text. The caller sanitises; this refuses what it
+/// missed.
 fn check_text(what: &str, text: &str) -> Result<()> {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            )
-    };
     let chars = text.chars().count();
-    if chars == 0 || chars > MAX_NAME_LEN || text.chars().any(hidden) {
+    if chars == 0 || chars > MAX_NAME_LEN || text.chars().any(domain::text::is_hidden) {
         return Err(Error::Invalid(format!(
-            "a {what} has 1 to {MAX_NAME_LEN} characters and no control or bidirectional formatting characters"
+            "a {what} has 1 to {MAX_NAME_LEN} characters and no control or hidden characters"
         )));
     }
     Ok(())
@@ -566,7 +720,7 @@ fn check_files(files: Vec<NewFile>) -> Result<Vec<FileRow>> {
     if indices.windows(2).any(|w| w[0] == w[1]) {
         return Err(Error::Invalid("a file index appears twice".into()));
     }
-    files
+    let rows = files
         .into_iter()
         .map(|f| {
             let path = normalize_relative(&f.rel_path)?;
@@ -584,14 +738,21 @@ fn check_files(files: Vec<NewFile>) -> Result<Vec<FileRow>> {
                 volumes,
             ))
         })
-        .collect()
+        .collect::<Result<Vec<FileRow>>>()?;
+    // Compared after normalising, so `a/./b` and `a/b` are the same file.
+    let mut paths: Vec<&[u8]> = rows.iter().map(|r| r.1.as_slice()).collect();
+    paths.sort_unstable();
+    if paths.windows(2).any(|w| w[0] == w[1]) {
+        return Err(Error::Invalid("a file path appears twice".into()));
+    }
+    Ok(rows)
 }
 
 fn insert_files(tx: &Transaction<'_>, id: DownloadId, files: &[FileRow]) -> Result<()> {
     let mut stmt = tx.prepare(
-        "INSERT INTO download_files (download_id, file_index, rel_path, size, selected,
+        "INSERT INTO download_files (download_id, kind, file_index, rel_path, size, selected,
                                      volume_from, volume_to, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, (SELECT kind FROM downloads WHERE id = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     let mut selected_bytes: i64 = 0;
     for (index, path, size, selected, volumes) in files {
@@ -624,20 +785,113 @@ fn insert_files(tx: &Transaction<'_>, id: DownloadId, files: &[FileRow]) -> Resu
 }
 
 /// Whether a file other than `index` of `id`, in any download of the
-/// same kind, recorded `path` as its placed path.
-fn placed_elsewhere(tx: &Transaction<'_>, id: DownloadId, index: u32, path: &[u8]) -> Result<bool> {
+/// same kind, removed ones included, holds `path` as its intent or its
+/// placed path. The unique index `download_files_paths` enforces the
+/// same; this turns it into a clear error.
+fn path_taken(tx: &Transaction<'_>, id: DownloadId, index: u32, path: &[u8]) -> Result<bool> {
     let found: Option<i64> = tx
         .query_row(
-            "SELECT 1 FROM download_files f JOIN downloads d ON d.id = f.download_id
-             WHERE f.placed_path = ?3
-               AND d.kind = (SELECT kind FROM downloads WHERE id = ?1)
-               AND NOT (f.download_id = ?1 AND f.file_index = ?2)
+            "SELECT 1 FROM download_files
+             WHERE kind = (SELECT kind FROM downloads WHERE id = ?1)
+               AND (placed_path = ?3 OR intent_path = ?3)
+               AND NOT (download_id = ?1 AND file_index = ?2)
              LIMIT 1",
             params![id.raw(), index, path],
             |r| r.get(0),
         )
         .optional()?;
     Ok(found.is_some())
+}
+
+fn taken() -> Error {
+    Error::Invalid("another file already holds that path in the managed folder".into())
+}
+
+/// What [`file_state`] reads of one file.
+struct FileState {
+    status: FileStatus,
+    intent: Option<Vec<u8>>,
+    /// Path, modification time and hash, when placed.
+    placed: Option<(Vec<u8>, i64, Vec<u8>)>,
+}
+
+fn file_state(tx: &Transaction<'_>, id: DownloadId, index: u32) -> Result<FileState> {
+    let row = tx
+        .query_row(
+            "SELECT status, intent_path, placed_path, placed_modified, placed_hash
+             FROM download_files WHERE download_id = ?1 AND file_index = ?2",
+            params![id.raw(), index],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((status, intent, path, modified, hash)) = row else {
+        return Err(Error::NotFound {
+            what: "download file",
+            id: i64::from(index),
+        });
+    };
+    let placed = match (path, modified, hash) {
+        (Some(p), Some(m), Some(h)) => Some((p, m, h)),
+        (None, None, None) => None,
+        _ => return Err(Error::Invalid("a stored placement is half recorded".into())),
+    };
+    Ok(FileState {
+        status: status
+            .parse()
+            .map_err(|e: domain::ParseError| Error::Invalid(e.to_string()))?,
+        intent,
+        placed,
+    })
+}
+
+/// A `download_files` row as SQLite returns it.
+struct RawFile {
+    index: i64,
+    rel_path: Vec<u8>,
+    size: i64,
+    selected: bool,
+    volume_from: Option<i64>,
+    volume_to: Option<i64>,
+    status: String,
+    intent: Option<Vec<u8>>,
+    placed_path: Option<Vec<u8>>,
+    placed_modified: Option<i64>,
+    placed_hash: Option<Vec<u8>>,
+}
+
+impl RawFile {
+    fn into_file(self) -> Result<DownloadFile> {
+        let placed = match (self.placed_path, self.placed_modified, self.placed_hash) {
+            (Some(path), Some(modified), Some(hash)) => Some(PlacedFile {
+                path: blob_to_path(path),
+                modified: Timestamp::from_millis(modified),
+                hash: hash_from_blob(&hash)?,
+            }),
+            (None, None, None) => None,
+            _ => return Err(Error::Invalid("a stored placement is half recorded".into())),
+        };
+        Ok(DownloadFile {
+            index: to_u32(self.index, "file index")?,
+            rel_path: blob_to_path(self.rel_path),
+            size: size_from_sql(self.size)?,
+            selected: self.selected,
+            volumes: volumes_from_sql(self.volume_from, self.volume_to)?,
+            status: self
+                .status
+                .parse::<FileStatus>()
+                .map_err(|e| Error::Invalid(e.to_string()))?,
+            intent: self.intent.map(blob_to_path),
+            placed,
+        })
+    }
 }
 
 fn state_in(tx: &Transaction<'_>, id: DownloadId) -> Result<Option<DownloadState>> {

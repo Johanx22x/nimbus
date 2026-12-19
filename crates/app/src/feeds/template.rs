@@ -6,7 +6,9 @@
 //!
 //! A template is an absolute `https://` URL, or a plain `http://` URL to
 //! this machine or a private network address, with placeholders in its
-//! path, query or fragment only. Filling the placeholders in, with
+//! path, query or fragment only. `{{` and `}}` stand for literal braces,
+//! as in the feed fetcher's templates (`sources::template`). A host may
+//! be an internationalised name; it is checked in its punycode form. Filling the placeholders in, with
 //! percent-encoding, is the feed fetcher's job; the fetcher must also
 //! check the address it connects to, since a check on the text alone
 //! cannot see where a redirect leads.
@@ -68,9 +70,10 @@ impl Placeholder {
 pub enum Transport {
     /// HTTPS.
     Https,
-    /// Plain HTTP to this machine or a private network address. Anyone on
-    /// that network can read the request, key included: the feed editor
-    /// shows a warning.
+    /// Plain HTTP to this machine or the local network
+    /// (`domain::net::is_local_host`), a carrier-grade NAT address
+    /// (`100.64.0.0/10`, as Tailscale uses) included. Anyone on that network can read the request, key
+    /// included: the feed editor shows a warning.
     LocalHttp,
 }
 
@@ -237,28 +240,18 @@ enum Host<'a> {
 }
 
 impl Host<'_> {
-    /// This machine, or a private network: loopback, RFC 1918, or an IPv6
-    /// unique local address (`fc00::/7`). Names other than `localhost`
-    /// are never local here, as their address is not known until they
-    /// resolve.
+    /// This machine or the local network, as `domain::net` decides for
+    /// every crate: loopback, private, shared (`100.64.0.0/10`, where
+    /// Tailscale puts its nodes), link-local and unique local addresses,
+    /// `localhost`, single-label names and local zones such as `.local`
+    /// and `.lan`. Other names are never local here, as their address is
+    /// not known until they resolve.
     fn is_local(&self) -> bool {
         match self {
-            Self::Name(name) => name.eq_ignore_ascii_case("localhost"),
-            Self::Ip(IpAddr::V4(ip)) => local_v4(*ip),
-            Self::Ip(IpAddr::V6(ip)) => local_v6(ip),
+            Self::Name(name) => domain::net::is_local_host(name),
+            Self::Ip(ip) => domain::net::is_local_ip(*ip),
         }
     }
-}
-
-fn local_v4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.is_private()
-}
-
-fn local_v6(ip: &Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return local_v4(v4);
-    }
-    ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
 fn parse_host(authority: &str) -> Result<Host<'_>, TemplateError> {
@@ -281,11 +274,23 @@ fn parse_host(authority: &str) -> Result<Host<'_>, TemplateError> {
         }
         let host = if let Ok(ip) = name.parse::<Ipv4Addr>() {
             Host::Ip(IpAddr::V4(ip))
+        } else if !name.is_ascii() {
+            // An internationalised name: valid if it maps to punycode
+            // (UTS 46). Percent-escapes are refused as for ASCII names.
+            if name.contains('%') {
+                return Err(bad());
+            }
+            match url::Host::parse(name) {
+                Ok(url::Host::Domain(_)) => Host::Name(name),
+                _ => return Err(bad()),
+            }
         } else {
             let valid = name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-            if !valid {
+            // `127.1`, `0x7f.0.0.1`: URL parsers read these as IPv4
+            // addresses, so they are neither names nor plain addresses.
+            if !valid || domain::net::is_ambiguous_ipv4(name) {
                 return Err(bad());
             }
             Host::Name(name)
@@ -303,15 +308,22 @@ fn parse_host(authority: &str) -> Result<Host<'_>, TemplateError> {
     Ok(host)
 }
 
-/// The placeholders in the path, query and fragment.
+/// The placeholders in the path, query and fragment. `{{` and `}}` are
+/// literal braces, read left to right as the fetcher does.
 fn placeholders(tail: &str) -> Result<Vec<Placeholder>, TemplateError> {
     let mut used = Vec::new();
     let mut rest = tail;
-    while let Some(open) = rest.find(['{', '}']) {
-        if rest.as_bytes()[open] == b'}' {
+    while let Some(at) = rest.find(['{', '}']) {
+        let brace = rest.as_bytes()[at];
+        let after = &rest[at + 1..];
+        if after.as_bytes().first() == Some(&brace) {
+            // An escaped brace.
+            rest = &after[1..];
+            continue;
+        }
+        if brace == b'}' {
             return Err(TemplateError::UnbalancedBrace);
         }
-        let after = &rest[open + 1..];
         let close = after
             .find(['{', '}'])
             .ok_or(TemplateError::UnbalancedBrace)?;
@@ -392,10 +404,53 @@ mod tests {
         for raw in [
             "https://feeds.example/?q={query",
             "https://feeds.example/?q=query}",
-            "https://feeds.example/?q={{query}}",
             "https://feeds.example/?q={qu{ery}",
+            "https://feeds.example/?q={{query}",
+            "https://feeds.example/?q={query}}}}",
         ] {
             assert_eq!(err(raw), TemplateError::UnbalancedBrace, "{raw}");
+        }
+    }
+
+    #[test]
+    fn doubled_braces_are_literal_as_in_the_fetcher() {
+        let t = UrlTemplate::parse("https://feeds.example/{{x}}?q={{query}}").unwrap();
+        assert!(
+            Placeholder::ALL.iter().all(|p| !t.uses(*p)),
+            "no placeholder"
+        );
+        let t = UrlTemplate::parse("https://feeds.example/?a={{{query}}}").unwrap();
+        assert!(
+            t.uses(Placeholder::Query),
+            "a placeholder between literal braces"
+        );
+        // Not in the host, even escaped.
+        assert_eq!(
+            err("https://feeds{{x}}.example/rss"),
+            TemplateError::PlaceholderInHost
+        );
+    }
+
+    #[test]
+    fn internationalised_hosts_are_accepted_over_https() {
+        for raw in [
+            "https://bücher.example/rss?q={query}",
+            "https://インデックス.example/api",
+            "https://xn--bcher-kva.example/rss",
+        ] {
+            let t = UrlTemplate::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(t.transport(), Transport::Https, "{raw}");
+        }
+        // Never local, so never over plain http.
+        assert_eq!(
+            err("http://bücher.example/rss"),
+            TemplateError::PlainHttpToPublicHost
+        );
+        for raw in [
+            "https://bü%63her.example/rss",
+            "https://b\u{fffd}ü.example/rss",
+        ] {
+            assert!(UrlTemplate::parse(raw).is_err(), "{raw}");
         }
     }
 
@@ -414,6 +469,16 @@ mod tests {
             "http://[fd12:3456::1]/api",
             "http://[fc00::1]/api",
             "http://[::ffff:192.168.0.1]/api",
+            // Carrier-grade NAT space, where Tailscale puts its nodes.
+            "http://100.64.0.1:9696/api",
+            "http://100.101.102.103/api",
+            "http://100.127.255.255/api",
+            // Link-local, single-label names and local zones.
+            "http://169.254.0.1/api",
+            "http://[fe80::1]/api",
+            "http://nas:9117/api",
+            "http://indexer.local/api",
+            "http://indexer.lan./api",
         ] {
             let t = UrlTemplate::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
             assert_eq!(t.transport(), Transport::LocalHttp, "{raw}");
@@ -423,11 +488,13 @@ mod tests {
             "http://indexer.localhost.example/rss",
             "http://172.32.0.1/api",
             "http://192.0.2.1/api",
-            "http://169.254.0.1/api",
             "http://[2001:db8::1]/api",
-            "http://[fe80::1]/api",
             "http://[::ffff:192.0.2.1]/api",
             "http://0x7f.1/api",
+            "http://127.1/api",
+            "http://2130706433/api",
+            "http://100.63.255.255/api",
+            "http://100.128.0.1/api",
         ] {
             assert!(
                 matches!(

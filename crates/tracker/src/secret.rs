@@ -12,6 +12,10 @@
 //!
 //! Every call blocks on D-Bus and may show the unlock prompt: run it off
 //! the UI thread.
+//!
+//! The item store underneath ([`ItemKey`], [`Backend`], [`connect`]) is
+//! shared: the app keeps its feed API keys through it too (ADR 0018), so
+//! there is one Secret Service adapter and one mapping of its errors.
 
 use std::fmt;
 
@@ -69,14 +73,29 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// One item's identity in the secret store.
+/// One item's identity in the secret store: the label the keyring app
+/// shows, and the attributes that find it again.
 #[derive(Debug, Clone)]
-pub(crate) struct ItemKey {
+pub struct ItemKey {
     label: String,
     attributes: Vec<(&'static str, String)>,
 }
 
 impl ItemKey {
+    /// An item labelled `label`, found by `attributes`. The attributes
+    /// should start with `("application", <app id>)`, so items of other
+    /// apps never match.
+    #[must_use]
+    pub fn new(label: String, attributes: Vec<(&'static str, String)>) -> Self {
+        Self { label, attributes }
+    }
+
+    /// The label shown in the keyring app.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
     fn session(tracker_id: &str) -> Self {
         Self {
             label: format!("{} tracker session ({tracker_id})", domain::product::NAME),
@@ -87,7 +106,9 @@ impl ItemKey {
         }
     }
 
-    fn attrs(&self) -> Vec<(&str, &str)> {
+    /// The attributes, as the secret store takes them.
+    #[must_use]
+    pub fn attrs(&self) -> Vec<(&str, &str)> {
         self.attributes
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
@@ -95,11 +116,38 @@ impl ItemKey {
     }
 }
 
-/// The secret store behind [`SessionStore`]; faked in tests.
-pub(crate) trait Backend: Send {
+/// A secret store of items keyed by attributes: the Secret Service
+/// through [`connect`], or a fake in tests. Every call may block on D-Bus.
+pub trait Backend: Send {
+    /// Stores `secret` as the item `key`, replacing one with the same
+    /// attributes.
+    ///
+    /// # Errors
+    ///
+    /// [`Unavailable`] when the store cannot be used.
     fn save(&self, key: &ItemKey, secret: &str) -> Result<(), Unavailable>;
-    fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<String>>, Unavailable>;
+    /// The secret of the item `key`, as stored: the caller checks it
+    /// (it may not even be UTF-8 if another program wrote it).
+    ///
+    /// # Errors
+    ///
+    /// [`Unavailable`] when the store cannot be used.
+    fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<Vec<u8>>>, Unavailable>;
+    /// Deletes the item `key`; succeeds if there was none.
+    ///
+    /// # Errors
+    ///
+    /// [`Unavailable`] when the store cannot be used.
     fn delete(&self, key: &ItemKey) -> Result<(), Unavailable>;
+}
+
+/// Connects to the Secret Service (or the Secret portal in a sandbox).
+///
+/// # Errors
+///
+/// [`Unavailable`] when there is no store to connect to.
+pub fn connect() -> Result<Box<dyn Backend>, Unavailable> {
+    Oo7::connect()
 }
 
 /// The token of one tracker, in the secret store or, failing that, in
@@ -234,7 +282,10 @@ impl SessionStore {
             match b.load(&self.key) {
                 Ok(None) => return Ok(None),
                 Ok(Some(raw)) => {
-                    return AccessToken::parse(&raw)
+                    // A secret that is not UTF-8 is not ours; parse then
+                    // refuses the replacement characters.
+                    let text = Zeroizing::new(String::from_utf8_lossy(&raw).into_owned());
+                    return AccessToken::parse(&text)
                         .map(Some)
                         .map_err(|_| StoreError::Corrupt);
                 }
@@ -306,7 +357,7 @@ impl Backend for Oo7 {
         })
     }
 
-    fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<String>>, Unavailable> {
+    fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<Vec<u8>>>, Unavailable> {
         futures_lite::future::block_on(async {
             self.keyring.unlock().await.map_err(classify)?;
             let items = self
@@ -318,11 +369,7 @@ impl Backend for Oo7 {
                 return Ok(None);
             };
             let secret = item.secret().await.map_err(classify)?;
-            // A secret that is not UTF-8 is not ours; parse then refuses
-            // the replacement characters.
-            Ok(Some(Zeroizing::new(
-                String::from_utf8_lossy(secret.as_bytes()).into_owned(),
-            )))
+            Ok(Some(Zeroizing::new(secret.as_bytes().to_vec())))
         })
     }
 
@@ -357,70 +404,118 @@ fn classify(e: oo7::Error) -> Unavailable {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
+/// An in-memory [`Backend`] whose availability tests switch, for this
+/// crate's tests and the app's.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake {
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use super::*;
+    use zeroize::Zeroizing;
 
-    const TOK: &str = "FICTIONAL-session-token-0001";
+    use super::{Backend, ItemKey, Unavailable};
 
-    /// An in-memory secret store whose availability tests switch.
-    type Attributes = Vec<(String, String)>;
+    /// Attributes as owned pairs.
+    pub type Attributes = Vec<(String, String)>;
 
+    /// One stored item: attributes, label, secret.
+    type Item = (Attributes, String, Vec<u8>);
+
+    /// The fake store. Clones share their items.
     #[derive(Clone, Default)]
-    struct Fake {
-        items: Arc<Mutex<Vec<(Attributes, String)>>>,
-        down: Arc<Mutex<Option<Unavailable>>>,
+    pub struct Fake {
+        items: Arc<Mutex<Vec<Item>>>,
+        /// `Some` makes every call fail with that reason.
+        pub down: Arc<Mutex<Option<Unavailable>>>,
     }
 
     impl Fake {
         fn check(&self) -> Result<(), Unavailable> {
-            self.down.lock().unwrap().clone().map_or(Ok(()), Err)
+            self.down
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .map_or(Ok(()), Err)
         }
-        fn attrs(key: &ItemKey) -> Vec<(String, String)> {
+
+        fn items(&self) -> MutexGuard<'_, Vec<Item>> {
+            self.items.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn attrs(key: &ItemKey) -> Attributes {
             key.attrs()
                 .into_iter()
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect()
         }
-        fn stored(&self) -> Vec<String> {
-            self.items
-                .lock()
-                .unwrap()
+
+        /// Makes every call fail with `why`, or work again with `None`.
+        pub fn go_down(&self, why: Option<Unavailable>) {
+            *self.down.lock().unwrap_or_else(PoisonError::into_inner) = why;
+        }
+
+        /// The secret of every item, oldest first.
+        #[must_use]
+        pub fn stored(&self) -> Vec<String> {
+            self.items()
                 .iter()
-                .map(|i| i.1.clone())
+                .map(|i| String::from_utf8_lossy(&i.2).into_owned())
                 .collect()
+        }
+
+        /// The label of every item, oldest first.
+        #[must_use]
+        pub fn labels(&self) -> Vec<String> {
+            self.items().iter().map(|i| i.1.clone()).collect()
+        }
+
+        /// The attributes of every item, oldest first.
+        #[must_use]
+        pub fn attributes(&self) -> Vec<Attributes> {
+            self.items().iter().map(|i| i.0.clone()).collect()
+        }
+
+        /// Stores raw bytes, as another program might.
+        pub fn save_bytes(&self, key: &ItemKey, secret: &[u8]) {
+            let a = Self::attrs(key);
+            let mut items = self.items();
+            items.retain(|i| i.0 != a);
+            items.push((a, key.label.clone(), secret.to_vec()));
         }
     }
 
     impl Backend for Fake {
         fn save(&self, key: &ItemKey, secret: &str) -> Result<(), Unavailable> {
             self.check()?;
-            let a = Self::attrs(key);
-            let mut items = self.items.lock().unwrap();
-            items.retain(|i| i.0 != a);
-            items.push((a, secret.to_owned()));
+            self.save_bytes(key, secret.as_bytes());
             Ok(())
         }
-        fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<String>>, Unavailable> {
+
+        fn load(&self, key: &ItemKey) -> Result<Option<Zeroizing<Vec<u8>>>, Unavailable> {
             self.check()?;
             let a = Self::attrs(key);
             Ok(self
-                .items
-                .lock()
-                .unwrap()
+                .items()
                 .iter()
                 .find(|i| i.0 == a)
-                .map(|i| Zeroizing::new(i.1.clone())))
+                .map(|i| Zeroizing::new(i.2.clone())))
         }
+
         fn delete(&self, key: &ItemKey) -> Result<(), Unavailable> {
             self.check()?;
             let a = Self::attrs(key);
-            self.items.lock().unwrap().retain(|i| i.0 != a);
+            self.items().retain(|i| i.0 != a);
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::fake::Fake;
+
+    const TOK: &str = "FICTIONAL-session-token-0001";
 
     fn store(fake: &Fake) -> SessionStore {
         SessionStore::with_backend(ItemKey::session("faketracker"), Ok(Box::new(fake.clone())))

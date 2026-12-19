@@ -15,7 +15,7 @@ use std::str::FromStr;
 
 use crate::ParseError;
 use crate::ids::{DownloadId, WorkId};
-use crate::library::{MediaKind, Number};
+use crate::library::{ContentHash, MediaKind, Number};
 use crate::time::Timestamp;
 use crate::tracker::{RemoteId, TrackerKey};
 
@@ -25,7 +25,9 @@ pub const MAX_TORRENT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_MAGNET_LEN: usize = 8 * 1024;
 /// Most files one download may list.
 pub const MAX_FILES: usize = 10_000;
-/// Longest display name or release title kept, in characters.
+/// Longest display name or release title kept, in characters; longer
+/// ones are cut on a character boundary, not refused, since a feed may
+/// carry titles of up to 4 KiB.
 pub const MAX_NAME_LEN: usize = 512;
 /// Longest feed id kept, in bytes.
 pub const MAX_FEED_ID_LEN: usize = 64;
@@ -482,7 +484,10 @@ pub struct NewFile {
 }
 
 /// A stored download.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` output leaves out the magnet link, which may carry a
+/// private tracker's passkey, as [`DownloadSource`] does.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Download {
     /// Its id.
     pub id: DownloadId,
@@ -526,6 +531,35 @@ pub struct Download {
     pub delete_library_copy: bool,
 }
 
+impl fmt::Debug for Download {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Download")
+            .field("id", &self.id)
+            .field("info_hash", &self.info_hash)
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field(
+                "magnet",
+                &self.magnet.as_ref().map(|m| format!("<{} bytes>", m.len())),
+            )
+            .field("has_torrent", &self.has_torrent)
+            .field("feed", &self.feed)
+            .field("release_title", &self.release_title)
+            .field("target", &self.target)
+            .field("work", &self.work)
+            .field("state", &self.state)
+            .field("error", &self.error)
+            .field("selected_bytes", &self.selected_bytes)
+            .field("downloaded", &self.downloaded)
+            .field("uploaded", &self.uploaded)
+            .field("added_at", &self.added_at)
+            .field("completed_at", &self.completed_at)
+            .field("seed_until", &self.seed_until)
+            .field("delete_library_copy", &self.delete_library_copy)
+            .finish()
+    }
+}
+
 /// A stored file of a download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadFile {
@@ -541,19 +575,40 @@ pub struct DownloadFile {
     pub volumes: Option<VolumeRange>,
     /// What became of it.
     pub status: FileStatus,
-    /// Where it was placed, relative to the managed folder of the
-    /// download's kind; only when [`FileStatus::Placed`]. This is the
-    /// only record of what Teno put in a folder that may also hold the
-    /// user's own files: removal deletes nothing else.
-    pub placed_path: Option<PathBuf>,
+    /// The path placement is about to create, relative to the managed
+    /// folder of the download's kind; only while [`FileStatus::Pending`].
+    /// It is recorded before the link or copy is made, so a crash between
+    /// the two leaves a record to reconcile on the next start (ADR 0020).
+    pub intent: Option<PathBuf>,
+    /// Where it was placed and what it was then; only when
+    /// [`FileStatus::Placed`]. This is the only record of what Teno put in
+    /// a folder that may also hold the user's own files: removal deletes
+    /// nothing else.
+    pub placed: Option<PlacedFile>,
+}
+
+/// A file placement put in a managed folder, as it was when placed.
+///
+/// Removal with "also delete files" deletes the file at `path` only if
+/// its size (the [`DownloadFile::size`]), modification time and content
+/// hash all still match: a file the user edited or replaced is left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedFile {
+    /// Relative to the managed folder of the download's kind.
+    pub path: PathBuf,
+    /// Its modification time right after placement.
+    pub modified: Timestamp,
+    /// Digest of its content, with the scanner's algorithm.
+    pub hash: ContentHash,
 }
 
 /// What placement did with a selected file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Placement {
-    /// It is in the managed folder of the download's kind at this path,
-    /// relative to it, put there without replacing anything.
-    Placed(PathBuf),
+    /// It is in the managed folder of the download's kind, at the path
+    /// recorded as the file's intent, put there without replacing
+    /// anything.
+    Placed(PlacedFile),
     /// It cannot be read, so it stays in the engine folder.
     Unreadable,
 }
@@ -687,5 +742,34 @@ mod tests {
         let magnet = DownloadSource::Magnet("magnet:?xt=urn:btih:secret".into());
         let shown = format!("{magnet:?}");
         assert!(!shown.contains("secret"), "{shown}");
+    }
+
+    #[test]
+    fn a_download_does_not_print_its_magnet() {
+        let download = Download {
+            id: DownloadId::from_raw(1),
+            info_hash: InfoHash::V1([1; 20]),
+            kind: MediaKind::Manga,
+            name: "Example Series".into(),
+            magnet: Some("magnet:?xt=urn:btih:00&tr=https://t.example/passkey-0000".into()),
+            has_torrent: false,
+            feed: None,
+            release_title: "Example Series v01".into(),
+            target: None,
+            work: None,
+            state: DownloadState::Metadata,
+            error: None,
+            selected_bytes: 0,
+            downloaded: 0,
+            uploaded: 0,
+            added_at: Timestamp::from_millis(0),
+            completed_at: None,
+            seed_until: None,
+            delete_library_copy: false,
+        };
+        let shown = format!("{download:?}");
+        assert!(!shown.contains("passkey"), "{shown}");
+        assert!(!shown.contains("btih"), "{shown}");
+        assert!(shown.contains("Example Series v01"), "{shown}");
     }
 }

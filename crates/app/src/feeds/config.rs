@@ -5,7 +5,16 @@
 //!
 //! Its own file, apart from `settings.toml`, so settings can be shared
 //! without the feeds. Readable by the user only (0600; its folder 0700
-//! when this module creates it), written to a temporary file and renamed.
+//! when this module creates it), written to a new temporary file with a
+//! random name (never following a link there), synced, and renamed over
+//! the old one, then the folder is synced.
+//!
+//! Saving never overwrites what it did not read: if the file changed
+//! since it was loaded (size, modification time or content hash), the
+//! save is refused with [`SaveError::ChangedOnDisk`] and the caller loads
+//! it again and redoes the edit. Fields this build does not know, in the
+//! file or in a feed, are kept as they are, so an older or newer build
+//! writing the file loses nothing of the other's.
 //!
 //! A file that does not parse, was written by a newer version, or holds
 //! a feed that fails the checks is never overwritten: the feeds that pass
@@ -14,13 +23,16 @@
 //! module, or anywhere in the app, adds a feed the user did not add
 //! (ADR 0004).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use domain::product;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::template::{Placeholder, TemplateError, Transport, UrlTemplate};
 
@@ -339,12 +351,14 @@ impl FileState {
     }
 }
 
-/// The file's shape.
+/// The file's shape. `extra` keeps what this build does not know.
 #[derive(Debug, Serialize, Deserialize)]
 struct FileRepr {
     version: u32,
     #[serde(default, rename = "feed")]
     feeds: Vec<FeedRepr>,
+    #[serde(flatten)]
+    extra: toml::Table,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -359,6 +373,8 @@ struct FeedRepr {
     enabled: bool,
     #[serde(default = "manga")]
     media: Vec<FeedMedia>,
+    #[serde(flatten)]
+    extra: toml::Table,
 }
 
 fn yes() -> bool {
@@ -369,8 +385,8 @@ fn manga() -> Vec<FeedMedia> {
     vec![FeedMedia::Manga]
 }
 
-impl From<&Feed> for FeedRepr {
-    fn from(f: &Feed) -> Self {
+impl FeedRepr {
+    fn new(f: &Feed, extra: toml::Table) -> Self {
         Self {
             id: f.id.0.clone(),
             name: f.name.clone(),
@@ -379,8 +395,58 @@ impl From<&Feed> for FeedRepr {
             categories: f.categories.clone(),
             enabled: f.enabled,
             media: f.media.clone(),
+            extra,
         }
     }
+}
+
+/// Why [`FeedsStore::save`] did not write the file.
+#[derive(Debug)]
+pub enum SaveError {
+    /// The file on disk must not be overwritten ([`FileState::writable`]).
+    ReadOnly,
+    /// The file changed on disk since it was loaded (another window, the
+    /// user, another build). Nothing was written: load the file again and
+    /// redo the edit, so neither change is lost.
+    ChangedOnDisk,
+    /// Writing failed; the old file is untouched.
+    Io(io::Error),
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadOnly => f.write_str("the feeds file has problems and is left untouched"),
+            Self::ChangedOnDisk => {
+                f.write_str("the feeds file changed since it was read; it was left as it is")
+            }
+            Self::Io(e) => write!(f, "the feeds file could not be written: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for SaveError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// What the file on disk was when it was last read or written: a save
+/// goes ahead only if it still is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    hash: [u8; 32],
 }
 
 /// The feeds and the file they came from.
@@ -389,6 +455,12 @@ pub struct FeedsStore {
     path: PathBuf,
     feeds: Vec<Feed>,
     state: FileState,
+    /// The file as loaded or last saved; `None` when there was none.
+    stamp: Option<Stamp>,
+    /// Fields of the file this build does not know.
+    extra: toml::Table,
+    /// Fields of each feed this build does not know, by id.
+    feed_extra: HashMap<FeedId, toml::Table>,
 }
 
 impl FeedsStore {
@@ -406,6 +478,9 @@ impl FeedsStore {
             path: PathBuf::new(),
             feeds: Vec::new(),
             state: FileState::Unreadable("no config directory".into()),
+            stamp: None,
+            extra: toml::Table::new(),
+            feed_extra: HashMap::new(),
         }
     }
 
@@ -413,21 +488,36 @@ impl FeedsStore {
     /// the user left it readable by others.
     #[must_use]
     pub fn load(path: PathBuf) -> Self {
-        let (feeds, state) = match fs::read_to_string(&path) {
-            Ok(text) => {
-                tighten(&path);
-                parse(&text)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), FileState::Missing),
-            Err(e) => (Vec::new(), FileState::Unreadable(e.to_string())),
+        let mut store = Self {
+            path,
+            ..Self::memory()
         };
-        if !state.writable() {
+        store.state = match read_stamped(&store.path) {
+            Ok(None) => FileState::Missing,
+            Ok(Some((bytes, stamp))) => {
+                tighten(&store.path);
+                store.stamp = Some(stamp);
+                match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        let parsed = parse(&text);
+                        store.feeds = parsed.feeds;
+                        store.extra = parsed.extra;
+                        store.feed_extra = parsed.feed_extra;
+                        parsed.state
+                    }
+                    Err(_) => FileState::Unreadable("the file is not UTF-8 text".into()),
+                }
+            }
+            Err(e) => FileState::Unreadable(e.to_string()),
+        };
+        if !store.state.writable() {
             tracing::warn!(
-                "{} has problems; using what loads and leaving it untouched: {state:?}",
-                path.display()
+                "{} has problems; using what loads and leaving it untouched: {:?}",
+                store.path.display(),
+                store.state
             );
         }
-        Self { path, feeds, state }
+        store
     }
 
     /// What was found on disk.
@@ -514,36 +604,62 @@ impl FeedsStore {
             .iter()
             .position(|f| &f.id == id)
             .ok_or(FeedError::NotFound)?;
+        self.feed_extra.remove(id);
         Ok(self.feeds.remove(at))
     }
 
-    /// Writes the file: mode 0600, to a temporary file in the same folder,
-    /// synced, then renamed over the old one.
+    /// Writes the file: mode 0600, to a new temporary file in the same
+    /// folder, synced, then renamed over the old one, and the folder
+    /// synced. Just before the rename the file on disk is read again: if
+    /// it is no longer the one loaded (or last saved), nothing is written.
     ///
     /// # Errors
     ///
-    /// [`io::ErrorKind::PermissionDenied`] if the file on disk must not be
-    /// overwritten ([`FileState::writable`]); otherwise the write's own
-    /// error.
-    pub fn save(&mut self) -> io::Result<()> {
+    /// [`SaveError::ReadOnly`] if the file on disk must not be overwritten
+    /// ([`FileState::writable`]), [`SaveError::ChangedOnDisk`] if it
+    /// changed since it was read, otherwise the write's own error.
+    pub fn save(&mut self) -> Result<(), SaveError> {
         if !self.state.writable() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the feeds file has problems and is left untouched",
-            ));
+            return Err(SaveError::ReadOnly);
         }
         let repr = FileRepr {
             version: VERSION,
-            feeds: self.feeds.iter().map(FeedRepr::from).collect(),
+            feeds: self
+                .feeds
+                .iter()
+                .map(|f| FeedRepr::new(f, self.feed_extra.get(&f.id).cloned().unwrap_or_default()))
+                .collect(),
+            extra: self.extra.clone(),
         };
         let text = toml::to_string_pretty(&repr).map_err(io::Error::other)?;
-        write_private(&self.path, &text)?;
+        let tmp = temp_path(&self.path)?;
+        let stamp = replace_file(&self.path, &tmp, text.as_bytes(), self.stamp.as_ref())?;
+        self.stamp = Some(stamp);
         self.state = FileState::Ok;
         Ok(())
     }
 }
 
-fn parse(text: &str) -> (Vec<Feed>, FileState) {
+/// What [`parse`] found.
+struct Parsed {
+    feeds: Vec<Feed>,
+    state: FileState,
+    extra: toml::Table,
+    feed_extra: HashMap<FeedId, toml::Table>,
+}
+
+impl Parsed {
+    fn failed(state: FileState) -> Self {
+        Self {
+            feeds: Vec::new(),
+            state,
+            extra: toml::Table::new(),
+            feed_extra: HashMap::new(),
+        }
+    }
+}
+
+fn parse(text: &str) -> Parsed {
     // The version first, so a newer file whose feeds this build cannot
     // read is reported as newer, not as broken.
     #[derive(Deserialize)]
@@ -552,24 +668,23 @@ fn parse(text: &str) -> (Vec<Feed>, FileState) {
     }
     match toml::from_str::<Version>(text) {
         Ok(Version { version: Some(v) }) if v > VERSION => {
-            return (Vec::new(), FileState::TooNew(v));
+            return Parsed::failed(FileState::TooNew(v));
         }
         Ok(Version { version: None }) => {
-            return (
-                Vec::new(),
-                FileState::Unreadable("the file has no version".into()),
-            );
+            return Parsed::failed(FileState::Unreadable("the file has no version".into()));
         }
         Ok(_) => {}
-        Err(e) => return (Vec::new(), FileState::Unreadable(e.message().to_owned())),
+        Err(e) => return Parsed::failed(FileState::Unreadable(e.message().to_owned())),
     }
     let repr: FileRepr = match toml::from_str(text) {
         Ok(r) => r,
-        Err(e) => return (Vec::new(), FileState::Unreadable(e.message().to_owned())),
+        Err(e) => return Parsed::failed(FileState::Unreadable(e.message().to_owned())),
     };
     let mut feeds: Vec<Feed> = Vec::new();
+    let mut feed_extra = HashMap::new();
     let mut problems = Vec::new();
     for (at, raw) in repr.feeds.into_iter().enumerate() {
+        let extra = raw.extra;
         let checked = FeedId::parse(&raw.id).and_then(|id| {
             if feeds.iter().any(|f| f.id == id) {
                 return Err(FeedError::DuplicateId);
@@ -590,7 +705,12 @@ fn parse(text: &str) -> (Vec<Feed>, FileState) {
             )
         });
         match checked {
-            Ok(feed) => feeds.push(feed),
+            Ok(feed) => {
+                if !extra.is_empty() {
+                    feed_extra.insert(feed.id.clone(), extra);
+                }
+                feeds.push(feed);
+            }
             Err(e) => problems.push((at, e.to_string())),
         }
     }
@@ -599,7 +719,12 @@ fn parse(text: &str) -> (Vec<Feed>, FileState) {
     } else {
         FileState::Invalid(problems)
     };
-    (feeds, state)
+    Parsed {
+        feeds,
+        state,
+        extra: repr.extra,
+        feed_extra,
+    }
 }
 
 /// Sets an existing file to [`FILE_MODE`]; a failure is only logged, as
@@ -612,10 +737,51 @@ fn tighten(path: &Path) {
     }
 }
 
-/// Writes `text` to `path` through a private temporary file and a rename,
-/// creating the folder with [`DIR_MODE`] if it is missing.
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+/// The file's bytes and [`Stamp`], `None` if there is no file. The
+/// stamp's time and size come from the same open file as the bytes.
+fn read_stamped(path: &Path) -> io::Result<Option<(Vec<u8>, Stamp)>> {
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let stamp = Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        hash: Sha256::digest(&bytes).into(),
+    };
+    Ok(Some((bytes, stamp)))
+}
+
+/// A temporary name next to `path`, random so that nothing can be put
+/// there in advance: `.feeds.toml.<16 hex digits>.tmp`.
+fn temp_path(path: &Path) -> io::Result<PathBuf> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    let suffix = u64::from_be_bytes(bytes);
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+    let mut tmp = std::ffi::OsString::from(".");
+    tmp.push(name);
+    tmp.push(format!(".{suffix:016x}.tmp"));
+    Ok(path.with_file_name(tmp))
+}
+
+/// Writes `bytes` to `path` through `tmp`, a new private file, and a
+/// rename, creating the folder with [`DIR_MODE`] if it is missing. The
+/// rename happens only if the file at `path` still has the stamp
+/// `expected` (or is still missing, for `None`). Returns the new stamp.
+fn replace_file(
+    path: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    expected: Option<&Stamp>,
+) -> Result<Stamp, SaveError> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -626,19 +792,37 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
             .mode(DIR_MODE)
             .create(dir)?;
     }
-    let tmp = path.with_extension("toml.tmp");
+    // O_EXCL: fails on anything already there, a link included, so the
+    // write can never land in a file someone else chose.
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
         .mode(FILE_MODE)
-        .open(&tmp)?;
-    // A temporary file left by an earlier run keeps its old mode.
-    file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)
+        .open(tmp)?;
+    let written = (|| -> Result<Stamp, SaveError> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        let current = read_stamped(path)?.map(|(_, stamp)| stamp);
+        if current.as_ref() != expected {
+            return Err(SaveError::ChangedOnDisk);
+        }
+        fs::rename(tmp, path)?;
+        // The rename itself must survive a crash too.
+        fs::File::open(dir)?.sync_all()?;
+        let meta = fs::metadata(path)?;
+        Ok(Stamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            hash: Sha256::digest(bytes).into(),
+        })
+    })();
+    if written.is_err() {
+        // Ours, created above: remove it so failures leave nothing behind.
+        let _ = fs::remove_file(tmp);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -694,7 +878,11 @@ mod tests {
         store.save().unwrap();
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&folder), 0o700);
-        assert!(!path.with_extension("toml.tmp").exists());
+        let names: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["feeds.toml"], "no temporary file left");
 
         let back = FeedsStore::load(path.clone());
         assert_eq!(back.state(), &FileState::Ok);
@@ -821,9 +1009,6 @@ url = \"https://feeds.example/rss?cat={category}\"
         let path = dir.path().join("feeds.toml");
         fs::write(&path, "version = 1\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let stale = path.with_extension("toml.tmp");
-        fs::write(&stale, "old").unwrap();
-        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
         let mut store = FeedsStore::load(path.clone());
         assert_eq!(store.state(), &FileState::Ok);
         assert_eq!(mode(&path), 0o600);
@@ -832,7 +1017,173 @@ url = \"https://feeds.example/rss?cat={category}\"
             .unwrap();
         store.save().unwrap();
         assert_eq!(mode(&path), 0o600);
-        assert!(!stale.exists(), "the stale temporary file was reused");
+    }
+
+    #[test]
+    fn a_link_at_the_temporary_path_is_never_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feeds.toml");
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, "the user's file").unwrap();
+        let tmp = dir.path().join(".feeds.toml.0000000000000000.tmp");
+        symlink(&target, &tmp).unwrap();
+        let err = replace_file(&path, &tmp, b"version = 1\n", None).unwrap_err();
+        assert!(
+            matches!(&err, SaveError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists),
+            "{err:?}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "the user's file");
+        assert!(!path.exists());
+        // A dangling link, which O_CREAT alone would follow, too.
+        fs::remove_file(&target).unwrap();
+        assert!(replace_file(&path, &tmp, b"version = 1\n", None).is_err());
+        assert!(!target.exists(), "nothing was created through the link");
+        assert!(
+            tmp.symlink_metadata().unwrap().file_type().is_symlink(),
+            "and the link is not ours to remove"
+        );
+
+        // Each save picks a new name.
+        assert_ne!(temp_path(&path).unwrap(), temp_path(&path).unwrap());
+        let name = temp_path(&path).unwrap();
+        let name = name.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(".feeds.toml.") && name.len() == ".feeds.toml.".len() + 16 + 4,
+            "{name}"
+        );
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_loaded_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feeds.toml");
+        let mut store = FeedsStore::load(path.clone());
+        store.add(torznab()).unwrap();
+        store.save().unwrap();
+        // Saving again after our own save is fine.
+        store
+            .add(draft("Second", "https://feeds.example/rss"))
+            .unwrap();
+        store.save().unwrap();
+
+        // Another window, or the user, writes the file meanwhile.
+        let mut other = FeedsStore::load(path.clone());
+        other
+            .add(draft("Third", "https://feeds.example/atom"))
+            .unwrap();
+        other.save().unwrap();
+        let theirs = fs::read_to_string(&path).unwrap();
+        store
+            .add(draft("Mine", "https://feeds.example/mine"))
+            .unwrap();
+        assert!(matches!(store.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), theirs, "theirs is kept");
+
+        // Same size and time, other content: the hash tells them apart.
+        let mut store = FeedsStore::load(path.clone());
+        let before = fs::metadata(&path).unwrap();
+        let swapped = theirs.replacen("Third", "Thir2", 1);
+        assert_eq!(swapped.len(), theirs.len());
+        fs::write(&path, &swapped).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        store
+            .add(draft("Mine", "https://feeds.example/mine"))
+            .unwrap();
+        assert!(matches!(store.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), swapped);
+
+        // Deleted, or created, behind its back.
+        let mut store = FeedsStore::load(path.clone());
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(store.save(), Err(SaveError::ChangedOnDisk)));
+        assert!(!path.exists());
+        let mut fresh = FeedsStore::load(path.clone());
+        fs::write(&path, "version = 1\n").unwrap();
+        fresh
+            .add(draft("Mine", "https://feeds.example/mine"))
+            .unwrap();
+        assert!(matches!(fresh.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "version = 1\n");
+
+        // A newer build rewrote it: refused as changed, and loading it
+        // again tells why it cannot be written.
+        let mut store = FeedsStore::load(path.clone());
+        fs::write(&path, "version = 9\n").unwrap();
+        assert!(matches!(store.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(
+            FeedsStore::load(path.clone()).state(),
+            &FileState::TooNew(9)
+        );
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["feeds.toml"], "no temporary file left");
+    }
+
+    #[test]
+    fn fields_this_build_does_not_know_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feeds.toml");
+        let text = "\
+version = 1
+sync = \"later\"
+
+[[feed]]
+id = \"f-good\"
+name = \"Good\"
+kind = \"rss\"
+url = \"https://feeds.example/rss?q={query}\"
+priority = 3
+
+[feed.headers]
+accept = \"application/rss+xml\"
+
+[[feed]]
+id = \"f-gone\"
+name = \"Gone\"
+kind = \"rss\"
+url = \"https://feeds.example/gone\"
+note = \"dropped with its feed\"
+
+[future]
+flag = true
+";
+        fs::write(&path, text).unwrap();
+        let mut store = FeedsStore::load(path.clone());
+        assert_eq!(store.state(), &FileState::Ok);
+        let gone = FeedId::parse("f-gone").unwrap();
+        store.remove(&gone).unwrap();
+        let good = FeedId::parse("f-good").unwrap();
+        let mut edit = store.feed(&good).unwrap().draft();
+        edit.name = "Renamed".into();
+        store.update(&good, edit).unwrap();
+        store.save().unwrap();
+
+        let saved: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["sync"].as_str(), Some("later"));
+        assert_eq!(saved["future"]["flag"].as_bool(), Some(true));
+        let feeds = saved["feed"].as_array().unwrap();
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0]["name"].as_str(), Some("Renamed"));
+        assert_eq!(
+            feeds[0]["priority"].as_integer(),
+            Some(3),
+            "kept through an edit"
+        );
+        assert_eq!(
+            feeds[0]["headers"]["accept"].as_str(),
+            Some("application/rss+xml")
+        );
+        assert!(!fs::read_to_string(&path).unwrap().contains("dropped"));
+        // And it still loads.
+        assert_eq!(FeedsStore::load(path).feeds().len(), 1);
     }
 
     #[test]

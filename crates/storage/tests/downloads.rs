@@ -5,15 +5,15 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::{Fixture, at, chapter, library, work};
 use domain::download::{
     DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash, NewDownload, NewFile,
-    Placement, VolumeRange,
+    PlacedFile, Placement, VolumeRange,
 };
 use domain::ids::{DownloadId, WorkId};
-use domain::library::{MediaKind, Number};
+use domain::library::{ContentHash, MediaKind, Number};
 use domain::tracker::{RemoteId, TrackerKey};
 use storage::{Error, Store};
 
@@ -72,6 +72,22 @@ fn two_files() -> Vec<NewFile> {
     ]
 }
 
+fn placed(path: &str) -> Placement {
+    Placement::Placed(PlacedFile {
+        path: path.into(),
+        modified: at(50),
+        hash: ContentHash::from_bytes([7; 32]),
+    })
+}
+
+/// Places a file as the service does: intent first, then the record.
+fn place(store: &Store, id: DownloadId, index: u32, path: &str) {
+    store
+        .download_intend_placement(id, index, Path::new(path))
+        .unwrap();
+    store.download_mark_file(id, index, placed(path)).unwrap();
+}
+
 fn add(store: &Store, new: &NewDownload, files: Vec<NewFile>) -> DownloadId {
     let added = store.download_add(new, files).unwrap();
     assert!(added.created);
@@ -107,7 +123,11 @@ fn a_torrent_is_queued_with_its_files_and_selected_bytes() {
     );
     assert_eq!(files[1].volumes, Some(volume(2)));
     assert_eq!(files[0].rel_path, PathBuf::from("Example Series/v01.cbz"));
-    assert!(files.iter().all(|f| f.placed_path.is_none()));
+    assert!(
+        files
+            .iter()
+            .all(|f| f.placed.is_none() && f.intent.is_none())
+    );
 }
 
 #[test]
@@ -164,8 +184,12 @@ fn bad_input_is_refused_before_it_is_stored() {
     let mut d = torrent(4);
     d.name = "Example\u{202e}Series".into();
     cases.push((d, Vec::new()));
+    // Zero-width characters hide text too.
     let mut d = torrent(4);
-    d.release_title = "x".repeat(513);
+    d.name = "Example\u{200b}Series".into();
+    cases.push((d, Vec::new()));
+    let mut d = torrent(4);
+    d.release_title = "Example\u{feff} Series".into();
     cases.push((d, Vec::new()));
     let mut d = torrent(4);
     d.feed = Some("f".repeat(65));
@@ -184,7 +208,21 @@ fn bad_input_is_refused_before_it_is_stored() {
     ));
     cases.push((
         torrent(4),
-        (0..10_001).map(|i| file(i, "a.cbz", 1, false)).collect(),
+        (0..10_001)
+            .map(|i| file(i, &format!("{i}.cbz"), 1, false))
+            .collect(),
+    ));
+    // The same file twice, spelled the same or not.
+    cases.push((
+        torrent(4),
+        vec![file(0, "a/v01.cbz", 1, true), file(1, "a/v01.cbz", 1, true)],
+    ));
+    cases.push((
+        torrent(4),
+        vec![
+            file(0, "a/v01.cbz", 1, true),
+            file(1, "a/./v01.cbz", 1, false),
+        ],
     ));
     for (d, files) in cases {
         let err = fx.store.download_add(&d, files).unwrap_err();
@@ -278,23 +316,20 @@ fn placement_is_recorded_per_selected_file_and_freezes_the_list() {
     let fx = Fixture::new();
     let s = &fx.store;
     let id = add(s, &torrent(7), two_files());
-    s.download_mark_file(
-        id,
-        0,
-        Placement::Placed("Example Series/Example Series v01.cbz".into()),
-    )
-    .unwrap();
+    place(s, id, 0, "Example Series/Example Series v01.cbz");
     s.download_mark_file(id, 1, Placement::Unreadable).unwrap();
     let files = s.download_files(id).unwrap();
     assert_eq!(files[0].status, FileStatus::Placed);
+    let record = files[0].placed.as_ref().unwrap();
     assert_eq!(
-        files[0].placed_path.as_deref(),
-        Some(std::path::Path::new(
-            "Example Series/Example Series v01.cbz"
-        ))
+        record.path,
+        Path::new("Example Series/Example Series v01.cbz")
     );
+    assert_eq!(record.modified, at(50));
+    assert_eq!(record.hash, ContentHash::from_bytes([7; 32]));
+    assert_eq!(files[0].intent, None, "the intent became the record");
     assert_eq!(files[1].status, FileStatus::Unreadable);
-    assert_eq!(files[1].placed_path, None);
+    assert_eq!(files[1].placed, None);
 
     // A skipped file, a missing one, a path out of the folder.
     assert!(matches!(
@@ -306,7 +341,7 @@ fn placement_is_recorded_per_selected_file_and_freezes_the_list() {
         Err(Error::NotFound { .. })
     ));
     assert!(matches!(
-        s.download_mark_file(id, 1, Placement::Placed("../x.cbz".into())),
+        s.download_mark_file(id, 1, placed("../x.cbz")),
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
@@ -314,6 +349,214 @@ fn placement_is_recorded_per_selected_file_and_freezes_the_list() {
         Err(Error::Invalid(_))
     ));
     assert_eq!(s.download_files(id).unwrap(), files, "nothing changed");
+}
+
+#[test]
+fn a_placed_file_keeps_its_record() {
+    let fx = Fixture::new();
+    let s = &fx.store;
+    let id = add(s, &torrent(20), two_files());
+    place(s, id, 0, "Example Series/Example Series v01.cbz");
+    let before = s.download_files(id).unwrap();
+
+    // Recording the same placement again is harmless.
+    s.download_mark_file(id, 0, placed("Example Series/Example Series v01.cbz"))
+        .unwrap();
+    // Anything else would lose the only record of a file on disk.
+    let mut other_hash = PlacedFile {
+        path: "Example Series/Example Series v01.cbz".into(),
+        modified: at(50),
+        hash: ContentHash::from_bytes([8; 32]),
+    };
+    for change in [
+        Placement::Unreadable,
+        placed("Example Series/elsewhere.cbz"),
+        Placement::Placed(other_hash.clone()),
+    ] {
+        assert!(matches!(
+            s.download_mark_file(id, 0, change),
+            Err(Error::Invalid(_))
+        ));
+    }
+    other_hash.hash = ContentHash::from_bytes([7; 32]);
+    other_hash.modified = at(51);
+    assert!(
+        s.download_mark_file(id, 0, Placement::Placed(other_hash))
+            .is_err()
+    );
+    assert!(matches!(
+        s.download_intend_placement(id, 0, Path::new("Example Series/again.cbz")),
+        Err(Error::Invalid(_))
+    ));
+    // So the file list cannot be replaced either, even after an
+    // attempt to mark the placed file unreadable.
+    assert!(matches!(
+        s.download_set_files(id, Vec::new()),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(s.download_files(id).unwrap(), before, "nothing changed");
+}
+
+#[test]
+fn placement_records_its_intent_before_the_file_exists() {
+    let fx = Fixture::new();
+    let s = &fx.store;
+    let id = add(s, &torrent(21), two_files());
+    let other = add(s, &torrent(22), two_files());
+    let path = "Example Series/Example Series v01.cbz";
+
+    // Confirming a path that was never announced is refused.
+    assert!(matches!(
+        s.download_mark_file(id, 0, placed(path)),
+        Err(Error::Invalid(_))
+    ));
+    s.download_intend_placement(id, 0, Path::new(path)).unwrap();
+    // The intended path is taken: no other file may intend or place it.
+    assert!(matches!(
+        s.download_intend_placement(other, 0, Path::new(path)),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        s.download_intend_placement(id, 1, Path::new(path)),
+        Err(Error::Invalid(_))
+    ));
+    // Nor may the file confirm a different path than it announced.
+    assert!(matches!(
+        s.download_mark_file(id, 0, placed("Example Series/other.cbz")),
+        Err(Error::Invalid(_))
+    ));
+
+    // A crash before the confirmation: the intent survives a restart.
+    let db = fx.db_path();
+    drop(fx.store);
+    let s = Store::open(&db).unwrap();
+    let files = s.download_files(id).unwrap();
+    assert_eq!(files[0].status, FileStatus::Pending);
+    assert_eq!(files[0].intent.as_deref(), Some(Path::new(path)));
+
+    // Reconciling: nothing of ours there, so the intent goes...
+    assert!(s.download_drop_intent(id, 0).unwrap());
+    assert!(!s.download_drop_intent(id, 0).unwrap(), "already gone");
+    // ...and the path is free for the other download.
+    s.download_intend_placement(other, 0, Path::new(path))
+        .unwrap();
+    // After a clash the intent is replaced by the next name.
+    s.download_intend_placement(other, 0, Path::new("Example Series/v01 (2).cbz"))
+        .unwrap();
+    s.download_intend_placement(id, 0, Path::new(path)).unwrap();
+    s.download_mark_file(id, 0, placed(path)).unwrap();
+    // An unreadable file drops its intent.
+    s.download_intend_placement(id, 1, Path::new("Example Series/v02.cbz"))
+        .unwrap();
+    s.download_mark_file(id, 1, Placement::Unreadable).unwrap();
+    assert_eq!(s.download_files(id).unwrap()[1].intent, None);
+    assert!(matches!(
+        s.download_intend_placement(id, 1, Path::new("Example Series/v02.cbz")),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn long_titles_are_cut_on_a_character_boundary() {
+    let fx = Fixture::new();
+    let mut d = torrent(23);
+    // Two bytes a character, so a cut by bytes would split one.
+    d.release_title = "é".repeat(600);
+    d.name = "名".repeat(513);
+    let id = add(&fx.store, &d, Vec::new());
+    let stored = fx.store.download(id).unwrap().unwrap();
+    assert_eq!(stored.release_title, "é".repeat(512));
+    assert_eq!(stored.name, "名".repeat(512));
+}
+
+#[test]
+fn a_removed_download_can_be_added_again_before_it_is_purged() {
+    let fx = Fixture::new();
+    let s = &fx.store;
+    let old = add(s, &torrent(24), two_files());
+    place(s, old, 0, "Example Series/Example Series v01.cbz");
+    s.download_remove(old, true).unwrap();
+
+    // The user changes their mind before the cleanup finished.
+    let again = s.download_add(&magnet(24), Vec::new()).unwrap();
+    assert!(again.created, "a fresh download starts");
+    assert_ne!(again.id, old);
+    let fresh = s.download(again.id).unwrap().unwrap();
+    assert_eq!(fresh.state, DownloadState::Metadata);
+    assert!(!fresh.delete_library_copy);
+    // Adding it a third time finds the live one.
+    let third = s.download_add(&torrent(24), Vec::new()).unwrap();
+    assert_eq!((third.id, third.created), (again.id, false));
+
+    // The removed one keeps what its cleanup needs: the choice and the
+    // record of each placed file.
+    let removed = s.download(old).unwrap().unwrap();
+    assert_eq!(removed.state, DownloadState::Removed);
+    assert!(removed.delete_library_copy);
+    assert!(s.download_files(old).unwrap()[0].placed.is_some());
+    // Its placed path is still Teno's until then.
+    s.download_set_files(again.id, two_files()).unwrap();
+    assert!(matches!(
+        s.download_intend_placement(
+            again.id,
+            0,
+            Path::new("Example Series/Example Series v01.cbz")
+        ),
+        Err(Error::Invalid(_))
+    ));
+
+    assert!(s.download_purge(old).unwrap());
+    assert_eq!(
+        s.download(again.id).unwrap().unwrap().state,
+        DownloadState::Metadata
+    );
+    assert_eq!(s.download_files(again.id).unwrap().len(), 3);
+    place(s, again.id, 0, "Example Series/Example Series v01.cbz");
+}
+
+#[test]
+fn the_folders_teno_created_are_recorded() {
+    let fx = Fixture::new();
+    let s = &fx.store;
+    assert_eq!(
+        s.download_folders_created(MediaKind::Manga).unwrap(),
+        Vec::<PathBuf>::new()
+    );
+    s.download_folder_created(MediaKind::Manga, Path::new("Example Series"), at(1))
+        .unwrap();
+    s.download_folder_created(MediaKind::Manga, Path::new("./Example Series"), at(2))
+        .unwrap();
+    s.download_folder_created(MediaKind::Manga, Path::new("Another Example"), at(3))
+        .unwrap();
+    assert_eq!(
+        s.download_folders_created(MediaKind::Manga).unwrap(),
+        [
+            PathBuf::from("Another Example"),
+            PathBuf::from("Example Series")
+        ]
+    );
+    assert_eq!(
+        s.download_folders_created(MediaKind::Anime).unwrap(),
+        Vec::<PathBuf>::new()
+    );
+    for bad in ["../outside", "/abs", ""] {
+        assert!(matches!(
+            s.download_folder_created(MediaKind::Manga, Path::new(bad), at(4)),
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(
+        s.download_folder_forget(MediaKind::Manga, Path::new("Example Series"))
+            .unwrap()
+    );
+    assert!(
+        !s.download_folder_forget(MediaKind::Manga, Path::new("Example Series"))
+            .unwrap()
+    );
+    assert_eq!(
+        s.download_folders_created(MediaKind::Manga).unwrap(),
+        [PathBuf::from("Another Example")]
+    );
 }
 
 #[test]
@@ -370,6 +613,8 @@ fn removal_is_final_and_purge_needs_it() {
         s.download_set_torrent(id, b"d1:ae".to_vec()),
         s.download_set_files(id, Vec::new()),
         s.download_mark_file(id, 0, Placement::Unreadable),
+        s.download_intend_placement(id, 0, Path::new("a.cbz")),
+        s.download_drop_intent(id, 0).map(|_| ()),
     ] {
         assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
     }
@@ -409,20 +654,18 @@ fn downloads_survive_reopening_in_order() {
 fn two_downloads_of_one_kind_never_claim_the_same_placed_file() {
     let fx = Fixture::new();
     let s = &fx.store;
-    let path = || Placement::Placed("Example Series/Example Series v01.cbz".into());
+    let path = "Example Series/Example Series v01.cbz";
     let first = add(s, &torrent(12), two_files());
     let second = add(s, &torrent(13), two_files());
-    s.download_mark_file(first, 0, path()).unwrap();
-    // Recording it again for the same file is harmless.
-    s.download_mark_file(first, 0, path()).unwrap();
+    place(s, first, 0, path);
     // Neither another file of the same download nor another download
     // may claim it: deleting one library copy would take the other's.
     assert!(matches!(
-        s.download_mark_file(first, 1, path()),
+        s.download_intend_placement(first, 1, Path::new(path)),
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
-        s.download_mark_file(second, 0, path()),
+        s.download_intend_placement(second, 0, Path::new(path)),
         Err(Error::Invalid(_))
     ));
     assert_eq!(
@@ -435,10 +678,14 @@ fn two_downloads_of_one_kind_never_claim_the_same_placed_file() {
     anime.kind = MediaKind::Anime;
     let third = add(s, &anime, two_files());
     assert_eq!(s.download(third).unwrap().unwrap().kind, MediaKind::Anime);
-    s.download_mark_file(third, 0, path()).unwrap();
+    place(s, third, 0, path);
+
+    // Linux file names are case-sensitive: another spelling is another
+    // file, compared as exact bytes.
+    place(s, second, 1, "example series/example series v01.cbz");
 
     // Once the first download is purged, its path is free again.
     s.download_remove(first, false).unwrap();
     s.download_purge(first).unwrap();
-    s.download_mark_file(second, 0, path()).unwrap();
+    place(s, second, 0, path);
 }
