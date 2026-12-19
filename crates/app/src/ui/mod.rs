@@ -32,6 +32,7 @@ pub mod scrollbar;
 pub mod select;
 pub mod settings;
 pub mod sidebar;
+pub mod text_area;
 #[cfg(test)]
 mod title_language_tests;
 pub mod tracked;
