@@ -136,6 +136,30 @@ const EXTENSIONS: &[&str] = &[
 /// ```
 #[must_use]
 pub fn parse_name(name: &str) -> MangaName {
+    parse_with_end(name).0
+}
+
+/// Where the title of a name ends: at its first number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitleEnd {
+    /// At a volume or chapter marker (`v01`, `Vol. 1`, `第1巻`), this
+    /// many chars in.
+    Marker(usize),
+    /// At a number with no marker, this many chars in.
+    Bare(usize),
+}
+
+impl TitleEnd {
+    pub(crate) fn at(self) -> usize {
+        match self {
+            Self::Marker(at) | Self::Bare(at) => at,
+        }
+    }
+}
+
+/// [`parse_name`], and where its title ends, counted in chars of `name`
+/// without its extension.
+pub(crate) fn parse_with_end(name: &str) -> (MangaName, Option<TitleEnd>) {
     let text = Text::new(strip_extension(name));
     let mut found = Found::default();
     scan_japanese(&text, &mut found);
@@ -144,20 +168,20 @@ pub fn parse_name(name: &str) -> MangaName {
     let mut result = MangaName {
         volume: found.volume,
         chapter: found.chapter,
-        kind: kind_of(&text.chars),
         ..MangaName::default()
     };
-    let mut first = found.first;
+    let mut end = found.first.map(TitleEnd::Marker);
     if result.volume.is_none()
         && result.chapter.is_none()
         && let Some((at, parsed)) = bare_number(&text)
     {
         result.unmarked = Some(parsed);
-        first = Some(at);
+        end = Some(TitleEnd::Bare(at));
     }
-    let title_end = first.unwrap_or(text.chars.len());
+    let title_end = end.map_or(text.chars.len(), TitleEnd::at);
     result.title = clean_title(&text.chars[..title_end], &text.masked[..title_end]);
-    result
+    result.kind = kind_of(&text, end.map(TitleEnd::at));
+    (result, end)
 }
 
 /// Parses the files or folders found in one series folder together.
@@ -226,7 +250,7 @@ pub fn parse_group(series_folder: &str, names: &[&str]) -> Vec<MangaName> {
             }
             // The kind comes from the whole name: once the series is
             // stripped, `Paper Lantern Extras` would start with its keyword.
-            parsed.kind = kind_of(chars);
+            parsed.kind = parse_name(&chars.iter().collect::<String>()).kind;
             parsed
         })
         .collect();
@@ -335,7 +359,9 @@ fn normalise_char(c: char) -> char {
     }
 }
 
-fn strip_extension(name: &str) -> &str {
+/// `name` without a trailing extension [`parse_name`] knows (`.cbz`,
+/// `.epub`, ...).
+pub(crate) fn strip_extension(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, ext))
             if !stem.is_empty() && EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) =>
@@ -676,37 +702,85 @@ const KINDS_JA: &[(&str, Kind)] = &[
     ("読み切り", Kind::Special),
 ];
 
-/// The kind from keywords. A keyword that is the first word of a longer
-/// name is taken as part of the title instead (`Special Courier v01` is
-/// regular), but a name that is only the keyword (`Extras`) is that kind.
-fn kind_of(chars: &[char]) -> Kind {
-    let text: String = chars.iter().collect();
+/// The kind from keywords.
+///
+/// Japanese markers count anywhere. A Latin keyword counts after the
+/// title (`Paper Lantern v02 Extra`), in brackets, or as the last words
+/// of the title right before its number (`Paper Lantern - Omake 01`,
+/// `Side Story c01`), but not elsewhere in the title: in `The Extra Mile
+/// v01` it is part of the name, as a tag word there would be. A name with
+/// no number is all title: there a keyword counts unless it is the first
+/// word of a longer name (`Special Courier` is regular), and a name that
+/// is only the keyword (`Extras`) is that kind.
+fn kind_of(text: &Text, title_end: Option<usize>) -> Kind {
+    let whole: String = text.chars.iter().collect();
     for (word, kind) in KINDS_JA {
-        if text.contains(word) {
+        if whole.contains(word) {
             return *kind;
         }
     }
-    let lower: String = chars
-        .iter()
-        .map(|c| {
-            if c.is_alphanumeric() || *c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    for start in 0..words.len() {
-        for (keyword, kind) in KINDS {
-            let parts: Vec<&str> = keyword.split(' ').collect();
-            let whole_name = start == 0 && words.len() == parts.len();
-            if words[start..].starts_with(&parts) && (start > 0 || whole_name) {
-                return *kind;
-            }
+    let words = kind_words(&text.chars);
+    let before = title_end.map_or(words.len(), |end| {
+        words.iter().take_while(|w| w.start < end).count()
+    });
+    for k in 0..words.len() {
+        let Some((kind, len)) = keyword_at(&words, k) else {
+            continue;
+        };
+        let counts = if title_end.is_none() {
+            k > 0 || words.len() == len
+        } else {
+            k >= before || text.masked[words[k].start] || (k > 0 && k + len == before)
+        };
+        if counts {
+            return kind;
         }
     }
     Kind::Regular
+}
+
+/// A run of letters, digits and hyphens, in ASCII lowercase, and where it
+/// starts.
+struct KindWord {
+    text: String,
+    start: usize,
+}
+
+fn kind_words(chars: &[char]) -> Vec<KindWord> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_alphanumeric() || chars[i] == '-' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '-') {
+                i += 1;
+            }
+            let text: String = chars[start..i]
+                .iter()
+                .map(char::to_ascii_lowercase)
+                .collect();
+            // A lone hyphen is a separator, not a word.
+            if text.chars().any(|c| c != '-') {
+                words.push(KindWord { text, start });
+            }
+        } else {
+            i += 1;
+        }
+    }
+    words
+}
+
+/// The keyword starting at word `k`, and how many words it spans.
+fn keyword_at(words: &[KindWord], k: usize) -> Option<(Kind, usize)> {
+    KINDS.iter().find_map(|(keyword, kind)| {
+        let parts: Vec<&str> = keyword.split(' ').collect();
+        let matches = words.len() >= k + parts.len()
+            && words[k..k + parts.len()]
+                .iter()
+                .zip(&parts)
+                .all(|(w, p)| w.text == *p);
+        matches.then_some((*kind, parts.len()))
+    })
 }
 
 /// Trims separators and collapses spaces; brackets are left out. None

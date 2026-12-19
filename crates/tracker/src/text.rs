@@ -238,115 +238,9 @@ fn named(name: &str) -> Option<char> {
     })
 }
 
-/// Invisible characters that could hide or reorder text, or make a name
-/// look blank, removed wherever they are:
-///
-/// - the bidirectional marks, embeddings, overrides and isolates, and the
-///   deprecated format characters U+206A to U+206F;
-/// - zero-width spaces and the zero-width non-joiner, word joiners,
-///   invisible operators and the byte order mark;
-/// - the soft hyphen, the combining grapheme joiner and the Mongolian
-///   vowel separator;
-/// - the Hangul fillers and the Khmer inherent vowels, which render as
-///   nothing and are used for blank names;
-/// - the shorthand format controls and the musical symbol beam and slur
-///   controls;
-/// - the interlinear annotation characters, the tag characters, and the
-///   default-ignorable code points reserved around the tags and the
-///   variation selectors (U+E0080 to U+E00FF, U+E01F0 to U+E0FFF), which
-///   later versions of Unicode may fill with more invisible characters.
-///
-/// The joiner and the variation selectors are not here: they are removed
-/// only when nothing visible comes before them ([`is_modifier`]).
-#[must_use]
-pub fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00ad}'
-            | '\u{034f}'
-            | '\u{061c}'
-            | '\u{115f}'
-            | '\u{1160}'
-            | '\u{17b4}'
-            | '\u{17b5}'
-            | '\u{180e}'
-            | '\u{200b}'
-            | '\u{200c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{3164}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0080}'..='\u{e00ff}'
-            | '\u{e01f0}'..='\u{e0fff}'
-    )
-}
-
-/// Characters that change the one before them: the zero-width joiner,
-/// which joins emoji sequences, and the variation selectors (VS1 to
-/// VS256 and the Mongolian free variation selectors), which pick an emoji,
-/// a standardized variant or an ideographic variant. After a visible
-/// character they are kept; with nothing visible before them they would
-/// only hide, and are removed.
-#[must_use]
-pub fn is_modifier(c: char) -> bool {
-    matches!(
-        c,
-        '\u{180b}'..='\u{180d}'
-            | '\u{180f}'
-            | '\u{200d}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{e0100}'..='\u{e01ef}'
-    )
-}
-
-/// Whether `s` shows nothing: empty, or only whitespace, control,
-/// invisible and modifier characters, or the blank Braille pattern
-/// (U+2800), which is kept in text but is no name.
-#[must_use]
-pub fn looks_blank(s: &str) -> bool {
-    s.chars().all(|c| {
-        c.is_whitespace() || c.is_control() || is_invisible(c) || is_modifier(c) || c == '\u{2800}'
-    })
-}
-
-/// One line of `s`, cleaned into `out`: invisible characters removed,
-/// modifiers kept only after a visible character, control characters and
-/// whitespace runs turned into one space, and the ends trimmed.
-fn clean_line(s: &str, out: &mut String) {
-    let mut space = false;
-    // Whether the last character kept is one a modifier can follow.
-    let mut base = false;
-    for c in s.chars() {
-        if is_invisible(c) {
-            continue;
-        }
-        if is_modifier(c) {
-            if base && !space {
-                out.push(c);
-            }
-            continue;
-        }
-        if c.is_whitespace() || c.is_control() {
-            space = true;
-            base = false;
-        } else {
-            if space && !out.is_empty() {
-                out.push(' ');
-            }
-            space = false;
-            base = true;
-            out.push(c);
-        }
-    }
-}
+// One list for every crate: what hides text is decided in domain.
+use domain::text::push_single_line as clean_line;
+pub use domain::text::{is_invisible, is_modifier, looks_blank, single_line};
 
 /// Longest title or synonym kept, in characters; the rest is cut.
 pub const MAX_TITLE_CHARS: usize = 512;
@@ -376,16 +270,6 @@ pub fn label(s: &str, max: usize) -> String {
         out.truncate(at);
         out.truncate(out.trim_end().len());
     }
-    out
-}
-
-/// A short label from the tracker (a title or a genre) made safe to show
-/// on one line: invisible characters removed, control characters and
-/// whitespace runs turned into one space, and the ends trimmed.
-#[must_use]
-pub fn single_line(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    clean_line(s, &mut out);
     out
 }
 

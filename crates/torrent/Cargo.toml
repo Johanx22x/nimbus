@@ -12,6 +12,12 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Info hashes, magnet links, the local-address test and the hidden
+# character list are shared with the other crates.
+domain = { path = "../domain" }
+# Path collisions compare NFKC-normalised, case-folded names. Already in
+# the tree through url's IDNA support.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 # Info hashes: SHA-1 for v1, SHA-256 for v2 (BEP 52). sha2 is already in
 # the tree; sha1 is its RustCrypto sibling on the same digest crate.
 sha1 = "0.11"

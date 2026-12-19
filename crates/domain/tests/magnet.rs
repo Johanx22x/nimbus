@@ -3,8 +3,8 @@
 
 //! Magnet link checks. Hashes and hosts are made up.
 
-use torrent::InfoHash;
-use torrent::magnet::{MAX_DISPLAY_NAME, MAX_MAGNET_BYTES, MAX_TRACKERS, Magnet, MagnetError};
+use domain::download::InfoHash;
+use domain::magnet::{MAX_DISPLAY_NAME, MAX_MAGNET_BYTES, MAX_TRACKERS, Magnet, MagnetError};
 
 const HEX: &str = "000102030405060708090a0b0c0d0e0f10111213";
 const BASE32: &str = "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT";
@@ -25,20 +25,17 @@ fn a_typical_link() {
          &tr=udp%3A%2F%2Ftracker.example%3A6969%2Fannounce&tr=https://tracker.test/a"
     );
     let magnet = Magnet::parse(&link).expect("valid");
-    assert_eq!(magnet.info_hashes.v1, Some(v1()));
-    assert_eq!(magnet.info_hashes.v2, None);
+    assert_eq!(magnet.info_hashes().v1(), Some(v1()));
+    assert_eq!(magnet.info_hashes().v2(), None);
+    assert_eq!(magnet.display_name(), Some("Sample Title v01-05 (Digital)"));
     assert_eq!(
-        magnet.display_name.as_deref(),
-        Some("Sample Title v01-05 (Digital)")
-    );
-    assert_eq!(
-        magnet.trackers,
+        magnet.trackers(),
         [
             "udp://tracker.example:6969/announce",
             "https://tracker.test/a"
         ]
     );
-    assert_eq!(magnet.dropped, 0);
+    assert_eq!(magnet.dropped(), 0);
 }
 
 #[test]
@@ -47,18 +44,18 @@ fn hash_forms() {
     let upper =
         Magnet::parse(&format!("MAGNET:?xt=URN:BTIH:{}", HEX.to_uppercase())).expect("upper case");
     let base32 = Magnet::parse(&format!("magnet:?xt=urn:btih:{BASE32}")).expect("base32");
-    assert_eq!(hex.info_hashes, upper.info_hashes);
-    assert_eq!(hex.info_hashes, base32.info_hashes);
+    assert_eq!(hex.info_hashes(), upper.info_hashes());
+    assert_eq!(hex.info_hashes(), base32.info_hashes());
 
     let v2 = Magnet::parse(&format!("magnet:?xt=urn:btmh:{V2}")).expect("v2");
-    assert!(v2.info_hashes.v1.is_none());
-    assert_eq!(v2.info_hashes.primary().to_string(), V2[4..]);
+    assert!(v2.info_hashes().v1().is_none());
+    assert_eq!(v2.info_hashes().primary().to_string(), V2[4..]);
 
     let hybrid =
         Magnet::parse(&format!("magnet:?xt=urn:btih:{HEX}&xt=urn:btmh:{V2}")).expect("hybrid");
-    assert!(hybrid.info_hashes.v1.is_some() && hybrid.info_hashes.v2.is_some());
-    assert!(hybrid.info_hashes.matches(&hex.info_hashes));
-    assert!(hybrid.info_hashes.matches(&v2.info_hashes));
+    assert!(hybrid.info_hashes().v1().is_some() && hybrid.info_hashes().v2().is_some());
+    assert!(hybrid.info_hashes().matches(&hex.info_hashes()));
+    assert!(hybrid.info_hashes().matches(&v2.info_hashes()));
     // The same hash twice is one hash.
     assert!(Magnet::parse(&format!("magnet:?xt=urn:btih:{HEX}&xt=urn:btih:{BASE32}")).is_ok());
 }
@@ -97,6 +94,13 @@ fn refused_links() {
             MagnetError::ConflictingHashes,
         ),
         (
+            format!(
+                "magnet:?xt=urn:btmh:{V2}&xt=urn:btmh:1220{}",
+                "ff".repeat(32)
+            ),
+            MagnetError::ConflictingHashes,
+        ),
+        (
             format!("magnet:?xt=urn:btih:{HEX}&dn=%"),
             MagnetError::BadEncoding,
         ),
@@ -131,9 +135,9 @@ fn unwanted_parameters_are_dropped() {
          &tr=udp://tracker.example:1&tr=udp://tracker.example:1&xt=urn:other:1"
     );
     let magnet = Magnet::parse(&link).expect("valid");
-    assert_eq!(magnet.trackers, ["udp://tracker.example:1"]);
+    assert_eq!(magnet.trackers(), ["udp://tracker.example:1"]);
     // ws, xs, as, x.pe, so, kt, xl; three bad trackers and a repeat; xt.
-    assert_eq!(magnet.dropped, 12);
+    assert_eq!(magnet.dropped(), 12);
 }
 
 #[test]
@@ -144,9 +148,9 @@ fn tracker_cap() {
         out
     });
     let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{HEX}{trackers}")).expect("valid");
-    assert_eq!(magnet.trackers.len(), MAX_TRACKERS);
-    assert_eq!(magnet.dropped, 100 - MAX_TRACKERS);
-    assert_eq!(magnet.trackers[0], "udp://t0.tracker.example:1");
+    assert_eq!(magnet.trackers().len(), MAX_TRACKERS);
+    assert_eq!(magnet.dropped(), 100 - MAX_TRACKERS);
+    assert_eq!(magnet.trackers()[0], "udp://t0.tracker.example:1");
 }
 
 #[test]
@@ -154,11 +158,12 @@ fn display_names_are_cleaned() {
     let parse = |dn: &str| {
         Magnet::parse(&format!("magnet:?xt=urn:btih:{HEX}&dn={dn}"))
             .expect("valid")
-            .display_name
+            .display_name()
+            .map(str::to_owned)
     };
     assert_eq!(
         parse("Sample%00Title%0A%1B[31m%E2%80%AEv01").as_deref(),
-        Some("Sample Title [31m v01")
+        Some("Sample Title [31mv01")
     );
     assert_eq!(parse("%20%20"), None);
     // Kept for display only, so a path-like name is shown as text.
@@ -184,11 +189,11 @@ mod properties {
         #[test]
         fn magnet_soup_never_panics(text in "[a-zA-Z0-9:?&=%+./\\-]{0,300}") {
             if let Ok(magnet) = Magnet::parse(&format!("magnet:?xt=urn:btih:{HEX}&{text}")) {
-                prop_assert!(magnet.trackers.len() <= MAX_TRACKERS);
-                for tracker in &magnet.trackers {
-                    prop_assert!(torrent::magnet::check_tracker(tracker));
+                prop_assert!(magnet.trackers().len() <= MAX_TRACKERS);
+                for tracker in magnet.trackers() {
+                    prop_assert!(domain::magnet::check_tracker(tracker));
                 }
-                if let Some(name) = &magnet.display_name {
+                if let Some(name) = magnet.display_name() {
                     prop_assert!(!name.chars().any(char::is_control));
                 }
             }
@@ -202,8 +207,8 @@ mod properties {
                 s
             });
             let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{hex}")).expect("valid");
-            prop_assert_eq!(magnet.info_hashes.v1, Some(InfoHash::V1(bytes)));
-            prop_assert_eq!(magnet.info_hashes.primary().to_string(), hex);
+            prop_assert_eq!(magnet.info_hashes().v1(), Some(InfoHash::V1(bytes)));
+            prop_assert_eq!(magnet.info_hashes().primary().to_string(), hex);
         }
     }
 }

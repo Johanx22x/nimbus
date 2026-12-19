@@ -11,16 +11,17 @@
 //!   [`feed::Feed`], and Torznab capabilities into [`feed::Caps`].
 //! - [`template`] expands a user's URL template with a query, season,
 //!   episode, category and API key.
-//! - [`magnet`] validates magnet links and torrent info hashes.
+//! - Magnet links and info hashes are [`domain::magnet::Magnet`] and
+//!   [`domain::download::InfoHash`], shared with the torrent crate.
 //! - [`size`] reads sizes such as `734003200` or `1.5 GiB`.
 //!
 //! All input is untrusted: [`Limits`] bounds documents, items and fields,
-//! no DTD is ever processed (so no entity expansion), and malformed input
-//! gives an error or a partial result, never a panic.
+//! no DTD is ever processed (so no entity expansion), text fields lose
+//! control and invisible characters ([`domain::text::single_line`]), and
+//! malformed input gives an error or a partial result, never a panic.
 
 pub mod feed;
 mod limits;
-pub mod magnet;
 pub mod size;
 pub mod template;
 mod text;

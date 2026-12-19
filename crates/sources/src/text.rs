@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 
+use domain::text::single_line;
 use quick_xml::Reader;
 use quick_xml::events::{BytesRef, BytesStart};
 
@@ -152,23 +153,13 @@ impl Capped {
         self.push_str(c.encode_utf8(&mut utf8));
     }
 
-    /// The text with surrounding whitespace removed and inner runs of
-    /// whitespace (line breaks included) collapsed to one space.
+    /// The text on one line ([`single_line`]): surrounding whitespace
+    /// removed, inner runs of whitespace and control characters (line
+    /// breaks, escapes) collapsed to one space, and invisible characters
+    /// (bidi controls, zero-width characters) removed.
     pub(crate) fn finish(self) -> String {
-        collapse_whitespace(&self.text)
+        single_line(&self.text)
     }
-}
-
-/// Collapses runs of whitespace to one space and trims the ends.
-pub(crate) fn collapse_whitespace(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for word in text.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    out
 }
 
 /// Removes markup from text that carries escaped HTML (Atom
@@ -190,7 +181,8 @@ pub(crate) fn strip_html(text: &str) -> String {
     }
     let unescaped =
         quick_xml::escape::unescape(&plain).map_or_else(|_| plain.clone(), Cow::into_owned);
-    collapse_whitespace(&unescaped)
+    // Cleaned again: a reference may have stood for a control character.
+    single_line(&unescaped)
 }
 
 #[cfg(test)]
@@ -223,5 +215,13 @@ mod tests {
             "Sample & Title"
         );
         assert_eq!(strip_html("a < b"), "a");
+        assert_eq!(strip_html("a&#x1b;[2Jb&#x202e;c"), "a [2Jbc");
+    }
+
+    #[test]
+    fn finished_text_has_no_controls_or_bidi() {
+        let mut c = Capped::new(64);
+        c.push_str("Sample\u{1b}[31m Title\u{202e}v01\u{200b}\n\u{3164}");
+        assert_eq!(c.finish(), "Sample [31m Titlev01");
     }
 }

@@ -6,11 +6,12 @@
 
 use std::collections::BTreeMap;
 
+use domain::download::InfoHash;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
+use torrent::DecodeError;
 use torrent::metainfo::{Limits, Metainfo, MetainfoError};
 use torrent::names::NameError;
-use torrent::{DecodeError, InfoHash};
 
 /// A bencode value to build test torrents with.
 #[derive(Clone)]
@@ -277,8 +278,8 @@ fn a_valid_multi_file_torrent() {
     let info_bytes = enc(&info);
     assert_eq!(meta.info_bytes(), info_bytes.as_slice());
     let v1: [u8; 20] = Sha1::digest(&info_bytes).into();
-    assert_eq!(meta.info_hashes.v1, Some(InfoHash::V1(v1)));
-    assert_eq!(meta.info_hashes.v2, None);
+    assert_eq!(meta.info_hashes.v1(), Some(InfoHash::V1(v1)));
+    assert_eq!(meta.info_hashes.v2(), None);
     assert_eq!(meta.info_hashes.primary().to_string().len(), 40);
     assert_eq!(meta.name, "Sample Title");
     assert!(meta.multi_file);
@@ -473,6 +474,61 @@ fn colliding_paths() {
         case(vec![file(500, &["x", "a.cbz"]), file(500, &["x", "b.cbz"])]),
         Ok(())
     );
+    // Names a file system that ignores case or normalisation merges.
+    for (a, b) in [
+        ("\u{c4}.cbz", "\u{e4}.cbz"),
+        ("caf\u{e9}.cbz", "cafe\u{301}.cbz"),
+        ("\u{fb01}le.cbz", "file.cbz"),
+        ("\u{212a}.cbz", "k.cbz"),
+    ] {
+        assert_eq!(
+            case(vec![file(500, &[a]), file(500, &[b])]),
+            Err(E::DuplicatePath),
+            "{a} {b}"
+        );
+        assert_eq!(
+            case(vec![file(500, &[a, "x.cbz"]), file(500, &[b])]),
+            Err(E::DuplicatePath),
+            "{a} {b}"
+        );
+    }
+}
+
+#[test]
+fn look_alike_and_hidden_names() {
+    let name = |n: &str| check(&torrent(multi(vec![file(500, &[n])], K, 1))).map(|_| ());
+    for (bad, error) in [
+        ("a\u{2215}b.cbz", NameError::LookAlike),
+        ("a\u{ff0f}b.cbz", NameError::LookAlike),
+        ("\u{2025}", NameError::LookAlike),
+        ("\u{ff0e}\u{ff0e}", NameError::LookAlike),
+        (" a.cbz", NameError::LeadingSpace),
+        ("\u{3164}", NameError::Control),
+        ("a\u{e0041}.cbz", NameError::Control),
+        ("a\u{fe0f}.cbz", NameError::Control),
+    ] {
+        assert_eq!(name(bad), Err(E::Name(error)), "{bad:?}");
+    }
+}
+
+#[test]
+fn local_trackers_are_dropped() {
+    let bytes = enc(&d(vec![
+        ("announce", s("http://192.168.1.1/announce")),
+        (
+            "announce-list",
+            B::L(vec![B::L(vec![
+                s("udp://127.0.0.1:6969"),
+                s("http://localhost/a"),
+                s("http://[fd00::1]/a"),
+                s("http://127.1/a"),
+                s("https://tracker.test/a"),
+            ])]),
+        ),
+        ("info", single(b"x.cbz", 1000, K, 1)),
+    ]));
+    let meta = check(&bytes).expect("valid");
+    assert_eq!(meta.trackers, ["https://tracker.test/a"]);
 }
 
 #[test]
@@ -581,8 +637,8 @@ fn v2_torrents() {
     let bytes = enc(&d(vec![("info", info.clone()), ("piece layers", layers)]));
     let meta = check(&bytes).expect("valid v2");
     let v2: [u8; 32] = Sha256::digest(enc(&info)).into();
-    assert_eq!(meta.info_hashes.v2, Some(InfoHash::V2(v2)));
-    assert_eq!(meta.info_hashes.v1, None);
+    assert_eq!(meta.info_hashes.v2(), Some(InfoHash::V2(v2)));
+    assert_eq!(meta.info_hashes.v1(), None);
     assert_eq!(meta.info_hashes.primary().to_string().len(), 64);
     assert_eq!(meta.files.len(), 2);
     assert_eq!(meta.files[1].path, ["sub", "b.cbz"]);
@@ -593,8 +649,29 @@ fn v2_torrents() {
     set(&mut short, &[1; 32], B::S(vec![0; 32]));
     let bytes = enc(&d(vec![("info", info.clone()), ("piece layers", short)]));
     assert_eq!(check(&bytes), Err(E::Invalid("piece layers")));
-    let bytes = enc(&d(vec![("info", info), ("piece layers", d(vec![]))]));
+    let bytes = enc(&d(vec![
+        ("info", info.clone()),
+        ("piece layers", d(vec![])),
+    ]));
     assert_eq!(check(&bytes), Err(E::Missing("piece layers")));
+    // No `piece layers` at all, with a file larger than a piece.
+    assert_eq!(
+        check(&torrent(info.clone())),
+        Err(E::Missing("piece layers"))
+    );
+    // Fetched metadata is the info dictionary alone: its layers come
+    // from peers.
+    assert!(Metainfo::from_info(&enc(&info)).is_ok());
+    // Files no larger than a piece need no layer.
+    let small = v2_info(
+        "Sample Title",
+        d(vec![
+            ("a.cbz", leaf(K, Some(vec![1; 32]))),
+            ("b.cbz", leaf(10, Some(vec![2; 32]))),
+        ]),
+        K,
+    );
+    assert!(check(&torrent(small)).is_ok());
 
     // Single file: the tree holds one file named as the torrent.
     let one = v2_info("x.cbz", d(vec![("x.cbz", leaf(10, Some(vec![3; 32])))]), K);
@@ -634,6 +711,34 @@ fn hostile_v2_trees() {
     let mut mixed = leaf(10, Some(vec![1; 32]));
     set(&mut mixed, b"y", leaf(10, Some(vec![1; 32])));
     assert_eq!(hostile(d(vec![("x", mixed)])), Err(E::Invalid("file tree")));
+
+    // The same, named as the torrent, so it looks like a single file:
+    // the `..` beside the leaf must not slip past the name checks.
+    let mut escape = leaf(10, Some(vec![1; 32]));
+    set(
+        &mut escape,
+        b"..",
+        d(vec![("evil.cbz", leaf(10, Some(vec![2; 32])))]),
+    );
+    let single_v2 = v2_info("x.cbz", d(vec![("x.cbz", escape.clone())]), K);
+    assert!(check(&torrent(single_v2)).is_err());
+    // And in a hybrid whose v1 half is a single file.
+    let mut hybrid = v2_info("x.cbz", d(vec![("x.cbz", escape)]), K);
+    set(&mut hybrid, b"length", B::I(10));
+    set(&mut hybrid, b"pieces", hashes(1));
+    assert!(check(&torrent(hybrid)).is_err());
+    // A hybrid whose v1 half is a single file and v2 half a folder.
+    let mut split = v2_info(
+        "x.cbz",
+        d(vec![(
+            "x.cbz",
+            d(vec![("x.cbz", leaf(10, Some(vec![1; 32])))]),
+        )]),
+        K,
+    );
+    set(&mut split, b"length", B::I(10));
+    set(&mut split, b"pieces", hashes(1));
+    assert_eq!(check(&torrent(split)), Err(E::HybridMismatch));
     let mut deep = leaf(10, Some(vec![1; 32]));
     for i in 0..40 {
         deep = d(vec![(if i % 2 == 0 { "a" } else { "b" }, deep)]);
@@ -670,7 +775,7 @@ fn hybrid_torrents_must_agree() {
         2,
     ))
     .expect("valid hybrid");
-    assert!(meta.info_hashes.v1.is_some() && meta.info_hashes.v2.is_some());
+    assert!(meta.info_hashes.v1().is_some() && meta.info_hashes.v2().is_some());
     assert_eq!(meta.selectable().count(), 2);
 
     // The v1 list names another file than the v2 tree.

@@ -154,17 +154,10 @@ fn tags() {
         parse("Sample Title c001-120 (Batch) (Scans)").tags,
         vec![Tag::Scan, Tag::Batch]
     );
-    assert_eq!(
-        parse("Sample Title Omnibus Vol. 1-3 [Colored]").tags,
-        vec![Tag::Colour],
-        "a tag word before the first number is part of the title"
-    );
-    assert_eq!(
-        parse("Sample Title Omnibus Vol. 1-3 [Colored]")
-            .title
-            .as_deref(),
-        Some("Sample Title Omnibus")
-    );
+    // Tag words right before a volume or chapter marker are tags.
+    let omnibus = parse("Sample Title Omnibus Vol. 1-3 [Colored]");
+    assert_eq!(omnibus.tags, vec![Tag::Colour, Tag::Omnibus]);
+    assert_eq!(omnibus.title.as_deref(), Some("Sample Title"));
     assert_eq!(
         parse("The Complete Atlas v01").tags,
         Vec::<Tag>::new(),
@@ -174,6 +167,92 @@ fn tags() {
     let group = parse("[Digital Group] Sample Title v01");
     assert_eq!(group.group.as_deref(), Some("Digital Group"));
     assert_eq!(group.tags, Vec::<Tag>::new());
+}
+
+#[test]
+fn tag_words_right_before_the_first_marker() {
+    let complete = parse("[Group A] Sample Title Complete v01-10");
+    assert_eq!(complete.title.as_deref(), Some("Sample Title"));
+    assert_eq!(complete.tags, vec![Tag::Complete]);
+    assert_eq!(complete.group.as_deref(), Some("Group A"));
+    assert_eq!(complete.volume.map(|p| p.range), Some(range(1, 10)));
+    let two = parse("Sample Title Digital Complete - c001-050");
+    assert_eq!(two.title.as_deref(), Some("Sample Title"));
+    assert_eq!(two.tags, vec![Tag::Digital, Tag::Complete]);
+    // Only right before a marker, and never the whole title.
+    assert_eq!(parse("Complete v01").title.as_deref(), Some("Complete"));
+    assert_eq!(parse("Complete v01").tags, Vec::<Tag>::new());
+    let bare = parse("Sample Title Complete 05");
+    assert_eq!(bare.title.as_deref(), Some("Sample Title Complete"));
+    assert_eq!(bare.tags, Vec::<Tag>::new());
+    // A number in the title does not end it before the marker.
+    let story = parse("Sample Title 2 The Complete Story v03");
+    assert_eq!(
+        story.title.as_deref(),
+        Some("Sample Title 2 The Complete Story")
+    );
+    assert_eq!(story.tags, Vec::<Tag>::new());
+    assert_eq!(story.volume.map(|p| p.range), Some(range(3, 3)));
+}
+
+#[test]
+fn title_words_set_neither_kind_nor_tags() {
+    for name in [
+        "The Extra Mile v01",
+        "Bonus Round Atlas c05",
+        "A Special Courier v02",
+    ] {
+        let parsed = parse(name);
+        assert_eq!(parsed.kind, Kind::Regular, "{name}");
+        assert_eq!(parsed.tags, Vec::<Tag>::new(), "{name}");
+        assert_eq!(
+            parser::manga::parse_name(name).kind,
+            Kind::Regular,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        parse("The Extra Mile v01").title.as_deref(),
+        Some("The Extra Mile")
+    );
+}
+
+#[test]
+fn a_trailing_extension_does_not_hide_the_group() {
+    let name = parse("Sample Title v01 (Digital) [Group A].cbz");
+    assert_eq!(name.group.as_deref(), Some("Group A"));
+    assert_eq!(name.title.as_deref(), Some("Sample Title"));
+    assert_eq!(name.tags, vec![Tag::Digital]);
+    let upper = parse("Sample Title v01 [Group A].EPUB");
+    assert_eq!(upper.group.as_deref(), Some("Group A"));
+    // An unknown extension is part of the name.
+    assert_eq!(parse("Sample Title v01 [Group A].xyz").group, None);
+}
+
+#[test]
+fn hidden_characters_leave_group_and_title() {
+    let name = parse(
+        "[Group\u{e0041}\u{e0042} A\u{fe0f}\u{3164}] Sam\u{115f}ple\u{1160} Ti\u{e0100}tle\u{ffa0} v01",
+    );
+    assert_eq!(name.group.as_deref(), Some("Group A"));
+    assert_eq!(name.title.as_deref(), Some("Sample Title"));
+    // A group made only of hidden characters is no group.
+    let blank = parse("[\u{3164}\u{e0020}] Sample Title v01");
+    assert_eq!(blank.group, None);
+    assert_eq!(blank.title.as_deref(), Some("Sample Title"));
+}
+
+#[test]
+fn an_unclosed_bracket_makes_the_name_plain_text() {
+    let name = parse("[Group A Sample Title v01 (Digital)");
+    assert_eq!(name.group, None);
+    // Nothing is in brackets any more, so `Digital` after the number is a
+    // tag, and the title keeps the stray bracket's text.
+    assert_eq!(name.tags, vec![Tag::Digital]);
+    assert_eq!(name.title.as_deref(), Some("[Group A Sample Title"));
+    assert_eq!(name.volume.map(|p| p.range), Some(range(1, 1)));
+    let stray = parse("Sample Title] v02 [Group B]");
+    assert_eq!(stray.group, None);
 }
 
 #[test]

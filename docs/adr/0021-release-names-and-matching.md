@@ -57,6 +57,15 @@ maintainer. Its files carry the plain MPL-2.0 header, without the
   string taken from leading or trailing brackets. Group strings are
   never matched against a list in code. Inputs over 1 KiB are cut;
   fuzzed.
+- **One boundary for title, kind and tags.** The title ends where
+  `manga.rs` finds the first number (a marker such as `v01`, or else a
+  bare number). Words before it are the title's: they set neither the
+  kind nor tags (`The Extra Mile v01` is regular, `The Complete Atlas
+  v01` has no tag), except tag or kind words right before the number
+  with some title left before them (`Sample Title Complete v01-10`,
+  `Side Story c01`). Words in brackets and after the number count.
+  A known file extension is stripped before the group is looked for.
+  Hidden characters are removed with the shared `domain::text` list.
 - **anitomy-ng stays planned for M3 (anime)**, behind the same module
   boundary. MPL-2.0 is file-level copyleft and allowed in `deny.toml`:
   using it unmodified in a GPL-3.0-or-later program is permitted by

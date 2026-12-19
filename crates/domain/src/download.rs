@@ -89,28 +89,171 @@ impl fmt::Display for InfoHash {
     }
 }
 
-/// Hex, either case: 40 digits for v1, 64 for v2.
+/// Hex, either case: 40 digits for v1, 64 for v2; or, for v1, 32
+/// base32 characters (RFC 4648, either case), as magnet links may write
+/// it.
 impl FromStr for InfoHash {
     type Err = ParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let err = || ParseError::new("info hash", s);
-        if !matches!(s.len(), 40 | 64) {
-            return Err(err());
+        match s.len() {
+            40 => hex::<20>(s).map(Self::V1).ok_or_else(err),
+            64 => hex::<32>(s).map(Self::V2).ok_or_else(err),
+            32 => base32(s).map(Self::V1).ok_or_else(err),
+            _ => Err(err()),
         }
-        let digit = |c: u8| char::from(c).to_digit(16).ok_or_else(err);
-        let bytes = s
-            .as_bytes()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| {
-                let (hi, lo) = (digit(pair[0])?, digit(pair[1])?);
-                // Two hex digits always fit in a byte.
-                Ok(u8::try_from(hi * 16 + lo).unwrap_or(u8::MAX))
-            })
-            .collect::<Result<Vec<u8>, ParseError>>()?;
-        Self::from_bytes(&bytes)
+    }
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `N` bytes from exactly `2 * N` hex digits, either case.
+pub(crate) fn hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        out[i] = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
+    }
+    Some(out)
+}
+
+/// 20 bytes from exactly 32 base32 characters (RFC 4648), either case.
+fn base32(text: &str) -> Option<[u8; 20]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    let mut buffer: u64 = 0;
+    let mut bits = 0;
+    let mut at = 0;
+    for b in text.bytes() {
+        let value = match b {
+            b'a'..=b'z' => b - b'a',
+            b'A'..=b'Z' => b - b'A',
+            b'2'..=b'7' => b - b'2' + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5 | u64::from(value)) & 0xffff;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out[at] = u8::try_from((buffer >> bits) & 0xff).ok()?;
+            at += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The info hashes of one torrent: v1, v2 or both (a hybrid). There is
+/// always at least one, and each is of its own version: the constructors
+/// make any other value impossible.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InfoHashes {
+    v1: Option<[u8; 20]>,
+    v2: Option<[u8; 32]>,
+}
+
+impl InfoHashes {
+    /// A v1 torrent.
+    #[must_use]
+    pub const fn from_v1(v1: [u8; 20]) -> Self {
+        Self {
+            v1: Some(v1),
+            v2: None,
+        }
+    }
+
+    /// A v2 torrent.
+    #[must_use]
+    pub const fn from_v2(v2: [u8; 32]) -> Self {
+        Self {
+            v1: None,
+            v2: Some(v2),
+        }
+    }
+
+    /// A hybrid torrent, with both.
+    #[must_use]
+    pub const fn hybrid(v1: [u8; 20], v2: [u8; 32]) -> Self {
+        Self {
+            v1: Some(v1),
+            v2: Some(v2),
+        }
+    }
+
+    /// Whichever are given, or `None` when neither is.
+    #[must_use]
+    pub const fn new(v1: Option<[u8; 20]>, v2: Option<[u8; 32]>) -> Option<Self> {
+        if v1.is_none() && v2.is_none() {
+            None
+        } else {
+            Some(Self { v1, v2 })
+        }
+    }
+
+    /// The v1 hash, if the torrent has one.
+    #[must_use]
+    pub fn v1(&self) -> Option<InfoHash> {
+        self.v1.map(InfoHash::V1)
+    }
+
+    /// The v2 hash, if the torrent has one.
+    #[must_use]
+    pub fn v2(&self) -> Option<InfoHash> {
+        self.v2.map(InfoHash::V2)
+    }
+
+    /// The hash that names the torrent: v1 when present, as engines and
+    /// trackers use it for hybrids, else v2.
+    #[must_use]
+    pub fn primary(&self) -> InfoHash {
+        match (self.v1, self.v2) {
+            (Some(v1), _) => InfoHash::V1(v1),
+            (None, Some(v2)) => InfoHash::V2(v2),
+            // The constructors never build this value.
+            (None, None) => InfoHash::V1([0; 20]),
+        }
+    }
+
+    /// Whether `hash` is one of these.
+    #[must_use]
+    pub fn contains(&self, hash: InfoHash) -> bool {
+        match hash {
+            InfoHash::V1(h) => self.v1 == Some(h),
+            InfoHash::V2(h) => self.v2 == Some(h),
+        }
+    }
+
+    /// Whether `other` names the same torrent: some version is set in
+    /// both and equal, and no version is set in both and different.
+    #[must_use]
+    pub fn matches(&self, other: &Self) -> bool {
+        fn agree<T: PartialEq>(a: Option<T>, b: Option<T>) -> Option<bool> {
+            Some(a? == b?)
+        }
+        let v1 = agree(self.v1, other.v1);
+        let v2 = agree(self.v2, other.v2);
+        v1 != Some(false) && v2 != Some(false) && (v1 == Some(true) || v2 == Some(true))
+    }
+}
+
+impl fmt::Debug for InfoHashes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InfoHashes")
+            .field("v1", &self.v1())
+            .field("v2", &self.v2())
+            .finish()
     }
 }
 
@@ -507,9 +650,49 @@ mod tests {
         assert_eq!(v2.to_string().len(), 64);
         assert_eq!(v2.to_string().parse::<InfoHash>().unwrap(), v2);
 
-        for bad in ["", "ab", &"0".repeat(41), &"g".repeat(40), &"é".repeat(20)] {
+        for bad in [
+            "",
+            "ab",
+            &"0".repeat(41),
+            &"g".repeat(40),
+            &"é".repeat(20),
+            &"é".repeat(16),
+            "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQ1",
+        ] {
             assert!(bad.parse::<InfoHash>().is_err(), "{bad:?} parsed");
         }
+    }
+
+    #[test]
+    fn info_hashes_parse_from_base32() {
+        let bytes: [u8; 20] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        for text in [
+            "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT",
+            "aaaqeayeaudaocajbifqydiob4ibceqt",
+        ] {
+            assert_eq!(text.parse::<InfoHash>().unwrap(), InfoHash::V1(bytes));
+        }
+        let all_ones = "7".repeat(32).parse::<InfoHash>().unwrap();
+        assert_eq!(all_ones, InfoHash::V1([0xff; 20]));
+    }
+
+    #[test]
+    fn info_hash_sets_always_hold_one_of_their_own_version() {
+        assert_eq!(InfoHashes::new(None, None), None);
+        let v1 = InfoHashes::from_v1([1; 20]);
+        let v2 = InfoHashes::from_v2([2; 32]);
+        let both = InfoHashes::hybrid([1; 20], [2; 32]);
+        assert_eq!(v1.primary(), InfoHash::V1([1; 20]));
+        assert_eq!(v2.primary(), InfoHash::V2([2; 32]));
+        assert_eq!(both.primary(), InfoHash::V1([1; 20]));
+        assert_eq!((v2.v1(), v2.v2()), (None, Some(InfoHash::V2([2; 32]))));
+        assert_eq!(InfoHashes::new(Some([1; 20]), None), Some(v1));
+        assert!(both.contains(InfoHash::V2([2; 32])));
+        assert!(!v1.contains(InfoHash::V2([2; 32])));
+        assert!(both.matches(&v1) && both.matches(&v2) && v1.matches(&both));
+        assert!(!v1.matches(&v2));
+        assert!(!both.matches(&InfoHashes::hybrid([1; 20], [3; 32])));
+        assert!(!v1.matches(&InfoHashes::from_v1([9; 20])));
     }
 
     #[test]
