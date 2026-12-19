@@ -17,6 +17,11 @@ use super::{
     button,
     conflicts::{ConflictDialog, ConflictEvent},
     discover::{DiscoverView, OpenDiscover},
+    entry::{
+        dialog::{EditRequest, EntryDialog, EntryDialogEvent},
+        host::{OpenEntryDialog, deleted_text},
+        undo::{UndoBar, UndoEvent},
+    },
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
     home::{HomeView, OpenTrending},
@@ -75,6 +80,10 @@ pub struct AppRoot {
     dialog: Option<Entity<ListDialog>>,
     /// The dialog of changes made on both sides, when open.
     conflicts: Option<Entity<ConflictDialog>>,
+    /// The "Edit entry" dialog, when open, and the work it edits.
+    entry_dialog: Option<(Entity<EntryDialog>, tracker::sync::WorkKey)>,
+    /// The way back from the last removal, while it can be taken back.
+    undo: Option<Entity<UndoBar>>,
     palette: Option<Entity<Palette>>,
     /// The covers, for the palette's results.
     images: Entity<ImageCache>,
@@ -146,6 +155,14 @@ impl AppRoot {
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
+        cx.subscribe_in(
+            &remote_work,
+            window,
+            |this, _, open: &OpenEntryDialog, window, cx| {
+                this.open_entry_dialog(open.clone(), window, cx);
+            },
+        )
+        .detach();
         Self::follow_navigation(&remote_work, cx);
         Self::follow_discover_links(&remote_work, cx);
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
@@ -229,6 +246,14 @@ impl AppRoot {
         Self::follow_discover_links(&work, cx);
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
+        cx.subscribe_in(
+            &work,
+            window,
+            |this, _, open: &OpenEntryDialog, window, cx| {
+                this.open_entry_dialog(open.clone(), window, cx);
+            },
+        )
+        .detach();
         Self::wire_reading(&reading, &work, cx);
         cx.subscribe_in(
             &work,
@@ -282,6 +307,8 @@ impl AppRoot {
             inbox,
             dialog: None,
             conflicts: None,
+            entry_dialog: None,
+            undo: None,
             palette: None,
             images,
             palette_return: None,
@@ -463,6 +490,106 @@ impl AppRoot {
         .detach();
         self.conflicts = Some(dialog);
         cx.notify();
+    }
+
+    /// Opens the "Edit entry" dialog of the work `open` names, when its
+    /// entry can be edited now.
+    pub fn open_entry_dialog(
+        &mut self,
+        open: OpenEntryDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = open.key;
+        let s = self.services.read(cx);
+        if self.entry_dialog.is_some() || s.can_edit(key).is_err() {
+            return;
+        }
+        let Some(view) = s.entry_view(key).filter(|v| v.listed) else {
+            return;
+        };
+        let request = EditRequest {
+            title: open.title.clone(),
+            tab: convert::remote_tab(key.kind),
+            cover: open.cover,
+            values: view.values,
+            facts: view.facts,
+            format: view.format,
+            available: view.lists,
+        };
+        let images = self.images.clone();
+        let dialog = cx.new(|cx| EntryDialog::new(request, images, window, cx));
+        let title = open.title;
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _, event: &EntryDialogEvent, window, cx| {
+                match event {
+                    EntryDialogEvent::Close => {}
+                    EntryDialogEvent::Save(changes) => {
+                        this.services.update(cx, |s, cx| {
+                            for change in changes {
+                                // One refused at once leaves the others
+                                // to go; the header shows what stayed.
+                                let _ = s.edit_entry(key, change, cx);
+                            }
+                        });
+                    }
+                    EntryDialogEvent::Delete => {
+                        let deleted = this.services.update(cx, |s, cx| s.delete_entry(key, cx));
+                        if let Ok(until) = deleted {
+                            let left = until
+                                .duration_since(std::time::SystemTime::now())
+                                .unwrap_or_default();
+                            this.show_undo(key, deleted_text(&title, cx), left, cx);
+                        }
+                    }
+                }
+                this.entry_dialog = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            },
+        )
+        .detach();
+        self.entry_dialog = Some((dialog, key));
+        cx.notify();
+    }
+
+    /// Offers to take back the removal of `key` for `left`.
+    fn show_undo(
+        &mut self,
+        key: tracker::sync::WorkKey,
+        text: SharedString,
+        left: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let bar = cx.new(|cx| UndoBar::new(key, text, left, cx));
+        cx.subscribe(&bar, |this, bar, event: &UndoEvent, cx| match *event {
+            UndoEvent::Undo(key) => {
+                this.services.update(cx, |s, cx| s.undo_delete(key, cx));
+            }
+            UndoEvent::Gone => {
+                if this.undo.as_ref() == Some(&bar) {
+                    this.undo = None;
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        self.undo = Some(bar);
+        cx.notify();
+    }
+
+    /// The open "Edit entry" dialog, for tests.
+    #[must_use]
+    pub fn entry_dialog(&self) -> Option<&Entity<EntryDialog>> {
+        self.entry_dialog.as_ref().map(|(d, _)| d)
+    }
+
+    /// The undo line of the last removal, for tests.
+    #[must_use]
+    pub fn undo_bar(&self) -> Option<&Entity<UndoBar>> {
+        self.undo.as_ref()
     }
 
     /// The open conflicts dialog, for tests.
@@ -731,6 +858,60 @@ impl AppRoot {
             ))
     }
 
+    /// The undo line, the "Edit entry" dialog and the conflicts dialog,
+    /// over the screen.
+    fn dialog_layers(
+        &self,
+        d: gpui::Stateful<gpui::Div>,
+        theme: &Theme,
+    ) -> gpui::Stateful<gpui::Div> {
+        d.when_some(self.undo.clone(), |d, bar| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom(theme.spacing.xl)
+                    .left_0()
+                    .right_0()
+                    .px(theme.layout.page_pad.0)
+                    .flex()
+                    .justify_center()
+                    .child(bar),
+            )
+        })
+        .when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
+            d.child(
+                div()
+                    .id("entry-dialog-backdrop")
+                    .debug_selector(|| "entry-dialog-backdrop".into())
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(theme.layout.page_pad.0)
+                    .bg(theme.colors.backdrop)
+                    .occlude()
+                    .child(dialog),
+            )
+        })
+        .when_some(self.conflicts.clone(), |d, dialog| {
+            d.child(
+                div()
+                    .id("conflict-backdrop")
+                    .debug_selector(|| "conflict-backdrop".into())
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(theme.layout.page_pad.0)
+                    .bg(theme.colors.backdrop)
+                    .occlude()
+                    .child(dialog),
+            )
+        })
+    }
+
     /// The command palette over its backdrop.
     fn palette_overlay(
         palette: Entity<Palette>,
@@ -884,22 +1065,7 @@ impl Render for AppRoot {
                         .child(dialog),
                 )
             })
-            .when_some(self.conflicts.clone(), |d, dialog| {
-                d.child(
-                    div()
-                        .id("conflict-backdrop")
-                        .debug_selector(|| "conflict-backdrop".into())
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p(theme.layout.page_pad.0)
-                        .bg(theme.colors.backdrop)
-                        .occlude()
-                        .child(dialog),
-                )
-            })
+            .map(|d| self.dialog_layers(d, &theme))
             .when_some(self.palette.clone(), |d, palette| {
                 d.child(Self::palette_overlay(palette, &theme, window, cx))
             })

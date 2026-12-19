@@ -45,6 +45,7 @@ use crate::{
         input::{FieldEvent, TextField},
         library::{status_label, swatch},
         lists::list_labels,
+        scrollbar,
         select::{Select, SelectEvent},
     },
 };
@@ -645,7 +646,7 @@ impl EntryDialog {
         let count = (!available.is_empty()).then(|| cx.t_args("entry-lists-count", &args));
         // The name's room: the row less its padding, the box, the swatch
         // and the gaps between them.
-        let room = width - px(6.0 * 2.0 + 16.0 + 9.0 + 10.0 * 2.0);
+        let room = width - px(6.0 * 2.0 + 16.0 + 9.0 + 10.0 * 2.0) - scrollbar::LANE;
         let rows = available
             .iter()
             .zip(labels)
@@ -696,7 +697,7 @@ impl EntryDialog {
                 .child(cx.t("entry-lists-none"))
                 .into_any_element()
         } else {
-            div()
+            let rows = div()
                 .id("entry-lists-scroll")
                 .debug_selector(|| "entry-lists-scroll".into())
                 .max_h(px(LIST_ROW * LIST_ROWS_SHOWN))
@@ -705,10 +706,12 @@ impl EntryDialog {
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                // Room for the rows' focus rings inside the clip.
+                // Room for the rows' focus rings inside the clip, and the
+                // bar's lane on the right.
                 .p(crate::ui::FOCUS_RING)
-                .children(rows)
-                .into_any_element()
+                .pr(scrollbar::LANE)
+                .children(rows);
+            scrollbar::scrollbar("entry-lists", &self.lists_scroll, rows).into_any_element()
         };
         div()
             .debug_selector(|| "entry-lists-section".into())
@@ -1153,6 +1156,7 @@ impl Render for EntryDialog {
                 .px(px(22.0))
                 .child(editor),
         );
+        let body = scrollbar::scrollbar("entry-dialog-body", self.scroll.handle(), body);
         base.child(self.header(cx))
             .child(body)
             .child(self.footer(cx))
@@ -1338,6 +1342,10 @@ mod tests {
         // Thirty rows do not fit in it: it scrolls.
         let max = dialog.read_with(cx, |d, _| d.lists_scroll.max_offset());
         assert!(max.y > px(LIST_ROW * 20.0), "{max:?}");
+        // With the app's scrollbar, inside the box.
+        draw(cx);
+        let bar = bounds(cx, "entry-lists-scrollbar");
+        within(bar, scroll, "the lists' bar");
         assert!(cx.debug_bounds("entry-lists-count").is_some());
         // A long name is cut, not widening its row.
         let section = bounds(cx, "entry-lists-section");

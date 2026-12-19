@@ -34,11 +34,15 @@ use tracker::{
 };
 
 use super::{
-    Back, BadgeOn, ButtonKind, Navigate, action_button, cover, kind_badge,
+    Back, ButtonKind, Navigate, action_button, cover,
+    entry::{
+        header::EntryHeader,
+        host::{self as entry_host, OpenEntryDialog},
+    },
+    kind_badge,
     layout::{self, ContentBox, page_row},
     muted, primary_button,
     select::{Select, SelectEvent},
-    status_badge,
     tracked::{Tracked, TrackedHost},
     work_details::{self as details, Main, Part, Sections, Tab},
     work_header::{self, Header},
@@ -112,6 +116,8 @@ pub struct RemoteWorkView {
     tracked: Tracked,
     /// The menu of the other statuses a work can be added with.
     add_as: Entity<Select>,
+    /// The entry's controls: status, progress, score, favourite, edit.
+    entry_header: Entity<EntryHeader>,
 }
 
 /// The statuses the menu beside "Add to Planning" offers, in its order.
@@ -134,10 +140,21 @@ fn add_as_options(kind: RemoteKind, cx: &App) -> Vec<SharedString> {
 impl EventEmitter<Back> for RemoteWorkView {}
 impl EventEmitter<Navigate> for RemoteWorkView {}
 impl EventEmitter<super::discover::OpenDiscover> for RemoteWorkView {}
+impl EventEmitter<OpenEntryDialog> for RemoteWorkView {}
 
 impl TrackedHost for RemoteWorkView {
     fn tracked(&mut self) -> &mut Tracked {
         &mut self.tracked
+    }
+
+    fn tracked_changed(&mut self, part: Option<Part>, cx: &mut Context<Self>) {
+        // The page read says whether the work is safe to favourite.
+        if part.is_none()
+            && let PageState::Ready(d) = self.tracked.state()
+        {
+            let media = d.card.media.clone();
+            self.services.update(cx, |s, _| s.note_work(&media));
+        }
     }
 }
 
@@ -185,6 +202,13 @@ impl RemoteWorkView {
             }
         })
         .detach();
+        let entry_header = cx.new(EntryHeader::new);
+        entry_host::wire(
+            &entry_header,
+            services.clone(),
+            |this: &Self, cx| this.entry_target(cx),
+            cx,
+        );
         let scroll = SmoothScrollHandle::new();
         Self {
             images,
@@ -193,7 +217,36 @@ impl RemoteWorkView {
             scroll,
             services,
             add_as,
+            entry_header,
         }
+    }
+
+    /// The work open, as the "Edit entry" dialog names it.
+    fn entry_target(&self, cx: &App) -> Option<OpenEntryDialog> {
+        let PageState::Ready(d) = self.tracked.state() else {
+            return None;
+        };
+        let language = self.services.read(cx).title_language();
+        Some(OpenEntryDialog {
+            key: RemoteKey {
+                kind: d.card.media.kind,
+                id: d.card.media.id,
+            },
+            title: d
+                .card
+                .media
+                .title
+                .preferred_in(language)
+                .unwrap_or("?")
+                .to_owned(),
+            cover: covers::best(&d.card.cover),
+        })
+    }
+
+    /// The entry's controls, for tests.
+    #[must_use]
+    pub fn entry_header(&self) -> &Entity<EntryHeader> {
+        &self.entry_header
     }
 
     /// Adds the open work to the lists with `status`, if it may be added.
@@ -483,27 +536,16 @@ impl RemoteWorkView {
             .others_in(language)
             .collect::<Vec<_>>()
             .join(" · ");
-        let status = match &lists.entry {
-            Some(e) => {
-                let total = match d.card.media.kind {
-                    RemoteKind::Anime => d.card.media.episodes,
-                    RemoteKind::Manga => d.card.media.chapters,
-                };
-                let mut args = FluentArgs::new();
-                args.set("count", e.progress.count);
-                let progress = match total {
-                    Some(total) => {
-                        args.set("total", total);
-                        cx.t_args("remote-work-progress-of", &args)
-                    }
-                    None => cx.t_args("remote-work-progress", &args),
-                };
-                status_badge(e.status, tab, BadgeOn::Surface, cx)
-                    .debug_selector(|| "remote-work-status".into())
-                    .child(format!("· {progress}"))
-                    .into_any_element()
-            }
-            None => div()
+        let listed = lists.entry.is_some();
+        let mut controls = Some(lists.controls);
+        let status = if listed {
+            div()
+                .debug_selector(|| "remote-work-status".into())
+                .w_full()
+                .children(controls.take())
+                .into_any_element()
+        } else {
+            div()
                 .debug_selector(|| "remote-work-not-listed".into())
                 .h(px(24.0))
                 .px(theme.spacing.sm)
@@ -516,9 +558,8 @@ impl RemoteWorkView {
                 .font_weight(theme.weights.bold)
                 .text_color(c.text_sub)
                 .child(cx.t("remote-work-not-in-lists"))
-                .into_any_element(),
+                .into_any_element()
         };
-        let listed = lists.entry.is_some();
         div()
             .flex()
             .flex_col()
@@ -554,9 +595,10 @@ impl RemoteWorkView {
                     .items_center()
                     .gap(theme.spacing.sm)
                     .child(status)
-                    .when(!listed, |row| row.children(lists.add)),
+                    .when(!listed, |row| row.children(lists.add).children(controls)),
             )
             .when_some(lists.note, ParentElement::child)
+            .when_some(lists.refusal, ParentElement::child)
             .children(synopsis)
             .into_any_element()
     }
@@ -717,6 +759,22 @@ impl RemoteWorkView {
             details::synopsis(text, width, &self.tracked, window, cx)
         });
         let entry = self.entry(d, cx);
+        let key = RemoteKey {
+            kind: d.card.media.kind,
+            id: d.card.media.id,
+        };
+        let data = entry_host::header_data(
+            self.services.read(cx),
+            key,
+            Some(&d.card.media),
+            entry.as_ref(),
+            d.favourite,
+            header.info_width(cb.width),
+        );
+        // The services may show the entry gone (a removal waits) while
+        // the page read still has it.
+        let entry = entry.filter(|_| data.entry.is_some());
+        self.entry_header.update(cx, |h, cx| h.set(data, cx));
         let lists = Lists {
             add: if entry.is_none() {
                 self.add_action(d, cx)
@@ -725,6 +783,8 @@ impl RemoteWorkView {
             },
             note: self.add_note(d, cx),
             entry,
+            controls: self.entry_header.clone().into_any_element(),
+            refusal: entry_host::refusal_line(&self.services, key, cx),
         };
         let info = Self::info(d, title, language, header, synopsis, lists, cx);
         let t = &self.tracked;
@@ -814,6 +874,10 @@ struct Lists {
     entry: Option<ListEntry>,
     add: Option<AnyElement>,
     note: Option<AnyElement>,
+    /// The entry's controls; for a work not in the lists, the heart.
+    controls: AnyElement,
+    /// Why the last edit did not stay.
+    refusal: Option<AnyElement>,
 }
 
 /// What the header shows: the banner's art, the cover and the details.

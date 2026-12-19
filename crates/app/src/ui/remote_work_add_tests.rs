@@ -373,3 +373,104 @@ fn an_add_the_worker_could_not_queue_comes_off_with_its_reason(cx: &mut TestAppC
     assert!(r.shown("remote-work-add-failure:SignedOut"));
     assert!(r.shown("remote-work-not-listed"));
 }
+
+/// The rig with the work in the lists: added from the page, answered and
+/// sent.
+fn listed_rig(cx: &mut TestAppContext) -> Rig<'_> {
+    let mut r = rig(cx, true);
+    r.click("remote-work-add-planning");
+    r.worker_answers();
+    r.pass();
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning));
+    r
+}
+
+fn view_of(r: &Rig<'_>) -> Option<crate::services::entry::EntryView> {
+    let key = r.key;
+    r.services.read_with(r.cx, |s, _| s.entry_view(key))
+}
+
+#[gpui::test]
+fn the_header_edits_the_entry_at_once(cx: &mut TestAppContext) {
+    let mut r = listed_rig(cx);
+    assert!(r.shown("entry-controls"), "the entry's controls");
+    assert!(!r.shown("remote-work-add-planning"));
+    r.click("entry-progress-plus");
+    // Shown before the worker has seen it, with its side effect.
+    let v = view_of(&r).expect("the entry");
+    assert_eq!(v.values.progress, 1);
+    assert_eq!(v.values.status, Some(domain::tracker::ListStatus::Current));
+    assert!(v.values.started.is_some(), "the start date filled");
+    assert_eq!(r.listed_as(), Some(ListStatus::Current), "the lists too");
+    r.worker_answers();
+    assert_eq!(view_of(&r).map(|v| v.values.progress), Some(1));
+}
+
+#[gpui::test]
+fn the_heart_marks_the_work_a_favourite(cx: &mut TestAppContext) {
+    let mut r = listed_rig(cx);
+    let key = r.key;
+    let before = r.services.read_with(r.cx, |s, _| s.favourite(key, None));
+    let header = r.view.read_with(r.cx, |v, _| v.entry_header().clone());
+    header.update(
+        r.cx,
+        super::super::entry::header::EntryHeader::toggle_favourite,
+    );
+    r.draw();
+    let after = r.services.read_with(r.cx, |s, _| s.favourite(key, None));
+    assert_ne!(after, before);
+    assert_eq!(after, Some(!before.unwrap_or(false)));
+}
+
+#[gpui::test]
+fn a_removal_undone_within_the_window_keeps_the_entry(cx: &mut TestAppContext) {
+    let mut r = listed_rig(cx);
+    let key = r.key;
+    let until = r
+        .services
+        .update(r.cx, |s, cx| s.delete_entry(key, cx))
+        .expect("removed");
+    assert!(until > std::time::SystemTime::now());
+    r.draw();
+    assert_eq!(r.listed_as(), None, "gone from the lists at once");
+    assert!(r.shown("remote-work-not-listed"));
+    assert!(r.services.update(r.cx, |s, cx| s.undo_delete(key, cx)));
+    r.draw();
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning), "back at once");
+    assert!(r.shown("entry-controls"));
+    r.worker_answers();
+    r.pass();
+    assert_eq!(r.listed_as(), Some(ListStatus::Planning), "never removed");
+    assert!(view_of(&r).is_some_and(|v| v.deleting.is_none()));
+}
+
+#[gpui::test]
+fn the_entry_controls_fit_the_header_at_any_window(cx: &mut TestAppContext) {
+    let mut r = listed_rig(cx);
+    for (w, h) in [(880.0, 600.0), (2560.0, 1440.0)] {
+        r.cx.simulate_resize(gpui::size(px(w), px(h)));
+        r.draw();
+        r.draw();
+        let info = r.cx.debug_bounds("work-info").expect("the details");
+        let top = r.cx.debug_bounds("work-top").expect("the header");
+        for part in [
+            "entry-controls",
+            "entry-lists",
+            "entry-edit",
+            "entry-progress-plus",
+        ] {
+            let b =
+                r.cx.debug_bounds(part)
+                    .unwrap_or_else(|| panic!("{w}x{h}: {part} is drawn"));
+            assert!(
+                b.left() >= info.left() - px(0.5) && b.right() <= info.right() + px(0.5),
+                "{w}x{h}: {part} {b:?} outside {info:?}"
+            );
+            assert!(b.right() <= px(w), "{w}x{h}: {part} past the window");
+        }
+        if w > 2000.0 {
+            let margins = (top.left(), px(w) - top.right());
+            assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
+        }
+    }
+}

@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use gpui::{AnyView, AppContext as _, Bounds, TestAppContext, VisualTestContext};
+use gpui::{AnyView, Bounds, TestAppContext, VisualTestContext};
 use tracker::{ListStatus, MediaKind as RKind, fake as entries, sync::WorkKey as RemoteKey};
 
 use super::*;

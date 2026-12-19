@@ -9,5 +9,9 @@
 pub mod controls;
 pub mod dialog;
 pub mod header;
+pub mod host;
 pub mod model;
+#[cfg(test)]
+mod root_tests;
 pub mod score;
+pub mod undo;
