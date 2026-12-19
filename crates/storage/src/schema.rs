@@ -252,6 +252,58 @@ const V6: &str = r"
 ALTER TABLE tracker_links ADD COLUMN rewatch_from INTEGER CHECK (rewatch_from >= 0);
 ";
 
+/// Version 7: editing the user's own entry (ADR 0016, entry fields).
+///
+/// - `entry_edits` is the entry outbox: one row per work, account and
+///   field, with the value to set, the tracker's value when the user
+///   first changed it (`base`) and, for a removal, the end of its undo
+///   window (`not_before`, cleared once the window ran out while the app
+///   was open). A side effect names the field that caused it (`cause`).
+///   Values are encoded by `storage::entry`.
+///   A newer edit of the same field replaces the row with a new id at the
+///   back of the queue, keeping the base. An edit back to the base
+///   deletes the row. A removal (`field = 'delete'`) and a favourite
+///   (`'favourite'`) are rows of their own. Rows are kept, like the
+///   outbox's, until their account has them: another account's are held.
+/// - `entry_conflicts` holds the fields both sides changed to different
+///   values: one row per work, account and field, with the base, both
+///   values and when each changed. A removal's question also keeps the
+///   tracker's entry as it is now (`remote_entry`).
+const V7: &str = r"
+CREATE TABLE entry_edits (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    tracker     TEXT NOT NULL,
+    owner       TEXT NOT NULL CHECK (length(owner) BETWEEN 1 AND 128),
+    remote_kind TEXT NOT NULL CHECK (remote_kind IN ('manga', 'anime')),
+    remote_id   TEXT NOT NULL CHECK (length(remote_id) BETWEEN 1 AND 256),
+    field       TEXT NOT NULL CHECK (length(field) BETWEEN 1 AND 1024),
+    value       TEXT NOT NULL,
+    base        TEXT NOT NULL,
+    not_before  INTEGER,
+    cause       TEXT CHECK (cause IS NULL OR length(cause) BETWEEN 1 AND 1024),
+    enqueued_at INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error  TEXT,
+    UNIQUE (tracker, owner, remote_kind, remote_id, field)
+) STRICT;
+CREATE INDEX entry_edits_owner ON entry_edits (tracker, owner);
+
+CREATE TABLE entry_conflicts (
+    tracker      TEXT NOT NULL,
+    owner        TEXT NOT NULL CHECK (length(owner) BETWEEN 1 AND 128),
+    remote_kind  TEXT NOT NULL CHECK (remote_kind IN ('manga', 'anime')),
+    remote_id    TEXT NOT NULL CHECK (length(remote_id) BETWEEN 1 AND 256),
+    field        TEXT NOT NULL CHECK (length(field) BETWEEN 1 AND 1024),
+    base         TEXT NOT NULL,
+    local        TEXT NOT NULL,
+    local_at     INTEGER NOT NULL,
+    remote       TEXT NOT NULL,
+    remote_entry TEXT,
+    remote_at    INTEGER,
+    PRIMARY KEY (tracker, owner, remote_kind, remote_id, field)
+) STRICT;
+";
+
 const LIST: &[M<'static>] = &[
     M::up(V1).foreign_key_check(),
     M::up(V2),
@@ -259,6 +311,7 @@ const LIST: &[M<'static>] = &[
     M::up(V4).foreign_key_check(),
     M::up(V5),
     M::up(V6),
+    M::up(V7),
 ];
 
 /// Every migration, oldest first.

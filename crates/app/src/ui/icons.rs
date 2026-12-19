@@ -76,11 +76,31 @@ pub enum Icon {
     Filters,
     /// A note.
     Info,
+    /// A favourite.
+    Heart,
+    /// Edit.
+    Pencil,
+    /// Hidden from view.
+    EyeOff,
+    /// Undo.
+    Undo,
+    /// One more, add.
+    Plus,
+    /// Delete.
+    Trash,
+    /// Private.
+    Lock,
+    /// Liked.
+    Smile,
+    /// Neutral.
+    Meh,
+    /// Disliked.
+    Frown,
 }
 
 impl Icon {
     /// Every icon, for the asset table and its tests.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 40] = [
         Self::Home,
         Self::Library,
         Self::Discover,
@@ -111,6 +131,16 @@ impl Icon {
         Self::Minus,
         Self::Filters,
         Self::Info,
+        Self::Heart,
+        Self::Pencil,
+        Self::EyeOff,
+        Self::Undo,
+        Self::Plus,
+        Self::Trash,
+        Self::Lock,
+        Self::Smile,
+        Self::Meh,
+        Self::Frown,
     ];
 
     /// The asset path GPUI loads it from.
@@ -147,6 +177,16 @@ impl Icon {
             Self::Minus => "icons/minus.svg",
             Self::Filters => "icons/sliders-horizontal.svg",
             Self::Info => "icons/info.svg",
+            Self::Heart => "icons/heart.svg",
+            Self::Pencil => "icons/pencil.svg",
+            Self::EyeOff => "icons/eye-off.svg",
+            Self::Undo => "icons/undo-2.svg",
+            Self::Plus => "icons/plus.svg",
+            Self::Trash => "icons/trash-2.svg",
+            Self::Lock => "icons/lock.svg",
+            Self::Smile => "icons/smile.svg",
+            Self::Meh => "icons/meh.svg",
+            Self::Frown => "icons/frown.svg",
         }
     }
 
@@ -189,6 +229,16 @@ impl Icon {
             Self::Minus => file!("minus"),
             Self::Filters => file!("sliders-horizontal"),
             Self::Info => file!("info"),
+            Self::Heart => file!("heart"),
+            Self::Pencil => file!("pencil"),
+            Self::EyeOff => file!("eye-off"),
+            Self::Undo => file!("undo-2"),
+            Self::Plus => file!("plus"),
+            Self::Trash => file!("trash-2"),
+            Self::Lock => file!("lock"),
+            Self::Smile => file!("smile"),
+            Self::Meh => file!("meh"),
+            Self::Frown => file!("frown"),
         }
     }
 }

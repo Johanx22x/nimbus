@@ -129,6 +129,7 @@ impl CatalogFake {
             started: None,
             ended: None,
             list_entry: None,
+            favourite: None,
             updated_at: Some(1),
         });
         RemoteKey {

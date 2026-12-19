@@ -11,6 +11,7 @@ pub mod conflicts;
 pub mod cover;
 pub mod cover_row;
 pub mod discover;
+pub mod entry;
 pub mod episode_list;
 pub mod first_run;
 pub mod folders;
@@ -31,6 +32,7 @@ pub mod scrollbar;
 pub mod select;
 pub mod settings;
 pub mod sidebar;
+pub mod text_area;
 #[cfg(test)]
 mod title_language_tests;
 pub mod tracked;

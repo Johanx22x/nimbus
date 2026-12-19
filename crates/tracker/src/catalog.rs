@@ -182,6 +182,11 @@ pub struct MediaDetails {
     /// leaves it out.
     #[serde(skip)]
     pub list_entry: Option<ListEntry>,
+    /// Whether the logged-in user has the work among their favourites;
+    /// `None` without a token. Never serialised, like
+    /// [`MediaDetails::list_entry`].
+    #[serde(skip)]
+    pub favourite: Option<bool>,
     /// When the tracker last changed the work, in seconds since the Unix
     /// epoch, if it says: what [`crate::Tracker::media_versions`] is
     /// compared with.
@@ -673,6 +678,7 @@ mod tests {
             status,
             progress: Progress::default(),
             score: None,
+            format_score: None,
             updated_at: None,
             custom_lists: Vec::new(),
             hidden_from_status_lists: false,

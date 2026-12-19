@@ -322,3 +322,116 @@ fn a_removal_on_the_tracker_says_so(cx: &mut TestAppContext) {
     open_dialog(&mut worker, cx);
     assert!(cx.debug_bounds("conflict-removed").is_some());
 }
+
+/// An entry question about the anime 1, the score here against the
+/// tracker's, for the account whose lists are shown.
+fn entry_question(services: &Entity<Services>, cx: &mut VisualTestContext) {
+    use domain::entry::{EntryConflict, EntryField, FieldValue, FormatScore, ScoreFormat};
+    let owner = services.read_with(cx, |s, _| s.remote().owner);
+    let key = crate::services::entry::entry_key(tracker::sync::WorkKey {
+        kind: tracker::MediaKind::Anime,
+        id: tracker::RemoteId(1),
+    });
+    let score = |t| FieldValue::Score(FormatScore::new(ScoreFormat::Point10Decimal, t));
+    let edits = crate::services::entry::EntryEdits {
+        owner,
+        score_format: Some(ScoreFormat::Point10Decimal),
+        conflicts: vec![EntryConflict {
+            key,
+            field: EntryField::Score,
+            base: score(70),
+            device: score(85),
+            device_at: domain::time::Timestamp::from_system_time(SystemTime::now()),
+            tracker: score(60),
+            tracker_entry: None,
+            tracker_at: None,
+        }],
+        ..crate::services::entry::EntryEdits::default()
+    };
+    services.update(cx, |s, cx| {
+        s.apply(Event::Entries(std::sync::Arc::new(edits)), cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn an_entry_question_shows_both_values_and_settles_with_a_choice(cx: &mut TestAppContext) {
+    init(cx);
+    let (_f, services, mut worker) = waiting(cx);
+    let (root, cx) = root(&services, 1280.0, 800.0, cx);
+    // A pass reads the account's lists, so they are shown.
+    worker.pump();
+    worker.pass();
+    cx.run_until_parked();
+    entry_question(&services, cx);
+    assert_eq!(
+        services.read_with(cx, |s, _| s.entry_conflicts().len()),
+        1,
+        "the account's question"
+    );
+    open_dialog(&mut worker, cx);
+    assert!(cx.debug_bounds("conflict-entry-row").is_some());
+    assert!(cx.debug_bounds("conflict-entry-field").is_some());
+    // The reading question first, then the entry's.
+    let reading = bounds(cx, "conflict-row");
+    let entry = bounds(cx, "conflict-entry-row");
+    assert!(reading.bottom() <= entry.top());
+    click(cx, "conflict-entry-keep-device");
+    assert_eq!(worker.pump(), 1, "the choice went to the worker");
+    assert!(root.read_with(cx, |r, _| r.conflict_dialog().is_some()));
+}
+
+#[gpui::test]
+fn an_entry_questions_choices_are_reached_with_tab(cx: &mut TestAppContext) {
+    init(cx);
+    let (_f, services, mut worker) = waiting(cx);
+    let (root, cx) = root(&services, 1280.0, 800.0, cx);
+    worker.pump();
+    worker.pass();
+    cx.run_until_parked();
+    entry_question(&services, cx);
+    open_dialog(&mut worker, cx);
+    // Past the reading question's two choices, to the entry's second.
+    for _ in 0..4 {
+        press(cx, "tab");
+    }
+    press(cx, "enter");
+    assert_eq!(worker.pump(), 1, "the choice went to the worker");
+    cx.run_until_parked();
+    assert_eq!(
+        services.read_with(cx, |s, _| s.entry_conflicts().len()),
+        0,
+        "the entry's question settled"
+    );
+    assert!(
+        root.read_with(cx, |r, _| r.conflict_dialog().is_some()),
+        "the reading question still waits"
+    );
+}
+
+#[gpui::test]
+fn an_entry_question_names_a_work_no_longer_listed(cx: &mut TestAppContext) {
+    init(cx);
+    let (_f, services, mut worker) = waiting(cx);
+    let (_root, cx) = root(&services, 1280.0, 800.0, cx);
+    worker.pump();
+    worker.pass();
+    cx.run_until_parked();
+    // The work page read it, though the lists do not hold it.
+    let media = tracker::fake::entry(
+        tracker::MediaKind::Anime,
+        1,
+        "Paper Lantern Road",
+        tracker::ListStatus::Planning,
+        0,
+    )
+    .media;
+    services.update(cx, |s, _| s.note_work(&media));
+    entry_question(&services, cx);
+    open_dialog(&mut worker, cx);
+    assert!(
+        cx.debug_bounds("conflict-entry-title:Paper Lantern Road")
+            .is_some(),
+        "named from the page"
+    );
+}

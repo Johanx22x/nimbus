@@ -55,9 +55,10 @@ pub use editor::{ListOp, PlannedMutation};
 pub use error::{Error, UnexpectedChange};
 pub use image::{CoverImages, ImageUrl, Rgb};
 pub use model::{
-    Capabilities, EntryDetails, EntryId, EntryUpdate, ListEntry, ListStatus, MAX_LIST_NAME, Media,
-    MediaKind, PartialDate, Progress, RemoteId, Score, Title, TitleForm, TitleLanguage, UserId,
-    Viewer, same_list_name, valid_list_name,
+    Capabilities, EntryDetails, EntryId, EntryUpdate, EntryWrite, Favourite, FormatScore,
+    ListEntry, ListOptions, ListStatus, MAX_LIST_NAME, Media, MediaKind, PartialDate, Progress,
+    RemoteId, Score, ScoreFormat, Title, TitleForm, TitleLanguage, UserId, Viewer, same_list_name,
+    valid_list_name,
 };
 pub use token::AccessToken;
 
@@ -385,6 +386,74 @@ pub trait Tracker: Send + Sync {
         _media: RemoteId,
     ) -> Result<bool, Error> {
         Err(Error::Unsupported("removing entries"))
+    }
+
+    /// The account's score format and list names, read fresh, in one
+    /// request where the tracker allows. The default asks
+    /// [`Tracker::custom_lists`] for each kind and knows no format.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn list_options(&self, token: &AccessToken) -> Result<ListOptions, Error> {
+        let mut out = ListOptions::default();
+        if self.capabilities().custom_lists {
+            for kind in [MediaKind::Anime, MediaKind::Manga] {
+                out.custom_lists
+                    .insert(kind, self.custom_lists(token, kind)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes the fields `write` sets on one entry, creating it if
+    /// needed, and returns the entry as the tracker now has it. Never
+    /// creates a custom list: a name that is not one of the user's lists
+    /// is refused.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] for a write that sets nothing, or a value the
+    ///   tracker cannot take.
+    /// - [`Error::NotFound`] for a list name that is not the user's.
+    /// - [`Error::Unsupported`] without [`Capabilities::edit_entries`].
+    fn save_entry(&self, _token: &AccessToken, _write: &EntryWrite) -> Result<ListEntry, Error> {
+        Err(Error::Unsupported("editing entries"))
+    }
+
+    /// Whether a work is one of the user's favourites, read fresh.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no such work; [`Error::Unsupported`]
+    /// without [`Capabilities::favourites`].
+    fn favourite(
+        &self,
+        _token: &AccessToken,
+        _kind: MediaKind,
+        _media: RemoteId,
+    ) -> Result<Favourite, Error> {
+        Err(Error::Unsupported("favourites"))
+    }
+
+    /// Makes a work one of the user's favourites, or not, and returns the
+    /// state after. Idempotent: the state is read first and changed only
+    /// when it differs, and read again after, so asking twice changes it
+    /// once. A change made elsewhere at the same moment can leave the
+    /// state read after other than `on`: the caller tries again later.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Conflict`] when the tracker blocks it.
+    /// - [`Error::Unsupported`] without [`Capabilities::favourites`].
+    fn set_favourite(
+        &self,
+        _token: &AccessToken,
+        _kind: MediaKind,
+        _media: RemoteId,
+        _on: bool,
+    ) -> Result<Favourite, Error> {
+        Err(Error::Unsupported("favourites"))
     }
 
     /// The names of the user's own lists of one kind, read fresh.

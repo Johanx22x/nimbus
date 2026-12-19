@@ -522,7 +522,7 @@ impl ActivityIndicator {
 
     /// How many works wait for the user's choice.
     fn conflicts(&self, cx: &App) -> usize {
-        self.services.read(cx).status().conflicts.len()
+        self.services.read(cx).conflict_count()
     }
 
     /// `mark`, with a small accent dot at its corner while `conflicts`

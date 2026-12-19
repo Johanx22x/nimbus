@@ -1017,6 +1017,7 @@ mod tests {
             status,
             progress: prog(count, 0),
             score: None,
+            format_score: None,
             updated_at: Some(t(at)),
             custom_lists: vec![],
             hidden_from_status_lists: false,

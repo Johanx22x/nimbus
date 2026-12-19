@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The list dialog: "New list" and "Add to list". Every change goes
+//! The list dialog: "New list". Every change goes
 //! through the tracker crate's list editor, and nothing is sent before
 //! the user has seen the dry run: the exact changes, as the tracker would
 //! receive them, behind a confirm button. The editor then checks the
@@ -13,9 +13,7 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use tracker::{
-    Error, MAX_LIST_NAME, MediaKind, PlannedMutation, RemoteId, UserId, valid_list_name,
-};
+use tracker::{Error, MAX_LIST_NAME, MediaKind, PlannedMutation, UserId, valid_list_name};
 
 use super::{
     ghost_button,
@@ -38,17 +36,6 @@ use crate::{
 pub enum OpenListDialog {
     /// Make a new list of this kind.
     Create(MediaKind),
-    /// Add a work to one of the user's lists.
-    AddTo {
-        /// Anime or manga.
-        kind: MediaKind,
-        /// The work on the tracker.
-        media: RemoteId,
-        /// The lists it is in now.
-        current: Vec<String>,
-        /// The user's lists of this kind.
-        available: Vec<String>,
-    },
 }
 
 /// What the dialog tells the root.
@@ -69,8 +56,6 @@ pub enum DialogEvent {
 enum Step {
     /// Typing a name.
     Edit,
-    /// Picking a list to add the work to.
-    Pick,
     /// Asking for the dry run.
     Checking,
     /// Showing what would be sent.
@@ -178,20 +163,6 @@ pub fn list_label_in(names: &[String], name: &str, cx: &gpui::App) -> SharedStri
     }
 }
 
-/// The positions in `available` of the lists a work is not in yet. The
-/// position, not the place among the free ones, picks the swatch, so a
-/// list keeps the colour the library and the work page give it.
-fn free_lists<'a>(
-    available: &'a [String],
-    current: &'a [String],
-) -> impl Iterator<Item = usize> + 'a {
-    available
-        .iter()
-        .enumerate()
-        .filter(move |(_, n)| !current.contains(n))
-        .map(|(ix, _)| ix)
-}
-
 impl ListDialog {
     /// A dialog for `request`.
     pub fn new(
@@ -200,25 +171,19 @@ impl ListDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (step, field) = match request {
-            OpenListDialog::Create(_) => {
-                let field =
-                    cx.new(|cx| TextField::new(cx.t("list-name-placeholder"), MAX_LIST_NAME, cx));
-                cx.subscribe(&field, |this, _, event, cx| match event {
-                    FieldEvent::Submit => this.check_name(cx),
-                    FieldEvent::Cancel => cx.emit(DialogEvent::Close),
-                    FieldEvent::Changed => {
-                        this.hint = None;
-                        cx.notify();
-                    }
-                })
-                .detach();
-                let handle = gpui::Focusable::focus_handle(field.read(cx), cx);
-                window.focus(&handle, cx);
-                (Step::Edit, Some(field))
+        let field = cx.new(|cx| TextField::new(cx.t("list-name-placeholder"), MAX_LIST_NAME, cx));
+        cx.subscribe(&field, |this, _, event, cx| match event {
+            FieldEvent::Submit => this.check_name(cx),
+            FieldEvent::Cancel => cx.emit(DialogEvent::Close),
+            FieldEvent::Changed => {
+                this.hint = None;
+                cx.notify();
             }
-            OpenListDialog::AddTo { .. } => (Step::Pick, None),
-        };
+        })
+        .detach();
+        let handle = gpui::Focusable::focus_handle(field.read(cx), cx);
+        window.focus(&handle, cx);
+        let (step, field) = (Step::Edit, Some(field));
         let owner = services.read(cx).remote().owner;
         let trap = cx.focus_handle();
         super::hold_focus(&trap, cx);
@@ -261,7 +226,8 @@ impl ListDialog {
 
     /// Checks the typed name, then asks for the dry run.
     pub fn check_name(&mut self, cx: &mut Context<Self>) {
-        let (OpenListDialog::Create(kind), Some(field)) = (&self.request, &self.field) else {
+        let OpenListDialog::Create(kind) = &self.request;
+        let Some(field) = &self.field else {
             return;
         };
         let name = field.read(cx).text().to_owned();
@@ -271,19 +237,6 @@ impl ListDialog {
             return;
         }
         let edit = ListEdit::Create { kind: *kind, name };
-        self.plan(edit, cx);
-    }
-
-    /// Picks `list` to add the work to, then asks for the dry run.
-    pub fn pick(&mut self, list: &str, cx: &mut Context<Self>) {
-        let OpenListDialog::AddTo { kind, media, .. } = &self.request else {
-            return;
-        };
-        let edit = ListEdit::Add {
-            kind: *kind,
-            media: *media,
-            list: list.to_owned(),
-        };
         self.plan(edit, cx);
     }
 
@@ -346,10 +299,7 @@ impl ListDialog {
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
-        self.step = match self.request {
-            OpenListDialog::Create(_) => Step::Edit,
-            OpenListDialog::AddTo { .. } => Step::Pick,
-        };
+        self.step = Step::Edit;
         cx.notify();
     }
 
@@ -385,48 +335,6 @@ impl ListDialog {
                     )
                 })
                 .into_any_element(),
-            Step::Pick => {
-                let OpenListDialog::AddTo {
-                    current, available, ..
-                } = &self.request
-                else {
-                    return div().into_any_element();
-                };
-                let labels = list_labels(available, cx);
-                let free: Vec<_> = free_lists(available, current)
-                    .map(|ix| (ix, available[ix].clone(), labels[ix].clone()))
-                    .collect();
-                if free.is_empty() {
-                    return note(cx.t("list-pick-none")).into_any_element();
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(note(cx.t("list-pick-note")))
-                    .children(free.into_iter().map(|(i, name, label)| {
-                        div()
-                            .id(("pick", i))
-                            .min_h(px(40.0))
-                            .px(theme.spacing.md)
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .rounded(px(8.0))
-                            .text_color(c.text_sub)
-                            .hover(move |s| s.bg(c.surface_raised))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| this.pick(&name, cx)))
-                            .child(
-                                div()
-                                    .size(px(9.0))
-                                    .rounded(px(3.0))
-                                    .bg(super::library::swatch(i)),
-                            )
-                            .child(label)
-                    }))
-                    .into_any_element()
-            }
             Step::Checking | Step::Applying => div()
                 .flex()
                 .items_center()
@@ -509,10 +417,7 @@ impl Render for ListDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let title = cx.t(match self.request {
-            OpenListDialog::Create(_) => "list-new-title",
-            OpenListDialog::AddTo { .. } => "list-add-title",
-        });
+        let title = cx.t("list-new-title");
         let body = self.body(cx);
         let cancel = ghost_button(
             "dialog-cancel",
@@ -618,88 +523,15 @@ impl Render for ListDialog {
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
-    use tracker::fake::FakeWrite;
 
     use super::*;
-
-    use crate::services::{Config, session::Fixed, sync::tests as fixtures};
-
-    #[test]
-    fn a_free_list_keeps_its_position_for_its_colour() {
-        let available: Vec<String> = ["Weekend", "Comfort", "Classics"]
-            .map(String::from)
-            .to_vec();
-        let current = vec!["Weekend".to_owned()];
-        // Comfort is second in the library, so it keeps the second swatch
-        // even though it is the first list left to pick.
-        assert_eq!(free_lists(&available, &current).collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(free_lists(&available, &[]).count(), 3);
-    }
-
-    #[gpui::test]
-    fn adding_to_a_list_shows_the_new_set_and_sends_it_only_on_confirm(cx: &mut TestAppContext) {
-        crate::ui::library::tests::init(cx);
-        let f = fixtures::fixture();
-        let fake = f.fake.clone();
-        let config = Config {
-            store: Some(f.store.clone()),
-            tracker: Some(fake.clone()),
-            tokens: Box::new(Fixed(Some(fixtures::token()))),
-            folders: Vec::new(),
-            backup_dir: f.backups.clone(),
-            debounce: std::time::Duration::ZERO,
-        };
-        let mut worker = None;
-        let services = cx.new(|cx| {
-            let (s, w) = Services::start_inline(config, cx);
-            worker = w;
-            s
-        });
-        let mut worker = worker.unwrap();
-        worker.pump();
-        worker.pass();
-        cx.run_until_parked();
-        let request = OpenListDialog::AddTo {
-            kind: MediaKind::Manga,
-            media: RemoteId(10),
-            current: Vec::new(),
-            available: vec!["Weekend reads".into()],
-        };
-        let (dialog, cx) =
-            cx.add_window_view(|window, cx| ListDialog::new(services.clone(), request, window, cx));
-        cx.run_until_parked();
-        dialog.update(cx, |d, cx| d.pick("Weekend reads", cx));
-        assert_eq!(worker.pump(), 1);
-        cx.run_until_parked();
-        dialog.read_with(cx, |d, _| {
-            let planned = d.reviewing().expect("the dry run is shown");
-            assert_eq!(planned.len(), 1);
-        });
-        assert_eq!(fake.writes(), Vec::<FakeWrite>::new());
-        dialog.update(cx, ListDialog::confirm);
-        assert_eq!(worker.pump(), 1);
-        cx.run_until_parked();
-        assert_eq!(
-            fake.writes(),
-            [FakeWrite::SetEntryLists {
-                kind: MediaKind::Manga,
-                media: RemoteId(10),
-                lists: vec!["Weekend reads".into()],
-            }]
-        );
-    }
 
     #[gpui::test]
     fn tab_never_leaves_the_dialog(cx: &mut TestAppContext) {
         crate::ui::library::tests::init(cx);
         cx.update(|cx| cx.bind_keys(crate::ui::focus_key_bindings()));
         let services = cx.new(|_| Services::detached());
-        let request = OpenListDialog::AddTo {
-            kind: MediaKind::Manga,
-            media: RemoteId(10),
-            current: Vec::new(),
-            available: vec!["Weekend reads".into()],
-        };
+        let request = OpenListDialog::Create(MediaKind::Manga);
         let (host, cx) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
@@ -879,14 +711,29 @@ mod tests {
     fn the_wheel_scrolls_a_long_dialog_smoothly(cx: &mut TestAppContext) {
         crate::ui::library::tests::init(cx);
         let services = cx.new(|_| Services::detached());
-        let request = OpenListDialog::AddTo {
-            kind: MediaKind::Manga,
-            media: RemoteId(10),
-            current: Vec::new(),
-            available: (1..=30).map(|n| format!("Shelf {n}")).collect(),
-        };
+        let request = OpenListDialog::Create(MediaKind::Manga);
         let (dialog, cx) =
             cx.add_window_view(|window, cx| ListDialog::new(services.clone(), request, window, cx));
+        cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+        // A review taller than the window.
+        let planned: Vec<PlannedMutation> = (0..20)
+            .map(|n| PlannedMutation {
+                operation: format!("SaveList{n}"),
+                document: String::new(),
+                variables: serde_json::json!({ "name": format!("Shelf {n}"), "kind": "MANGA" }),
+            })
+            .collect();
+        dialog.update(cx, |d, cx| {
+            d.step = Step::Review(
+                ListEdit::Create {
+                    kind: MediaKind::Manga,
+                    name: "Shelf".into(),
+                },
+                planned,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
         let scroll = dialog.read_with(cx, |d, _| d.scroll.clone());
         crate::scroll::testing::assert_wheel_is_eased(
             cx,

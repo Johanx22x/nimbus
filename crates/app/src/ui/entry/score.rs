@@ -1,0 +1,846 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The score control, in the account's format: [`ScoreEditor`] is the
+//! control itself, as the dialog shows it; [`ScoreMenu`] is the header's
+//! box that opens it in a popover.
+//!
+//! From the keyboard: the stepped formats (100 points, ten with
+//! decimals) take a typed number, the arrows step by one step and Page
+//! Up/Down by ten points; the one-click formats take their digit keys
+//! (1–9 and 0 for 10, 1–5 stars, 1–3 faces) and the arrows move along
+//! the row. Escape closes the popover.
+
+use std::rc::Rc;
+
+use gpui::{
+    Anchor, App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Render, SharedString, Styled, Window, anchored, canvas, deferred, div, point,
+    prelude::FluentBuilder as _, px, relative,
+};
+
+use super::{
+    controls::{self, DISABLED},
+    model::{self, FormatScore, ScoreFormat},
+};
+use crate::{
+    i18n::Translate as _,
+    theme::Theme,
+    ui::{
+        icons::{Icon, icon},
+        input::{FieldEvent, TextField},
+    },
+};
+
+/// The score was set, or cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScoreSet(pub Option<FormatScore>);
+
+/// What a key does to `score` in `format`: the new score, or `None`
+/// when the key is not the control's.
+#[must_use]
+pub fn key_score(
+    format: ScoreFormat,
+    score: Option<FormatScore>,
+    key: &str,
+) -> Option<Option<FormatScore>> {
+    let page = match format {
+        ScoreFormat::Point100 => 10,
+        _ => 2,
+    };
+    let stepped = model::stepped(format);
+    match key {
+        "left" | "down" => Some(model::step_score(format, score, -1)),
+        "right" | "up" => Some(model::step_score(format, score, 1)),
+        "pageup" if stepped => Some(model::step_score(format, score, page)),
+        "pagedown" if stepped => Some(model::step_score(format, score, -page)),
+        "backspace" | "delete" if !stepped => Some(None),
+        _ => model::key_score(format, key).map(Some),
+    }
+}
+
+/// The score control.
+pub struct ScoreEditor {
+    id: SharedString,
+    format: ScoreFormat,
+    score: Option<FormatScore>,
+    enabled: bool,
+    /// The typed value, for the stepped formats.
+    field: Entity<TextField>,
+    /// Set while the field is rewritten from the score, so the rewrite
+    /// is not read back as typing.
+    syncing: bool,
+    focus: FocusHandle,
+}
+
+impl EventEmitter<ScoreSet> for ScoreEditor {}
+
+impl Focusable for ScoreEditor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ScoreEditor {
+    /// A control `id` for `score` in `format`.
+    pub fn new(
+        id: impl Into<SharedString>,
+        format: ScoreFormat,
+        score: Option<FormatScore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let field = cx.new(|cx| TextField::new("–".into(), 5, cx));
+        cx.subscribe(&field, |this, field, event, cx| {
+            if this.syncing || *event != FieldEvent::Changed {
+                return;
+            }
+            let typed = field.read(cx).text().to_owned();
+            if let Some(score) = model::parse_score(this.format, &typed)
+                && score != this.score
+            {
+                this.score = score;
+                cx.emit(ScoreSet(score));
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut this = Self {
+            id: id.into(),
+            format,
+            score,
+            enabled: true,
+            field,
+            syncing: false,
+            focus: cx.focus_handle(),
+        };
+        this.sync_field(cx);
+        this
+    }
+
+    /// The score shown.
+    #[must_use]
+    pub fn score(&self) -> Option<FormatScore> {
+        self.score
+    }
+
+    /// The format shown.
+    #[must_use]
+    pub fn format(&self) -> ScoreFormat {
+        self.format
+    }
+
+    /// The typed value's field, for tests.
+    #[cfg(test)]
+    pub(crate) fn field(&self) -> &Entity<TextField> {
+        &self.field
+    }
+
+    /// Shows `score` in `format`, without reporting it.
+    pub fn show(
+        &mut self,
+        format: ScoreFormat,
+        score: Option<FormatScore>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.format == format && self.score == score {
+            return;
+        }
+        // The same score typed another way ("8,5" for "8.5") stays as
+        // typed.
+        let typed = model::parse_score(self.format, self.field.read(cx).text());
+        let same_format = self.format == format;
+        self.format = format;
+        self.score = score;
+        if !same_format || typed != Some(score) {
+            self.sync_field(cx);
+        }
+        cx.notify();
+    }
+
+    /// Whether it can be used.
+    pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.enabled = enabled;
+        cx.notify();
+    }
+
+    /// Sets the score as the user does, and reports it.
+    pub fn set(&mut self, score: Option<FormatScore>, cx: &mut Context<Self>) {
+        if !self.enabled {
+            return;
+        }
+        let score = score.and_then(|s| s.in_format(self.format));
+        let changed = score != self.score;
+        self.score = score;
+        self.sync_field(cx);
+        if changed {
+            cx.emit(ScoreSet(score));
+        }
+        cx.notify();
+    }
+
+    fn sync_field(&mut self, cx: &mut Context<Self>) {
+        let text = model::field_text(self.format, self.score);
+        if self.field.read(cx).text() == text {
+            return;
+        }
+        self.syncing = true;
+        self.field.update(cx, |f, cx| {
+            f.clear(cx);
+            f.insert(&text, cx);
+        });
+        self.syncing = false;
+    }
+
+    /// Handles a key pressed on the control. Returns whether it was the
+    /// control's.
+    pub fn key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match key_score(self.format, self.score, key) {
+            Some(score) => {
+                self.set(score, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn key_down(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+        if e.keystroke.modifiers.modified() {
+            return;
+        }
+        // Typing in the field is the field's, digits included.
+        let key = e.keystroke.key.as_str();
+        let typing =
+            model::stepped(self.format) && !matches!(key, "up" | "down" | "pageup" | "pagedown");
+        if typing {
+            return;
+        }
+        if self.key(key, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn stepped(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let id = self.id.clone();
+        let enabled = self.enabled;
+        let this = cx.entity().downgrade();
+        let set = {
+            let this = this.clone();
+            Rc::new(
+                move |s: Option<FormatScore>, _: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |t, cx| t.set(s, cx));
+                },
+            ) as controls::OnScore
+        };
+        let step = |by: i32| {
+            let this = this.clone();
+            Rc::new(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |t, cx| {
+                    let s = model::step_score(t.format, t.score, by);
+                    t.set(s, cx);
+                });
+            }) as controls::OnClick
+        };
+        let stepper = controls::Stepper {
+            id: format!("{id}-step").into(),
+            value: SharedString::default(),
+            of: model::out_of(self.format).map(SharedString::from),
+            can_less: self.score.is_some(),
+            can_more: self
+                .score
+                .is_none_or(|s| s.tenths() < self.format.max_tenths()),
+            enabled,
+            less: step(-1),
+            more: step(1),
+        };
+        let focused = self.field.focus_handle(cx).is_focused(window);
+        let value = div()
+            .h(px(36.0))
+            .px(theme.spacing.sm)
+            .flex()
+            .items_center()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if focused { c.accent } else { c.border_strong })
+            .bg(c.background)
+            .font_weight(theme.weights.bold)
+            .map(|d| {
+                if enabled {
+                    d.child(self.field.clone())
+                } else {
+                    d.opacity(DISABLED)
+                        .child(model::field_text(self.format, self.score))
+                }
+            });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .child(stepper.boxed(value, cx))
+            .child(controls::slider(
+                &format!("{id}-slider"),
+                self.format,
+                self.score,
+                enabled,
+                cx,
+                &set,
+            ))
+    }
+}
+
+impl Render for ScoreEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let id = self.id.clone();
+        let this = cx.entity().downgrade();
+        let pick = {
+            let this = this.clone();
+            Rc::new(
+                move |s: Option<FormatScore>, _: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |t, cx| t.set(s, cx));
+                },
+            ) as controls::OnScore
+        };
+        let control = if model::stepped(self.format) {
+            self.stepped(window, cx)
+        } else {
+            controls::score_buttons(&id, self.format, self.score, self.enabled, cx, &pick)
+        };
+        let clear = controls::no_score(
+            gpui::ElementId::Name(format!("{id}-clear").into()),
+            self.enabled,
+            cx,
+            move |_, _, cx| {
+                let _ = this.update(cx, |t, cx| t.set(None, cx));
+            },
+        );
+        let selector = format!(
+            "{id}:{}",
+            self.score.map_or_else(String::new, |s| s.to_string())
+        );
+        div()
+            .id(gpui::ElementId::Name(id.clone()))
+            .debug_selector(move || selector.clone())
+            .track_focus(&self.focus)
+            .key_context("ScoreEditor")
+            .on_key_down(cx.listener(|this, e, _, cx| this.key_down(e, cx)))
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.sm)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(theme.spacing.sm)
+                    .child(control)
+                    .child(clear),
+            )
+    }
+}
+
+/// The header's score box: the score in the account's format, opening
+/// the control in a popover under it.
+pub struct ScoreMenu {
+    editor: Entity<ScoreEditor>,
+    /// The score last reported or shown: what the entry holds. The
+    /// popover's changes wait for a mouse-up, Enter or its closing, so a
+    /// drag or a held key is one edit, and a field being retyped sends
+    /// nothing until it is done.
+    committed: Option<FormatScore>,
+    open: bool,
+    enabled: bool,
+    trigger: Bounds<Pixels>,
+    focus: FocusHandle,
+}
+
+impl EventEmitter<ScoreSet> for ScoreMenu {}
+
+impl Focusable for ScoreMenu {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ScoreMenu {
+    /// A closed box for `score` in `format`.
+    pub fn new(format: ScoreFormat, score: Option<FormatScore>, cx: &mut Context<Self>) -> Self {
+        let editor = cx.new(|cx| ScoreEditor::new("entry-score-pop", format, score, cx));
+        cx.subscribe(&editor, |_, _, _: &ScoreSet, cx| cx.notify())
+            .detach();
+        Self {
+            editor,
+            committed: score,
+            open: false,
+            enabled: true,
+            trigger: Bounds::default(),
+            focus: cx.focus_handle().tab_stop(true),
+        }
+    }
+
+    /// The control in the popover.
+    #[must_use]
+    pub fn editor(&self) -> &Entity<ScoreEditor> {
+        &self.editor
+    }
+
+    /// Whether the popover is open.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Shows `score` in `format`, without reporting it. A change being
+    /// made in the open popover is kept.
+    pub fn show(
+        &mut self,
+        format: ScoreFormat,
+        score: Option<FormatScore>,
+        cx: &mut Context<Self>,
+    ) {
+        let editing = self.open && self.editor.read(cx).score() != self.committed;
+        let same = self.editor.read(cx).format() == format;
+        if editing && same {
+            return;
+        }
+        self.committed = score;
+        self.editor.update(cx, |e, cx| e.show(format, score, cx));
+        cx.notify();
+    }
+
+    /// Reports the popover's score, when it differs from the entry's.
+    pub fn commit(&mut self, cx: &mut Context<Self>) {
+        let score = self.editor.read(cx).score();
+        if score != self.committed {
+            self.committed = score;
+            cx.emit(ScoreSet(score));
+        }
+    }
+
+    /// Whether it can be used; off, it closes and leaves the tab order.
+    pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.enabled = enabled;
+        if !enabled {
+            self.open = false;
+        }
+        self.editor.update(cx, |e, cx| e.set_enabled(enabled, cx));
+        cx.notify();
+    }
+
+    /// Opens or closes the popover.
+    pub fn toggle(&mut self, cx: &mut Context<Self>) {
+        if self.open {
+            self.close(cx);
+        } else {
+            self.open = self.enabled;
+            cx.notify();
+        }
+    }
+
+    /// Closes the popover, reporting its score.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.open {
+            self.open = false;
+            self.commit(cx);
+            cx.notify();
+        }
+    }
+
+    fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.modifiers.modified() || !self.enabled {
+            return;
+        }
+        let key = e.keystroke.key.as_str();
+        match (self.open, key) {
+            (false, "enter" | "space" | "down") => self.toggle(cx),
+            (true, "escape") => {
+                self.close(cx);
+                window.focus(&self.focus, cx);
+            }
+            (true, "tab") => {
+                self.close(cx);
+                return;
+            }
+            (true, "enter") => self.close(cx),
+            (true, _) => {
+                // The popover's keys, while focus is still on the box.
+                let used = self.editor.update(cx, |ed, cx| {
+                    let typed = model::stepped(ed.format()) && key.len() == 1;
+                    !typed && ed.key(key, cx)
+                });
+                if !used {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn place(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        if self.trigger == bounds {
+            return;
+        }
+        let placed = self.trigger != Bounds::default();
+        self.trigger = bounds;
+        if self.open && placed {
+            self.close(cx);
+        }
+        cx.notify();
+    }
+
+    fn popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        div()
+            .id("entry-score-popover")
+            .debug_selector(|| "entry-score-popover".into())
+            .occlude()
+            .w(px(320.0))
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(theme.spacing.sm)
+            .rounded(theme.radii.xl)
+            .border_1()
+            .border_color(c.border_strong)
+            .bg(c.surface)
+            .shadow(theme.shadows.popover.clone())
+            .on_mouse_down_out(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                if !this.trigger.contains(&e.position) {
+                    this.close(cx);
+                }
+            }))
+            // A click or a drag ends with the button's release, wherever.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.commit(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.commit(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_size(theme.text.small)
+                    .text_color(c.text_muted)
+                    .child(
+                        div()
+                            .font_weight(theme.weights.bold)
+                            .child(cx.t("entry-score")),
+                    ),
+            )
+            .child(self.editor.clone())
+    }
+}
+
+/// What the header's box shows for `score` in `format`: the value and
+/// its scale, the face's name, or "No score".
+pub fn score_text(
+    format: ScoreFormat,
+    score: Option<FormatScore>,
+    cx: &App,
+) -> (SharedString, Option<&'static str>) {
+    let shown = score.and_then(|s| s.in_format(format));
+    match shown {
+        None => (cx.t("entry-no-score"), None),
+        Some(s) => match s.smiley() {
+            Some(face) => (cx.t(model::face_label(face)), None),
+            None => (
+                model::score_text(format, Some(s))
+                    .unwrap_or_default()
+                    .into(),
+                model::out_of(format),
+            ),
+        },
+    }
+}
+
+impl Render for ScoreMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let ed = self.editor.read(cx);
+        let (format, score) = (ed.format(), ed.score());
+        let (text, out_of) = score_text(format, score, cx);
+        let ring = crate::ui::focus_ring(&theme);
+        let view = cx.entity();
+        let enabled = self.enabled;
+        let star = model::starred(format) && score.is_some();
+        let selector = format!("entry-score:{text}");
+        let trigger = controls::field_box("entry-score", self.open, cx)
+            .debug_selector(move || selector.clone())
+            .min_w(px(118.0))
+            .when(enabled, |d| {
+                d.track_focus(&self.focus)
+                    .key_context("ScoreMenu")
+                    .on_key_down(cx.listener(Self::key_down))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.toggle(cx)),
+                    )
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(c.text_muted))
+                    .focus_visible(move |s| s.shadow(ring))
+            })
+            .when(!enabled, |d| d.opacity(DISABLED))
+            .when(star, |d| d.child(icon(Icon::Star, 14.0, c.accent)))
+            .child(div().flex_1().min_w_0().truncate().child(text))
+            .when_some(out_of, |d, o| {
+                d.child(
+                    div()
+                        .font_weight(theme.weights.medium)
+                        .text_color(c.text_muted)
+                        .child(o),
+                )
+            })
+            .child(icon(
+                if self.open {
+                    Icon::ChevronUp
+                } else {
+                    Icon::ChevronDown
+                },
+                14.0,
+                c.text_muted,
+            ))
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        cx.defer(move |cx| view.update(cx, |this, cx| this.place(bounds, cx)));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .line_height(relative(theme.line.control))
+            .child(trigger.relative())
+            .when(self.open, |d| {
+                d.child(
+                    deferred(
+                        anchored()
+                            .attach(self.trigger, Anchor::BottomLeft)
+                            .offset(point(px(0.0), theme.spacing.sm))
+                            .child(self.popover(cx)),
+                    )
+                    .with_priority(1),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    fn s(format: ScoreFormat, tenths: u16) -> Option<FormatScore> {
+        FormatScore::new(format, tenths)
+    }
+
+    #[test]
+    fn keys_follow_each_format() {
+        let h = ScoreFormat::Point100;
+        assert_eq!(key_score(h, s(h, 850), "up"), Some(s(h, 860)));
+        assert_eq!(key_score(h, s(h, 850), "pagedown"), Some(s(h, 750)));
+        assert_eq!(key_score(h, s(h, 850), "7"), None, "typed, not a key");
+        let d = ScoreFormat::Point10Decimal;
+        assert_eq!(key_score(d, s(d, 85), "left"), Some(s(d, 80)));
+        assert_eq!(key_score(d, s(d, 85), "pageup"), Some(s(d, 95)));
+        let t = ScoreFormat::Point10;
+        assert_eq!(key_score(t, None, "0"), Some(s(t, 100)));
+        assert_eq!(key_score(t, s(t, 30), "right"), Some(s(t, 40)));
+        assert_eq!(key_score(t, s(t, 30), "backspace"), Some(None));
+        let f = ScoreFormat::Point3;
+        assert_eq!(key_score(f, None, "2"), Some(s(f, 20)));
+        assert_eq!(key_score(ScoreFormat::Point5, None, "x"), None);
+    }
+
+    fn editor(
+        format: ScoreFormat,
+        score: Option<FormatScore>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<ScoreEditor>, &mut VisualTestContext) {
+        crate::ui::library::tests::init(cx);
+        cx.add_window_view(move |_, cx| ScoreEditor::new("score", format, score, cx))
+    }
+
+    fn sets(
+        e: &Entity<ScoreEditor>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<std::cell::RefCell<Vec<Option<FormatScore>>>> {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(e, move |_, ScoreSet(p), _| sink.borrow_mut().push(*p))
+                .detach();
+        });
+        seen
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_star_sets_it_and_no_score_clears_it(cx: &mut TestAppContext) {
+        let st = ScoreFormat::Point5;
+        let (e, cx) = editor(st, s(st, 40), cx);
+        let seen = sets(&e, cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("score-3:true").is_some());
+        assert!(cx.debug_bounds("score-4:false").is_some());
+        let star = cx.debug_bounds("score-1:true").unwrap();
+        cx.simulate_click(star.center(), gpui::Modifiers::none());
+        assert_eq!(e.read_with(cx, |e, _| e.score()), s(st, 20));
+        e.update(cx, |e, cx| e.set(None, cx));
+        assert_eq!(*seen.borrow(), [s(st, 20), None]);
+    }
+
+    #[gpui::test]
+    fn a_score_from_another_format_shows_in_the_accounts(cx: &mut TestAppContext) {
+        let st = ScoreFormat::Point5;
+        let (e, cx) = editor(st, None, cx);
+        e.update(cx, |e, cx| e.set(s(ScoreFormat::Point100, 850), cx));
+        assert_eq!(e.read_with(cx, |e, _| e.score()), s(st, 40));
+    }
+
+    #[gpui::test]
+    fn typing_a_decimal_score_sets_it_rounded(cx: &mut TestAppContext) {
+        let d = ScoreFormat::Point10Decimal;
+        let (e, cx) = editor(d, s(d, 85), cx);
+        let seen = sets(&e, cx);
+        cx.run_until_parked();
+        let field = e.read_with(cx, |e, _| e.field().clone());
+        assert_eq!(field.read_with(cx, |f, _| f.text().to_owned()), "8.5");
+        cx.update(|w, cx| w.focus(&field.focus_handle(cx), cx));
+        field.update(cx, TextField::clear);
+        cx.simulate_input("7,3");
+        assert_eq!(e.read_with(cx, |e, _| e.score()), s(d, 73));
+        // The arrows step from the field too, and rewrite it.
+        cx.simulate_keystrokes("up");
+        assert_eq!(e.read_with(cx, |e, _| e.score()), s(d, 78));
+        assert_eq!(field.read_with(cx, |f, _| f.text().to_owned()), "7.8");
+        assert_eq!(seen.borrow().last(), Some(&s(d, 78)));
+        // Clearing the field clears the score.
+        field.update(cx, TextField::clear);
+        assert_eq!(e.read_with(cx, |e, _| e.score()), None);
+    }
+
+    #[gpui::test]
+    fn a_disabled_control_takes_nothing(cx: &mut TestAppContext) {
+        let t = ScoreFormat::Point10;
+        let (e, cx) = editor(t, s(t, 50), cx);
+        let seen = sets(&e, cx);
+        e.update(cx, |e, cx| {
+            e.set_enabled(false, cx);
+            assert!(!e.key("9", cx));
+            e.set(s(t, 90), cx);
+        });
+        assert_eq!(e.read_with(cx, |e, _| e.score()), s(t, 50));
+        assert!(seen.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_menu_opens_from_the_keyboard_and_picks_with_digits(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let t = ScoreFormat::Point10;
+        let (menu, cx) = cx.add_window_view(|_, cx| ScoreMenu::new(t, None, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("entry-score:No score").is_some());
+        cx.update(|w, cx| w.focus(&menu.focus_handle(cx), cx));
+        cx.simulate_keystrokes("enter");
+        assert!(menu.read_with(cx, |m, _| m.is_open()));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("entry-score-popover").is_some());
+        cx.simulate_keystrokes("7");
+        assert_eq!(
+            menu.read_with(cx, |m, cx| m.editor().read(cx).score()),
+            s(t, 70)
+        );
+        cx.simulate_keystrokes("escape");
+        assert!(!menu.read_with(cx, |m, _| m.is_open()));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("entry-score:7").is_some());
+        // Disabled: neither the click nor the keys open it.
+        menu.update(cx, |m, cx| m.set_enabled(false, cx));
+        cx.simulate_keystrokes("enter");
+        assert!(!menu.read_with(cx, |m, _| m.is_open()));
+    }
+
+    fn menu_sets(
+        menu: &Entity<ScoreMenu>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<std::cell::RefCell<Vec<Option<FormatScore>>>> {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(menu, move |_, ScoreSet(p), _| sink.borrow_mut().push(*p))
+                .detach();
+        });
+        seen
+    }
+
+    #[gpui::test]
+    fn one_drag_along_the_slider_is_one_edit(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let h = ScoreFormat::Point100;
+        let (menu, cx) = cx.add_window_view(move |_, cx| ScoreMenu::new(h, s(h, 500), cx));
+        let seen = menu_sets(&menu, cx);
+        menu.update(cx, ScoreMenu::toggle);
+        cx.run_until_parked();
+        let track = cx
+            .debug_bounds("entry-score-pop-slider")
+            .expect("the slider");
+        let y = track.center().y;
+        let x = |f: f32| track.left() + track.size.width * f;
+        cx.simulate_mouse_down(gpui::point(x(0.2), y), MouseButton::Left, Modifiers::none());
+        for f in [0.3, 0.4, 0.5, 0.6, 0.7] {
+            cx.simulate_mouse_move(
+                gpui::point(x(f), y),
+                Some(MouseButton::Left),
+                Modifiers::none(),
+            );
+        }
+        assert!(seen.borrow().is_empty(), "nothing while dragging");
+        cx.simulate_mouse_up(gpui::point(x(0.7), y), MouseButton::Left, Modifiers::none());
+        assert_eq!(*seen.borrow(), [s(h, 700)], "one edit, the last value");
+        // Closing sends nothing more.
+        menu.update(cx, ScoreMenu::close);
+        assert_eq!(seen.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn held_keys_and_retyping_wait_for_enter(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let d = ScoreFormat::Point10Decimal;
+        let (menu, cx) = cx.add_window_view(move |_, cx| ScoreMenu::new(d, s(d, 85), cx));
+        let seen = menu_sets(&menu, cx);
+        cx.update(|w, cx| w.focus(&menu.focus_handle(cx), cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up up up");
+        let field = menu.read_with(cx, |m, cx| m.editor().read(cx).field().clone());
+        // Retyping empties the field on the way: no edit for that.
+        field.update(cx, TextField::clear);
+        cx.update(|w, cx| w.focus(&field.focus_handle(cx), cx));
+        cx.simulate_input("6");
+        assert!(seen.borrow().is_empty(), "{:?}", seen.borrow());
+        // The new score shows wherever the entry is refreshed meanwhile.
+        menu.update(cx, |m, cx| m.show(d, s(d, 85), cx));
+        assert_eq!(
+            menu.read_with(cx, |m, cx| m.editor().read(cx).score()),
+            s(d, 60)
+        );
+        menu.update(cx, ScoreMenu::close);
+        assert_eq!(*seen.borrow(), [s(d, 60)]);
+    }
+}

@@ -288,8 +288,13 @@ pub struct ListEntry {
     pub status: ListStatus,
     /// How far the user got.
     pub progress: Progress,
-    /// The user's score, if any.
+    /// The user's score, if any, on the 100-point scale.
     pub score: Option<Score>,
+    /// The same score in the list owner's own score format, exactly as
+    /// the tracker shows it there, in tenths of the format's unit (8.5 is
+    /// 85, 4 stars are 40): see [`domain::entry::FormatScore`]. `None`
+    /// when there is no score or the tracker did not send it.
+    pub format_score: Option<u16>,
     /// When the tracker last saw a change to this entry.
     pub updated_at: Option<SystemTime>,
     /// The user's own lists this entry is in, by name.
@@ -330,12 +335,123 @@ pub struct EntryUpdate {
 
 /// What an adapter supports beyond lists, progress and status.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, each read on its own"
+)]
 pub struct Capabilities {
     /// The user's own named lists: list, create, rename, delete, and
     /// membership of entries.
     pub custom_lists: bool,
     /// Removing an entry from the user's list.
     pub remove_entries: bool,
+    /// Writing every field of an entry ([`crate::Tracker::save_entry`])
+    /// and reading the account's list options
+    /// ([`crate::Tracker::list_options`]).
+    pub edit_entries: bool,
+    /// Reading and setting favourites ([`crate::Tracker::favourite`]).
+    pub favourites: bool,
+}
+
+pub use domain::entry::{FormatScore, ScoreFormat};
+
+/// The account's list settings that editing an entry needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListOptions {
+    /// The scale the account scores on; `None` when the tracker did not
+    /// say or sent a value this version does not know: scores are then
+    /// shown but cannot be edited.
+    pub score_format: Option<ScoreFormat>,
+    /// The account's own list names, by kind, in the tracker's order.
+    pub custom_lists: std::collections::BTreeMap<MediaKind, Vec<String>>,
+}
+
+/// A change to every field of one entry the user can set. Fields left
+/// `None` are not sent, so the tracker keeps them; an entry that does
+/// not exist yet is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryWrite {
+    /// The entry's own id, when known.
+    pub entry: Option<EntryId>,
+    /// Anime or manga.
+    pub kind: MediaKind,
+    /// The work.
+    pub media: RemoteId,
+    /// The status.
+    pub status: Option<ListStatus>,
+    /// Episodes or chapters.
+    pub progress: Option<u32>,
+    /// Volumes (manga only).
+    pub volumes: Option<u32>,
+    /// The score: `Some(None)` clears it. Sent in its own format when
+    /// that is [`EntryWrite::account_format`], so the tracker shows
+    /// exactly what was picked; otherwise as its 100-point copy.
+    pub score: Option<Option<FormatScore>>,
+    /// The account's score format now.
+    pub account_format: Option<ScoreFormat>,
+    /// The start date: `Some(None)` clears it.
+    pub started: Option<Option<PartialDate>>,
+    /// The finish date: `Some(None)` clears it.
+    pub completed: Option<Option<PartialDate>>,
+    /// Rewatches or rereads.
+    pub repeat: Option<u32>,
+    /// The notes: empty clears them.
+    pub notes: Option<String>,
+    /// Hidden from other users.
+    pub private: Option<bool>,
+    /// Hidden from the status lists.
+    pub hidden: Option<bool>,
+    /// The custom lists it is in, whole: the tracker replaces the set.
+    pub custom_lists: Option<Vec<String>>,
+}
+
+impl EntryWrite {
+    /// A write of nothing yet for `media`.
+    #[must_use]
+    pub fn new(kind: MediaKind, media: RemoteId) -> Self {
+        Self {
+            entry: None,
+            kind,
+            media,
+            status: None,
+            progress: None,
+            volumes: None,
+            score: None,
+            account_format: None,
+            started: None,
+            completed: None,
+            repeat: None,
+            notes: None,
+            private: None,
+            hidden: None,
+            custom_lists: None,
+        }
+    }
+
+    /// Whether it sends any field.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.status.is_none()
+            && self.progress.is_none()
+            && self.volumes.is_none()
+            && self.score.is_none()
+            && self.started.is_none()
+            && self.completed.is_none()
+            && self.repeat.is_none()
+            && self.notes.is_none()
+            && self.private.is_none()
+            && self.hidden.is_none()
+            && self.custom_lists.is_none()
+    }
+}
+
+/// Whether a work is one of the user's favourites.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Favourite {
+    /// It is.
+    pub on: bool,
+    /// The tracker does not let it be one (`on` is then `false`).
+    pub blocked: bool,
 }
 
 /// Longest custom list name accepted, in characters.
