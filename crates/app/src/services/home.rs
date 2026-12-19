@@ -1,20 +1,33 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! What Home shows, picked from the library: the Spotlight slides, the
-//! seven days of "This week" and "Recently added". Pure: no I/O, no GPUI.
+//! What Home shows, picked from the library: the Spotlight slides,
+//! "Airing", "Anime in progress" and "Manga in progress", the seven days
+//! of "This week" and "Recently added". Pure: no I/O, no GPUI.
+//!
+//! No work shows in two of the list sections ([`feed`]): a show still
+//! airing is only in "Airing", new files are a badge on an in-progress
+//! card rather than a card in "Recently added", and a paused work shows
+//! nowhere.
 //!
 //! Airing times come through [`AiringSource`]: the catalogue's cache
 //! ([`super::airing::CatalogAiring`]) in the app, [`NoAiring`] without a
 //! tracker, and [`FixedAiring`] in tests.
 
-use std::time::SystemTime;
+use std::{collections::HashSet, time::SystemTime};
 
-use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use jiff::{
+    Timestamp,
+    civil::{Date, Weekday},
+    tz::TimeZone,
+};
 use tracker::{ListStatus, sync::WorkKey as RemoteKey};
 
 use super::library::Item;
-use crate::nav::{MediaKind, Route};
+use crate::{
+    nav::{MediaKind, Route, WorkKey},
+    settings::HomeSection,
+};
 
 /// One episode's airing time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,7 +228,8 @@ pub fn airing_works(items: &[Item]) -> Vec<RemoteKey> {
 
 /// The Spotlight: up to [`SPOTLIGHT_SLIDES`] works in progress or with
 /// something new, anime first and the two kinds taking turns. Within a
-/// kind, news comes first, then the most recent activity.
+/// kind, news comes first, then the most recent activity. Paused works
+/// never show.
 #[must_use]
 pub fn spotlight(items: &[Item], airings: &[Airing], now: SystemTime, tz: &TimeZone) -> Vec<Slide> {
     let mut by_kind: Vec<Vec<Slide>> = MediaKind::ALL
@@ -224,7 +238,12 @@ pub fn spotlight(items: &[Item], airings: &[Airing], now: SystemTime, tz: &TimeZ
             let mut slides: Vec<Slide> = items
                 .iter()
                 .filter(|i| i.tab == tab)
-                .filter(|i| !matches!(i.status, ListStatus::Completed | ListStatus::Dropped))
+                .filter(|i| {
+                    !matches!(
+                        i.status,
+                        ListStatus::Completed | ListStatus::Dropped | ListStatus::Paused
+                    )
+                })
                 .filter_map(|i| {
                     let chip = chip_for(i, airings, now, tz);
                     (in_progress(i.status) || chip.is_news()).then(|| Slide {
@@ -300,7 +319,8 @@ pub fn week_span(now: SystemTime, tz: &TimeZone) -> Option<(SystemTime, SystemTi
 }
 
 /// How long until what Home shows goes out of date: the next local
-/// midnight, or the next airing after `now` if that comes first.
+/// midnight, or the next airing after `now` if that comes first, or the
+/// moment an episode that just aired leaves "Airing" ([`JUST_AIRED`]).
 #[must_use]
 pub fn next_refresh(
     airings: &[Airing],
@@ -311,7 +331,8 @@ pub fn next_refresh(
     let midnight = day_start(tomorrow, tz)?;
     let next = airings
         .iter()
-        .map(|a| a.at)
+        .flat_map(|a| [Some(a.at), a.at.checked_add(JUST_AIRED)])
+        .flatten()
         .filter(|at| *at > now)
         .min()
         .map_or(midnight, |at| at.min(midnight));
@@ -362,6 +383,292 @@ pub fn recently_added(items: &[Item], limit: usize) -> Vec<Item> {
         .collect();
     out.sort_by(|a, b| b.added.cmp(&a.added).then_with(|| a.title.cmp(&b.title)));
     out.into_iter().take(limit).cloned().collect()
+}
+
+/// How long an episode that aired and is not watched keeps its card in
+/// "Airing", before the card moves on to the next episode.
+pub const JUST_AIRED: std::time::Duration = std::time::Duration::from_hours(6);
+
+/// How many cards an in-progress grid holds: two rows of six.
+pub const IN_PROGRESS_MAX: usize = 12;
+
+/// A card of "Airing": a show being watched and its next episode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiringCard {
+    /// The work, from the user's lists.
+    pub item: Item,
+    /// The episode the card counts down to, or that just aired.
+    pub episode: u32,
+    /// When it airs, or aired.
+    pub at: SystemTime,
+    /// The newest episode that has aired, as far as is known.
+    pub aired: u32,
+    /// Episodes that aired and are not watched yet.
+    pub behind: u32,
+}
+
+impl AiringCard {
+    /// Whether the episode is the show's last.
+    #[must_use]
+    pub fn finale(&self) -> bool {
+        self.item.total == Some(self.episode)
+    }
+
+    /// Whether the episode has aired already (and is not watched).
+    #[must_use]
+    pub fn out(&self, now: SystemTime) -> bool {
+        self.at <= now
+    }
+
+    /// How much of what has aired is watched, 0 to 1; `None` before the
+    /// first episode.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)] // Episode counts.
+    pub fn watched(&self) -> Option<f32> {
+        (self.aired > 0).then(|| (self.item.progress as f32 / self.aired as f32).min(1.0))
+    }
+}
+
+/// A card of an in-progress grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressCard {
+    /// The work.
+    pub item: Item,
+    /// Chapters on disk not read yet, shown as a badge; 0 for none.
+    pub new: u32,
+}
+
+/// What Home's sections show, each work in one list section only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Feed {
+    /// The Spotlight's slides.
+    pub slides: Vec<Slide>,
+    /// "Airing", soonest first.
+    pub airing: Vec<AiringCard>,
+    /// "Anime in progress": watched shows not in "Airing".
+    pub anime: Vec<ProgressCard>,
+    /// "Manga in progress".
+    pub manga: Vec<ProgressCard>,
+    /// "This week".
+    pub days: Vec<Day>,
+    /// "Recently added": works with new files not shown above.
+    pub recent: Vec<Item>,
+}
+
+/// Chapters on disk that are not read yet, for a manga being read.
+fn new_on_disk(item: &Item) -> u32 {
+    item.local.as_ref().map_or(0, |local| {
+        let p = &local.progress;
+        let unread = p.chapters_total.saturating_sub(p.chapters_completed);
+        if p.chapters_completed > 0 || item.progress > 0 {
+            unread
+        } else {
+            0
+        }
+    })
+}
+
+/// The "Airing" card of `item`, if it is a show being watched with an
+/// episode ahead in `airings`, or one that aired under [`JUST_AIRED`] ago
+/// and is not watched.
+fn airing_card(item: &Item, airings: &[Airing], now: SystemTime) -> Option<AiringCard> {
+    if item.tab != MediaKind::Anime || !in_progress(item.status) {
+        return None;
+    }
+    let work = item.remote?;
+    let mine: Vec<&Airing> = airings.iter().filter(|a| a.work == work).collect();
+    let latest = mine
+        .iter()
+        .filter(|a| a.at <= now)
+        .map(|a| a.episode)
+        .max()
+        .unwrap_or(0);
+    let since = now
+        .checked_sub(JUST_AIRED)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let just = mine
+        .iter()
+        .filter(|a| a.at > since && a.at <= now && a.episode > item.progress)
+        .min_by_key(|a| a.episode);
+    let next = mine.iter().filter(|a| a.at > now).min_by_key(|a| a.at);
+    let shown = just.or(next)?;
+    Some(AiringCard {
+        item: item.clone(),
+        episode: shown.episode,
+        at: shown.at,
+        aired: latest.max(shown.episode.saturating_sub(1)),
+        behind: latest.saturating_sub(item.progress),
+    })
+}
+
+/// "Airing": the shows being watched or rewatched that have an episode
+/// ahead, each once with its next episode, soonest first.
+#[must_use]
+pub fn airing(items: &[Item], airings: &[Airing], now: SystemTime) -> Vec<AiringCard> {
+    let mut out: Vec<AiringCard> = items
+        .iter()
+        .filter_map(|i| airing_card(i, airings, now))
+        .collect();
+    out.sort_by(|a, b| {
+        a.at.cmp(&b.at)
+            .then_with(|| a.item.title.cmp(&b.item.title))
+    });
+    out
+}
+
+/// The works of `tab` being watched or read, most recent activity first,
+/// leaving out those in `skip`.
+fn in_progress_of(items: &[Item], tab: MediaKind, skip: &HashSet<WorkKey>) -> Vec<ProgressCard> {
+    let mut out: Vec<&Item> = items
+        .iter()
+        .filter(|i| i.tab == tab && in_progress(i.status) && !skip.contains(&i.key))
+        .collect();
+    out.sort_by(|a, b| {
+        b.activity
+            .cmp(&a.activity)
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    out.into_iter()
+        .take(IN_PROGRESS_MAX)
+        .map(|i| ProgressCard {
+            item: i.clone(),
+            new: new_on_disk(i),
+        })
+        .collect()
+}
+
+/// Everything Home shows, for the sections in `shown`. A work is in one
+/// list section at most: one still airing only in "Airing", the other
+/// shows being watched in "Anime in progress", and "Recently added"
+/// skips what an in-progress section above shows. A section that is
+/// hidden takes no works away from the others. The Spotlight prefers
+/// works no section below shows, and repeats one only for a slot nothing
+/// else fills. Paused works show nowhere.
+#[must_use]
+pub fn feed(
+    items: &[Item],
+    airings: &[Airing],
+    now: SystemTime,
+    tz: &TimeZone,
+    shown: &[HomeSection],
+    recent: usize,
+) -> Feed {
+    let on = |s: HomeSection| shown.contains(&s);
+    let items: Vec<Item> = items
+        .iter()
+        .filter(|i| i.status != ListStatus::Paused)
+        .cloned()
+        .collect();
+    let all_airing = airing(&items, airings, now);
+    let airing_keys: HashSet<WorkKey> = all_airing.iter().map(|c| c.item.key).collect();
+    let anime = in_progress_of(&items, MediaKind::Anime, &airing_keys);
+    let manga = in_progress_of(&items, MediaKind::Manga, &HashSet::new());
+    let days = week(&items, airings, now, tz);
+    let mut above: HashSet<WorkKey> = HashSet::new();
+    if on(HomeSection::Airing) {
+        above.extend(airing_keys.iter().copied());
+    }
+    if on(HomeSection::AnimeInProgress) {
+        above.extend(anime.iter().map(|c| c.item.key));
+    }
+    if on(HomeSection::MangaInProgress) {
+        above.extend(manga.iter().map(|c| c.item.key));
+    }
+    let fresh: Vec<Item> = items
+        .iter()
+        .filter(|i| !above.contains(&i.key))
+        .cloned()
+        .collect();
+    let recent = recently_added(&fresh, recent);
+    let mut below = above;
+    if on(HomeSection::RecentlyAdded) {
+        below.extend(recent.iter().map(|i| i.key));
+    }
+    if on(HomeSection::ThisWeek) {
+        below.extend(
+            days.iter()
+                .flat_map(|d| d.episodes.iter().map(|e| e.item.key)),
+        );
+    }
+    let (unseen, seen): (Vec<Item>, Vec<Item>) =
+        items.iter().cloned().partition(|i| !below.contains(&i.key));
+    let mut slides = spotlight(&unseen, airings, now, tz);
+    for slide in spotlight(&seen, airings, now, tz) {
+        if slides.len() >= SPOTLIGHT_SLIDES {
+            break;
+        }
+        slides.push(slide);
+    }
+    Feed {
+        slides,
+        airing: if on(HomeSection::Airing) {
+            all_airing
+        } else {
+            Vec::new()
+        },
+        anime,
+        manga,
+        days,
+        recent,
+    }
+}
+
+/// When an "Airing" card's episode airs, as the card says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    /// It aired this long ago.
+    Ago(std::time::Duration),
+    /// It airs in this long, under a day: a live countdown.
+    In(std::time::Duration),
+    /// It airs tomorrow, at this time.
+    Tomorrow(SystemTime),
+    /// It airs later this week, on this day, at this time.
+    Day(Weekday, SystemTime),
+}
+
+const DAY: std::time::Duration = std::time::Duration::from_hours(24);
+const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How a card says when `at` is, seen at `now` in `tz`.
+#[must_use]
+pub fn when(at: SystemTime, now: SystemTime, tz: &TimeZone) -> When {
+    match at.duration_since(now) {
+        Err(e) => When::Ago(e.duration()),
+        Ok(left) if left.is_zero() => When::Ago(left),
+        Ok(left) if left < DAY => When::In(left),
+        Ok(_) => {
+            let tomorrow = local_date(now, tz).and_then(|d| d.tomorrow().ok());
+            match local_date(at, tz) {
+                Some(d) if Some(d) == tomorrow => When::Tomorrow(at),
+                Some(d) => When::Day(d.weekday(), at),
+                None => When::Tomorrow(at),
+            }
+        }
+    }
+}
+
+/// How long until what [`when`] says of `at` changes: the minute of a
+/// countdown or of an "aired ago", or the moment a day and a time turns
+/// into a countdown. The day itself changes at midnight, when Home builds
+/// again.
+#[must_use]
+pub fn next_tick(at: SystemTime, now: SystemTime) -> std::time::Duration {
+    // Into the current minute, as a part of `d`.
+    let into = |d: std::time::Duration| {
+        std::time::Duration::from_nanos(
+            u64::try_from(d.as_nanos() % MINUTE.as_nanos()).unwrap_or(0),
+        )
+    };
+    match at.duration_since(now) {
+        // "Aired 20 min ago" counts whole minutes up.
+        Err(e) => MINUTE.saturating_sub(into(e.duration())),
+        // "in 2h 10m" counts minutes down, rounded up.
+        Ok(left) if left < DAY => {
+            let r = into(left);
+            if r.is_zero() { MINUTE } else { r }
+        }
+        Ok(left) => left.saturating_sub(DAY),
+    }
 }
 
 #[cfg(test)]
@@ -488,7 +795,7 @@ mod tests {
         let items = vec![
             anime(1, "Kite Season", ListStatus::Current, 3),
             anime(2, "Quiet Station", ListStatus::Current, 5),
-            anime(3, "Paper Moon", ListStatus::Paused, 2),
+            anime(3, "Paper Moon", ListStatus::Current, 2),
             anime(4, "Old Harbour", ListStatus::Completed, 12),
             anime(5, "Someday", ListStatus::Planning, 0),
         ];
@@ -545,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn a_planned_show_is_never_behind() {
+    fn a_planned_show_is_never_behind_and_a_paused_one_never_shows() {
         let items = vec![
             anime(1, "Someday", ListStatus::Planning, 0),
             anime(2, "On Hold", ListStatus::Paused, 1),
@@ -556,21 +863,26 @@ mod tests {
             at: noon() - HOUR,
         };
         let slides = spotlight(&items, &[aired(1, 3), aired(2, 3)], noon(), &TimeZone::UTC);
-        assert_eq!(titles(&slides), ["On Hold"]);
-        assert_eq!(slides[0].chip, Chip::Behind(2));
+        assert!(slides.is_empty(), "{:?}", titles(&slides));
     }
 
     #[test]
     fn home_refreshes_at_midnight_or_the_next_airing() {
         let tz = TimeZone::UTC;
         assert_eq!(next_refresh(&[], noon(), &tz), Some(HOUR * 12));
-        let at = |h| Airing {
+        let at = |h: i32| Airing {
             work: key(1),
             episode: 1,
-            at: noon() + HOUR * h,
+            at: if h >= 0 {
+                noon() + HOUR * h.unsigned_abs()
+            } else {
+                noon() - HOUR * h.unsigned_abs()
+            },
         };
         assert_eq!(next_refresh(&[at(30), at(3)], noon(), &tz), Some(HOUR * 3));
         assert_eq!(next_refresh(&[at(20)], noon(), &tz), Some(HOUR * 12));
+        // An episode that aired two hours ago leaves "Airing" in four.
+        assert_eq!(next_refresh(&[at(-2)], noon(), &tz), Some(HOUR * 4));
     }
 
     #[test]
@@ -724,5 +1036,187 @@ mod tests {
             .map(|i| i.title)
             .collect();
         assert_eq!(added, ["On disk"]);
+    }
+
+    const ALL: [HomeSection; 7] = HomeSection::ALL;
+
+    fn on_air(id: u64, episode: u32, at: SystemTime) -> Airing {
+        Airing {
+            work: key(id),
+            episode,
+            at,
+        }
+    }
+
+    fn keys<T>(cards: &[T], item: impl Fn(&T) -> &Item) -> Vec<&str> {
+        cards.iter().map(|c| item(c).title.as_str()).collect()
+    }
+
+    #[test]
+    fn a_show_airing_and_watched_is_only_in_airing() {
+        let items = vec![
+            anime(1, "Kite Season", ListStatus::Current, 7),
+            anime(2, "Quiet Station", ListStatus::Current, 5),
+            anime(3, "Second Lap", ListStatus::Repeating, 2),
+        ];
+        let airings = vec![
+            on_air(1, 8, noon() - HOUR * 30),
+            on_air(1, 9, noon() + HOUR * 2),
+            on_air(3, 3, noon() + HOUR),
+        ];
+        let feed = feed(&items, &airings, noon(), &TimeZone::UTC, &ALL, 16);
+        assert_eq!(
+            keys(&feed.airing, |c| &c.item),
+            ["Second Lap", "Kite Season"]
+        );
+        assert_eq!(keys(&feed.anime, |c| &c.item), ["Quiet Station"]);
+        let kite = &feed.airing[1];
+        assert_eq!((kite.episode, kite.aired, kite.behind), (9, 8, 1));
+        assert_eq!(kite.watched(), Some(7.0 / 8.0));
+        // With Airing hidden, the show still is not in Anime in progress.
+        let without: Vec<_> = ALL
+            .into_iter()
+            .filter(|s| *s != HomeSection::Airing)
+            .collect();
+        let feed = super::feed(&items, &airings, noon(), &TimeZone::UTC, &without, 16);
+        assert_eq!(feed.airing, []);
+        assert_eq!(keys(&feed.anime, |c| &c.item), ["Quiet Station"]);
+    }
+
+    #[test]
+    fn an_episode_that_just_aired_stays_for_six_hours() {
+        let items = vec![anime(1, "Snow Gorge", ListStatus::Current, 5)];
+        let airings = vec![
+            on_air(1, 6, noon() - HOUR * 2),
+            on_air(1, 7, noon() + HOUR * 166),
+        ];
+        let card = &airing(&items, &airings, noon())[0];
+        assert_eq!(card.episode, 6);
+        assert!(card.out(noon()));
+        let later = noon() + HOUR * 3;
+        assert_eq!(airing(&items, &airings, later)[0].episode, 6);
+        let gone = noon() + HOUR * 4 + Duration::from_secs(1);
+        assert_eq!(airing(&items, &airings, gone)[0].episode, 7, "next date");
+        // Watched: on to the next one at once.
+        let watched = vec![anime(1, "Snow Gorge", ListStatus::Current, 6)];
+        assert_eq!(airing(&watched, &airings, noon())[0].episode, 7);
+    }
+
+    #[test]
+    fn the_last_episode_is_the_finale() {
+        let items = vec![anime(1, "Koi in Winter", ListStatus::Current, 11)];
+        let card = &airing(&items, &[on_air(1, 12, noon() + HOUR)], noon())[0];
+        assert!(card.finale());
+        assert_eq!(card.behind, 0);
+    }
+
+    #[test]
+    fn paused_works_show_nowhere() {
+        let mut paused = manga(9, "On Hold", 10, 3, 500);
+        paused.status = ListStatus::Paused;
+        let items = vec![
+            anime(1, "Paused Show", ListStatus::Paused, 1),
+            paused,
+            anime(2, "Kite Season", ListStatus::Current, 1),
+        ];
+        let airings = vec![on_air(1, 3, noon() + HOUR), on_air(1, 2, noon() - HOUR)];
+        let feed = feed(&items, &airings, noon(), &TimeZone::UTC, &ALL, 16);
+        let everywhere: Vec<&str> = keys(&feed.slides, |s| &s.item)
+            .into_iter()
+            .chain(keys(&feed.airing, |c| &c.item))
+            .chain(keys(&feed.anime, |c| &c.item))
+            .chain(keys(&feed.manga, |c| &c.item))
+            .chain(keys(&feed.recent, |i| i))
+            .chain(
+                feed.days
+                    .iter()
+                    .flat_map(|d| d.episodes.iter().map(|e| e.item.title.as_str())),
+            )
+            .collect();
+        assert!(
+            !everywhere.contains(&"Paused Show") && !everywhere.contains(&"On Hold"),
+            "{everywhere:?}"
+        );
+    }
+
+    #[test]
+    fn new_files_are_a_badge_in_progress_not_recently_added() {
+        let items = vec![
+            manga(1, "Ink and Iron", 34, 31, 900),
+            manga(2, "Rust Garden", 12, 0, 800),
+        ];
+        let feed = feed(&items, &[], noon(), &TimeZone::UTC, &ALL, 16);
+        assert_eq!(keys(&feed.manga, |c| &c.item), ["Ink and Iron"]);
+        assert_eq!(feed.manga[0].new, 3);
+        assert_eq!(keys(&feed.recent, |i| i), ["Rust Garden"]);
+        // With Manga in progress hidden, Recently added shows it again.
+        let without: Vec<_> = ALL
+            .into_iter()
+            .filter(|s| *s != HomeSection::MangaInProgress)
+            .collect();
+        let feed = super::feed(&items, &[], noon(), &TimeZone::UTC, &without, 16);
+        assert_eq!(keys(&feed.recent, |i| i), ["Ink and Iron", "Rust Garden"]);
+    }
+
+    #[test]
+    fn the_spotlight_prefers_works_not_shown_below() {
+        // Two in progress (shown below) and one planned with new chapters.
+        let mut planned = manga(3, "Planned Book", 10, 2, 0);
+        planned.status = ListStatus::Planning;
+        planned.on_disk = false;
+        let items = vec![
+            anime(1, "Kite Season", ListStatus::Current, 1),
+            manga(2, "Ink and Iron", 9, 2, 0),
+            planned,
+        ];
+        let feed = feed(&items, &[], noon(), &TimeZone::UTC, &ALL, 16);
+        assert_eq!(
+            keys(&feed.slides, |s| &s.item)[0],
+            "Planned Book",
+            "the work no section shows comes first"
+        );
+        // The other slots are filled with works shown below.
+        assert_eq!(feed.slides.len(), 3);
+        let only_below = vec![anime(1, "Kite Season", ListStatus::Current, 1)];
+        let feed = super::feed(&only_below, &[], noon(), &TimeZone::UTC, &ALL, 16);
+        assert_eq!(keys(&feed.slides, |s| &s.item), ["Kite Season"], "a repeat");
+    }
+
+    #[test]
+    fn in_progress_is_most_recent_first_and_holds_two_rows() {
+        let items: Vec<Item> = (1..=20)
+            .map(|n| anime(n, &format!("Show {n}"), ListStatus::Current, 1))
+            .collect();
+        let feed = feed(&items, &[], noon(), &TimeZone::UTC, &ALL, 16);
+        assert_eq!(feed.anime.len(), IN_PROGRESS_MAX);
+        assert_eq!(feed.anime[0].item.title, "Show 20");
+    }
+
+    #[test]
+    fn the_countdown_says_minutes_under_a_day_then_the_day() {
+        let tz = TimeZone::UTC;
+        let m = |n: u64| Duration::from_secs(60 * n);
+        assert_eq!(when(noon() + m(130), noon(), &tz), When::In(m(130)));
+        assert_eq!(when(noon() - m(20), noon(), &tz), When::Ago(m(20)));
+        // 2026-12-17 05:30: under a day, still a countdown.
+        assert!(matches!(when(noon() + HOUR * 17, noon(), &tz), When::In(_)));
+        let tomorrow = noon() + HOUR * 29;
+        assert_eq!(when(tomorrow, noon(), &tz), When::Tomorrow(tomorrow));
+        let saturday = noon() + HOUR * 72;
+        assert_eq!(
+            when(saturday, noon(), &tz),
+            When::Day(Weekday::Saturday, saturday)
+        );
+    }
+
+    #[test]
+    fn the_countdown_ticks_once_a_minute() {
+        let s = Duration::from_secs;
+        // 2h 10m left: "in 2h 10m" until 2h 09m.
+        assert_eq!(next_tick(noon() + s(7800), noon()), s(60));
+        assert_eq!(next_tick(noon() + s(7830), noon()), s(30));
+        assert_eq!(next_tick(noon() - s(1210), noon()), s(50));
+        // Two days off: nothing changes until it is a day off.
+        assert_eq!(next_tick(noon() + HOUR * 48, noon()), HOUR * 24);
     }
 }
