@@ -122,6 +122,9 @@ pub struct Listing {
     /// The work's title, if the source knows it. Works in the library show
     /// the library's title, so a source may leave this out for them.
     pub title: Option<String>,
+    /// The work's cover, if the source sent one: already checked against
+    /// the image hosts and the adult setting like the rest of the listing.
+    pub cover: Option<tracker::ImageUrl>,
 }
 
 /// What a source answered for one window.
@@ -200,6 +203,7 @@ impl ScheduleSource for FromAiring {
                 .map(|airing| Listing {
                     airing,
                     title: None,
+                    cover: None,
                 })
                 .collect(),
             Query::Everything => Vec::new(),
@@ -244,6 +248,9 @@ pub struct Entry {
     pub title: String,
     /// The file whose first page is the cover, for works on disk.
     pub cover: Option<PathBuf>,
+    /// The cover the tracker sent with the work's list entry, for works
+    /// on the user's lists; drawn when there is no file.
+    pub cover_url: Option<tracker::ImageUrl>,
     /// The episode number.
     pub episode: u32,
     /// When it airs.
@@ -309,16 +316,20 @@ pub fn entries(
             if scope == Scope::Mine && !mine {
                 return None;
             }
-            let (route, title, cover) = match item {
+            let (route, title, cover, cover_url) = match item {
                 Some(item) => (
                     home::open_target(item),
                     item.title.clone(),
                     item.cover.clone(),
+                    // The list's cover first; a linked work whose entry is
+                    // not held still has the listing's.
+                    item.list_cover().or(l.cover.as_ref()).cloned(),
                 ),
                 None => (
                     Route::Work(WorkKey::Remote(work)),
                     l.title.clone().filter(|t| !t.is_empty())?,
                     None,
+                    l.cover.clone(),
                 ),
             };
             Some(Entry {
@@ -326,6 +337,7 @@ pub fn entries(
                 route,
                 title,
                 cover,
+                cover_url,
                 episode: l.airing.episode,
                 at: l.airing.at,
                 mine,
@@ -728,6 +740,7 @@ mod tests {
                 at,
             },
             title: title.map(Into::into),
+            cover: None,
         }
     }
 
@@ -737,6 +750,7 @@ mod tests {
             route: Route::Work(WorkKey::Remote(key(id))),
             title: format!("Show {id}"),
             cover: None,
+            cover_url: None,
             episode: 1,
             at,
             mine: true,
@@ -820,6 +834,49 @@ mod tests {
         let marks: Vec<bool> = all.iter().map(|e| e.mine).collect();
         assert_eq!(marks, [true, true, false, false]);
         assert_eq!(all[2].title, "Paper Moon");
+    }
+
+    #[test]
+    fn entries_take_the_list_cover_else_the_listings() {
+        let url = |p: &str| {
+            tracker::ImageUrl::parse(
+                &format!("https://img.example.test/{p}"),
+                &["img.example.test"],
+            )
+        };
+        let mut listed = item(1, "Kite Season", ListStatus::Current);
+        let mut entry =
+            tracker::fake::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 0);
+        entry.cover = url("list/1.png");
+        listed.entry = Some(entry);
+        // Linked, but its entry is not held.
+        let linked = item(2, "Someday", ListStatus::Planning);
+        let with_cover = |id, title| Listing {
+            cover: url(&format!("airing/{id}.png")),
+            ..listing(id, 1, at(18), title)
+        };
+        let listings = vec![
+            with_cover(1, None),
+            with_cover(2, None),
+            with_cover(4, Some("Paper Moon")),
+            listing(5, 1, at(19), Some("Bare")),
+        ];
+        let all = entries(
+            &[listed, linked],
+            Scope::Everything,
+            &listings,
+            at(0),
+            at(48),
+        );
+        let cover = |id: u64| {
+            all.iter()
+                .find(|e| e.work.id.0 == id)
+                .and_then(|e| e.cover_url.clone())
+        };
+        assert_eq!(cover(1), url("list/1.png"), "the list's cover first");
+        assert_eq!(cover(2), url("airing/2.png"), "else the listing's");
+        assert_eq!(cover(4), url("airing/4.png"), "off the lists too");
+        assert_eq!(cover(5), None);
     }
 
     #[test]
