@@ -408,3 +408,46 @@ palette-nothing = Nothing matches.
 palette-searching = Searching the tracker…
 palette-not-in-lists = Not in your lists yet
 palette-keys = ↑ ↓ move · Enter opens · Esc closes
+
+## Discover
+
+nav-discover = Discover
+discover-title = Discover
+discover-mode-trending = Trending
+discover-mode-popular = Popular this season
+discover-mode-upcoming-season = Upcoming next season
+discover-mode-upcoming = Upcoming
+discover-mode-top = All-time top
+discover-sub-trending = Most active on the tracker right now
+discover-sub-popular = Most popular in { $season }
+discover-sub-upcoming-season = Coming in { $season }, most awaited first
+discover-sub-upcoming = Not out yet, most awaited first
+discover-sub-top = Best scored of all time
+discover-genre-all = All genres
+discover-in-list = In your list
+discover-empty = The tracker has nothing for this list.
+discover-hidden = Some works are hidden by your account's content settings.
+discover-offline = The tracker could not be reached.
+discover-failed = This list could not be loaded.
+discover-unavailable = Discover needs a tracker.
+discover-retry = Try again
+discover-load-more = Load more
+discover-loading-more = Loading more…
+discover-cap = { $count ->
+    [one] Showing the first work.
+   *[other] Showing the first { $count } works.
+}
+season-winter = Winter { $year }
+season-spring = Spring { $year }
+season-summer = Summer { $year }
+season-fall = Fall { $year }
+format-tv = TV
+format-tv-short = TV short
+format-movie = Movie
+format-special = Special
+format-ova = OVA
+format-ona = ONA
+format-music = Music video
+format-manga = Manga
+format-novel = Light novel
+format-one-shot = One-shot

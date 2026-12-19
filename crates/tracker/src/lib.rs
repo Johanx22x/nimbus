@@ -40,8 +40,8 @@ pub mod token;
 
 pub use catalog::{
     AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters,
-    DiscoverList, MediaCard, MediaDetails, MediaFormat, NextAiring, PageRequest, ReleaseStatus,
-    ResultPage, SearchQuery, Season, SeasonYear, TimeRange,
+    DiscoverList, Genre, MediaCard, MediaDetails, MediaFormat, NextAiring, PageRequest,
+    ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, TimeRange,
 };
 pub use editor::{ListOp, PlannedMutation};
 pub use error::{Error, UnexpectedChange};
@@ -196,12 +196,12 @@ pub trait Tracker: Send + Sync {
         Err(Error::Unsupported("Discover"))
     }
 
-    /// The genre names [`DiscoverFilters::genre`] accepts.
+    /// The genres [`DiscoverFilters::genre`] accepts, each name once.
     ///
     /// # Errors
     ///
     /// See [`Error`].
-    fn genres(&self) -> Result<Vec<String>, Error> {
+    fn genres(&self) -> Result<Vec<Genre>, Error> {
         Err(Error::Unsupported("genres"))
     }
 

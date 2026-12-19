@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The tracker's read-only catalogue, as the app uses it: a work's page,
-//! search and the airing schedule. Every read goes through [`Catalog`],
+//! search, the Discover lists and the airing schedule. Every read goes through [`Catalog`],
 //! which picks the token and the adult content policy, so both are
 //! decided in one place.
 //!
@@ -24,9 +24,9 @@ use std::{
 };
 
 use tracker::{
-    AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, Error, ImageUrl, MediaCard,
-    MediaDetails, MediaKind, PageRequest, ResultPage, SearchQuery, TimeRange, Tracker, UserId,
-    sync::WorkKey as RemoteKey,
+    AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery,
+    DiscoverFilters, DiscoverList, Error, Genre, ImageUrl, MediaCard, MediaDetails, MediaKind,
+    PageRequest, ResultPage, SearchQuery, TimeRange, Tracker, UserId, sync::WorkKey as RemoteKey,
 };
 
 use super::{
@@ -247,6 +247,41 @@ impl Catalog {
         result
     }
 
+    /// One page of a Discover list, with the tag it was read under, so
+    /// the caller can hold the answer to it.
+    ///
+    /// The result is the tracker's: [`Error::Invalid`] for filters that
+    /// do not fit together, [`Error::Unsupported`] and the transient ones.
+    pub fn browse(
+        &self,
+        kind: MediaKind,
+        list: DiscoverList,
+        filters: &DiscoverFilters,
+        page: PageRequest,
+    ) -> (Result<ResultPage<MediaCard>, Error>, ReadTag) {
+        self.read(|token, adult| {
+            self.tracker.browse(
+                token,
+                &BrowseQuery {
+                    kind,
+                    list,
+                    filters: filters.clone(),
+                    adult,
+                    page,
+                },
+            )
+        })
+    }
+
+    /// The genres a Discover list can be narrowed by.
+    ///
+    /// # Errors
+    ///
+    /// The tracker's.
+    pub fn genres(&self) -> Result<Vec<Genre>, Error> {
+        self.tracker.genres()
+    }
+
     /// Every episode airing in `range` for `scope`, reading page after
     /// page, at most [`MAX_AIRING_PAGES`].
     ///
@@ -415,6 +450,35 @@ pub(crate) mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].adult, AdultContent::Exclude);
         assert!(!calls[1].token);
+    }
+
+    #[test]
+    fn discover_reads_carry_the_policy_and_say_which_tag_they_used() {
+        let fake = Arc::new(CatalogFake::new());
+        fake.put_work(MediaKind::Anime, 1, "Kite Season", false);
+        fake.put_work(MediaKind::Anime, 2, "Night Garden", true);
+        fake.set_genres(&[("Drama", false)]);
+        let page = PageRequest::first(10);
+        let filters = DiscoverFilters::default();
+        let browse = |c: &Catalog| {
+            let (got, tag) = c.browse(MediaKind::Anime, DiscoverList::Trending, &filters, page);
+            (got.unwrap().items.len(), tag)
+        };
+
+        let open = catalog(&fake, Some(session(Some(true))));
+        assert_eq!(browse(&open), (2, open.tag()));
+        assert_eq!(open.tag().adult, AdultContent::Include);
+        let names: Vec<_> = open.genres().unwrap().into_iter().map(|g| g.name).collect();
+        assert_eq!(names, ["Drama"]);
+
+        let closed = catalog(&fake, None);
+        assert_eq!(browse(&closed), (1, ReadTag::anonymous()));
+
+        // A refused token reads again anonymously, and says so.
+        fake.fail_next(Error::Unauthorized);
+        assert_eq!(browse(&open), (1, ReadTag::anonymous()));
+        let last = fake.browses().pop().unwrap();
+        assert_eq!(last.adult, AdultContent::Exclude);
     }
 
     /// The worker publishes what the viewer said, and nothing when the

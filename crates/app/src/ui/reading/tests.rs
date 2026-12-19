@@ -467,6 +467,24 @@ fn the_full_reader_hides_the_schedule_under_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_full_reader_hides_discover_under_it(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    let root = app.root.clone();
+    root.update(app.cx, |r, cx| r.navigate(Route::Discover, cx));
+    app.draw();
+    let seen =
+        |app: &mut App<'_>| root.read_with(app.cx, |r, cx| r.discover_view().read(cx).visible());
+    assert!(seen(&mut app));
+    app.continue_reading();
+    assert!(app.view().is_some());
+    assert!(!seen(&mut app), "the full reader covers it");
+    app.keys("escape");
+    assert!(app.view().is_none());
+    assert_eq!(app.route(), Route::Discover);
+    assert!(seen(&mut app), "seen again once the reader closes");
+}
+
+#[gpui::test]
 fn a_page_saved_on_closing_is_on_disk_before_the_worker_runs(cx: &mut TestAppContext) {
     let mut app = app(cx);
     app.continue_reading();

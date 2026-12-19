@@ -3,7 +3,8 @@
 
 //! A tracker with a scripted catalogue, for tests: the list calls go to
 //! the tracker crate's fake, and the catalogue reads answer from works
-//! and episodes put in, recording what each call asked for.
+//! and episodes put in, recording what each call asked for. Discover
+//! lists answer with the works put in, in that order, whatever the list.
 
 use std::{
     collections::VecDeque,
@@ -12,9 +13,9 @@ use std::{
 };
 
 use tracker::{
-    AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, CoverImages, EntryUpdate,
-    Error, ImageUrl, ListEntry, LoginFlow, Media, MediaCard, MediaDetails, MediaKind,
-    ReleaseStatus, RemoteId, ResultPage, SearchQuery, Title, Tracker, UserId, Viewer,
+    AccessToken, AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CoverImages,
+    EntryUpdate, Error, Genre, ImageUrl, ListEntry, LoginFlow, Media, MediaCard, MediaDetails,
+    MediaKind, ReleaseStatus, RemoteId, ResultPage, SearchQuery, Title, Tracker, UserId, Viewer,
     fake::FakeTracker, sync::WorkKey as RemoteKey,
 };
 
@@ -26,7 +27,7 @@ pub(crate) const IMAGE_HOST: &str = "img.example.test";
 /// One catalogue call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Call {
-    /// `details`, `search` or `airing`.
+    /// `details`, `search`, `browse`, `genres` or `airing`.
     pub what: &'static str,
     /// Whether a token went with it.
     pub token: bool,
@@ -42,6 +43,14 @@ struct State {
     calls: Vec<Call>,
     /// Searches whose text contains this wait this long first.
     slow: Option<(String, Duration)>,
+    /// Every Discover query, in order.
+    browses: Vec<BrowseQuery>,
+    /// What `genres` answers.
+    genres: Vec<Genre>,
+    /// Discover lists ignore the adult policy, as a broken adapter would.
+    leaky: bool,
+    /// Genre reads still to fail.
+    genre_failures: usize,
 }
 
 /// The fake. Share it behind an [`Arc`].
@@ -127,6 +136,41 @@ impl CatalogFake {
             airing_at: at,
             card,
         });
+    }
+
+    /// Changes the card of the work `id`.
+    pub(crate) fn edit_card(&self, id: u64, edit: impl FnOnce(&mut MediaCard)) {
+        let mut s = lock(&self.state);
+        if let Some(w) = s.works.iter_mut().find(|w| w.card.media.id == RemoteId(id)) {
+            edit(&mut w.card);
+        }
+    }
+
+    /// The genres `genres` answers with: names, and whether each is
+    /// adult-only.
+    pub(crate) fn set_genres(&self, genres: &[(&str, bool)]) {
+        lock(&self.state).genres = genres
+            .iter()
+            .map(|(name, adult_only)| Genre {
+                name: (*name).to_owned(),
+                adult_only: *adult_only,
+            })
+            .collect();
+    }
+
+    /// The next `n` genre reads fail as if offline.
+    pub(crate) fn fail_genres(&self, n: usize) {
+        lock(&self.state).genre_failures = n;
+    }
+
+    /// Discover lists leave adult works in whatever the policy says.
+    pub(crate) fn leak_adult(&self) {
+        lock(&self.state).leaky = true;
+    }
+
+    /// Every Discover query so far.
+    pub(crate) fn browses(&self) -> Vec<BrowseQuery> {
+        lock(&self.state).browses.clone()
     }
 
     /// The next catalogue call fails with `e`.
@@ -285,6 +329,52 @@ impl Tracker for CatalogFake {
             has_next: false,
             skipped: 0,
         })
+    }
+
+    fn browse(
+        &self,
+        token: Option<&AccessToken>,
+        query: &BrowseQuery,
+    ) -> Result<ResultPage<MediaCard>, Error> {
+        let mut s = self.call("browse", token, query.adult)?;
+        s.browses.push(query.clone());
+        let leaky = s.leaky;
+        let all: Vec<&MediaCard> = s
+            .works
+            .iter()
+            .map(|w| &w.card)
+            .filter(|c| c.media.kind == query.kind && (leaky || allowed(&c.media, query.adult)))
+            .filter(|c| {
+                query
+                    .filters
+                    .genre
+                    .as_ref()
+                    .is_none_or(|g| c.genres.contains(g))
+            })
+            .collect();
+        let per = usize::from(query.page.per_page);
+        let skip = per * (query.page.page as usize - 1);
+        let items: Vec<MediaCard> = all
+            .iter()
+            .skip(skip)
+            .take(per)
+            .map(|c| (*c).clone())
+            .collect();
+        Ok(ResultPage {
+            has_next: all.len() > skip + per,
+            items,
+            page: query.page.page,
+            skipped: 0,
+        })
+    }
+
+    fn genres(&self) -> Result<Vec<Genre>, Error> {
+        let mut s = self.call("genres", None, AdultContent::Exclude)?;
+        if s.genre_failures > 0 {
+            s.genre_failures -= 1;
+            return Err(Error::Transport("offline".into()));
+        }
+        Ok(s.genres.clone())
     }
 
     fn airing(

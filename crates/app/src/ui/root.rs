@@ -14,6 +14,7 @@ use gpui::{
 
 use super::{
     Back, Navigate, ReadChapter, button,
+    discover::DiscoverView,
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
     home::HomeView,
@@ -56,6 +57,7 @@ pub struct AppRoot {
     home: Entity<HomeView>,
     schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
+    discover: Entity<DiscoverView>,
     work: Entity<WorkView>,
     /// The page of a work outside the user's lists.
     remote_work: Entity<RemoteWorkView>,
@@ -89,6 +91,7 @@ impl AppRoot {
     }
 
     /// Builds the screens and focuses the root, so shortcuts work at once.
+    #[allow(clippy::too_many_lines)] // One screen after another, then the wiring.
     pub fn new(
         images: Entity<ImageCache>,
         services: Entity<Services>,
@@ -99,6 +102,7 @@ impl AppRoot {
         let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
         let schedule = cx.new(|cx| ScheduleView::new(services.clone(), images.clone(), cx));
+        let discover = cx.new(|cx| DiscoverView::new(services.clone(), images.clone(), cx));
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
@@ -129,6 +133,7 @@ impl AppRoot {
         Self::follow_navigation(&home, cx);
         Self::follow_navigation(&library, cx);
         Self::follow_navigation(&schedule, cx);
+        Self::follow_navigation(&discover, cx);
         cx.subscribe_in(
             &library,
             window,
@@ -170,6 +175,7 @@ impl AppRoot {
             home,
             schedule,
             library,
+            discover,
             work,
             remote_work,
             reading,
@@ -260,6 +266,12 @@ impl AppRoot {
         &self.schedule
     }
 
+    /// The Discover screen, for tests.
+    #[must_use]
+    pub fn discover_view(&self) -> &Entity<DiscoverView> {
+        &self.discover
+    }
+
     fn open_dialog(
         &mut self,
         request: OpenListDialog,
@@ -345,6 +357,7 @@ impl AppRoot {
         match self.history.previous() {
             Some(Route::Library) | None => self.library.read(cx).back_label(cx),
             Some(Route::Home) => cx.t("nav-home"),
+            Some(Route::Discover) => cx.t("nav-discover"),
             Some(Route::Schedule) => cx.t("nav-schedule"),
             Some(Route::Settings) => cx.t("nav-settings"),
             Some(Route::Login) => cx.t("nav-account"),
@@ -352,8 +365,8 @@ impl AppRoot {
         }
     }
 
-    /// Tells Home and the Schedule whether they are seen: on top, with
-    /// neither the first run nor the full reader over them.
+    /// Tells Home, the Schedule and Discover whether they are seen: on
+    /// top, with neither the first run nor the full reader over them.
     fn sync_seen(&mut self, cx: &mut Context<Self>) {
         let uncovered = Prefs::settings(cx).first_run.is_none() && !self.reader_full(cx);
         let home = self.history.current() == Route::Home && uncovered;
@@ -361,6 +374,9 @@ impl AppRoot {
         let schedule = self.history.current() == Route::Schedule && uncovered;
         self.schedule
             .update(cx, |s, cx| s.set_visible(schedule, cx));
+        let discover = self.history.current() == Route::Discover && uncovered;
+        self.discover
+            .update(cx, |d, cx| d.set_visible(discover, cx));
     }
 
     /// Tells the screen now on top what it shows.
@@ -520,6 +536,7 @@ impl AppRoot {
             .child(Self::search_button(cx))
             .child(self.nav_entry("nav-home", cx.t("nav-home"), Route::Home, cx))
             .child(self.nav_entry("nav-library", cx.t("nav-library"), Route::Library, cx))
+            .child(self.nav_entry("nav-discover", cx.t("nav-discover"), Route::Discover, cx))
             .child(self.nav_entry("nav-schedule", cx.t("nav-schedule"), Route::Schedule, cx))
             .child(self.nav_entry("nav-settings", cx.t("nav-settings"), Route::Settings, cx))
             .child(self.nav_entry("nav-account", cx.t("nav-account"), Route::Login, cx))
@@ -748,6 +765,7 @@ impl Render for AppRoot {
             Route::Home => self.home.clone().into_any_element(),
             Route::Schedule => self.schedule.clone().into_any_element(),
             Route::Library => self.library.clone().into_any_element(),
+            Route::Discover => self.discover.clone().into_any_element(),
             Route::Work(key) if self.remote_only(key, cx).is_some() => {
                 self.remote_work.clone().into_any_element()
             }
@@ -1879,6 +1897,40 @@ mod tests {
             .expect("the back button is drawn");
         cx.simulate_click(back.center(), gpui::Modifiers::none());
         root.read_with(cx, |r, _| assert_eq!(r.history().current(), Route::Home));
+    }
+
+    #[gpui::test]
+    fn discover_reads_only_while_it_is_on_top(cx: &mut TestAppContext) {
+        use crate::services::{catalog::tests as catalogs, fake_catalog};
+        init(cx);
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Kite Season", false);
+        let services = cx.new(|_| Services::detached());
+        let catalog = catalogs::catalog(&fake, None);
+        services.update(cx, |s, _| s.set_catalog(catalog));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        assert_eq!(fake.count("browse"), 0, "not read behind Home");
+        let entry = cx
+            .debug_bounds("nav-discover")
+            .expect("the sidebar links Discover");
+        cx.simulate_click(entry.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.history().current(), Route::Discover);
+        });
+        assert_eq!(fake.count("browse"), 1);
+        assert!(cx.debug_bounds("discover-card-0").is_some());
+        cx.simulate_keystrokes("ctrl-1");
+        root.update(cx, |r, cx| {
+            r.discover.update(cx, |d, cx| {
+                d.set_mode(crate::services::discover::Mode::Top, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(fake.count("browse"), 1, "hidden behind the library");
     }
 
     #[gpui::test]

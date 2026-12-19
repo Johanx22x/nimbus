@@ -84,9 +84,10 @@ enum RowId {
 }
 
 /// The screens "Go to" lists, with their labels.
-const COMMANDS: [(Route, &str); 5] = [
+const COMMANDS: [(Route, &str); 6] = [
     (Route::Home, "nav-home"),
     (Route::Library, "nav-library"),
+    (Route::Discover, "nav-discover"),
     (Route::Schedule, "nav-schedule"),
     (Route::Settings, "nav-settings"),
     (Route::Login, "nav-account"),

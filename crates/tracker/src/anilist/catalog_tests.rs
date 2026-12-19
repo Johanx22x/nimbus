@@ -562,9 +562,40 @@ fn genres_are_read_without_a_token() {
         200,
         r#"{"data":{"GenreCollection":["Drama",null,"Mystery"]}}"#,
     )]);
-    assert_eq!(c.genres().unwrap(), ["Drama", "Mystery"]);
+    assert_eq!(names(&c.genres().unwrap()), ["Drama", "Mystery"]);
     assert_eq!(sent(&server, 0)["query"], queries::GENRES);
     assert_eq!(server.requests()[0].header("authorization"), None);
+}
+
+fn names(genres: &[crate::Genre]) -> Vec<&str> {
+    genres.iter().map(|g| g.name.as_str()).collect()
+}
+
+#[test]
+fn genres_keep_valid_names_once_and_flag_the_adult_only_one() {
+    let mut list = vec![
+        json!("Drama"),
+        json!("Hentai"),
+        json!("Drama"),
+        json!("HENTAI"),
+        json!("Bad\u{7}Name"),
+        json!("x".repeat(65)),
+        json!("y".repeat(64)),
+        json!("   "),
+    ];
+    list.extend((0..200).map(|n| json!(format!("Genre {n}"))));
+    let body = json!({ "data": { "GenreCollection": list } }).to_string();
+    let (c, _s) = client(vec![Canned::json(200, &body)]);
+    let genres = c.genres().unwrap();
+    assert_eq!(genres.len(), super::catalog::MAX_GENRES);
+    let y = "y".repeat(64);
+    assert_eq!(
+        names(&genres[..5]),
+        ["Drama", "Hentai", "HENTAI", y.as_str(), "Genre 0"]
+    );
+    let adult: Vec<_> = genres.iter().filter(|g| g.adult_only).collect();
+    let adult: Vec<_> = adult.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(adult, ["Hentai", "HENTAI"], "matched in any case");
 }
 
 // --- Airing schedule --------------------------------------------------------
@@ -925,7 +956,7 @@ fn titles_and_genres_lose_invisible_characters() {
     assert_eq!(card.media.title.native, None);
     assert_eq!(card.genres, ["Drama", "Mys tery"]);
     assert_eq!(card.media.synonyms, ["Other Name"]);
-    assert_eq!(c.genres().unwrap(), ["Romance"]);
+    assert_eq!(names(&c.genres().unwrap()), ["Romance"]);
 }
 
 #[test]
