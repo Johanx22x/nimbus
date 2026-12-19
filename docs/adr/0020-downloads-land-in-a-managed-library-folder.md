@@ -39,7 +39,8 @@ layout into the second, and whether seeding can continue meanwhile.
   info hash folder becomes a "series" named by a hash, and torrent names
   decide the layout (fails 2 and 4).
 - **Move the file after completion, stop seeding.** Simple and one copy,
-  but no seeding (fails the seeding default of ADR 0019).
+  but no seeding (fails the seeding default planned for ADR 0019, which
+  is not written yet).
 - **Hard link into the library, seed from the engine folder; copy when
   the two are on different file systems.** One copy on the same file
   system; the engine's folder stays intact.
@@ -72,20 +73,42 @@ layout into the second, and whether seeding can continue meanwhile.
     (`renameat2` with `RENAME_NOREPLACE`, or a hard link of the temp
     file). On a clash the name gets ` (2)`, ` (3)` and so on; an
     existing file is never moved, renamed or truncated. Work folders
-    are created if missing and reused if present.
-  - **Record what was placed.** Each placed file's path, relative to
-    its root, is recorded in `download_files.placed_path` when the
-    placement succeeds, and no two downloads of the same kind may
-    record the same path (the store refuses it). Nothing else is ever
-    Teno's.
+    are created if missing and reused if present. A folder Teno created
+    (`mkdir` succeeded, so it was not there) is recorded in
+    `download_folders` right after; one that was already there never is.
+  - **Record what will be placed, then what was.** Before linking or
+    copying, the path is recorded as the file's intent
+    (`download_files.intent_path`). After the placement succeeds, the
+    intent becomes the record: `placed_path`, relative to its root, with
+    the placed file's modification time and content hash (the scanner's
+    algorithm). No two files of the same kind, of any download, removed
+    ones included, may hold the same intended or placed path (a unique
+    index). A placed file's record never changes, and stays until its
+    download is removed. Nothing else is ever Teno's.
+  - **A crash between linking and recording** leaves a file in the
+    library with only its intent recorded. On the next start, before
+    anything else is placed, each intent is reconciled: if a file at
+    that path is the engine's copy (same device and inode for a hard
+    link; same size and content hash for a copy), it is confirmed as
+    placed; otherwise the intent is dropped and the file, if any, left
+    alone as the user's. A crash after `mkdir` and before recording the
+    folder leaves at worst an empty folder Teno will not remove, never a
+    folder of the user's that it would.
   - **Delete only what was recorded, and only if it is still ours.**
     "Also delete files" deletes only the recorded paths, never a
     folder's other contents, and only a file that is still the one
-    placed: the same device and inode as the engine's copy while that
-    exists, otherwise the size recorded for it and the content hash
-    the scanner recorded for the chapter at that path. A file the user
-    replaced or edited is left. A work folder is removed only if it is
-    then empty and Teno created it.
+    placed: its size, modification time and content hash all match
+    what was recorded at placement. The device and inode are not
+    enough, since an edit in place keeps the inode of a hard link. A
+    file the user replaced or edited is left. A file with only an
+    intent is deleted only if it passes the reconciliation check above.
+    A work folder is removed only if it is then empty and recorded in
+    `download_folders`.
+  - **Paths are compared as exact bytes.** Linux file names are
+    case-sensitive, so `Vol 1.cbz` and `vol 1.cbz` are two files. On a
+    case-insensitive file system two records could name one file; the
+    size, time and hash check before deleting is then what keeps the
+    other one. Folding case per platform waits until Teno ships on one.
 - **Two roots, one parent by default:** `<downloads>/.engine/<info hash>/`
   for the engine (0700, checked as S3 requires) and `<downloads>/` as a
   library folder, recorded as managed (`library.downloads_folder`, and
@@ -120,13 +143,21 @@ layout into the second, and whether seeding can continue meanwhile.
   and then only the recorded, unchanged files go (above). The choice is
   stored with the removed download, so a crash halfway through finishes
   the same way on the next start.
+- **Adding a removed torrent again** before its cleanup finished starts
+  a new download, a new row. The removed row keeps its own records (the
+  placed files and whether to delete them) until its cleanup is done
+  and it is purged, so the outcome is the same as if the torrent had
+  been added after the purge. Both use `.engine/<info hash>/`, so the
+  service finishes deleting the removed row's engine folder before it
+  starts the new download.
 - **Engine cleanup:** when seeding ends, the engine folder is deleted;
   the hard-linked library file is unaffected.
 
 ## Consequences
 
 - Schema version 8 records each download, its files and where each
-  placed file went (`downloads`, `download_files` in
+  placed file went, and the work folders Teno created (`downloads`,
+  `download_files`, `download_folders` in
   `crates/storage/src/schema.rs`); the engine's own fast-resume files
   stay out of the database.
 - A user who already keeps manga in `~/Manga` sees downloads appear next

@@ -56,6 +56,7 @@ fn migrates_an_empty_database_to_the_latest_schema() {
             "chapter_progress",
             "chapters",
             "download_files",
+            "download_folders",
             "downloads",
             "folders",
             "outbox",
