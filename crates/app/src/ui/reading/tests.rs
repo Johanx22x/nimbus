@@ -331,7 +331,7 @@ impl App<'_> {
             .outbox_dequeue(&self.key, 10)
             .unwrap()
             .into_iter()
-            .filter(|o| o.work == self.work)
+            .filter(|o| o.work() == Some(self.work))
             .map(|o| o.update.chapters)
             .max()
     }
@@ -848,6 +848,8 @@ fn opening_a_chapter_the_last_account_finished_reads_nothing_for_the_next(cx: &m
         id: tracker::UserId(8),
         name: "second-reader".into(),
         display_adult: None,
+        title_language: None,
+        avatar: None,
     });
     app.fake.put_entry(tracker::fake::entry(
         tracker::MediaKind::Manga,
@@ -886,4 +888,160 @@ fn opening_a_chapter_the_last_account_finished_reads_nothing_for_the_next(cx: &m
             .count,
         0
     );
+}
+
+#[gpui::test]
+fn the_mini_card_never_covers_the_sidebar(cx: &mut TestAppContext) {
+    use crate::reader_view::Corner;
+    let mut app = app(cx);
+    app.continue_reading();
+    app.present(Presentation::Mini);
+    let view = app.view().unwrap();
+    view.update(app.cx, |v, cx| v.set_corner(Corner::BottomLeft, cx));
+    app.draw();
+    app.draw();
+    let card = app.cx.debug_bounds("mini-card").expect("the card");
+    let chip = app
+        .cx
+        .debug_bounds("activity-chip")
+        .or_else(|| app.cx.debug_bounds("activity-mark"))
+        .expect("the activity indicator");
+    let sidebar = app.cx.update(|window, cx| {
+        let theme = crate::theme::Theme::get(cx).clone();
+        app.root.read(cx).sidebar().read(cx).width(window, &theme)
+    });
+    assert!(card.left() >= sidebar, "{card:?} over the sidebar");
+    assert!(card.left() > chip.right(), "{card:?} covers {chip:?}");
+}
+
+#[gpui::test]
+fn the_mini_card_follows_the_folded_sidebar(cx: &mut TestAppContext) {
+    use crate::reader_view::Corner;
+    use crate::ui::sidebar::NARROW_SIDEBAR;
+    let mut app = app(cx);
+    app.continue_reading();
+    app.present(Presentation::Mini);
+    let view = app.view().unwrap();
+    view.update(app.cx, |v, cx| v.set_corner(Corner::BottomLeft, cx));
+    app.draw();
+    let area = |app: &mut App<'_>| {
+        app.cx
+            .debug_bounds("reader-mini-area")
+            .expect("the mini area")
+    };
+    let full = app
+        .cx
+        .update(|_, cx| crate::theme::Theme::get(cx).layout.sidebar);
+    assert_eq!(area(&mut app).left(), full, "beside the full sidebar");
+    app.keys("ctrl-b");
+    let folded = app
+        .root
+        .read_with(app.cx, |r, cx| r.sidebar().read(cx).is_collapsed());
+    assert!(
+        folded,
+        "ctrl-b did not fold the sidebar under the mini card"
+    );
+    // Halfway through the slide: the area keeps clear of the edge as it
+    // closes in.
+    let fast = app
+        .cx
+        .update(|_, cx| crate::theme::Theme::get(cx).motion.fast);
+    let frame = |app: &mut App<'_>| {
+        app.cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    };
+    frame(&mut app);
+    app.cx.executor().advance_clock(fast / 2);
+    frame(&mut app);
+    frame(&mut app);
+    let edge = app.cx.debug_bounds("sidebar").expect("the sidebar").right();
+    let mid = area(&mut app).left();
+    assert!(
+        mid >= edge,
+        "mid-fold the mini area at {mid:?} is under the sidebar's edge at {edge:?}"
+    );
+    assert!(
+        mid < full,
+        "mid-fold the area did not follow the edge: {mid:?}"
+    );
+    // The slide's end redraws the root, which moves the area to the rail.
+    let told = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = told.clone();
+    let root = app.root.clone();
+    app.cx.update(|_, cx| {
+        cx.observe(&root, move |_, _| seen.set(seen.get() + 1))
+            .detach();
+    });
+    app.cx.executor().advance_clock(fast);
+    app.cx.run_until_parked();
+    assert!(
+        told.get() > 0,
+        "nothing redrew the root once the slide ended"
+    );
+    app.draw();
+    assert_eq!(
+        area(&mut app).left(),
+        NARROW_SIDEBAR,
+        "the mini area kept the full sidebar's width once it folded"
+    );
+}
+
+#[gpui::test]
+fn a_local_works_page_shows_a_skeleton_until_its_chapters_are_read(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    let key = WorkKey::Local(app.work);
+    app.root
+        .update(app.cx, |r, cx| r.navigate(Route::Work(key), cx));
+    // One frame, before the background read of the chapters has run.
+    app.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let page = app
+        .root
+        .read_with(app.cx, |r, cx| r.work_view().read(cx).is_loading());
+    assert!(page, "the page did not say it is reading");
+    assert!(app.cx.debug_bounds("work-skeleton").is_some());
+    app.draw();
+    let work = app.root.read_with(app.cx, |r, _| r.work_view().clone());
+    assert!(!work.read_with(app.cx, |w, _| w.is_loading()));
+    assert!(!work.read_with(app.cx, |w, _| w.chapters().is_empty()));
+    assert!(app.cx.debug_bounds("work-skeleton").is_none());
+}
+
+#[gpui::test]
+fn the_mini_card_is_never_placed_before_its_area_is_measured(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    // A new reader, its area beside the sidebar not measured yet.
+    app.present(Presentation::Mini);
+    let view = app.view().unwrap();
+    let frames = view.read_with(app.cx, |v, _| v.cards_drawn().to_vec());
+    assert!(!frames.is_empty(), "the card was never drawn");
+    assert!(
+        frames.iter().all(|measured| *measured),
+        "a frame placed the card from the window, not its area: {frames:?}"
+    );
+    let width = app.cx.update(|window, _| window.viewport_size().width);
+    let card = app
+        .cx
+        .debug_bounds("mini-card")
+        .expect("drawn once measured");
+    assert!(card.right() <= width, "{card:?}");
+}
+
+#[gpui::test]
+fn ctrl_b_leaves_the_sidebar_under_the_full_reader(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    assert_eq!(app.presentation(), Some(Presentation::Full));
+    let folded = |app: &mut App<'_>| {
+        app.root
+            .read_with(app.cx, |r, cx| r.sidebar().read(cx).is_collapsed())
+    };
+    app.keys("ctrl-b");
+    assert!(!folded(&mut app), "the reader covers the sidebar");
+    app.present(Presentation::Docked);
+    app.keys("ctrl-b");
+    assert!(folded(&mut app), "docked, the sidebar shows and folds");
 }

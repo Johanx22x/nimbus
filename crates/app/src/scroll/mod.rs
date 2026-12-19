@@ -93,7 +93,8 @@ impl ScrollClock {
         Self(Rc::new(now))
     }
 
-    fn now(cx: &App) -> Instant {
+    /// The time now: the installed clock's, real time without one.
+    pub(crate) fn now(cx: &App) -> Instant {
         cx.try_global::<Self>()
             .map_or_else(Instant::now, |clock| (clock.0)())
     }
@@ -124,7 +125,13 @@ struct EaseState {
     /// The offset this wrapper wrote last. Anything else found on the handle
     /// was set by someone else, and the motion yields to it.
     written: Option<Point<Pixels>>,
+    /// Run once at the start of the next prepaint, before the container
+    /// places its content: see [`SmoothScrollHandle::before_prepaint`].
+    hooks: Vec<PrepaintHook>,
 }
+
+/// A step [`SmoothScrollHandle::before_prepaint`] runs.
+type PrepaintHook = Box<dyn FnOnce(&ScrollHandle, &mut Window, &mut App)>;
 
 impl SmoothScrollHandle {
     /// A handle with its own new [`ScrollHandle`].
@@ -147,6 +154,17 @@ impl SmoothScrollHandle {
     #[must_use]
     pub fn handle(&self) -> &ScrollHandle {
         &self.handle
+    }
+
+    /// Runs `hook` once, at the start of the wrapper's next prepaint: the
+    /// whole frame is laid out by then, so it can read where things are
+    /// with [`Window::layout_bounds`], and an offset it sets is the one the
+    /// container places its content at in that same frame.
+    pub fn before_prepaint(
+        &self,
+        hook: impl FnOnce(&ScrollHandle, &mut Window, &mut App) + 'static,
+    ) {
+        self.state.borrow_mut().hooks.push(Box::new(hook));
     }
 
     /// Where the current motion ends; the current offset when at rest.
@@ -208,6 +226,10 @@ impl Element for SmoothScroll {
         // Set the offset before the child lays out its content with it.
         let now = ScrollClock::now(cx);
         let handle = &self.handle.handle;
+        let hooks = std::mem::take(&mut self.handle.state.borrow_mut().hooks);
+        for hook in hooks {
+            hook(handle, window, cx);
+        }
         let mut state = self.handle.state.borrow_mut();
         let current = handle.offset();
         if state.written != Some(current) {

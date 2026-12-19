@@ -16,15 +16,24 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, actions, div,
-    prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, actions, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 
-use super::{input::FieldEvent, input::TextField, kind_badge, library::progress_line};
+use super::{
+    BadgeOn, cover,
+    icons::{Icon, icon},
+    input::FieldEvent,
+    input::TextField,
+    kind_badge,
+    library::progress_line,
+    status_badge,
+};
 use crate::{
     i18n::Translate,
+    images::{ImageCache, ImageState},
     nav::{MediaKind, Route, WorkKey},
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
@@ -98,6 +107,9 @@ const COMMANDS: [(Route, &str); 6] = [
 pub struct Palette {
     field: Entity<TextField>,
     focus: FocusHandle,
+    images: Entity<ImageCache>,
+    /// Tracked by the palette's box: Tab stays inside it.
+    trap: FocusHandle,
     /// The library, indexed once and again only when it changes.
     index: LibraryIndex,
     library: Vec<usize>,
@@ -133,8 +145,16 @@ fn index_of(services: &Services) -> LibraryIndex {
 
 impl Palette {
     /// A palette over `services`, with the field focused.
-    pub fn new(services: &Entity<Services>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let field = cx.new(|cx| TextField::new(cx.t("palette-placeholder"), MAX_QUERY, cx));
+    pub fn new(
+        services: &Entity<Services>,
+        images: Entity<ImageCache>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        let field = cx.new(|cx| {
+            TextField::new(cx.t("palette-placeholder"), MAX_QUERY, cx).bare(px(56.0), px(17.0))
+        });
         let focus = Focusable::focus_handle(field.read(cx), cx);
         window.focus(&focus, cx);
         let changes = cx.subscribe(&field, |this, _, event, cx| match event {
@@ -148,6 +168,11 @@ impl Palette {
                 // old row indices point at other works.
                 let keep = this.selected_id();
                 this.index = index_of(services.read(cx));
+                // The account's title language may have changed with them.
+                let language = services.read(cx).title_language();
+                for hit in &mut this.tracker {
+                    hit.retitle(language);
+                }
                 this.rank_local(keep, cx);
             }
         });
@@ -158,9 +183,13 @@ impl Palette {
                 window.focus(&this.focus, cx);
             }
         });
+        let modal = cx.focus_handle();
+        super::hold_focus(&modal, cx);
         let mut this = Self {
             field,
             focus,
+            images,
+            trap: modal,
             index: index_of(services.read(cx)),
             library: Vec::new(),
             tracker: Vec::new(),
@@ -434,50 +463,113 @@ impl Palette {
         let theme = Theme::get(cx);
         div()
             .px(theme.spacing.md)
-            .pt(theme.spacing.md)
+            .pt(theme.spacing.sm)
             .pb(theme.spacing.xs)
             .text_size(theme.text.small)
-            .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.colors.text_muted)
             .child(text)
     }
 
+    #[allow(clippy::too_many_lines)] // The three kinds of row.
     fn row(&self, ix: usize, row: Row, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let openable = self.route(row).is_some();
         // With nothing that opens, nothing shows as highlighted.
         let on = ix == self.selected && openable;
-        let (title, detail, tab): (SharedString, SharedString, Option<MediaKind>) = match row {
+        let thumb = |art: gpui::AnyElement| {
+            div()
+                .flex_none()
+                .w(px(30.0))
+                .h(px(45.0))
+                .child(art)
+                .into_any_element()
+        };
+        let (lead, title, detail, trail): (
+            gpui::AnyElement,
+            SharedString,
+            Option<SharedString>,
+            Option<gpui::AnyElement>,
+        ) = match row {
             Row::Library(i) => match self.item(i) {
-                Some(item) => (
-                    item.title.clone().into(),
-                    progress_line(item, cx),
-                    Some(item.tab),
-                ),
-                None => return div().into_any_element(),
-            },
-            Row::Tracker(h) => match self.hit(h) {
-                Some(hit) => {
-                    let mut note = cx.t("palette-not-in-lists").to_string();
-                    if let Some(year) = hit.year {
-                        note = format!("{year} · {note}");
-                    }
+                Some(item) => {
+                    let art = cover::first_of(
+                        &item.title,
+                        &cover::cover_sources(item),
+                        &self.images,
+                        false,
+                        px(4.0),
+                        cx,
+                    );
                     (
-                        hit.title.clone().into(),
-                        note.into(),
-                        Some(convert::remote_tab(hit.key.kind)),
+                        thumb(art),
+                        item.title.clone().into(),
+                        Some(progress_line(item, cx)),
+                        Some(
+                            status_badge(item.status, item.tab, BadgeOn::Surface, cx)
+                                .into_any_element(),
+                        ),
                     )
                 }
                 None => return div().into_any_element(),
             },
-            Row::Go(_, label) => (cx.t(label), SharedString::default(), None),
+            Row::Tracker(h) => match self.hit(h) {
+                Some(hit) => {
+                    let tab = convert::remote_tab(hit.key.kind);
+                    let note = match hit.year {
+                        Some(year) => format!("{year} · {}", cx.t("palette-not-in-lists")),
+                        None => cx.t("palette-not-in-lists").to_string(),
+                    };
+                    // The tracker's cover, as the cards draw it: the same
+                    // cached copy, generated art while there is none.
+                    let sources = cover::sources(None, hit.cover.as_ref());
+                    let shown = hit.cover.as_ref().is_some_and(|url| {
+                        matches!(
+                            cover::remote_state(url, &self.images, cx),
+                            Some(ImageState::Ready(_))
+                        )
+                    });
+                    let art =
+                        cover::first_of(&hit.title, &sources, &self.images, false, px(4.0), cx);
+                    let art = div()
+                        .size_full()
+                        .when(shown, |d| {
+                            d.debug_selector(move || format!("palette-cover-{ix}"))
+                        })
+                        .child(art)
+                        .into_any_element();
+                    (
+                        thumb(art),
+                        hit.title.clone().into(),
+                        Some(note.into()),
+                        Some(kind_badge(tab, cx).into_any_element()),
+                    )
+                }
+                None => return div().into_any_element(),
+            },
+            Row::Go(route, label) => (
+                div()
+                    .flex_none()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(c.surface_raised)
+                    .child(icon(route_icon(route), 16.0, c.text_sub))
+                    .into_any_element(),
+                cx.t(label),
+                None,
+                None,
+            ),
         };
         div()
             .id(("palette-row", ix))
             .debug_selector(move || format!("palette-row-{ix}"))
             .min_h(px(40.0))
             .px(theme.spacing.md)
+            .py(theme.spacing.sm)
             .flex()
             .items_center()
             .gap(theme.spacing.md)
@@ -488,31 +580,62 @@ impl Palette {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.open(ix, cx)))
             })
-            .when_some(tab, |d, tab| d.child(kind_badge(tab, cx)))
-            .when(tab.is_none(), |d| {
-                d.child(div().text_color(c.accent).child("→"))
-            })
+            .child(lead)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(if on { c.text } else { c.text_sub })
-                    .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(title),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme.text.body)
+                            .line_height(relative(theme.line.card))
+                            .text_color(if on { c.text } else { c.text_sub })
+                            .when(on, |d| d.font_weight(theme.weights.semibold))
+                            .child(title),
+                    )
+                    .when_some(detail, |d, detail| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_size(theme.text.small)
+                                .line_height(relative(theme.line.card))
+                                .text_color(c.text_muted)
+                                .child(detail),
+                        )
+                    }),
             )
-            .child(
-                div()
-                    .text_size(theme.text.small)
-                    .text_color(c.text_muted)
-                    .child(detail),
-            )
+            .children(trail)
             .into_any_element()
     }
 }
 
+/// The icon of a screen "Go to" opens.
+fn route_icon(route: Route) -> Icon {
+    match route {
+        Route::Home => Icon::Home,
+        Route::Library | Route::Work(_) | Route::Reader(_) => Icon::Library,
+        Route::Discover => Icon::Discover,
+        Route::Schedule => Icon::Schedule,
+        Route::Settings => Icon::Settings,
+        Route::Login => Icon::SignIn,
+    }
+}
+
+/// The widest the palette gets, as the prototype's `min(640px, 92vw)`.
+pub const PALETTE_MAX: gpui::Pixels = px(640.0);
+
+/// How far down the window the palette opens: 12% of its height.
+#[must_use]
+pub fn palette_top(window: &Window) -> gpui::Pixels {
+    window.viewport_size().height * 0.12
+}
+
 impl Render for Palette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    #[allow(clippy::too_many_lines)] // The field, the results with their states, the keys.
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let rows = self.rows();
@@ -528,64 +651,124 @@ impl Render for Palette {
             }
         }
         if self.searching && self.tracker.is_empty() {
-            list.push(
-                div()
-                    .px(theme.spacing.md)
-                    .py(theme.spacing.sm)
-                    .text_size(theme.text.small)
-                    .text_color(c.text_muted)
-                    .child(cx.t("palette-searching"))
-                    .into_any_element(),
-            );
+            list.push(Self::heading(cx.t("palette-searching"), cx).into_any_element());
+            // Rows to come, shaped as tracker rows.
+            for n in 0..3_u8 {
+                list.push(
+                    div()
+                        .debug_selector(move || format!("palette-searching-{n}"))
+                        .px(theme.spacing.md)
+                        .py(theme.spacing.sm)
+                        .flex()
+                        .items_center()
+                        .gap(theme.spacing.md)
+                        .child(
+                            div()
+                                .w(px(30.0))
+                                .h(px(45.0))
+                                .rounded(px(4.0))
+                                .bg(c.surface_raised),
+                        )
+                        .child(
+                            div()
+                                .h(px(12.0))
+                                .w(relative(0.5 - 0.1 * f32::from(n)))
+                                .rounded(theme.radii.sm)
+                                .bg(c.surface_raised),
+                        )
+                        .into_any_element(),
+                );
+            }
         }
         if rows.is_empty() && !self.searching {
             list.push(
                 div()
-                    .p(theme.spacing.md)
+                    .debug_selector(|| "palette-nothing".into())
+                    .p(theme.spacing.xl)
+                    .text_center()
+                    .text_size(theme.text.body)
                     .text_color(c.text_muted)
                     .child(cx.t("palette-nothing"))
                     .into_any_element(),
             );
         }
-        div()
-            .id("palette")
+        let height = window.viewport_size().height;
+        let kbd = |key: &'static str| {
+            div()
+                .px(px(5.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(c.border_strong)
+                .text_size(theme.text.micro)
+                .line_height(relative(theme.line.base))
+                .child(key)
+        };
+        super::focus_trap(div().id("palette"), &self.trap)
             .debug_selector(|| "palette".into())
             .key_context("palette")
             .capture_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .w(px(620.0))
-            .max_h(px(520.0))
+            .w_full()
+            .max_w(PALETTE_MAX)
+            .max_h((height - palette_top(window) - px(24.0)).max(px(160.0)))
             .flex()
             .flex_col()
-            .rounded(theme.radii.xl)
+            .rounded(theme.radii.dialog)
             .border_1()
             .border_color(c.border_strong)
             .bg(c.surface)
-            .shadow_lg()
+            .shadow(theme.shadows.dialog.clone())
             .overflow_hidden()
-            .child(div().p(theme.spacing.md).child(self.field.clone()))
-            .child(smooth_scroll(
-                &self.scroll,
+            .child(
                 div()
-                    .id("palette-results")
-                    .debug_selector(|| "palette-results".into())
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(self.scroll.handle())
-                    .px(theme.spacing.sm)
-                    .pb(theme.spacing.sm)
-                    .children(list),
+                    .flex_none()
+                    .h(px(58.0))
+                    .px(px(20.0))
+                    .flex()
+                    .items_center()
+                    .gap(theme.spacing.md)
+                    .border_b_1()
+                    .border_color(c.border)
+                    .child(icon(Icon::Search, 18.0, c.text_muted))
+                    .child(div().flex_1().min_w_0().child(self.field.clone())),
+            )
+            .child(super::scrollbar::scrollbar(
+                "palette-results",
+                self.scroll.handle(),
+                smooth_scroll(
+                    &self.scroll,
+                    div()
+                        .id("palette-results")
+                        .debug_selector(|| "palette-results".into())
+                        .flex_1()
+                        .min_h_0()
+                        .max_h(height * 0.5)
+                        .overflow_y_scroll()
+                        .track_scroll(self.scroll.handle())
+                        .p(px(6.0))
+                        .pr(super::scrollbar::LANE)
+                        .children(list),
+                ),
             ))
             .child(
                 div()
+                    .flex_none()
                     .px(theme.spacing.lg)
                     .py(theme.spacing.sm)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(theme.spacing.sm)
                     .border_t_1()
                     .border_color(c.border)
                     .text_size(theme.text.small)
                     .text_color(c.text_muted)
-                    .child(cx.t("palette-keys")),
+                    .child(kbd("↑ ↓"))
+                    .child(cx.t("palette-key-move"))
+                    .child(kbd("Enter"))
+                    .child(cx.t("palette-key-open"))
+                    .child(kbd("Esc"))
+                    .child(cx.t("palette-key-close")),
             )
     }
 }
@@ -611,7 +794,8 @@ mod tests {
             s.apply(Event::Remote(Arc::new(works(1..=8))), cx);
         });
         let s = services.clone();
-        let (palette, cx) = cx.add_window_view(|window, cx| Palette::new(&s, window, cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (palette, cx) = cx.add_window_view(|window, cx| Palette::new(&s, images, window, cx));
         cx.run_until_parked();
         (palette, services, cx)
     }
@@ -648,6 +832,34 @@ mod tests {
         let area = bounds(cx, "palette-results");
         let row = bounds(cx, selector);
         row.top() >= area.top() && row.bottom() <= area.bottom()
+    }
+
+    #[gpui::test]
+    fn tab_never_leaves_the_palette(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        cx.update(|cx| cx.bind_keys(crate::ui::focus_key_bindings()));
+        let services = cx.new(|_| Services::detached());
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            let images = cx.new(|_| ImageCache::new(1024 * 1024));
+            let modal = cx.new(|cx| Palette::new(&services, images, window, cx));
+            crate::ui::testing::Host {
+                focus,
+                modal: modal.into(),
+            }
+        });
+        cx.run_until_parked();
+        let palette = host.read_with(cx, |h, _| h.modal.clone().downcast::<Palette>().unwrap());
+        let trap = palette.read_with(cx, |p, _| p.trap.clone());
+        for keys in ["tab", "tab", "shift-tab", "shift-tab", "shift-tab"] {
+            cx.simulate_keystrokes(keys);
+            assert!(
+                cx.update(
+                    |window, cx| trap.contains_focused(window, cx) && !trap.is_focused(window)
+                ),
+                "{keys} left the palette, or landed on its box and not a control"
+            );
+        }
     }
 
     #[gpui::test]
@@ -740,5 +952,159 @@ mod tests {
         let scroll = palette.read_with(cx, |p, _| p.scroll.clone());
         let at = bounds(cx, "palette-results").center();
         crate::scroll::testing::assert_wheel_is_eased(cx, &scroll, at);
+    }
+
+    /// Tracker hits for each query, with covers named after it: two per
+    /// query, `cover/<query>/<n>.png`. Notes the queries it is asked.
+    #[derive(Default)]
+    struct Covered(std::sync::Mutex<Vec<String>>);
+
+    impl search::SearchSource for Covered {
+        fn search(&self, query: &str) -> Vec<RemoteHit> {
+            self.0.lock().unwrap().push(query.to_owned());
+            (1..=2_u64)
+                .map(|n| {
+                    let mut media = fake::entry(
+                        RKind::Manga,
+                        900 + n,
+                        &format!("{query} {n}"),
+                        ListStatus::Current,
+                        0,
+                    )
+                    .media;
+                    media.synonyms.clear();
+                    RemoteHit {
+                        cover: Some(crate::ui::cover::testing::url(&format!(
+                            "cover/{query}/{n}.png"
+                        ))),
+                        ..RemoteHit::from_media(&media)
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// Serves a small image for every address, and notes what it is
+    /// asked for.
+    #[derive(Default)]
+    struct Serving(std::sync::Mutex<Vec<String>>);
+
+    impl crate::services::covers::CoverFetch for Serving {
+        fn fetch(&self, url: &tracker::ImageUrl) -> Result<Vec<u8>, String> {
+            self.0.lock().unwrap().push(url.as_str().to_owned());
+            Ok(crate::images::decode::tests::png(8, 12))
+        }
+    }
+
+    impl Serving {
+        fn install(cx: &mut VisualTestContext) -> Arc<Self> {
+            let s = Arc::new(Self::default());
+            let fetch: Arc<dyn crate::services::covers::CoverFetch> = s.clone();
+            cx.update(|_, cx| cx.set_global(crate::services::covers::Covers::with(fetch)));
+            s
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// A palette whose tracker search is [`Covered`].
+    fn with_tracker(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Palette>, Arc<Covered>, &mut VisualTestContext) {
+        let source = Arc::new(Covered::default());
+        let search: Arc<dyn search::SearchSource> = source.clone();
+        cx.update(|cx| {
+            cx.set_global(Upstream {
+                airing: Arc::new(crate::services::home::NoAiring),
+                search,
+            });
+        });
+        let (palette, _, cx) = open(cx);
+        (palette, source, cx)
+    }
+
+    /// Asserts the tracker rows come first: nothing in the library or
+    /// among the screens matches the queries of these tests.
+    fn hits_first(palette: &Entity<Palette>, cx: &mut VisualTestContext) {
+        palette.read_with(cx, |p, _| {
+            assert_eq!(p.rows()[..2], [Row::Tracker(0), Row::Tracker(1)]);
+        });
+    }
+
+    fn draws(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds(selector).is_some()
+    }
+
+    #[gpui::test]
+    fn tracker_results_show_their_covers(cx: &mut TestAppContext) {
+        let (palette, _, cx) = with_tracker(cx);
+        let images = Serving::install(cx);
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        cx.run_until_parked();
+        hits_first(&palette, cx);
+        // The first draw asks for the covers; the next shows them.
+        draws(cx, "palette");
+        assert!(draws(cx, "palette-cover-0"), "the image is drawn");
+        assert!(draws(cx, "palette-cover-1"));
+        let mut asked = images.asked();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                "https://img.example.test/cover/kite/1.png",
+                "https://img.example.test/cover/kite/2.png"
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_cover_that_arrives_redraws_the_palette(cx: &mut TestAppContext) {
+        let (palette, _, cx) = with_tracker(cx);
+        let images = Serving::install(cx);
+        cx.simulate_input("kite");
+        cx.executor().advance_clock(DEBOUNCE);
+        // No draw is forced here: the window draws again only when the
+        // palette says it changed. The frame that showed the hits asked
+        // for their covers; the one after shows them only if the palette
+        // redraws when they come in.
+        cx.run_until_parked();
+        hits_first(&palette, cx);
+        assert_eq!(images.asked().len(), 2, "the hits' frame asked for them");
+        assert!(
+            cx.debug_bounds("palette-cover-0").is_some(),
+            "the last frame drawn shows the cover"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_on_asks_no_covers_for_the_queries_left_behind(cx: &mut TestAppContext) {
+        let (_, source, cx) = with_tracker(cx);
+        let images = Serving::install(cx);
+        for ch in ["k", "i", "t", "e"] {
+            cx.simulate_input(ch);
+            cx.executor().advance_clock(DEBOUNCE / 3);
+            draws(cx, "palette");
+        }
+        cx.executor().advance_clock(DEBOUNCE);
+        draws(cx, "palette");
+        draws(cx, "palette");
+        assert_eq!(
+            *source.0.lock().unwrap(),
+            ["kite"],
+            "one search, when typing paused"
+        );
+        let asked = images.asked();
+        assert_eq!(asked.len(), 2);
+        assert!(
+            asked.iter().all(|u| u.contains("/cover/kite/")),
+            "only the settled query's covers: {asked:?}"
+        );
     }
 }

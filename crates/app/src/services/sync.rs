@@ -20,7 +20,10 @@
 //!    links, so the library shows the tracker's state offline too.
 //!
 //! Errors never lose a change: an outbox row is only removed once the
-//! tracker has it.
+//! tracker has it. The one exception is an add to the lists of a work
+//! known only on the tracker ([`Engine::queue_add`]): one the tracker
+//! refuses is taken back at once, and the screens are told, rather than
+//! left in the lists to fail again.
 //!
 //! The links and the outbox belong to one account (ADR 0007). A session
 //! for another account than the one that owns them resets the links and
@@ -35,9 +38,10 @@ use std::{
 };
 
 use domain::{
+    conflict::{ConflictBase, ConflictSide, Keep, SyncConflict},
     ids::{ChapterId, WorkId},
     library,
-    outbox::ProgressUpdate,
+    outbox::{OutboxTarget, ProgressUpdate},
     progress::ChapterProgress,
     time::Timestamp,
     tracker::{AccountId, Claim, TrackerKey, TrackerLink, TrackerOwner},
@@ -49,12 +53,13 @@ use tracker::{
     UserId, Viewer,
     editor::{Applied, ListEditor},
     secret::{StoreError, StoreStatus, Unavailable},
-    sync::{self as plan_sync, Input, Limits, LocalEntry, OutboxChange, WorkKey},
+    sync::{self as plan_sync, Base, Conflict, Input, Limits, LocalEntry, OutboxChange, WorkKey},
     token::Expiry,
 };
 
 use super::{
-    convert,
+    activity::Reach,
+    convert, last_lists,
     model::RemoteSnapshot,
     session::{
         self, Opened, Session, SessionState, SharedSession, Signed, SignedInAccount, TokenSource,
@@ -67,17 +72,6 @@ const OUTBOX_BATCH: usize = 200;
 /// Failed attempts after which a change the tracker refuses for good is
 /// no longer sent. It stays in the outbox, counted as refused.
 pub const MAX_ATTEMPTS: u32 = 5;
-
-/// The quiet sidebar line, when there is one to show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Notice {
-    /// Changes wait in the outbox.
-    Waiting(usize),
-    /// The tracker refused changes for good; they are no longer sent.
-    Refused(usize),
-    /// The tracker refused the token: sign in again.
-    SignInExpired,
-}
 
 /// The sync state for the UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,24 +92,10 @@ pub struct SyncStatus {
     /// sync state now: kept, and sent only once that account signs in
     /// again (ADR 0007).
     pub held: usize,
-}
-
-impl SyncStatus {
-    /// What the sidebar says: nothing while healthy. An expired sign-in
-    /// wins over the rest, because signing in is what sends changes;
-    /// refused changes win over waiting ones, because they need a look.
-    #[must_use]
-    pub fn notice(&self) -> Option<Notice> {
-        if self.session == SessionState::Expired {
-            Some(Notice::SignInExpired)
-        } else if self.refused > 0 {
-            Some(Notice::Refused(self.refused))
-        } else if self.pending > 0 {
-            Some(Notice::Waiting(self.pending))
-        } else {
-            None
-        }
-    }
+    /// Works both this device and the tracker changed in ways only the
+    /// user can settle (ADR 0016), by work. Their changes are held until
+    /// then. Only the signed-in account's.
+    pub conflicts: Vec<SyncConflict>,
 }
 
 /// What one pass did.
@@ -129,6 +109,14 @@ pub struct Report {
     pub links_changed: bool,
     /// When to try again, after a failure that may pass.
     pub retry_in: Option<Duration>,
+    /// Whether its calls reached the tracker, for the one offline signal.
+    pub reach: Reach,
+    /// Adds the tracker refused, now off the lists.
+    pub refused_adds: Vec<AddRefused>,
+    /// Entry edits that did not stay, now off the lists.
+    pub refused_edits: Vec<super::entry::EditRefusal>,
+    /// When a queued removal's undo window ends, for a pass then.
+    pub entries_due_in: Option<Duration>,
 }
 
 /// Why a list edit did not happen.
@@ -274,6 +262,90 @@ pub struct Engine {
     ended: Option<Ended>,
     /// Who is signed in, for the progress writes off this thread.
     signed: SignedInAccount,
+    /// The lists last kept were sent to the screens at start, before any
+    /// session opened: if none opens, they must go.
+    warm: bool,
+    /// Works added to the lists whose add is still queued, as the lists
+    /// show them until the tracker has them: every snapshot sent carries
+    /// them ([`Engine::shown`]). They go when the add is sent or refused,
+    /// and with the session.
+    adds: BTreeMap<WorkKey, ListEntry>,
+    /// Entry edits: what the worker knows of the account's settings and
+    /// favourites, and the last request handled.
+    entries: entries::State,
+}
+
+/// A work to add to the user's lists, as its page or card knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListAdd {
+    /// The work: id, kind, titles, counts and the adult flag.
+    pub media: tracker::Media,
+    /// The status to add it with.
+    pub status: tracker::ListStatus,
+    /// Its cover, for the lists to show until the tracker sends its own.
+    pub cover: Option<tracker::ImageUrl>,
+    /// Its banner, likewise.
+    pub banner: Option<tracker::ImageUrl>,
+    /// The account whose lists the user was looking at: the add goes to
+    /// that account only.
+    pub owner: UserId,
+}
+
+impl ListAdd {
+    /// The work's key.
+    #[must_use]
+    pub fn key(&self) -> WorkKey {
+        WorkKey {
+            kind: self.media.kind,
+            id: self.media.id,
+        }
+    }
+
+    /// The entry the lists show while the add waits: the status, no
+    /// progress, no score, no own lists.
+    #[must_use]
+    pub fn entry(&self) -> ListEntry {
+        ListEntry {
+            entry_id: None,
+            media: self.media.clone(),
+            status: self.status,
+            progress: Progress::default(),
+            score: None,
+            format_score: None,
+            updated_at: None,
+            custom_lists: Vec::new(),
+            hidden_from_status_lists: false,
+            details: tracker::EntryDetails::default(),
+            cover: self.cover.clone(),
+            // Cards and work pages carry no cover colour: the tracker's
+            // own entry brings it with the next pass.
+            cover_color: None,
+            banner: self.banner.clone(),
+        }
+    }
+}
+
+/// Why an add was not queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddError {
+    /// Nobody is signed in, or a sign-in is under way.
+    SignedOut,
+    /// The account signed in is not the one whose lists were shown.
+    WrongAccount,
+    /// The work is adult, or not known not to be, and the account does
+    /// not show adult works.
+    Hidden,
+    /// The database could not queue it.
+    Store,
+}
+
+/// An add the tracker refused: it was taken off the lists again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddRefused {
+    /// The work.
+    pub key: WorkKey,
+    /// The tracker's error, for the logs.
+    pub error: String,
 }
 
 /// How a sign-in was kept.
@@ -420,6 +492,14 @@ impl Engine {
         };
         // Whether an account was signed in when the last run stopped: if
         // not, nobody is until a session opens, whatever token is kept.
+        // A removal whose undo window was still open when the app last
+        // closed is cancelled: nothing is removed without its window
+        // running out while the app is open.
+        match store.entry_removals_cancel_unarmed(&key) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("{n} removals were cancelled at start"),
+            Err(e) => tracing::warn!("cannot cancel the removals left from the last run: {e}"),
+        }
         let open = store.tracker_session_open(&key).unwrap_or_else(|e| {
             tracing::error!("cannot read whether a session is open: {e}");
             false
@@ -448,7 +528,86 @@ impl Engine {
                 }
                 signed
             },
+            warm: false,
+            adds: BTreeMap::new(),
+            entries: entries::State::default(),
         }
+    }
+
+    /// The lists the last pass kept, for the screens to show at start
+    /// before the tracker answers (ADR 0016). Only while an account is
+    /// on record as signed in, and only that account's: never another's.
+    /// The first pass replaces them, or drops them if no session opens.
+    pub fn warm_start(&mut self) -> Option<Arc<RemoteSnapshot>> {
+        if !matches!(self.signed.get(), Signed::OnRecord | Signed::Account(_)) || self.signed_out {
+            return None;
+        }
+        let lists = self.last_lists()?;
+        self.remote = lists;
+        self.warm = true;
+        Some(Arc::new(self.shown()))
+    }
+
+    /// The lists kept for the owner on record, decoded.
+    fn last_lists(&self) -> Option<RemoteSnapshot> {
+        let (owner, text) = self
+            .store
+            .remote_lists(&self.key)
+            .inspect_err(|e| tracing::warn!("cannot read the lists last seen: {e}"))
+            .ok()??;
+        let user = UserId(owner.as_str().parse().ok()?);
+        Some(last_lists::decode(&text, user, self.tracker.image_hosts()))
+    }
+
+    /// The lists shown at start belonged to a session that did not open.
+    fn drop_warm(&mut self, account_gone: bool) {
+        if self.warm {
+            self.end(account_gone);
+        }
+    }
+
+    /// Settles the conflict of `work` as the user chose (ADR 0016). Only
+    /// the signed-in account's conflicts can be settled. Returns whether
+    /// there was one.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub fn resolve_conflict(
+        &self,
+        work: WorkId,
+        keep: Keep,
+        now: SystemTime,
+    ) -> storage::Result<bool> {
+        if !matches!(self.signed.get(), Signed::OnRecord | Signed::Account(_)) {
+            return Ok(false);
+        }
+        self.store
+            .resolve_sync_conflict(&self.key, work, keep, Timestamp::from_system_time(now))
+    }
+
+    /// As [`Engine::resolve_conflict`], only if the stored conflict is
+    /// still `shown`: one that changed since the user saw it is left, and
+    /// the screens get it anew.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub fn resolve_shown_conflict(
+        &self,
+        shown: SyncConflict,
+        keep: Keep,
+        now: SystemTime,
+    ) -> storage::Result<bool> {
+        if !matches!(self.signed.get(), Signed::OnRecord | Signed::Account(_)) {
+            return Ok(false);
+        }
+        self.store.resolve_sync_conflict_as_shown(
+            &self.key,
+            shown,
+            keep,
+            Timestamp::from_system_time(now),
+        )
     }
 
     /// Who is signed in, as the progress writes read it.
@@ -473,6 +632,9 @@ impl Engine {
         // too, in defence, so nothing built from it later (a list edit's
         // answer) can bring the old account's lists back.
         self.remote = RemoteSnapshot::default();
+        self.warm = false;
+        // The adds were that account's; its own queue keeps them.
+        self.adds.clear();
         let ended = Ended {
             account_gone,
             adult,
@@ -622,6 +784,10 @@ impl Engine {
         if let Err(e) = self.store.clear_link_state(&self.key) {
             tracing::warn!("cannot forget the signed-out account's list state: {e}");
         }
+        if let Err(e) = self.store.clear_remote_lists(&self.key) {
+            tracing::warn!("cannot forget the signed-out account's lists: {e}");
+        }
+        self.warm = false;
         match removed {
             Ok(()) => {
                 self.note_sign_out(false);
@@ -682,6 +848,11 @@ impl Engine {
             last_error,
             sign_out_pending: self.delete_pending,
             held: self.store.outbox_held(&self.key).unwrap_or_default(),
+            conflicts: if matches!(self.signed.get(), Signed::OnRecord | Signed::Account(_)) {
+                self.store.sync_conflicts(&self.key).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -714,6 +885,20 @@ impl Engine {
         }
     }
 
+    /// [`Engine::signed_out_report`] for a stop after the tracker was
+    /// asked.
+    fn stopped_report(
+        &self,
+        reach: Reach,
+        retry_in: Option<Duration>,
+        error: Option<String>,
+    ) -> Report {
+        Report {
+            reach,
+            ..self.signed_out_report(retry_in, error)
+        }
+    }
+
     /// Opens the session if there is none yet. `Err` carries the report
     /// to return.
     fn ensure_session(&mut self, now: SystemTime) -> Result<Session, Box<Report>> {
@@ -735,11 +920,13 @@ impl Engine {
             }
             self.state = SessionState::SignedOut;
             self.signed.set(Signed::Nobody);
+            self.drop_warm(true);
             return Err(Box::new(self.signed_out_report(None, None)));
         }
         let Some(token) = self.tokens.load() else {
             self.state = SessionState::SignedOut;
             self.close_session();
+            self.drop_warm(true);
             return Err(Box::new(self.signed_out_report(None, None)));
         };
         let token_digest = digest(&token);
@@ -752,7 +939,8 @@ impl Engine {
                 if let Err(e) = self.claim(&s.viewer, now) {
                     tracing::error!("cannot tell whose sync state this is: {e}");
                     self.state = SessionState::Unverified;
-                    return Err(Box::new(self.signed_out_report(
+                    return Err(Box::new(self.stopped_report(
+                        Reach::Answered,
                         Some(Duration::from_mins(1)),
                         Some(e.to_string()),
                     )));
@@ -761,8 +949,10 @@ impl Engine {
                 self.signed.set(Signed::Account(account_id(s.viewer.id)));
                 self.state = SessionState::SignedIn {
                     name: s.viewer.name.clone(),
+                    avatar: s.viewer.avatar.clone(),
                 };
                 self.refused = None;
+                self.warm = false;
                 self.set_session(Some(s.clone()));
                 Ok(s)
             }
@@ -774,12 +964,16 @@ impl Engine {
                 // closed: either way nobody is signed in now.
                 if state == SessionState::Expired {
                     self.close_session();
+                    self.drop_warm(false);
                 }
                 let retry_in = err.as_ref().filter(|e| e.is_transient()).map(retry_after);
+                let reach = err.as_ref().map_or(Reach::NotTried, Reach::of_error);
                 self.state = state;
-                Err(Box::new(
-                    self.signed_out_report(retry_in, err.map(|e| e.to_string())),
-                ))
+                Err(Box::new(self.stopped_report(
+                    reach,
+                    retry_in,
+                    err.map(|e| e.to_string()),
+                )))
             }
         }
     }
@@ -813,35 +1007,43 @@ impl Engine {
         Report {
             status: self.status(Some(e.to_string())),
             retry_in: (!e.needs_login()).then(|| retry_after(e)),
+            reach: Reach::of_error(e),
             ..Report::default()
         }
     }
 
-    fn read_remote(&self, s: &Session) -> Result<RemoteSnapshot, Error> {
+    fn read_remote(
+        &self,
+        s: &Session,
+    ) -> Result<(RemoteSnapshot, Option<tracker::ScoreFormat>), Error> {
         let mut snap = RemoteSnapshot {
             owner: Some(s.viewer.id),
             ..RemoteSnapshot::default()
         };
-        let lists = self.tracker.capabilities().custom_lists;
         for kind in [MediaKind::Anime, MediaKind::Manga] {
             snap.entries
                 .extend(self.tracker.list(&s.token, s.viewer.id, kind)?);
-            if lists {
-                let names = self.tracker.custom_lists(&s.token, kind)?;
-                snap.custom_lists.insert(kind, names);
-            }
         }
-        Ok(snap)
+        // The list names and the score format, in one read.
+        let options = self.tracker.list_options(&s.token)?;
+        if self.tracker.capabilities().custom_lists {
+            snap.custom_lists = options.custom_lists;
+        }
+        Ok((snap, options.score_format))
     }
 
     /// Runs one pass.
     pub fn cycle(&mut self, now: SystemTime) -> Report {
+        self.arm_removals(now);
         let s = match self.ensure_session(now) {
             Ok(s) => s,
             Err(report) => return *report,
         };
         let remote = match self.read_remote(&s) {
-            Ok(r) => r,
+            Ok((r, format)) => {
+                self.entries.score_format = format;
+                r
+            }
             Err(e) => return self.failed(&e),
         };
         match self.reconcile(&s, remote, now) {
@@ -851,6 +1053,8 @@ impl Engine {
                 Report {
                     status: self.status(Some(e.to_string())),
                     retry_in: Some(Duration::from_mins(1)),
+                    // The lists were read.
+                    reach: Reach::Answered,
                     ..Report::default()
                 }
             }
@@ -900,11 +1104,16 @@ impl Engine {
         // Progress read before a work was linked is queued once, as it is
         // linked, and before the link is stored: a crash in between leaves
         // a row for an unlinked work, which is harmless, never a link
-        // without its catch-up. Later only reading queues updates, so a
-        // progress the user lowered on the tracker stays lowered.
+        // without its catch-up. Only over an entry with no progress that
+        // is still planned, though (ADR 0016): over any other lower
+        // progress, the tracker may have been reset on purpose, and the
+        // planner asks. Later only reading queues updates, so a progress
+        // the user lowered on the tracker stays lowered.
         for (work, entry) in auto_link(&unlinked, &remote.entries, &taken) {
             let read = counted_read(store, work, owner.as_ref(), None)?;
-            if read > entry.progress.count {
+            let untouched =
+                entry.progress.count == 0 && entry.status == tracker::ListStatus::Planning;
+            if untouched && read > entry.progress.count {
                 let update = ProgressUpdate {
                     chapters: read,
                     volumes: None,
@@ -927,18 +1136,74 @@ impl Engine {
             .iter()
             .filter_map(|(w, l)| Some((*w, work_key(w, l)?)))
             .collect();
+        // What the last sync saw, field by field (ADR 0016): a work waiting
+        // for the user keeps the base its conflict was found against; else
+        // the lists the last pass kept; else what the link mirrors.
+        let waiting: BTreeMap<WorkId, SyncConflict> = store
+            .sync_conflicts(key)?
+            .into_iter()
+            .map(|c| (c.work, c))
+            .collect();
+        let seen: BTreeMap<WorkKey, Base> = self.last_lists().map_or_default(|l| {
+            l.entries
+                .iter()
+                .map(|e| {
+                    (
+                        WorkKey {
+                            kind: e.media.kind,
+                            id: e.media.id,
+                        },
+                        Base {
+                            count: e.progress.count,
+                            status: e.status,
+                            device: None,
+                        },
+                    )
+                })
+                .collect()
+        });
+        // This device's side of the base: its own progress when each work
+        // last synced.
+        let device_bases = store.device_bases(key)?;
+        let rewatches = store.rewatches(key)?;
         let mut local = Vec::new();
         for (work, wk) in &by_work {
             let link = &links[work];
             let read = counted_read(store, *work, owner.as_ref(), None)?;
+            let mirrored = link
+                .status
+                .zip(link.remote_progress)
+                .map(|(status, count)| Base {
+                    count,
+                    status: convert::to_remote_status(status),
+                    device: None,
+                });
+            let base = waiting
+                .get(work)
+                .map(|c| Base {
+                    count: c.base.progress,
+                    status: convert::to_remote_status(c.base.status),
+                    device: c.base.device,
+                })
+                .or_else(|| {
+                    seen.get(wk).or(mirrored.as_ref()).map(|b| Base {
+                        device: device_bases.get(work).copied(),
+                        ..*b
+                    })
+                });
+            // This device's own reading: what it would send, and what can
+            // or cannot follow the tracker down.
             local.push(LocalEntry {
                 key: *wk,
                 progress: Progress {
-                    count: read.max(link.remote_progress.unwrap_or(0)),
+                    count: read,
                     volumes: 0,
                 },
                 status: link.status.map(convert::to_remote_status),
                 status_changed_at: link.synced_at.map(convert::to_system_time),
+                base,
+                held: waiting.contains_key(work),
+                rewatch: rewatches.contains_key(work),
             });
         }
 
@@ -953,10 +1218,17 @@ impl Engine {
         let changes: Vec<OutboxChange> = outbox
             .iter()
             .filter_map(|o| {
-                let wk = by_work.get(&o.work)?;
+                let wk = match &o.target {
+                    OutboxTarget::Work(w) => *by_work.get(w)?,
+                    OutboxTarget::Remote { kind, id } => WorkKey {
+                        kind: convert::to_remote_kind(*kind),
+                        id: convert::to_remote_id(id)?,
+                    },
+                };
                 Some(OutboxChange {
                     outbox_id: u64::try_from(o.id.raw()).ok()?,
-                    key: *wk,
+                    key: wk,
+                    adds: o.adds,
                     progress: Progress {
                         count: o.update.chapters,
                         volumes: o.update.volumes.unwrap_or(0),
@@ -965,6 +1237,17 @@ impl Engine {
                     changed_at: convert::to_system_time(o.enqueued_at),
                 })
             })
+            .collect();
+        // The adds of this batch, by row, to take back when refused, with
+        // their failed tries so far.
+        let failed_tries: BTreeMap<u64, u32> = outbox
+            .iter()
+            .filter_map(|o| Some((u64::try_from(o.id.raw()).ok()?, o.attempts)))
+            .collect();
+        let add_rows: BTreeMap<u64, WorkKey> = changes
+            .iter()
+            .filter(|c| c.adds)
+            .map(|c| (c.outbox_id, c.key))
             .collect();
 
         let plan = plan_sync::plan(
@@ -991,6 +1274,10 @@ impl Engine {
         // stops the batch, and those rows wait without counting a try.
         let mut stopped_by = None;
         let mut refusal = None;
+        let mut conflicts: Vec<Conflict> = plan.conflicts.clone();
+        let mut refused_adds = Vec::new();
+        // An add failed without a clear refusal: it is tried again soon.
+        let mut add_unsure = false;
         let sendable = plan
             .push
             .iter()
@@ -1005,9 +1292,12 @@ impl Engine {
             for id in &sent.done {
                 store.outbox_ack(outbox_id(id))?;
             }
-            for entry in sent.updated {
+            // What the tracker has now, written or only read: the base
+            // the next pass compares with.
+            for entry in sent.updated.into_iter().chain(sent.fresh) {
                 remote.upsert(entry);
             }
+            conflicts.extend(sent.conflicts);
             match sent.stopped_by {
                 None => {}
                 Some(e) if e.needs_login() || e.is_transient() => {
@@ -1017,12 +1307,71 @@ impl Engine {
                 Some(e) => {
                     tracing::info!("the tracker refused a change: {e}");
                     for id in &sent.remaining {
-                        store.outbox_fail(outbox_id(id), &e.to_string())?;
+                        // An add the tracker clearly refused is not tried
+                        // again: it comes off the lists at once, and the
+                        // user is told. Any other failure (an answer that
+                        // could not be read, say, after the write may
+                        // have happened) keeps it queued, for the next
+                        // pass's fresh read to settle, up to the tries
+                        // every change gets.
+                        if let Some(wk) = add_rows.get(id) {
+                            let attempt = failed_tries.get(id).copied().unwrap_or(0) + 1;
+                            if !refuses(&e) && attempt < MAX_ATTEMPTS {
+                                store.outbox_fail(outbox_id(id), &e.to_string())?;
+                                add_unsure = true;
+                                continue;
+                            }
+                            store.outbox_ack(outbox_id(id))?;
+                            self.adds.remove(wk);
+                            if !refused_adds.iter().any(|r: &AddRefused| r.key == *wk) {
+                                refused_adds.push(AddRefused {
+                                    key: *wk,
+                                    error: e.to_string(),
+                                });
+                            }
+                        } else {
+                            store.outbox_fail(outbox_id(id), &e.to_string())?;
+                        }
                     }
                     refusal = Some(e);
                 }
             }
         }
+
+        // Entry edits, after the adds and progress above, so an entry
+        // added in this pass is there to edit.
+        let mut refused_edits = Vec::new();
+        let mut edit_unsure = false;
+        if stopped_by.is_none() {
+            let sent = entries::send(
+                &mut entries::Pass {
+                    store,
+                    tracker: self.tracker.as_ref(),
+                    key,
+                    account: &account,
+                    token: &s.token,
+                    user: s.viewer.id,
+                    backup_dir: &self.backup_dir,
+                    state: &mut self.entries,
+                },
+                &mut remote,
+                now,
+            )?;
+            refused_edits = sent.refused;
+            edit_unsure = sent.unsure;
+            stopped_by = sent.stopped_by;
+        }
+
+        // Works waiting for the user, kept for the next start and the
+        // indicator. Their links keep the base they were found against.
+        let held: Vec<SyncConflict> = by_work
+            .iter()
+            .filter_map(|(work, wk)| {
+                let c = conflicts.iter().find(|c| c.key == *wk)?;
+                Some(domain_conflict(*work, c))
+            })
+            .collect();
+        store.set_sync_conflicts(key, &account, held.clone())?;
 
         // Mirror the tracker's state into the links of linked works.
         let entries: BTreeMap<WorkKey, &ListEntry> = remote
@@ -1038,17 +1387,62 @@ impl Engine {
                 )
             })
             .collect();
+        // Works still with changes queued keep this device's side of the
+        // base as it was, so those changes still count as the device's.
+        let still_queued: BTreeSet<WorkId> = store
+            .outbox_dequeue(key, usize::MAX >> 1)?
+            .into_iter()
+            .filter_map(|o| match o.target {
+                OutboxTarget::Work(w) => Some(w),
+                OutboxTarget::Remote { .. } => None,
+            })
+            .collect();
+        let mut device_now = Vec::new();
         for (work, wk) in &by_work {
+            if held.iter().any(|c| c.work == *work) {
+                continue;
+            }
             if let Some(entry) = entries.get(wk) {
                 let fresh = link_from(*work, key, entry, now);
                 if !same_state(&fresh, &links[work]) {
                     store.set_link(fresh)?;
                     links_changed = true;
                 }
+                if !still_queued.contains(work) {
+                    let read = counted_read(store, *work, owner.as_ref(), None)?;
+                    device_now.push((*work, read));
+                }
             }
         }
+        store.set_device_bases(key, device_now)?;
+        // A rewatch ends once the tracker is back where this device was.
+        let caught_up: Vec<WorkId> = rewatches
+            .iter()
+            .filter(|(work, from)| {
+                by_work
+                    .get(work)
+                    .and_then(|wk| entries.get(wk))
+                    .is_some_and(|e| e.progress.count >= **from)
+            })
+            .map(|(work, _)| *work)
+            .collect();
+        if !caught_up.is_empty() {
+            store.end_rewatches(key, caught_up)?;
+        }
 
+        // The lists as they are now: shown at the next start before the
+        // tracker answers, and the next pass's base.
+        if let Err(e) = store.set_remote_lists(
+            key,
+            &account,
+            last_lists::encode(&remote, s.viewer.title_language),
+            Timestamp::from_system_time(now),
+        ) {
+            tracing::warn!("cannot keep the lists for the next start: {e}");
+        }
         self.remote = remote;
+        self.prune_adds()?;
+        let reach = stopped_by.as_ref().map_or(Reach::Answered, Reach::of_error);
         let (error, retry_in) = match stopped_by {
             Some(e) => {
                 let retry = (!e.needs_login()).then(|| retry_after(&e));
@@ -1059,16 +1453,20 @@ impl Engine {
             }
             // A refusal is not retried on a timer: the next pass, from
             // new progress or the user, tries again up to MAX_ATTEMPTS.
-            None if !plan.deferred.is_empty() => {
+            None if !plan.deferred.is_empty() || add_unsure || edit_unsure => {
                 (refusal.map(|e| e.to_string()), Some(Duration::from_mins(1)))
             }
             None => (refusal.map(|e| e.to_string()), None),
         };
         Ok(Report {
             status: self.status(error),
-            remote: Some(Arc::new(self.remote.clone())),
+            remote: Some(Arc::new(self.shown())),
             links_changed,
             retry_in,
+            reach,
+            refused_adds,
+            refused_edits,
+            entries_due_in: self.entries_due_in(now),
         })
     }
 
@@ -1181,7 +1579,99 @@ impl Engine {
             (_, Applied::Entry(entry)) => self.remote.upsert(*entry),
             _ => {}
         }
-        Ok(Arc::new(self.remote.clone()))
+        Ok(Arc::new(self.shown()))
+    }
+
+    /// The lists as the screens show them: the tracker's, with the works
+    /// whose add is still queued.
+    #[must_use]
+    pub fn shown(&self) -> RemoteSnapshot {
+        let mut snap = self.remote.clone();
+        for (key, entry) in &self.adds {
+            let listed = snap
+                .entries
+                .iter()
+                .any(|e| e.media.kind == key.kind && e.media.id == key.id);
+            if !listed {
+                snap.entries.push(entry.clone());
+            }
+        }
+        snap
+    }
+
+    /// Forgets the shown adds whose queued add is gone: sent, settled or
+    /// taken back.
+    fn prune_adds(&mut self) -> storage::Result<()> {
+        if self.adds.is_empty() {
+            return Ok(());
+        }
+        let queued: BTreeSet<WorkKey> = self
+            .store
+            .outbox_dequeue(&self.key, usize::MAX >> 1)?
+            .into_iter()
+            .filter(|o| o.adds)
+            .filter_map(|o| match o.target {
+                OutboxTarget::Remote { kind, id } => Some(WorkKey {
+                    kind: convert::to_remote_kind(kind),
+                    id: convert::to_remote_id(&id)?,
+                }),
+                OutboxTarget::Work(_) => None,
+            })
+            .collect();
+        self.adds.retain(|k, _| queued.contains(k));
+        Ok(())
+    }
+
+    /// Queues adding `add` to the lists of the account signed in, and
+    /// shows it there at once. The add is the account's (ADR 0007): it is
+    /// queued only when that account is the one whose lists were shown,
+    /// and sent only while it owns the sync state. Returns the lists as
+    /// they show now.
+    ///
+    /// # Errors
+    ///
+    /// [`AddError`].
+    pub fn queue_add(
+        &mut self,
+        add: &ListAdd,
+        now: SystemTime,
+    ) -> Result<Arc<RemoteSnapshot>, AddError> {
+        // The page only offers it for works the account may see; checked
+        // again here, so no other path adds a hidden work.
+        if add.media.is_adult != Some(false) && self.adult != Some(true) {
+            return Err(AddError::Hidden);
+        }
+        let owner = self.store.tracker_owner(&self.key).map_err(|e| {
+            tracing::warn!("cannot read whose sync state this is: {e}");
+            AddError::Store
+        })?;
+        let account = match self.signed.get() {
+            Signed::Account(a) => a,
+            Signed::OnRecord => owner
+                .as_ref()
+                .map(|o| o.account.clone())
+                .ok_or(AddError::SignedOut)?,
+            Signed::Nobody | Signed::SigningIn => return Err(AddError::SignedOut),
+        };
+        if account != account_id(add.owner) || owner.map(|o| o.account) != Some(account.clone()) {
+            return Err(AddError::WrongAccount);
+        }
+        let key = add.key();
+        self.store
+            .outbox_enqueue_add(
+                &self.key,
+                &account,
+                convert::to_local_kind(key.kind),
+                &convert::to_domain_remote(key.id),
+                convert::to_domain_status(add.status),
+                Timestamp::from_system_time(now),
+            )
+            .map_err(|e| {
+                tracing::warn!("cannot queue the add: {e}");
+                AddError::Store
+            })?;
+        self.adds.insert(key, add.entry());
+        Ok(Arc::new(self.shown()))
     }
 
     fn list_failed(&mut self, e: Error) -> ListError {
@@ -1276,6 +1766,13 @@ fn update_for(
         ),
         Signed::Nobody | Signed::SigningIn => return Ok(None),
     };
+    // In a rewatch the user kept, the chapter just read is the progress,
+    // not the highest ever read here.
+    let read = if store.rewatches(key)?.contains_key(&ch.work) {
+        ch.number.map_or(0, library::Number::floor)
+    } else {
+        read
+    };
     if link.remote_progress.is_some_and(|r| r >= read) {
         return Ok(None);
     }
@@ -1290,6 +1787,42 @@ fn update_for(
     }))
 }
 
+/// The domain's record of a conflict the planner found for `work`.
+fn domain_conflict(work: WorkId, c: &Conflict) -> SyncConflict {
+    let side = |s: &plan_sync::Side| ConflictSide {
+        progress: s.count,
+        status: convert::to_domain_status(s.status),
+        changed_at: s.changed_at.map(Timestamp::from_system_time),
+    };
+    SyncConflict {
+        work,
+        base: ConflictBase {
+            progress: c.base.count,
+            status: convert::to_domain_status(c.base.status),
+            device: c.base.device,
+        },
+        device: side(&c.local),
+        tracker: side(&c.remote),
+        progress: c.progress,
+        status: c.status,
+        removed: c.removed,
+    }
+}
+
+/// Whether `e` is the tracker plainly refusing a change, as opposed to a
+/// failure whose outcome is unknown.
+fn refuses(e: &Error) -> bool {
+    match e {
+        Error::NotFound
+        | Error::Invalid(_)
+        | Error::Conflict(_)
+        | Error::Unsupported(_)
+        | Error::AdultHidden => true,
+        Error::Server { status, .. } => (400..500).contains(status),
+        _ => false,
+    }
+}
+
 /// How long to wait after a failure that may pass.
 fn retry_after(e: &Error) -> Duration {
     match e {
@@ -1300,3 +1833,7 @@ fn retry_after(e: &Error) -> Duration {
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod upgrade_tests;
+
+mod entries;

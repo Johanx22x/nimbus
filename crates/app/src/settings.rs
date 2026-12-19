@@ -10,7 +10,9 @@
 //! left alone: the app runs with defaults and does not overwrite it.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write as _},
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -40,6 +42,17 @@ pub struct Settings {
     pub home: HomeSettings,
     /// What the reader remembers per work.
     pub reading: ReadingMemory,
+    /// The sidebar's state.
+    pub sidebar: SidebarSettings,
+}
+
+/// The sidebar, as the user left it. Saved as `[sidebar]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarSettings {
+    /// Folded to its rail of icons. Expanded by default; a window too
+    /// narrow for the full sidebar shows the rail whatever this says.
+    pub collapsed: bool,
 }
 
 /// How the reader lays a book out. The settings file names modes by
@@ -113,23 +126,44 @@ impl ReadingMemory {
 pub enum HomeSection {
     /// The Spotlight carousel.
     Spotlight,
+    /// The next episode of each show being watched that is still airing,
+    /// soonest first.
+    Airing,
+    /// Anime being watched that are not airing.
+    AnimeInProgress,
+    /// Manga being read.
+    MangaInProgress,
     /// Seven days of episodes from the user's lists.
     ThisWeek,
     /// What is new in the library folders.
     RecentlyAdded,
+    /// One row of what is trending on the tracker now.
+    Trending,
 }
 
 impl HomeSection {
     /// Every section, in the default order.
-    pub const ALL: [Self; 3] = [Self::Spotlight, Self::ThisWeek, Self::RecentlyAdded];
+    pub const ALL: [Self; 7] = [
+        Self::Spotlight,
+        Self::Airing,
+        Self::AnimeInProgress,
+        Self::MangaInProgress,
+        Self::ThisWeek,
+        Self::RecentlyAdded,
+        Self::Trending,
+    ];
 
     /// The section's name in the settings file.
     #[must_use]
     pub fn key(self) -> &'static str {
         match self {
             Self::Spotlight => "spotlight",
+            Self::Airing => "airing",
+            Self::AnimeInProgress => "anime_in_progress",
+            Self::MangaInProgress => "manga_in_progress",
             Self::ThisWeek => "this_week",
             Self::RecentlyAdded => "recently_added",
+            Self::Trending => "trending",
         }
     }
 
@@ -139,12 +173,20 @@ impl HomeSection {
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|s| s.key() == key)
     }
+
+    /// Whether the section shows until the user hides it. "This week"
+    /// starts hidden: "Airing" carries its countdowns.
+    #[must_use]
+    pub fn shown_by_default(self) -> bool {
+        self != Self::ThisWeek
+    }
 }
 
-/// Home's layout, by section name. Sections missing from `order` follow
-/// in the default order, so a section added later shows up without a
-/// migration; names this version does not know are kept as they are, so
-/// a newer version finds its sections where it left them.
+/// Home's layout, by section name. A section missing from `order` goes
+/// right after the section before it in the default order, so a section
+/// added later shows up where it belongs without a migration; names this
+/// version does not know are kept as they are, so a newer version finds
+/// its sections where it left them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HomeSettings {
@@ -152,6 +194,9 @@ pub struct HomeSettings {
     pub order: Vec<String>,
     /// Names of the sections the user hid.
     pub hidden: Vec<String>,
+    /// Names of the sections hidden by default that the user showed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<String>,
 }
 
 impl HomeSettings {
@@ -159,24 +204,47 @@ impl HomeSettings {
     #[must_use]
     pub fn layout(&self) -> Vec<(HomeSection, bool)> {
         let mut out: Vec<HomeSection> = Vec::new();
-        let saved = self.order.iter().filter_map(|k| HomeSection::from_key(k));
-        for s in saved.chain(HomeSection::ALL) {
+        for s in self.order.iter().filter_map(|k| HomeSection::from_key(k)) {
             if !out.contains(&s) {
                 out.push(s);
             }
         }
-        out.into_iter()
-            .map(|s| (s, !self.hidden.iter().any(|h| h == s.key())))
-            .collect()
+        for (at, s) in HomeSection::ALL.into_iter().enumerate() {
+            if out.contains(&s) {
+                continue;
+            }
+            // Right after the section before it by default, which is
+            // placed by now; the first one goes first.
+            let after = at
+                .checked_sub(1)
+                .and_then(|p| out.iter().position(|o| *o == HomeSection::ALL[p]))
+                .map_or(0, |p| p + 1);
+            out.insert(after, s);
+        }
+        out.into_iter().map(|s| (s, self.is_shown(s))).collect()
+    }
+
+    fn is_shown(&self, section: HomeSection) -> bool {
+        let key = section.key();
+        if self.hidden.iter().any(|h| h == key) {
+            return false;
+        }
+        section.shown_by_default() || self.shown.iter().any(|h| h == key)
     }
 
     /// Shows a hidden section, or hides a shown one.
     pub fn toggle(&mut self, section: HomeSection) {
         let key = section.key();
-        if self.hidden.iter().any(|h| h == key) {
-            self.hidden.retain(|h| h != key);
+        if self.is_shown(section) {
+            self.shown.retain(|h| h != key);
+            if section.shown_by_default() {
+                self.hidden.push(key.to_owned());
+            }
         } else {
-            self.hidden.push(key.to_owned());
+            self.hidden.retain(|h| h != key);
+            if !section.shown_by_default() {
+                self.shown.push(key.to_owned());
+            }
         }
     }
 
@@ -453,7 +521,9 @@ impl SettingsStore {
     }
 
     /// Writes the file atomically: a temporary file in the same directory,
-    /// then a rename. Does nothing if the file on disk did not parse.
+    /// flushed to disk, then a rename. Does nothing if the file on disk
+    /// did not parse. The file is private (0600), as is a folder created
+    /// for it (0700): it lists the library folders and what was read.
     ///
     /// # Errors
     ///
@@ -464,16 +534,73 @@ impl SettingsStore {
         }
         let text = toml::to_string_pretty(&self.settings).map_err(io::Error::other)?;
         let dir = self.path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         let tmp = self.path.with_extension("toml.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &self.path)
+        // A leftover from a crash is replaced, never written through.
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, &self.path)?;
+        // The rename itself lasts only once the folder is on disk.
+        fs::File::open(dir)?.sync_all()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saves under `mask` as the process umask, restoring it after; the
+    /// modes asked for must come out whatever the umask lets through.
+    fn save_under_umask(mask: u32) {
+        use rustix::fs::Mode;
+        use std::os::unix::fs::PermissionsExt as _;
+        let before = rustix::process::umask(Mode::from_raw_mode(mask));
+        let result = std::panic::catch_unwind(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+            // A stale temporary file from a crash, readable by anyone.
+            let path = dir.path().join("made").join("settings.toml");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let tmp = path.with_extension("toml.tmp");
+            fs::write(&tmp, "stale").unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+            SettingsStore::load(path.clone()).save().unwrap();
+            assert_eq!(mode(&path), 0o600, "umask {mask:o}");
+            assert!(!tmp.exists());
+
+            let fresh = dir.path().join("new").join("deeper").join("settings.toml");
+            SettingsStore::load(fresh.clone()).save().unwrap();
+            assert_eq!(mode(&fresh), 0o600, "umask {mask:o}");
+            for folder in [fresh.parent().unwrap(), &dir.path().join("new")] {
+                assert_eq!(mode(folder), 0o700, "umask {mask:o}: {folder:?}");
+            }
+        });
+        rustix::process::umask(before);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn the_file_and_the_folders_made_for_it_are_private_under_any_umask() {
+        // 000 lets everything through; 077 is the usual private one.
+        for mask in [0o000, 0o077] {
+            save_under_umask(mask);
+        }
+    }
 
     #[test]
     fn settings_round_trip_through_the_file() {
@@ -528,6 +655,25 @@ mod tests {
         fs::write(&path, "language = \"en\"\n").unwrap();
         assert_eq!(SettingsStore::load(path).get().first_run, None);
         assert_eq!(SettingsStore::memory().get().first_run, None);
+    }
+
+    #[test]
+    fn the_sidebar_starts_expanded_and_keeps_its_fold() {
+        assert!(
+            !Settings::default().sidebar.collapsed,
+            "expanded by default"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        // A file from before the setting existed.
+        fs::write(&path, "language = \"en\"\n").unwrap();
+        let mut store = SettingsStore::load(path.clone());
+        assert!(!store.get().sidebar.collapsed);
+        store.update(|s| s.sidebar.collapsed = true);
+        store.save().unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("[sidebar]\ncollapsed = true"), "{saved}");
+        assert!(SettingsStore::load(path).get().sidebar.collapsed);
     }
 
     #[test]
@@ -596,29 +742,85 @@ mod tests {
 
     #[test]
     fn home_sections_keep_their_order_and_new_ones_follow() {
+        use HomeSection::{
+            Airing, AnimeInProgress, MangaInProgress, RecentlyAdded, Spotlight, ThisWeek, Trending,
+        };
         let mut home: HomeSettings =
             toml::from_str("order = [\"recently_added\", \"from_the_future\"]\n").unwrap();
         assert_eq!(
             home.layout(),
             [
-                (HomeSection::RecentlyAdded, true),
-                (HomeSection::Spotlight, true),
-                (HomeSection::ThisWeek, true)
+                (Spotlight, true),
+                (Airing, true),
+                (AnimeInProgress, true),
+                (MangaInProgress, true),
+                (ThisWeek, false),
+                (RecentlyAdded, true),
+                (Trending, true)
             ]
         );
-        home.toggle(HomeSection::Spotlight);
-        home.shift(HomeSection::ThisWeek, -1);
-        home.shift(HomeSection::RecentlyAdded, -1);
+        home.toggle(Spotlight);
+        home.shift(RecentlyAdded, -1);
+        home.shift(RecentlyAdded, -1);
+        let order: Vec<_> = home.layout().into_iter().collect();
+        assert_eq!(
+            order,
+            [
+                (Spotlight, false),
+                (Airing, true),
+                (AnimeInProgress, true),
+                (RecentlyAdded, true),
+                (MangaInProgress, true),
+                (ThisWeek, false),
+                (Trending, true)
+            ]
+        );
+        home.toggle(Spotlight);
+        home.toggle(ThisWeek);
+        assert!(home.layout().iter().all(|(_, shown)| *shown));
+    }
+
+    #[test]
+    fn a_saved_layout_gets_the_new_sections_after_the_spotlight() {
+        use HomeSection::{
+            Airing, AnimeInProgress, MangaInProgress, RecentlyAdded, Spotlight, ThisWeek, Trending,
+        };
+        // What an earlier version wrote: the four sections it knew.
+        let text = "order = [\"recently_added\", \"spotlight\", \"this_week\", \"trending\"]\n";
+        let home: HomeSettings = toml::from_str(text).unwrap();
         assert_eq!(
             home.layout(),
             [
-                (HomeSection::RecentlyAdded, true),
-                (HomeSection::ThisWeek, true),
-                (HomeSection::Spotlight, false)
-            ]
+                (RecentlyAdded, true),
+                (Spotlight, true),
+                (Airing, true),
+                (AnimeInProgress, true),
+                (MangaInProgress, true),
+                (ThisWeek, false),
+                (Trending, true)
+            ],
+            "the user's order kept, the new ones shown, This week hidden"
         );
-        home.toggle(HomeSection::Spotlight);
-        assert!(home.layout().iter().all(|(_, shown)| *shown));
+    }
+
+    #[test]
+    fn this_week_starts_hidden_and_shows_with_one_toggle() {
+        let mut home = HomeSettings::default();
+        let week = |h: &HomeSettings| {
+            h.layout()
+                .into_iter()
+                .find(|(s, _)| *s == HomeSection::ThisWeek)
+                .unwrap()
+                .1
+        };
+        assert!(!week(&home));
+        home.toggle(HomeSection::ThisWeek);
+        assert!(week(&home));
+        let back: HomeSettings = toml::from_str(&toml::to_string(&home).unwrap()).unwrap();
+        assert!(week(&back), "saved");
+        home.toggle(HomeSection::ThisWeek);
+        assert!(!week(&home));
+        assert_eq!(home, HomeSettings::default());
     }
 
     #[test]
@@ -640,14 +842,8 @@ mod tests {
         let back: HomeSettings = toml::from_str(&saved).unwrap();
         assert_eq!(back.order[0], "from_the_future");
         assert!(back.hidden.contains(&"also_new".to_owned()));
-        assert_eq!(
-            back.layout(),
-            [
-                (HomeSection::Spotlight, true),
-                (HomeSection::ThisWeek, true),
-                (HomeSection::RecentlyAdded, false)
-            ]
-        );
+        let shown: Vec<_> = back.layout().into_iter().map(|(_, s)| s).collect();
+        assert_eq!(shown, [true, true, true, true, false, false, true]);
     }
 
     #[test]

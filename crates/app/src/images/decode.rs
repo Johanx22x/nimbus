@@ -16,6 +16,9 @@ pub struct DecodeLimits {
     pub max_width: u32,
     /// Tallest image accepted. Long-strip pages are tall, so this is high.
     pub max_height: u32,
+    /// Most pixels (width × height) accepted: a narrow strip may be tall
+    /// and a wide spread wide, but not both at once.
+    pub max_pixels: u64,
     /// Most memory the decoder may allocate, in bytes.
     pub max_alloc: u64,
 }
@@ -25,6 +28,9 @@ impl Default for DecodeLimits {
         Self {
             max_width: 16_384,
             max_height: 65_535,
+            // As the reader's own limit: a two-page spread at print
+            // resolution, 256 MiB as RGBA.
+            max_pixels: 64 * 1024 * 1024,
             max_alloc: 512 * 1024 * 1024,
         }
     }
@@ -75,7 +81,10 @@ pub fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<RenderImage, DecodeE
     // Checked here as well: not every codec enforces `Limits` itself (the
     // PNG decoder in image 0.25 ignores `max_alloc`).
     let (width, height) = image::ImageDecoder::dimensions(&decoder);
-    if width > limits.max_width || height > limits.max_height {
+    if width > limits.max_width
+        || height > limits.max_height
+        || u64::from(width) * u64::from(height) > limits.max_pixels
+    {
         return Err(DecodeError::TooLarge);
     }
     let orientation = image::ImageDecoder::orientation(&mut decoder).map_err(map_error)?;
@@ -85,12 +94,16 @@ pub fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<RenderImage, DecodeE
     }
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(map_error)?;
     image.apply_orientation(orientation);
-    let mut pixels = image.into_rgba8();
-    // GPUI's sprite atlas takes BGRA.
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Ok(RenderImage::new(vec![Frame::new(pixels)]))
+    Ok(from_rgba(image.into_rgba8()))
+}
+
+/// Hands decoded RGBA pixels to GPUI as they are, with no encoding in
+/// between: the channels are swapped in place to the BGRA order of its
+/// sprite atlas.
+#[must_use]
+pub fn from_rgba(mut pixels: image::RgbaImage) -> RenderImage {
+    pixels::rgba_to_bgra(&mut pixels);
+    RenderImage::new(vec![Frame::new(pixels)])
 }
 
 /// An upper bound on the memory [`decode`] needs for an image whose
@@ -172,6 +185,16 @@ pub(crate) mod tests {
             decode(&png(101, 10), limits).err(),
             Some(DecodeError::TooLarge)
         );
+        let few = DecodeLimits {
+            max_pixels: 99,
+            ..DecodeLimits::default()
+        };
+        assert_eq!(
+            decode(&png(10, 10), few).err(),
+            Some(DecodeError::TooLarge),
+            "within each side, over the pixel count"
+        );
+        assert!(decode(&png(9, 11), few).is_ok());
         let tight = DecodeLimits {
             max_alloc: 1024,
             ..DecodeLimits::default()

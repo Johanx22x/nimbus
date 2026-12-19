@@ -117,10 +117,11 @@ impl SearchSource for TrackerSearch {
             match rx.recv_timeout(left) {
                 Ok((slot, (Ok(page), tag))) => {
                     tags[slot] = Some(tag);
+                    let language = self.catalog.title_language();
                     by_kind[slot] = page
                         .items
                         .iter()
-                        .map(|c| RemoteHit::from_media(&c.media))
+                        .map(|c| RemoteHit::from_card_in(c, language))
                         .collect();
                 }
                 Ok((_, (Err(e), _))) => tracing::info!("tracker search failed: {e}"),
@@ -172,6 +173,39 @@ mod tests {
         assert_eq!(fake.count("search"), 2);
         assert_eq!(s.search("   "), []);
         assert_eq!(fake.count("search"), 2, "blank text asks nothing");
+    }
+
+    #[test]
+    fn hits_carry_the_cover_the_cards_show() {
+        let fake = fake_catalog::shared();
+        fake.put_work(MediaKind::Anime, 1, "Ember Days", false);
+        fake.put_work(MediaKind::Manga, 2, "Ember Library", false);
+        fake.edit_card(2, |c| c.cover = tracker::CoverImages::default());
+        let s = TrackerSearch::new(catalog(&fake, None));
+        let hits = s.search("ember");
+        let host = fake_catalog::IMAGE_HOST;
+        let cover = tracker::ImageUrl::parse(&format!("https://{host}/cover/1.png"), &[host]);
+        assert_eq!(hits[0].cover, cover);
+        assert!(hits[0].cover.is_some());
+        assert_eq!(hits[1].cover, None, "a work with no cover has none");
+    }
+
+    #[test]
+    fn hits_are_titled_in_the_accounts_language() {
+        let fake = fake_catalog::shared();
+        fake.put_work(MediaKind::Anime, 1, "Ember Days", false);
+        fake.edit_card(1, |c| c.media.title.native = Some("燃える日々".into()));
+        let mut session = crate::services::catalog::tests::session(None);
+        let titles = |s: &TrackerSearch| -> Vec<String> {
+            s.search("ember").into_iter().map(|h| h.title).collect()
+        };
+        assert_eq!(
+            titles(&TrackerSearch::new(catalog(&fake, None))),
+            ["Ember Days"]
+        );
+        session.viewer.title_language = Some(tracker::TitleLanguage::Native);
+        let s = TrackerSearch::new(catalog(&fake, Some(session)));
+        assert_eq!(titles(&s), ["燃える日々"]);
     }
 
     #[test]

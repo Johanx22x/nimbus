@@ -15,18 +15,39 @@ use reader::Direction;
 use super::{
     CloseReader, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, Mode, NextPage, PageError,
     PageImage, PageState, Presentation, PreviousPage, ReaderView, TURN_SLIDE, TurnLeft, TurnRight,
-    clamp_dock, contain, page_box, scrub_segments, snap_animation, turn_animation,
+    bars_animation, clamp_dock, contain, page_box, scrub_segments, snap_animation, turn_animation,
 };
 use crate::{
     i18n::Translate,
     theme::{Colors, Theme},
+    ui::{
+        ButtonKind, action_button,
+        icons::{Icon, icon, icon_button},
+        segmented,
+    },
 };
 
-/// The mini reader's card.
-pub const MINI_CARD: Extent = Extent::new(240.0, 384.0);
+/// Padding around the mini card's page.
+const MINI_PAD: f32 = 10.0;
 
-/// Height of the docked and mini readers' header and footer rows.
-const ROW: f32 = 40.0;
+/// Height of the mini card's footer.
+const MINI_FOOTER: f32 = 52.0;
+
+/// The mini reader's card: 230 px wide, a 2:3 page area padded by
+/// [`MINI_PAD`], and the footer.
+pub const MINI_CARD: Extent = Extent::new(230.0, 230.0 * 1.5 + MINI_FOOTER);
+
+/// Height of the full and docked readers' top bar.
+const TOP_BAR: f32 = 64.0;
+
+/// Height of the full reader's bottom bar, at least.
+const BOTTOM_BAR: f32 = 82.0;
+
+/// How far the full reader's bars slide as they fade.
+const BAR_SLIDE: f32 = 16.0;
+
+/// Height of the docked reader's footer.
+const DOCK_FOOTER: f32 = 56.0;
 
 /// `color` at `alpha` opacity: bars over the page are translucent.
 fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
@@ -125,38 +146,16 @@ fn measure_stage(view: Entity<ReaderView>) -> impl IntoElement {
     })
 }
 
-/// A quiet button: text on no background until hovered.
+/// A quiet text button: text on no background until hovered.
 fn ghost(
     id: impl Into<ElementId>,
     label: SharedString,
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    button(id, label, false, cx, on_click)
-}
-
-/// One option of a segmented control.
-fn segment(
-    id: impl Into<ElementId>,
-    label: SharedString,
-    selected: bool,
-    cx: &App,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    button(id, label, selected, cx, on_click)
-}
-
-/// A ghost button, or an accent one when `selected`.
-fn button(
-    id: impl Into<ElementId>,
-    label: SharedString,
-    selected: bool,
-    cx: &App,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
     let theme = Theme::get(cx);
     let colors = theme.colors;
-    let base = div()
+    div()
         .id(id.into())
         .flex_none()
         .px(theme.spacing.sm)
@@ -165,28 +164,37 @@ fn button(
         .text_size(theme.text.small)
         .cursor_pointer()
         .on_click(on_click)
-        .child(label);
-    if selected {
-        base.bg(colors.accent).text_color(colors.on_accent)
-    } else {
-        base.text_color(colors.text_muted)
-            .hover(move |style| style.bg(colors.surface_hover).text_color(colors.text))
-    }
+        .child(label)
+        .text_color(colors.text_muted)
+        .hover(move |style| style.bg(colors.surface_raised).text_color(colors.text))
 }
 
-/// A row of segments on a shared track.
-fn segmented(children: Vec<AnyElement>, cx: &App) -> impl IntoElement {
-    let theme = Theme::get(cx);
-    div()
-        .flex()
-        .flex_none()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(theme.radii.md)
-        .bg(theme.colors.surface)
-        .border_1()
-        .border_color(theme.colors.border)
-        .children(children)
+/// `el` at `opacity`, named for tests by the opacity it is drawn at
+/// ("mini-controls-0", "mini-controls-1"), so they see what is painted.
+fn faded(el: gpui::Div, opacity: f32) -> gpui::Div {
+    el.opacity(opacity).debug_selector(move || {
+        if opacity > 0.5 {
+            "mini-controls-1".into()
+        } else {
+            "mini-controls-0".into()
+        }
+    })
+}
+
+/// A glass icon button over the mini card's page: 32 px, dense fill.
+fn glass_button(
+    id: &'static str,
+    glyph: Icon,
+    label: SharedString,
+    cx: &App,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let c = Theme::get(cx).colors;
+    icon_button(id, glyph, label, 32.0, cx)
+        .debug_selector(move || id.to_owned())
+        .rounded(Theme::get(cx).radii.chip)
+        .bg(c.overlay)
+        .on_click(on_click)
 }
 
 impl ReaderView {
@@ -342,7 +350,7 @@ impl ReaderView {
             Some(animation) => content
                 .with_animation(("turn", serial), animation, move |this, t| {
                     this.left(px(base + from * (1.0 - t)))
-                        .opacity(0.4 + 0.6 * t)
+                        .opacity(0.2 + 0.8 * t)
                 })
                 .into_any_element(),
             None => content.left(px(base)).into_any_element(),
@@ -413,7 +421,14 @@ impl ReaderView {
                 let last = this.count().saturating_sub(1);
                 this.go_to(last, cx);
             }))
-            .on_action(cx.listener(|this, _: &CloseReader, _, cx| this.close(cx)))
+            .on_action(cx.listener(|this, _: &CloseReader, _, cx| {
+                // Escape closes the page-fit menu first.
+                if this.fit_menu {
+                    this.toggle_fit_menu(cx);
+                } else {
+                    this.close(cx);
+                }
+            }))
     }
 
     /// Wheel input on the stage.
@@ -463,12 +478,18 @@ impl ReaderView {
                 .child(content)
                 .into_any_element()
         };
+        let bars = self.bars_drawn().then(|| {
+            let top = self.top_bar(cx).into_any_element();
+            let bottom = self.bottom_bar(cx).into_any_element();
+            let menu = self.fit_menu.then(|| self.fit_menu(cx));
+            (top, bottom, menu)
+        });
         let root = div()
             .id("reader-full")
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(theme.colors.background)
+            .bg(theme.colors.reader)
             .font_family(theme.font_family.clone())
             .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| this.show_controls(cx)))
             .on_mouse_down(
@@ -485,8 +506,8 @@ impl ReaderView {
                     .child(measure_stage(view))
                     .child(stage),
             )
-            .when(self.controls, |this| {
-                this.child(self.top_bar(cx)).child(self.bottom_bar(cx))
+            .when_some(bars, |this, (top, bottom, menu)| {
+                this.child(top).child(bottom).children(menu)
             });
         let root = self.keyed(div().size_full().child(root), cx);
         Self::wheeled(root, cx).into_any_element()
@@ -501,114 +522,247 @@ impl ReaderView {
         })
     }
 
-    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A bar of the full reader, fading and sliding in from its edge
+    /// (`from_top`) as the bars show, and out as they hide. While it fades
+    /// out it no longer takes the pointer.
+    fn fading_bar(
+        &self,
+        bar: gpui::Stateful<gpui::Div>,
+        from_top: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shown = self.controls;
+        let bar = if shown {
+            bar.occlude().on_hover(Self::bar_hover(cx))
+        } else {
+            bar
+        };
+        let place = move |d: gpui::Stateful<gpui::Div>, v: f32| {
+            // A short slide: the bar stays under a pointer that comes back
+            // to it while it shows.
+            let off = px(-BAR_SLIDE * (1.0 - v));
+            let d = d.opacity(v);
+            if from_top { d.top(off) } else { d.bottom(off) }
+        };
+        match bars_animation(cx).filter(|_| self.bars_serial > 0) {
+            Some(animation) => bar
+                .with_animation(
+                    (
+                        if from_top { "bars-top" } else { "bars-bottom" },
+                        self.bars_serial,
+                    ),
+                    animation,
+                    move |d, t| place(d, if shown { t } else { 1.0 - t }),
+                )
+                .into_any_element(),
+            None => place(bar, if shown { 1.0 } else { 0.0 }).into_any_element(),
+        }
+    }
+
+    /// The title of the book and the chapter, as the bars show them.
+    fn title_block(&self, cx: &App) -> gpui::Div {
+        let theme = Theme::get(cx);
+        let colors = theme.colors;
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_size(theme.text.base)
+                    .font_weight(theme.weights.bold)
+                    .line_height(gpui::relative(theme.line.card))
+                    .text_color(colors.text)
+                    .truncate()
+                    .child(self.book.title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(theme.text.small)
+                    .text_color(colors.text_muted)
+                    .truncate()
+                    .child(self.book.chapter_label.clone()),
+            )
+    }
+
+    /// An icon button of the bars: 44 px with a tooltip.
+    fn bar_button(
+        id: &'static str,
+        glyph: Icon,
+        label: SharedString,
+        cx: &App,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let size = Theme::get(cx).layout.control.as_f32();
+        icon_button(id, glyph, label, size, cx)
+            .debug_selector(move || id.to_owned())
+            .on_click(on_click)
+    }
+
+    fn top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let colors: Colors = theme.colors;
-        let modes = [
-            (Mode::Single, cx.t("reader-mode-single")),
-            (Mode::Spread, cx.t("reader-mode-spread")),
-            (Mode::Webtoon, cx.t("reader-mode-webtoon")),
-        ]
-        .into_iter()
-        .map(|(mode, label)| {
-            segment(
-                ("mode", mode as usize),
-                label,
-                self.mode == mode,
-                cx,
-                cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)),
-            )
-            .into_any_element()
-        })
-        .collect();
-        let fits = [
-            (Fit::Width, cx.t("reader-fit-width")),
-            (Fit::Height, cx.t("reader-fit-height")),
-            (Fit::Original, cx.t("reader-fit-original")),
-        ]
-        .into_iter()
-        .filter(|(fit, _)| self.mode != Mode::Webtoon || *fit != Fit::Height)
-        .map(|(fit, label)| {
-            segment(
-                ("fit", fit as usize),
-                label,
-                self.fit == fit,
-                cx,
-                cx.listener(move |this, _, _, cx| this.set_fit(fit, cx)),
-            )
-            .into_any_element()
-        })
-        .collect();
-        div()
+        let modes = [Mode::Single, Mode::Spread, Mode::Webtoon];
+        let options = [
+            ("reader-mode-single", cx.t("reader-mode-single")),
+            ("reader-mode-spread", cx.t("reader-mode-spread")),
+            ("reader-mode-webtoon", cx.t("reader-mode-webtoon")),
+        ];
+        let selected = modes.iter().position(|m| *m == self.mode).unwrap_or(0);
+        let view = cx.entity().downgrade();
+        let pick = move |ix: usize, cx: &mut App| {
+            let _ = view.update(cx, |this, cx| this.set_mode(modes[ix], cx));
+        };
+        let bar = div()
             .id("reader-top")
+            .debug_selector(|| "reader-top".into())
             .absolute()
-            .top_0()
             .left_0()
             .right_0()
-            .h(px(52.0))
+            .h(px(TOP_BAR))
             .px(theme.spacing.lg)
             .flex()
             .items_center()
-            .gap(theme.spacing.md)
-            .bg(with_alpha(colors.background, 0.92))
+            .gap(px(10.0))
+            .bg(with_alpha(colors.sidebar, 0.92))
             .border_b_1()
             .border_color(colors.border)
-            .occlude()
-            .on_hover(Self::bar_hover(cx))
-            .child(ghost(
+            .child(Self::bar_button(
                 "close",
+                Icon::ChevronLeft,
                 cx.t("reader-close"),
                 cx,
                 cx.listener(|this, _, _, cx| this.close(cx)),
             ))
+            .child(self.title_block(cx))
+            .child(segmented(&options, selected, cx, pick))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(theme.text.body)
-                            .text_color(colors.text)
-                            .truncate()
-                            .child(self.book.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.text.small)
-                            .text_color(colors.accent)
-                            .truncate()
-                            .child(self.book.chapter_label.clone()),
-                    ),
+                Self::bar_button(
+                    "fit",
+                    Icon::Settings,
+                    cx.t("reader-fit"),
+                    cx,
+                    cx.listener(|this, _, _, cx| this.toggle_fit_menu(cx)),
+                )
+                .when(self.fit_menu, move |d| d.bg(colors.surface_raised))
+                .child({
+                    let at = std::rc::Rc::clone(&self.fit_button);
+                    canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {})
+                        .absolute()
+                        .inset_0()
+                }),
             )
-            .child(segmented(modes, cx))
-            .child(segmented(fits, cx))
-            .child(ghost(
+            .child(Self::bar_button(
                 "dock",
+                Icon::Dock,
                 cx.t("reader-dock"),
                 cx,
                 cx.listener(|this, _, _, cx| this.set_presentation(Presentation::Docked, cx)),
             ))
-            .child(ghost(
+            .child(Self::bar_button(
                 "mini",
+                Icon::Mini,
                 cx.t("reader-mini"),
                 cx,
                 cx.listener(|this, _, _, cx| this.set_presentation(Presentation::Mini, cx)),
-            ))
+            ));
+        self.fading_bar(bar, true, cx)
     }
 
-    fn bottom_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The page-fit menu under the top bar's settings button.
+    fn fit_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
-        let colors = theme.colors;
+        let c = theme.colors;
+        let fits = [
+            (Fit::Width, cx.t("reader-fit-width")),
+            (Fit::Height, cx.t("reader-fit-height")),
+            (Fit::Original, cx.t("reader-fit-original")),
+        ];
+        let rows = fits
+            .into_iter()
+            .filter(|(fit, _)| self.mode != Mode::Webtoon || *fit != Fit::Height)
+            .map(|(fit, label)| {
+                let on = self.fit == fit;
+                let el = div()
+                    .id(("fit", fit as usize))
+                    .debug_selector(move || format!("reader-fit-{}", fit as usize))
+                    .h(theme.layout.menu_row)
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.0))
+                    .text_size(theme.text.body)
+                    .text_color(c.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(c.surface_raised))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_fit(fit, cx);
+                        this.toggle_fit_menu(cx);
+                    }))
+                    .child(div().flex_1().child(label))
+                    .when(on, |d| d.child(icon(Icon::Check, 16.0, c.accent)));
+                crate::ui::focusable(el, &theme)
+            });
+        div()
+            .id("reader-fit-menu")
+            .debug_selector(|| "reader-fit-menu".into())
+            .absolute()
+            .top(px(TOP_BAR + 6.0))
+            .right(theme.spacing.lg + theme.layout.control * 2.0 + px(20.0))
+            .w(px(240.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .rounded(theme.radii.card)
+            .bg(c.surface)
+            .border_1()
+            .border_color(c.border_strong)
+            .shadow(theme.shadows.popover.clone())
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // A press on the fit button is its own: it closes the menu.
+                let on_button = this
+                    .fit_button
+                    .get()
+                    .is_some_and(|b| b.contains(&event.position));
+                if this.fit_menu && !on_button {
+                    this.toggle_fit_menu(cx);
+                }
+            }))
+            .child(
+                div()
+                    .mx(px(10.0))
+                    .mt(theme.spacing.sm)
+                    .mb(theme.spacing.xs)
+                    .text_size(theme.text.small)
+                    .font_weight(theme.weights.bold)
+                    .text_color(c.text_muted)
+                    .child(cx.t("reader-fit")),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// The scrubber: one segment per run of pages, the current ones in
+    /// the accent, laid in reading order.
+    fn scrubber(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let colors = Theme::get(cx).colors;
         let view = self.visible();
-        let segments = scrub_segments(self.count())
+        let ranges = scrub_segments(self.count());
+        let last = ranges.len().saturating_sub(1);
+        let segments = ranges
             .into_iter()
             .enumerate()
             .map(|(n, pages)| {
-                let shown = pages.start < view.end;
+                let read = pages.start < view.end;
                 let current = pages.start < view.end && view.start < pages.end;
                 let first = pages.start;
+                let (start, end) = if self.rtl() {
+                    (n == last, n == 0)
+                } else {
+                    (n == 0, n == last)
+                };
                 div()
                     .id(("scrub", n))
                     .flex_1()
@@ -620,8 +774,13 @@ impl ReaderView {
                     .child(
                         div()
                             .w_full()
-                            .h(if current { px(6.0) } else { px(4.0) })
-                            .bg(if shown {
+                            .h(if current { px(8.0) } else { px(4.0) })
+                            .when(current, |d| d.rounded(px(4.0)))
+                            .when(start, |d| d.rounded_l(px(2.0)))
+                            .when(end, |d| d.rounded_r(px(2.0)))
+                            .bg(if current {
+                                colors.accent_hover
+                            } else if read {
                                 colors.accent
                             } else {
                                 colors.border_strong
@@ -630,169 +789,168 @@ impl ReaderView {
                     )
             })
             .collect::<Vec<_>>();
-        let skipped = self.skipped();
         div()
+            .flex()
+            .items_center()
+            .when(self.rtl(), gpui::Styled::flex_row_reverse)
+            .children(segments)
+    }
+
+    fn bottom_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let colors = theme.colors;
+        let skipped = self.skipped();
+        let count = self.count();
+        let (first, last) = ("1".to_owned(), count.to_string());
+        let (left_end, right_end) = if self.rtl() {
+            (last, first)
+        } else {
+            (first, last)
+        };
+        let caption = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(theme.spacing.md)
+            .text_size(theme.text.small)
+            .text_color(colors.text_muted)
+            .child(div().flex_none().child(left_end))
+            .child(
+                div()
+                    .debug_selector(|| "reader-page-label".into())
+                    .min_w_0()
+                    .truncate()
+                    .child(self.page_label(cx)),
+            )
+            .child(div().flex_none().child(right_end));
+        let bar = div()
             .id("reader-bottom")
+            .debug_selector(|| "reader-bottom".into())
             .absolute()
-            .bottom_0()
             .left_0()
             .right_0()
+            .min_h(px(BOTTOM_BAR))
             .px(theme.spacing.lg)
             .py(theme.spacing.sm)
             .flex()
-            .flex_col()
-            .gap(theme.spacing.xs)
-            .bg(with_alpha(colors.background, 0.92))
+            .items_center()
+            .gap(theme.spacing.lg)
+            .bg(with_alpha(colors.sidebar, 0.92))
             .border_t_1()
             .border_color(colors.border)
-            .occlude()
-            .on_hover(Self::bar_hover(cx))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme.spacing.md)
-                    .child(Self::turn_button(true, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .gap(px(1.0))
-                            .when(self.rtl(), gpui::Styled::flex_row_reverse)
-                            .children(segments),
-                    )
-                    .child(Self::turn_button(false, cx))
-                    .child(
-                        div()
-                            .flex_none()
-                            .min_w(px(72.0))
-                            .text_size(theme.text.small)
-                            .text_color(colors.text)
-                            .child(self.page_label(cx)),
-                    ),
-            )
-            .when(skipped > 0, |this| {
-                let mut args = FluentArgs::new();
-                args.set("count", skipped);
-                this.child(
-                    div()
-                        .debug_selector(|| "reader-skipped".into())
-                        .text_size(theme.text.small)
-                        .text_color(colors.text_muted)
-                        .child(cx.t_args("reader-skipped", &args)),
-                )
-            })
-    }
-
-    /// A ‹ or › button that turns towards its side.
-    fn turn_button(left: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = if left {
-            cx.t("reader-left-glyph")
-        } else {
-            cx.t("reader-right-glyph")
-        };
-        let id = if left { "turn-left" } else { "turn-right" };
-        ghost(
-            id,
-            label,
-            cx,
-            cx.listener(move |this, _, _, cx| this.turn_towards(left, cx)),
-        )
-        .text_size(Theme::get(cx).text.title)
-    }
-
-    /// The docked and mini readers' title row and buttons.
-    fn compact_header(&self, mini: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = Theme::get(cx).clone();
-        let colors = theme.colors;
-        div()
-            .h(px(ROW))
-            .flex_none()
-            .px(theme.spacing.sm)
-            .flex()
-            .items_center()
-            .gap(theme.spacing.xs)
-            .border_b_1()
-            .border_color(colors.border)
+            .child(self.turn_button(true, cx))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .text_size(theme.text.small)
-                            .text_color(colors.text)
-                            .truncate()
-                            .child(self.book.title.clone()),
-                    )
-                    .when(!mini, |this| {
+                    .gap(px(7.0))
+                    .child(self.scrubber(cx))
+                    .child(caption)
+                    .when(skipped > 0, |this| {
+                        let mut args = FluentArgs::new();
+                        args.set("count", skipped);
                         this.child(
                             div()
+                                .debug_selector(|| "reader-skipped".into())
                                 .text_size(theme.text.small)
-                                .text_color(colors.accent)
-                                .truncate()
-                                .child(self.book.chapter_label.clone()),
+                                .text_color(colors.text_muted)
+                                .child(cx.t_args("reader-skipped", &args)),
                         )
                     }),
             )
-            .child(ghost(
+            .child(self.turn_button(false, cx));
+        self.fading_bar(bar, false, cx)
+    }
+
+    /// The labelled button that turns towards its side: "Next" on the
+    /// left of a right-to-left book, "Previous" on its right.
+    fn turn_button(&self, left: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let forward = left == self.rtl();
+        let label = cx.t(if forward {
+            "reader-next"
+        } else {
+            "reader-previous"
+        });
+        let glyph = if left {
+            Icon::ChevronLeft
+        } else {
+            Icon::ChevronRight
+        };
+        let id = if left { "turn-left" } else { "turn-right" };
+        let content = div()
+            .flex()
+            .items_center()
+            .gap(theme.spacing.xs)
+            .when(left, |d| d.child(icon(glyph, 16.0, theme.colors.text)))
+            .child(label)
+            .when(!left, |d| d.child(icon(glyph, 16.0, theme.colors.text)));
+        action_button(id, content, ButtonKind::Secondary, cx)
+            .debug_selector(move || id.to_owned())
+            .on_click(cx.listener(move |this, _, _, cx| this.turn_towards(left, cx)))
+    }
+
+    /// A small icon button that turns towards its side, for the docked
+    /// reader's footer.
+    fn turn_icon(&self, left: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let forward = left == self.rtl();
+        let label = cx.t(if forward {
+            "reader-next"
+        } else {
+            "reader-previous"
+        });
+        let glyph = if left {
+            Icon::ChevronLeft
+        } else {
+            Icon::ChevronRight
+        };
+        let id = if left { "turn-left" } else { "turn-right" };
+        icon_button(id, glyph, label, 36.0, cx)
+            .debug_selector(move || id.to_owned())
+            .on_click(cx.listener(move |this, _, _, cx| this.turn_towards(left, cx)))
+    }
+
+    /// The docked reader: the same top bar as the full one with fewer
+    /// buttons, the page, and a footer to turn it.
+    fn docked_panel(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let colors = theme.colors;
+        let header = div()
+            .h(px(TOP_BAR))
+            .flex_none()
+            .px(theme.spacing.lg)
+            .flex()
+            .items_center()
+            .gap(theme.spacing.xs)
+            .border_b_1()
+            .border_color(colors.border)
+            .child(self.title_block(cx).mr(theme.spacing.sm))
+            .child(Self::bar_button(
                 "expand",
+                Icon::Maximize,
                 cx.t("reader-expand"),
                 cx,
                 cx.listener(|this, _, _, cx| this.set_presentation(Presentation::Full, cx)),
             ))
-            .when(!mini, |this| {
-                this.child(ghost(
-                    "mini",
-                    cx.t("reader-mini"),
-                    cx,
-                    cx.listener(|this, _, _, cx| this.set_presentation(Presentation::Mini, cx)),
-                ))
-            })
-            .when(mini, |this| {
-                this.child(ghost(
-                    "dock",
-                    cx.t("reader-dock"),
-                    cx,
-                    cx.listener(|this, _, _, cx| this.set_presentation(Presentation::Docked, cx)),
-                ))
-            })
-            .child(ghost(
+            .child(Self::bar_button(
+                "mini",
+                Icon::Mini,
+                cx.t("reader-mini"),
+                cx,
+                cx.listener(|this, _, _, cx| this.set_presentation(Presentation::Mini, cx)),
+            ))
+            .child(Self::bar_button(
                 "close",
-                cx.t("reader-close-glyph"),
+                Icon::Close,
+                cx.t("reader-close"),
                 cx,
                 cx.listener(|this, _, _, cx| this.close(cx)),
-            ))
-    }
-
-    /// The header and footer the docked and mini readers share, around a
-    /// stage that shows the whole current page.
-    fn compact(&mut self, mini: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = Theme::get(cx).clone();
-        let colors = theme.colors;
-        let view = cx.entity();
-        let content = self.paged_content(|this, _, image| contain(this.stage, image), mini, cx);
-        let header = self.compact_header(mini, cx);
-        let stage = div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .overflow_hidden()
-            .bg(colors.background)
-            .child(measure_stage(view))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(content),
-            );
+            ));
+        let stage = self.compact_stage(px(16.0), false, cx);
         let footer = div()
-            .h(px(ROW))
+            .h(px(DOCK_FOOTER))
             .flex_none()
             .px(theme.spacing.sm)
             .flex()
@@ -800,41 +958,79 @@ impl ReaderView {
             .justify_between()
             .border_t_1()
             .border_color(colors.border)
-            .child(Self::turn_button(true, cx))
+            .child(self.turn_icon(true, cx))
             .child(
                 div()
+                    .debug_selector(|| "reader-page-label".into())
                     .text_size(theme.text.small)
                     .text_color(colors.text_muted)
                     .child(self.page_label(cx)),
             )
-            .child(Self::turn_button(false, cx));
+            .child(self.turn_icon(false, cx));
+        self.panel(cx).child(header).child(stage).child(footer)
+    }
+
+    /// The stage of the docked and mini readers: the whole current page,
+    /// `pad` in from the edges.
+    fn compact_stage(
+        &mut self,
+        pad: gpui::Pixels,
+        mini: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let view = cx.entity();
+        let content = self.paged_content(|this, _, image| contain(this.stage, image), mini, cx);
+        div().flex_1().min_h_0().relative().overflow_hidden().child(
+            div()
+                .absolute()
+                .top(pad)
+                .bottom(pad)
+                .left(pad)
+                .right(pad)
+                .child(measure_stage(view))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(content),
+                ),
+        )
+    }
+
+    /// The column the docked and mini readers draw in, with their keys,
+    /// wheel and focus.
+    fn panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx);
         let panel = div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(colors.surface)
+            .bg(theme.colors.reader)
             .font_family(theme.font_family.clone())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
                 }),
-            )
-            .child(header)
-            .child(stage)
-            .child(footer);
+            );
         Self::wheeled(self.keyed(panel, cx), cx)
     }
 
     fn render_docked(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
-        let panel = self.compact(false, cx);
+        let panel = self.docked_panel(cx);
         let resizing = self.resizing.is_some();
-        div()
+        let entrance = (self.presentation_serial > 0)
+            .then(|| bars_animation(cx))
+            .flatten();
+        let body = div()
             .size_full()
             .relative()
             .border_l_1()
-            .border_color(theme.colors.border_strong)
+            .border_color(theme.colors.border)
             .child(panel)
             .child(
                 div()
@@ -855,34 +1051,181 @@ impl ReaderView {
                             cx.notify();
                         }),
                     ),
+            );
+        match entrance {
+            // Slides in 40 px from the right as it fades in.
+            Some(animation) => body
+                .with_animation(("dock-in", self.presentation_serial), animation, |d, t| {
+                    d.opacity(t).left(px(40.0 * (1.0 - t)))
+                })
+                .into_any_element(),
+            None => body.into_any_element(),
+        }
+    }
+
+    /// The mini card's footer: turn to the next page, the title and
+    /// chapter over a progress bar, and the page.
+    fn mini_footer(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let view = self.visible();
+        let count = self.count();
+        #[expect(clippy::cast_precision_loss, reason = "page counts are small")]
+        let fraction = if count == 0 {
+            0.0
+        } else {
+            (view.end as f32 / count as f32).clamp(0.0, 1.0)
+        };
+        let mut args = FluentArgs::new();
+        args.set("page", view.start + 1);
+        args.set("count", count);
+        let next = icon_button(
+            "mini-next",
+            if self.rtl() {
+                Icon::ChevronLeft
+            } else {
+                Icon::ChevronRight
+            },
+            cx.t("reader-next-page"),
+            36.0,
+            cx,
+        )
+        .debug_selector(|| "mini-next".into())
+        .bg(c.surface_raised)
+        .on_click(cx.listener(|this, _, _, cx| this.page_key(true, cx)));
+        div()
+            .h(px(MINI_FOOTER))
+            .flex_none()
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .child(next)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(theme.spacing.xs)
+                    .child(
+                        div()
+                            .text_size(theme.text.caption)
+                            .font_weight(theme.weights.bold)
+                            .text_color(c.text)
+                            .truncate()
+                            .child(format!("{} · {}", self.book.title, self.book.chapter_label)),
+                    )
+                    .child(
+                        div()
+                            .h(px(3.0))
+                            .w_full()
+                            .rounded(px(2.0))
+                            .bg(c.border_strong)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(fraction))
+                                    .rounded(px(2.0))
+                                    .bg(c.accent),
+                            ),
+                    ),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(theme.text.small)
+                    .text_color(c.text_muted)
+                    .child(cx.t_args("reader-mini-page", &args)),
+            )
+    }
+
+    /// The mini card's buttons over its page: full view, dock, close.
+    fn mini_controls(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        div()
+            .absolute()
+            .top(px(6.0))
+            .right(px(6.0))
+            .flex()
+            .gap(theme.spacing.xs)
+            .track_focus(&self.mini_controls)
+            // Shown under the pointer, and while one of them has focus.
+            .map(|d| {
+                faded(
+                    d,
+                    if self.mini_controls_shown(window, cx) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                )
+            })
+            .group_hover("mini-card", |s| s.opacity(1.0))
+            .child(glass_button(
+                "expand",
+                Icon::Maximize,
+                cx.t("reader-expand"),
+                cx,
+                cx.listener(|this, _, _, cx| this.set_presentation(Presentation::Full, cx)),
+            ))
+            .child(glass_button(
+                "dock",
+                Icon::Dock,
+                cx.t("reader-dock"),
+                cx,
+                cx.listener(|this, _, _, cx| this.set_presentation(Presentation::Docked, cx)),
+            ))
+            .child(glass_button(
+                "close",
+                Icon::Close,
+                cx.t("reader-close"),
+                cx,
+                cx.listener(|this, _, _, cx| this.close(cx)),
+            ))
     }
 
     fn render_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let view = cx.entity();
-        let area = if self.mini_area.1.w > 0.0 {
-            self.mini_area.1
-        } else {
-            // Before the first layout: the window, which the next frame
-            // corrects if the area is smaller.
-            let size = window.viewport_size();
-            Extent::new(size.width.as_f32(), size.height.as_f32())
-        };
+        let measure_area = measure(view.clone(), |this, origin, size, _| {
+            let changed = this.mini_area != (origin, size);
+            this.mini_area = (origin, size);
+            changed
+        });
+        if self.mini_area.1.w <= 0.0 {
+            // Before the area is first laid out its size is unknown (it
+            // starts beside the sidebar, not at the window's edge): only
+            // measure it, and draw the card in the next frame.
+            return div()
+                .absolute()
+                .inset_0()
+                .child(measure_area)
+                .into_any_element();
+        }
+        let area = self.mini_area.1;
+        #[cfg(test)]
+        self.cards_drawn.push(self.mini_area.1.w > 0.0);
         let target = self.card_origin(area);
-        let panel = self.compact(true, cx);
+        let stage = self.compact_stage(px(MINI_PAD), true, cx);
+        let controls = self.mini_controls(window, cx);
+        let footer = self.mini_footer(cx);
+        let panel = self
+            .panel(cx)
+            .child(stage.relative().child(controls))
+            .child(footer);
         let card = div()
             .id("mini-card")
             .debug_selector(|| "mini-card".into())
+            .group("mini-card")
             .absolute()
             .w(px(MINI_CARD.w))
             .h(px(MINI_CARD.h))
-            .rounded(theme.radii.lg)
+            .rounded(theme.radii.xl)
             .overflow_hidden()
             .border_1()
             .border_color(theme.colors.border_strong)
-            .shadow_lg()
+            .shadow(theme.shadows.hero.clone())
             .occlude()
             .cursor_grab()
             .on_mouse_down(
@@ -906,11 +1249,7 @@ impl ReaderView {
         div()
             .absolute()
             .inset_0()
-            .child(measure(view, |this, origin, size, _| {
-                let changed = this.mini_area != (origin, size);
-                this.mini_area = (origin, size);
-                changed
-            }))
+            .child(measure_area)
             .child(placed)
             .into_any_element()
     }

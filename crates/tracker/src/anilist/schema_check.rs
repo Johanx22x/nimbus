@@ -232,6 +232,24 @@ impl Schema {
         })
     }
 
+    /// The type of `field` on `ty`, without list or non-null wrappers;
+    /// `None` when there is no such field.
+    pub(super) fn field_type(&self, ty: &str, field: &str) -> Option<&str> {
+        self.types
+            .get(ty)
+            .and_then(|t| t.fields.get(field))
+            .map(|f| f.ty.base())
+    }
+
+    /// The argument names of `field` on `ty`; empty when there is no
+    /// such field.
+    pub(super) fn field_args(&self, ty: &str, field: &str) -> BTreeSet<String> {
+        self.types
+            .get(ty)
+            .and_then(|t| t.fields.get(field))
+            .map_or_else(BTreeSet::new, |f| f.args.keys().cloned().collect())
+    }
+
     /// The fields of an input type.
     pub(super) fn input_field_names(&self, ty: &str) -> BTreeSet<String> {
         self.types
@@ -291,12 +309,18 @@ pub(super) fn round_trip_drift(schema: &Schema) -> Vec<String> {
     out
 }
 
-/// Where the enums the catalogue reads differ from the adapter's tables:
-/// the sets of formats, release statuses and seasons must be equal (a new
-/// value would otherwise read as unknown), and every sort value sent must
-/// exist.
+/// Where the enums the catalogue and the viewer read differ from the
+/// adapter's tables: the sets of formats, release statuses, seasons and
+/// title languages must be equal (a new value would otherwise read as
+/// unknown), every sort value sent must exist, and the account's title
+/// language must still be that enum, and the account's profile picture
+/// sizes strings: both are decoded leniently, so a change of their type
+/// would otherwise read as unknown without a word.
 pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
-    use super::catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS};
+    use super::{
+        TITLE_LANGUAGES,
+        catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS},
+    };
     fn names<T>(t: &[(&str, T)]) -> BTreeSet<String> {
         t.iter().map(|(n, _)| (*n).to_owned()).collect()
     }
@@ -305,10 +329,27 @@ pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
         ("MediaFormat", names(&FORMATS)),
         ("MediaStatus", names(&RELEASE_STATUSES)),
         ("MediaSeason", names(&SEASONS)),
+        ("UserTitleLanguage", names(&TITLE_LANGUAGES)),
     ] {
         let have = schema.enum_values(ty);
         if have != ours {
             out.push(format!("{ty} is now {have:?}"));
+        }
+    }
+    let language = schema.field_type("UserOptions", "titleLanguage");
+    if language != Some("UserTitleLanguage") {
+        out.push(format!("UserOptions.titleLanguage is now {language:?}"));
+    }
+    // The profile picture is decoded leniently too: a size that stopped
+    // being a string would read as no picture.
+    let avatar = schema.field_type("User", "avatar");
+    if avatar != Some("UserAvatar") {
+        out.push(format!("User.avatar is now {avatar:?}"));
+    }
+    for size in ["large", "medium"] {
+        let ty = schema.field_type("UserAvatar", size);
+        if ty != Some("String") {
+            out.push(format!("UserAvatar.{size} is now {ty:?}"));
         }
     }
     let sorts = [
@@ -321,6 +362,86 @@ pub(super) fn catalogue_enum_drift(schema: &Schema) -> Vec<String> {
             if !have.contains(v) {
                 out.push(format!("{ty} has no {v}"));
             }
+        }
+    }
+    out
+}
+
+/// Where the Discover filters no longer fit the schema: every argument
+/// of `Page.media` the adapter sends must still exist, a studio's works
+/// must still be listed by page, and the country filter must still take
+/// a `CountryCode`. The operation check reports the same for the
+/// arguments in use; this list also catches one dropped from the query
+/// by mistake, and says which filter it was.
+pub(super) fn discover_argument_drift(schema: &Schema) -> Vec<String> {
+    use super::catalog::MEDIA_ARGS_USED;
+    let mut out = Vec::new();
+    let media = schema.field_args("Page", "media");
+    for a in MEDIA_ARGS_USED {
+        if !media.contains(a) {
+            out.push(format!("Page.media has no argument {a}"));
+        }
+    }
+    let studio = schema.field_args("Studio", "media");
+    for a in ["page", "perPage", "sort"] {
+        if !studio.contains(a) {
+            out.push(format!("Studio.media has no argument {a}"));
+        }
+    }
+    if !schema.field_args(&schema.query, "Studio").contains("id") {
+        out.push("Query.Studio has no argument id".into());
+    }
+    if schema.types.get("CountryCode").map(|t| t.kind.as_str()) != Some("SCALAR") {
+        out.push("CountryCode is no longer a scalar".into());
+    }
+    out
+}
+
+/// Where entry editing no longer fits the schema: the score formats
+/// must be the adapter's table exactly (a new one would read as unknown
+/// and block score edits), every `SaveMediaListEntry` argument the
+/// adapter may send must exist, and so must the date input's parts, the
+/// favourite fields and the toggle's arguments. Variables carry these, so
+/// the operation check alone would not see a renamed input field.
+pub(super) fn entry_edit_drift(schema: &Schema) -> Vec<String> {
+    use super::{SCORE_FORMATS, edit::SAVE_ARGS};
+    let mut out = Vec::new();
+    let ours: BTreeSet<String> = SCORE_FORMATS.iter().map(|(n, _)| (*n).to_owned()).collect();
+    let have = schema.enum_values("ScoreFormat");
+    if have != ours {
+        out.push(format!("ScoreFormat is now {have:?}"));
+    }
+    let format = schema.field_type("MediaListOptions", "scoreFormat");
+    if format != Some("ScoreFormat") {
+        out.push(format!("MediaListOptions.scoreFormat is now {format:?}"));
+    }
+    let mutation = schema.mutation.clone().unwrap_or_default();
+    let save = schema.field_args(&mutation, "SaveMediaListEntry");
+    for a in SAVE_ARGS {
+        if !save.contains(a) {
+            out.push(format!("SaveMediaListEntry has no argument {a}"));
+        }
+    }
+    let date = schema.input_field_names("FuzzyDateInput");
+    for part in ["year", "month", "day"] {
+        if !date.contains(part) {
+            out.push(format!("FuzzyDateInput has no {part}"));
+        }
+    }
+    let score = schema.field_type("MediaList", "score");
+    if score != Some("Float") {
+        out.push(format!("MediaList.score is now {score:?}"));
+    }
+    for f in ["isFavourite", "isFavouriteBlocked"] {
+        let ty = schema.field_type("Media", f);
+        if ty != Some("Boolean") {
+            out.push(format!("Media.{f} is now {ty:?}"));
+        }
+    }
+    let toggle = schema.field_args(&mutation, "ToggleFavourite");
+    for a in ["animeId", "mangaId"] {
+        if !toggle.contains(a) {
+            out.push(format!("ToggleFavourite has no argument {a}"));
         }
     }
     out
@@ -900,8 +1021,14 @@ mod tests {
     }
 
     fn enums_schema(drop: &str) -> Schema {
-        use super::super::catalog::{
-            AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS,
+        enums_schema_with(drop, named("ENUM", "UserTitleLanguage"))
+    }
+
+    /// [`enums_schema`] with `UserOptions.titleLanguage` of type `language`.
+    fn enums_schema_with(drop: &str, language: Value) -> Schema {
+        use super::super::{
+            TITLE_LANGUAGES,
+            catalog::{AIRING_SORTS_USED, FORMATS, MEDIA_SORTS_USED, RELEASE_STATUSES, SEASONS},
         };
         let values = |names: Vec<&str>| -> Vec<Value> {
             names
@@ -916,9 +1043,19 @@ mod tests {
             "mutationType": null,
             "types": [
                 { "name": "Query", "kind": "OBJECT", "enumValues": null, "fields": [] },
+                { "name": "UserOptions", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("titleLanguage", language, json!([]))] },
+                { "name": "User", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("avatar", named("OBJECT", "UserAvatar"), json!([]))] },
+                { "name": "UserAvatar", "kind": "OBJECT", "enumValues": null,
+                  "fields": [
+                      field("large", named("SCALAR", "String"), json!([])),
+                      field("medium", named("SCALAR", "String"), json!([])),
+                  ] },
                 enum_type("MediaFormat", values(firsts(&FORMATS))),
                 enum_type("MediaStatus", values(firsts(&RELEASE_STATUSES))),
                 enum_type("MediaSeason", values(firsts(&SEASONS))),
+                enum_type("UserTitleLanguage", values(firsts(&TITLE_LANGUAGES))),
                 enum_type("MediaSort", values(MEDIA_SORTS_USED.concat())),
                 enum_type("AiringSort", values(AIRING_SORTS_USED.to_vec())),
             ]
@@ -945,11 +1082,280 @@ mod tests {
         );
         assert!(catalogue_enum_drift(&enums_schema("HIATUS"))[0].starts_with("MediaStatus"));
         assert!(catalogue_enum_drift(&enums_schema("FALL"))[0].starts_with("MediaSeason"));
+        assert!(
+            catalogue_enum_drift(&enums_schema("NATIVE_STYLISED"))[0]
+                .starts_with("UserTitleLanguage")
+        );
+        // A non-null wrapper is the same type; a scalar or a missing field
+        // is drift.
+        assert_eq!(
+            catalogue_enum_drift(&enums_schema_with(
+                "",
+                non_null(named("ENUM", "UserTitleLanguage"))
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            catalogue_enum_drift(&enums_schema_with("", named("SCALAR", "String"))),
+            vec![r#"UserOptions.titleLanguage is now Some("String")"#]
+        );
+        let mut no_field = enums_schema("");
+        no_field.types.remove("UserOptions");
+        assert_eq!(
+            catalogue_enum_drift(&no_field),
+            vec!["UserOptions.titleLanguage is now None"]
+        );
+        // The profile picture: its type and the type of each size read.
+        let mut no_avatar = enums_schema("");
+        no_avatar.types.remove("User");
+        assert_eq!(
+            catalogue_enum_drift(&no_avatar),
+            vec!["User.avatar is now None"]
+        );
+        let mut no_sizes = enums_schema("");
+        no_sizes.types.remove("UserAvatar");
+        assert_eq!(
+            catalogue_enum_drift(&no_sizes),
+            vec![
+                "UserAvatar.large is now None",
+                "UserAvatar.medium is now None"
+            ]
+        );
+    }
+
+    /// A schema with `Page.media`, `Studio.media` and `Query.Studio`
+    /// taking the arguments sent, less `drop`.
+    fn arguments_schema(drop: &str) -> Schema {
+        use super::super::catalog::MEDIA_ARGS_USED;
+        let args = |names: &[&str]| -> Value {
+            names
+                .iter()
+                .filter(|n| **n != drop)
+                .map(|n| json!({ "name": n, "defaultValue": null, "type": named("SCALAR", "Int") }))
+                .collect()
+        };
+        let data = json!({ "__schema": {
+            "queryType": { "name": "Query" },
+            "mutationType": null,
+            "types": [
+                { "name": "Query", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("Studio", named("OBJECT", "Studio"), args(&["id"]))] },
+                { "name": "Page", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("media", named("OBJECT", "Media"), args(&MEDIA_ARGS_USED))] },
+                { "name": "Studio", "kind": "OBJECT", "enumValues": null,
+                  "fields": [field("media", named("OBJECT", "MediaConnection"),
+                                   args(&["page", "perPage", "sort"]))] },
+                { "name": "CountryCode", "kind": if drop == "CountryCode" { "ENUM" } else { "SCALAR" },
+                  "enumValues": null, "fields": null },
+            ]
+        }});
+        Schema::from_introspection(&data).unwrap()
+    }
+
+    #[test]
+    fn the_discover_argument_check_catches_drift() {
+        assert_eq!(
+            discover_argument_drift(&arguments_schema("")),
+            Vec::<String>::new()
+        );
+        for (drop, want) in [
+            ("format_in", "Page.media has no argument format_in"),
+            ("status_in", "Page.media has no argument status_in"),
+            ("genre_not_in", "Page.media has no argument genre_not_in"),
+            ("tag_not_in", "Page.media has no argument tag_not_in"),
+            (
+                "minimumTagRank",
+                "Page.media has no argument minimumTagRank",
+            ),
+            (
+                "countryOfOrigin",
+                "Page.media has no argument countryOfOrigin",
+            ),
+            ("source_in", "Page.media has no argument source_in"),
+            (
+                "episodes_greater",
+                "Page.media has no argument episodes_greater",
+            ),
+            (
+                "duration_lesser",
+                "Page.media has no argument duration_lesser",
+            ),
+            (
+                "chapters_greater",
+                "Page.media has no argument chapters_greater",
+            ),
+            (
+                "volumes_lesser",
+                "Page.media has no argument volumes_lesser",
+            ),
+            ("onList", "Page.media has no argument onList"),
+            ("id_in", "Page.media has no argument id_in"),
+            ("perPage", "Studio.media has no argument perPage"),
+            ("id", "Query.Studio has no argument id"),
+            ("CountryCode", "CountryCode is no longer a scalar"),
+        ] {
+            assert_eq!(
+                discover_argument_drift(&arguments_schema(drop)),
+                vec![want],
+                "{drop}"
+            );
+        }
+    }
+
+    /// Every variable `MEDIA_PAGE` declares feeds one argument the drift
+    /// list knows, and every argument the list knows is in the query.
+    #[test]
+    fn the_media_page_sends_exactly_the_listed_arguments() {
+        use super::super::{catalog::MEDIA_ARGS_USED, queries::MEDIA_PAGE};
+        let op = parse(MEDIA_PAGE).unwrap();
+        let page = op
+            .selections
+            .iter()
+            .find(|s| s.name == "Page")
+            .expect("a Page");
+        let media = page
+            .children
+            .iter()
+            .flatten()
+            .find(|s| s.name == "media")
+            .expect("a media field");
+        let sent: BTreeSet<&str> = media.args.iter().map(|(n, _)| n.as_str()).collect();
+        let listed: BTreeSet<&str> = MEDIA_ARGS_USED.into_iter().collect();
+        assert_eq!(sent, listed);
+    }
+
+    #[test]
+    fn the_save_sends_exactly_the_listed_arguments() {
+        use super::super::{edit::SAVE_ARGS, queries::SAVE_ENTRY};
+        let op = parse(SAVE_ENTRY).unwrap();
+        let save = op
+            .selections
+            .iter()
+            .find(|s| s.name == "SaveMediaListEntry")
+            .expect("a save");
+        let sent: BTreeSet<&str> = save.args.iter().map(|(n, _)| n.as_str()).collect();
+        let listed: BTreeSet<&str> = SAVE_ARGS.into_iter().collect();
+        assert_eq!(sent, listed);
+    }
+
+    /// A fictional schema with what entry editing needs, less whatever is
+    /// named `drop` (a field, an argument, an input field or an enum value).
+    fn editing_schema(drop: &str) -> Schema {
+        use super::super::{SCORE_FORMATS, edit::SAVE_ARGS};
+        let keep = |n: &str| n != drop;
+        let args = |names: &[&str]| -> Value {
+            names
+                .iter()
+                .filter(|n| keep(n))
+                .map(|a| json!({ "name": a, "defaultValue": null, "type": named("SCALAR", "Int") }))
+                .collect()
+        };
+        let pick = |f: Vec<(&str, Value)>| -> Value {
+            f.into_iter()
+                .filter(|(n, _)| keep(n))
+                .map(|(_, v)| v)
+                .collect()
+        };
+        let formats: Vec<Value> = SCORE_FORMATS
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|n| keep(n))
+            .map(|n| json!({ "name": n, "isDeprecated": false }))
+            .collect();
+        let parts: Vec<Value> = ["year", "month", "day"]
+            .iter()
+            .filter(|n| keep(n))
+            .map(|n| json!({ "name": n }))
+            .collect();
+        let mutation = pick(vec![
+            (
+                "SaveMediaListEntry",
+                field(
+                    "SaveMediaListEntry",
+                    named("OBJECT", "MediaList"),
+                    args(&SAVE_ARGS),
+                ),
+            ),
+            (
+                "ToggleFavourite",
+                field(
+                    "ToggleFavourite",
+                    named("OBJECT", "Favourites"),
+                    args(&["animeId", "mangaId", "characterId"]),
+                ),
+            ),
+        ]);
+        let options = pick(vec![(
+            "scoreFormat",
+            field("scoreFormat", named("ENUM", "ScoreFormat"), json!([])),
+        )]);
+        let list = pick(vec![(
+            "score",
+            field("score", named("SCALAR", "Float"), json!([])),
+        )]);
+        let media = pick(vec![
+            (
+                "isFavourite",
+                field(
+                    "isFavourite",
+                    non_null(named("SCALAR", "Boolean")),
+                    json!([]),
+                ),
+            ),
+            (
+                "isFavouriteBlocked",
+                field("isFavouriteBlocked", named("SCALAR", "Boolean"), json!([])),
+            ),
+        ]);
+        let data = json!({ "__schema": {
+            "queryType": { "name": "Query" },
+            "mutationType": { "name": "Mutation" },
+            "types": [
+                { "name": "Query", "kind": "OBJECT", "enumValues": null, "fields": [] },
+                { "name": "Mutation", "kind": "OBJECT", "enumValues": null, "fields": mutation },
+                { "name": "ScoreFormat", "kind": "ENUM", "fields": null, "enumValues": formats },
+                { "name": "MediaListOptions", "kind": "OBJECT", "enumValues": null,
+                  "fields": options },
+                { "name": "MediaList", "kind": "OBJECT", "enumValues": null, "fields": list },
+                { "name": "Media", "kind": "OBJECT", "enumValues": null, "fields": media },
+                { "name": "FuzzyDateInput", "kind": "INPUT_OBJECT", "enumValues": null,
+                  "fields": null, "inputFields": parts },
+            ]
+        }});
+        Schema::from_introspection(&data).unwrap()
+    }
+
+    #[test]
+    fn the_entry_edit_check_catches_drift() {
+        assert_eq!(entry_edit_drift(&editing_schema("")), Vec::<String>::new());
+        for (drop, says) in [
+            ("POINT_3", "ScoreFormat is now"),
+            ("scoreFormat", "MediaListOptions.scoreFormat is now None"),
+            ("notes", "SaveMediaListEntry has no argument notes"),
+            ("scoreRaw", "SaveMediaListEntry has no argument scoreRaw"),
+            (
+                "completedAt",
+                "SaveMediaListEntry has no argument completedAt",
+            ),
+            ("day", "FuzzyDateInput has no day"),
+            ("score", "MediaList.score is now None"),
+            ("isFavourite", "Media.isFavourite is now None"),
+            ("mangaId", "ToggleFavourite has no argument mangaId"),
+        ] {
+            let drift = entry_edit_drift(&editing_schema(drop));
+            assert!(
+                drift.iter().any(|d| d.starts_with(says)),
+                "{drop}: {drift:?}"
+            );
+        }
     }
 
     #[test]
     fn our_operations_parse() {
-        for (name, src) in super::super::queries::ALL {
+        let ours = super::super::queries::ALL
+            .iter()
+            .chain(super::super::details::QUERIES.iter());
+        for (name, src) in ours {
             parse(src).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
@@ -966,7 +1372,9 @@ mod live {
     use super::*;
     use crate::{
         AccessToken, Error, MediaKind, Tracker,
-        anilist::{Client, ClientIds, GRAPHQL_URL, INITIAL_LIMIT_PER_MIN, STATUS_NAMES, queries},
+        anilist::{
+            Client, ClientIds, GRAPHQL_URL, INITIAL_LIMIT_PER_MIN, STATUS_NAMES, details, queries,
+        },
         http::{Http, Settings},
     };
 
@@ -993,7 +1401,9 @@ mod live {
         let schema = Schema::from_introspection(&body["data"]).expect("introspection result");
 
         let mut failures = Vec::new();
-        for (name, src) in queries::ALL {
+        // The work page's reads live in their own file, checked the same.
+        let ours = queries::ALL.iter().chain(details::QUERIES.iter());
+        for (name, src) in ours {
             for e in validate(&schema, src) {
                 failures.push(format!("{name}: {e}"));
             }
@@ -1007,6 +1417,9 @@ mod live {
         // the operation check cannot see.
         failures.extend(round_trip_drift(&schema));
         failures.extend(catalogue_enum_drift(&schema));
+        failures.extend(discover_argument_drift(&schema));
+        failures.extend(details::enum_drift(&schema));
+        failures.extend(entry_edit_drift(&schema));
         let kinds = schema.enum_values("MediaType");
         if !(kinds.contains("ANIME") && kinds.contains("MANGA")) {
             failures.push(format!("MediaType is now {kinds:?}"));
@@ -1033,7 +1446,7 @@ mod live {
         assert!(!genres.is_empty(), "no genres");
 
         let mut q = BrowseQuery {
-            kind: MediaKind::Anime,
+            kind: Some(MediaKind::Anime),
             list: DiscoverList::Trending,
             filters: DiscoverFilters::default(),
             adult: AdultContent::Exclude,
@@ -1057,7 +1470,7 @@ mod live {
 
         // The year filter's bounds keep exactly that year.
         q.list = DiscoverList::AllTimeTop;
-        q.kind = MediaKind::Manga;
+        q.kind = Some(MediaKind::Manga);
         q.filters.year = Some(2020);
         let top = client.browse(None, &q).expect("top of a year");
         assert_ne!(top.items.len(), 0, "no works of 2020");
@@ -1127,6 +1540,107 @@ mod live {
             assert!(e.airing_at >= last, "not in time order");
             last = e.airing_at;
         }
+    }
+
+    #[test]
+    #[ignore = "live API; set TRACKER_LIVE_TESTS=1"]
+    fn live_discover_filters_decode() {
+        use crate::{AdultContent, BrowseQuery, DiscoverFilters, DiscoverList, PageRequest};
+        if !enabled() {
+            return;
+        }
+        let client = Client::new(ClientIds::default());
+        let genres = client.genres().expect("genres");
+        let tags = client.tags().expect("tags");
+        assert!(tags.iter().any(|t| !t.adult), "no tag allowed to everyone");
+        // Several genres, a tag, a status, a search and a sort of its own.
+        let tag = tags.iter().find(|t| !t.adult).map(|t| t.name.clone());
+        let narrowed = BrowseQuery {
+            kind: Some(MediaKind::Anime),
+            list: DiscoverList::Browse,
+            filters: DiscoverFilters {
+                sort: Some(crate::DiscoverSort::Newest),
+                status: Some(crate::ReleaseStatus::Finished),
+                genres: genres
+                    .iter()
+                    .filter(|g| !g.adult_only)
+                    .take(1)
+                    .map(|g| g.name.clone())
+                    .collect(),
+                tags: tag.into_iter().collect(),
+                ..DiscoverFilters::default()
+            },
+            adult: AdultContent::Exclude,
+            page: PageRequest::first(5),
+        };
+        client.browse(None, &narrowed).expect("a narrowed list");
+        let mut searched = narrowed.clone();
+        searched.filters = DiscoverFilters {
+            sort: Some(crate::DiscoverSort::Relevance),
+            search: Some("a".into()),
+            ..DiscoverFilters::default()
+        };
+        client.browse(None, &searched).expect("a searched list");
+        // The newest works with no status asked (announced ones left out),
+        // by an English title order, and both kinds in one list.
+        let mut newest = narrowed.clone();
+        newest.filters = DiscoverFilters {
+            sort: Some(crate::DiscoverSort::Newest),
+            ..DiscoverFilters::default()
+        };
+        let page = client.browse(None, &newest).expect("the newest list");
+        assert!(
+            page.items
+                .iter()
+                .all(|c| c.status != Some(crate::ReleaseStatus::NotYetReleased)),
+            "an announced work in the newest list"
+        );
+        let mut titled = newest.clone();
+        titled.filters.sort = Some(crate::DiscoverSort::Title(crate::TitleOrder::English));
+        client
+            .browse(None, &titled)
+            .expect("an English title order");
+        let mixed = BrowseQuery {
+            kind: None,
+            list: DiscoverList::Trending,
+            filters: DiscoverFilters::default(),
+            ..narrowed
+        };
+        client.browse(None, &mixed).expect("a mixed list");
+        // Every advanced filter at once, narrowed to one studio's works.
+        let ids = client
+            .studio_media(None, crate::StudioId(4), PageRequest::first(25))
+            .expect("a studio's works");
+        assert!(!ids.items.is_empty(), "a studio without works");
+        let range = |min, max| crate::CountRange {
+            min: Some(min),
+            max: Some(max),
+        };
+        let advanced = BrowseQuery {
+            kind: Some(MediaKind::Anime),
+            list: DiscoverList::Browse,
+            filters: DiscoverFilters {
+                formats: vec![crate::MediaFormat::Tv, crate::MediaFormat::Movie],
+                statuses: vec![crate::ReleaseStatus::Finished],
+                genres_excluded: vec!["Comedy".into()],
+                country: Some(crate::Country::Japan),
+                sources: vec![
+                    crate::SourceMaterial::Original,
+                    crate::SourceMaterial::Manga,
+                ],
+                years: range(1990, 2030),
+                episodes: range(1, 200),
+                duration: range(1, 200),
+                min_tag_rank: Some(50),
+                ids: Some(ids.items),
+                ..DiscoverFilters::default()
+            },
+            adult: AdultContent::Exclude,
+            page: PageRequest::first(5),
+        };
+        client
+            .browse(None, &advanced)
+            .expect("every advanced filter");
     }
 
     #[test]

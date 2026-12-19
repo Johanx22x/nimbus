@@ -11,17 +11,24 @@ use std::{collections::HashMap, rc::Rc};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle,
-    Window, div, prelude::FluentBuilder as _, px, rgb, uniform_list,
+    AnyElement, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, rgb, uniform_list,
 };
 use tracker::ListStatus;
 
-use super::{Navigate, chip, cover, headline, lists::OpenListDialog, media_switch, muted};
+use super::{
+    Navigate, chip,
+    cover::{self, CoverCard},
+    headline,
+    layout::{self, ContentBox, Grid},
+    lists::OpenListDialog,
+    media_switch, muted,
+};
 use crate::{
     i18n::Translate,
-    images::ImageCache,
-    nav::{MediaKind, Route},
+    images::{ImageCache, art::Kind},
+    nav::{MediaKind, Route, WorkKey},
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Changed, Services, convert,
@@ -91,6 +98,51 @@ pub fn progress_line(item: &Item, cx: &gpui::App) -> SharedString {
     }
 }
 
+/// Whether a card shows how far along `item` is: only once something
+/// was watched or read, and not for a planned work.
+#[must_use]
+pub fn started(item: &Item) -> bool {
+    item.progress > 0 && item.status != ListStatus::Planning
+}
+
+/// The line under a card's title: how far along a started work is ("Ep.
+/// 3 of 12"), else what the work holds ("12 episodes"), so an unstarted
+/// work does not read "Ep. 0".
+pub fn card_meta(item: &Item, cx: &gpui::App) -> SharedString {
+    if started(item) {
+        return progress_line(item, cx);
+    }
+    let anime = item.tab == MediaKind::Anime;
+    match item.total.filter(|t| *t > 0) {
+        Some(total) => {
+            let mut args = FluentArgs::new();
+            args.set("count", total);
+            cx.t_args(
+                if anime {
+                    "card-episodes"
+                } else {
+                    "card-chapters"
+                },
+                &args,
+            )
+        }
+        None => cx.t("card-not-started"),
+    }
+}
+
+/// How far along `item` is, 0 to 1, for a card's bar: `None` when the
+/// card shows no bar ([`started`]) or the total is not known.
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // Episode and chapter counts.
+pub fn card_progress(item: &Item) -> Option<f32> {
+    if !started(item) {
+        return None;
+    }
+    item.total
+        .filter(|t| *t > 0)
+        .map(|t| (item.progress as f32 / t as f32).clamp(0.0, 1.0))
+}
+
 /// The library screen.
 pub struct LibraryView {
     services: Entity<Services>,
@@ -103,7 +155,20 @@ pub struct LibraryView {
     /// items, the list or the filter change, not on every frame.
     shown: Rc<[usize]>,
     grid: UniformListScrollHandle,
+    /// The cards' focus, for the arrow keys.
+    focus: layout::CardFocus,
     smooth: SmoothScrollHandle,
+    /// The list column's scroll.
+    lists_scroll: SmoothScrollHandle,
+    /// What the covers were last prefetched for: a hash of the covers the
+    /// cards show, in order, the cache's prefetch epoch after asking and
+    /// its display scale. Asked again when any of them changes, so after
+    /// leaving the screen too, but not for a list sent again unchanged.
+    prefetched: Option<(u64, u64, f32)>,
+    /// How many times the screen was drawn, so tests can tell a cached
+    /// frame from a fresh one.
+    #[cfg(test)]
+    pub(crate) renders: usize,
 }
 
 impl EventEmitter<Navigate> for LibraryView {}
@@ -135,20 +200,38 @@ impl LibraryView {
             items: Vec::new(),
             shown: Rc::from([]),
             grid,
+            focus: layout::CardFocus::default(),
             smooth,
+            lists_scroll: SmoothScrollHandle::new(),
+            prefetched: None,
+            #[cfg(test)]
+            renders: 0,
         };
         this.rebuild(cx);
         this
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let before = self.shown_keys();
         let s = self.services.read(cx);
         self.items = library::items(s.local(), s.remote(), self.tab);
-        self.reselect();
+        self.reselect_from(&before);
     }
 
     fn reselect(&mut self) {
+        self.reselect_from(&[]);
+    }
+
+    /// Selects again; `before` names the cards as they were shown, so
+    /// focus follows its work to the new place.
+    fn reselect_from(&mut self, before: &[WorkKey]) {
         self.shown = library::select_indices(&self.items, &self.list(), self.filter).into();
+        let after = self.shown_keys();
+        self.focus.remap(before, &after);
+    }
+
+    fn shown_keys(&self) -> Vec<WorkKey> {
+        self.shown.iter().map(|ix| self.items[*ix].key).collect()
     }
 
     /// The media tab shown.
@@ -189,9 +272,48 @@ impl LibraryView {
 
     /// Turns on a filter chip.
     pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        let before = self.shown_keys();
         self.filter = filter;
-        self.reselect();
+        self.reselect_from(&before);
         cx.notify();
+    }
+
+    /// Asks the image cache to load the covers of every card ahead, top
+    /// first, so the grid scrolls onto covers already held. The cache does
+    /// it when it has nothing else to do, within a share of its budget,
+    /// and never downloads for it. Once per list shown.
+    fn prefetch_covers(&mut self, cx: &mut Context<Self>) {
+        let cache = self.images.read(cx);
+        let (epoch, scale) = (cache.prefetch_epoch(), cache.scale());
+        let covers = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::hash::DefaultHasher::new();
+            for ix in self.shown.iter() {
+                cover::cover_sources(&self.items[*ix])
+                    .first()
+                    .hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        if let Some((was_covers, at, was)) = &self.prefetched
+            && *was_covers == covers
+            && *at == epoch
+            && was.to_bits() == scale.to_bits()
+        {
+            return;
+        }
+        let items: Vec<_> = self
+            .shown
+            .iter()
+            .filter_map(|ix| {
+                let source = *cover::cover_sources(&self.items[*ix]).first()?;
+                cover::request_for(source, Kind::Cover, cache, cx)
+            })
+            .collect();
+        self.images
+            .update(cx, |cache, cx| cache.prefetch(items, cx));
+        let epoch = self.images.read(cx).prefetch_epoch();
+        self.prefetched = Some((covers, epoch, scale));
     }
 
     /// The works the grid shows, in order.
@@ -224,6 +346,7 @@ impl LibraryView {
         super::lists::list_label_in(names, name, cx)
     }
 
+    #[allow(clippy::too_many_arguments)] // One per part of the row.
     fn list_row(
         &self,
         id: SharedString,
@@ -231,6 +354,7 @@ impl LibraryView {
         count: usize,
         sel: ListSel,
         swatch: Option<gpui::Rgba>,
+        stacked: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -261,7 +385,10 @@ impl LibraryView {
             .when_some(swatch, |d, color| {
                 d.child(div().size(px(9.0)).rounded(px(3.0)).flex_none().bg(color))
             })
-            .child(div().flex_1().truncate().child(label))
+            .when(stacked, |d| d.flex_none().child(label.clone()))
+            .when(!stacked, |d| {
+                d.child(div().flex_1().truncate().child(label))
+            })
             .when(count > 0, |d| {
                 d.child(
                     div()
@@ -272,12 +399,14 @@ impl LibraryView {
             })
     }
 
-    fn lists_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    #[allow(clippy::too_many_lines)] // The column's layout tree, top to bottom.
+    fn lists_panel(&self, stacked: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         let kind = convert::tab_kind(self.tab);
         let heading = |text: SharedString, first: bool| {
             div()
+                .when(stacked, gpui::Styled::hidden)
                 .px(theme.spacing.md)
                 .pt(if first { px(0.0) } else { theme.spacing.lg })
                 .pb(theme.spacing.sm)
@@ -296,7 +425,8 @@ impl LibraryView {
                     status_label(s, self.tab, cx),
                     n,
                     sel,
-                    None,
+                    Some(theme.colors.status.of(s)),
+                    stacked,
                     cx,
                 )
                 .into_any_element()
@@ -324,6 +454,7 @@ impl LibraryView {
                     n,
                     sel,
                     Some(swatch(i)),
+                    stacked,
                     cx,
                 )
                 .into_any_element()
@@ -334,11 +465,31 @@ impl LibraryView {
             SessionState::SignedIn { .. }
         );
         div()
-            .w(theme.layout.lists)
+            .id("library-lists")
+            .debug_selector(|| "library-lists".into())
             .flex_none()
+            .pr(super::scrollbar::LANE)
             .flex()
-            .flex_col()
             .gap(px(2.0))
+            // Many lists in a short window: the column scrolls on its
+            // own, and the wrapped rows above the grid stop at three
+            // lines and scroll, so the grid keeps its room.
+            .when(stacked, |d| {
+                d.w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .max_h(px(40.0 * 3.0 + 2.0 * 2.0))
+                    .overflow_y_scroll()
+                    .track_scroll(self.lists_scroll.handle())
+            })
+            .when(!stacked, |d| {
+                d.w(theme.layout.lists)
+                    .h_full()
+                    .min_h_0()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(self.lists_scroll.handle())
+            })
             .child(heading(cx.t("lists-status"), true))
             .children(status_rows)
             .when(signed_in || !names.is_empty(), |d| {
@@ -361,7 +512,7 @@ impl LibraryView {
                         .border_color(c.border_strong)
                         .text_color(c.accent)
                         .text_size(theme.text.body)
-                        .hover(move |s| s.bg(c.surface))
+                        .hover(move |s| s.bg(c.surface).border_color(c.accent))
                         .cursor_pointer()
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(OpenListDialog::Create(kind));
@@ -370,34 +521,52 @@ impl LibraryView {
                 )
             })
     }
-
-    /// Grid geometry for a window this wide: columns and card width.
-    fn grid_geometry(window: &Window, theme: &Theme) -> (usize, Pixels) {
-        let l = theme.layout;
-        let side = theme.spacing.xl * 2.0 + px(16.0) * 2.0;
-        let avail =
-            (window.viewport_size().width - l.sidebar - l.lists - side - px(24.0)).max(l.card_min);
-        let cols = ((avail + l.grid_gap_x) / (l.card_min + l.grid_gap_x))
-            .floor()
-            .max(1.0);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let n = cols as usize;
-        let card = (avail - l.grid_gap_x * (cols - 1.0)) / cols;
-        (n, card)
-    }
 }
 
 impl Render for LibraryView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        // Laid out in the width the screen really has: the window less the
+        // sidebar and any docked reader.
+        let view = cx.entity();
+        layout::measured(move |size, window, cx| {
+            view.update(cx, |this, cx| this.page(size.width, window, cx))
+        })
+    }
+}
+
+impl LibraryView {
     #[allow(clippy::too_many_lines)] // The screen's layout tree, top to bottom.
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn page(&mut self, area: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let (cols, card) = Self::grid_geometry(window, &theme);
-        let cover_h = card * 1.5;
-        let row_h = cover_h + px(92.0);
+        let cb = ContentBox::in_window(area, window, &theme);
+        // Too narrow for the list column beside a card (a docked reader,
+        // a small window): the lists wrap in a row above the grid.
+        let stacked = stacks(cb.width, &theme);
+        // Less the bar's lane: the last column stays clear of it.
+        let grid_w = if stacked {
+            cb.width
+        } else {
+            cb.width - theme.layout.lists - theme.spacing.xl
+        } - super::scrollbar::LANE;
+        let grid = Grid::covers(grid_w, theme.layout.card_min, &theme);
+        let (cols, card) = (grid.cols, grid.card);
+        // Each row keeps the gap above its cards, so a card lifted under
+        // the pointer has room and the first row is not cut.
+        let row_h = CoverCard::height(card, true, &theme) + theme.layout.grid_gap_y;
         let shown = Rc::clone(&self.shown);
         let count = shown.len();
-        let rows = count.div_ceil(cols);
+        let rows = grid.rows(count);
+        self.focus.follow(cols, &self.grid, window);
+        // After this frame, so the cards on screen ask first.
+        let view = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, LibraryView::prefetch_covers);
+        });
 
         let list_name = match self.list() {
             ListSel::Status(s) => status_label(s, self.tab, cx),
@@ -438,10 +607,14 @@ impl Render for LibraryView {
                             .enumerate()
                             .skip(row * cols)
                             .take(cols)
-                            .map(|(ix, at)| this.card(ix, &this.items[*at], card, cover_h, cx))
+                            .map(|(ix, at)| {
+                                let focus = this.focus.handle(ix, cx);
+                                this.card(ix, &this.items[*at], card, focus, cx)
+                            })
                             .collect();
                         div()
                             .h(row_h)
+                            .pt(LIFT_ROOM)
                             .flex()
                             .gap(theme.layout.grid_gap_x)
                             .children(cards)
@@ -453,12 +626,12 @@ impl Render for LibraryView {
         .size_full();
 
         let tab_pick = cx.entity().downgrade();
-        div()
-            .size_full()
+        let page = div()
+            .w(cb.width)
+            .h_full()
             .flex()
             .flex_col()
-            .px(theme.spacing.xl + px(16.0))
-            .pt(px(26.0))
+            .pt(theme.layout.page_top)
             .child(
                 div()
                     .flex()
@@ -479,8 +652,17 @@ impl Render for LibraryView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .gap(theme.spacing.xl)
-                    .child(self.lists_panel(cx))
+                    .when(stacked, gpui::Styled::flex_col)
+                    .gap(if stacked {
+                        theme.spacing.md
+                    } else {
+                        theme.spacing.xl
+                    })
+                    .child(super::scrollbar::scrollbar(
+                        "library-lists",
+                        self.lists_scroll.handle(),
+                        smooth_scroll(&self.lists_scroll, self.lists_panel(stacked, cx)),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -489,114 +671,152 @@ impl Render for LibraryView {
                             .flex_col()
                             .gap(theme.spacing.lg)
                             .child(
+                                // Wraps: in a narrow grid the chips go
+                                // under the list's name.
                                 div()
+                                    .debug_selector(|| "library-list-header".into())
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(theme.spacing.sm)
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w(px(160.0))
                                             .flex()
                                             .items_baseline()
                                             .gap(theme.spacing.sm)
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(px(21.0))
                                                     .font_weight(FontWeight::EXTRA_BOLD)
                                                     .child(list_name),
                                             )
                                             .child(
                                                 div()
+                                                    .flex_none()
                                                     .text_size(px(15.0))
                                                     .text_color(c.text_muted)
                                                     .child(works),
                                             ),
                                     )
-                                    .children(chips),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(theme.spacing.sm)
+                                            .children(chips),
+                                    ),
                             )
                             .child(if count == 0 {
-                                div()
-                                    .pt(theme.spacing.lg)
-                                    .child(muted(cx.t("library-empty"), cx))
-                                    .into_any_element()
+                                self.empty_state(cx)
                             } else {
                                 div()
                                     .flex_1()
                                     .min_h_0()
-                                    .child(smooth_scroll(&self.smooth, grid))
+                                    .on_key_down(cx.listener(
+                                        move |this, e: &gpui::KeyDownEvent, window, cx| {
+                                            if this
+                                                .focus
+                                                .key_down(e, cols, count, &this.grid, window, cx)
+                                            {
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .child(super::scrollbar::scrollbar(
+                                        "library-grid",
+                                        self.smooth.handle(),
+                                        smooth_scroll(&self.smooth, grid),
+                                    ))
                                     .into_any_element()
                             }),
                     ),
-            )
+            );
+        div()
+            .size_full()
+            .px(cb.pad)
+            .flex()
+            .justify_center()
+            .child(page)
+            .into_any_element()
     }
-}
 
-impl LibraryView {
+    /// What the grid says when the list is empty: centred in the grid's
+    /// room, with why it may be empty when that is known.
+    fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let s = self.services.read(cx);
+        let signed_in = matches!(s.status().session, SessionState::SignedIn { .. });
+        let hint = if s.scanning() {
+            Some("library-empty-scanning")
+        } else if self.filter == Filter::OnDisk {
+            Some("library-empty-on-disk")
+        } else if !signed_in {
+            Some("library-empty-signed-out")
+        } else {
+            None
+        };
+        div()
+            .debug_selector(|| "library-empty".into())
+            .flex_1()
+            .min_h(px(160.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(theme.spacing.xs)
+            .child(
+                div()
+                    .text_size(theme.text.title)
+                    .font_weight(theme.weights.strong)
+                    .child(cx.t("library-empty")),
+            )
+            .when_some(hint, |d, hint| d.child(muted(cx.t(hint), cx)))
+            .into_any_element()
+    }
+
     fn card(
         &self,
         ix: usize,
         item: &Item,
         width: Pixels,
-        cover_h: Pixels,
+        focus: gpui::FocusHandle,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
+    ) -> AnyElement {
+        let radius = Theme::get(cx).radii.md;
         let route = Route::Work(item.key);
-        let art = cover::item_cover(item, &self.images, true, cx);
-        #[allow(clippy::cast_precision_loss)]
-        let fraction = item
-            .total
-            .filter(|t| *t > 0)
-            .map(|t| (item.progress as f32 / t as f32).clamp(0.0, 1.0));
-        let meta = progress_line(item, cx);
-        div()
-            .id(("card", ix))
-            .debug_selector(|| format!("card-{ix}"))
-            .w(width)
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.sm)
-            .cursor_pointer()
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
-            .child(
-                div()
-                    .relative()
-                    .w(width)
-                    .h(cover_h)
-                    .rounded(theme.radii.md)
-                    .overflow_hidden()
-                    .bg(c.placeholder)
-                    .child(art)
-                    .when_some(fraction, |d, f| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(4.0))
-                                .bg(gpui::rgba(0x0000_0073))
-                                .child(div().h_full().w(gpui::relative(f)).bg(c.accent)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(theme.text.body)
-                    .font_weight(FontWeight::MEDIUM)
-                    .line_clamp(2)
-                    .child(item.title.clone()),
-            )
-            .child(
-                div()
-                    .text_size(theme.text.small)
-                    .text_color(c.text_muted)
-                    .child(meta),
-            )
-            .into_any_element()
+        let art = cover::item_cover(item, &self.images, true, radius, cx);
+        // A custom list mixes statuses: each card says its own.
+        let status = matches!(self.list(), ListSel::Custom(_)).then_some(item.status);
+        CoverCard::new(
+            ("card", ix),
+            format!("card-{ix}"),
+            width,
+            art,
+            item.title.clone().into(),
+        )
+        .meta(card_meta(item, cx))
+        .progress(card_progress(item))
+        .status(status, item.tab)
+        .focus(focus)
+        .render(cx)
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Navigate(route))))
+        .into_any_element()
     }
 }
+
+/// Whether a library `width` wide stacks its list column above the grid:
+/// it does when the column, the gap and one card do not fit side by side.
+fn stacks(width: Pixels, theme: &Theme) -> bool {
+    width < theme.layout.lists + theme.spacing.xl + theme.layout.card_min
+}
+
+/// Room above a row of cards for a card lifted under the pointer.
+const LIFT_ROOM: Pixels = px(6.0);
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -633,6 +853,7 @@ pub(crate) mod tests {
             ],
             custom_lists: [(RKind::Manga, vec!["Weekend reads".into()])].into(),
             owner: None,
+            title_language: None,
         }
     }
 
@@ -676,6 +897,98 @@ pub(crate) mod tests {
             assert_eq!(titles(v), ["Glass Orchard"]);
             assert_eq!(v.back_label(cx), "Library · Weekend reads");
         });
+    }
+
+    #[gpui::test]
+    fn the_arrows_reach_cards_not_drawn_yet(cx: &mut TestAppContext) {
+        init(cx);
+        let snap = RemoteSnapshot {
+            entries: (1..=60)
+                .map(|n| {
+                    fake::entry(
+                        RKind::Anime,
+                        n,
+                        &format!("Work {n}"),
+                        ListStatus::Current,
+                        1,
+                    )
+                })
+                .collect(),
+            custom_lists: std::collections::BTreeMap::default(),
+            owner: None,
+            title_language: None,
+        };
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        cx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("card-59").is_none(),
+            "the last card starts out of view"
+        );
+        let first = cx.debug_bounds("card-0").expect("the first card is drawn");
+        cx.simulate_click(first.center(), gpui::Modifiers::none());
+        let focused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| view.read(cx).focus.focused(window))
+        };
+        assert_eq!(focused(cx), Some(0));
+        cx.simulate_keystrokes("end");
+        assert_eq!(focused(cx), Some(59));
+        assert!(
+            cx.debug_bounds("card-59").is_some(),
+            "the list scrolled to it"
+        );
+        cx.simulate_keystrokes("home right down");
+        let at = focused(cx).expect("a card has focus");
+        assert!(at > 1, "down moved a row: {at}");
+        let selector: &'static str = format!("card-{at}").leak();
+        assert!(cx.debug_bounds(selector).is_some());
+        // Focus that comes another way, as by Tab or a click on a card cut
+        // by the edge of the list, brings the card into view as well.
+        assert!(cx.debug_bounds("card-40").is_none());
+        cx.update(|window, cx| {
+            let h = view.update(cx, |v, cx| v.focus.handle(40, cx));
+            window.focus(&h, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("card-40").is_some(),
+            "the focused card scrolled in"
+        );
+    }
+
+    #[gpui::test]
+    fn beside_the_dock_at_the_minimum_window_the_lists_stack(cx: &mut TestAppContext) {
+        use crate::ui::layout::testing::{Beside, docked};
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (left, right) = docked(880.0);
+        let (_, cx) = cx.add_window_view(|_, cx| Beside {
+            left,
+            right,
+            screen: cx
+                .new(|cx| LibraryView::new(services.clone(), images.clone(), cx))
+                .into(),
+        });
+        cx.simulate_resize(gpui::size(px(880.0), px(700.0)));
+        cx.run_until_parked();
+        let area = (left, px(880.0) - right);
+        let card = cx.debug_bounds("card-0").expect("a card is drawn");
+        let list = cx
+            .debug_bounds("list-current")
+            .expect("the lists are drawn");
+        assert!(
+            card.left() >= area.0 && card.right() <= area.1,
+            "{card:?} {area:?}"
+        );
+        assert!(card.size.width >= px(150.0), "{card:?}");
+        assert!(list.bottom() <= card.top(), "the lists sit above the grid");
+        assert!(list.right() <= area.1, "{list:?}");
     }
 
     #[gpui::test]
@@ -791,5 +1104,348 @@ pub(crate) mod tests {
             cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
         cx.run_until_parked();
         assert!(recorder.asked(&url("list-cover/1.png")));
+    }
+
+    /// Every cover's resized copy is on disk and current; nothing is
+    /// ever downloaded.
+    struct Shelf {
+        thumbs: crate::images::thumbs::ThumbStore,
+        downloads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::services::covers::CoverFetch for Shelf {
+        fn fetch(&self, _: &tracker::ImageUrl) -> Result<Vec<u8>, String> {
+            self.downloads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("offline".into())
+        }
+
+        fn version(
+            &self,
+            _: &tracker::ImageUrl,
+            _: u64,
+        ) -> Option<crate::services::covers::Version> {
+            Some(crate::services::covers::Version {
+                version: "v1".into(),
+                stale: false,
+            })
+        }
+
+        fn thumbs(&self) -> Option<&crate::images::thumbs::ThumbStore> {
+            Some(&self.thumbs)
+        }
+    }
+
+    #[gpui::test]
+    fn the_library_loads_the_covers_below_the_fold_ahead(cx: &mut TestAppContext) {
+        use crate::ui::cover::testing::{url, with_art};
+        init(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = Arc::new(Shelf {
+            thumbs: crate::images::thumbs::ThumbStore::open(dir.path(), u64::MAX).unwrap(),
+            downloads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let fetch: Arc<dyn crate::services::covers::CoverFetch> = shelf.clone();
+        cx.update(|cx| cx.set_global(crate::services::covers::Covers::with(fetch)));
+        let mut snap = many(60);
+        snap.entries = snap.entries.into_iter().map(with_art).collect();
+        let images = cx.new(|_| ImageCache::new(64 * 1024 * 1024));
+        let key = |id: u64, cx: &mut TestAppContext| {
+            images.read_with(cx, |images, _| {
+                cover::remote_key(&url(&format!("list-cover/{id}.png")), Kind::Cover, images)
+            })
+        };
+        let picture = image::RgbaImage::from_pixel(4, 6, image::Rgba([200, 40, 40, 255]));
+        for id in 1..=60 {
+            shelf.thumbs.put(&key(id, cx), "v1", &picture).unwrap();
+        }
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let (view, cx) =
+            cx.add_window_view(|_, cx| LibraryView::new(services.clone(), images.clone(), cx));
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        cx.run_until_parked();
+
+        // The window shows a few rows; every cover is held all the same,
+        // under the key the cards ask with, and none was downloaded.
+        let last = cx
+            .debug_bounds("card-59")
+            .is_none_or(|b| b.top() > px(800.0));
+        assert!(last, "the last card is below the fold");
+        for id in 1..=60 {
+            let key = key(id, cx);
+            images.update(cx, |images, cx| {
+                assert!(
+                    matches!(
+                        images.request(key, || unreachable!("held"), cx),
+                        crate::images::ImageState::Ready(_)
+                    ),
+                    "cover {id}"
+                );
+            });
+        }
+        assert_eq!(shelf.downloads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Its placeholder has its colour, as the app sets it up.
+        let tones = Arc::clone(&shelf);
+        let first = key(1, cx);
+        images.update(cx, |images, _| {
+            images.set_tones(Arc::new(move |key| tones.thumbs.tone(key)));
+            let tone = images.placeholder_color(&first).expect("a colour");
+            let rgba = tone.to_rgb();
+            assert!(rgba.r > 0.7 && rgba.g < 0.3, "{rgba:?}");
+        });
+
+        // Drawing again, or the same list sent again, asks for nothing
+        // more.
+        let epoch = images.read_with(cx, |images, _| images.prefetch_epoch());
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            images.read_with(cx, |images, _| images.prefetch_epoch()),
+            epoch
+        );
+        let again = services.read_with(cx, |s, _| s.remote().clone());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(again)), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            images.read_with(cx, |images, _| images.prefetch_epoch()),
+            epoch
+        );
+    }
+
+    fn sel(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    /// The library beside the sidebar of a window `w` x `h`, drawn.
+    fn beside_sidebar(
+        snap: RemoteSnapshot,
+        w: f32,
+        h: f32,
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui::Pixels,
+        Entity<LibraryView>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use crate::ui::layout::testing::Beside;
+        init(cx);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let theme = Theme::shelf_dark("sans-serif".into());
+        let left = crate::ui::sidebar::width_at(px(w), &theme);
+        let view = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
+        let screen = view.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Beside {
+            left,
+            right: px(0.0),
+            screen: screen.into(),
+        });
+        cx.simulate_resize(gpui::size(px(w), px(h)));
+        cx.run_until_parked();
+        (left, view, cx)
+    }
+
+    fn many(n: u64) -> RemoteSnapshot {
+        RemoteSnapshot {
+            entries: (1..=n)
+                .map(|id| {
+                    fake::entry(
+                        RKind::Anime,
+                        id,
+                        &format!("Work {id}"),
+                        ListStatus::Current,
+                        1,
+                    )
+                })
+                .collect(),
+            ..RemoteSnapshot::default()
+        }
+    }
+
+    #[gpui::test]
+    fn on_a_wide_window_the_library_sits_in_the_centred_box(cx: &mut TestAppContext) {
+        let (left, _view, cx) = beside_sidebar(many(30), 2560.0, 1440.0, cx);
+        let lists = cx.debug_bounds("library-lists").unwrap();
+        let header = cx.debug_bounds("library-list-header").unwrap();
+        let area = (left, px(2560.0));
+        let content_l = lists.left();
+        let content_r = header.right();
+        assert!(
+            (content_r - content_l - px(1500.0)).abs() < px(0.5),
+            "{lists:?} {header:?}"
+        );
+        let (l, r) = (content_l - area.0, area.1 - content_r);
+        assert!((l - r).abs() <= px(1.0), "symmetric margins: {l:?} {r:?}");
+        // The grid stays inside the box too.
+        for ix in 0..8 {
+            if let Some(card) = cx.debug_bounds(sel(format!("card-{ix}"))) {
+                assert!(card.right() <= content_r + px(0.5), "{card:?}");
+            }
+        }
+    }
+
+    /// The rightmost card of the grid's first row, at a window `w` × `h`
+    /// with a bar, opens from a press on its very right edge: it stays
+    /// clear of the bar's strip.
+    fn last_column_opens_at_its_edge(w: f32, h: f32, cx: &mut TestAppContext) {
+        let (_, view, cx) = beside_sidebar(many(60), w, h, cx);
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&opened);
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, _: &Navigate, _| count.set(count.get() + 1))
+                .detach();
+        });
+        let track = cx
+            .debug_bounds("library-grid-scrollbar")
+            .expect("the grid has a bar");
+        let last = (0..12)
+            .filter_map(|ix| cx.debug_bounds(sel(format!("card-{ix}"))))
+            .max_by(|a, b| a.right().partial_cmp(&b.right()).unwrap())
+            .expect("cards");
+        let strip = track.center().x - px(crate::ui::scrollbar::HIT_W / 2.0);
+        assert!(
+            last.right() <= strip,
+            "{last:?} clear of the strip at {strip:?}"
+        );
+        // Its cover's top, in view: the card runs below the window.
+        let edge = gpui::point(last.right() - px(1.0), last.top() + px(40.0));
+        cx.simulate_click(edge, gpui::Modifiers::none());
+        assert_eq!(opened.get(), 1, "the card opened");
+    }
+
+    #[gpui::test]
+    fn the_last_column_opens_at_its_edge_at_1000_by_700(cx: &mut TestAppContext) {
+        last_column_opens_at_its_edge(1000.0, 700.0, cx);
+    }
+
+    #[gpui::test]
+    fn the_last_column_opens_at_its_edge_at_the_minimum_window(cx: &mut TestAppContext) {
+        last_column_opens_at_its_edge(880.0, 600.0, cx);
+    }
+
+    #[gpui::test]
+    fn at_the_minimum_window_nothing_overflows(cx: &mut TestAppContext) {
+        let mut snap = many(12);
+        let names: Vec<String> = (1..=20).map(|n| format!("List number {n}")).collect();
+        snap.custom_lists = [(RKind::Anime, names)].into();
+        let (_, view, cx) = beside_sidebar(snap, 880.0, 600.0, cx);
+        for part in [
+            "library-lists",
+            "library-list-header",
+            "chip-tracker-only",
+            "card-0",
+        ] {
+            let b = cx
+                .debug_bounds(part)
+                .unwrap_or_else(|| panic!("{part} is drawn"));
+            assert!(b.right() <= px(880.0), "{part}: {b:?}");
+        }
+        // Twenty lists do not fit 600 px: the column scrolls instead of
+        // running off the bottom.
+        let lists = cx.debug_bounds("library-lists").unwrap();
+        assert!(lists.bottom() <= px(600.0), "{lists:?}");
+        let max = view.read_with(cx, |v, _| v.lists_scroll.handle().max_offset().y);
+        assert!(max > px(0.0), "the column scrolls");
+    }
+
+    fn progress_snapshot() -> RemoteSnapshot {
+        let mut planned = fake::entry(RKind::Anime, 1, "Planned", ListStatus::Planning, 0);
+        planned.media.episodes = Some(1);
+        let mut zero = fake::entry(RKind::Anime, 2, "Not yet", ListStatus::Current, 0);
+        zero.media.episodes = Some(13);
+        let mut going = fake::entry(RKind::Anime, 3, "Going", ListStatus::Current, 8);
+        going.media.episodes = Some(26);
+        RemoteSnapshot {
+            entries: vec![planned, zero, going],
+            ..RemoteSnapshot::default()
+        }
+    }
+
+    #[gpui::test]
+    fn only_started_works_show_a_progress_bar(cx: &mut TestAppContext) {
+        let (_, view, cx) = beside_sidebar(progress_snapshot(), 1600.0, 900.0, cx);
+        let at = |title: &str, view: &Entity<LibraryView>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |v, _| {
+                v.visible().iter().position(|i| i.title == title).unwrap()
+            })
+        };
+        let zero = at("Not yet", &view, cx);
+        let going = at("Going", &view, cx);
+        assert!(cx.debug_bounds(sel(format!("card-{going}"))).is_some());
+        assert!(
+            cx.debug_bounds(sel(format!("card-{going}-bar"))).is_some(),
+            "8 of 26"
+        );
+        assert!(cx.debug_bounds(sel(format!("card-{zero}"))).is_some());
+        assert!(
+            cx.debug_bounds(sel(format!("card-{zero}-bar"))).is_none(),
+            "0 of 13"
+        );
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Anime, ListSel::Status(ListStatus::Planning), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("card-0").is_some());
+        assert!(cx.debug_bounds("card-0-bar").is_none(), "planned");
+        // And the line under the title says what the work holds.
+        view.read_with(cx, |v, cx| {
+            let lines: Vec<String> = v
+                .visible()
+                .iter()
+                .map(|i| card_meta(i, cx).to_string())
+                .collect();
+            assert_eq!(lines, ["1 episode"]);
+        });
+        view.update(cx, |v, cx| {
+            v.select_list(MediaKind::Anime, ListSel::Status(ListStatus::Current), cx);
+        });
+        view.read_with(cx, |v, cx| {
+            let mut lines: Vec<String> = v
+                .visible()
+                .iter()
+                .map(|i| card_meta(i, cx).to_string())
+                .collect();
+            lines.sort();
+            assert_eq!(lines, ["13 episodes", "Ep. 8 of 26"]);
+        });
+    }
+
+    #[gpui::test]
+    fn cards_in_a_custom_list_show_their_status(cx: &mut TestAppContext) {
+        let (_, view, cx) = beside_sidebar(remote(), 1600.0, 900.0, cx);
+        assert!(cx.debug_bounds("card-0").is_some());
+        assert!(cx.debug_bounds("card-0-status").is_none(), "a status list");
+        view.update(cx, |v, cx| {
+            v.select_list(
+                MediaKind::Manga,
+                ListSel::Custom("Weekend reads".into()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("card-0-status").is_some(), "a custom list");
+    }
+
+    #[gpui::test]
+    fn focus_stays_on_its_work_when_the_cards_change_places(cx: &mut TestAppContext) {
+        let (_, view, cx) = beside_sidebar(many(6), 1600.0, 900.0, cx);
+        let card = cx.debug_bounds("card-2").unwrap();
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        let key = view.read_with(cx, |v, _| v.visible()[2].key);
+        // The first two works leave the list: the focused one moves up.
+        let mut snap = many(6);
+        snap.entries.drain(..2);
+        let services = view.read_with(cx, |v, _| v.services.clone());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(snap)), cx));
+        cx.run_until_parked();
+        let (at, now) = cx.update(|window, cx| {
+            let v = view.read(cx);
+            let at = v.focus.focused(window).expect("still focused");
+            (at, v.visible()[at].key)
+        });
+        assert_eq!(now, key, "the same work");
+        assert_eq!(at, 0);
     }
 }

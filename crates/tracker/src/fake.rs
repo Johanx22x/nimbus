@@ -10,6 +10,9 @@
 //! records every write in [`FakeTracker::writes`]. Failures are scripted:
 //! [`FakeTracker::fail_next`] fails the next call, and
 //! [`FakeTracker::set_offline`] fails every call with a transport error.
+//!
+//! The work page's reads answer from what [`FakeTracker::put_work_page`]
+//! put in, paginated as a tracker would.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -20,10 +23,15 @@ use std::{
 use serde_json::json;
 
 use crate::{
-    AccessToken, Capabilities, EntryDetails, EntryId, EntryUpdate, Error, ListEntry, ListOp,
-    ListStatus, LoginFlow, Media, MediaKind, PlannedMutation, Progress, RemoteId, Title, Tracker,
-    UserId, Viewer, same_list_name, valid_list_name,
+    AccessToken, AdultContent, Capabilities, CharacterCredit, Credits, EntryDetails, EntryId,
+    EntryUpdate, EntryWrite, EpisodeInfo, Error, Favourite, ListEntry, ListOp, ListOptions,
+    ListStatus, LoginFlow, Media, MediaKind, PageRequest, PlannedMutation, Progress, RemoteId,
+    ResultPage, ScoreFormat, StaffCredit, Title, Tracker, UserId, Viewer, WorkFacts,
+    same_list_name, valid_list_name,
 };
+
+/// The host the fake's image addresses are on.
+pub const IMAGE_HOST: &str = "img.example.test";
 
 /// A write the fake accepted, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +54,22 @@ pub enum FakeWrite {
         /// The lists it is in now.
         lists: Vec<String>,
     },
+    /// [`Tracker::save_entry`].
+    SaveEntry(EntryWrite),
+    /// [`Tracker::remove_entry`].
+    RemoveEntry {
+        /// Anime or manga.
+        kind: MediaKind,
+        /// The work.
+        media: RemoteId,
+    },
+    /// One flip of a favourite, as the real toggle does.
+    ToggleFavourite {
+        /// Anime or manga.
+        kind: MediaKind,
+        /// The work.
+        media: RemoteId,
+    },
 }
 
 /// One account's lists and list names.
@@ -62,10 +86,62 @@ struct State {
     others: BTreeMap<u64, Account>,
     failures: VecDeque<Error>,
     refused: BTreeMap<RemoteId, Error>,
+    /// The next write is made, but its answer fails with this.
+    lost_answer: Option<Error>,
     offline: bool,
+    list_failure: Option<Error>,
     writes: Vec<FakeWrite>,
     calls: usize,
     next_entry: u64,
+    pages: BTreeMap<RemoteId, WorkPage>,
+    score_format: Option<ScoreFormat>,
+    favourites: BTreeMap<(MediaKind, RemoteId), bool>,
+    /// The next favourite toggles are undone at once, as by a toggle
+    /// made elsewhere at the same moment.
+    raced_toggles: u32,
+    /// Reads of one entry fail with this.
+    failed_reads: BTreeMap<RemoteId, Error>,
+    /// The next saves answer but keep nothing.
+    ignored_saves: u32,
+}
+
+/// What the work page's reads answer for one work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkPage {
+    /// What [`Tracker::media_facts`] answers; while adult works are
+    /// excluded, it leaves out the related and recommended works not
+    /// marked as safe, as the real tracker does.
+    pub facts: WorkFacts,
+    /// Every character, in order; [`Tracker::characters`] pages them.
+    pub characters: Vec<CharacterCredit>,
+    /// Every member of the staff, in order.
+    pub staff: Vec<StaffCredit>,
+    /// What [`Tracker::episodes`] answers.
+    pub episodes: Vec<EpisodeInfo>,
+    /// The facts of an adult work are refused while adult works are
+    /// excluded.
+    pub adult: bool,
+}
+
+/// The page `at` of `all`.
+fn page_of<T: Clone>(all: &[T], at: PageRequest) -> Result<Credits<T>, Error> {
+    if at.page == 0 || at.per_page == 0 {
+        return Err(Error::Invalid("bad page"));
+    }
+    let per = usize::from(at.per_page);
+    let start = usize::try_from(at.page - 1)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(per);
+    let items: Vec<T> = all.iter().skip(start).take(per).cloned().collect();
+    Ok(Credits {
+        page: ResultPage {
+            has_next: start.saturating_add(per) < all.len(),
+            items,
+            page: at.page,
+            skipped: 0,
+        },
+        total: u32::try_from(all.len()).ok(),
+    })
 }
 
 /// The fake. Cheap to share behind an `Arc`.
@@ -142,6 +218,58 @@ impl FakeTracker {
             .insert(kind, names.iter().map(|n| (*n).to_owned()).collect());
     }
 
+    /// Removes the user's entry for `media`, as removing it on the site
+    /// does.
+    pub fn remove_entry(&self, kind: MediaKind, media: RemoteId) {
+        if let Some(list) = self.lock().lists.get_mut(&kind) {
+            list.retain(|e| e.media.id != media);
+        }
+    }
+
+    /// Sets the account's score format.
+    pub fn set_score_format(&self, format: Option<ScoreFormat>) {
+        self.lock().score_format = format;
+    }
+
+    /// Sets whether a work is a favourite, as if changed on the site.
+    pub fn put_favourite(&self, kind: MediaKind, media: RemoteId, on: bool) {
+        self.lock().favourites.insert((kind, media), on);
+    }
+
+    /// The next `n` favourite toggles are undone by another at the same
+    /// moment: the state read after is the one before.
+    pub fn race_toggles(&self, n: u32) {
+        self.lock().raced_toggles = n;
+    }
+
+    /// Every read of the entry for `media` fails with `error`, until
+    /// cleared with [`clear_refusals`](Self::clear_refusals).
+    pub fn fail_reads(&self, media: RemoteId, error: Error) {
+        self.lock().failed_reads.insert(media, error);
+    }
+
+    /// The next `n` saves answer as if made, but keep nothing.
+    pub fn ignore_saves(&self, n: u32) {
+        self.lock().ignored_saves = n;
+    }
+
+    /// Whether a work is a favourite now.
+    #[must_use]
+    pub fn is_favourite(&self, kind: MediaKind, media: RemoteId) -> bool {
+        self.lock()
+            .favourites
+            .get(&(kind, media))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The entry for `media` now, if it is listed.
+    #[must_use]
+    pub fn listed(&self, kind: MediaKind, media: RemoteId) -> Option<ListEntry> {
+        let mut s = self.lock();
+        find(&mut s, kind, media).cloned()
+    }
+
     /// Makes the next call fail with `error`. Several queue up in order.
     pub fn fail_next(&self, error: Error) {
         self.lock().failures.push_back(error);
@@ -153,9 +281,28 @@ impl FakeTracker {
         self.lock().refused.insert(media, error);
     }
 
+    /// Makes the next update happen, but fail on the way back with
+    /// `error`: the caller cannot tell it was written.
+    pub fn lose_next_answer(&self, error: Error) {
+        self.lock().lost_answer = Some(error);
+    }
+
     /// Ends every [`refuse_updates`](Self::refuse_updates).
     pub fn clear_refusals(&self) {
-        self.lock().refused.clear();
+        let mut s = self.lock();
+        s.refused.clear();
+        s.failed_reads.clear();
+    }
+
+    /// While set, every list read fails with `error`; other calls go
+    /// through, as when a session opens but its lists cannot be read.
+    pub fn fail_lists(&self, error: Option<Error>) {
+        self.lock().list_failure = error;
+    }
+
+    /// Sets what the work page's reads answer for `media`.
+    pub fn put_work_page(&self, media: RemoteId, page: WorkPage) {
+        self.lock().pages.insert(media, page);
     }
 
     /// While on, every call fails with [`Error::Transport`].
@@ -204,11 +351,13 @@ pub fn entry(kind: MediaKind, id: u64, title: &str, status: ListStatus, count: u
         status,
         progress: Progress { count, volumes: 0 },
         score: None,
+        format_score: None,
         updated_at: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
         custom_lists: Vec::new(),
         hidden_from_status_lists: false,
         details: EntryDetails::default(),
         cover: None,
+        cover_color: None,
         banner: None,
     }
 }
@@ -272,6 +421,9 @@ impl Tracker for FakeTracker {
         kind: MediaKind,
     ) -> Result<Vec<ListEntry>, Error> {
         let s = self.call()?;
+        if let Some(e) = &s.list_failure {
+            return Err(e.clone());
+        }
         if user != self.current().id {
             return Err(Error::NotFound);
         }
@@ -342,14 +494,79 @@ impl Tracker for FakeTracker {
             e.progress = p;
         }
         e.updated_at = Some(now);
-        Ok(e.clone())
+        let e = e.clone();
+        match s.lost_answer.take() {
+            Some(error) => Err(error),
+            None => Ok(e),
+        }
+    }
+
+    fn media_facts(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        id: RemoteId,
+        adult: AdultContent,
+    ) -> Result<WorkFacts, Error> {
+        let s = self.call()?;
+        let page = s.pages.get(&id).ok_or(Error::NotFound)?;
+        if page.adult && adult == AdultContent::Exclude {
+            return Err(Error::AdultHidden);
+        }
+        let mut facts = page.facts.clone();
+        if adult == AdultContent::Exclude {
+            facts
+                .related
+                .retain(|r| r.card.media.is_adult == Some(false));
+            facts
+                .recommendations
+                .retain(|c| c.media.is_adult == Some(false));
+        }
+        Ok(facts)
+    }
+
+    fn characters(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        id: RemoteId,
+        page: PageRequest,
+    ) -> Result<Credits<CharacterCredit>, Error> {
+        let s = self.call()?;
+        page_of(&s.pages.get(&id).ok_or(Error::NotFound)?.characters, page)
+    }
+
+    fn staff(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        id: RemoteId,
+        page: PageRequest,
+    ) -> Result<Credits<StaffCredit>, Error> {
+        let s = self.call()?;
+        page_of(&s.pages.get(&id).ok_or(Error::NotFound)?.staff, page)
+    }
+
+    fn episodes(
+        &self,
+        _token: Option<&AccessToken>,
+        id: RemoteId,
+    ) -> Result<Vec<EpisodeInfo>, Error> {
+        let s = self.call()?;
+        Ok(s.pages.get(&id).ok_or(Error::NotFound)?.episodes.clone())
     }
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             custom_lists: true,
-            remove_entries: false,
+            remove_entries: true,
+            edit_entries: true,
+            favourites: true,
         }
+    }
+
+    fn image_hosts(&self) -> &'static [&'static str] {
+        &[IMAGE_HOST]
     }
 
     fn entry(
@@ -360,12 +577,164 @@ impl Tracker for FakeTracker {
         media: RemoteId,
     ) -> Result<Option<ListEntry>, Error> {
         let mut s = self.call()?;
+        if let Some(e) = s.failed_reads.get(&media) {
+            return Err(e.clone());
+        }
         Ok(find(&mut s, kind, media).cloned())
     }
 
     fn custom_lists(&self, _token: &AccessToken, kind: MediaKind) -> Result<Vec<String>, Error> {
         let s = self.call()?;
         Ok(s.custom.get(&kind).cloned().unwrap_or_default())
+    }
+
+    fn list_options(&self, _token: &AccessToken) -> Result<ListOptions, Error> {
+        let s = self.call()?;
+        Ok(ListOptions {
+            score_format: s.score_format,
+            custom_lists: [MediaKind::Anime, MediaKind::Manga]
+                .into_iter()
+                .map(|k| (k, s.custom.get(&k).cloned().unwrap_or_default()))
+                .collect(),
+        })
+    }
+
+    fn remove_entry(
+        &self,
+        _token: &AccessToken,
+        _user: UserId,
+        kind: MediaKind,
+        media: RemoteId,
+    ) -> Result<bool, Error> {
+        let mut s = self.call()?;
+        if let Some(e) = s.refused.get(&media) {
+            return Err(e.clone());
+        }
+        let Some(e) = find(&mut s, kind, media) else {
+            return Ok(false);
+        };
+        if e.details.has_advanced_scores() {
+            return Err(Error::Unsupported("removing an entry with section scores"));
+        }
+        s.writes.push(FakeWrite::RemoveEntry { kind, media });
+        if let Some(list) = s.lists.get_mut(&kind) {
+            list.retain(|e| e.media.id != media);
+        }
+        Ok(true)
+    }
+
+    fn save_entry(&self, _token: &AccessToken, w: &EntryWrite) -> Result<ListEntry, Error> {
+        let mut s = self.call()?;
+        if let Some(e) = s.refused.get(&w.media) {
+            return Err(e.clone());
+        }
+        if w.is_empty() {
+            return Err(Error::Invalid("nothing to save"));
+        }
+        if let Some(lists) = &w.custom_lists {
+            check_lists(&s, w.kind, lists)?;
+        }
+        s.writes.push(FakeWrite::SaveEntry(w.clone()));
+        if find(&mut s, w.kind, w.media).is_none() {
+            let id = s.next_entry;
+            s.next_entry += 1;
+            let mut new = entry(w.kind, w.media.0, "Untitled", ListStatus::Planning, 0);
+            new.entry_id = Some(EntryId(id));
+            s.lists.entry(w.kind).or_default().push(new);
+        }
+        if s.ignored_saves > 0 {
+            s.ignored_saves -= 1;
+            return find(&mut s, w.kind, w.media)
+                .cloned()
+                .ok_or(Error::NotFound);
+        }
+        let format = s.score_format;
+        let e = find(&mut s, w.kind, w.media).ok_or(Error::NotFound)?;
+        if let Some(v) = w.status {
+            e.status = v;
+        }
+        if let Some(v) = w.progress {
+            e.progress.count = v;
+        }
+        if let Some(v) = w.volumes {
+            e.progress.volumes = v;
+        }
+        if let Some(v) = w.score {
+            let points = v.map_or(0, domain::entry::FormatScore::to_points);
+            e.score = crate::Score::new(points);
+            e.format_score = v.and_then(|v| {
+                format
+                    .and_then(|f| v.in_format(f))
+                    .map(domain::entry::FormatScore::tenths)
+            });
+        }
+        if let Some(v) = w.started {
+            e.details.started = v;
+        }
+        if let Some(v) = w.completed {
+            e.details.completed = v;
+        }
+        if let Some(v) = w.repeat {
+            e.details.repeat = v;
+        }
+        if let Some(v) = &w.notes {
+            e.details.notes = (!v.is_empty()).then(|| v.clone());
+        }
+        if let Some(v) = w.private {
+            e.details.private = v;
+        }
+        if let Some(v) = w.hidden {
+            e.hidden_from_status_lists = v;
+        }
+        if let Some(v) = &w.custom_lists {
+            e.custom_lists.clone_from(v);
+        }
+        e.updated_at = Some(SystemTime::now());
+        let e = e.clone();
+        match s.lost_answer.take() {
+            Some(error) => Err(error),
+            None => Ok(e),
+        }
+    }
+
+    fn favourite(
+        &self,
+        _token: &AccessToken,
+        kind: MediaKind,
+        media: RemoteId,
+    ) -> Result<Favourite, Error> {
+        let s = self.call()?;
+        Ok(Favourite {
+            on: s.favourites.get(&(kind, media)).copied().unwrap_or(false),
+            blocked: false,
+        })
+    }
+
+    fn set_favourite(
+        &self,
+        _token: &AccessToken,
+        kind: MediaKind,
+        media: RemoteId,
+        on: bool,
+    ) -> Result<Favourite, Error> {
+        let mut s = self.call()?;
+        if let Some(e) = s.refused.get(&media) {
+            return Err(e.clone());
+        }
+        let now = s.favourites.get(&(kind, media)).copied().unwrap_or(false);
+        if now != on {
+            s.writes.push(FakeWrite::ToggleFavourite { kind, media });
+            if s.raced_toggles > 0 {
+                s.raced_toggles -= 1;
+            } else {
+                s.favourites.insert((kind, media), on);
+            }
+        }
+        let after = s.favourites.get(&(kind, media)).copied().unwrap_or(false);
+        Ok(Favourite {
+            on: after,
+            blocked: false,
+        })
     }
 
     fn create_custom_list(
@@ -453,11 +822,63 @@ mod tests {
     }
 
     #[test]
+    fn work_pages_are_paged_and_follow_the_adult_policy() {
+        use crate::{Person, StaffCredit};
+        let fake = FakeTracker::new(Viewer {
+            id: UserId(7),
+            name: "example-reader".into(),
+            display_adult: None,
+            title_language: None,
+            avatar: None,
+        });
+        let person = |i: u64| StaffCredit {
+            person: Person {
+                id: i,
+                name: format!("Person {i}"),
+                native: None,
+                image: None,
+            },
+            role: None,
+        };
+        fake.put_work_page(
+            RemoteId(3),
+            WorkPage {
+                staff: (1..=5).map(person).collect(),
+                adult: true,
+                ..WorkPage::default()
+            },
+        );
+        let p = |page, per_page| PageRequest { page, per_page };
+        let first = fake
+            .staff(None, MediaKind::Anime, RemoteId(3), p(1, 2))
+            .unwrap();
+        assert_eq!(first.total, Some(5));
+        assert!(first.page.has_next);
+        assert_eq!(first.page.items[0].person.id, 1);
+        let last = fake
+            .staff(None, MediaKind::Anime, RemoteId(3), p(3, 2))
+            .unwrap();
+        assert_eq!(last.page.items.len(), 1);
+        assert!(!last.page.has_next);
+        assert_eq!(
+            fake.media_facts(None, MediaKind::Anime, RemoteId(3), AdultContent::Exclude),
+            Err(Error::AdultHidden)
+        );
+        assert!(
+            fake.media_facts(None, MediaKind::Anime, RemoteId(3), AdultContent::Include)
+                .is_ok()
+        );
+        assert_eq!(fake.episodes(None, RemoteId(4)), Err(Error::NotFound));
+    }
+
+    #[test]
     fn the_login_url_is_on_a_reserved_domain_and_carries_the_state() {
         let fake = FakeTracker::new(Viewer {
             id: UserId(7),
             name: "example-reader".into(),
             display_adult: None,
+            title_language: None,
+            avatar: None,
         });
         let url = fake.authorize_url(LoginFlow::Pin, "s123").unwrap();
         assert!(url.starts_with("https://tracker.invalid/"), "{url}");
@@ -473,6 +894,8 @@ mod tests {
             id: UserId(7),
             name: "example-reader".into(),
             display_adult: None,
+            title_language: None,
+            avatar: None,
         };
         let fake = FakeTracker::new(viewer);
         fake.put_entry(entry(
@@ -520,6 +943,8 @@ mod tests {
             id: UserId(7),
             name: "example-reader".into(),
             display_adult: None,
+            title_language: None,
+            avatar: None,
         });
         let update = |id| EntryUpdate {
             entry: None,

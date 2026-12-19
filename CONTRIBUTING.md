@@ -24,6 +24,10 @@ closed.
    [docs/third-party.md](docs/third-party.md).
 4. **Sign off every commit** (Developer Certificate of Origin, see below).
 5. **English** for code, comments, commit messages and documentation.
+6. **No other apps or services by name** outside the few places listed
+   in [docs/process.md, "Naming third parties"](docs/process.md#naming-third-parties):
+   a tracker's adapter module, the third-party register, and spike
+   reports and spike code.
 
 ## Developer Certificate of Origin
 
@@ -68,6 +72,43 @@ The full process (phases, review checklist and phase audits) is in
 A test must fail without the change it covers. Check that by reverting the
 change locally before you open the pull request. Tests that pass without
 exercising anything are treated as missing.
+
+## Fuzzing
+
+The code that reads untrusted input has fuzz targets in `fuzz/`, a crate
+outside the main workspace with its own lock file:
+
+| Target | What it reads |
+|---|---|
+| `parser_name` | File and folder names (`parser`) |
+| `cbz` | A ZIP of images: open, page list, every page (`reader`) |
+| `epub` | An EPUB: package, spine, page markup, every page (`reader`) |
+| `image_decode` | One image, through the reader's and the app's decoders |
+| `thumb_header` | A thumbnail file's header (`app`, `images::thumbs`) |
+| `tracker_response` | Every read of the tracker adapter, from one canned body |
+| `tracker_text` | Text sanitising, image URLs, tokens, login redirects, backups |
+| `fetch_url` | Image URLs and redirects against the allowlist, the cache index |
+
+They need [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and a
+nightly compiler. With only a stable one, `RUSTC_BOOTSTRAP=1` lets it take
+the nightly flags; it needs the sanitizer runtimes, which the rustup and
+distribution packages ship.
+
+```sh
+cargo install cargo-fuzz
+cd fuzz
+RUSTC_BOOTSTRAP=1 cargo fuzz run cbz /var/tmp/teno-fuzz/corpus/cbz -- \
+  -max_total_time=600 -rss_limit_mb=2048 \
+  -artifact_prefix=/var/tmp/teno-fuzz/artifacts/cbz/
+```
+
+Keep corpora and crashes outside the repository, since they are binary.
+A crash that is a bug is fixed with a regression test in its crate, with
+the minimised input written out as bytes in the test. `cargo fuzz` builds
+with `--cfg fuzzing`, which turns on a few hooks: the tracker client
+answering a canned body instead of the network, and the fetch and
+thumbnail parsers' entry points. Nothing else sees them. The last runs
+and what they found are in `docs/audit/`.
 
 ## Reporting security issues
 

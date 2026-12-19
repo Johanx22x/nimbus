@@ -17,6 +17,8 @@
 //!   <https://docs.anilist.co/guide/rate-limiting>
 
 pub mod catalog;
+pub mod details;
+mod edit;
 mod lists;
 pub mod queries;
 #[cfg(test)]
@@ -29,7 +31,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     AccessToken, Capabilities, EntryId, EntryUpdate, Error, ImageUrl, ListEntry, ListStatus,
-    LoginFlow, Media, MediaKind, Progress, RemoteId, Score, Title, Tracker, UserId, Viewer,
+    LoginFlow, Media, MediaKind, Progress, RemoteId, Score, Title, TitleLanguage, Tracker, UserId,
+    Viewer,
     error::clean,
     http::{self, Http},
     text::{MAX_LABELS, MAX_NAME_CHARS, MAX_TITLE_CHARS, label},
@@ -116,6 +119,9 @@ pub fn authorize_url(client: &ClientId, state: &str) -> String {
 pub struct Client {
     http: Http,
     clients: ClientIds,
+    /// The names of the adult tags, from the last tag read: a browse that
+    /// leaves adult works out refuses them.
+    adult_tags: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Client {
@@ -129,6 +135,7 @@ impl Client {
                 http::Settings::default(),
             ),
             clients,
+            adult_tags: std::sync::Mutex::default(),
         }
     }
 
@@ -137,7 +144,16 @@ impl Client {
         Self {
             http,
             clients: ClientIds::default(),
+            adult_tags: std::sync::Mutex::default(),
         }
+    }
+
+    /// Fuzzing only: every later request of this client gets `status`
+    /// and `body` back, without the network.
+    #[cfg(fuzzing)]
+    #[doc(hidden)]
+    pub fn fuzz_respond(&self, status: u16, body: &[u8]) {
+        self.http.set_canned(status, body);
     }
 
     /// Runs one operation and decodes its `data`.
@@ -284,12 +300,59 @@ struct WireViewer {
     id: u64,
     name: String,
     options: Option<WireUserOptions>,
+    /// Kept as any JSON value, like the title language: a profile picture
+    /// of an unexpected shape reads as none, not as a failed sign-in.
+    avatar: Option<Value>,
+}
+
+/// The last path segment of the picture the tracker gives an account
+/// that has none of its own, in every size folder (measured 2026-12-18).
+const DEFAULT_AVATAR: &str = "default.png";
+
+/// The account's profile picture in `avatar`: the large size, else the
+/// medium one, if either passes [`catalog::image`]. The tracker's generic
+/// picture for an account without one is no picture, so the app's own
+/// placeholder shows instead.
+fn viewer_avatar(avatar: Option<&Value>) -> Option<ImageUrl> {
+    let avatar = avatar?;
+    ["large", "medium"].into_iter().find_map(|size| {
+        catalog::image(avatar.get(size).and_then(Value::as_str))
+            .filter(|url| url.path().rsplit('/').next() != Some(DEFAULT_AVATAR))
+    })
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireUserOptions {
     display_adult_content: Option<bool>,
+    /// Kept as any JSON value, so a value added later, or one of another
+    /// type, reads as unknown rather than failing the whole viewer read
+    /// (and with it the sign-in).
+    title_language: Option<Value>,
+}
+
+/// The account's title language enum, by name. The stylised variants
+/// mean the same language with the creator's own styling, which the
+/// tracker sends only when each title field is asked for with
+/// `stylised: true`; the title selection does not ask for it, so they are
+/// shown as the plain language. Showing the styled forms would mean a
+/// second set of title fields in every media selection.
+pub(crate) const TITLE_LANGUAGES: [(&str, TitleLanguage); 6] = [
+    ("ROMAJI", TitleLanguage::Romaji),
+    ("ENGLISH", TitleLanguage::English),
+    ("NATIVE", TitleLanguage::Native),
+    ("ROMAJI_STYLISED", TitleLanguage::Romaji),
+    ("ENGLISH_STYLISED", TitleLanguage::English),
+    ("NATIVE_STYLISED", TitleLanguage::Native),
+];
+
+/// The language `name` means; `None` for a value this adapter does not
+/// know.
+fn parse_title_language(name: &str) -> Option<TitleLanguage> {
+    TITLE_LANGUAGES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, l)| *l)
 }
 
 #[derive(Deserialize)]
@@ -378,6 +441,8 @@ struct WireEntry {
     progress: Option<u32>,
     progress_volumes: Option<u32>,
     score: Option<f64>,
+    /// The score in the list owner's own format (`ownScore: score`).
+    own_score: Option<f64>,
     updated_at: Option<i64>,
     hidden_from_status_lists: Option<bool>,
     /// A map from list name to "is in it" (the documented default shape);
@@ -415,6 +480,12 @@ impl WireEntryMedia {
     fn cover(&self) -> Option<ImageUrl> {
         let c = self.cover_image.as_ref()?;
         loose_image(c.get("extraLarge")).or_else(|| loose_image(c.get("large")))
+    }
+
+    /// The cover's colour, if it is a `#rrggbb` string.
+    fn cover_color(&self) -> Option<crate::Rgb> {
+        let c = self.cover_image.as_ref()?;
+        crate::Rgb::parse_hex(c.get("color")?.as_str()?)
     }
 }
 
@@ -464,6 +535,7 @@ impl WireEntry {
             return Ok(None);
         };
         let cover = wire.cover();
+        let cover_color = wire.cover_color();
         let banner = loose_image(wire.banner_image.as_ref());
         let media = wire.media.into_media(kind)?;
         let status = parse_status(
@@ -484,6 +556,7 @@ impl WireEntry {
                 volumes,
             },
             score: self.score.and_then(score),
+            format_score: self.own_score.and_then(own_score),
             updated_at: self
                 .updated_at
                 .and_then(|s| u64::try_from(s).ok())
@@ -501,6 +574,7 @@ impl WireEntry {
                 advanced_scores: self.advanced_scores.filter(|v| !v.is_null()),
             },
             cover,
+            cover_color,
             banner,
         }))
     }
@@ -518,6 +592,28 @@ fn score(points: f64) -> Option<Score> {
     )]
     Score::new(points.round() as u8)
 }
+
+/// The owner-format score in tenths, rounded; 0 means "not scored".
+fn own_score(value: f64) -> Option<u16> {
+    if !(0.05..=100.0).contains(&value) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the range is checked first"
+    )]
+    Some((value * 10.0).round() as u16)
+}
+
+/// The account's score format enum, by name.
+pub(crate) const SCORE_FORMATS: [(&str, crate::ScoreFormat); 5] = [
+    ("POINT_100", crate::ScoreFormat::Point100),
+    ("POINT_10_DECIMAL", crate::ScoreFormat::Point10Decimal),
+    ("POINT_10", crate::ScoreFormat::Point10),
+    ("POINT_5", crate::ScoreFormat::Point5),
+    ("POINT_3", crate::ScoreFormat::Point3),
+];
 
 impl Tracker for Client {
     fn id(&self) -> &'static str {
@@ -547,7 +643,14 @@ impl Tracker for Client {
         Ok(Viewer {
             id: UserId(v.id),
             name: label(&v.name, MAX_NAME_CHARS),
-            display_adult: v.options.and_then(|o| o.display_adult_content),
+            display_adult: v.options.as_ref().and_then(|o| o.display_adult_content),
+            avatar: viewer_avatar(v.avatar.as_ref()),
+            title_language: v
+                .options
+                .and_then(|o| o.title_language)
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(parse_title_language),
         })
     }
 
@@ -702,8 +805,21 @@ impl Tracker for Client {
         self.read_browse(token, query)
     }
 
+    fn studio_media(
+        &self,
+        token: Option<&AccessToken>,
+        studio: crate::StudioId,
+        page: crate::PageRequest,
+    ) -> Result<crate::ResultPage<crate::RemoteId>, Error> {
+        self.read_studio_media(token, studio, page)
+    }
+
     fn genres(&self) -> Result<Vec<crate::Genre>, Error> {
         self.read_genres()
+    }
+
+    fn tags(&self) -> Result<Vec<crate::Tag>, Error> {
+        self.read_tags()
     }
 
     fn airing(
@@ -714,11 +830,64 @@ impl Tracker for Client {
         self.read_airing(token, query)
     }
 
+    fn media_facts(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        adult: crate::AdultContent,
+    ) -> Result<crate::WorkFacts, Error> {
+        self.read_facts(token, kind, id, adult)
+    }
+
+    fn characters(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        page: crate::PageRequest,
+    ) -> Result<crate::Credits<crate::CharacterCredit>, Error> {
+        self.read_characters(token, kind, id, page)
+    }
+
+    fn staff(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        id: RemoteId,
+        page: crate::PageRequest,
+    ) -> Result<crate::Credits<crate::StaffCredit>, Error> {
+        self.read_staff(token, kind, id, page)
+    }
+
+    fn episodes(
+        &self,
+        token: Option<&AccessToken>,
+        id: RemoteId,
+    ) -> Result<Vec<crate::EpisodeInfo>, Error> {
+        self.read_episodes(token, id)
+    }
+
+    fn media_versions(
+        &self,
+        token: Option<&AccessToken>,
+        kind: MediaKind,
+        ids: &[RemoteId],
+    ) -> Result<Vec<(RemoteId, u64)>, Error> {
+        self.read_versions(token, kind, ids)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             custom_lists: true,
             remove_entries: true,
+            edit_entries: true,
+            favourites: true,
         }
+    }
+
+    fn image_hosts(&self) -> &'static [&'static str] {
+        catalog::IMAGE_HOSTS
     }
 
     fn entry(
@@ -778,6 +947,51 @@ impl Tracker for Client {
 
     fn custom_lists(&self, token: &AccessToken, kind: MediaKind) -> Result<Vec<String>, Error> {
         Ok(lists::names(&self.read_options(token)?, kind))
+    }
+
+    fn list_options(&self, token: &AccessToken) -> Result<crate::ListOptions, Error> {
+        let opts = self.read_options(token)?;
+        let score_format = opts["scoreFormat"].as_str().and_then(|name| {
+            SCORE_FORMATS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, f)| *f)
+        });
+        Ok(crate::ListOptions {
+            score_format,
+            custom_lists: [MediaKind::Anime, MediaKind::Manga]
+                .into_iter()
+                .map(|k| (k, lists::names(&opts, k)))
+                .collect(),
+        })
+    }
+
+    fn save_entry(
+        &self,
+        token: &AccessToken,
+        write: &crate::EntryWrite,
+    ) -> Result<ListEntry, Error> {
+        let vars = edit::save_vars(write)?;
+        self.save(token, write.kind, vars)
+    }
+
+    fn favourite(
+        &self,
+        token: &AccessToken,
+        kind: MediaKind,
+        media: RemoteId,
+    ) -> Result<crate::Favourite, Error> {
+        self.read_favourite(token, kind, media)
+    }
+
+    fn set_favourite(
+        &self,
+        token: &AccessToken,
+        kind: MediaKind,
+        media: RemoteId,
+        on: bool,
+    ) -> Result<crate::Favourite, Error> {
+        self.write_favourite(token, kind, media, on)
     }
 
     fn create_custom_list(
@@ -878,6 +1092,10 @@ fn saved_entry(kind: MediaKind, data: Value) -> Result<ListEntry, Error> {
 
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod details_tests;
+#[cfg(test)]
+mod edit_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]

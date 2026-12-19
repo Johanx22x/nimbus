@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use super::{catalog::*, *};
 use crate::{
-    AdultContent, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters, DiscoverList, ImageUrl,
-    MediaFormat, PageRequest, ReleaseStatus, Rgb, SearchQuery, Season, SeasonYear, TimeRange,
+    AdultContent, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters, DiscoverList,
+    DiscoverSort, ImageUrl, MediaFormat, PageRequest, ReleaseStatus, Rgb, SearchQuery, Season,
+    SeasonYear, TimeRange, TitleOrder,
     http::tests::{FakeClock, test_settings},
     test_server::{Canned, FakeServer},
 };
@@ -76,6 +77,7 @@ fn details_json() -> String {
         json!({ "id": 900, "status": "CURRENT", "progress": 3, "score": 80,
                 "media": { "id": 5, "type": "ANIME" } }),
     );
+    o.insert("updatedAt".into(), json!(1_900_000_500));
     json!({ "data": { "Media": m } }).to_string()
 }
 
@@ -141,6 +143,12 @@ fn a_work_page_is_read_whole() {
         })
     );
     assert_eq!(d.ended, None);
+    assert_eq!(d.updated_at, Some(1_900_000_500));
+    // A copy of the page written out leaves the user's entry behind.
+    let kept: crate::MediaDetails =
+        serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+    assert_eq!(kept.list_entry, None);
+    assert_eq!(kept.card, d.card);
     let entry = d.list_entry.unwrap();
     assert_eq!(entry.status, ListStatus::Current);
     assert_eq!(entry.progress.count, 3);
@@ -382,7 +390,7 @@ fn a_page_without_its_page_is_a_decode_error() {
 
 fn browse(kind: MediaKind, list: DiscoverList, filters: DiscoverFilters) -> BrowseQuery {
     BrowseQuery {
-        kind,
+        kind: Some(kind),
         list,
         filters,
         adult: AdultContent::Exclude,
@@ -438,27 +446,253 @@ fn each_discover_list_sends_its_order() {
 fn discover_filters_are_sent() {
     let f = DiscoverFilters {
         format: Some(MediaFormat::OneShot),
-        genre: Some("Slice of Life".into()),
+        genres: vec!["Slice of Life".into(), "Drama".into()],
+        tags: vec!["Time Skip".into()],
         year: Some(2031),
-        season: None,
+        ..DiscoverFilters::default()
     };
     assert_eq!(
         browse_vars(&browse(MediaKind::Manga, DiscoverList::AllTimeTop, f)),
         json!({ "sort": ["SCORE_DESC", "POPULARITY_DESC", "ID"], "format": "ONE_SHOT",
-                "genre": "Slice of Life", "startAfter": 20_309_999, "startBefore": 20_319_999 })
+                "genres": ["Slice of Life", "Drama"], "tags": ["Time Skip"],
+                "startAfter": 20_309_999, "startBefore": 20_319_999 })
     );
     // A season and its year replace the start-date bounds.
     let f = DiscoverFilters {
         format: Some(MediaFormat::Movie),
         year: Some(2031),
         season: Some(Season::Fall),
-        genre: None,
+        ..DiscoverFilters::default()
     };
     assert_eq!(
         browse_vars(&browse(MediaKind::Anime, DiscoverList::Trending, f)),
         json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"], "format": "MOVIE",
                 "season": "FALL", "seasonYear": 2031 })
     );
+}
+
+#[test]
+fn the_browse_list_takes_its_sort_status_and_search_from_the_filters() {
+    let anime = MediaKind::Anime;
+    let with = |sort, search: Option<&str>, status| DiscoverFilters {
+        sort,
+        search: search.map(str::to_owned),
+        status,
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(anime, DiscoverList::Browse, with(None, None, None))),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"] }),
+        "trending by default"
+    );
+    for (sort, sent) in [
+        (
+            DiscoverSort::Trending,
+            json!(["TRENDING_DESC", "POPULARITY_DESC", "ID"]),
+        ),
+        (DiscoverSort::Popularity, json!(["POPULARITY_DESC", "ID"])),
+        (
+            DiscoverSort::Score,
+            json!(["SCORE_DESC", "POPULARITY_DESC", "ID"]),
+        ),
+        (
+            DiscoverSort::Title(TitleOrder::Romaji),
+            json!(["TITLE_ROMAJI", "ID"]),
+        ),
+        (
+            DiscoverSort::Title(TitleOrder::English),
+            json!(["TITLE_ENGLISH", "ID"]),
+        ),
+        (
+            DiscoverSort::Title(TitleOrder::Native),
+            json!(["TITLE_NATIVE", "ID"]),
+        ),
+    ] {
+        assert_eq!(
+            browse_vars(&browse(
+                anime,
+                DiscoverList::Browse,
+                with(Some(sort), None, None)
+            )),
+            json!({ "sort": sent }),
+            "{sort:?}"
+        );
+    }
+    // The newest list is of works already out, unless a status is asked.
+    assert_eq!(
+        browse_vars(&browse(
+            anime,
+            DiscoverList::Browse,
+            with(Some(DiscoverSort::Newest), None, None)
+        )),
+        json!({ "sort": ["START_DATE_DESC", "ID"], "statusNot": "NOT_YET_RELEASED" })
+    );
+    assert_eq!(
+        browse_vars(&browse(
+            anime,
+            DiscoverList::Browse,
+            with(
+                Some(DiscoverSort::Newest),
+                None,
+                Some(ReleaseStatus::Finished)
+            )
+        )),
+        json!({ "sort": ["START_DATE_DESC", "ID"], "status": "FINISHED" })
+    );
+    assert_eq!(
+        browse_vars(&browse(
+            anime,
+            DiscoverList::Browse,
+            with(
+                Some(DiscoverSort::Relevance),
+                Some("  kite  "),
+                Some(ReleaseStatus::Releasing)
+            )
+        )),
+        json!({ "sort": ["SEARCH_MATCH", "ID"], "search": "kite", "status": "RELEASING" })
+    );
+    // A list's own order gives way to the one asked for.
+    assert_eq!(
+        browse_vars(&browse(
+            MediaKind::Manga,
+            DiscoverList::Upcoming,
+            with(Some(DiscoverSort::Title(TitleOrder::Romaji)), None, None)
+        )),
+        json!({ "sort": ["TITLE_ROMAJI", "ID"], "status": "NOT_YET_RELEASED" })
+    );
+}
+
+#[test]
+fn tags_are_read_once_each_and_unknown_flags_count_as_adult() {
+    let body = json!({ "data": { "MediaTagCollection": [
+        { "name": "Time Skip", "category": "Setting-Time", "isAdult": false },
+        { "name": "Time Skip", "category": "Other", "isAdult": false },
+        { "name": "Fictional Adult Tag", "category": "Sexual Content", "isAdult": true },
+        { "name": "No Flag", "category": null, "isAdult": null },
+        { "name": "Bad\u{7}Name", "category": "Theme", "isAdult": false },
+        { "name": "Odd\u{200b}Name", "category": "Theme", "isAdult": false },
+        { "name": "\u{200b}", "category": "Theme", "isAdult": false },
+        { "name": null, "category": "Theme", "isAdult": false },
+        null
+    ] } })
+    .to_string();
+    let (c, server) = client(vec![Canned::json(200, &body)]);
+    let tags = c.tags().unwrap();
+    assert_eq!(sent(&server, 0)["query"], queries::TAGS);
+    assert_eq!(server.requests()[0].header("authorization"), None);
+    let got: Vec<_> = tags
+        .iter()
+        .map(|t| (t.name.as_str(), t.category.as_deref(), t.adult))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Time Skip", Some("Setting-Time"), false),
+            ("Fictional Adult Tag", Some("Sexual Content"), true),
+            ("No Flag", None, true),
+            ("Odd\u{200b}Name", Some("Theme"), false),
+        ]
+    );
+    // The name goes back exactly as it came; only its label is cleaned.
+    assert_eq!(tags[3].label, "OddName");
+    assert_eq!(tags[0].label, "Time Skip");
+}
+
+#[test]
+fn adult_tags_are_refused_while_adult_works_are_out() {
+    let body = json!({ "data": { "MediaTagCollection": [
+        { "name": "Time Skip", "category": "Theme", "isAdult": false },
+        { "name": "Fictional Adult Tag", "category": "Theme", "isAdult": true }
+    ] } })
+    .to_string();
+    let (c, server) = client(vec![
+        Canned::json(200, &body),
+        Canned::json(200, &page_json("media", &[], false)),
+        Canned::json(200, &page_json("media", &[], false)),
+    ]);
+    c.tags().unwrap();
+    let with = |tag: &str, adult| BrowseQuery {
+        adult,
+        ..browse(
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                tags: vec![tag.into()],
+                ..DiscoverFilters::default()
+            },
+        )
+    };
+    assert!(matches!(
+        c.browse(None, &with("Fictional Adult Tag", AdultContent::Exclude)),
+        Err(Error::Invalid("an adult tag while adult works are out"))
+    ));
+    assert_eq!(server.requests().len(), 1, "refused before sending");
+    c.browse(None, &with("Time Skip", AdultContent::Exclude))
+        .unwrap();
+    c.browse(None, &with("Fictional Adult Tag", AdultContent::Include))
+        .unwrap();
+    assert_eq!(
+        sent(&server, 2)["variables"]["tags"],
+        json!(["Fictional Adult Tag"])
+    );
+}
+
+#[test]
+fn a_mixed_browse_is_one_read_of_both_kinds() {
+    let mut manga = card_json(2, false, None);
+    manga["type"] = json!("MANGA");
+    manga["format"] = json!("MANGA");
+    let mut untyped = card_json(3, false, None);
+    untyped["type"] = Value::Null;
+    let (c, server) = client(vec![
+        Canned::json(
+            200,
+            &page_json(
+                "media",
+                &[card_json(1, false, Some(12)), manga, untyped],
+                false,
+            ),
+        ),
+        Canned::json(200, &page_json("media", &[], false)),
+    ]);
+    let q = BrowseQuery {
+        kind: None,
+        ..browse(
+            MediaKind::Anime,
+            DiscoverList::Trending,
+            DiscoverFilters::default(),
+        )
+    };
+    let page = c.browse(None, &q).unwrap();
+    let vars = &sent(&server, 0)["variables"];
+    assert_eq!(vars.get("type"), None, "no type: both kinds");
+    let kinds: Vec<_> = page.items.iter().map(|c| c.media.kind).collect();
+    assert_eq!(kinds, [MediaKind::Anime, MediaKind::Manga]);
+    assert_eq!(page.skipped, 1, "a work without a type is skipped");
+    // With a kind, the type is sent.
+    c.browse(
+        None,
+        &browse(
+            MediaKind::Manga,
+            DiscoverList::Trending,
+            DiscoverFilters::default(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(sent(&server, 1)["variables"]["type"], "MANGA");
+    // A format narrows a mixed list to its own kind.
+    let q = BrowseQuery {
+        kind: None,
+        ..browse(
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                format: Some(MediaFormat::Movie),
+                ..DiscoverFilters::default()
+            },
+        )
+    };
+    assert_eq!(browse_vars(&q)["format"], "MOVIE");
 }
 
 #[test]
@@ -515,7 +749,7 @@ fn filters_that_do_not_fit_are_refused_before_sending() {
             MediaKind::Anime,
             DiscoverList::Trending,
             DiscoverFilters {
-                genre: Some(" ".into()),
+                genres: vec![" ".into()],
                 ..DiscoverFilters::default()
             },
             "bad genre name",
@@ -524,7 +758,7 @@ fn filters_that_do_not_fit_are_refused_before_sending() {
             MediaKind::Anime,
             DiscoverList::Trending,
             DiscoverFilters {
-                genre: Some("a\nb".into()),
+                genres: vec!["a\nb".into()],
                 ..DiscoverFilters::default()
             },
             "bad genre name",
@@ -533,7 +767,7 @@ fn filters_that_do_not_fit_are_refused_before_sending() {
             MediaKind::Anime,
             DiscoverList::Trending,
             DiscoverFilters {
-                genre: Some("g".repeat(MAX_GENRE_LEN + 1)),
+                genres: vec!["g".repeat(MAX_GENRE_LEN + 1)],
                 ..DiscoverFilters::default()
             },
             "bad genre name",
@@ -554,6 +788,94 @@ fn filters_that_do_not_fit_are_refused_before_sending() {
         Err(Error::Invalid("page size out of range"))
     );
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn bad_names_searches_and_sorts_are_refused_before_sending() {
+    let (c, server) = client(vec![]);
+    let cases = [
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                tags: vec!["a\tb".into()],
+                ..DiscoverFilters::default()
+            },
+            "bad tag name",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                tags: (0..=MAX_FILTER_NAMES).map(|n| format!("Tag {n}")).collect(),
+                ..DiscoverFilters::default()
+            },
+            "too many genres or tags",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                genres: vec!["hentai".into()],
+                ..DiscoverFilters::default()
+            },
+            "an adult-only genre while adult works are out",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                sort: Some(DiscoverSort::Relevance),
+                ..DiscoverFilters::default()
+            },
+            "sorting by relevance needs a search",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                search: Some("   ".into()),
+                ..DiscoverFilters::default()
+            },
+            "empty search",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                search: Some("s".repeat(MAX_SEARCH_LEN + 1)),
+                ..DiscoverFilters::default()
+            },
+            "search text too long",
+        ),
+        (
+            MediaKind::Anime,
+            DiscoverList::Upcoming,
+            DiscoverFilters {
+                status: Some(ReleaseStatus::Finished),
+                ..DiscoverFilters::default()
+            },
+            "the upcoming list sets its own status",
+        ),
+    ];
+    for (kind, list, filters, why) in cases {
+        let q = browse(kind, list, filters);
+        assert_eq!(c.browse(None, &q), Err(Error::Invalid(why)), "{q:?}");
+    }
+    // The account allows adult works: an adult-only genre may go.
+    let mut q = browse(
+        MediaKind::Anime,
+        DiscoverList::Browse,
+        DiscoverFilters {
+            genres: vec!["Hentai".into()],
+            ..DiscoverFilters::default()
+        },
+    );
+    q.adult = AdultContent::Include;
+    assert!(server.requests().is_empty());
+    let (c, server) = client(vec![Canned::json(200, &page_json("media", &[], false))]);
+    c.browse(None, &q).unwrap();
+    assert_eq!(sent(&server, 0)["variables"]["genres"], json!(["Hentai"]));
 }
 
 #[test]
@@ -582,6 +904,8 @@ fn genres_keep_valid_names_once_and_flag_the_adult_only_one() {
         json!("x".repeat(65)),
         json!("y".repeat(64)),
         json!("   "),
+        json!("Odd\u{200b}Genre"),
+        json!("\u{200b}"),
     ];
     list.extend((0..200).map(|n| json!(format!("Genre {n}"))));
     let body = json!({ "data": { "GenreCollection": list } }).to_string();
@@ -591,8 +915,12 @@ fn genres_keep_valid_names_once_and_flag_the_adult_only_one() {
     let y = "y".repeat(64);
     assert_eq!(
         names(&genres[..5]),
-        ["Drama", "Hentai", "HENTAI", y.as_str(), "Genre 0"]
+        ["Drama", "Hentai", "HENTAI", y.as_str(), "Odd\u{200b}Genre"]
     );
+    // Sent back exactly as it came; only the label is cleaned, and a
+    // name with nothing to show is not offered.
+    assert_eq!(genres[4].label, "OddGenre");
+    assert_eq!(genres[5].name, "Genre 0");
     let adult: Vec<_> = genres.iter().filter(|g| g.adult_only).collect();
     let adult: Vec<_> = adult.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(adult, ["Hentai", "HENTAI"], "matched in any case");
@@ -654,6 +982,49 @@ fn the_schedule_is_read_and_marks_premieres_and_finales() {
         e[2].card.as_ref().unwrap().media.title.english.as_deref(),
         Some("Fiction 3")
     );
+}
+
+#[test]
+fn the_schedule_reads_each_works_banner_from_allowed_hosts_only() {
+    let with_banner = |id: u64, banner: Value| {
+        let mut c = card_json(id, false, Some(12));
+        c["bannerImage"] = banner;
+        c
+    };
+    let items = [
+        airing_json(
+            1,
+            1_900_000_000,
+            1,
+            Some(&with_banner(1, json!(img("banner.jpg")))),
+        ),
+        airing_json(
+            2,
+            1_900_000_100,
+            2,
+            Some(&with_banner(2, json!("javascript:alert(1)"))),
+        ),
+        airing_json(3, 1_900_000_200, 3, Some(&card_json(3, false, Some(12)))),
+    ];
+    let (c, server) = client(vec![Canned::json(
+        200,
+        &page_json("airingSchedules", &items, false),
+    )]);
+    let p = c
+        .airing(None, &airing(AiringScope::All, AdultContent::Exclude))
+        .unwrap();
+    assert!(
+        sent(&server, 0)["query"]
+            .as_str()
+            .unwrap()
+            .contains(" bannerImage } } } }")
+    );
+    let banners: Vec<Option<&str>> = p
+        .items
+        .iter()
+        .map(|e| e.banner.as_ref().map(crate::ImageUrl::as_str))
+        .collect();
+    assert_eq!(banners, [Some(img("banner.jpg").as_str()), None, None]);
 }
 
 #[test]
@@ -956,7 +1327,11 @@ fn titles_and_genres_lose_invisible_characters() {
     assert_eq!(card.media.title.native, None);
     assert_eq!(card.genres, ["Drama", "Mys tery"]);
     assert_eq!(card.media.synonyms, ["Other Name"]);
-    assert_eq!(names(&c.genres().unwrap()), ["Romance"]);
+    // A genre is sent back as it came and shown by its cleaned label;
+    // one with nothing to show is left out.
+    let genres = c.genres().unwrap();
+    assert_eq!(names(&genres), ["Ro\u{202e}mance"]);
+    assert_eq!(genres[0].label, "Romance");
 }
 
 #[test]
@@ -969,4 +1344,302 @@ fn the_enum_tables_have_no_duplicates() {
     assert!(unique(&FORMATS));
     assert!(unique(&RELEASE_STATUSES));
     assert!(unique(&SEASONS));
+}
+
+// --- Discover's advanced filters ---------------------------------------------
+
+fn range(min: Option<u32>, max: Option<u32>) -> crate::CountRange {
+    crate::CountRange { min, max }
+}
+
+#[test]
+fn several_formats_and_statuses_are_sent_as_lists() {
+    let f = DiscoverFilters {
+        formats: vec![MediaFormat::Tv, MediaFormat::Movie],
+        statuses: vec![ReleaseStatus::Releasing, ReleaseStatus::Finished],
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Anime, DiscoverList::Browse, f)),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"],
+                "formats": ["TV", "MOVIE"], "statuses": ["RELEASING", "FINISHED"] })
+    );
+    // A status list keeps the announced works the newest order leaves
+    // out by default: it says which it wants.
+    let f = DiscoverFilters {
+        sort: Some(DiscoverSort::Newest),
+        statuses: vec![ReleaseStatus::NotYetReleased],
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Anime, DiscoverList::Browse, f)),
+        json!({ "sort": ["START_DATE_DESC", "ID"], "statuses": ["NOT_YET_RELEASED"] })
+    );
+}
+
+#[test]
+fn every_advanced_filter_sends_its_exact_variables() {
+    let f = DiscoverFilters {
+        genres: vec!["Drama".into()],
+        genres_excluded: vec!["Comedy".into()],
+        tags: vec!["Time Skip".into()],
+        tags_excluded: vec!["Found Family".into()],
+        min_tag_rank: Some(60),
+        country: Some(crate::Country::SouthKorea),
+        sources: vec![
+            crate::SourceMaterial::Manga,
+            crate::SourceMaterial::WebNovel,
+        ],
+        years: range(Some(2010), Some(2026)),
+        episodes: range(Some(12), Some(26)),
+        duration: range(None, Some(30)),
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Anime, DiscoverList::Browse, f)),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"],
+                "genres": ["Drama"], "genresNot": ["Comedy"],
+                "tags": ["Time Skip"], "tagsNot": ["Found Family"], "minTagRank": 60,
+                "country": "KR", "sources": ["MANGA", "WEB_NOVEL"],
+                "startAfter": 20_099_999, "startBefore": 20_269_999,
+                "episodesAbove": 11, "episodesBelow": 27, "durationBelow": 31 })
+    );
+    let f = DiscoverFilters {
+        chapters: range(Some(50), None),
+        volumes: range(Some(1), Some(10)),
+        country: Some(crate::Country::Japan),
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Manga, DiscoverList::Browse, f)),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"], "country": "JP",
+                "chaptersAbove": 49, "volumesAbove": 0, "volumesBelow": 11 })
+    );
+    // A lower bound of 0 is no bound.
+    let f = DiscoverFilters {
+        episodes: range(Some(0), None),
+        country: Some(crate::Country::China),
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Anime, DiscoverList::Browse, f)),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"], "country": "CN" })
+    );
+}
+
+#[test]
+fn a_year_and_a_range_of_years_both_hold() {
+    let f = DiscoverFilters {
+        year: Some(2031),
+        years: range(Some(2020), Some(2040)),
+        country: Some(crate::Country::Taiwan),
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Anime, DiscoverList::Browse, f)),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"], "country": "TW",
+                "startAfter": 20_309_999, "startBefore": 20_319_999 })
+    );
+    // With a season, the season's year goes as its own, and the range as
+    // start dates.
+    let f = DiscoverFilters {
+        year: Some(2031),
+        season: Some(Season::Fall),
+        years: range(None, Some(2035)),
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Anime, DiscoverList::Browse, f)),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"],
+                "season": "FALL", "seasonYear": 2031, "startBefore": 20_359_999 })
+    );
+}
+
+#[test]
+fn the_list_filter_goes_only_with_a_token() {
+    for on in [true, false] {
+        let (c, server) = client(vec![Canned::json(200, &page_json("media", &[], false))]);
+        let q = browse(
+            MediaKind::Anime,
+            DiscoverList::Browse,
+            DiscoverFilters {
+                on_list: Some(on),
+                ..DiscoverFilters::default()
+            },
+        );
+        c.browse(Some(&token()), &q).unwrap();
+        assert_eq!(sent(&server, 0)["variables"]["onList"], json!(on));
+        assert_eq!(
+            c.browse(None, &q),
+            Err(Error::Invalid("the list filter needs a login"))
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[test]
+fn a_list_narrowed_to_works_sends_their_ids() {
+    let ids = |n: u64| Some((1..=n).map(RemoteId).collect::<Vec<_>>());
+    let f = DiscoverFilters {
+        ids: ids(3),
+        genres: vec!["Drama".into()],
+        ..DiscoverFilters::default()
+    };
+    assert_eq!(
+        browse_vars(&browse(MediaKind::Anime, DiscoverList::Browse, f)),
+        json!({ "sort": ["TRENDING_DESC", "POPULARITY_DESC", "ID"], "ids": [1, 2, 3],
+                "genres": ["Drama"] })
+    );
+    // None to narrow to: nothing, without a request; too many: refused.
+    let (c, server) = client(vec![]);
+    let mut q = browse(
+        MediaKind::Anime,
+        DiscoverList::Browse,
+        DiscoverFilters {
+            ids: Some(Vec::new()),
+            ..DiscoverFilters::default()
+        },
+    );
+    let page = c.browse(None, &q).unwrap();
+    assert!(page.items.is_empty() && !page.has_next);
+    q.filters.ids = ids(MAX_IDS as u64 + 1);
+    assert_eq!(
+        c.browse(None, &q),
+        Err(Error::Invalid("too many works to narrow by"))
+    );
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn bad_advanced_filters_are_refused_before_sending() {
+    let (c, server) = client(vec![]);
+    let cases = [
+        (
+            DiscoverFilters {
+                episodes: range(Some(30), Some(10)),
+                ..DiscoverFilters::default()
+            },
+            "an empty range of counts",
+        ),
+        (
+            DiscoverFilters {
+                years: range(Some(2030), Some(2010)),
+                ..DiscoverFilters::default()
+            },
+            "an empty range of years",
+        ),
+        (
+            DiscoverFilters {
+                years: range(Some(0), None),
+                ..DiscoverFilters::default()
+            },
+            "year out of range",
+        ),
+        (
+            DiscoverFilters {
+                min_tag_rank: Some(101),
+                ..DiscoverFilters::default()
+            },
+            "a tag rank is a percentage",
+        ),
+        (
+            DiscoverFilters {
+                formats: vec![MediaFormat::Tv, MediaFormat::Manga],
+                ..DiscoverFilters::default()
+            },
+            "the format belongs to the other kind",
+        ),
+        (
+            DiscoverFilters {
+                genres_excluded: vec!["bad\nname".into()],
+                ..DiscoverFilters::default()
+            },
+            "bad genre name",
+        ),
+    ];
+    for (f, why) in cases {
+        let q = browse(MediaKind::Anime, DiscoverList::Browse, f);
+        assert_eq!(c.browse(None, &q), Err(Error::Invalid(why)));
+    }
+    let upcoming = browse(
+        MediaKind::Anime,
+        DiscoverList::Upcoming,
+        DiscoverFilters {
+            statuses: vec![ReleaseStatus::Finished],
+            ..DiscoverFilters::default()
+        },
+    );
+    assert_eq!(
+        c.browse(None, &upcoming),
+        Err(Error::Invalid("the upcoming list sets its own status"))
+    );
+    assert!(server.requests().is_empty());
+}
+
+fn studio_json(ids: &[Value], has_next: bool) -> String {
+    json!({ "data": { "Studio": { "media": {
+        "pageInfo": { "hasNextPage": has_next }, "nodes": ids } } } })
+    .to_string()
+}
+
+#[test]
+fn a_studios_works_are_read_by_page_as_ids() {
+    let body = studio_json(
+        &[
+            json!({ "id": 5 }),
+            json!(null),
+            json!({ "id": "x" }),
+            json!({ "id": 9 }),
+        ],
+        true,
+    );
+    let (c, server) = client(vec![Canned::json(200, &body)]);
+    let page = c
+        .studio_media(
+            None,
+            crate::StudioId(4),
+            PageRequest {
+                page: 2,
+                per_page: 25,
+            },
+        )
+        .unwrap();
+    assert_eq!(page.items, vec![RemoteId(5), RemoteId(9)]);
+    assert!(page.has_next);
+    assert_eq!((page.page, page.skipped), (2, 1));
+    let body = sent(&server, 0);
+    assert_eq!(body["query"], queries::STUDIO_MEDIA);
+    assert_eq!(
+        body["variables"],
+        json!({ "id": 4, "page": 2, "perPage": 25, "sort": ["POPULARITY_DESC", "ID"] })
+    );
+}
+
+#[test]
+fn a_missing_studio_is_not_found_and_big_pages_are_refused() {
+    let none = json!({ "data": { "Studio": null } }).to_string();
+    let (c, server) = client(vec![Canned::json(200, &none)]);
+    assert_eq!(
+        c.studio_media(None, crate::StudioId(4), PageRequest::first(25)),
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        c.studio_media(None, crate::StudioId(4), PageRequest::first(26)),
+        Err(Error::Invalid("page size out of range"))
+    );
+    assert_eq!(
+        c.studio_media(None, crate::StudioId(u64::MAX), PageRequest::first(25)),
+        Err(Error::Invalid("studio id out of range"))
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn the_country_table_has_no_duplicates() {
+    let names: std::collections::HashSet<_> = COUNTRIES.iter().map(|(n, _)| *n).collect();
+    let values: std::collections::HashSet<_> = COUNTRIES.iter().map(|(_, v)| *v).collect();
+    assert_eq!(
+        (names.len(), values.len()),
+        (COUNTRIES.len(), COUNTRIES.len())
+    );
 }

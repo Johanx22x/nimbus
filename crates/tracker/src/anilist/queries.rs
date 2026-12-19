@@ -28,16 +28,17 @@ macro_rules! card_fields {
 }
 
 /// The fields read for every list entry, with the two cover sizes the
-/// app draws (the largest, and the next as a fallback) and the banner, so
+/// app draws (the largest, and the next as a fallback), the cover's
+/// colour for its placeholder, and the banner, so
 /// a work in the user's list shows its art without a catalogue read.
 macro_rules! entry_fields {
     () => {
         concat!(
-            "id status progress progressVolumes score(format: POINT_100) updatedAt ",
+            "id status progress progressVolumes score(format: POINT_100) ownScore: score updatedAt ",
             "hiddenFromStatusLists customLists repeat priority private notes advancedScores ",
             "startedAt { year month day } completedAt { year month day } media { ",
             media_fields!(),
-            " coverImage { extraLarge large } bannerImage }"
+            " coverImage { extraLarge large color } bannerImage }"
         )
     };
 }
@@ -69,9 +70,10 @@ macro_rules! list_option_fields {
         )
     };
 }
-/// Who the token belongs to, with the account's own adult content
-/// option, so the app can follow it.
-pub const VIEWER: &str = "query Viewer { Viewer { id name options { displayAdultContent } } }";
+/// Who the token belongs to, with the account's own adult content and
+/// title language options, so the app can follow them, and its profile
+/// picture.
+pub const VIEWER: &str = "query Viewer { Viewer { id name options { displayAdultContent titleLanguage } avatar { large medium } } }";
 
 /// A user's whole list of one type, grouped by status (and custom lists).
 pub const LIST: &str = concat!(
@@ -123,7 +125,7 @@ pub const LIST_OPTIONS: &str = concat!(
 pub const MEDIA_DETAILS: &str = concat!(
     "query MediaDetails($id: Int!, $type: MediaType!) { Media(id: $id, type: $type) { ",
     card_fields!(),
-    " description(asHtml: false) bannerImage ",
+    " description(asHtml: false) bannerImage updatedAt isFavourite ",
     "startDate { year month day } endDate { year month day } ",
     "mediaListEntry { ",
     entry_fields!(),
@@ -131,19 +133,43 @@ pub const MEDIA_DETAILS: &str = concat!(
 );
 
 /// One page of works: a text search or a Discover list. Every filter is
-/// optional; a variable left out of the request does not filter. Both
-/// date bounds are exclusive, like the airing time bounds (measured).
+/// optional, the type too (a mixed list); a variable left out of the
+/// request does not filter. Both date bounds are exclusive, like the
+/// airing time bounds (measured), and so are the count bounds.
 pub const MEDIA_PAGE: &str = concat!(
-    "query MediaPage($page: Int!, $perPage: Int!, $type: MediaType!, $search: String, ",
-    "$sort: [MediaSort], $format: MediaFormat, $status: MediaStatus, $genre: String, ",
+    "query MediaPage($page: Int!, $perPage: Int!, $type: MediaType, $search: String, ",
+    "$sort: [MediaSort], $format: MediaFormat, $formats: [MediaFormat], ",
+    "$status: MediaStatus, $statuses: [MediaStatus], ",
+    "$statusNot: MediaStatus, $genres: [String], $genresNot: [String], ",
+    "$tags: [String], $tagsNot: [String], $minTagRank: Int, ",
     "$season: MediaSeason, $seasonYear: Int, $startAfter: FuzzyDateInt, ",
-    "$startBefore: FuzzyDateInt, $isAdult: Boolean) { ",
+    "$startBefore: FuzzyDateInt, $country: CountryCode, $sources: [MediaSource], ",
+    "$episodesAbove: Int, $episodesBelow: Int, $durationAbove: Int, $durationBelow: Int, ",
+    "$chaptersAbove: Int, $chaptersBelow: Int, $volumesAbove: Int, $volumesBelow: Int, ",
+    "$onList: Boolean, $ids: [Int], $isAdult: Boolean) { ",
     "Page(page: $page, perPage: $perPage) { pageInfo { hasNextPage } ",
-    "media(type: $type, search: $search, sort: $sort, format: $format, status: $status, ",
-    "genre: $genre, season: $season, seasonYear: $seasonYear, ",
-    "startDate_greater: $startAfter, startDate_lesser: $startBefore, isAdult: $isAdult) { ",
+    "media(type: $type, search: $search, sort: $sort, format: $format, format_in: $formats, ",
+    "status: $status, status_in: $statuses, status_not: $statusNot, ",
+    "genre_in: $genres, genre_not_in: $genresNot, tag_in: $tags, tag_not_in: $tagsNot, ",
+    "minimumTagRank: $minTagRank, season: $season, seasonYear: $seasonYear, ",
+    "startDate_greater: $startAfter, startDate_lesser: $startBefore, ",
+    "countryOfOrigin: $country, source_in: $sources, ",
+    "episodes_greater: $episodesAbove, episodes_lesser: $episodesBelow, ",
+    "duration_greater: $durationAbove, duration_lesser: $durationBelow, ",
+    "chapters_greater: $chaptersAbove, chapters_lesser: $chaptersBelow, ",
+    "volumes_greater: $volumesAbove, volumes_lesser: $volumesBelow, ",
+    "onList: $onList, id_in: $ids, isAdult: $isAdult) { ",
     card_fields!(),
     " } } }"
+);
+
+/// One page of a studio's works, by id only: what a Discover list is
+/// then narrowed to with `id_in`. The tracker caps these pages at 25
+/// (measured).
+pub const STUDIO_MEDIA: &str = concat!(
+    "query StudioMedia($id: Int!, $page: Int!, $perPage: Int!, $sort: [MediaSort]) { ",
+    "Studio(id: $id) { media(page: $page, perPage: $perPage, sort: $sort) { ",
+    "pageInfo { hasNextPage } nodes { id } } } }"
 );
 
 /// One page of the episodes airing strictly between `$after` and
@@ -156,25 +182,45 @@ pub const AIRING: &str = concat!(
     "mediaId_in: $mediaIds, sort: $sort) { ",
     "id airingAt episode mediaId media { ",
     card_fields!(),
-    " } } } }"
+    " bannerImage } } } }"
 );
 
 /// Every genre name the tracker filters by.
 pub const GENRES: &str = "query Genres { GenreCollection }";
 
+/// Every tag the tracker filters by, with its group and adult flag.
+pub const TAGS: &str = "query Tags { MediaTagCollection { name category isAdult } }";
+
 // The mutations below are never run against the live API in tests: the
 // schema check validates them by introspection only.
 
 /// Creates or changes one list entry. Variables that are left out are not
-/// changed.
+/// changed. `$score` is in the account's own format, `$scoreRaw` the
+/// 100-point copy (sent only when the format changed since the edit); a
+/// date is cleared by a `FuzzyDateInput` whose parts are all null.
 pub const SAVE_ENTRY: &str = concat!(
     "mutation Save($id: Int, $mediaId: Int!, $status: MediaListStatus, $progress: Int, ",
-    "$progressVolumes: Int, $customLists: [String]) { ",
+    "$progressVolumes: Int, $customLists: [String], $score: Float, $scoreRaw: Int, ",
+    "$repeat: Int, $notes: String, $private: Boolean, $hiddenFromStatusLists: Boolean, ",
+    "$startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) { ",
     "SaveMediaListEntry(id: $id, mediaId: $mediaId, status: $status, progress: $progress, ",
-    "progressVolumes: $progressVolumes, customLists: $customLists) { ",
+    "progressVolumes: $progressVolumes, customLists: $customLists, score: $score, ",
+    "scoreRaw: $scoreRaw, repeat: $repeat, notes: $notes, private: $private, ",
+    "hiddenFromStatusLists: $hiddenFromStatusLists, startedAt: $startedAt, ",
+    "completedAt: $completedAt) { ",
     entry_fields!(),
     " } }"
 );
+
+/// Whether the logged-in user has a work among their favourites.
+pub const FAVOURITE: &str = "query Favourite($id: Int!, $type: MediaType!) { \
+    Media(id: $id, type: $type) { id isFavourite isFavouriteBlocked } }";
+
+/// Flips one work's favourite. A toggle, never idempotent: always read
+/// [`FAVOURITE`] first and after.
+pub const TOGGLE_FAVOURITE: &str = "mutation ToggleFavourite($animeId: Int, $mangaId: Int) { \
+    ToggleFavourite(animeId: $animeId, mangaId: $mangaId) { \
+    anime(page: 1, perPage: 1) { pageInfo { total } } } }";
 
 /// Writes the list options of both kinds, each sent whole as just read,
 /// with only the intended `customLists` changed. Always preceded and
@@ -195,7 +241,7 @@ pub const DELETE_ENTRY: &str =
     "mutation DeleteEntry($id: Int!) { DeleteMediaListEntry(id: $id) { deleted } }";
 
 /// Every operation, with its name, for the schema check.
-pub const ALL: [(&str, &str); 14] = [
+pub const ALL: [(&str, &str); 18] = [
     ("VIEWER", VIEWER),
     ("LIST", LIST),
     ("MEDIA", MEDIA),
@@ -204,10 +250,14 @@ pub const ALL: [(&str, &str); 14] = [
     ("LIST_OPTIONS", LIST_OPTIONS),
     ("MEDIA_DETAILS", MEDIA_DETAILS),
     ("MEDIA_PAGE", MEDIA_PAGE),
+    ("STUDIO_MEDIA", STUDIO_MEDIA),
     ("AIRING", AIRING),
     ("GENRES", GENRES),
+    ("TAGS", TAGS),
     ("SAVE_ENTRY", SAVE_ENTRY),
     ("SET_LIST_OPTIONS", SET_LIST_OPTIONS),
     ("DELETE_CUSTOM_LIST", DELETE_CUSTOM_LIST),
     ("DELETE_ENTRY", DELETE_ENTRY),
+    ("FAVOURITE", FAVOURITE),
+    ("TOGGLE_FAVOURITE", TOGGLE_FAVOURITE),
 ];

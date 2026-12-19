@@ -21,7 +21,19 @@ use tracker::{
 };
 
 use super::*;
-use crate::services::session::{FakeSecrets, Fixed, Signed};
+use crate::services::{
+    activity::{self, Activity, Network, Problem, Reach, SyncActivity},
+    session::{FakeSecrets, Fixed, Signed},
+};
+
+/// What the activity indicator makes of `status` while online and idle.
+fn shown(status: &SyncStatus) -> Activity {
+    activity::summarize(status, &SyncActivity::default(), Network::Online, &[])
+}
+
+fn quiet(status: &SyncStatus) -> bool {
+    matches!(shown(status), Activity::Idle { .. })
+}
 
 pub(crate) struct Fixture {
     pub dir: tempfile::TempDir,
@@ -81,6 +93,8 @@ pub(crate) fn fixture() -> Fixture {
         id: UserId(7),
         name: "example-reader".into(),
         display_adult: None,
+        title_language: None,
+        avatar: None,
     }));
     fake.put_entry(fake::entry(
         MediaKind::Manga,
@@ -170,17 +184,49 @@ fn now() -> SystemTime {
     SystemTime::now()
 }
 
+/// The account's picture is read with the account, when the session
+/// opens (at start, after signing in again), and not on every pass.
+#[test]
+fn the_session_carries_the_accounts_picture_as_last_read() {
+    let f = fixture();
+    let picture = |path: &str| {
+        let host = "img.example.test";
+        tracker::ImageUrl::parse(&format!("https://{host}/{path}"), &[host])
+    };
+    let avatar = |e: &mut Engine| match e.cycle(now()).status.session {
+        SessionState::SignedIn { avatar, .. } => avatar,
+        other => panic!("not signed in: {other:?}"),
+    };
+    let mut e = engine(&f, true);
+    assert_eq!(avatar(&mut e), None, "an account without one");
+    let mut me = f.fake.viewer(&token()).unwrap();
+    me.avatar = picture("avatar/a.png");
+    f.fake.switch_account(me.clone());
+    assert_eq!(avatar(&mut e), None, "an open session is not read again");
+    let mut e = engine(&f, true);
+    assert_eq!(avatar(&mut e), picture("avatar/a.png"), "read at start");
+    me.avatar = picture("avatar/b.png");
+    f.fake.switch_account(me.clone());
+    let mut e = engine(&f, true);
+    assert_eq!(avatar(&mut e), picture("avatar/b.png"), "a new one");
+    me.avatar = None;
+    f.fake.switch_account(me);
+    let mut e = engine(&f, true);
+    assert_eq!(avatar(&mut e), None, "taken away");
+}
+
 #[test]
 fn a_pass_links_by_title_within_the_kind_and_mirrors_the_entry() {
     let f = fixture();
     let mut e = engine(&f, true);
     let report = e.cycle(now());
     assert!(report.links_changed);
-    assert_eq!(report.status.notice(), None);
+    assert!(quiet(&report.status));
     assert_eq!(
         report.status.session,
         SessionState::SignedIn {
-            name: "example-reader".into()
+            name: "example-reader".into(),
+            avatar: None,
         }
     );
     let remote = report.remote.unwrap();
@@ -246,13 +292,21 @@ fn offline_changes_wait_and_go_out_once_the_tracker_answers() {
 
     f.fake.set_offline(true);
     let report = e.cycle(now());
-    assert_eq!(report.status.notice(), Some(Notice::Waiting(1)));
+    assert_eq!(
+        shown(&report.status),
+        Activity::Syncing {
+            pending: 1,
+            running: false
+        }
+    );
     assert!(report.retry_in.is_some(), "a transport error is retried");
+    assert_eq!(report.reach, Reach::Unreachable, "offline is told apart");
     assert_eq!(f.fake.writes(), Vec::<FakeWrite>::new());
 
     f.fake.set_offline(false);
     let report = e.cycle(now());
-    assert_eq!(report.status.notice(), None);
+    assert!(quiet(&report.status));
+    assert_eq!(report.reach, Reach::Answered);
     assert_eq!(f.fake.writes().len(), 1);
 }
 
@@ -284,7 +338,10 @@ fn a_refused_token_shows_expired_sign_in_and_keeps_changes() {
     f.fake.fail_next(Error::Unauthorized);
     let report = e.cycle(now());
     assert_eq!(report.status.session, SessionState::Expired);
-    assert_eq!(report.status.notice(), Some(Notice::SignInExpired));
+    assert_eq!(
+        shown(&report.status),
+        Activity::Error(Problem::SignInExpired)
+    );
     assert_eq!(report.retry_in, None, "a refused token is not retried");
     assert_eq!(report.status.pending, 1);
 }
@@ -295,8 +352,9 @@ fn without_a_token_nothing_is_sent_and_the_sidebar_stays_quiet() {
     let mut e = engine(&f, false);
     let report = e.cycle(now());
     assert_eq!(report.status.session, SessionState::SignedOut);
-    assert_eq!(report.status.notice(), None);
+    assert!(quiet(&report.status));
     assert_eq!(f.fake.calls(), 0);
+    assert_eq!(report.reach, Reach::NotTried);
 }
 
 #[test]
@@ -373,16 +431,72 @@ fn update_counts(f: &Fixture) -> Vec<u32> {
         .collect()
 }
 
+/// "Lantern Atlas" on the tracker as `status` at `count`.
+fn atlas_on_tracker(f: &Fixture, status: ListStatus, count: u32) {
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        status,
+        count,
+    ));
+}
+
 #[test]
 fn progress_read_before_the_work_was_linked_reaches_the_tracker() {
     let f = fixture();
+    // Planned, with no progress there: a catch-up, without asking.
+    atlas_on_tracker(&f, ListStatus::Planning, 0);
     let mut e = engine(&f, true);
     let chapters = chapters_of(&f.store, "Lantern Atlas");
     for (at, c) in (10..).zip(chapters.iter().take(3)) {
         assert!(!e.record_progress(*c, read(at)).unwrap(), "not linked yet");
     }
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [3]);
+    assert_eq!(report.status.conflicts, []);
+}
+
+#[test]
+fn progress_read_before_linking_over_a_lower_tracker_value_asks() {
+    let f = fixture();
+    // At 1 on the tracker, read to 3 here long ago.
+    let mut e = engine(&f, true);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), Vec::<u32>::new(), "nothing was written");
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1);
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (3, 1));
+    // Linked all the same, and asked once: the next pass asks the same.
+    assert!(f.store.link(atlas(&f), e.key()).unwrap().is_some());
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts.len(), 1);
+    assert_eq!(update_counts(&f), Vec::<u32>::new());
+    // Keeping this device sends the 3.
+    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
     e.cycle(now());
     assert_eq!(update_counts(&f), [3]);
+}
+
+#[test]
+fn progress_read_before_linking_at_or_below_the_tracker_just_links() {
+    let f = fixture();
+    atlas_on_tracker(&f, ListStatus::Current, 3);
+    let mut e = engine(&f, true);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(2)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    let report = e.cycle(now());
+    assert_eq!(
+        (update_counts(&f), report.status.conflicts),
+        (vec![], vec![])
+    );
+    assert!(f.store.link(atlas(&f), e.key()).unwrap().is_some());
 }
 
 #[test]
@@ -463,6 +577,7 @@ fn progress_is_recorded_even_when_its_update_cannot_be_worked_out() {
 #[test]
 fn the_catch_up_is_queued_before_the_link_is_stored() {
     let f = fixture();
+    atlas_on_tracker(&f, ListStatus::Planning, 0);
     let mut e = engine(&f, true);
     let chapters = chapters_of(&f.store, "Lantern Atlas");
     for (at, c) in (10..).zip(chapters.iter().take(3)) {
@@ -505,6 +620,8 @@ fn given_up_changes_never_crowd_out_new_ones() {
         id: OWNER,
         name: "example-reader".into(),
         display_adult: None,
+        title_language: None,
+        avatar: None,
     }));
     for n in 1..=22 {
         fake.put_entry(fake::entry(
@@ -570,6 +687,11 @@ fn a_transport_error_on_a_push_keeps_the_change_untried_and_retries() {
     f.fake
         .refuse_updates(RemoteId(10), Error::Transport("connection reset".into()));
     let report = e.cycle(now());
+    assert_eq!(
+        report.reach,
+        Reach::Unreachable,
+        "the lists were read, but the push could not reach the tracker"
+    );
     assert!(
         report.retry_in.is_some(),
         "a failure that may pass is retried"
@@ -605,7 +727,10 @@ fn a_kept_session_whose_token_ran_out_is_not_used() {
     let calls = f.fake.calls();
     let report = e.cycle(at(1_700_000_100 + 1));
     assert_eq!(report.status.session, SessionState::Expired);
-    assert_eq!(report.status.notice(), Some(Notice::SignInExpired));
+    assert_eq!(
+        shown(&report.status),
+        Activity::Error(Problem::SignInExpired)
+    );
     assert_eq!(f.fake.calls(), calls, "the expired token was not sent");
 }
 
@@ -630,7 +755,13 @@ fn a_change_refused_for_good_fails_alone_and_stops_after_max_attempts() {
     let report = e.cycle(now());
     assert_eq!(update_counts(&f), [1], "the other change still went");
     assert_eq!(report.retry_in, None, "a refusal is not retried on a timer");
-    assert_eq!(report.status.notice(), Some(Notice::Waiting(1)));
+    assert_eq!(
+        shown(&report.status),
+        Activity::Syncing {
+            pending: 1,
+            running: false
+        }
+    );
 
     for _ in 1..MAX_ATTEMPTS {
         e.cycle(now());
@@ -638,7 +769,7 @@ fn a_change_refused_for_good_fails_alone_and_stops_after_max_attempts() {
     let report = e.cycle(now());
     assert_eq!(report.status.pending, 0);
     assert_eq!(report.status.refused, 1);
-    assert_eq!(report.status.notice(), Some(Notice::Refused(1)));
+    assert_eq!(shown(&report.status), Activity::Error(Problem::Refused(1)));
     let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
     assert_eq!(rows.len(), 1, "a refused change is kept");
     assert_eq!(rows[0].attempts, MAX_ATTEMPTS, "and no longer sent");
@@ -838,6 +969,8 @@ fn viewer(id: UserId, name: &str) -> Viewer {
         id,
         name: name.into(),
         display_adult: None,
+        title_language: None,
+        avatar: None,
     }
 }
 
@@ -904,7 +1037,8 @@ fn another_account_gets_nothing_of_the_last_ones() {
     assert_eq!(
         report.status.session,
         SessionState::SignedIn {
-            name: "second-reader".into()
+            name: "second-reader".into(),
+            avatar: None,
         }
     );
     assert_eq!(f.fake.writes().len(), before, "nothing was written to it");
@@ -1470,4 +1604,783 @@ fn a_sign_out_whose_note_cannot_be_written_still_closes_the_session() {
     );
     assert_eq!(e.signed_in_account().get(), Signed::Nobody);
     assert!(!session_open(&f, &e));
+}
+
+/// "Lantern Atlas" linked at 1, read to 3 here, and reset to 0 on the
+/// tracker meanwhile (ADR 0016): both changed the progress, one down.
+pub(crate) fn reset_while_reading(f: &Fixture, e: &mut Engine) {
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Repeating,
+        0,
+    ));
+}
+
+pub(crate) fn atlas(f: &Fixture) -> WorkId {
+    f.store
+        .works(None)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.title == "Lantern Atlas")
+        .unwrap()
+        .id
+}
+
+#[test]
+fn a_reset_on_the_tracker_against_reading_here_waits_for_the_user() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    let report = e.cycle(now());
+    e.cycle(now());
+    assert_eq!(update_counts(&f), Vec::<u32>::new(), "nothing was sent");
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(c[0].work, atlas(&f));
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (3, 0));
+    assert_eq!(c[0].base.progress, 1);
+    assert!(
+        c[0].progress && !c[0].status,
+        "the status followed the tracker"
+    );
+    assert!(c[0].device.changed_at.is_some());
+    // Held, not dropped.
+    assert_eq!(report.status.pending, 1);
+    // The link keeps the base the conflict was found against.
+    let link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_progress, Some(1));
+}
+
+#[test]
+fn a_waiting_conflict_outlives_a_restart() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    e.cycle(now());
+    drop(e);
+    // A new run, before any pass or any call to the tracker.
+    let calls = f.fake.calls();
+    let e = engine(&f, true);
+    assert_eq!(e.current_status().conflicts.len(), 1);
+    assert_eq!(f.fake.calls(), calls);
+}
+
+#[test]
+fn keeping_this_device_sends_its_progress() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    e.cycle(now());
+    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [3]);
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    assert_eq!(f.fake.entries(MediaKind::Manga)[0].progress.count, 3);
+}
+
+#[test]
+fn keeping_the_tracker_drops_the_held_change() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    e.cycle(now());
+    assert!(e.resolve_conflict(atlas(&f), Keep::Tracker, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), Vec::<u32>::new());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    let link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_progress, Some(0));
+    assert!(
+        !e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap(),
+        "nothing left to settle"
+    );
+}
+
+#[test]
+fn two_statuses_chosen_on_both_sides_wait_for_the_user() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    f.store
+        .outbox_enqueue(
+            atlas(&f),
+            e.key(),
+            ProgressUpdate {
+                chapters: 1,
+                volumes: None,
+                status: Some(domain::tracker::ListStatus::Paused),
+            },
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Dropped,
+        1,
+    ));
+    let report = e.cycle(now());
+    assert_eq!(f.fake.writes(), Vec::<FakeWrite>::new());
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1);
+    assert!(c[0].status && !c[0].progress);
+    assert_eq!(
+        (c[0].device.status, c[0].tracker.status),
+        (
+            domain::tracker::ListStatus::Paused,
+            domain::tracker::ListStatus::Dropped
+        )
+    );
+}
+
+#[test]
+fn progress_raised_on_both_sides_goes_up_without_asking() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(4)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        2,
+    ));
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(update_counts(&f), [4]);
+}
+
+#[test]
+fn another_accounts_conflicts_are_never_shown_or_settled() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    reset_while_reading(&f, &mut e);
+    assert_eq!(e.cycle(now()).status.conflicts.len(), 1);
+    e.sign_out();
+    assert_eq!(e.current_status().conflicts, [], "nobody is signed in");
+    f.fake.switch_account(viewer(OTHER, "second-reader"));
+    sign_in(&f, &mut e);
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    assert!(!e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
+    // The first account back finds it waiting.
+    e.sign_out();
+    f.fake.switch_account(viewer(OWNER, "example-reader"));
+    sign_in(&f, &mut e);
+    assert_eq!(e.current_status().conflicts.len(), 1);
+}
+
+/// One pass keeps the lists: a later run shows them before it asks the
+/// tracker anything (ADR 0016).
+#[test]
+fn a_new_run_shows_the_lists_last_seen_without_calling_the_tracker() {
+    let f = fixture();
+    let mut cover = fake::entry(MediaKind::Anime, 12, "Kite Season", ListStatus::Current, 3);
+    cover.cover = tracker::ImageUrl::parse(
+        &format!("https://{}/cover/12.jpg", fake::IMAGE_HOST),
+        &[fake::IMAGE_HOST],
+    );
+    f.fake.put_entry(cover.clone());
+    engine(&f, true).cycle(now());
+    let calls = f.fake.calls();
+    let mut e = engine(&f, true);
+    let lists = e.warm_start().expect("the lists last seen");
+    assert_eq!(f.fake.calls(), calls, "no call to the tracker");
+    assert_eq!(lists.owner, Some(OWNER));
+    assert_eq!(lists.entries.len(), 3);
+    let kite = lists
+        .entries
+        .iter()
+        .find(|x| x.media.id == RemoteId(12))
+        .expect("the tracker-only work");
+    assert_eq!(kite.cover, cover.cover);
+    assert_eq!(lists.custom_lists[&MediaKind::Manga], ["Weekend reads"]);
+    // The pass replaces them, and keeps the session.
+    let report = e.cycle(now());
+    assert!(report.remote.is_some());
+    assert_eq!(e.take_ended(), None);
+}
+
+#[test]
+fn signing_out_forgets_the_lists_last_seen() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.sign_out();
+    assert!(engine(&f, true).warm_start().is_none());
+    // Gone from the database, not only hidden: the owner on record
+    // back finds nothing either.
+    f.store
+        .claim_tracker(
+            e.key(),
+            &account_id(UserId(7)),
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    assert_eq!(f.store.remote_lists(e.key()).unwrap(), None);
+}
+
+#[test]
+fn a_start_shows_no_lists_once_a_sign_out_is_noted() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    assert!(engine(&f, true).warm_start().is_some());
+    // Noted as signed out, with the lists still stored (a crash between
+    // the two writes, say): they are not shown.
+    f.store.set_signed_out(e.key(), true).unwrap();
+    assert!(f.store.remote_lists(e.key()).unwrap().is_some());
+    assert!(engine(&f, true).warm_start().is_none());
+    // Nor without an account on record.
+    let g = fixture();
+    assert!(engine(&g, true).warm_start().is_none());
+}
+
+#[test]
+fn the_base_comes_from_the_lists_last_seen_before_the_link() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    // The link mirrors something older than the lists the pass kept.
+    let mut link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    link.status = Some(domain::tracker::ListStatus::Paused);
+    f.store.set_link(link).unwrap();
+    f.store
+        .outbox_enqueue(
+            atlas(&f),
+            e.key(),
+            ProgressUpdate {
+                chapters: 1,
+                volumes: None,
+                status: Some(domain::tracker::ListStatus::Dropped),
+            },
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    let report = e.cycle(now());
+    // Against the lists (Current) only this device changed the status;
+    // against the link (Paused) both would have, and it would ask.
+    assert_eq!(report.status.conflicts, []);
+    assert!(
+        f.fake
+            .entries(MediaKind::Manga)
+            .iter()
+            .any(|x| x.media.id == RemoteId(10) && x.status == ListStatus::Dropped)
+    );
+}
+
+#[test]
+fn another_account_never_starts_with_the_last_ones_lists() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    switch_to_the_second_account(&f, &mut e);
+    assert!(
+        engine(&f, true).warm_start().is_none(),
+        "the first account's lists went with the switch"
+    );
+    e.cycle(now());
+    let lists = engine(&f, true).warm_start().unwrap();
+    assert_eq!(lists.owner, Some(OTHER));
+    assert_eq!(lists.entries.len(), 1);
+}
+
+#[test]
+fn lists_shown_at_start_go_when_no_session_opens() {
+    let f = fixture();
+    engine(&f, true).cycle(now());
+    // The token is gone from the secret store.
+    let mut e = engine(&f, false);
+    assert!(e.warm_start().is_some());
+    e.cycle(now());
+    assert_eq!(e.take_ended().map(|x| x.account_gone), Some(true));
+}
+
+/// An add of the fixture's anime 40, which no list holds, for `owner`.
+pub(crate) fn add_of(owner: UserId, status: ListStatus) -> ListAdd {
+    ListAdd {
+        media: fake::entry(MediaKind::Anime, 40, "Paper Harbour", status, 0).media,
+        status,
+        cover: None,
+        banner: None,
+        owner,
+    }
+}
+
+fn shown_status(snap: &RemoteSnapshot, id: u64) -> Option<ListStatus> {
+    snap.entries
+        .iter()
+        .find(|e| e.media.kind == MediaKind::Anime && e.media.id == RemoteId(id))
+        .map(|e| e.status)
+}
+
+fn add_rows(f: &Fixture, e: &Engine) -> Vec<domain::outbox::OutboxEntry> {
+    f.store
+        .outbox_dequeue(e.key(), 10)
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.adds)
+        .collect()
+}
+
+#[test]
+fn an_add_queues_one_planning_change_for_the_account_and_shows_at_once() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    let writes = f.fake.writes().len();
+
+    let snap = e
+        .queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    assert_eq!(shown_status(&snap, 40), Some(ListStatus::Planning));
+    // Asked again, as a double click does: still one change.
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    let rows = add_rows(&f, &e);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].target,
+        OutboxTarget::Remote {
+            kind: domain::library::MediaKind::Anime,
+            id: domain::tracker::RemoteId::new("40").unwrap(),
+        }
+    );
+    assert_eq!(
+        rows[0].update.status,
+        Some(domain::tracker::ListStatus::Planning)
+    );
+    assert_eq!(f.store.outbox_held(e.key()).unwrap(), 0);
+    assert_eq!(e.current_status().pending, 1);
+    assert_eq!(
+        f.fake.writes().len(),
+        writes,
+        "nothing is sent before a pass"
+    );
+
+    let report = e.cycle(now());
+    let snap = report.remote.unwrap();
+    assert_eq!(shown_status(&snap, 40), Some(ListStatus::Planning));
+    let entry = snap
+        .entries
+        .iter()
+        .find(|x| x.media.id == RemoteId(40))
+        .unwrap();
+    assert!(entry.entry_id.is_some(), "the tracker's own entry now");
+    assert_eq!(
+        f.fake.writes()[writes..],
+        [FakeWrite::UpdateEntry(EntryUpdate {
+            entry: None,
+            kind: MediaKind::Anime,
+            media: RemoteId(40),
+            status: Some(ListStatus::Planning),
+            progress: Some(Progress::default()),
+        })]
+    );
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(report.refused_adds.len(), 0);
+}
+
+#[test]
+fn an_add_offline_waits_in_the_outbox_and_is_sent_when_the_tracker_answers() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    f.fake.set_offline(true);
+    let snap = e
+        .queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    assert_eq!(shown_status(&snap, 40), Some(ListStatus::Planning));
+    let report = e.cycle(now());
+    assert!(report.retry_in.is_some(), "tried again later");
+    assert_eq!(add_rows(&f, &e).len(), 1);
+    assert_eq!(
+        add_rows(&f, &e)[0].attempts,
+        0,
+        "a failure that passes is no try"
+    );
+    assert_eq!(
+        shown_status(&e.shown(), 40),
+        Some(ListStatus::Planning),
+        "still shown"
+    );
+
+    // The lists come but the write does not: still queued and shown.
+    f.fake.set_offline(false);
+    f.fake
+        .refuse_updates(RemoteId(40), Error::Transport("connection reset".into()));
+    let report = e.cycle(now());
+    assert!(report.retry_in.is_some());
+    assert_eq!(
+        shown_status(&report.remote.unwrap(), 40),
+        Some(ListStatus::Planning)
+    );
+    assert_eq!(add_rows(&f, &e).len(), 1);
+
+    f.fake.clear_refusals();
+    let report = e.cycle(now());
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(
+        f.fake
+            .entries(MediaKind::Anime)
+            .iter()
+            .find(|x| x.media.id == RemoteId(40))
+            .map(|x| x.status),
+        Some(ListStatus::Planning)
+    );
+    assert_eq!(report.refused_adds.len(), 0);
+}
+
+#[test]
+fn an_add_the_tracker_refuses_comes_off_the_lists_and_is_not_tried_again() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    f.fake.refuse_updates(
+        RemoteId(40),
+        Error::Server {
+            status: 400,
+            message: "refused".into(),
+        },
+    );
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    let report = e.cycle(now());
+    assert_eq!(report.refused_adds.len(), 1);
+    assert_eq!(
+        report.refused_adds[0].key,
+        WorkKey {
+            kind: MediaKind::Anime,
+            id: RemoteId(40)
+        }
+    );
+    assert_eq!(shown_status(&report.remote.unwrap(), 40), None);
+    assert_eq!(add_rows(&f, &e).len(), 0, "taken back, not kept");
+    assert_eq!(e.current_status().refused, 0);
+    // The other lists are untouched.
+    assert_eq!(shown_status(&e.shown(), 12), Some(ListStatus::Current));
+}
+
+#[test]
+fn an_add_never_changes_an_entry_the_tracker_already_has() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    let writes = f.fake.writes().len();
+    // Kite Season is being watched: adding it to Planning leaves it so.
+    let mut add = add_of(OWNER, ListStatus::Planning);
+    add.media.id = RemoteId(12);
+    let snap = e.queue_add(&add, now()).unwrap();
+    assert_eq!(shown_status(&snap, 12), Some(ListStatus::Current));
+    e.cycle(now());
+    assert_eq!(f.fake.writes().len(), writes);
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(shown_status(&e.shown(), 12), Some(ListStatus::Current));
+}
+
+#[test]
+fn an_add_needs_the_account_whose_lists_were_shown() {
+    let f = fixture();
+    // Signed out.
+    let mut e = engine(&f, false);
+    e.cycle(now());
+    assert_eq!(
+        e.queue_add(&add_of(OWNER, ListStatus::Planning), now()),
+        Err(AddError::SignedOut)
+    );
+    // Signed in as someone else than the lists shown.
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    assert_eq!(
+        e.queue_add(&add_of(UserId(99), ListStatus::Planning), now()),
+        Err(AddError::WrongAccount)
+    );
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(shown_status(&e.shown(), 40), None);
+}
+
+#[test]
+fn an_add_of_a_work_not_known_to_be_safe_is_refused_without_adult_works() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let mut add = add_of(OWNER, ListStatus::Planning);
+    for adult in [None, Some(true)] {
+        add.media.is_adult = adult;
+        assert_eq!(e.queue_add(&add, now()), Err(AddError::Hidden));
+    }
+    assert_eq!(add_rows(&f, &e).len(), 0);
+}
+
+#[test]
+fn a_session_that_ends_takes_its_shown_adds_and_keeps_their_changes() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    f.fake.set_offline(true);
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    e.sign_out();
+    assert_eq!(shown_status(&e.shown(), 40), None);
+    // Kept for the account, which gets it when it signs in again.
+    assert_eq!(f.store.outbox_dequeue(e.key(), 10).unwrap().len(), 1);
+}
+
+#[test]
+fn an_add_whose_answer_cannot_be_read_stays_queued_and_is_checked_again() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    f.fake
+        .refuse_updates(RemoteId(40), Error::Decode("garbled answer".into()));
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    let report = e.cycle(now());
+    assert_eq!(report.refused_adds.len(), 0, "not a refusal");
+    assert!(report.retry_in.is_some(), "tried again soon");
+    let rows = add_rows(&f, &e);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attempts, 1);
+    assert_eq!(shown_status(&e.shown(), 40), Some(ListStatus::Planning));
+    // The write had happened after all: the next fresh read settles it.
+    f.fake.clear_refusals();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Anime,
+        40,
+        "Paper Harbour",
+        ListStatus::Planning,
+        0,
+    ));
+    let writes = f.fake.writes().len();
+    let report = e.cycle(now());
+    assert_eq!(f.fake.writes().len(), writes, "nothing written twice");
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(report.refused_adds.len(), 0);
+    assert_eq!(shown_status(&e.shown(), 40), Some(ListStatus::Planning));
+}
+
+#[test]
+fn an_add_that_keeps_failing_unclearly_is_taken_back_after_its_tries() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    f.fake
+        .refuse_updates(RemoteId(40), Error::Decode("garbled answer".into()));
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    for _ in 1..MAX_ATTEMPTS {
+        assert_eq!(e.cycle(now()).refused_adds.len(), 0);
+    }
+    let report = e.cycle(now());
+    assert_eq!(report.refused_adds.len(), 1);
+    assert_eq!(add_rows(&f, &e).len(), 0);
+    assert_eq!(shown_status(&e.shown(), 40), None);
+}
+
+#[test]
+fn a_sent_add_removed_on_the_site_does_not_come_back() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).remote.is_some());
+    e.queue_add(&add_of(OWNER, ListStatus::Planning), now())
+        .unwrap();
+    e.cycle(now());
+    assert_eq!(shown_status(&e.shown(), 40), Some(ListStatus::Planning));
+    // Removed on the site: the next lists have no entry for it.
+    f.fake.remove_entry(MediaKind::Anime, RemoteId(40));
+    let report = e.cycle(now());
+    assert_eq!(shown_status(&report.remote.unwrap(), 40), None, "no ghost");
+    assert_eq!(shown_status(&e.shown(), 40), None);
+}
+
+/// "Lantern Atlas" read to 3 here and sent, then reset to 0 on the
+/// tracker (a rewatch), and the user kept the tracker's reset.
+fn kept_reset(f: &Fixture, e: &mut Engine) -> Vec<ChapterId> {
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    e.cycle(now());
+    assert_eq!(update_counts(f), [3]);
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Repeating,
+        0,
+    ));
+    // Nothing is queued here, and still the reset asks: sending this
+    // device's 3 later would undo it.
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts.len(), 1, "{:?}", report.status);
+    assert_eq!(report.status.conflicts[0].device.progress, 3);
+    assert!(e.resolve_conflict(atlas(f), Keep::Tracker, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    chapters
+}
+
+#[test]
+fn a_kept_reset_is_followed_as_a_rewatch() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    let chapters = kept_reset(&f, &mut e);
+    assert_eq!(
+        f.store.rewatches(e.key()).unwrap().get(&atlas(&f)),
+        Some(&3)
+    );
+    // Chapter 1 again: 1 goes, never the old 3, and nothing asks.
+    e.record_progress(chapters[0], read(50)).unwrap();
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [3, 1]);
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    e.record_progress(chapters[1], read(51)).unwrap();
+    e.cycle(now());
+    assert_eq!(update_counts(&f), [3, 1, 2]);
+    // Nothing more goes on its own.
+    e.cycle(now());
+    assert_eq!(update_counts(&f), [3, 1, 2]);
+}
+
+#[test]
+fn a_rewatch_ends_once_the_tracker_is_back_where_this_device_was() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    let chapters = kept_reset(&f, &mut e);
+    // Chapter 4, past the old highest: it goes, without a question.
+    e.record_progress(chapters[3], read(60)).unwrap();
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), [3, 4]);
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(f.store.rewatches(e.key()).unwrap().get(&atlas(&f)), None);
+}
+
+#[test]
+fn a_reset_on_the_tracker_with_nothing_read_here_is_followed() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    e.cycle(now());
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Repeating,
+        0,
+    ));
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    let link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_progress, Some(0));
+}
+
+#[test]
+fn a_write_whose_answer_was_lost_is_not_taken_for_a_change_on_the_tracker() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let status = |s| ProgressUpdate {
+        chapters: 1,
+        volumes: None,
+        status: Some(s),
+    };
+    f.store
+        .outbox_enqueue(
+            atlas(&f),
+            e.key(),
+            status(domain::tracker::ListStatus::Completed),
+            Timestamp::from_system_time(now()),
+        )
+        .unwrap();
+    // Written, but the answer never came back.
+    f.fake.lose_next_answer(Error::Decode("cut off".into()));
+    let report = e.cycle(now());
+    // Read once more, the write is seen to have landed.
+    assert_eq!(report.status.pending, 0);
+    let has = |s: ListStatus| {
+        f.fake
+            .entries(MediaKind::Manga)
+            .iter()
+            .any(|x| x.media.id == RemoteId(10) && x.status == s)
+    };
+    assert!(has(ListStatus::Completed));
+    // A later change here goes without asking: the tracker's Completed
+    // was this device's own.
+    f.store
+        .outbox_enqueue(
+            atlas(&f),
+            e.key(),
+            status(domain::tracker::ListStatus::Paused),
+            Timestamp::from_system_time(now() + Duration::from_secs(1)),
+        )
+        .unwrap();
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    assert!(has(ListStatus::Paused));
+    assert_eq!(report.status.pending, 0);
+}
+
+/// "Lantern Atlas" read to 3 here while removed from the tracker.
+pub(crate) fn removed_while_reading(f: &Fixture, e: &mut Engine) {
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    f.fake.remove_entry(MediaKind::Manga, RemoteId(10));
+    let report = e.cycle(now());
+    assert_eq!(
+        f.fake.writes(),
+        Vec::<FakeWrite>::new(),
+        "nothing was added back"
+    );
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{:?}", report.status);
+    assert!(c[0].removed);
+    assert_eq!(c[0].device.progress, 3);
+    assert_eq!(report.status.pending, 1, "held");
+}
+
+#[test]
+fn keeping_a_removal_unlinks_the_work() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    removed_while_reading(&f, &mut e);
+    assert!(e.resolve_conflict(atlas(&f), Keep::Tracker, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(f.fake.writes(), Vec::<FakeWrite>::new());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    assert_eq!(f.store.link(atlas(&f), e.key()).unwrap(), None);
+}
+
+#[test]
+fn keeping_this_device_adds_a_removed_entry_back() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    removed_while_reading(&f, &mut e);
+    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(update_counts(&f), [3]);
+    let back = f.fake.entries(MediaKind::Manga);
+    assert!(
+        back.iter()
+            .any(|x| x.media.id == RemoteId(10) && x.progress.count == 3)
+    );
 }

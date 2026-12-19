@@ -15,9 +15,16 @@
 //!   runs.
 //! - A failed fetch is not tried again for [`CacheTimes::retry_after`];
 //!   an adapter without an airing schedule is never asked again.
-//! - A fetch reads a little more than asked (from the start of the hour
-//!   to a day past the end), so a window that moves on with the clock is
-//!   still covered on the next rebuild.
+//! - A fetch reads a little more than asked (from the start of the day,
+//!   UTC, to a day past the end), so a window that moves on with the
+//!   clock is still covered on the next rebuild, and the next start of
+//!   the app the same day finds it on disk.
+//! - Fetches go through the catalogue's disk cache: on the first call
+//!   after a start, what the last run read is shown at once, and read
+//!   again only if stale. For the user's own works, an episode that airs
+//!   makes the answer stale ([`super::catalog_cache::airing_fresh_until`]),
+//!   and the screens are woken a minute after each episode shown airs in
+//!   the next [`WAKE_HORIZON`], so what airs next is right to the minute.
 //! - A request for some works is covered by a fetch for more of them.
 //!
 //! Home reads it through [`AiringSource`] ([`CatalogAiring`]); the
@@ -33,8 +40,9 @@ use tracker::{AiringEpisode, AiringScope, Error, MediaCard, MediaKind, RemoteId,
 
 use super::{
     catalog::{AiringFetch, Catalog, ReadTag, lock},
+    catalog_cache::{Kept, PEEK_INLINE_MAX},
     covers,
-    home::{Airing, AiringSource},
+    home::{Airing, AiringAnswer, AiringSource, AiringStatus},
     schedule::{Listing, Query, Schedule, ScheduleError, ScheduleSource},
 };
 use tracker::sync::WorkKey as RemoteKey;
@@ -68,6 +76,8 @@ pub struct ScheduledEpisode {
     /// a work outside the user's lists is drawn from. `None` when the
     /// tracker sent no work with the episode.
     pub card: Option<Arc<MediaCard>>,
+    /// The work's wide banner, if the tracker sent one.
+    pub banner: Option<tracker::ImageUrl>,
 }
 
 /// How far the answer can be trusted.
@@ -130,6 +140,11 @@ impl AiringView {
     }
 }
 
+/// How long after a failed tracker read the same read is tried again:
+/// [`CacheTimes::retry_after`] by default, and the wait Home and the
+/// shared trending list keep too, so every read backs off alike.
+pub const RETRY_AFTER: Duration = Duration::from_mins(2);
+
 /// How long the cache keeps and waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheTimes {
@@ -143,10 +158,14 @@ impl Default for CacheTimes {
     fn default() -> Self {
         Self {
             fresh_for: Duration::from_hours(1),
-            retry_after: Duration::from_mins(2),
+            retry_after: RETRY_AFTER,
         }
     }
 }
+
+/// How far ahead the screens are woken for an episode that airs: the
+/// rest wait for a later rebuild, at the latest the next day's.
+pub const WAKE_HORIZON: Duration = Duration::from_hours(12);
 
 /// Slots the cache keeps at most; the oldest go first.
 const MAX_SLOTS: usize = 8;
@@ -200,6 +219,9 @@ enum Found {
         episodes: Arc<Vec<AiringEpisode>>,
         /// False when the read was cut at the page limit.
         complete: bool,
+        /// Until when it may be shown without asking again, in Unix
+        /// seconds.
+        fresh_until: u64,
     },
     Failed(AiringFailure),
     /// The adapter has no airing schedule: never asked again.
@@ -239,6 +261,13 @@ impl AiringCache {
             slots: Vec::new(),
             pending: Vec::new(),
         }
+    }
+
+    /// Forgets everything; a fetch under way is dropped when it ends.
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+        self.pending.clear();
+        self.generation += 1;
     }
 
     /// Empties the cache when `tag` is not what it holds.
@@ -288,13 +317,12 @@ fn range_of(window: TimeWindow) -> TimeRange {
     }
 }
 
-/// What a fetch for `want` reads: from the start of its hour to a day
-/// past the end of its last day (UTC).
+/// What a fetch for `want` reads: from the start of its first day to a
+/// day past the end of its last day (UTC).
 fn padded(want: TimeRange) -> TimeRange {
-    const HOUR: u64 = 3600;
     const DAY: u64 = 86_400;
     TimeRange {
-        start: want.start - want.start % HOUR,
+        start: want.start - want.start % DAY,
         end: want
             .end
             .div_ceil(DAY)
@@ -315,6 +343,7 @@ fn scheduled(e: &AiringEpisode) -> ScheduledEpisode {
             at: UNIX_EPOCH + Duration::from_secs(e.airing_at),
         },
         card: e.card.clone().map(Arc::new),
+        banner: e.banner.clone(),
     }
 }
 
@@ -347,11 +376,13 @@ impl Catalog {
             };
         }
         let tag = self.tag();
+        let wall = self.now_secs();
         let mut cache = lock(&self.airing);
         cache.follow(tag);
         let generation = cache.generation;
         let times = cache.times;
         let now = Instant::now();
+        let seed = self.seed_from_disk(&mut cache, tag, &key, want, now);
         let covering = |s: &&Slot| s.tag == tag && s.key.covers(&key) && covers(s.range, want);
         // The newest data that covers the request, and the newest failure.
         let data = cache
@@ -359,9 +390,11 @@ impl Catalog {
             .iter()
             .filter(covering)
             .filter_map(|s| match &s.found {
-                Found::Episodes { episodes, complete } => {
-                    Some((s.at, (episodes.clone(), *complete)))
-                }
+                Found::Episodes {
+                    episodes,
+                    complete,
+                    fresh_until,
+                } => Some((s.at, (episodes.clone(), *complete, *fresh_until))),
                 _ => None,
             })
             .max_by_key(|(at, _)| *at);
@@ -382,9 +415,9 @@ impl Catalog {
             })
             .max_by_key(|(at, _)| *at)
             .filter(|(at, _)| data.as_ref().is_none_or(|(d, _)| at > d));
-        let fresh = data
-            .as_ref()
-            .is_some_and(|(at, _)| now.duration_since(*at) < times.fresh_for);
+        let fresh = data.as_ref().is_some_and(|(at, (_, _, until))| {
+            now.duration_since(*at) < times.fresh_for && wall < *until
+        });
         let waiting = failure
             .as_ref()
             .is_some_and(|(at, _)| now.duration_since(*at) < times.retry_after);
@@ -412,12 +445,16 @@ impl Catalog {
         } else {
             drop(cache);
         }
+        if let Some(job) = seed {
+            (self.runner)(Box::new(move || job.run()));
+        }
         let episodes = data
             .as_ref()
-            .map_or_else(Vec::new, |(_, (e, _))| pick(e, &key, want));
+            .map_or_else(Vec::new, |(_, (e, _, _))| pick(e, &key, want));
+        self.wake_for(&episodes, wall);
         let state = match (&data, fresh, &failure, fetching) {
-            (Some((_, (_, true))), true, _, _) => AiringState::Ready,
-            (Some((_, (_, false))), true, _, _) => AiringState::Truncated,
+            (Some((_, (_, true, _))), true, _, _) => AiringState::Ready,
+            (Some((_, (_, false, _))), true, _, _) => AiringState::Truncated,
             (_, _, Some((_, why)), false) => AiringState::Failed(why.clone()),
             // Stale, refreshing now or as soon as it may: still the best
             // there is.
@@ -427,10 +464,75 @@ impl Catalog {
         AiringView { episodes, state }
     }
 
+    /// With nothing in memory for the request and nothing asked, puts in
+    /// what the last run kept on disk for it, fresh or not: at once when
+    /// it is small ([`PEEK_INLINE_MAX`]), else from the runner, with a
+    /// notify when it is in.
+    fn seed_from_disk(
+        self: &Arc<Self>,
+        cache: &mut AiringCache,
+        tag: ReadTag,
+        key: &Key,
+        want: TimeRange,
+        now: Instant,
+    ) -> Option<SeedJob> {
+        let known = cache
+            .slots
+            .iter()
+            .any(|s| s.tag == tag && s.key.covers(key) && covers(s.range, want))
+            || cache
+                .pending
+                .iter()
+                .any(|(k, r)| k == key || (k.covers(key) && covers(*r, want)));
+        if known {
+            return None;
+        }
+        let range = padded(want);
+        let scope = key.scope();
+        match self.airing_kept_size(&scope, range) {
+            None => None,
+            // Small: read now, for this frame.
+            Some(size) if size <= PEEK_INLINE_MAX => {
+                if let Some(k) = self.peek_airing(&scope, range) {
+                    cache.slots.push(seeded(tag, key.clone(), range, now, k));
+                }
+                None
+            }
+            // Large: read on the runner, so the frame is not held up; the
+            // request waits as pending, so no fetch starts meanwhile.
+            Some(_) => {
+                cache.pending.push((key.clone(), range));
+                Some(SeedJob {
+                    catalog: Arc::clone(self),
+                    key: key.clone(),
+                    range,
+                    tag,
+                    generation: cache.generation,
+                    done: false,
+                })
+            }
+        }
+    }
+
+    /// Wakes the screens a minute after the next of `episodes` airs, if
+    /// within [`WAKE_HORIZON`] of `wall`: it is no longer next, and for
+    /// one's own works the answer is read again then.
+    fn wake_for(&self, episodes: &[ScheduledEpisode], wall: u64) {
+        let grace = super::catalog_cache::ttl::AIRED_GRACE.as_secs();
+        if let Some(next) = episodes
+            .iter()
+            .map(|e| secs(e.airing.at))
+            .filter(|at| *at + grace > wall && *at <= wall + WAKE_HORIZON.as_secs())
+            .min()
+        {
+            self.wake_at(UNIX_EPOCH + Duration::from_secs(next + grace));
+        }
+    }
+
     /// One fetch, run on the runner, for the session that gave `tag`
     /// when the cache was at `generation`.
     fn fetch_airing(&self, key: Key, range: TimeRange, tag: ReadTag, generation: u64) {
-        let (result, used) = self.airing_fetch(&key.scope(), range);
+        let (result, used, fresh_until) = self.airing_fetch_until(&key.scope(), range);
         let found = match result {
             // The token was refused and the read went out anonymously:
             // not what this tag may show. Wait as after a failure.
@@ -441,6 +543,7 @@ impl Catalog {
             Ok(AiringFetch { episodes, complete }) => Found::Episodes {
                 episodes: Arc::new(episodes),
                 complete,
+                fresh_until,
             },
             Err(Error::Unsupported(_)) => Found::Unsupported,
             Err(e) => {
@@ -464,6 +567,63 @@ impl Catalog {
             cache.store(tag, key, range, found);
         }
         (self.notify)();
+    }
+}
+
+/// A slot from what the disk kept.
+fn seeded(tag: ReadTag, key: Key, range: TimeRange, at: Instant, k: Kept<AiringFetch>) -> Slot {
+    Slot {
+        tag,
+        key,
+        range,
+        at,
+        found: Found::Episodes {
+            episodes: Arc::new(k.value.episodes),
+            complete: k.value.complete,
+            fresh_until: k.fresh_until,
+        },
+    }
+}
+
+/// A large kept schedule read off the UI thread. Dropped unrun, it still
+/// lets the request go, so a fetch can start.
+struct SeedJob {
+    catalog: Arc<Catalog>,
+    key: Key,
+    range: TimeRange,
+    tag: ReadTag,
+    generation: u64,
+    done: bool,
+}
+
+impl SeedJob {
+    fn run(mut self) {
+        let kept = self.catalog.peek_airing(&self.key.scope(), self.range);
+        self.finish(kept);
+        self.done = true;
+        (self.catalog.notify)();
+    }
+
+    fn finish(&self, kept: Option<Kept<AiringFetch>>) {
+        let mut cache = lock(&self.catalog.airing);
+        if cache.generation != self.generation {
+            return;
+        }
+        cache
+            .pending
+            .retain(|(k, r)| !(*k == self.key && *r == self.range));
+        if let Some(k) = kept {
+            let slot = seeded(self.tag, self.key.clone(), self.range, Instant::now(), k);
+            cache.slots.push(slot);
+        }
+    }
+}
+
+impl Drop for SeedJob {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish(None);
+        }
     }
 }
 
@@ -522,6 +682,7 @@ impl ScheduleSource for CatalogSchedule {
             Query::Everything => ScheduleScope::Everything,
         };
         let view = self.0.airing_view(&scope, TimeWindow { from, until });
+        let language = self.0.title_language();
         let listings = view
             .episodes
             .into_iter()
@@ -529,9 +690,12 @@ impl ScheduleSource for CatalogSchedule {
                 title: e
                     .card
                     .as_ref()
-                    .and_then(|c| c.media.title.preferred())
+                    .and_then(|c| c.media.title.preferred_in(language))
                     .map(str::to_owned),
                 cover: e.card.as_ref().and_then(|c| covers::best(&c.cover)),
+                banner: e.banner,
+                episodes: e.card.as_ref().and_then(|c| c.media.episodes),
+                format: e.card.as_ref().and_then(|c| c.format),
                 airing: e.airing,
             })
             .collect();
@@ -558,15 +722,23 @@ pub struct CatalogAiring(pub Arc<Catalog>);
 
 impl AiringSource for CatalogAiring {
     fn airings(&self, works: &[RemoteKey], from: SystemTime, until: SystemTime) -> Vec<Airing> {
-        self.0
-            .airing_view(
-                &ScheduleScope::Works(works.to_vec()),
-                TimeWindow { from, until },
-            )
-            .episodes
-            .into_iter()
-            .map(|e| e.airing)
-            .collect()
+        self.answer(works, from, until).episodes
+    }
+
+    fn answer(&self, works: &[RemoteKey], from: SystemTime, until: SystemTime) -> AiringAnswer {
+        let view = self.0.airing_view(
+            &ScheduleScope::Works(works.to_vec()),
+            TimeWindow { from, until },
+        );
+        let episodes: Vec<Airing> = view.episodes.into_iter().map(|e| e.airing).collect();
+        let status = match view.state {
+            AiringState::Loading => AiringStatus::Loading,
+            // What an earlier read found still holds; with nothing, the
+            // week cannot say that nothing airs.
+            AiringState::Failed(_) if episodes.is_empty() => AiringStatus::Failed,
+            _ => AiringStatus::Ready,
+        };
+        AiringAnswer { episodes, status }
     }
 }
 
@@ -1038,12 +1210,18 @@ mod tests {
     }
 
     #[test]
-    fn the_padding_covers_the_hour_before_and_a_day_after() {
+    fn the_padding_covers_the_day_before_and_a_day_after() {
         let p = padded(TimeRange {
             start: T0 + 10,
             end: T0 + 20,
         });
-        assert!(p.start <= T0 + 10 && p.start.is_multiple_of(3600));
+        assert!(p.start <= T0 + 10 && p.start.is_multiple_of(86_400));
+        // Every start the same day reads the same: one key on disk.
+        let later = padded(TimeRange {
+            start: T0 + 3 * 3600,
+            end: T0 + 20,
+        });
+        assert_eq!(later.start, p.start);
         assert!(p.end >= T0 + 20 + 86_400);
         assert_eq!(p.end % 86_400, 0);
     }

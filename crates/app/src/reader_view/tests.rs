@@ -502,6 +502,9 @@ fn the_dock_resizes_within_its_range(cx: &mut TestAppContext) {
     let mut rig = open(cx, FakeBook::new(4), 0, Mode::Spread);
     rig.update(|reader, cx| reader.set_presentation(Presentation::Docked, cx));
     assert_eq!(rig.count(ReaderEvent::Dock), 1);
+    // Once it has slid in.
+    rig.cx.executor().advance_clock(BARS_FADE * 2);
+    rig.draw();
     let (width, _) = rig.viewport();
     let edge = width - DOCK_DEFAULT;
     rig.mouse_down(edge, 300.0);
@@ -863,14 +866,17 @@ fn the_dock_leaves_room_in_a_narrow_window(cx: &mut TestAppContext) {
     rig.cx.simulate_resize(gpui::size(px(600.0), px(h)));
     rig.draw();
     let bounds = rig.cx.debug_bounds("reader-dock").unwrap();
-    assert!((bounds.size.width.as_f32() - (600.0 - MAIN_MIN)).abs() < 0.5);
+    // At 600 px the sidebar keeps its icons alone.
+    let room = 600.0 - crate::ui::layout::main_min(600.0);
+    assert!(room > 600.0 - MAIN_MIN);
+    assert!((bounds.size.width.as_f32() - room).abs() < 0.5);
     // Dragging wider still stops there.
     let edge = bounds.origin.x.as_f32();
     rig.mouse_down(edge, 300.0);
     rig.mouse_move(10.0, 300.0);
     rig.mouse_up(10.0, 300.0);
     let bounds = rig.cx.debug_bounds("reader-dock").unwrap();
-    assert!(bounds.size.width.as_f32() <= 600.0 - MAIN_MIN + 0.5);
+    assert!(bounds.size.width.as_f32() <= room + 0.5);
 }
 
 #[gpui::test]
@@ -1179,4 +1185,145 @@ fn narrowing_the_window_does_not_finish_the_chapter(cx: &mut TestAppContext) {
     // Input still finishes it once the end is on screen.
     rig.wheel(ScrollDelta::Pixels(point(px(0.0), px(-50.0))));
     assert_eq!(rig.count(FINISHED), 1);
+}
+
+#[gpui::test]
+fn the_bars_fade_out_before_they_go(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.cx
+        .simulate_mouse_move(point(px(300.0), px(300.0)), None, Modifiers::none());
+    rig.draw();
+    rig.cx
+        .executor()
+        .advance_clock(CONTROLS_IDLE + Duration::from_millis(10));
+    rig.draw();
+    let drawn = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.bars_drawn());
+    assert!(!rig.reader.read_with(rig.cx, |r, _| r.controls_visible()));
+    assert!(drawn(&mut rig), "the bars popped out instead of fading");
+    assert!(rig.cx.debug_bounds("reader-top").is_some());
+    rig.cx.executor().advance_clock(BARS_FADE * 2);
+    rig.draw();
+    assert!(!drawn(&mut rig));
+    assert!(rig.cx.debug_bounds("reader-top").is_none());
+}
+
+#[gpui::test]
+fn with_reduced_motion_the_bars_go_at_once(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.cx
+        .simulate_mouse_move(point(px(300.0), px(300.0)), None, Modifiers::none());
+    rig.draw();
+    rig.cx
+        .executor()
+        .advance_clock(CONTROLS_IDLE + Duration::from_millis(10));
+    rig.draw();
+    assert!(!rig.reader.read_with(rig.cx, |r, _| r.bars_drawn()));
+}
+
+#[gpui::test]
+fn the_top_bar_has_icon_buttons_and_a_fit_menu(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    for name in ["close", "fit", "dock", "mini"] {
+        let b = rig
+            .cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is drawn"));
+        assert_eq!(
+            (b.size.width, b.size.height),
+            (px(44.0), px(44.0)),
+            "{name}"
+        );
+    }
+    let fit = rig.cx.debug_bounds("fit").unwrap();
+    rig.cx.simulate_click(fit.center(), Modifiers::none());
+    rig.draw();
+    assert!(rig.reader.read_with(rig.cx, |r, _| r.fit_menu_open()));
+    // Escape closes the menu, not the reader.
+    rig.keys("escape");
+    assert!(!rig.reader.read_with(rig.cx, |r, _| r.fit_menu_open()));
+    assert_eq!(rig.count(ReaderEvent::Close), 0);
+    // A fit picked from the menu applies, and closes it.
+    rig.cx.simulate_click(fit.center(), Modifiers::none());
+    rig.draw();
+    let original = rig
+        .cx
+        .debug_bounds("reader-fit-2")
+        .expect("the menu lists Original");
+    rig.cx.simulate_click(original.center(), Modifiers::none());
+    rig.draw();
+    assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.fit()), Fit::Original);
+    assert!(!rig.reader.read_with(rig.cx, |r, _| r.fit_menu_open()));
+}
+
+#[gpui::test]
+fn the_bars_fit_the_minimum_window_and_the_pages_are_centred_on_a_wide_one(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Spread);
+    rig.cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+    rig.draw();
+    for name in ["close", "fit", "dock", "mini", "turn-left", "turn-right"] {
+        let b = rig
+            .cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert!(
+            b.left() >= px(0.0) && b.right() <= px(880.0),
+            "{name}: {b:?}"
+        );
+    }
+    rig.cx.simulate_resize(gpui::size(px(2560.0), px(1440.0)));
+    rig.draw();
+    let pages = rig.cx.debug_bounds("reader-pages").expect("the pages");
+    let margins = (pages.left(), px(2560.0) - pages.right());
+    assert!((margins.0 - margins.1).abs() <= px(1.0), "{margins:?}");
+}
+
+#[gpui::test]
+fn the_fit_button_closes_the_menu_it_opened(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    let fit = rig.cx.debug_bounds("fit").expect("the fit button");
+    let open_menu = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.fit_menu_open());
+    rig.cx.simulate_click(fit.center(), Modifiers::none());
+    rig.draw();
+    assert!(open_menu(&mut rig));
+    rig.cx.simulate_click(fit.center(), Modifiers::none());
+    rig.draw();
+    assert!(!open_menu(&mut rig), "the second press reopened it");
+    // A press elsewhere still closes it.
+    rig.cx.simulate_click(fit.center(), Modifiers::none());
+    rig.draw();
+    rig.cx
+        .simulate_click(point(px(300.0), px(300.0)), Modifiers::none());
+    rig.draw();
+    assert!(!open_menu(&mut rig));
+}
+
+#[gpui::test]
+fn the_mini_cards_buttons_show_while_one_has_focus(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|reader, cx| reader.set_presentation(Presentation::Mini, cx));
+    let shown = |rig: &mut Rig<'_>| {
+        let reader = rig.reader.clone();
+        rig.cx
+            .update(|window, cx| reader.read(cx).mini_controls_shown(window, cx))
+    };
+    assert!(!shown(&mut rig));
+    assert!(rig.cx.debug_bounds("mini-controls-0").is_some());
+    assert!(rig.cx.debug_bounds("expand").is_some(), "drawn, if hidden");
+    // Tab walks onto the buttons.
+    for _ in 0..3 {
+        if shown(&mut rig) {
+            break;
+        }
+        rig.cx.update(gpui::Window::focus_next);
+        rig.draw();
+    }
+    assert!(shown(&mut rig), "a focused button stayed hidden");
+    assert!(
+        rig.cx.debug_bounds("mini-controls-1").is_some(),
+        "the buttons were not painted shown"
+    );
+    assert!(rig.cx.debug_bounds("mini-controls-0").is_none());
 }

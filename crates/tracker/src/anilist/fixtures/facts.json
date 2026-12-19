@@ -1,0 +1,84 @@
+{
+  "data": {
+    "Media": {
+      "id": 5,
+      "isAdult": false,
+      "duration": 24,
+      "source": "MANGA",
+      "meanScore": 85,
+      "popularity": 124792,
+      "favourites": 3548,
+      "rankings": [
+        { "rank": 9, "type": "RATED", "allTime": false, "year": 2031, "season": null },
+        { "rank": 75, "type": "RATED", "allTime": true, "year": null, "season": null },
+        { "rank": 12, "type": "POPULAR", "allTime": false, "year": 2031, "season": "FALL" },
+        { "rank": 3, "type": "SOMETHING_NEW", "allTime": true, "year": null, "season": null },
+        { "rank": 4, "type": "POPULAR", "allTime": false, "year": null, "season": null }
+      ],
+      "tags": [
+        { "name": "Kites", "rank": 88, "isMediaSpoiler": false, "isGeneralSpoiler": false, "isAdult": false },
+        { "name": "Coming of Age", "rank": 94, "isMediaSpoiler": false, "isGeneralSpoiler": false, "isAdult": false },
+        { "name": "Moving Away", "rank": 58, "isMediaSpoiler": true, "isGeneralSpoiler": false, "isAdult": false },
+        { "name": "Last Summer", "rank": 52, "isMediaSpoiler": false, "isGeneralSpoiler": true, "isAdult": false },
+        { "name": "Unmarked", "rank": 40, "isMediaSpoiler": false, "isGeneralSpoiler": false, "isAdult": null },
+        { "name": "Grown-up Theme", "rank": 30, "isMediaSpoiler": false, "isGeneralSpoiler": false, "isAdult": true },
+        { "name": null, "rank": 20 }
+      ],
+      "studios": {
+        "edges": [
+          { "isMain": true, "node": { "id": 41, "name": "Hillside Works", "isAnimationStudio": true } },
+          { "isMain": false, "node": { "id": 42, "name": "Mizuhara Film", "isAnimationStudio": false } },
+          { "isMain": false, "node": { "id": 43, "name": "Kite Records", "isAnimationStudio": false } },
+          { "isMain": true, "node": { "id": 41, "name": "Hillside Works", "isAnimationStudio": true } },
+          { "isMain": true, "node": { "name": "No Id Works", "isAnimationStudio": true } },
+          null
+        ]
+      },
+      "relations": {
+        "edges": [
+          { "relationType": "SOURCE", "node": {
+            "id": 51, "type": "MANGA", "isAdult": false,
+            "title": { "romaji": "Tako no Kisetsu", "english": "Kite Season", "native": null },
+            "synonyms": [], "episodes": null, "chapters": 40, "volumes": 6,
+            "startDate": { "year": 2027 }, "format": "MANGA", "status": "FINISHED",
+            "season": null, "seasonYear": null,
+            "coverImage": { "extraLarge": "https://s4.anilist.co/fictional/51-xl.jpg", "large": "https://s4.anilist.co/fictional/51-l.jpg", "medium": null, "color": null } } },
+          { "relationType": "SEQUEL", "node": {
+            "id": 52, "type": "ANIME", "isAdult": false,
+            "title": { "romaji": "Tako no Kisetsu 2", "english": "Kite Season 2", "native": null },
+            "synonyms": [], "episodes": null, "chapters": null, "volumes": null,
+            "startDate": { "year": 2032 }, "format": "TV", "status": "NOT_YET_RELEASED",
+            "season": null, "seasonYear": null, "coverImage": null } },
+          { "relationType": "SIDE_STORY", "node": {
+            "id": 53, "type": "ANIME", "isAdult": true,
+            "title": { "romaji": "Hidden", "english": null, "native": null },
+            "synonyms": [], "startDate": { "year": 2030 }, "format": "OVA" } },
+          { "relationType": "A_NEW_KIND", "node": {
+            "id": 54, "type": "ANIME", "isAdult": false,
+            "title": { "romaji": "Paper and String", "english": null, "native": null },
+            "synonyms": [], "startDate": { "year": 2030 }, "format": "OVA" } },
+          { "relationType": "PREQUEL", "node": { "id": "not a number" } }
+        ]
+      },
+      "trailer": { "id": "Fict10nal_-x", "site": "youtube", "thumbnail": "https://img.example.invalid/vi/x/hq.jpg" },
+      "recommendations": {
+        "nodes": [
+          { "mediaRecommendation": {
+            "id": 61, "type": "ANIME", "isAdult": false,
+            "title": { "romaji": "Harbor Bells", "english": null, "native": null },
+            "synonyms": [], "startDate": { "year": 2029 }, "format": "TV",
+            "coverImage": { "extraLarge": null, "large": "https://s4.anilist.co/fictional/61-l.jpg", "medium": null, "color": "#334455" } } },
+          { "mediaRecommendation": {
+            "id": 62, "type": "ANIME", "isAdult": null,
+            "title": { "romaji": "Unflagged", "english": null, "native": null },
+            "synonyms": [], "startDate": { "year": 2029 }, "format": "TV" } },
+          { "mediaRecommendation": {
+            "id": 5, "type": "ANIME", "isAdult": false,
+            "title": { "romaji": "Itself", "english": null, "native": null }, "synonyms": [] } },
+          { "mediaRecommendation": null },
+          null
+        ]
+      }
+    }
+  }
+}

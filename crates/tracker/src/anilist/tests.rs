@@ -81,6 +81,8 @@ fn viewer_is_read_and_sends_the_query() {
             id: UserId(42),
             name: "FictionalUser".into(),
             display_adult: None,
+            title_language: None,
+            avatar: None,
         }
     );
     assert_eq!(sent(&server, 0)["query"], queries::VIEWER);
@@ -132,6 +134,120 @@ fn the_viewer_carries_the_accounts_adult_option_when_it_says() {
     assert_eq!(read(&c), Some(false));
     assert_eq!(read(&c), None);
     assert_eq!(read(&c), None);
+}
+
+#[test]
+fn the_viewer_carries_the_accounts_title_language() {
+    use crate::TitleLanguage::{English, Native, Romaji};
+    let cases: [(&str, Option<crate::TitleLanguage>); 12] = [
+        (r#""ROMAJI""#, Some(Romaji)),
+        (r#""ENGLISH""#, Some(English)),
+        (r#""NATIVE""#, Some(Native)),
+        // Styled titles need other field arguments: the plain language.
+        (r#""ROMAJI_STYLISED""#, Some(Romaji)),
+        (r#""ENGLISH_STYLISED""#, Some(English)),
+        (r#""NATIVE_STYLISED""#, Some(Native)),
+        // A value added later, or one of another type, reads as unknown
+        // and the rest of the viewer still reads.
+        (r#""KLINGON""#, None),
+        (r#""romaji""#, None),
+        ("null", None),
+        ("7", None),
+        ("[\"NATIVE\"]", None),
+        ("{\"name\":\"NATIVE\"}", None),
+    ];
+    for (value, want) in cases {
+        let body = format!(
+            r#"{{"data":{{"Viewer":{{"id":1,"name":"A","options":{{"displayAdultContent":true,"titleLanguage":{value}}}}}}}}}"#
+        );
+        let (c, _server) = client(vec![Canned::json(200, &body)]);
+        let v = c.viewer(&token()).unwrap();
+        assert_eq!(v.title_language, want, "{value}");
+        assert_eq!(v.display_adult, Some(true), "{value}");
+    }
+    let (c, _server) = client(vec![Canned::json(
+        200,
+        r#"{"data":{"Viewer":{"id":1,"name":"A","options":{}}}}"#,
+    )]);
+    assert_eq!(c.viewer(&token()).unwrap().title_language, None);
+}
+
+#[test]
+fn the_viewer_carries_the_accounts_avatar_when_it_has_one() {
+    let host = catalog::IMAGE_HOSTS[0];
+    let large = format!("https://{host}/fictional/avatar/large/a1.png");
+    let medium = format!("https://{host}/fictional/avatar/medium/a1.png");
+    let url = |s: &str| ImageUrl::parse(s, catalog::IMAGE_HOSTS);
+    let cases: Vec<(Value, Option<ImageUrl>)> = vec![
+        (json!({ "large": large, "medium": medium }), url(&large)),
+        // The medium size stands in for a missing or refused large one.
+        (json!({ "large": null, "medium": medium }), url(&medium)),
+        (
+            json!({ "large": "https://elsewhere.example.test/a.png", "medium": medium }),
+            url(&medium),
+        ),
+        (json!({ "medium": medium }), url(&medium)),
+        // No picture, or one of an unexpected shape: none, and the rest
+        // of the viewer still reads.
+        (json!({ "large": null, "medium": null }), None),
+        (json!({}), None),
+        (Value::Null, None),
+        (json!({ "large": format!("http://{host}/a.png") }), None),
+        (json!({ "large": 7, "medium": ["x"] }), None),
+        (json!(large), None),
+        (json!([large]), None),
+    ];
+    for (avatar, want) in cases {
+        let body = json!({ "data": { "Viewer": {
+            "id": 1, "name": "A", "options": { "displayAdultContent": true }, "avatar": avatar
+        } } });
+        let (c, _server) = client(vec![Canned::json(200, &body.to_string())]);
+        let v = c.viewer(&token()).unwrap();
+        assert_eq!(v.avatar, want, "{avatar}");
+        assert_eq!((v.id, v.display_adult), (UserId(1), Some(true)), "{avatar}");
+    }
+    // The tracker's generic picture for an account without its own is
+    // no picture, in either size; a picture of the account's own, in the
+    // same folders, is kept.
+    let generic = |size: &str| format!("https://{host}/file/cdn/user/avatar/{size}/default.png");
+    let own =
+        |size: &str| format!("https://{host}/file/cdn/user/avatar/{size}/b4242-Fict10nal.jpg");
+    let cases: Vec<(Value, Option<ImageUrl>)> = vec![
+        (
+            json!({ "large": generic("large"), "medium": generic("medium") }),
+            None,
+        ),
+        (json!({ "large": generic("large") }), None),
+        (json!({ "medium": generic("medium") }), None),
+        (
+            json!({ "large": own("large"), "medium": own("medium") }),
+            url(&own("large")),
+        ),
+        (
+            json!({ "large": generic("large"), "medium": own("medium") }),
+            url(&own("medium")),
+        ),
+        // Only the whole last segment counts.
+        (
+            json!({ "large": format!("https://{host}/a/not-default.png") }),
+            url(&format!("https://{host}/a/not-default.png")),
+        ),
+        (
+            json!({ "large": format!("https://{host}/default.png/a.png") }),
+            url(&format!("https://{host}/default.png/a.png")),
+        ),
+    ];
+    for (avatar, want) in cases {
+        let body = json!({ "data": { "Viewer": { "id": 1, "name": "A", "avatar": avatar } } });
+        let (c, _server) = client(vec![Canned::json(200, &body.to_string())]);
+        assert_eq!(c.viewer(&token()).unwrap().avatar, want, "{avatar}");
+    }
+    // A response without the field at all, as older answers had.
+    let (c, _server) = client(vec![Canned::json(
+        200,
+        r#"{"data":{"Viewer":{"id":1,"name":"A"}}}"#,
+    )]);
+    assert_eq!(c.viewer(&token()).unwrap().avatar, None);
 }
 
 #[test]
@@ -568,20 +684,21 @@ fn list_entries_carry_the_works_art_and_bad_art_is_dropped() {
             // Valid: the largest size wins.
             with_art(
                 1,
-                json!({ "extraLarge": ok, "large": format!("https://{host}/cover/1-small.jpg") }),
+                json!({ "extraLarge": ok, "large": format!("https://{host}/cover/1-small.jpg"),
+                        "color": "#e4a15d" }),
                 json!(format!("https://{host}/banner/1.jpg")),
             ),
             // The largest is off the allowlist: the next size is used.
             with_art(
                 2,
                 json!({ "extraLarge": "https://elsewhere.example.test/2.jpg",
-                        "large": format!("https://{host}/cover/2.jpg") }),
+                        "large": format!("https://{host}/cover/2.jpg"), "color": "e4a15d" }),
                 json!("http://elsewhere.example.test/banner.jpg"),
             ),
             // Invalid in every way, and of the wrong shape.
             with_art(
                 3,
-                json!({ "extraLarge": "javascript:alert(1)", "large": 7 }),
+                json!({ "extraLarge": "javascript:alert(1)", "large": 7, "color": 7 }),
                 json!({ "not": "a string" }),
             ),
             with_art(4, json!("not an object"), json!(null)),
@@ -598,12 +715,15 @@ fn list_entries_carry_the_works_art_and_bad_art_is_dropped() {
     assert_eq!(list[0].banner, url(&format!("https://{host}/banner/1.jpg")));
     assert_eq!(list[1].cover, url(&format!("https://{host}/cover/2.jpg")));
     assert_eq!(list[1].banner, None);
+    assert_eq!(list[0].cover_color, Some(crate::Rgb(0xe4, 0xa1, 0x5d)));
+    assert_eq!(list[1].cover_color, None, "not a #rrggbb colour");
     for e in &list[2..] {
         assert_eq!((&e.cover, &e.banner), (&None, &None), "{:?}", e.media.id);
+        assert_eq!(e.cover_color, None);
     }
     let query = sent(&server, 0)["query"].as_str().unwrap().to_owned();
     assert!(
-        query.contains("coverImage { extraLarge large } bannerImage"),
+        query.contains("coverImage { extraLarge large color } bannerImage"),
         "{query}"
     );
 }
@@ -639,7 +759,7 @@ fn a_saved_entry_keeps_its_art() {
     );
     for q in [queries::ENTRY, queries::SAVE_ENTRY, queries::MEDIA_DETAILS] {
         assert!(
-            q.contains("coverImage { extraLarge large } bannerImage }"),
+            q.contains("coverImage { extraLarge large color } bannerImage }"),
             "{q}"
         );
     }

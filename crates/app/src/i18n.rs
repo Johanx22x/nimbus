@@ -255,6 +255,50 @@ mod tests {
     }
 
     #[test]
+    fn no_locale_defines_a_message_twice() {
+        // A second definition is refused when the bundle is built (logged
+        // as an error) and the first one silently wins, so two screens
+        // that meant different texts would show the same one.
+        for (code, source) in LOCALES {
+            let resource = FluentResource::try_new((*source).to_owned())
+                .unwrap_or_else(|(_, errors)| panic!("{code}: syntax errors: {errors:?}"));
+            let mut seen = BTreeSet::new();
+            let twice: Vec<String> = resource
+                .entries()
+                .filter_map(|entry| match entry {
+                    Entry::Message(m) => Some(m.id.name.to_owned()),
+                    Entry::Term(t) => Some(format!("-{}", t.id.name)),
+                    _ => None,
+                })
+                .filter(|id| !seen.insert(id.clone()))
+                .collect();
+            assert!(twice.is_empty(), "{code}: defined twice: {twice:?}");
+        }
+    }
+
+    #[test]
+    fn every_locale_loads_into_its_bundle_without_clashes() {
+        // Fluent keeps messages and terms under one name each, so a message
+        // `app-name` clashes with the `-app-name` term the bundle adds: the
+        // message is dropped and its id shows on screen instead.
+        for (code, source) in LOCALES {
+            let lang: LanguageIdentifier = code.parse().expect("valid code");
+            let mut bundle = FluentBundle::new_concurrent(vec![lang]);
+            bundle
+                .add_resource(
+                    FluentResource::try_new(format!("-app-name = {}", product::NAME))
+                        .expect("valid term"),
+                )
+                .expect("the term loads");
+            let resource = FluentResource::try_new((*source).to_owned())
+                .unwrap_or_else(|(_, errors)| panic!("{code}: syntax errors: {errors:?}"));
+            if let Err(errors) = bundle.add_resource(resource) {
+                panic!("{code}: clashes: {errors:?}");
+            }
+        }
+    }
+
+    #[test]
     fn every_locale_has_the_same_message_ids() {
         let english = ids(LOCALES[0].1);
         assert!(!english.is_empty());

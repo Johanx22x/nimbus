@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use gpui::{App, Context, Entity, Task};
 use tracker::{
-    AccessToken, LoginFlow,
+    AccessToken, ImageUrl, LoginFlow,
     login::{LOGIN_TTL, LoginError, PendingLogin, RedirectTarget},
     secret::StoreStatus,
 };
@@ -50,7 +50,8 @@ pub enum Phase {
     Checking,
     /// A pasted code belongs to this account: sign in as it?
     Confirm {
-        /// The account name.
+        /// The account name. Its picture is not shown, so nothing is
+        /// fetched for an account the user has not confirmed.
         name: String,
     },
     /// The token is being stored.
@@ -61,6 +62,8 @@ pub enum Phase {
     Done {
         /// The account name.
         name: String,
+        /// The account's profile picture, if it has one.
+        avatar: Option<ImageUrl>,
         /// Where the token went.
         stored: StoreStatus,
     },
@@ -332,7 +335,7 @@ impl Account {
 
     fn save(&mut self, token: AccessToken, viewer: tracker::Viewer, cx: &mut Context<Self>) {
         let services = self.services.clone();
-        let name = viewer.name.clone();
+        let (name, avatar) = (viewer.name.clone(), viewer.avatar.clone());
         let Some(reply) = services.read(cx).sign_in(token, viewer) else {
             return self.set(Phase::Idle, Some(Problem::Unavailable), cx);
         };
@@ -342,7 +345,15 @@ impl Account {
                 Ok(Ok(SignedIn { stored, kept })) => {
                     services.read(cx).sync_now();
                     let problem = (!kept).then_some(Problem::SignInNotKept);
-                    this.set(Phase::Done { name, stored }, problem, cx);
+                    this.set(
+                        Phase::Done {
+                            name,
+                            avatar,
+                            stored,
+                        },
+                        problem,
+                        cx,
+                    );
                 }
                 // Refused: the sync state could not be claimed for the
                 // account, so nothing was kept.

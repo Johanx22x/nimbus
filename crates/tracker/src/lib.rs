@@ -14,6 +14,8 @@
 //! - [`catalog`] holds the read-only views: a work's page, search,
 //!   Discover and the airing schedule. Their image URLs are checked
 //!   [`image::ImageUrl`]s, and their text is plain ([`text`]).
+//! - [`details`] holds the rest of a work's page: facts, tags, related
+//!   works, cast, staff and episodes.
 //!
 //! Security baseline (docs/process.md): tokens live only in
 //! [`AccessToken`]; HTTP is HTTPS-only, never follows redirects, and has
@@ -22,6 +24,7 @@
 pub mod anilist;
 pub mod backup;
 pub mod catalog;
+pub mod details;
 pub mod editor;
 mod error;
 #[cfg(any(test, feature = "test-support"))]
@@ -39,16 +42,22 @@ pub mod text;
 pub mod token;
 
 pub use catalog::{
-    AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, DiscoverFilters,
-    DiscoverList, Genre, MediaCard, MediaDetails, MediaFormat, NextAiring, PageRequest,
-    ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, TimeRange,
+    AdultContent, AiringEpisode, AiringQuery, AiringScope, BrowseQuery, CountRange, Country,
+    DiscoverFilters, DiscoverList, DiscoverSort, Genre, MediaCard, MediaDetails, MediaFormat,
+    NextAiring, PageRequest, ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, Studio,
+    StudioId, Tag, TimeRange, TitleOrder,
+};
+pub use details::{
+    CharacterCredit, CharacterRole, Credits, EpisodeInfo, Person, RankKind, RankScope, Ranking,
+    RelatedWork, Relation, SourceMaterial, StaffCredit, Trailer, VoiceCredit, WorkFacts, WorkTag,
 };
 pub use editor::{ListOp, PlannedMutation};
 pub use error::{Error, UnexpectedChange};
 pub use image::{CoverImages, ImageUrl, Rgb};
 pub use model::{
-    Capabilities, EntryDetails, EntryId, EntryUpdate, ListEntry, ListStatus, MAX_LIST_NAME, Media,
-    MediaKind, PartialDate, Progress, RemoteId, Score, Title, UserId, Viewer, same_list_name,
+    Capabilities, EntryDetails, EntryId, EntryUpdate, EntryWrite, Favourite, FormatScore,
+    ListEntry, ListOptions, ListStatus, MAX_LIST_NAME, Media, MediaKind, PartialDate, Progress,
+    RemoteId, Score, ScoreFormat, Title, TitleForm, TitleLanguage, UserId, Viewer, same_list_name,
     valid_list_name,
 };
 pub use token::AccessToken;
@@ -61,6 +70,9 @@ pub const DEFAULT_ID: &str = anilist::ID;
 /// to, for an image fetcher's allowlist, so the app needs no adapter's
 /// name.
 pub const DEFAULT_IMAGE_HOSTS: &[&str] = anilist::catalog::IMAGE_HOSTS;
+
+/// Most works one [`Tracker::media_versions`] call asks about.
+pub const MAX_VERSION_IDS: u8 = 50;
 
 /// The adapter the app uses, with its registered client ids read from
 /// the environment (ADR 0006).
@@ -196,13 +208,41 @@ pub trait Tracker: Send + Sync {
         Err(Error::Unsupported("Discover"))
     }
 
-    /// The genres [`DiscoverFilters::genre`] accepts, each name once.
+    /// One page of the works of a studio, by id, most popular first:
+    /// what [`DiscoverFilters::ids`] narrows a list to. The same work may
+    /// come back on more than one page.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no such studio, [`Error::Invalid`] for a
+    /// bad page; see [`Error`].
+    fn studio_media(
+        &self,
+        _token: Option<&AccessToken>,
+        _studio: StudioId,
+        _page: PageRequest,
+    ) -> Result<ResultPage<RemoteId>, Error> {
+        Err(Error::Unsupported("a studio's works"))
+    }
+
+    /// The genres [`DiscoverFilters::genres`] accepts, each name once.
     ///
     /// # Errors
     ///
     /// See [`Error`].
     fn genres(&self) -> Result<Vec<Genre>, Error> {
         Err(Error::Unsupported("genres"))
+    }
+
+    /// The tags [`DiscoverFilters::tags`] accepts, each name once, adult
+    /// ones included and marked: the caller leaves them out under its
+    /// policy.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn tags(&self) -> Result<Vec<Tag>, Error> {
+        Err(Error::Unsupported("tags"))
     }
 
     /// One page of the episodes airing in a time range, earliest first.
@@ -219,10 +259,101 @@ pub trait Tracker: Send + Sync {
         Err(Error::Unsupported("the airing schedule"))
     }
 
+    /// The facts, tags, related works, recommendations and trailer of a
+    /// work's page. Related and recommended works that `adult` excludes
+    /// are left out, and so are adult tags.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tracker::media_details`].
+    fn media_facts(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        _id: RemoteId,
+        _adult: AdultContent,
+    ) -> Result<WorkFacts, Error> {
+        Err(Error::Unsupported("work facts"))
+    }
+
+    /// One page of a work's characters, main ones first, each with the
+    /// first Japanese voice actor listed. Call it for a work whose page
+    /// [`Tracker::media_details`] allowed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a bad page; see [`Error`].
+    fn characters(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        _id: RemoteId,
+        _page: PageRequest,
+    ) -> Result<Credits<CharacterCredit>, Error> {
+        Err(Error::Unsupported("characters"))
+    }
+
+    /// One page of a work's staff, most relevant first. Call it for a
+    /// work whose page [`Tracker::media_details`] allowed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a bad page; see [`Error`].
+    fn staff(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        _id: RemoteId,
+        _page: PageRequest,
+    ) -> Result<Credits<StaffCredit>, Error> {
+        Err(Error::Unsupported("staff"))
+    }
+
+    /// What the tracker knows of an anime's episodes, by number: titles
+    /// and airing times. Episodes it knows nothing of are left out.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn episodes(
+        &self,
+        _token: Option<&AccessToken>,
+        _id: RemoteId,
+    ) -> Result<Vec<EpisodeInfo>, Error> {
+        Err(Error::Unsupported("episodes"))
+    }
+
+    /// When the tracker last changed each of `ids` (works of `kind`), in
+    /// seconds since the Unix epoch, as [`MediaDetails::updated_at`]
+    /// says: one request for up to [`MAX_VERSION_IDS`] works, to tell
+    /// which pages kept from an earlier read changed without reading
+    /// each again. A work the tracker does not know, or does not date,
+    /// is left out of the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for more than [`MAX_VERSION_IDS`] works; see
+    /// [`Error`].
+    fn media_versions(
+        &self,
+        _token: Option<&AccessToken>,
+        _kind: MediaKind,
+        _ids: &[RemoteId],
+    ) -> Result<Vec<(RemoteId, u64)>, Error> {
+        Err(Error::Unsupported("work versions"))
+    }
+
     /// What this adapter supports beyond the calls above. The calls below
     /// return [`Error::Unsupported`] when their capability is off.
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    /// The hosts this adapter's image addresses may point to, for
+    /// [`ImageUrl::parse`] when an address kept earlier is read back.
+    /// None by default: an address that cannot be checked is dropped.
+    fn image_hosts(&self) -> &'static [&'static str] {
+        &[]
     }
 
     /// One entry of the user's list, read fresh; `None` if the work is not
@@ -255,6 +386,74 @@ pub trait Tracker: Send + Sync {
         _media: RemoteId,
     ) -> Result<bool, Error> {
         Err(Error::Unsupported("removing entries"))
+    }
+
+    /// The account's score format and list names, read fresh, in one
+    /// request where the tracker allows. The default asks
+    /// [`Tracker::custom_lists`] for each kind and knows no format.
+    ///
+    /// # Errors
+    ///
+    /// See [`Error`].
+    fn list_options(&self, token: &AccessToken) -> Result<ListOptions, Error> {
+        let mut out = ListOptions::default();
+        if self.capabilities().custom_lists {
+            for kind in [MediaKind::Anime, MediaKind::Manga] {
+                out.custom_lists
+                    .insert(kind, self.custom_lists(token, kind)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes the fields `write` sets on one entry, creating it if
+    /// needed, and returns the entry as the tracker now has it. Never
+    /// creates a custom list: a name that is not one of the user's lists
+    /// is refused.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] for a write that sets nothing, or a value the
+    ///   tracker cannot take.
+    /// - [`Error::NotFound`] for a list name that is not the user's.
+    /// - [`Error::Unsupported`] without [`Capabilities::edit_entries`].
+    fn save_entry(&self, _token: &AccessToken, _write: &EntryWrite) -> Result<ListEntry, Error> {
+        Err(Error::Unsupported("editing entries"))
+    }
+
+    /// Whether a work is one of the user's favourites, read fresh.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for no such work; [`Error::Unsupported`]
+    /// without [`Capabilities::favourites`].
+    fn favourite(
+        &self,
+        _token: &AccessToken,
+        _kind: MediaKind,
+        _media: RemoteId,
+    ) -> Result<Favourite, Error> {
+        Err(Error::Unsupported("favourites"))
+    }
+
+    /// Makes a work one of the user's favourites, or not, and returns the
+    /// state after. Idempotent: the state is read first and changed only
+    /// when it differs, and read again after, so asking twice changes it
+    /// once. A change made elsewhere at the same moment can leave the
+    /// state read after other than `on`: the caller tries again later.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Conflict`] when the tracker blocks it.
+    /// - [`Error::Unsupported`] without [`Capabilities::favourites`].
+    fn set_favourite(
+        &self,
+        _token: &AccessToken,
+        _kind: MediaKind,
+        _media: RemoteId,
+        _on: bool,
+    ) -> Result<Favourite, Error> {
+        Err(Error::Unsupported("favourites"))
     }
 
     /// The names of the user's own lists of one kind, read fresh.

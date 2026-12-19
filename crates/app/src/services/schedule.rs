@@ -28,12 +28,13 @@
 //!
 //! # Days and weeks
 //!
-//! Times are shown in the system time zone. A week is seven local days
-//! from its first, as Home's "This week" is ([`home::days_span`]), so a
-//! week that crosses a daylight saving change is an hour short or long and
-//! every episode still lands on its local day. The month grid runs Monday
-//! to Sunday, with the days of the neighbouring months that fill its
-//! first and last rows.
+//! Times are shown in the system time zone. A week is the calendar week,
+//! Monday to Sunday ([`week_start`]): seven local days, measured as
+//! Home's "This week" is ([`home::days_span`]), though that one starts
+//! today. A week that crosses a daylight saving change is an hour short
+//! or long and every episode still lands on its local day. The month grid
+//! runs Monday to Sunday too, with the days of the neighbouring months
+//! that fill its first and last rows.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -43,7 +44,7 @@ use std::{
 };
 
 use jiff::{Span, civil::Date, tz::TimeZone};
-use tracker::{ListStatus, sync::WorkKey as RemoteKey};
+use tracker::{ListStatus, MediaFormat, sync::WorkKey as RemoteKey};
 
 use super::{
     home::{self, Airing, AiringSource},
@@ -73,13 +74,14 @@ pub enum Scope {
 }
 
 /// Whether a work on a list with `status` shows under "My lists": the
-/// shows being watched, on hold or planned, so a planned show's premiere
-/// is on the schedule. Finished and dropped shows are not.
+/// shows being watched (a rewatch too) or planned, so a planned show's
+/// premiere is on the schedule. Paused, finished and dropped shows are
+/// not (ADR 0012).
 #[must_use]
 pub fn counts_as_mine(status: ListStatus) -> bool {
     matches!(
         status,
-        ListStatus::Current | ListStatus::Repeating | ListStatus::Paused | ListStatus::Planning
+        ListStatus::Current | ListStatus::Repeating | ListStatus::Planning
     )
 }
 
@@ -125,6 +127,14 @@ pub struct Listing {
     /// The work's cover, if the source sent one: already checked against
     /// the image hosts and the adult setting like the rest of the listing.
     pub cover: Option<tracker::ImageUrl>,
+    /// The work's wide banner, if the source sent one, checked like the
+    /// cover.
+    pub banner: Option<tracker::ImageUrl>,
+    /// How many episodes the work has, if known: "Episode 11 of 12", and
+    /// which episode is the finale.
+    pub episodes: Option<u32>,
+    /// How the work is released (TV, film, ...), if known.
+    pub format: Option<MediaFormat>,
 }
 
 /// What a source answered for one window.
@@ -204,6 +214,9 @@ impl ScheduleSource for FromAiring {
                     airing,
                     title: None,
                     cover: None,
+                    banner: None,
+                    episodes: None,
+                    format: None,
                 })
                 .collect(),
             Query::Everything => Vec::new(),
@@ -257,6 +270,12 @@ pub struct Entry {
     pub at: SystemTime,
     /// The work is on the user's lists.
     pub mine: bool,
+    /// The work's wide banner, for the week's episode cards.
+    pub banner: Option<tracker::ImageUrl>,
+    /// How many episodes the work has, if known.
+    pub episodes: Option<u32>,
+    /// How the work is released, if known.
+    pub format: Option<MediaFormat>,
 }
 
 impl Entry {
@@ -264,6 +283,18 @@ impl Entry {
     #[must_use]
     pub fn aired(&self, now: SystemTime) -> bool {
         self.at <= now
+    }
+
+    /// The work's first episode.
+    #[must_use]
+    pub fn premiere(&self) -> bool {
+        self.episode == 1
+    }
+
+    /// The work's last episode, when its episode count is known.
+    #[must_use]
+    pub fn finale(&self) -> bool {
+        self.episodes.is_some_and(|n| n > 0 && n == self.episode)
     }
 
     /// The episode as an [`Airing`].
@@ -341,6 +372,13 @@ pub fn entries(
                 episode: l.airing.episode,
                 at: l.airing.at,
                 mine,
+                // The list's banner first, as for the cover.
+                banner: item
+                    .and_then(Item::list_banner)
+                    .or(l.banner.as_ref())
+                    .cloned(),
+                episodes: l.episodes,
+                format: l.format,
             })
         })
         .collect();
@@ -433,15 +471,22 @@ pub struct MonthCell {
     pub shown: Vec<Entry>,
     /// How many more air that day.
     pub more: usize,
+    /// A work's first episode airs that day, shown or not.
+    pub premiere: bool,
+}
+
+/// The Monday of `date`'s calendar week, which runs Monday to Sunday.
+#[must_use]
+pub fn week_start(date: Date) -> Date {
+    let back = i64::from(date.weekday().to_monday_zero_offset());
+    date.checked_sub(Span::new().days(back)).unwrap_or(date)
 }
 
 /// The Monday the grid of `month`'s month starts on: the first of the
 /// month, or the last Monday of the month before.
 #[must_use]
 pub fn grid_start(month: Date) -> Date {
-    let first = month.first_of_month();
-    let back = i64::from(first.weekday().to_monday_zero_offset());
-    first.checked_sub(Span::new().days(back)).unwrap_or(first)
+    week_start(month.first_of_month())
 }
 
 /// How many days the grid of `month`'s month has: whole weeks, from
@@ -463,6 +508,7 @@ pub fn month(month: Date, today: Date, entries: &[Entry], tz: &TimeZone) -> Vec<
         .zip(buckets)
         .map(|(date, mut all)| {
             let more = all.len().saturating_sub(CELL_LIMIT);
+            let premiere = all.iter().any(Entry::premiere);
             all.truncate(CELL_LIMIT);
             MonthCell {
                 date,
@@ -470,6 +516,7 @@ pub fn month(month: Date, today: Date, entries: &[Entry], tz: &TimeZone) -> Vec<
                 today: date == today,
                 shown: all,
                 more,
+                premiere,
             }
         })
         .collect()
@@ -480,17 +527,18 @@ pub fn month(month: Date, today: Date, entries: &[Entry], tz: &TimeZone) -> Vec<
 pub struct Cursor {
     /// Week or month.
     pub view: View,
-    /// The week's first day; in the month view, any day of the month.
+    /// The week's Monday ([`week_start`]); in the month view, any day of
+    /// the month.
     pub anchor: Date,
 }
 
 impl Cursor {
-    /// The week view from `today`.
+    /// The week view of the week with `today` in it.
     #[must_use]
     pub fn new(today: Date) -> Self {
         Self {
             view: View::Week,
-            anchor: today,
+            anchor: week_start(today),
         }
     }
 
@@ -498,7 +546,7 @@ impl Cursor {
     pub fn step(&mut self, forward: bool) {
         let sign = if forward { 1 } else { -1 };
         let next = match self.view {
-            View::Week => self.anchor.checked_add(Span::new().days(7 * sign)),
+            View::Week => week_start(self.anchor).checked_add(Span::new().days(7 * sign)),
             View::Month => self
                 .anchor
                 .first_of_month()
@@ -509,37 +557,51 @@ impl Cursor {
         }
     }
 
-    /// Back to the week or month with `today` in it; a week starts today.
+    /// Back to the week or month with `today` in it.
     pub fn today(&mut self, today: Date) {
-        self.anchor = today;
+        self.anchor = match self.view {
+            View::Week => week_start(today),
+            View::Month => today,
+        };
     }
 
-    /// Switches to `view`. A month keeps the week's month; a week opens on
-    /// today if the month has it, or on the month's first day.
+    /// Switches to `view`. A month opens on today's month if the week has
+    /// today, else on the month most of the week is in (its Thursday's); a
+    /// week opens on the week with today if the month has it, or else on
+    /// the week with the month's first day.
     pub fn set_view(&mut self, view: View, today: Date) {
+        if view == View::Month && self.view == View::Week {
+            self.anchor = if self.on_today(today) {
+                today
+            } else {
+                week_start(self.anchor)
+                    .checked_add(Span::new().days(3))
+                    .unwrap_or(self.anchor)
+            };
+        }
         if view == View::Week && self.view == View::Month {
             let first = self.anchor.first_of_month();
-            self.anchor = if today.first_of_month() == first {
+            self.anchor = week_start(if today.first_of_month() == first {
                 today
             } else {
                 first
-            };
+            });
         }
         self.view = view;
     }
 
-    /// Opens the week from `date`, as a click on a month cell does.
+    /// Opens the week with `date` in it, as a click on a month cell does.
     pub fn open_day(&mut self, date: Date) {
         self.view = View::Week;
-        self.anchor = date;
+        self.anchor = week_start(date);
     }
 
     /// Whether the week or month on screen is the one with `today`: the
-    /// week starting today, or today's month.
+    /// week with today in it, or today's month.
     #[must_use]
     pub fn on_today(&self, today: Date) -> bool {
         match self.view {
-            View::Week => self.anchor == today,
+            View::Week => week_start(self.anchor) == week_start(today),
             View::Month => self.anchor.first_of_month() == today.first_of_month(),
         }
     }
@@ -556,7 +618,7 @@ impl Cursor {
     #[must_use]
     pub fn days(&self) -> (Date, i64) {
         match self.view {
-            View::Week => (self.anchor, 7),
+            View::Week => (week_start(self.anchor), 7),
             View::Month => (grid_start(self.anchor), grid_days(self.anchor)),
         }
     }
@@ -592,7 +654,13 @@ pub struct Timetable {
     /// The source could not read all of the window
     /// ([`Schedule::truncated`]).
     pub truncated: bool,
+    /// The week's first episodes, earliest first, at most
+    /// [`PREMIERE_LIMIT`]; none in the month view.
+    pub premieres: Vec<Entry>,
 }
+
+/// How many premieres the week lists under its columns.
+pub const PREMIERE_LIMIT: usize = 24;
 
 /// Lays out what the source answered for `cursor`'s window. All of it, so
 /// it runs off the UI thread with the answer.
@@ -605,12 +673,39 @@ pub fn build(
     today: Date,
     tz: &TimeZone,
 ) -> Timetable {
+    build_for(items, scope, None, answer, cursor, today, tz)
+}
+
+/// [`build`] with only the works released as `format`, when one is
+/// given: a work whose format is not known is left out then.
+#[must_use]
+pub fn build_for(
+    items: &[Item],
+    scope: Scope,
+    format: Option<MediaFormat>,
+    answer: &Schedule,
+    cursor: Cursor,
+    today: Date,
+    tz: &TimeZone,
+) -> Timetable {
     let Some((from, until)) = cursor.window(tz) else {
         return Timetable::empty();
     };
-    let all = entries(items, scope, &answer.listings, from, until);
+    let mut all = entries(items, scope, &answer.listings, from, until);
+    if let Some(format) = format {
+        all.retain(|e| e.format == Some(format));
+    }
+    let premieres = match cursor.view {
+        View::Week => all
+            .iter()
+            .filter(|e| e.premiere())
+            .take(PREMIERE_LIMIT)
+            .cloned()
+            .collect(),
+        View::Month => Vec::new(),
+    };
     let layout = match cursor.view {
-        View::Week => Layout::Week(week(cursor.anchor, today, &all, tz)),
+        View::Week => Layout::Week(week(week_start(cursor.anchor), today, &all, tz)),
         View::Month => Layout::Month(month(cursor.anchor, today, &all, tz)),
     };
     let drawn = match &layout {
@@ -631,6 +726,7 @@ pub fn build(
         drawn,
         pending: answer.pending,
         truncated: answer.truncated,
+        premieres,
     }
 }
 
@@ -644,6 +740,7 @@ impl Timetable {
             drawn: Vec::new(),
             pending: false,
             truncated: false,
+            premieres: Vec::new(),
         }
     }
 }
@@ -741,6 +838,9 @@ mod tests {
             },
             title: title.map(Into::into),
             cover: None,
+            banner: None,
+            episodes: None,
+            format: None,
         }
     }
 
@@ -754,6 +854,9 @@ mod tests {
             episode: 1,
             at,
             mine: true,
+            banner: None,
+            episodes: None,
+            format: None,
         }
     }
 
@@ -766,11 +869,11 @@ mod tests {
     }
 
     #[test]
-    fn watching_on_hold_and_planning_count_as_mine() {
+    fn watching_and_planning_count_as_mine_and_paused_does_not() {
         for (status, mine) in [
             (ListStatus::Current, true),
             (ListStatus::Repeating, true),
-            (ListStatus::Paused, true),
+            (ListStatus::Paused, false),
             (ListStatus::Planning, true),
             (ListStatus::Completed, false),
             (ListStatus::Dropped, false),
@@ -784,6 +887,7 @@ mod tests {
             item(2, "Someday", ListStatus::Planning),
             item(3, "Done", ListStatus::Completed),
             item(4, "Gave up", ListStatus::Dropped),
+            item(5, "On hold", ListStatus::Paused),
             book,
         ];
         assert_eq!(my_works(&items), [key(1), key(2)]);
@@ -981,8 +1085,9 @@ mod tests {
         let Layout::Week(days) = &t.layout else {
             panic!("a week");
         };
-        assert_eq!(days[0].entries.len(), COLUMN_LIMIT);
-        assert_eq!(days[0].more, WINDOW_LIMIT - COLUMN_LIMIT);
+        // Thursday, the week's fourth day.
+        assert_eq!(days[3].entries.len(), COLUMN_LIMIT);
+        assert_eq!(days[3].more, WINDOW_LIMIT - COLUMN_LIMIT);
         assert_eq!(t.count, WINDOW_LIMIT);
         assert_eq!(t.drawn.len(), COLUMN_LIMIT, "only what is drawn");
     }
@@ -1015,14 +1120,93 @@ mod tests {
     }
 
     #[test]
+    fn a_format_keeps_its_works_and_the_week_lists_its_premieres() {
+        let listings: Vec<Listing> = [
+            (1, 1, Some(MediaFormat::Tv), Some(12)),
+            (2, 12, Some(MediaFormat::Tv), Some(12)),
+            (3, 1, Some(MediaFormat::Movie), Some(1)),
+            (4, 1, None, None),
+        ]
+        .into_iter()
+        .map(|(id, episode, format, episodes)| Listing {
+            episodes,
+            format,
+            ..listing(
+                id,
+                episode,
+                at(18 + u32::try_from(id).unwrap()),
+                Some("Show"),
+            )
+        })
+        .collect();
+        let mut cursor = Cursor::new(date(2026, 12, 17));
+        let answer = Schedule::ready(listings);
+        let all = build(
+            &[],
+            Scope::Everything,
+            &answer,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        assert_eq!(all.count, 4);
+        assert_eq!(ids(&all.premieres), [1, 3, 4]);
+        let tv = build_for(
+            &[],
+            Scope::Everything,
+            Some(MediaFormat::Tv),
+            &answer,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        assert_eq!(tv.count, 2, "an unknown format is not TV");
+        assert_eq!(ids(&tv.premieres), [1]);
+        let Layout::Week(days) = &tv.layout else {
+            panic!("a week");
+        };
+        let shown: Vec<&Entry> = days.iter().flat_map(|d| &d.entries).collect();
+        assert!(shown[0].premiere() && !shown[0].finale());
+        assert!(shown[1].finale() && !shown[1].premiere());
+        let movie = build_for(
+            &[],
+            Scope::Everything,
+            Some(MediaFormat::Movie),
+            &answer,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        let Layout::Week(days) = &movie.layout else {
+            panic!("a week");
+        };
+        let one = days.iter().flat_map(|d| &d.entries).next().unwrap();
+        assert!(one.premiere() && one.finale(), "a film is both");
+        cursor.set_view(View::Month, cursor.anchor);
+        let month = build(
+            &[],
+            Scope::Everything,
+            &answer,
+            cursor,
+            cursor.anchor,
+            &TimeZone::UTC,
+        );
+        assert!(month.premieres.is_empty(), "the month lists none");
+    }
+
+    #[test]
     fn midnight_moves_the_current_period_and_leaves_others() {
         let (was, now) = (date(2026, 12, 17), date(2026, 12, 18));
         let mut c = Cursor::new(was);
         c.roll_over(was, now);
-        assert_eq!(c.anchor, now, "this week follows today");
+        assert_eq!(c.anchor, date(2026, 12, 14), "still this week");
+        assert!(c.on_today(now));
+        // Sunday night into Monday: this week moves on to the next.
+        c.roll_over(date(2026, 12, 20), date(2026, 12, 21));
+        assert_eq!(c.anchor, date(2026, 12, 21), "this week follows today");
         c.step(true);
-        c.roll_over(now, date(2026, 12, 19));
-        assert_eq!(c.anchor, date(2026, 12, 25), "next week stays put");
+        c.roll_over(date(2026, 12, 21), date(2026, 12, 22));
+        assert_eq!(c.anchor, date(2026, 12, 28), "next week stays put");
         let mut m = Cursor::new(was);
         m.set_view(View::Month, was);
         m.roll_over(date(2026, 12, 31), date(2027, 1, 1));
@@ -1030,6 +1214,134 @@ mod tests {
         m.step(true);
         m.roll_over(date(2027, 1, 1), date(2027, 1, 2));
         assert_eq!(m.anchor, date(2027, 2, 1));
+    }
+
+    #[test]
+    fn a_week_runs_monday_to_sunday() {
+        let monday = date(2026, 12, 14);
+        assert_eq!(week_start(monday), monday, "a Monday");
+        assert_eq!(week_start(date(2026, 12, 20)), monday, "a Sunday");
+        assert_eq!(week_start(date(2026, 12, 18)), monday, "mid-week");
+        assert_eq!(
+            week_start(date(2026, 12, 3)),
+            date(2026, 11, 30),
+            "across a month's end"
+        );
+        assert_eq!(
+            week_start(date(2027, 1, 1)),
+            date(2026, 12, 28),
+            "across a year's end"
+        );
+        let days = week(monday, date(2026, 12, 18), &[], &TimeZone::UTC);
+        let names: Vec<i8> = days
+            .iter()
+            .map(|d| d.date.weekday().to_monday_one_offset())
+            .collect();
+        assert_eq!(names, [1, 2, 3, 4, 5, 6, 7], "Monday to Sunday");
+        let today: Vec<bool> = days.iter().map(|d| d.today).collect();
+        assert_eq!(today, [false, false, false, false, true, false, false]);
+        // A week cursor set on any of its days still shows from Monday.
+        let mid = Cursor {
+            view: View::Week,
+            anchor: date(2026, 12, 17),
+        };
+        assert_eq!(mid.days(), (monday, 7));
+        assert!(mid.on_today(date(2026, 12, 20)));
+    }
+
+    #[test]
+    fn a_week_opens_the_month_of_today_or_of_most_of_its_days() {
+        // Today Thursday 3 December: the week starts on 30 November, the
+        // month is still December.
+        let today = date(2026, 12, 3);
+        let mut c = Cursor::new(today);
+        assert_eq!(c.anchor, date(2026, 11, 30));
+        c.set_view(View::Month, today);
+        assert_eq!(c.anchor, today);
+        assert_eq!(c.days().0, date(2026, 11, 30), "December's grid");
+        // Today 1 January 2027: the week starts in December, the month is
+        // January.
+        let today = date(2027, 1, 1);
+        let mut c = Cursor::new(today);
+        c.set_view(View::Month, today);
+        assert_eq!(c.anchor.first_of_month(), date(2027, 1, 1));
+        assert!(c.on_today(today));
+        // A past week browsed to, 27 April to 3 May 2026: mostly April.
+        let mut c = Cursor::new(date(2026, 12, 17));
+        c.anchor = date(2026, 4, 27);
+        c.set_view(View::Month, date(2026, 12, 17));
+        assert_eq!(c.anchor.first_of_month(), date(2026, 4, 1));
+        // 28 September to 4 October 2026: mostly October.
+        let mut c = Cursor::new(date(2026, 9, 28));
+        c.set_view(View::Month, date(2026, 12, 17));
+        assert_eq!(c.anchor.first_of_month(), date(2026, 10, 1));
+    }
+
+    #[test]
+    fn the_week_reads_monday_to_next_monday_and_lays_out_both_ends() {
+        // Friday 18 December 2026, 12:00 in Central Europe.
+        let tz = cet();
+        let local = |d: Date, h, m| {
+            SystemTime::from(d.at(h, m, 0, 0).to_zoned(tz.clone()).unwrap().timestamp())
+        };
+        let today = date(2026, 12, 18);
+        let cursor = Cursor::new(today);
+        let (from, until) = cursor.window(&tz).unwrap();
+        assert_eq!(from, local(date(2026, 12, 14), 0, 0));
+        assert_eq!(until, local(date(2026, 12, 21), 0, 0));
+        let items = vec![item(1, "Kite Season", ListStatus::Current)];
+        let listings = [
+            listing(1, 1, local(date(2026, 12, 14), 0, 30), None),
+            listing(1, 2, local(date(2026, 12, 18), 9, 0), None),
+            listing(1, 3, local(date(2026, 12, 20), 23, 30), None),
+            listing(1, 4, local(date(2026, 12, 21), 0, 0), None),
+            listing(1, 5, local(date(2026, 12, 13), 23, 59), None),
+        ];
+        let t = build(
+            &items,
+            Scope::Mine,
+            &Schedule::ready(listings.to_vec()),
+            cursor,
+            today,
+            &tz,
+        );
+        let Layout::Week(days) = &t.layout else {
+            panic!("a week");
+        };
+        let episodes: Vec<Vec<u32>> = days
+            .iter()
+            .map(|d| d.entries.iter().map(|e| e.episode).collect())
+            .collect();
+        assert_eq!(
+            episodes,
+            [vec![1], vec![], vec![], vec![], vec![2], vec![], vec![3]],
+            "Monday, today and Sunday; neither neighbouring week"
+        );
+        let now = local(today, 12, 0);
+        assert!(days[0].entries[0].aired(now), "earlier this week");
+        assert!(!days[6].entries[0].aired(now), "later this week");
+        assert!(days[4].today);
+    }
+
+    #[test]
+    fn homes_this_week_still_starts_today() {
+        // Home's strip is seven days from today, whatever the weekday.
+        let tz = cet();
+        let friday = SystemTime::from(
+            date(2026, 12, 18)
+                .at(12, 0, 0, 0)
+                .to_zoned(tz.clone())
+                .unwrap()
+                .timestamp(),
+        );
+        let (from, until) = home::week_span(friday, &tz).unwrap();
+        assert_eq!(
+            (from, until),
+            home::days_span(date(2026, 12, 18), 7, &tz).unwrap()
+        );
+        let strip = home::week(&[], &[], friday, &tz);
+        assert_eq!(strip.first().map(|d| d.date), Some(date(2026, 12, 18)));
+        assert_eq!(strip.last().map(|d| d.date), Some(date(2026, 12, 24)));
     }
 
     #[test]
@@ -1078,13 +1390,27 @@ mod tests {
             entry(2, local(date(2027, 3, 29), 0, 30)),
             entry(3, local(date(2027, 3, 27), 23, 30)),
         ];
+        // Thursday 25 March: the week is Monday 22 to Sunday 28.
         let mut cursor = Cursor::new(date(2027, 3, 25));
-        let days = week(cursor.anchor, cursor.anchor, &es, &tz);
-        assert_eq!(ids(&days[2].entries), [3]);
-        assert_eq!(ids(&days[3].entries), [1]);
-        assert_eq!(ids(&days[4].entries), [2]);
+        assert_eq!(cursor.anchor, date(2027, 3, 22));
+        let days = week(cursor.anchor, date(2027, 3, 25), &es, &tz);
+        assert_eq!(ids(&days[5].entries), [3], "Saturday");
+        assert_eq!(ids(&days[6].entries), [1], "Sunday, after the change");
+        assert!(
+            days.iter().all(|d| !ids(&d.entries).contains(&2)),
+            "next Monday"
+        );
         let (from, until) = cursor.window(&tz).unwrap();
         assert_eq!(until.duration_since(from).unwrap(), HOUR * (7 * 24 - 1));
+        assert_eq!(from, local(date(2027, 3, 22), 0, 0));
+        assert_eq!(until, local(date(2027, 3, 29), 0, 0));
+        // Summer time ends on Sunday 31 October 2027 at 03:00: that week
+        // is an hour long.
+        let autumn = Cursor::new(date(2027, 10, 29));
+        assert_eq!(autumn.anchor, date(2027, 10, 25));
+        let (from, until) = autumn.window(&tz).unwrap();
+        assert_eq!(until.duration_since(from).unwrap(), HOUR * (7 * 24 + 1));
+        assert_eq!(until, local(date(2027, 11, 1), 0, 0));
         cursor.view = View::Month;
         let cells = month(cursor.anchor, cursor.anchor, &es, &tz);
         let on = |d| cells.iter().find(|c| c.date == d).unwrap();
@@ -1148,19 +1474,23 @@ mod tests {
     #[test]
     fn previous_next_and_today_move_by_weeks_and_months() {
         let today = date(2026, 12, 17);
+        let monday = date(2026, 12, 14);
         let mut c = Cursor::new(today);
-        assert_eq!((c.view, c.anchor), (View::Week, today));
+        assert_eq!((c.view, c.anchor), (View::Week, monday));
+        assert_eq!(c.days(), (monday, 7));
         c.step(true);
-        assert_eq!(c.anchor, date(2026, 12, 24));
+        assert_eq!(c.anchor, date(2026, 12, 21));
+        assert!(!c.on_today(today));
         c.step(true);
-        assert_eq!(c.anchor, date(2026, 12, 31), "into the new year");
-        assert_eq!(c.days(), (date(2026, 12, 31), 7));
+        assert_eq!(c.anchor, date(2026, 12, 28), "into the new year");
+        assert_eq!(c.days(), (date(2026, 12, 28), 7));
         c.step(false);
         c.step(false);
         c.step(false);
-        assert_eq!(c.anchor, date(2026, 12, 10));
+        assert_eq!(c.anchor, date(2026, 12, 7));
         c.today(today);
-        assert_eq!(c.anchor, today);
+        assert_eq!(c.anchor, monday);
+        assert!(c.on_today(today));
 
         c.set_view(View::Month, today);
         assert_eq!(c.view, View::Month);
@@ -1171,21 +1501,26 @@ mod tests {
         c.step(false);
         assert_eq!(c.anchor, date(2026, 11, 1));
         c.set_view(View::Week, today);
-        assert_eq!(c.anchor, date(2026, 11, 1), "a month without today");
+        // November 2026 starts on a Sunday.
+        assert_eq!(c.anchor, date(2026, 10, 26), "a month without today");
         c.set_view(View::Month, today);
         c.today(today);
+        assert_eq!(c.anchor, today);
         c.set_view(View::Week, today);
-        assert_eq!(c.anchor, today, "the month with today opens on today");
+        assert_eq!(c.anchor, monday, "the month with today opens on its week");
 
         c.set_view(View::Month, today);
         c.open_day(date(2026, 12, 3));
-        assert_eq!((c.view, c.anchor), (View::Week, date(2026, 12, 3)));
+        assert_eq!((c.view, c.anchor), (View::Week, date(2026, 11, 30)));
+        c.open_day(date(2026, 12, 20));
+        assert_eq!(c.anchor, monday, "a Sunday opens the week it ends");
     }
 
     #[test]
     fn the_state_follows_the_account_and_the_answer() {
         let signed_in = SessionState::SignedIn {
             name: "reader".into(),
+            avatar: None,
         };
         let out = SessionState::SignedOut;
         let table = |entries: Vec<Entry>| {

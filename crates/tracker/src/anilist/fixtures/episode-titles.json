@@ -1,0 +1,13 @@
+{
+  "data": {
+    "Media": {
+      "streamingEpisodes": [
+        { "title": "Episode 2 - A Boy from the City" },
+        { "title": "Episode 1 - The Pine That Eats Kites" },
+        { "title": "Special Feature" },
+        { "title": "Episode 0 - Before" },
+        null
+      ]
+    }
+  }
+}

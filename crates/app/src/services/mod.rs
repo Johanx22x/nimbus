@@ -5,14 +5,20 @@
 //! and the sync worker, wired together. Everything slow runs on worker
 //! threads; [`Services`] is the GPUI entity the screens read.
 
+pub mod activity;
 pub mod airing;
 pub mod catalog;
+pub mod catalog_cache;
+#[cfg(test)]
+mod catalog_cache_tests;
 pub mod convert;
 pub mod covers;
 pub mod discover;
+pub mod entry;
 #[cfg(test)]
 pub(crate) mod fake_catalog;
 pub mod home;
+pub mod last_lists;
 pub mod library;
 pub mod model;
 pub mod scan;
@@ -21,15 +27,16 @@ pub mod search;
 pub mod session;
 pub mod sync;
 pub mod tracker_search;
+pub mod trending;
 pub mod upstream;
 pub mod worker;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
@@ -39,13 +46,14 @@ use async_channel::Receiver;
 use domain::{ids::ChapterId, progress::ChapterProgress, tracker::TrackerKey};
 use gpui::{App, Context, EventEmitter, Task};
 use storage::Store;
-use tracker::{AccessToken, PlannedMutation, Tracker, UserId};
+use tracker::{AccessToken, ListEntry, PlannedMutation, Tracker, UserId, sync::WorkKey};
 
+use activity::{Activity, Connectivity, Download, Network, SyncActivity};
 use airing::{AiringView, CatalogAiring, ScheduleScope, TimeWindow};
 use catalog::{Catalog, Runner};
 use model::{LocalSnapshot, RemoteSnapshot};
 use session::{SharedSession, TokenSource};
-use sync::{Engine, ListEdit, ListError, SyncStatus};
+use sync::{AddError, Engine, ListAdd, ListEdit, ListError, SyncStatus};
 use worker::{Command, Event};
 
 /// What [`Services::start`] needs. The shell builds it from the real
@@ -142,9 +150,91 @@ pub struct Services {
     catalog: Option<Arc<Catalog>>,
     in_flight: InFlight,
     next_write: AtomicU64,
+    /// Sync passes beyond the outbox counts: running, last success, retry.
+    sync_activity: SyncActivity,
+    /// The one offline signal, shared with the catalogue.
+    connectivity: Arc<Connectivity>,
+    /// The downloads; none until the download engine exists.
+    downloads: Vec<Download>,
+    /// Set while a connection check runs, so only one runs at a time.
+    probing: Arc<AtomicBool>,
+    /// Set while kept work pages are checked, so only one check runs.
+    revalidating: Arc<AtomicBool>,
+    /// The session the sync worker opened, shared with the catalogue: the
+    /// one source of the account's title language.
+    session: SharedSession,
+    /// The title language the lists kept from the last run were shown
+    /// in, until a session opens.
+    warm_language: Option<tracker::TitleLanguage>,
+    /// Adds asked for that the worker has not answered yet: shown in the
+    /// lists from the moment they are asked for, over any lists that
+    /// come meanwhile.
+    adding: BTreeMap<WorkKey, ListEntry>,
+    /// Adds that did not happen, and why, until the work is added again
+    /// or the session ends.
+    add_failed: BTreeMap<WorkKey, AddFailure>,
+    /// Works whose page is being read before they are added.
+    add_reads: BTreeSet<WorkKey>,
+    /// Entry edits: the worker's queue, the requests it has not handled
+    /// yet, refusals, and the lists before the edits are laid over them.
+    entry_state: entry::EntryState,
+    /// Works a page read showed not to be adult, so their favourite can
+    /// be set without an entry.
+    known_safe: BTreeSet<WorkKey>,
+    /// The titles of the works pages showed, so a question about an entry
+    /// no longer in the lists can still name its work.
+    known_titles: BTreeMap<WorkKey, tracker::Title>,
+}
+
+/// Why a work could not be added to the lists, or why it was taken off
+/// them again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddFailure {
+    /// The tracker refused it: it came off the lists again.
+    Refused,
+    /// Not queued: nobody is signed in, or another account is.
+    SignedOut,
+    /// Not queued: the work is not shown for this account.
+    Hidden,
+    /// Not queued: the database or the worker failed.
+    Failed,
+}
+
+impl From<AddError> for AddFailure {
+    fn from(e: AddError) -> Self {
+        match e {
+            AddError::SignedOut | AddError::WrongAccount => Self::SignedOut,
+            AddError::Hidden => Self::Hidden,
+            AddError::Store => Self::Failed,
+        }
+    }
+}
+
+/// Why the add action is not offered for a work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddBlocked {
+    /// No tracker, or no sync worker.
+    Unavailable,
+    /// Nobody is signed in.
+    SignedOut,
+    /// A token is kept but the account could not be confirmed yet.
+    Unconfirmed,
+    /// The work is adult, or not known not to be, and the account does
+    /// not show adult works.
+    Hidden,
 }
 
 impl EventEmitter<Changed> for Services {}
+
+/// Lets the next connection check run once this one ends: run, dropped
+/// unrun, or unwound by a panic.
+struct ProbeDone(Arc<AtomicBool>);
+
+impl Drop for ProbeDone {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 impl Services {
     /// Services with no workers: nothing loads by itself. For tests and
@@ -169,6 +259,19 @@ impl Services {
             catalog: None,
             in_flight: InFlight::default(),
             next_write: AtomicU64::new(0),
+            sync_activity: SyncActivity::default(),
+            connectivity: Arc::default(),
+            downloads: Vec::new(),
+            probing: Arc::default(),
+            revalidating: Arc::default(),
+            session: SharedSession::default(),
+            warm_language: None,
+            adding: BTreeMap::new(),
+            add_failed: BTreeMap::new(),
+            add_reads: BTreeSet::new(),
+            entry_state: entry::EntryState::default(),
+            known_safe: BTreeSet::new(),
+            known_titles: BTreeMap::new(),
         }
     }
 
@@ -176,7 +279,8 @@ impl Services {
     pub fn start(config: Config, cx: &mut Context<Self>) -> Self {
         let folders = config.folders.clone();
         let debounce = config.debounce;
-        let (mut this, worker) = Self::prepare(config, catalog::thread_runner(), cx);
+        let disk = catalog_cache::DiskCache::open_default();
+        let (mut this, worker) = Self::prepare(config, catalog::thread_runner(), disk, cx);
         if let Some(catalog) = &this.catalog {
             set_sources(catalog, cx);
         }
@@ -209,7 +313,12 @@ impl Services {
         cx: &mut Context<Self>,
     ) -> (Self, Option<worker::Inline>) {
         let folders = config.folders.clone();
-        let (mut this, worker) = Self::prepare(config, catalog::inline_runner(), cx);
+        let (mut this, worker) = Self::prepare(
+            config,
+            catalog::inline_runner(),
+            catalog_cache::DiskCache::default(),
+            cx,
+        );
         this.threaded = false;
         this.rescan(folders);
         let inline =
@@ -221,6 +330,7 @@ impl Services {
     fn prepare(
         config: Config,
         runner: Runner,
+        disk: catalog_cache::DiskCache,
         cx: &mut Context<Self>,
     ) -> (
         Self,
@@ -240,17 +350,21 @@ impl Services {
             }
         }));
         let shared = SharedSession::default();
+        this.session = shared.clone();
+        let wake = events.clone();
+        this.connectivity.on_change(Arc::new(move || {
+            let _ = wake.send_blocking(Event::Network);
+        }));
         if let Some(tracker) = &config.tracker {
             let events = events.clone();
             let notify: catalog::Notify = Arc::new(move || {
                 let _ = events.send_blocking(Event::Upstream);
             });
-            this.catalog = Some(Arc::new(Catalog::new(
-                Arc::clone(tracker),
-                shared.clone(),
-                runner,
-                notify,
-            )));
+            this.catalog = Some(Arc::new(
+                Catalog::new(Arc::clone(tracker), shared.clone(), runner, notify)
+                    .reporting_to(Arc::clone(&this.connectivity))
+                    .keeping_in(disk),
+            ));
         }
         let Some(store) = config.store else {
             return (this, None);
@@ -279,7 +393,14 @@ impl Services {
                 Changed::Library
             }
             Event::Remote(remote) => {
-                self.remote = remote;
+                // Stamped with the session's title language below,
+                // before any screen reads it. Lists kept from the last
+                // run carry the language they were shown in, which holds
+                // until a session says otherwise.
+                self.warm_language = remote.title_language;
+                self.entry_state.raw = remote;
+                self.relayer();
+                self.revalidate_list_pages();
                 Changed::Library
             }
             Event::Status(status) => {
@@ -296,12 +417,90 @@ impl Services {
                 Changed::Status
             }
             Event::Ended(ended) => {
+                self.warm_language = None;
+                // The last good sync and a pending retry were the old
+                // session's, and so were its adds.
+                self.sync_activity.session_ended();
+                self.adding.clear();
+                self.add_failed.clear();
+                self.entry_state = entry::EntryState {
+                    raw: std::mem::take(&mut self.entry_state.raw),
+                    seq: self.entry_state.seq,
+                    ..entry::EntryState::default()
+                };
+                self.known_safe.clear();
+                if ended.account_gone {
+                    self.forget_accounts();
+                }
                 Self::session_ended(ended, cx);
                 Changed::Upstream
             }
+            Event::Pass(pass) => {
+                self.sync_activity.apply(pass);
+                if let activity::Pass::Ended { reach, .. } = pass {
+                    if reach == activity::Reach::NotTried {
+                        self.connectivity.forget_offline();
+                    } else {
+                        self.connectivity.report(reach);
+                    }
+                }
+                Changed::Status
+            }
+            Event::Network => Changed::Status,
+            Event::Downloads(downloads) => {
+                self.downloads = downloads;
+                Changed::Status
+            }
+            Event::Entries(edits) => {
+                self.take_entry_edits(edits);
+                Changed::Library
+            }
+            Event::EditRefused(refusal) => {
+                self.take_refusal(refusal);
+                Changed::Library
+            }
+            Event::AddRefused(refused) => {
+                tracing::info!("the tracker refused an add: {}", refused.error);
+                self.add_failed.insert(refused.key, AddFailure::Refused);
+                Changed::Library
+            }
         };
+        // The session may have opened, closed or changed account with any
+        // event; titles follow it, and every screen that redraws on new
+        // lists redraws on a new language.
+        let relabelled = self.stamp_title_language();
         cx.emit(changed);
+        if relabelled && changed != Changed::Library {
+            cx.emit(Changed::Library);
+        }
         cx.notify();
+    }
+
+    /// Brings the lists' title language in line with the session's, and
+    /// says whether it changed.
+    fn stamp_title_language(&mut self) -> bool {
+        let language = self.session_title_language();
+        if self.remote.title_language == language {
+            return false;
+        }
+        Arc::make_mut(&mut self.remote).title_language = language;
+        true
+    }
+
+    /// The title language the session's account names, if any; before a
+    /// session opens, the one the lists kept from the last run carry.
+    fn session_title_language(&self) -> Option<tracker::TitleLanguage> {
+        match self.session.get(std::time::SystemTime::now()) {
+            Some(s) => s.viewer.title_language,
+            None => self.warm_language,
+        }
+    }
+
+    /// Uses `session` as the one the worker opened, for screen tests that
+    /// feed the services by hand.
+    #[cfg(test)]
+    pub(crate) fn share_session(&mut self, session: SharedSession) {
+        self.session = session;
     }
 
     /// A session ended; its lists, and the covers they pointed to, are
@@ -330,6 +529,25 @@ impl Services {
         &self.local
     }
 
+    /// The language the signed-in account shows titles in, from its own
+    /// settings ([`catalog::title_language`]); the default order when
+    /// signed out or when the account did not say. Read from the session,
+    /// so it holds as soon as a session opens, whether or not its lists
+    /// could be read; a change comes as [`Changed::Library`], so a screen
+    /// that redraws on new lists redraws on a new language.
+    #[must_use]
+    pub fn title_language(&self) -> tracker::TitleLanguage {
+        self.remote.title_language.unwrap_or_default()
+    }
+
+    /// The title language the signed-in account's own settings name, for
+    /// showing where the order comes from; `None` when signed out or when
+    /// the account did not say.
+    #[must_use]
+    pub fn account_title_language(&self) -> Option<tracker::TitleLanguage> {
+        self.remote.title_language
+    }
+
     /// The user's lists.
     #[must_use]
     pub fn remote(&self) -> &RemoteSnapshot {
@@ -346,6 +564,142 @@ impl Services {
     #[must_use]
     pub fn scanning(&self) -> bool {
         self.scanning
+    }
+
+    /// Sync passes: whether one runs, when one last ended well and when
+    /// the next retry is due.
+    #[must_use]
+    pub fn sync_activity(&self) -> &SyncActivity {
+        &self.sync_activity
+    }
+
+    /// The connection as the last tracker call found it: the one offline
+    /// signal, which sync passes and catalogue reads both report into.
+    #[must_use]
+    pub fn network(&self) -> Network {
+        self.connectivity.get()
+    }
+
+    /// The shared connection state, for code that calls the tracker
+    /// outside the catalogue and the sync worker to report into.
+    #[must_use]
+    pub fn connectivity(&self) -> &Arc<Connectivity> {
+        &self.connectivity
+    }
+
+    /// Checks the connection with one small read-only catalogue read, for
+    /// "Try again" while nobody is signed in and a sync pass would ask
+    /// the tracker nothing. The read reports into [`Services::network`].
+    ///
+    /// One check at a time: asked again while one runs, it does nothing.
+    pub fn probe_network(&self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        if self.probing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let done = ProbeDone(Arc::clone(&self.probing));
+        let reader = Arc::clone(catalog);
+        catalog.run(Box::new(move || {
+            let _done = done;
+            reader.probe();
+        }));
+    }
+
+    /// Checks, in the background, the kept pages of the works in the
+    /// lists that are no longer fresh, fifty to a request
+    /// ([`Catalog::revalidate_details`]): opening one later then needs
+    /// no read. One check at a time.
+    fn revalidate_list_pages(&self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        // Nothing kept, nothing to check.
+        if !catalog.keeps_on_disk()
+            || self.remote.entries.is_empty()
+            || self.revalidating.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let done = ProbeDone(Arc::clone(&self.revalidating));
+        let keys: Vec<tracker::sync::WorkKey> = self
+            .remote
+            .entries
+            .iter()
+            .map(|e| tracker::sync::WorkKey {
+                kind: e.media.kind,
+                id: e.media.id,
+            })
+            .collect();
+        let reader = Arc::clone(catalog);
+        catalog.run(Box::new(move || {
+            let _done = done;
+            let r = reader.revalidate_details(&keys);
+            if r.checked > 0 {
+                tracing::debug!(
+                    checked = r.checked,
+                    unchanged = r.unchanged,
+                    refetched = r.refetched,
+                    "kept work pages checked"
+                );
+            }
+        }));
+    }
+
+    /// Drops, in the background, what the catalogue's disk cache keeps
+    /// for accounts: one that signed out, or that another replaced,
+    /// leaves no trace of which works it looked at or follows.
+    fn forget_accounts(&self) {
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        let reader = Arc::clone(catalog);
+        catalog.run(Box::new(move || reader.forget_accounts()));
+    }
+
+    /// The bytes the catalogue's disk cache takes; 0 without one.
+    #[must_use]
+    pub fn catalog_cache_size(&self) -> u64 {
+        self.catalog.as_ref().map_or(0, |c| c.cache_size())
+    }
+
+    /// Empties the catalogue's disk cache, in the background, and tells
+    /// the screens when it is done ([`Changed::Status`]).
+    pub fn clear_catalog_cache(&self, cx: &mut Context<Self>) {
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        let task = cx.background_executor().spawn(async move {
+            if let Err(e) = catalog.clear_cache() {
+                tracing::warn!("cannot empty the catalogue cache: {e}");
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |_, cx| {
+                cx.emit(Changed::Status);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The downloads, empty until the download engine exists.
+    #[must_use]
+    pub fn downloads(&self) -> &[Download] {
+        &self.downloads
+    }
+
+    /// The one background state the activity indicator shows.
+    #[must_use]
+    pub fn activity(&self) -> Activity {
+        activity::summarize(
+            &self.status,
+            &self.sync_activity,
+            self.network(),
+            &self.downloads,
+        )
     }
 
     /// The tracker's catalogue, for reads off the UI thread. `None`
@@ -406,6 +760,18 @@ impl Services {
     /// Runs a sync pass now, loading the token again first.
     pub fn sync_now(&self) {
         self.send(Command::SyncNow);
+    }
+
+    /// Settles the sync conflict `shown` as the user chose: this
+    /// device's values go to the tracker, or the tracker's are kept. One
+    /// that changed since it was shown is not settled; the worker sends
+    /// it anew instead.
+    pub fn resolve_conflict(
+        &self,
+        shown: domain::conflict::SyncConflict,
+        keep: domain::conflict::Keep,
+    ) {
+        self.send(Command::ResolveConflict(Box::new(shown), keep));
     }
 
     /// Records reading progress at once, on a background thread, with the
@@ -540,6 +906,220 @@ impl Services {
         }
     }
 
+    /// The account whose lists are shown, while its session is open.
+    #[must_use]
+    pub fn account(&self) -> Option<UserId> {
+        self.session
+            .get(std::time::SystemTime::now())
+            .map(|s| s.viewer.id)
+    }
+
+    /// The entry the lists hold for a work, if they hold one and they are
+    /// the lists of the account signed in now: lists kept from another
+    /// account never mark a work as listed.
+    #[must_use]
+    pub fn listed(&self, key: WorkKey) -> Option<&ListEntry> {
+        if self.remote.owner.is_none() || self.remote.owner != self.account() {
+            return None;
+        }
+        self.remote
+            .entries
+            .iter()
+            .find(|e| e.media.kind == key.kind && e.media.id == key.id)
+    }
+
+    /// Whether the add action may be offered for `media`, and for whose
+    /// lists; why not otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`AddBlocked`].
+    pub fn can_add(&self, media: &tracker::Media) -> Result<UserId, AddBlocked> {
+        let session = self.add_session()?;
+        if media.is_adult != Some(false) && session.viewer.display_adult != Some(true) {
+            return Err(AddBlocked::Hidden);
+        }
+        Ok(session.viewer.id)
+    }
+
+    /// Whether adds may be offered at all now, before the work is known:
+    /// a sync worker and an open session.
+    ///
+    /// # Errors
+    ///
+    /// [`AddBlocked`], never [`AddBlocked::Hidden`].
+    pub fn can_offer_add(&self) -> Result<UserId, AddBlocked> {
+        self.add_session().map(|s| s.viewer.id)
+    }
+
+    fn add_session(&self) -> Result<session::Session, AddBlocked> {
+        if self.sync.is_none() {
+            return Err(AddBlocked::Unavailable);
+        }
+        self.session
+            .get(std::time::SystemTime::now())
+            .ok_or(match self.status.session {
+                session::SessionState::Unverified | session::SessionState::Unknown => {
+                    AddBlocked::Unconfirmed
+                }
+                _ => AddBlocked::SignedOut,
+            })
+    }
+
+    /// Whether the work's page is being read for an add
+    /// ([`Services::add_by_key`]).
+    #[must_use]
+    pub fn add_reading(&self, key: WorkKey) -> bool {
+        self.add_reads.contains(&key)
+    }
+
+    /// Adds the work `key` with `status`, for a screen that knows only
+    /// the work's key, such as the Schedule: its page is read first
+    /// through the catalogue, for its record and whether it is safe for
+    /// the account, and then it is added as [`Services::add_to_list`]
+    /// does, under the rules of [`Services::can_add`]. Nothing is
+    /// guessed: a work the read cannot vouch for is not added, and
+    /// [`Services::add_failure`] says why. A work already in the lists is
+    /// left as it is.
+    pub fn add_by_key(
+        &mut self,
+        key: WorkKey,
+        status: tracker::ListStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.add_reads.contains(&key) || self.adding.contains_key(&key) {
+            return;
+        }
+        if self.listed(key).is_some() || self.can_offer_add().is_err() {
+            return;
+        }
+        let Some(catalog) = self.catalog.clone() else {
+            return;
+        };
+        self.add_failed.remove(&key);
+        self.add_reads.insert(key);
+        let (tx, rx) = async_channel::bounded(1);
+        let reader = Arc::clone(&catalog);
+        catalog.run(Box::new(move || {
+            let _ = tx.send_blocking(reader.details(key));
+        }));
+        cx.spawn(async move |this, cx| {
+            let read = rx.recv().await;
+            let _ = this.update(cx, |s, cx| {
+                s.add_reads.remove(&key);
+                match read {
+                    Ok(Ok(d)) if d.list_entry.is_some() => {}
+                    Ok(Ok(d)) => match s.can_add(&d.card.media) {
+                        Ok(owner) => s.add_to_list(
+                            &ListAdd {
+                                media: d.card.media.clone(),
+                                status,
+                                cover: covers::best(&d.card.cover),
+                                banner: d.banner.clone(),
+                                owner,
+                            },
+                            cx,
+                        ),
+                        Err(AddBlocked::Hidden) => {
+                            s.add_failed.insert(key, AddFailure::Hidden);
+                        }
+                        Err(_) => {
+                            s.add_failed.insert(key, AddFailure::SignedOut);
+                        }
+                    },
+                    Ok(Err(tracker::Error::AdultHidden)) => {
+                        s.add_failed.insert(key, AddFailure::Hidden);
+                    }
+                    Ok(Err(e)) => {
+                        tracing::info!("cannot read a work to add it: {e}");
+                        s.add_failed.insert(key, AddFailure::Failed);
+                    }
+                    Err(_) => {
+                        s.add_failed.insert(key, AddFailure::Failed);
+                    }
+                }
+                cx.emit(Changed::Library);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.emit(Changed::Library);
+        cx.notify();
+    }
+
+    /// Why the last add of a work did not happen, if it did not.
+    #[must_use]
+    pub fn add_failure(&self, key: WorkKey) -> Option<AddFailure> {
+        self.add_failed.get(&key).copied()
+    }
+
+    /// Forgets why the last add of a work did not happen.
+    pub fn dismiss_add_failure(&mut self, key: WorkKey, cx: &mut Context<Self>) {
+        if self.add_failed.remove(&key).is_some() {
+            cx.emit(Changed::Library);
+            cx.notify();
+        }
+    }
+
+    /// Adds `add`'s work to the lists of the account signed in: it shows
+    /// there at once, and the change goes through the outbox, so it is
+    /// kept offline and sent, and retried, by the sync worker. If it
+    /// cannot be queued, or the tracker refuses it, it comes off the
+    /// lists again and [`Services::add_failure`] says why. Asking again
+    /// while one is queued queues nothing more.
+    pub fn add_to_list(&mut self, add: &ListAdd, cx: &mut Context<Self>) {
+        let key = add.key();
+        if self.adding.contains_key(&key) {
+            return;
+        }
+        self.add_failed.remove(&key);
+        let (tx, rx) = async_channel::bounded(1);
+        if !self.send(Command::AddToList(add.clone(), tx)) {
+            self.add_failed.insert(key, AddFailure::Failed);
+            cx.emit(Changed::Library);
+            cx.notify();
+            return;
+        }
+        self.adding.insert(key, add.entry());
+        self.show_adding();
+        cx.spawn(async move |this, cx| {
+            let answer = rx.recv().await.unwrap_or(Err(AddError::Store));
+            let _ = this.update(cx, |s, cx| s.add_answered(key, answer, cx));
+        })
+        .detach();
+        cx.emit(Changed::Library);
+        cx.notify();
+    }
+
+    /// The worker answered an add: from now on its lists carry it, or it
+    /// was not queued and comes off them.
+    fn add_answered(&mut self, key: WorkKey, answer: Result<(), AddError>, cx: &mut Context<Self>) {
+        let Some(shown) = self.adding.remove(&key) else {
+            return;
+        };
+        if let Err(e) = answer {
+            let remote = Arc::make_mut(&mut self.remote);
+            remote.entries.retain(|e| *e != shown);
+            self.add_failed.insert(key, e.into());
+            cx.emit(Changed::Library);
+            cx.notify();
+        }
+    }
+
+    /// Puts the adds waiting for the worker in the lists, where the lists
+    /// do not have the work yet.
+    fn show_adding(&mut self) {
+        let missing: Vec<ListEntry> = self
+            .adding
+            .iter()
+            .filter(|(k, _)| self.listed(**k).is_none())
+            .map(|(_, e)| e.clone())
+            .collect();
+        if !missing.is_empty() {
+            Arc::make_mut(&mut self.remote).entries.extend(missing);
+        }
+    }
+
     /// Asks what `edit` would send to the lists of `owner` (the
     /// [`RemoteSnapshot::owner`] the edit was built from), without sending
     /// it. `None` without a tracker.
@@ -575,13 +1155,55 @@ mod tests {
 
     use domain::{progress::ChapterProgress, time::Timestamp};
     use gpui::{AppContext as _, TestAppContext};
-    use tracker::{EntryUpdate, Progress, fake::FakeWrite};
+    use tracker::{EntryUpdate, Progress, TitleLanguage, fake::FakeWrite};
 
     use super::*;
     use crate::services::{
         session::{Fixed, SessionState},
         sync::tests as fixtures,
     };
+
+    #[gpui::test]
+    fn an_account_gone_takes_its_kept_answers_with_it(cx: &mut TestAppContext) {
+        use crate::services::{
+            catalog::{Catalog, inline_runner, tests::session_of},
+            catalog_cache::DiskCache,
+            fake_catalog,
+            session::SharedSession,
+        };
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(tracker::MediaKind::Anime, 1, "Kite Season", false);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(
+            storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+        );
+        let shared = SharedSession::default();
+        shared.set(Some(session_of(7, Some(true))));
+        let catalog = Arc::new(
+            Catalog::new(
+                fake.clone(),
+                shared.clone(),
+                inline_runner(),
+                Arc::new(|| {}),
+            )
+            .keeping_in(disk),
+        );
+        catalog.details_tagged(key).0.unwrap();
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(Arc::clone(&catalog)));
+        let ended = |account_gone| {
+            worker::Event::Ended(sync::Ended {
+                account_gone,
+                adult: false,
+            })
+        };
+        // Only the token went: the account's answers stay for it.
+        services.update(cx, |s, cx| s.apply(ended(false), cx));
+        assert!(catalog.peek_details(key).is_some());
+        services.update(cx, |s, cx| s.apply(ended(true), cx));
+        cx.run_until_parked();
+        assert!(catalog.peek_details(key).is_none(), "signed out: gone");
+    }
 
     #[gpui::test]
     fn a_scan_counts_skipped_files_and_a_removed_folder_keeps_its_data(cx: &mut TestAppContext) {
@@ -898,6 +1520,8 @@ mod tests {
             id: fixtures::OWNER,
             name: "example-reader".into(),
             display_adult: adult,
+            title_language: None,
+            avatar: None,
         }));
         let clears = Arc::new(Clears::default());
         let fetch: Arc<dyn covers::CoverFetch> = clears.clone();
@@ -999,6 +1623,8 @@ mod tests {
             id: fixtures::OWNER,
             name: "example-reader".into(),
             display_adult: Some(true),
+            title_language: None,
+            avatar: None,
         }));
         let config = Config {
             store: Some(f.store.clone()),
@@ -1023,6 +1649,161 @@ mod tests {
         );
         worker.unwrap().pass();
         assert_eq!(adult(cx), Some(tracker::AdultContent::Include));
+    }
+
+    /// The title language is the session's: known as soon as a session
+    /// opens, even when its lists cannot be read, and never another
+    /// account's.
+    #[gpui::test]
+    fn a_warm_start_shows_titles_in_the_language_of_the_last_session(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        f.fake.switch_account(tracker::Viewer {
+            id: fixtures::OWNER,
+            name: "example-reader".into(),
+            display_adult: None,
+            title_language: Some(TitleLanguage::Native),
+            avatar: None,
+        });
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let calls = f.fake.calls();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        assert_eq!(f.fake.calls(), calls, "no session yet");
+        assert_eq!(
+            services.read_with(cx, |s, _| s.title_language()),
+            TitleLanguage::Native
+        );
+    }
+
+    #[gpui::test]
+    fn a_warm_start_shows_the_lists_last_seen_before_the_tracker_answers(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let mut kite = tracker::fake::entry(
+            tracker::MediaKind::Anime,
+            12,
+            "Kite Season",
+            tracker::ListStatus::Current,
+            3,
+        );
+        let host = tracker::fake::IMAGE_HOST;
+        kite.cover = tracker::ImageUrl::parse(&format!("https://{host}/cover/12.jpg"), &[host]);
+        f.fake.put_entry(kite.clone());
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let calls = f.fake.calls();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        // No pass ran: the lists come from the library database.
+        assert_eq!(f.fake.calls(), calls);
+        let items = services.read_with(cx, |s, _| {
+            library::items(s.local(), s.remote(), crate::nav::MediaKind::Anime)
+        });
+        let kite_card = items
+            .iter()
+            .find(|i| i.title == "Kite Season")
+            .expect("the tracker-only work is on the first frame");
+        assert!(!kite_card.on_disk);
+        assert_eq!(kite_card.list_cover(), kite.cover.as_ref());
+        // The kept lists name the account on record, but until its
+        // session opens no work counts as listed (no add is offered
+        // or refused on them).
+        let key = WorkKey {
+            kind: tracker::MediaKind::Anime,
+            id: tracker::RemoteId(12),
+        };
+        services.read_with(cx, |s, _| {
+            assert_eq!(s.remote().owner, Some(fixtures::OWNER));
+            assert_eq!(s.listed(key), None);
+        });
+    }
+
+    #[gpui::test]
+    fn the_title_language_follows_the_session_not_the_list_read(cx: &mut TestAppContext) {
+        use tracker::TitleLanguage::{Native, Romaji};
+        let f = fixtures::fixture();
+        let viewer = |id: UserId, language| tracker::Viewer {
+            id,
+            name: "example-reader".into(),
+            display_adult: None,
+            title_language: language,
+            avatar: None,
+        };
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(None)),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        worker.pass();
+        cx.run_until_parked();
+        let shown = |cx: &mut TestAppContext| {
+            services.read_with(cx, |s, _| (s.title_language(), s.account_title_language()))
+        };
+        assert_eq!(shown(cx), (TitleLanguage::English, None), "signed out");
+        let sign_in = |v: tracker::Viewer, worker: &mut worker::Inline, cx: &mut TestAppContext| {
+            f.fake.switch_account(v.clone());
+            let reply = services
+                .read_with(cx, |s, _| s.sign_in(fixtures::token(), v))
+                .unwrap();
+            worker.pump();
+            cx.run_until_parked();
+            assert!(matches!(reply.try_recv(), Ok(Ok(_))));
+        };
+
+        // The session opens but its lists cannot be read: the language
+        // holds all the same.
+        f.fake
+            .fail_lists(Some(tracker::Error::Transport("offline".into())));
+        sign_in(viewer(fixtures::OWNER, Some(Native)), &mut worker, cx);
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(services.read_with(cx, |s, _| s.remote().owner), None);
+        assert!(matches!(
+            services.read_with(cx, |s, _| s.status().session.clone()),
+            SessionState::SignedIn { .. }
+        ));
+        assert_eq!(shown(cx), (Native, Some(Native)));
+        f.fake.fail_lists(None);
+        let catalog = services.read_with(cx, |s, _| s.catalog().unwrap().title_language());
+        assert_eq!(catalog, Native, "the catalogue reads the same session");
+
+        // Another account that does not say: the default, not the last one's.
+        sign_in(viewer(UserId(8), None), &mut worker, cx);
+        assert_eq!(shown(cx), (TitleLanguage::English, None));
+        sign_in(viewer(UserId(9), Some(Romaji)), &mut worker, cx);
+        worker.pass();
+        cx.run_until_parked();
+        assert_eq!(shown(cx), (Romaji, Some(Romaji)));
+
+        let reply = services.read_with(cx, |s, _| s.sign_out()).unwrap();
+        worker.pump();
+        cx.run_until_parked();
+        assert!(reply.try_recv().is_ok());
+        assert_eq!(shown(cx), (TitleLanguage::English, None), "signed out");
     }
 
     #[gpui::test]
@@ -1081,5 +1862,51 @@ mod tests {
         assert_eq!(f.store.progress(chapter).unwrap(), Some(progress));
         cx.run_until_parked();
         assert_eq!(f.store.progress(chapter).unwrap(), Some(progress));
+    }
+
+    #[test]
+    fn only_one_connection_check_runs_at_a_time() {
+        use crate::services::{catalog::Job, fake_catalog};
+        let fake = fake_catalog::shared();
+        // A runner that holds each job until the test runs it, as a slow
+        // read would.
+        let held: Arc<Mutex<Vec<Job>>> = Arc::default();
+        let queue = Arc::clone(&held);
+        let runner: Runner = Arc::new(move |job| queue.lock().unwrap().push(job));
+        let slow = Catalog::new(
+            fake.clone(),
+            SharedSession::default(),
+            runner,
+            Arc::new(|| {}),
+        );
+        let mut services = Services::detached();
+        services.set_catalog(Arc::new(slow));
+        let run_held = || {
+            let jobs = std::mem::take(&mut *held.lock().unwrap());
+            for job in jobs {
+                job();
+            }
+        };
+
+        // Pressed three times while the first check is still out: one read.
+        services.probe_network();
+        services.probe_network();
+        services.probe_network();
+        assert_eq!(held.lock().unwrap().len(), 1, "one check is queued");
+        run_held();
+        assert_eq!(fake.count("genres"), 1, "the tracker was asked once");
+
+        // Once it ended, the next press checks again.
+        services.probe_network();
+        assert_eq!(held.lock().unwrap().len(), 1, "a new check is queued");
+        run_held();
+        assert_eq!(fake.count("genres"), 2);
+
+        // A check dropped without running, as when its thread cannot
+        // start, or one that panics, still lets the next one run.
+        services.probe_network();
+        drop(held.lock().unwrap().pop());
+        services.probe_network();
+        assert_eq!(held.lock().unwrap().len(), 1, "checked again");
     }
 }

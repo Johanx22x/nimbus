@@ -7,14 +7,16 @@
 //! decodes the bytes off the UI thread and falls back to generated art
 //! on any error.
 //!
+//! Resized copies are kept in a `thumbs` folder inside it
+//! ([`crate::images::thumbs`]), under the same lock, and emptied with it.
+//!
 //! The fetcher locks its folder. A second instance that finds it locked
 //! does not download covers at all and draws generated art instead: the
 //! instance handoff makes a second window rare, and a cache of its own
 //! would leave files behind that nothing cleans up.
 
 use std::{
-    io::Read as _,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -23,6 +25,39 @@ use std::{
 
 use gpui::{App, Global};
 use tracker::{CoverImages, ImageUrl};
+
+use crate::images::thumbs::{self, ThumbStore};
+
+/// A copy of an image already on disk, found without any request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peeked {
+    /// The file.
+    pub path: PathBuf,
+    /// The content hash of the file: it changes when the image does.
+    pub version: String,
+    /// Whether it is due a check with the server. It can be shown now;
+    /// [`CoverFetch::fetch_fresh`] revalidates it.
+    pub stale: bool,
+}
+
+/// What is known of a copy on disk without reading it: enough to tell
+/// whether something made from it is current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    /// As [`Peeked::version`].
+    pub version: String,
+    /// As [`Peeked::stale`].
+    pub stale: bool,
+}
+
+/// Downloaded bytes, and the version they are if it is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    /// The encoded image.
+    pub bytes: Vec<u8>,
+    /// The content hash, as in [`Peeked::version`].
+    pub version: Option<String>,
+}
 
 /// Downloads one cover. Blocking: the image cache calls it off the UI
 /// thread. Returns why it failed, for the log.
@@ -52,6 +87,52 @@ pub trait CoverFetch: Send + Sync {
         self.fetch(url)
     }
 
+    /// The copy of `url` already on disk, without any request and without
+    /// waiting for a download under way; `None` when there is none, or the
+    /// cache was emptied since `generation`. Blocking (it reads the
+    /// disk), but never on the network. The default keeps nothing.
+    fn cached(&self, url: &ImageUrl, generation: u64) -> Option<Peeked> {
+        let _ = (url, generation);
+        None
+    }
+
+    /// The version of the copy of `url` on disk, as [`CoverFetch::cached`]
+    /// gives it, but without reading the file: only for telling whether a
+    /// resized copy made from it is current. The default looks it up with
+    /// [`CoverFetch::cached`].
+    fn version(&self, url: &ImageUrl, generation: u64) -> Option<Version> {
+        self.cached(url, generation).map(|p| Version {
+            version: p.version,
+            stale: p.stale,
+        })
+    }
+
+    /// The average colour of the resized copy kept under the image cache
+    /// key `key`, if the folder of resized copies is open and holds one.
+    /// No disk access, so the UI thread may ask. The default keeps none.
+    fn tone(&self, key: &str) -> Option<[u8; 3]> {
+        let _ = key;
+        None
+    }
+
+    /// [`CoverFetch::fetch_since`], with the version of what it returns
+    /// when it is known. The default does not know it.
+    ///
+    /// # Errors
+    ///
+    /// As [`CoverFetch::fetch_since`].
+    fn fetch_fresh(&self, url: &ImageUrl, generation: u64) -> Result<Fetched, String> {
+        self.fetch_since(url, generation).map(|bytes| Fetched {
+            bytes,
+            version: None,
+        })
+    }
+
+    /// Where resized copies are kept, if anywhere. The default keeps none.
+    fn thumbs(&self) -> Option<&ThumbStore> {
+        None
+    }
+
     /// Deletes every cover kept on disk. Blocking. The default keeps
     /// nothing, so it has nothing to delete.
     ///
@@ -66,6 +147,11 @@ pub trait CoverFetch: Send + Sync {
 /// The real downloads: through the fetcher's disk cache.
 pub struct DiskCovers {
     fetcher: fetch::Fetcher,
+    /// The folder of resized copies, opened on first use: listing and
+    /// pruning it is disk work, done by the first image job off the UI
+    /// thread rather than at startup. `None` inside if it cannot be opened.
+    thumbs_dir: PathBuf,
+    thumbs: std::sync::OnceLock<Option<ThumbStore>>,
     /// Counts the times the cache was emptied, so a download that was
     /// under way during one is not kept.
     generation: AtomicU64,
@@ -81,25 +167,39 @@ enum ReadError {
 }
 
 impl DiskCovers {
-    fn read(&self, url: &ImageUrl) -> Result<Vec<u8>, ReadError> {
-        let other = |e: &dyn std::fmt::Display| ReadError::Other(e.to_string());
-        let image = self.fetcher.fetch(url.as_str()).map_err(|e| other(&e))?;
-        let file = std::fs::File::open(&image.path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ReadError::Missing
-            } else {
-                other(&e)
-            }
-        })?;
-        let mut bytes = Vec::new();
-        file.take(fetch::DEFAULT_MAX_BODY + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| other(&e))?;
-        if bytes.len() as u64 > fetch::DEFAULT_MAX_BODY {
-            return Err(ReadError::Other("the cached cover is too large".into()));
+    fn new(fetcher: fetch::Fetcher, thumbs_dir: PathBuf) -> Self {
+        Self {
+            fetcher,
+            thumbs_dir,
+            thumbs: std::sync::OnceLock::new(),
+            generation: AtomicU64::new(0),
         }
-        Ok(bytes)
     }
+
+    fn read(&self, url: &ImageUrl) -> Result<Fetched, ReadError> {
+        let image = self
+            .fetcher
+            .fetch(url.as_str())
+            .map_err(|e| ReadError::Other(e.to_string()))?;
+        Ok(Fetched {
+            bytes: read_file(&image.path)?,
+            version: Some(image.sha256),
+        })
+    }
+}
+
+/// The bytes of a cached cover, within the download cap.
+fn read_file(path: &Path) -> Result<Vec<u8>, ReadError> {
+    use crate::images::decode::DecodeError;
+    if !path.exists() {
+        return Err(ReadError::Missing);
+    }
+    crate::images::read_capped(path, fetch::DEFAULT_MAX_BODY).map_err(|e| match e {
+        DecodeError::TooLarge => ReadError::Other("the cached cover is too large".into()),
+        // Gone between the check and the read: a prune.
+        DecodeError::Invalid(_) if !path.exists() => ReadError::Missing,
+        other => ReadError::Other(other.to_string()),
+    })
 }
 
 /// Runs `fetch` for a request made at generation `asked`, and drops
@@ -107,12 +207,12 @@ impl DiskCovers {
 /// the cache after the clear, so `remove` takes it out again, and the
 /// caller gets nothing it could show. A request made before a clear is
 /// not even downloaded.
-fn unless_cleared(
+fn unless_cleared<T>(
     generation: &AtomicU64,
     asked: u64,
-    fetch: impl FnOnce() -> Result<Vec<u8>, String>,
+    fetch: impl FnOnce() -> Result<T, String>,
     remove: impl FnOnce(),
-) -> Result<Vec<u8>, String> {
+) -> Result<T, String> {
     const CLEARED: &str = "the cover cache was emptied after the cover was asked for";
     if generation.load(Ordering::SeqCst) != asked {
         return Err(CLEARED.into());
@@ -130,7 +230,7 @@ fn unless_cleared(
 /// may remove it between the fetch and the read, and the next fetch
 /// downloads it again. A refusal, an error status or a timeout is not
 /// tried again.
-fn retry_missing(mut read: impl FnMut() -> Result<Vec<u8>, ReadError>) -> Result<Vec<u8>, String> {
+fn retry_missing<T>(mut read: impl FnMut() -> Result<T, ReadError>) -> Result<T, String> {
     let first = match read() {
         Err(ReadError::Missing) => read(),
         other => other,
@@ -151,6 +251,58 @@ impl CoverFetch for DiskCovers {
     }
 
     fn fetch_since(&self, url: &ImageUrl, generation: u64) -> Result<Vec<u8>, String> {
+        self.fetch_fresh(url, generation).map(|f| f.bytes)
+    }
+
+    fn cached(&self, url: &ImageUrl, generation: u64) -> Option<Peeked> {
+        if self.generation() != generation {
+            return None;
+        }
+        match self.fetcher.cached(url.as_str()) {
+            Ok(found) => found.map(|c| Peeked {
+                path: c.image.path,
+                version: c.image.sha256,
+                stale: c.stale,
+            }),
+            Err(e) => {
+                tracing::debug!("cannot look up a cached cover: {e}");
+                None
+            }
+        }
+    }
+
+    fn version(&self, url: &ImageUrl, generation: u64) -> Option<Version> {
+        if self.generation() != generation {
+            return None;
+        }
+        match self.fetcher.peek(url.as_str()) {
+            Ok(found) => found.map(|p| Version {
+                version: p.sha256,
+                stale: p.stale,
+            }),
+            Err(e) => {
+                tracing::debug!("cannot look up a cached cover: {e}");
+                None
+            }
+        }
+    }
+
+    fn tone(&self, key: &str) -> Option<[u8; 3]> {
+        // Never opens the folder: that is disk work, left to the jobs.
+        self.thumbs.get()?.as_ref()?.tone(key)
+    }
+
+    fn thumbs(&self) -> Option<&ThumbStore> {
+        self.thumbs
+            .get_or_init(|| {
+                ThumbStore::open(&self.thumbs_dir, thumbs::DEFAULT_BUDGET)
+                    .inspect_err(|e| tracing::warn!("cannot open the thumbnail folder: {e}"))
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    fn fetch_fresh(&self, url: &ImageUrl, generation: u64) -> Result<Fetched, String> {
         unless_cleared(
             &self.generation,
             generation,
@@ -167,6 +319,9 @@ impl CoverFetch for DiskCovers {
     /// it starts is removed, by the prune or by the check after each download.
     fn clear(&self) -> Result<(), String> {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(thumbs) = self.thumbs() {
+            thumbs.clear().map_err(|e| e.to_string())?;
+        }
         self.fetcher.prune(0).map(drop).map_err(|e| e.to_string())
     }
 }
@@ -205,11 +360,10 @@ impl Covers {
     #[must_use]
     pub fn open(dir: &Path, hosts: &[&str]) -> Self {
         match fetch::Fetcher::new(dir, fetch::Limits::new(hosts.iter().copied())) {
+            // The thumbnails are used only once the fetcher holds the
+            // folder's lock.
             Ok(f) => Self {
-                fetch: Some(Arc::new(DiskCovers {
-                    fetcher: f,
-                    generation: AtomicU64::new(0),
-                })),
+                fetch: Some(Arc::new(DiskCovers::new(f, dir.join("thumbs")))),
                 mode: CoverMode::Disk,
             },
             Err(fetch::Error::CacheInUse) => {
@@ -363,13 +517,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fetcher =
             fetch::Fetcher::new(dir.path(), fetch::Limits::new(["img.example.test"])).unwrap();
-        let covers = DiskCovers {
-            fetcher,
-            generation: AtomicU64::new(0),
-        };
+        let thumbs_dir = dir.path().join("thumbs");
+        ThumbStore::open(&thumbs_dir, thumbs::DEFAULT_BUDGET)
+            .unwrap()
+            .put("cover", "v1", &image::RgbaImage::new(2, 2))
+            .unwrap();
+        let covers = DiskCovers::new(fetcher, thumbs_dir);
+        assert!(covers.thumbs.get().is_none(), "not opened until used");
         covers.clear().unwrap();
         assert_eq!(covers.generation.load(Ordering::SeqCst), 1);
         assert_eq!(covers.fetcher.cached_bytes(), 0);
+        assert_eq!(covers.thumbs().unwrap().used_bytes(), 0, "thumbnails too");
     }
 
     #[test]
@@ -387,7 +545,7 @@ mod tests {
         assert_eq!(calls.get(), 2);
 
         calls.set(0);
-        let refused = retry_missing(|| {
+        let refused: Result<Vec<u8>, _> = retry_missing(|| {
             calls.set(calls.get() + 1);
             Err(ReadError::Other("the image server answered 404".into()))
         });

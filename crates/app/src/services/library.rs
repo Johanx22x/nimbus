@@ -64,6 +64,13 @@ impl Item {
         self.entry.as_ref().and_then(|e| e.cover.as_ref())
     }
 
+    /// The cover's dominant colour the tracker sent with its list entry,
+    /// if any: the cover's placeholder before it was ever downloaded.
+    #[must_use]
+    pub fn list_cover_color(&self) -> Option<tracker::Rgb> {
+        self.entry.as_ref().and_then(|e| e.cover_color)
+    }
+
     /// The banner the tracker sent with its list entry, if any.
     #[must_use]
     pub fn list_banner(&self) -> Option<&tracker::ImageUrl> {
@@ -135,8 +142,12 @@ pub fn local_status(w: &LocalWork) -> ListStatus {
     }
 }
 
-fn entry_title(e: &ListEntry) -> String {
-    e.media.title.preferred().unwrap_or("?").to_owned()
+fn entry_title(e: &ListEntry, language: tracker::TitleLanguage) -> String {
+    e.media
+        .title
+        .preferred_in(language)
+        .unwrap_or("?")
+        .to_owned()
 }
 
 fn remote_key(e: &ListEntry) -> RemoteKey {
@@ -220,7 +231,7 @@ pub fn items(local: &LocalSnapshot, remote: &RemoteSnapshot, tab: MediaKind) -> 
         out.push(Item {
             key: WorkKey::Remote(remote_key(e)),
             tab,
-            title: entry_title(e),
+            title: entry_title(e, remote.title_language.unwrap_or_default()),
             status: e.status,
             custom_lists: e.custom_lists.clone(),
             progress: e.progress.count,
@@ -334,7 +345,7 @@ pub(crate) mod calls {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use domain::{
         ids::{FolderId, WorkId},
         library::{MediaKind as Kind, Work},
@@ -345,7 +356,13 @@ mod tests {
 
     use super::*;
 
-    fn work(id: i64, title: &str, total: u32, done: u32, link: Option<u64>) -> LocalWork {
+    pub(crate) fn work(
+        id: i64,
+        title: &str,
+        total: u32,
+        done: u32,
+        link: Option<u64>,
+    ) -> LocalWork {
         LocalWork {
             work: Work {
                 id: WorkId::from_raw(id),
@@ -406,6 +423,26 @@ mod tests {
         let mut t: Vec<_> = v.iter().map(|i| i.title.clone()).collect();
         t.sort();
         t
+    }
+
+    #[test]
+    fn tracker_titles_follow_the_lists_title_language() {
+        let mut e = fake::entry(RKind::Anime, 30, "Kaito Shizun", ListStatus::Current, 3);
+        e.media.title.english = Some("Kite Season".into());
+        e.media.title.native = Some("凧の季節".into());
+        let title = |language| {
+            let remote = RemoteSnapshot {
+                entries: vec![e.clone()],
+                title_language: Some(language),
+                ..RemoteSnapshot::default()
+            };
+            items(&LocalSnapshot::default(), &remote, MediaKind::Anime)[0]
+                .title
+                .clone()
+        };
+        assert_eq!(title(tracker::TitleLanguage::English), "Kite Season");
+        assert_eq!(title(tracker::TitleLanguage::Romaji), "Kaito Shizun");
+        assert_eq!(title(tracker::TitleLanguage::Native), "凧の季節");
     }
 
     #[test]

@@ -23,6 +23,7 @@ use storage::Store;
 use tracker::{AccessToken, PlannedMutation, UserId};
 
 use super::{
+    activity::{Download, Pass, Reach},
     model::{self, LocalSnapshot, RemoteSnapshot},
     scan,
     sync::{Ended, Engine, ListEdit, ListError, SyncStatus},
@@ -65,6 +66,21 @@ pub enum Command {
     ),
     /// Remove the token and end the session.
     SignOut(Sender<super::sync::SignOut>),
+    /// Settle a sync conflict as the user chose (ADR 0016), if it is
+    /// still as the user saw it.
+    ResolveConflict(Box<domain::conflict::SyncConflict>, domain::conflict::Keep),
+    /// Queue an entry edit, a removal, an undo or a favourite; the
+    /// answer comes as [`Event::Entries`], and [`Event::EditRefused`]
+    /// when it did not stay.
+    Entry(Box<super::entry::EntryCommand>),
+    /// Settle an entry question as the user chose, if it is still as the
+    /// user saw it.
+    ResolveEntryConflict(Box<domain::entry::EntryConflict>, domain::conflict::Keep),
+    /// Queue adding a work to the lists, show it there and send it.
+    AddToList(
+        super::sync::ListAdd,
+        Sender<Result<(), super::sync::AddError>>,
+    ),
 }
 
 /// What the workers tell the UI.
@@ -85,6 +101,23 @@ pub enum Event {
     /// A session ended. An [`Event::Remote`] with empty lists comes
     /// before it.
     Ended(Ended),
+    /// A sync pass started or ended.
+    Pass(Pass),
+    /// The shared connection state changed; read it from
+    /// [`super::Services::network`].
+    Network,
+    /// The downloads, as the download engine reports them. Nothing sends
+    /// this yet: downloads are a later milestone.
+    Downloads(Vec<Download>),
+    /// The tracker refused an add: the work is off the lists again. An
+    /// [`Event::Remote`] without it comes before.
+    AddRefused(super::sync::AddRefused),
+    /// The entry edits held for the account signed in, after a request
+    /// or a pass.
+    Entries(Arc<super::entry::EntryEdits>),
+    /// An entry edit did not stay. An [`Event::Entries`] without it
+    /// follows.
+    EditRefused(super::entry::EditRefusal),
 }
 
 /// When the next pass is due, if one is.
@@ -143,6 +176,7 @@ pub fn spawn_sync(
     thread::Builder::new()
         .name("sync-worker".into())
         .spawn(move || {
+            warm_start(&mut engine, &events);
             let mut schedule = Schedule::default();
             schedule.now(Instant::now());
             loop {
@@ -210,15 +244,70 @@ fn handle(
             let _ = events.send_blocking(Event::Status(engine.current_status()));
             let _ = reply.send_blocking(signed_in);
         }
+        Command::ResolveConflict(shown, keep) => {
+            match engine.resolve_shown_conflict(*shown, keep, SystemTime::now()) {
+                // This device's values go out with the next pass.
+                Ok(true) => schedule.now(now),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("cannot settle the conflict: {e}"),
+            }
+            let _ = events.send_blocking(Event::Status(engine.current_status()));
+        }
         Command::SignOut(reply) => {
             let removed = engine.sign_out();
             send_ended(engine, events);
             let _ = events.send_blocking(Event::Status(engine.current_status()));
             let _ = reply.send_blocking(removed);
         }
+        Command::Entry(command) => {
+            let request = command.request.clone();
+            if let Err(refusal) = engine.queue_entry(&command, SystemTime::now()) {
+                let _ = events.send_blocking(Event::EditRefused(refusal));
+            }
+            let _ = events.send_blocking(Event::Entries(engine.entry_edits(command.seq)));
+            let _ = events.send_blocking(Event::Status(engine.current_status()));
+            match request {
+                // Steppers and typing come in bursts: one write for them.
+                super::entry::EntryRequest::Edit { .. } => schedule.debounce(now, ENTRY_QUIET),
+                // Sent once the undo window is over.
+                super::entry::EntryRequest::Delete { .. } => {
+                    schedule.retry(now, super::entry::UNDO_WINDOW + ENTRY_QUIET);
+                }
+                super::entry::EntryRequest::UndoDelete => {}
+                super::entry::EntryRequest::Favourite(_) => schedule.retry(now, ENTRY_QUIET),
+            }
+        }
+        Command::ResolveEntryConflict(shown, keep) => {
+            match engine.resolve_entry_conflict(&shown, keep, SystemTime::now()) {
+                Ok(true) => schedule.now(now),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("cannot settle the entry question: {e}"),
+            }
+            let _ = events.send_blocking(Event::Entries(engine.entry_edits(0)));
+            let _ = events.send_blocking(Event::Status(engine.current_status()));
+        }
+        Command::AddToList(add, reply) => {
+            let result = engine.queue_add(&add, SystemTime::now()).map(|remote| {
+                // Shown first, then counted, then sent with the next pass:
+                // at once, and retried as every change is.
+                let _ = events.send_blocking(Event::Remote(remote));
+                let _ = events.send_blocking(Event::Status(engine.current_status()));
+                schedule.now(now);
+            });
+            let _ = reply.send_blocking(result);
+        }
     }
     // A list edit can find the token refused.
     send_ended(engine, events);
+}
+
+/// Shows the lists the last pass kept, and what waits for the user,
+/// before the first pass: the screens need not wait for the tracker.
+fn warm_start(engine: &mut Engine, events: &Sender<Event>) {
+    if let Some(lists) = engine.warm_start() {
+        let _ = events.send_blocking(Event::Remote(lists));
+    }
+    let _ = events.send_blocking(Event::Status(engine.current_status()));
 }
 
 /// Tells the screens a session ended, if one did: its lists go first,
@@ -243,8 +332,46 @@ fn send_local(engine: &Engine, events: &Sender<Event>) {
     }
 }
 
+/// Tells the UI a pass ended even if it panicked, so the indicator never
+/// shows a pass running for ever after the worker died.
+struct PassGuard<'a> {
+    events: &'a Sender<Event>,
+    armed: bool,
+}
+
+impl<'a> PassGuard<'a> {
+    fn start(events: &'a Sender<Event>) -> Self {
+        let _ = events.send_blocking(Event::Pass(Pass::Started));
+        Self {
+            events,
+            armed: true,
+        }
+    }
+
+    fn end(mut self, pass: Pass) {
+        self.armed = false;
+        let _ = self.events.send_blocking(Event::Pass(pass));
+    }
+}
+
+impl Drop for PassGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.events.send_blocking(Event::Pass(Pass::Ended {
+                at: SystemTime::now(),
+                ok: false,
+                reach: Reach::NotTried,
+                retry_in: None,
+            }));
+        }
+    }
+}
+
 fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule) {
+    let guard = PassGuard::start(events);
     let report = engine.cycle(SystemTime::now());
+    // Ended well: the lists were read and nothing stopped the pass.
+    let ok = report.remote.is_some() && report.status.last_error.is_none();
     // Before the new lists: an account that took over must not see the
     // last one's lists, even for a moment, nor have them cleared later.
     send_ended(engine, events);
@@ -254,14 +381,41 @@ fn run_pass(engine: &mut Engine, events: &Sender<Event>, schedule: &mut Schedule
     if report.links_changed {
         send_local(engine, events);
     }
+    for refused in report.refused_adds {
+        let _ = events.send_blocking(Event::AddRefused(refused));
+    }
+    for refused in report.refused_edits {
+        let _ = events.send_blocking(Event::EditRefused(refused));
+    }
+    let _ = events.send_blocking(Event::Entries(engine.entry_edits(0)));
     if let Some(e) = &report.status.last_error {
         tracing::info!("sync pass stopped: {e}");
     }
     let _ = events.send_blocking(Event::Status(report.status));
-    if let Some(delay) = report.retry_in {
+    guard.end(Pass::Ended {
+        at: SystemTime::now(),
+        ok,
+        reach: report.reach,
+        retry_in: report.retry_in,
+    });
+    if let Some(delay) = next_pass(report.retry_in, report.entries_due_in) {
         schedule.retry(Instant::now(), delay);
     }
 }
+
+/// When the next pass is due after one: the pass's own retry, or the end
+/// of an undo window, but never sooner than the retry (a rate limit's
+/// backoff, say).
+fn next_pass(retry_in: Option<Duration>, entries_due_in: Option<Duration>) -> Option<Duration> {
+    match (retry_in, entries_due_in) {
+        (Some(r), Some(d)) => Some(r.max(d)),
+        (r, d) => r.or(d),
+    }
+}
+
+/// Quiet time after an entry edit before it is sent: ten clicks on a
+/// stepper are one write.
+pub const ENTRY_QUIET: Duration = Duration::from_millis(1_500);
 
 /// Stored digests of the files in `root`, so a scan does not read them
 /// again.
@@ -573,10 +727,11 @@ pub(crate) struct Inline {
 #[cfg(test)]
 impl Inline {
     pub(crate) fn new(
-        engine: Engine,
+        mut engine: Engine,
         commands: mpsc::Receiver<Command>,
         events: Sender<Event>,
     ) -> Self {
+        warm_start(&mut engine, &events);
         Self {
             engine,
             commands,
@@ -613,6 +768,81 @@ mod tests {
     use domain::progress::ChapterProgress;
 
     #[test]
+    fn an_undo_window_never_brings_a_pass_before_the_backoff() {
+        let s = Duration::from_secs;
+        // A rate limit asks for a minute: a removal due in 3 s waits.
+        assert_eq!(next_pass(Some(s(60)), Some(s(3))), Some(s(60)));
+        assert_eq!(next_pass(None, Some(s(3))), Some(s(3)));
+        assert_eq!(next_pass(Some(s(60)), None), Some(s(60)));
+        assert_eq!(next_pass(None, None), None);
+    }
+
+    fn passes(rx: &async_channel::Receiver<Event>) -> Vec<Pass> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let Event::Pass(p) = e {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_pass_is_told_as_it_starts_and_ends_and_says_how_it_went() {
+        use crate::services::sync::tests as fixtures;
+        let f = fixtures::fixture();
+        let mut engine = fixtures::engine(&f, true);
+        let (tx, rx) = async_channel::unbounded();
+        let mut schedule = Schedule::default();
+        run_pass(&mut engine, &tx, &mut schedule);
+        let first = rx.try_recv().expect("events");
+        assert!(
+            matches!(first, Event::Pass(Pass::Started)),
+            "the start comes first: {first:?}"
+        );
+        let ends = passes(&rx);
+        assert!(matches!(
+            ends.as_slice(),
+            [Pass::Ended {
+                ok: true,
+                reach: Reach::Answered,
+                retry_in: None,
+                ..
+            }]
+        ));
+
+        f.fake.set_offline(true);
+        run_pass(&mut engine, &tx, &mut schedule);
+        let all = passes(&rx);
+        assert!(matches!(
+            all.as_slice(),
+            [
+                Pass::Started,
+                Pass::Ended {
+                    ok: false,
+                    reach: Reach::Unreachable,
+                    retry_in: Some(_),
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_pass_that_panics_still_ends() {
+        let (tx, rx) = async_channel::unbounded();
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = PassGuard::start(&tx);
+            panic!("the engine broke");
+        }));
+        assert!(died.is_err());
+        assert!(matches!(
+            passes(&rx).as_slice(),
+            [Pass::Started, Pass::Ended { ok: false, .. }]
+        ));
+    }
+
+    #[test]
     fn a_progress_change_waits_for_quiet_and_a_retry_never_delays_a_pass() {
         let t0 = Instant::now();
         let mut s = Schedule::default();
@@ -647,6 +877,8 @@ mod tests {
             id: tracker::UserId(8),
             name: "second-reader".into(),
             display_adult: None,
+            title_language: None,
+            avatar: None,
         });
         fixtures::sign_in(&f, &mut engine);
         run_pass(&mut engine, &tx, &mut schedule);
@@ -679,6 +911,8 @@ mod tests {
             id: tracker::UserId(8),
             name: "second-reader".into(),
             display_adult: None,
+            title_language: None,
+            avatar: None,
         };
         f.fake.switch_account(viewer.clone());
         let (reply, answer) = async_channel::bounded(1);

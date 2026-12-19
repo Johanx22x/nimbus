@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The outbox of progress updates waiting for a tracker.
+//! The outbox of progress updates waiting for a tracker, and of works
+//! added to the user's lists from the tracker's catalogue.
 //!
 //! Delivery is at least once: [`Store::outbox_dequeue`] hands out entries
 //! without removing them, and [`Store::outbox_ack`] removes one after the
@@ -15,9 +16,10 @@
 //! until that account signs in again.
 
 use domain::ids::{OutboxId, WorkId};
-use domain::outbox::{OutboxEntry, ProgressUpdate};
+use domain::library::MediaKind;
+use domain::outbox::{OutboxEntry, OutboxTarget, ProgressUpdate};
 use domain::time::Timestamp;
-use domain::tracker::{AccountId, ListStatus, TrackerKey};
+use domain::tracker::{AccountId, ListStatus, RemoteId, TrackerKey};
 use rusqlite::{OptionalExtension, params};
 
 use crate::codec::to_u32;
@@ -128,6 +130,42 @@ impl Store {
         })
     }
 
+    /// Queues adding the work `id` of `kind`, known only on the tracker,
+    /// to the lists of `owner` with `status`. It is sent once that account
+    /// owns the tracker's state, held otherwise, as every entry is.
+    ///
+    /// The add only creates the entry: if the tracker already has one
+    /// when it is sent, it is dropped and the entry left as it is. A
+    /// pending add of the same work for the same account is replaced
+    /// when `status` differs, and kept when it does not, so asking twice
+    /// queues one add.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn outbox_enqueue_add(
+        &self,
+        tracker: &TrackerKey,
+        owner: &AccountId,
+        kind: MediaKind,
+        id: &RemoteId,
+        status: ListStatus,
+        at: Timestamp,
+    ) -> Result<Enqueued> {
+        let tracker = tracker.clone();
+        let owner = owner.clone();
+        let target = OutboxTarget::Remote {
+            kind,
+            id: id.clone(),
+        };
+        let update = ProgressUpdate {
+            chapters: 0,
+            volumes: None,
+            status: Some(status),
+        };
+        self.write(move |tx| queue_in(tx, &target, true, &tracker, Some(&owner), update, at))
+    }
+
     /// How many entries for `tracker` belong to another account than the
     /// one that owns its state now: held, not sent, until it signs in
     /// again. They are kept with no time limit; nothing but that account's
@@ -174,30 +212,42 @@ impl Store {
     pub fn outbox_dequeue(&self, tracker: &TrackerKey, limit: usize) -> Result<Vec<OutboxEntry>> {
         self.read(|tx| {
             let mut stmt = tx.prepare(&format!(
-                "SELECT id, work_id, chapters, volumes, status, enqueued_at, attempts, last_error
+                "SELECT id, work_id, chapters, volumes, status, enqueued_at, attempts, last_error,
+                        remote_kind, remote_id, adds
                  FROM outbox WHERE tracker = ?1 AND {OWNED} ORDER BY id LIMIT ?2",
             ))?;
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             let raws = stmt
                 .query_map(params![tracker.as_str(), limit], |row| {
                     Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, Option<String>>(7)?,
+                        (
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, Option<String>>(7)?,
+                        ),
+                        (
+                            row.get::<_, Option<String>>(8)?,
+                            row.get::<_, Option<String>>(9)?,
+                            row.get::<_, i64>(10)?,
+                        ),
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             raws.into_iter()
                 .map(
-                    |(id, work, chapters, volumes, status, at, attempts, error)| {
+                    |(
+                        (id, work, chapters, volumes, status, at, attempts, error),
+                        (remote_kind, remote_id, adds),
+                    )| {
                         Ok(OutboxEntry {
                             id: OutboxId::from_raw(id),
-                            work: WorkId::from_raw(work),
+                            target: target_of(work, remote_kind, remote_id)?,
+                            adds: adds != 0,
                             tracker: tracker.clone(),
                             update: ProgressUpdate {
                                 chapters: to_u32(chapters, "chapters")?,
@@ -261,6 +311,20 @@ pub(crate) fn tag_for(
     })
 }
 
+/// The work a stored row is for.
+fn target_of(work: Option<i64>, kind: Option<String>, id: Option<String>) -> Result<OutboxTarget> {
+    match (work, kind, id) {
+        (Some(w), None, None) => Ok(OutboxTarget::Work(WorkId::from_raw(w))),
+        (None, Some(kind), Some(id)) => Ok(OutboxTarget::Remote {
+            kind: kind
+                .parse()
+                .map_err(|e: domain::ParseError| Error::Invalid(e.to_string()))?,
+            id: RemoteId::new(&id).map_err(|e| Error::Invalid(e.to_string()))?,
+        }),
+        _ => Err(Error::Invalid("an outbox row names no single work".into())),
+    }
+}
+
 /// [`Store::outbox_enqueue`] inside a write transaction, for `owner`.
 pub(crate) fn enqueue_in(
     tx: &rusqlite::Transaction<'_>,
@@ -271,12 +335,39 @@ pub(crate) fn enqueue_in(
     at: Timestamp,
 ) -> Result<Enqueued> {
     require_work(tx, work)?;
+    queue_in(
+        tx,
+        &OutboxTarget::Work(work),
+        false,
+        tracker,
+        owner,
+        update,
+        at,
+    )
+}
+
+/// Queues `update` for `target`, merged with the pending entry of the
+/// same target, kind of change, tracker and owner.
+fn queue_in(
+    tx: &rusqlite::Transaction<'_>,
+    target: &OutboxTarget,
+    adds: bool,
+    tracker: &TrackerKey,
+    owner: Option<&AccountId>,
+    update: ProgressUpdate,
+    at: Timestamp,
+) -> Result<Enqueued> {
     let owner = owner.map(AccountId::as_str);
+    let (work, kind, remote) = match target {
+        OutboxTarget::Work(w) => (Some(w.raw()), None, None),
+        OutboxTarget::Remote { kind, id } => (None, Some(kind.as_str()), Some(id.as_str())),
+    };
     let pending: Option<PendingRow> = tx
         .query_row(
             "SELECT id, chapters, volumes, status, enqueued_at FROM outbox
-                 WHERE work_id = ?1 AND tracker = ?2 AND owner IS ?3",
-            params![work.raw(), tracker.as_str(), owner],
+                 WHERE work_id IS ?1 AND remote_kind IS ?2 AND remote_id IS ?3 AND adds = ?4
+                   AND tracker = ?5 AND owner IS ?6",
+            params![work, kind, remote, adds, tracker.as_str(), owner],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -312,10 +403,14 @@ pub(crate) fn enqueue_in(
         }
     };
     let id: i64 = tx.query_row(
-        "INSERT INTO outbox (work_id, tracker, chapters, volumes, status, enqueued_at, owner)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id",
+        "INSERT INTO outbox (work_id, remote_kind, remote_id, adds, tracker, chapters, volumes,
+                             status, enqueued_at, owner)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
         params![
-            work.raw(),
+            work,
+            kind,
+            remote,
+            adds,
             tracker.as_str(),
             merged.chapters,
             merged.volumes,

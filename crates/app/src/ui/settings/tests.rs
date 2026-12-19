@@ -73,9 +73,9 @@ fn reader_defaults_are_saved(cx: &mut TestAppContext) {
     );
     click(cx, "reader-ltr");
     assert!(!cx.update(|_, cx| Prefs::settings(cx).reader.rtl));
-    click(cx, "reader-mode-webtoon");
+    click(cx, "settings-mode-webtoon");
     click(cx, "reader-rtl");
-    click(cx, "reader-fit-width");
+    click(cx, "settings-fit-width");
     assert_eq!(
         cx.update(|_, cx| Prefs::settings(cx).reader),
         ReaderSettings {
@@ -165,12 +165,14 @@ fn the_tracker_section_shows_sync_state_and_syncs_now(cx: &mut TestAppContext) {
             Event::Status(SyncStatus {
                 session: SessionState::SignedIn {
                     name: "example-reader".into(),
+                    avatar: None,
                 },
                 pending: 2,
                 refused: 0,
                 last_error: Some("the tracker is busy".into()),
                 sign_out_pending: false,
                 held: 0,
+                conflicts: Vec::new(),
             }),
             cx,
         );
@@ -207,4 +209,149 @@ fn the_wheel_scrolls_settings_smoothly(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.show(Section::About, cx));
     let scroll = view.read_with(cx, |v, _| v.scroll.clone());
     crate::scroll::testing::assert_wheel_is_eased(cx, &scroll, gpui::point(px(600.0), px(300.0)));
+}
+
+fn drawn(cx: &mut VisualTestContext, selector: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+}
+
+/// Every section's rows and controls lie within `[from, to]`.
+fn sections_within(
+    view: &Entity<SettingsView>,
+    cx: &mut VisualTestContext,
+    from: gpui::Pixels,
+    to: gpui::Pixels,
+) {
+    let inside =
+        |b: gpui::Bounds<gpui::Pixels>| b.left() >= from - px(0.5) && b.right() <= to + px(0.5);
+    for section in Section::ALL {
+        view.update(cx, |v, cx| v.show(section, cx));
+        for selector in [
+            "settings-section",
+            "settings-nav",
+            "settings-sync-now",
+            "login-sign-out",
+            "login-connect",
+            "settings-mode-webtoon",
+            "settings-fit-height",
+            "language-es",
+            "about-licence-0",
+            "settings-later",
+        ] {
+            if let Some(b) = drawn(cx, selector) {
+                assert!(
+                    inside(b),
+                    "{section:?}: {selector} {b:?} not in {from:?}..{to:?}"
+                );
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn on_a_wide_window_settings_are_centred_and_capped(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    cx.simulate_resize(gpui::size(px(2560.0), px(1440.0)));
+    let content = drawn(cx, "settings-content").expect("drawn");
+    let (left, right) = (content.left(), px(2560.0) - content.right());
+    assert!((left - right).abs() <= px(1.0), "{left:?} {right:?}");
+    assert!(content.size.width <= px(220.0 + 24.0 + 760.0) + px(0.5));
+    let section = drawn(cx, "settings-section").unwrap();
+    assert!(section.size.width <= px(760.5), "{section:?}");
+    let nav = drawn(cx, "settings-nav").unwrap();
+    assert!(
+        nav.right() <= section.left(),
+        "the list is beside the section"
+    );
+    sections_within(&view, cx, content.left(), content.right());
+}
+
+#[gpui::test]
+fn at_the_smallest_window_settings_fit_beside_the_sidebar(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let s = services.clone();
+    let settings = cx.new(|cx| {
+        let inbox = cx.new(|_| LinkInbox::default());
+        let account = cx.new(|cx| Account::new(s.clone(), &inbox, cx));
+        let login = cx.new(|cx| LoginView::new(account, s.clone(), cx));
+        let folders = cx.new(|cx| FoldersView::new(s.clone(), cx));
+        SettingsView::new(s, login, folders, cx)
+    });
+    let screen = settings.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| crate::ui::layout::testing::Beside {
+        left: px(232.0),
+        right: px(0.0),
+        screen: screen.into(),
+    });
+    cx.simulate_resize(gpui::size(px(880.0), px(600.0)));
+    let content = drawn(cx, "settings-content").expect("drawn");
+    assert!(
+        content.left() > px(232.0) && content.right() < px(880.0),
+        "{content:?}"
+    );
+    let nav = drawn(cx, "settings-nav").unwrap();
+    let section = drawn(cx, "settings-section").unwrap();
+    assert!(
+        nav.bottom() <= section.top(),
+        "the list goes above the section"
+    );
+    sections_within(&settings, cx, content.left(), content.right());
+}
+
+#[gpui::test]
+fn the_tracker_section_shows_the_saved_data_and_clears_it(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+
+    use crate::services::{
+        catalog::{Catalog, inline_runner},
+        catalog_cache::DiskCache,
+        fake_catalog,
+        session::SharedSession,
+    };
+    init(cx);
+    let fake = fake_catalog::shared();
+    let key = fake.put_work(tracker::MediaKind::Anime, 1, "Kite Season", false);
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::new(
+        storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+    );
+    let catalog = Arc::new(
+        Catalog::new(
+            fake.clone(),
+            SharedSession::default(),
+            inline_runner(),
+            Arc::new(|| {}),
+        )
+        .keeping_in(disk),
+    );
+    catalog.details_tagged(key).0.unwrap();
+    let services = cx.new(|_| Services::detached());
+    services.update(cx, |s, _| s.set_catalog(Arc::clone(&catalog)));
+    let (_view, cx) = open(&services, cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-cache-size").is_some());
+    assert!(catalog.peek_details(key).is_some());
+    click(cx, "settings-cache-clear");
+    cx.run_until_parked();
+    assert!(catalog.peek_details(key).is_none(), "emptied");
+    assert!(
+        cx.debug_bounds("settings-cache-size").is_some(),
+        "and still shown"
+    );
+}
+
+#[gpui::test]
+fn without_a_tracker_there_is_no_saved_data_to_show(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (_view, cx) = open(&services, cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-cache").is_none());
 }

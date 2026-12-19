@@ -22,6 +22,18 @@ library-works = { $count ->
 }
 library-empty = Aún no hay nada aquí.
 library-scanning = Buscando archivos nuevos…
+library-empty-scanning = Buscando archivos en tus carpetas…
+library-empty-on-disk = Ninguna obra de esta lista tiene archivos en tus carpetas.
+library-empty-signed-out = Inicia sesión para traer tus listas del tracker.
+card-episodes = { $count ->
+    [one] 1 episodio
+   *[other] { $count } episodios
+}
+card-chapters = { $count ->
+    [one] 1 capítulo
+   *[other] { $count } capítulos
+}
+card-not-started = Sin empezar
 media-anime = Anime
 media-manga = Manga
 kind-anime = ANIME
@@ -46,43 +58,172 @@ progress-episodes = Ep. { $done }
 progress-episodes-of = Ep. { $done } de { $total }
 back-to-library-list = Biblioteca · { $list }
 
-## Sync
+## Activity indicator
 
-sync-waiting = { $count ->
-    [one] 1 cambio pendiente de sincronizar
-   *[other] { $count } cambios pendientes de sincronizar
+activity-title = Actividad
+activity-online = En línea
+activity-no-connection = Sin conexión
+activity-synced = Sincronizado
+activity-tracker = Sincronización con el tracker
+activity-not-synced-yet = Aún sin sincronizar
+activity-not-syncing = Sin sincronizar
+activity-signed-out = Sin sesión iniciada
+activity-no-tracker = Ningún tracker configurado
+activity-syncing = Sincronizando
+activity-reading-lists = Leyendo tus listas
+activity-to-tracker = { $count ->
+    [one] 1 cambio hacia tu tracker
+   *[other] { $count } cambios hacia tu tracker
 }
-sync-refused = { $count ->
-    [one] 1 cambio rechazado por el tracker
-   *[other] { $count } cambios rechazados por el tracker
+activity-offline = Sin conexión
+activity-later = { $count ->
+    [one] 1 cambio se sincronizará después
+   *[other] { $count } cambios se sincronizarán después
 }
-sync-expired = Vuelve a iniciar sesión para sincronizar
+activity-nothing-waiting = Nada pendiente
+activity-failed = Falló la sincronización
+activity-see-why = Haz clic para ver por qué
+activity-downloading = Descargando { $count }
+activity-ago-now = ahora mismo
+activity-ago-minutes = hace { $count } min
+activity-ago-hours = hace { $count } h
+activity-ago-days = { $count ->
+    [one] ayer
+   *[other] hace { $count } días
+}
+activity-retry-soon = Se volverá a intentar en un momento.
+activity-retry-in = { $count ->
+    [one] Se volverá a intentar en 1 minuto.
+   *[other] Se volverá a intentar en { $count } minutos.
+}
+activity-tag-up-to-date = Al día
+activity-tag-sending = Enviando { $count }
+activity-tag-waiting = { $count } pendientes
+activity-tag-failed = Falló
+activity-tag-signed-out = Sin sesión
+activity-line-idle = Última sincronización: { $when }. Nada pendiente.
+activity-line-not-yet = Ninguna sincronización ha terminado desde que se abrió la app.
+activity-line-sending = { $count ->
+    [one] 1 cambio va de camino a tu tracker.
+   *[other] { $count } cambios van de camino a tu tracker.
+}
+activity-line-reading = Leyendo tus listas del tracker.
+activity-line-waiting = { $count ->
+    [one] 1 cambio espera a ser enviado.
+   *[other] { $count } cambios esperan a ser enviados.
+}
+activity-line-stopped = La última sincronización se detuvo: { $detail }.
+activity-line-offline = Tu lectura se guarda en este dispositivo y llega a tu tracker cuando vuelvas a tener conexión.
+activity-line-expired = { $count ->
+    [0] Tu sesión del tracker ha caducado. Vuelve a iniciar sesión para seguir sincronizando.
+    [one] Tu sesión del tracker ha caducado. Vuelve a iniciar sesión para enviar 1 cambio pendiente.
+   *[other] Tu sesión del tracker ha caducado. Vuelve a iniciar sesión para enviar { $count } cambios pendientes.
+}
+activity-line-refused = { $count ->
+    [one] Tu tracker rechazó 1 cambio. Se guarda en este dispositivo y ya no se envía.
+   *[other] Tu tracker rechazó { $count } cambios. Se guardan en este dispositivo y ya no se envían.
+}
+activity-line-signed-out = Inicia sesión en tu tracker para sincronizar tu progreso.
+activity-line-no-tracker = No hay ningún tracker configurado. Tu biblioteca se queda en este dispositivo.
+activity-sync-now = Sincronizar ahora
+activity-try-again = Reintentar
+activity-sign-in = Iniciar sesión
+activity-sign-in-again = Volver a iniciar sesión
+activity-open-settings = Abrir ajustes
+activity-see-changes = Ver cambios
+activity-needs-you = { $count ->
+    [one] 1 cambio requiere tu decisión
+   *[other] { $count } cambios requieren tu decisión
+}
+activity-review = Revisar
+conflict-title = Cambios en los dos lados
+conflict-intro = Este dispositivo y tu tracker cambiaron esto de forma distinta desde la última sincronización. No se envía nada de ello hasta que elijas; todo lo demás se sigue sincronizando.
+conflict-this-device = Este dispositivo
+conflict-the-tracker = Tu tracker
+conflict-progress-anime = { $count ->
+    [0] Ningún episodio visto
+    [one] 1 episodio visto
+   *[other] { $count } episodios vistos
+}
+conflict-progress-manga = { $count ->
+    [0] Ningún capítulo leído
+    [one] 1 capítulo leído
+   *[other] { $count } capítulos leídos
+}
+conflict-changed = Cambiado { $when }
+conflict-changed-unknown = Cambiado en un momento desconocido
+conflict-keep-device = Quedarme con este dispositivo
+conflict-entry-removal = Eliminación
+conflict-entry-removed = Quitada aquí
+conflict-entry-changed = Cambiada en el tracker
+conflict-entry-none = Nada
+conflict-entry-on = Activado
+conflict-entry-off = Desactivado
+conflict-entry-in-list = En esta lista
+conflict-entry-not-in-list = Fuera de esta lista
+conflict-keep-tracker = Quedarme con el tracker
+conflict-later = Más tarde
+conflict-removed = Quitado en el tracker
+activity-download-left = { $rate } · quedan { $minutes } min
+activity-downloads = Descargas
+activity-nothing-downloading = No se está descargando nada.
+activity-download-meta = { $rate } · { $peers ->
+    [one] 1 par
+   *[other] { $peers } pares
+}
+activity-pause = Pausar
+activity-resume = Reanudar
+activity-loading-covers = Cargando portadas
+activity-covers-left = { $count ->
+    [one] Falta { $count }
+   *[other] Faltan { $count }
+}
 
 ## Work detail
 
+work-back-tooltip = Volver a { $place } (Alt+←)
+work-no-volume = Sin tomo
+work-row-on-disk = En disco
+work-stat-read = capítulos leídos
+work-stat-watched = episodios vistos
+work-stat-on-disk = { $count ->
+    [one] capítulo en disco
+   *[other] capítulos en disco
+}
+work-by-volume = Por tomo
+work-all-chapters = Todos los capítulos
 work-missing = Esta obra ya no está en la biblioteca.
 work-continue = Continuar · { $line }
-work-status = Estado: { $status }
 work-score = Nota: { $score }
 work-in-lists = En listas
 work-add-to-list = ＋ Añadir a una lista
-work-read = { $done } / { $total } capítulos leídos
-work-watched = { $done } / { $total } episodios vistos
-work-on-disk = { $count ->
-    [one] 1 capítulo en disco
-   *[other] { $count } capítulos en disco
-}
 work-chapters = Capítulos
 work-episodes = Episodios
 work-chapter = Capítulo { $number }
 work-volume = Tomo { $number }
 work-episode = Episodio { $number }
-work-read-of = { $done } de { $total }
 work-page = Página { $page }
+work-list-title = Título
+work-list-aired = Emisión
+work-list-released = Publicación
+work-jump-episode = Ir al episodio
+work-jump-chapter = Ir al capítulo
+work-jump-go = Ir
+work-range = Rango
+work-next-row = Siguiente: { $number }
+work-bubble-episode = Ep. { $number }
+work-bubble-chapter = Cap. { $number }
 work-nothing-on-disk = No hay capítulos en disco. Añade la carpeta que los contiene en Ajustes.
 work-no-episodes = No hay episodios que mostrar.
 remote-work-loading = Cargando desde el tracker…
 remote-work-not-in-lists = Aún no está en tus listas
+remote-work-add-planning = ＋ Añadir a Pendiente
+remote-work-add-as = Otro estado
+remote-work-add-signed-out = Inicia sesión para añadirla a tus listas.
+remote-work-add-unconfirmed = Tu cuenta aún no está confirmada: no se pudo conectar con el tracker.
+remote-work-add-hidden = Esta obra no se puede añadir con esta cuenta.
+remote-work-add-refused = El tracker no la aceptó, así que no está en tus listas.
+remote-work-add-failed = No se pudo añadir. Inténtalo de nuevo.
 remote-work-synopsis = Sinopsis
 remote-work-hidden = Esta obra no se muestra aquí.
 remote-work-not-found = El tracker no tiene esta obra.
@@ -90,6 +231,115 @@ remote-work-offline = No se pudo conectar con el tracker.
 remote-work-retry = Reintentar
 remote-work-unavailable = Las fichas de obras necesitan un tracker.
 remote-work-failed = No se pudo cargar esta obra.
+release-airing = En emisión
+release-publishing = En publicación
+remote-work-read-more = Leer más
+remote-work-read-less = Mostrar menos
+remote-work-progress = Ep. { $count }
+remote-work-progress-of = { $count } de { $total }
+remote-work-tab-overview = Resumen
+remote-work-tab-episodes = Episodios
+remote-work-tab-chapters = Capítulos
+remote-work-tab-characters = Personajes
+remote-work-tab-staff = Equipo
+remote-work-section-failed = No se pudo cargar esta parte.
+remote-work-show-more = Mostrar más
+remote-work-view-all = Ver los { $count }
+remote-work-tags = Etiquetas
+remote-work-show-spoilers = Mostrar spoilers
+remote-work-hide-spoilers = Ocultar spoilers
+remote-work-related = Obras relacionadas
+remote-work-recommendations = Si te gusta esta
+cover-row-back = Atrás
+cover-row-on = Más
+remote-work-trailer = Tráiler
+remote-work-opens-browser = Se abre en tu navegador
+remote-work-airs-in = El episodio { $episode } se emite en { $wait }
+remote-work-airs-at = { $weekday } { $day } { $month } a las { $time }, tu hora
+remote-work-airs-on = Se emite el { $date }
+remote-work-episode-of = Ep. { $episode } de { $total }
+remote-work-watched-of = { $done } de { $total } vistos
+remote-work-read-of = { $done } de { $total } leídos
+remote-work-state-watched = Visto
+remote-work-state-read = Leído
+remote-work-state-next = Siguiente
+remote-work-state-not-aired = Sin emitir
+remote-work-state-not-out = Sin publicar
+remote-work-no-episodes = El tracker aún no conoce los episodios de esta obra.
+remote-work-no-chapters = El tracker aún no sabe cuántos capítulos tiene esta obra.
+remote-work-no-characters = El tracker no tiene personajes de esta obra.
+remote-work-no-staff = El tracker no tiene el equipo de esta obra.
+remote-work-episodes-of = { $count } · { $minutes } min cada uno
+remote-work-minutes-each = { $minutes } min cada uno
+remote-work-fact-format = Formato
+remote-work-fact-episodes = Episodios
+remote-work-fact-chapters = Capítulos
+remote-work-fact-volumes = Tomos
+remote-work-fact-status = Estado
+remote-work-fact-aired = Emisión
+remote-work-fact-published = Publicación
+remote-work-fact-season = Temporada
+remote-work-fact-average = Puntuación media
+remote-work-fact-mean = Media simple
+remote-work-fact-popularity = Popularidad
+remote-work-fact-favourites = Favoritos
+remote-work-fact-studio = Estudio
+remote-work-fact-studios = Estudios
+remote-work-fact-producers = Productoras
+remote-work-fact-source = Origen
+remote-work-fact-genres = Géneros
+remote-work-fact-romaji = Rōmaji
+remote-work-fact-english = Inglés
+remote-work-fact-native = Original
+remote-work-fact-synonyms = También conocida como
+rank-rated-all-time = Mejor valorada de siempre
+rank-popular-all-time = Más popular de siempre
+rank-rated-in = Mejor valorada, { $when }
+rank-popular-in = Más popular, { $when }
+number-group-separator = .
+duration-days = { $count ->
+    [one] 1 día
+   *[other] { $count } días
+}
+duration-hours = { $count ->
+    [one] 1 hora
+   *[other] { $count } horas
+}
+duration-minutes = { $count ->
+    [one] 1 minuto
+   *[other] { $count } minutos
+}
+source-original = Original
+source-manga = Manga
+source-light-novel = Novela ligera
+source-visual-novel = Novela visual
+source-video-game = Videojuego
+source-novel = Novela
+source-doujinshi = Doujinshi
+source-anime = Anime
+source-web-novel = Novela web
+source-live-action = Imagen real
+source-game = Juego
+source-comic = Cómic
+source-multimedia = Proyecto multimedia
+source-picture-book = Libro ilustrado
+source-other = Otro
+relation-adaptation = Adaptación
+relation-prequel = Precuela
+relation-sequel = Secuela
+relation-parent = Historia principal
+relation-side-story = Historia paralela
+relation-character = Mismos personajes
+relation-summary = Resumen
+relation-alternative = Alternativa
+relation-spin-off = Spin-off
+relation-source = Original
+relation-compilation = Recopilación
+relation-contains = Contiene
+relation-other = Otra
+character-role-main = Principal
+character-role-supporting = Secundario
+character-role-background = De fondo
 release-finished = Finalizada
 release-releasing = En curso
 release-upcoming = Aún sin estrenar
@@ -111,7 +361,6 @@ meta-chapters = { $count ->
 ## Lists
 
 list-new-title = Nueva lista
-list-add-title = Añadir a una lista
 list-name-note = Nombre, también visible en tu tracker
 list-name-placeholder = Para el finde
 list-check = Revisar
@@ -120,8 +369,6 @@ list-review-note = Esto es exactamente lo que se enviará. Todavía no ha cambia
 list-review-backup = Se hace una copia de tus listas antes del primer cambio.
 list-confirm = Confirmar
 list-applying = Enviando…
-list-pick-note = Elige una lista
-list-pick-none = Esta obra ya está en todas tus listas.
 list-untitled = Lista sin título
 list-error-signed-out = Inicia sesión para cambiar tus listas.
 list-error-expired = Tu sesión ha caducado. Vuelve a iniciar sesión para cambiar tus listas.
@@ -144,9 +391,12 @@ reader-open-failed = No se puede abrir este capítulo. Puede que el archivo se h
 ## Reader view
 
 reader-close = Cerrar
-reader-close-glyph = ×
-reader-dock = Acoplar
-reader-mini = Mini
+reader-dock = Acoplar junto a la app
+reader-mini = Encoger a una esquina
+reader-next = Siguiente
+reader-previous = Anterior
+reader-next-page = Página siguiente
+reader-mini-page = p. { $page }/{ $count }
 reader-expand = Vista completa
 reader-mode-single = Una página
 reader-mode-spread = Dos páginas
@@ -154,10 +404,8 @@ reader-mode-webtoon = Tira
 reader-fit-width = Ajustar al ancho
 reader-fit-height = Ajustar al alto
 reader-fit-original = Original
-reader-left-glyph = ‹
-reader-right-glyph = ›
-reader-page-of = { $page } / { $count }
-reader-pages-of = { $first }–{ $last } / { $count }
+reader-page-of = Página { $page } de { $count }
+reader-pages-of = Páginas { $first }–{ $last } de { $count }
 reader-loading = Cargando página…
 reader-error-title = No se puede mostrar la página { $number }
 reader-error-missing = El libro no tiene esa página.
@@ -187,7 +435,6 @@ settings-player = Reproductor
 settings-feeds = Fuentes
 settings-appearance = Apariencia
 settings-about = Acerca de y licencias
-settings-later = Más adelante
 settings-sync = Sincronización
 settings-pending = { $count ->
     [0] Ningún cambio pendiente
@@ -200,20 +447,28 @@ settings-refused = { $count ->
 }
 settings-last-error = Último error de sincronización: { $detail }
 settings-sync-now = Sincronizar ahora
+settings-pending-hint = Los cambios esperan sin conexión y se envían cuando se puede llegar al tracker.
+settings-refused-hint = Se guardan aquí y no se vuelven a enviar.
+settings-cache = Datos del tracker guardados
+settings-cache-size = Unos { $megabytes } MB en este ordenador
+settings-cache-hint = Las obras, listas y calendarios ya vistos se abren al instante y consultan menos al tracker. Tus listas y tu progreso no forman parte de esto.
+settings-cache-clear = Vaciar caché
+settings-language-hint = «Predeterminado del sistema» sigue el idioma de tu ordenador.
+settings-later-title = Llega en una versión posterior
 settings-player-note = Aún no hay nada que ajustar. La reproducción llega en una versión posterior.
 settings-feeds-note = Las fuentes que añadas tú llegan en una versión posterior.
 reader-settings-note = Lo predeterminado para los libros que abras. Cada libro puede cambiarlo.
 reader-mode = Disposición
-reader-mode-single = Una página
-reader-mode-spread = Doble página
-reader-mode-webtoon = Tira webtoon
+settings-mode-single = Una página
+settings-mode-spread = Doble página
+settings-mode-webtoon = Tira webtoon
 reader-direction = Orden de páginas
 reader-ltr = De izquierda a derecha
 reader-rtl = De derecha a izquierda
 reader-fit = Ajuste
-reader-fit-page = Página entera
-reader-fit-width = Ancho
-reader-fit-height = Alto
+settings-fit-page = Página entera
+settings-fit-width = Ancho
+settings-fit-height = Alto
 about-version = { -app-name } { $version }
 about-licence = Software libre bajo la Licencia Pública General de GNU, versión 3 o posterior.
 about-no-sources = { -app-name } no incluye fuentes de contenido. Lee los archivos y las fuentes que añadas tú.
@@ -246,6 +501,7 @@ folders-skipped = { $count ->
 
 ## First run
 
+first-run-brand = { -app-name }
 first-run-welcome = Te damos la bienvenida a { -app-name }
 first-run-welcome-body = Lee manga y mira anime desde tus propios archivos, con tu tracker de listas al día. Se configura en un minuto.
 first-run-start = Empezar
@@ -277,9 +533,17 @@ login-confirm-question = ¿Iniciar sesión como { $name }?
 login-saving = Guardando tu sesión…
 login-signing-out = Cerrando sesión…
 login-signed-in = Sesión iniciada como { $name }
+login-title-language = Títulos: { $language } (de tu cuenta)
+title-language-english = Inglés
+title-language-romaji = Romaji
+title-language-native = Nativo
 login-memory-only = No hay un llavero del sistema disponible, así que esta sesión dura hasta que cierres la aplicación.
 login-not-saved = No se guardó; puede que al volver a abrir se cargue una sesión anterior.
 login-sign-out = Cerrar sesión
+login-pitch = Conecta tu tracker de listas para mantener sincronizados tu progreso, tus notas y tus listas. Los cambios esperan sin conexión y se envían cuando se puede llegar a él.
+login-not-connected = Sin conectar
+login-waiting-title = Esperando a tu tracker
+login-unverified-title = Sesión iniciada, sin comprobar
 login-error-unavailable = No se puede iniciar sesión: no se pudo abrir la base de datos de la biblioteca o el tracker.
 login-error-no-client = Esta versión no puede iniciar sesión de esta forma.
 login-error-random = No se pudo empezar a iniciar sesión. Inténtalo de nuevo.
@@ -313,6 +577,9 @@ nav-home = Inicio
 nav-schedule = Calendario
 nav-search = Buscar
 nav-search-keys = Ctrl K
+sidebar-collapse = Contraer la barra lateral
+sidebar-expand = Expandir la barra lateral
+sidebar-toggle-keys = Ctrl B
 spotlight-airs-today = El episodio { $episode } se emite hoy a las { $time }
 spotlight-behind = { $count ->
     [one] Vas un episodio por detrás
@@ -324,17 +591,52 @@ spotlight-new-chapters = { $count ->
 }
 spotlight-next-episode = A continuación: episodio { $number }
 spotlight-next-chapter = A continuación: capítulo { $number }
-spotlight-continue = Continuar
 spotlight-details = Detalles
+spotlight-play = Reproducir
+spotlight-continue-reading = Seguir leyendo
+home-week-failed = No se pudieron cargar los horarios de emisión. Se volverán a leer en breve.
+home-recent-open = Biblioteca
+home-airing = En emisión
+home-airing-open = Abrir calendario
+home-airing-episode = Ep. { $episode }
+home-airing-out = Ya salió el ep. { $episode }
+home-airing-in-hours = en { $hours } h { $minutes } min
+home-airing-in-minutes = en { $minutes } min
+home-airing-ago-minutes = Emitido hace { $minutes } min
+home-airing-ago-hours = Emitido hace { $hours } h
+home-airing-tomorrow = Mañana { $time }
+home-airing-day = { $day } { $time }
+home-airing-behind = { $count ->
+    [one] 1 pendiente
+   *[other] { $count } pendientes
+}
+home-airing-finale = Final
+home-anime-progress = Anime en curso
+home-manga-progress = Manga en curso
+home-show-all = Ver todo
+home-progress-of = { $progress } / { $total }
+home-progress-chapter = Cap. { $progress }
+home-progress-new = { $count ->
+    [one] 1 nuevo
+   *[other] { $count } nuevos
+}
+home-section-airing = En emisión
+home-section-anime-progress = Anime en curso
+home-section-manga-progress = Manga en curso
+home-trending = Tendencias ahora
+home-trending-open = Ver todo
+trending-kind-anime = Anime
+trending-kind-manga = Manga
+home-empty-title = Aún no hay nada aquí
+home-section-trending = Tendencias ahora
 home-week = Esta semana
 home-week-open = Abrir calendario
 home-week-nothing = No se emite nada
 home-week-episode = Ep. { $episode } · { $time }
 home-today = Hoy
 home-recent = Añadido recientemente
-home-empty = Aún no hay nada aquí. Las obras de tus carpetas y listas aparecen aquí.
+home-empty = Las obras de tus carpetas y listas aparecen aquí.
 home-customize = Personalizar inicio
-home-customize-hint = Muestra, oculta y reordena las secciones del inicio.
 home-customize-done = Hecho
 home-section-spotlight = Destacados
 home-section-this-week = Esta semana
@@ -360,9 +662,9 @@ schedule-week-range = { $from } – { $until }
 schedule-day-month = { $day } { $month }
 schedule-day-month-year = { $day } { $month } { $year }
 schedule-month-title = { $month } de { $year }
-schedule-time-zone = Las horas están en tu zona horaria.
-schedule-episode = Ep. { $episode }
-schedule-aired = Ep. { $episode } · emitido
+schedule-time-zone = Horas en tu zona horaria · { $now }
+schedule-episode = Episodio { $episode }
+schedule-aired = Emitido
 schedule-nothing = No se emite nada
 schedule-more = +{ $count } más
 schedule-loading = Cargando el calendario…
@@ -374,6 +676,28 @@ schedule-truncated = No se muestran todos los episodios de este periodo: son dem
 schedule-needs-account = Mis listas necesita una cuenta del tracker. Inicia sesión o mira todo lo que se emite.
 schedule-show-everything = Ver todo
 schedule-sign-in = Iniciar sesión
+schedule-this-week = Esta semana
+schedule-episode-of = Episodio { $episode } de { $total }
+schedule-in-minutes = en { $minutes } min
+schedule-in-hours = en { $hours } h { $minutes } min
+schedule-in-days = en { $days } d { $hours } h
+schedule-premiere = Estreno
+schedule-finale = Final
+schedule-legend-mine = En tus listas
+schedule-premieres = Estrenos
+schedule-premieres-all = Series nuevas que empiezan esta semana
+schedule-premieres-mine = Estrenos de tus listas
+schedule-premiere-at = Estreno · { $day } { $time }
+schedule-premiere-add = ＋ Añadir a Pendiente
+schedule-premiere-adding = Añadiendo…
+schedule-premiere-in = ✓ En { $status }
+schedule-episodes = { $count ->
+    [one] 1 episodio
+   *[other] { $count } episodios
+}
+schedule-format-all = Todos los formatos
+schedule-needs-account-title = Tus listas necesitan una cuenta
+schedule-error-title = Algo ha fallado
 month-1 = enero
 month-2 = febrero
 month-3 = marzo
@@ -408,36 +732,137 @@ palette-goto = Ir a
 palette-nothing = No hay coincidencias.
 palette-searching = Buscando en el tracker…
 palette-not-in-lists = Aún no está en tus listas
-palette-keys = ↑ ↓ mover · Intro abre · Esc cierra
+palette-key-move = moverse
+palette-key-open = abre
+palette-key-close = cierra
 
 ## Discover
 
 nav-discover = Descubrir
 discover-title = Descubrir
-discover-mode-trending = Tendencias
-discover-mode-popular = Populares esta temporada
-discover-mode-upcoming-season = Próxima temporada
-discover-mode-upcoming = Próximamente
-discover-mode-top = Mejor valoradas
-discover-sub-trending = Lo más activo en el tracker ahora mismo
-discover-sub-popular = Lo más popular de { $season }
-discover-sub-upcoming-season = Llega en { $season }, las más esperadas primero
-discover-sub-upcoming = Aún sin estrenar, las más esperadas primero
-discover-sub-top = Las mejor valoradas de todos los tiempos
-discover-genre-all = Todos los géneros
-discover-in-list = En tu lista
+discover-search = Buscar
+discover-search-hint = Buscar en el tracker
+discover-names = Géneros y etiquetas
+discover-names-genres = Géneros
+discover-names-tags = Etiquetas
+discover-names-filter = Filtrar géneros y etiquetas
+discover-names-clear = Quitar
+discover-names-none = Nada coincide
+discover-year = Año
+discover-year-this = Este año
+discover-year-upcoming = Próximos
+discover-year-decade = Años { $decade }
+discover-season = Temporada
+discover-format = Formato
+discover-status = Estado
+discover-any = Cualquiera
+discover-sort = Orden
+discover-add-to-list = ＋ Añadir a una lista
+discover-in-lists = ✓ En tus listas
+discover-sort-trending = Tendencia
+discover-sort-popularity = Popularidad
+discover-sort-score = Puntuación
+discover-sort-newest = Más recientes
+discover-sort-title = Título
+discover-sort-relevance = Mejor coincidencia
+discover-caption-trending = En tendencia ahora
+discover-caption-popularity = Lo más popular
+discover-caption-score = Las mejor valoradas
+discover-caption-newest = Las más recientes primero
+discover-caption-title = Por título
+discover-caption-relevance = Mejores coincidencias para «{ $text }»
+discover-caption-search = «{ $text }»
+discover-caption-source = del tracker
+discover-meta-airing = en emisión
+discover-meta-publishing = en publicación
+discover-meta-finished = finalizado
+discover-meta-upcoming = sin estrenar
+discover-meta-cancelled = cancelado
+discover-meta-hiatus = en pausa
 discover-empty = El tracker no tiene nada para esta lista.
+discover-empty-filtered = Nada coincide con estos filtros.
+discover-clear-filters = Quitar filtros
 discover-hidden = Algunas obras están ocultas por los ajustes de contenido de tu cuenta.
 discover-offline = No se pudo conectar con el tracker.
+discover-offline-hint = Descubrir necesita conexión con el tracker. Compruébala y vuelve a intentarlo.
 discover-failed = No se pudo cargar esta lista.
 discover-unavailable = Descubrir necesita un tracker.
 discover-retry = Reintentar
-discover-load-more = Cargar más
 discover-loading-more = Cargando más…
 discover-cap = { $count ->
     [one] Se muestra la primera obra.
    *[other] Se muestran las primeras { $count } obras.
 }
+discover-status-manga = Estado de publicación
+discover-more-filters = Más filtros
+discover-advanced = Filtros avanzados
+discover-country = País de origen
+discover-country-hint = Uno
+discover-sources = Material de origen
+discover-sources-hint = Cualquiera de
+discover-years = Rango de años
+discover-episodes = Episodios
+discover-duration = Duración
+discover-chapters = Capítulos
+discover-volumes = Volúmenes
+discover-tag-rank = Porcentaje mínimo de etiqueta
+discover-range = { $from } – { $to }
+discover-range-open = { $from }+
+discover-minutes = { $value } min
+discover-percent = { $value } %
+discover-presence = En mis listas
+discover-presence-any = Cualquiera
+discover-presence-hide = Ocultar las de mis listas
+discover-presence-only = Solo las de mis listas
+discover-presence-signed-out = Inicia sesión para filtrar por tus listas.
+discover-reset-advanced = Restablecer avanzados
+discover-clear-all = Quitar todo
+discover-chip-remove = Quitar { $label }
+discover-chips-collapsed = { $count ->
+    [one] { $count } filtro
+   *[other] { $count } filtros
+}
+discover-chips-fewer = Menos
+discover-chip-not-applied = Sin aplicar: no está disponible con los ajustes de contenido de tu cuenta.
+discover-chip-not-read = Sin aplicar: no se pudieron leer los géneros y las etiquetas. Inténtalo más tarde.
+discover-chip-format = Formato: { $value }
+discover-chip-status = Estado: { $value }
+discover-chip-country = País: { $value }
+discover-chip-source = Origen: { $value }
+discover-chip-years = Años { $value }
+discover-chip-episodes = Episodios { $value }
+discover-chip-duration = Duración { $value }
+discover-chip-chapters = Capítulos { $value }
+discover-chip-volumes = Volúmenes { $value }
+discover-chip-tag-rank = Etiquetas al { $value } % o más
+discover-chip-hide-listed = Ocultar las de mis listas
+discover-chip-only-listed = Solo las de mis listas
+discover-chip-studio = Estudio: { $name }
+discover-names-not = sin
+discover-names-legend-in = Incluir
+discover-names-legend-out = Excluir
+discover-caption-studio = Obras de { $name }
+discover-caption-studio-loading = Cargando las obras del estudio…
+discover-caption-studio-failed = No se pudieron leer todas las obras del estudio
+discover-studio-retry = Reintentar
+discover-caption-not = sin { $name }
+discover-caption-episodes = { $value } episodios
+discover-caption-duration = { $value } por episodio
+discover-caption-chapters = { $value } capítulos
+discover-caption-volumes = { $value } volúmenes
+discover-caption-tag-rank = etiquetas al { $value } % o más
+discover-caption-country = de { $value }
+discover-caption-adapted = adaptada de { $value }
+discover-caption-hide-listed = fuera de mis listas
+discover-caption-only-listed = en mis listas
+country-japan = Japón
+country-south-korea = Corea del Sur
+country-china = China
+country-taiwan = Taiwán
+season-name-winter = Invierno
+season-name-spring = Primavera
+season-name-summer = Verano
+season-name-fall = Otoño
 season-winter = Invierno { $year }
 season-spring = Primavera { $year }
 season-summer = Verano { $year }
@@ -452,3 +877,68 @@ format-music = Videoclip
 format-manga = Manga
 format-novel = Novela ligera
 format-one-shot = One-shot
+entry-status = Estado
+entry-score = Puntuación
+entry-no-score = Sin puntuación
+entry-score-clear = Quitar
+entry-score-disliked = No me gustó
+entry-score-neutral = Normal
+entry-score-liked = Me gustó
+entry-score-stars = { $count ->
+    [one] 1 estrella
+   *[other] { $count } estrellas
+}
+entry-one-less = Uno menos
+entry-one-more = Uno más
+entry-favourite-on = Quitar de favoritos
+entry-favourite-off = Añadir a favoritos
+entry-edit = Editar entrada
+entry-progress-episode = Ep { $count }
+entry-progress-chapter = Cap { $count }
+entry-out-of = / { $total }
+entry-of-total = de { $total }
+entry-more-lists = +{ $count }
+entry-hidden-pill = Oculta en las listas de estado
+entry-private-pill = Privada
+entry-close = Cerrar
+entry-section-progress = Progreso
+entry-section-dates = Fechas
+entry-section-notes = Notas
+entry-section-lists = Listas propias
+entry-section-visibility = Visibilidad
+entry-episodes = Episodios
+entry-chapters = Capítulos
+entry-volumes = Tomos
+entry-rewatches = Veces revista
+entry-rereads = Veces releída
+entry-start-date = Fecha de inicio
+entry-finish-date = Fecha de fin
+entry-today = Hoy
+entry-date-placeholder = AAAA-MM-DD
+entry-date-invalid = No es una fecha: usa AAAA-MM-DD.
+entry-lists-none = Aún no hay listas propias de este tipo.
+entry-hide = Ocultar en las listas de estado
+entry-private = Privada
+entry-delete = Eliminar entrada…
+entry-save = Guardar
+entry-delete-title = ¿Quitar «{ $title }» de tus listas?
+entry-delete-body = Esto elimina la entrada en tu tracker: su estado, progreso ({ $progress }), puntuación, fechas, repeticiones, notas y listas propias.
+entry-delete-confirm = Eliminar entrada
+entry-deleted = «{ $title }» se quitó de tus listas.
+entry-undo = Deshacer
+entry-blocked-signed-out = Inicia sesión para cambiar tu entrada.
+entry-blocked-unconfirmed = Tu cuenta aún no está confirmada: no se pudo contactar con el tracker.
+entry-blocked-unavailable = Con este tracker no se pueden cambiar las entradas desde aquí.
+entry-blocked-hidden = Tu cuenta oculta las obras para adultos, así que esta entrada no se puede cambiar aquí.
+entry-blocked-deleting = Quitada de tus listas. Deshaz para volver a cambiarla.
+entry-refused-list-gone = Una lista personalizada ya no existe en el tracker, así que se deshizo.
+entry-refused-too-late = Demasiado tarde para deshacer: la entrada ya se quitó.
+entry-refused-invalid = Ese valor no encaja en esta entrada.
+entry-refused = El tracker no aceptó el cambio, así que se deshizo.
+entry-failed = No se pudo enviar el cambio, así que se deshizo.
+entry-score-waiting = Aún no se conoce el formato de puntuación: llega con la próxima sincronización.
+entry-blocked-not-listed = Ya no está en tus listas, así que no se envió nada.
+entry-progress-changed = El progreso cambió a { $tracker } en el tracker desde que abriste esto.
+entry-use-tracker = Usar { $count }
+entry-keep-mine = Mantener { $count }
+entry-favourite = Favorito

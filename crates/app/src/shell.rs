@@ -18,7 +18,7 @@ use crate::{
         portal,
     },
     i18n::Translate,
-    images::{DEFAULT_BUDGET, ImageCache},
+    images::{DEFAULT_BUDGET, ImageCache, Lanes},
     prefs::{self, Prefs},
     services::{
         self, Services,
@@ -26,8 +26,8 @@ use crate::{
         session::LazyKeyring,
     },
     settings::{Settings, SettingsStore, WindowGeometry},
-    theme::{FONT_PREFERENCE, Theme, pick_font},
-    ui::{palette::TogglePalette, reading::CloseReading, root::AppRoot},
+    theme::Theme,
+    ui::{palette::TogglePalette, reading::CloseReading, root::AppRoot, sidebar::ToggleSidebar},
 };
 
 actions!(
@@ -58,11 +58,15 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-1", ShowLibrary, None),
         KeyBinding::new("ctrl-k", TogglePalette, None),
+        // Text fields have no use for it: they move by word with ctrl and
+        // the arrows, not with ctrl-b.
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-,", ShowSettings, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("escape", CloseReading, None),
     ];
     bindings.extend(crate::reader_view::key_bindings());
+    bindings.extend(crate::ui::focus_key_bindings());
     bindings
 }
 
@@ -108,7 +112,8 @@ pub fn run() -> ExitCode {
     // Before any thread starts: creating the platform takes the activation
     // token out of the environment (`remove_var`, sound only while this is
     // the sole thread). The zbus and socket threads come after it.
-    let application = gpui_platform::application();
+    // The icons are built in; `svg().path(..)` reads them from here.
+    let application = gpui_platform::application().with_assets(crate::ui::icons::Assets);
     let (sink, events_rx) = event_channel();
     let config = InstanceConfig {
         app_id: product::APP_ID.to_owned(),
@@ -141,9 +146,7 @@ pub fn run() -> ExitCode {
         cx.set_global(InstanceGuard(primary, writer));
         cx.set_global(Prefs::new(store));
         prefs::apply(cx);
-        let font = pick_font(FONT_PREFERENCE, &cx.text_system().all_font_names());
-        tracing::info!("UI font: {font}");
-        cx.set_global(Theme::shelf_dark(font));
+        install_theme(cx);
         cx.bind_keys(key_bindings());
         cx.on_action(|_: &Quit, cx| quit(cx));
 
@@ -157,13 +160,14 @@ pub fn run() -> ExitCode {
         })
         .detach();
 
-        let images = cx.new(|_| ImageCache::new(DEFAULT_BUDGET));
+        let images = cx.new(|_| image_cache());
         // One cover downloader per app; it locks its cache folder.
         let covers = Covers::default_dir().map_or_else(
             || Covers::without(CoverMode::GeneratedNoCache),
             |dir| Covers::open(&dir, tracker::DEFAULT_IMAGE_HOSTS),
         );
         cx.set_global(covers);
+        warm_thumbnails(&images, cx);
         let locked = cx.global::<InstanceGuard>().1.is_some();
         let config = services_config(Prefs::settings(cx), locked);
         let services = cx.new(|cx| Services::start(config, cx));
@@ -174,7 +178,10 @@ pub fn run() -> ExitCode {
                 Prefs::record(cx, |s| s.window = Some(geometry));
                 true
             });
-            cx.new(|cx| AppRoot::new(images, services, window, cx))
+            cx.new(|cx| {
+                follow_scale(&images, window, cx);
+                AppRoot::new(images, services, window, cx)
+            })
         });
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -204,6 +211,57 @@ pub fn run() -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// Sets the theme for the fonts installed on this machine.
+fn install_theme(cx: &mut App) {
+    let theme = Theme::for_installed(&cx.text_system().all_font_names());
+    tracing::info!(
+        "UI font: {}, titles: {}",
+        theme.font_family,
+        theme.display_family
+    );
+    cx.set_global(theme);
+}
+
+/// The app's image cache: lanes sized to this machine, and downloads on
+/// threads of their own so they never hold GPUI's background threads.
+fn image_cache() -> ImageCache {
+    ImageCache::with_lanes(DEFAULT_BUDGET, Lanes::for_machine()).with_download_threads()
+}
+
+/// Gives placeholders their thumbnail's colour, and opens the folder of
+/// thumbnails now, off the UI thread, so the first covers asked for do
+/// not wait for it to be listed.
+fn warm_thumbnails(images: &gpui::Entity<ImageCache>, cx: &mut App) {
+    let Some(fetch) = Covers::get(cx) else {
+        return;
+    };
+    let tones = std::sync::Arc::clone(&fetch);
+    images.update(cx, |c, _| {
+        c.set_tones(std::sync::Arc::new(move |key| tones.tone(key)));
+    });
+    cx.background_executor()
+        .spawn(async move {
+            fetch.thumbs();
+        })
+        .detach();
+}
+
+/// Sizes artwork for the screen the window is on, now and whenever it
+/// moves to another: the scale changes along with the bounds.
+fn follow_scale<T: 'static>(
+    images: &gpui::Entity<ImageCache>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<T>,
+) {
+    images.update(cx, |c, _| c.set_scale(window.scale_factor()));
+    let images = images.clone();
+    cx.observe_window_bounds(window, move |_, window, cx| {
+        let scale = window.scale_factor();
+        images.update(cx, |c, _| c.set_scale(scale));
+    })
+    .detach();
 }
 
 /// How long a launch waits for the writer lock: a copy that is quitting
@@ -361,6 +419,10 @@ fn window_options(settings: &Settings, cx: &App) -> WindowOptions {
             ..Default::default()
         }),
         app_id: Some(product::APP_ID.to_owned()),
+        window_min_size: Some(size(
+            px(crate::ui::layout::MIN_WINDOW.0),
+            px(crate::ui::layout::MIN_WINDOW.1),
+        )),
         inactive_frame_interval: settings.inactive_frame_interval(defaults.inactive_frame_interval),
         ..defaults
     }

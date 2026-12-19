@@ -505,11 +505,13 @@ mod tests {
             status,
             progress: Progress { count, volumes: 0 },
             score: Score::new(70),
+            format_score: None,
             updated_at: None,
             custom_lists: lists.iter().map(|s| (*s).to_owned()).collect(),
             hidden_from_status_lists: false,
             details: EntryDetails::default(),
             cover: None,
+            cover_color: None,
             banner: None,
         }
     }
@@ -538,6 +540,8 @@ mod tests {
                 id: UserId(7),
                 name: "Fictional".into(),
                 display_adult: None,
+                title_language: None,
+                avatar: None,
             })
         }
         fn list(
@@ -580,6 +584,7 @@ mod tests {
             Capabilities {
                 custom_lists: true,
                 remove_entries: true,
+                ..Capabilities::default()
             }
         }
         fn entry(

@@ -6,18 +6,27 @@
 
 use fluent_bundle::FluentArgs;
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, NavigationDirection, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    MouseButton, NavigationDirection, ParentElement, Render, SharedString, StyleRefinement, Styled,
+    Window, div, prelude::FluentBuilder as _,
 };
 
 use super::{
-    Back, Navigate, ReadChapter, button,
-    discover::DiscoverView,
+    Back, Navigate, ReadChapter,
+    activity::{ActivityEvent, ActivityIndicator},
+    button,
+    conflicts::{ConflictDialog, ConflictEvent},
+    discover::{DiscoverView, OpenDiscover},
+    entry::{
+        dialog::{EditRequest, EntryDialog, EntryDialogEvent},
+        header as entry_header,
+        host::{self as entry_host, OpenEntryDialog, deleted_text},
+        model as entry_model,
+        undo::{UndoBar, UndoEvent},
+    },
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
-    home::HomeView,
+    home::{HomeView, OpenTrending},
     library::LibraryView,
     lists::{DialogEvent, ListDialog, OpenListDialog},
     login::LoginView,
@@ -26,6 +35,7 @@ use super::{
     remote_work::RemoteWorkView,
     schedule::ScheduleView,
     settings::SettingsView,
+    sidebar::{OpenPalette, Sidebar, ToggleSidebar},
     work::WorkView,
 };
 use crate::{
@@ -43,7 +53,7 @@ use crate::{
     services::{
         Services, convert,
         library::{self as lib, ListSel},
-        sync::Notice,
+        trending::Trending,
     },
     shell::{GoBack, GoForward, ShowAccount, ShowLibrary, ShowSettings},
     theme::Theme,
@@ -55,6 +65,8 @@ pub struct AppRoot {
     focus: FocusHandle,
     services: Entity<Services>,
     home: Entity<HomeView>,
+    /// The shared trending list, for every screen that shows it.
+    trending: Entity<Trending>,
     schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
     discover: Entity<DiscoverView>,
@@ -68,7 +80,15 @@ pub struct AppRoot {
     first_run: Entity<FirstRunView>,
     inbox: Entity<LinkInbox>,
     dialog: Option<Entity<ListDialog>>,
+    /// The dialog of changes made on both sides, when open.
+    conflicts: Option<Entity<ConflictDialog>>,
+    /// The "Edit entry" dialog, when open, and the work it edits.
+    entry_dialog: Option<(Entity<EntryDialog>, tracker::sync::WorkKey)>,
+    /// The way back from the last removal, while it can be taken back.
+    undo: Option<Entity<UndoBar>>,
     palette: Option<Entity<Palette>>,
+    /// The covers, for the palette's results.
+    images: Entity<ImageCache>,
     /// Where focus goes back to when the palette closes.
     palette_return: Option<FocusHandle>,
     /// Focus the root at the next frame.
@@ -76,6 +96,9 @@ pub struct AppRoot {
     /// Focus the reader at the next frame, after `focus_root`.
     focus_reader: bool,
     notice: Option<UriError>,
+    /// The sync, connection and download indicator, in the sidebar.
+    activity: Entity<ActivityIndicator>,
+    sidebar: Entity<Sidebar>,
 }
 
 impl AppRoot {
@@ -90,6 +113,20 @@ impl AppRoot {
         .detach();
     }
 
+    /// Shows Discover narrowed as a work page's season, genre or tag asks;
+    /// back returns to the page.
+    fn follow_discover_links<V: gpui::EventEmitter<OpenDiscover>>(
+        screen: &Entity<V>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(screen, |this, _, open: &OpenDiscover, cx| {
+            this.discover
+                .update(cx, |d, cx| d.show_filtered(open.tab, &open.link, cx));
+            this.navigate(Route::Discover, cx);
+        })
+        .detach();
+    }
+
     /// Builds the screens and focuses the root, so shortcuts work at once.
     #[allow(clippy::too_many_lines)] // One screen after another, then the wiring.
     pub fn new(
@@ -99,17 +136,75 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> Self {
         let inbox = cx.new(|_| LinkInbox::default());
-        let home = cx.new(|cx| HomeView::new(services.clone(), images.clone(), window, cx));
+        // What is trending, read once and shared by the screens showing it.
+        let trending = cx.new(|cx| Trending::new(services.clone(), cx));
+        let home = cx.new(|cx| {
+            HomeView::with_trending(
+                services.clone(),
+                images.clone(),
+                trending.clone(),
+                window,
+                cx,
+            )
+        });
         let library = cx.new(|cx| LibraryView::new(services.clone(), images.clone(), cx));
         let schedule = cx.new(|cx| ScheduleView::new(services.clone(), images.clone(), cx));
-        let discover = cx.new(|cx| DiscoverView::new(services.clone(), images.clone(), cx));
+        let discover = cx.new(|cx| {
+            let mut d = DiscoverView::new(services.clone(), images.clone(), cx);
+            d.share_trending(trending.clone(), cx);
+            d
+        });
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
+        cx.subscribe_in(
+            &remote_work,
+            window,
+            |this, _, open: &OpenEntryDialog, window, cx| {
+                this.open_entry_dialog(open.clone(), window, cx);
+            },
+        )
+        .detach();
+        Self::follow_navigation(&remote_work, cx);
+        Self::follow_discover_links(&remote_work, cx);
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
-        let reading = cx.new(|cx| Reading::new(services.clone(), images, cx));
+        let activity = cx.new(|cx| ActivityIndicator::new(services.clone(), images.clone(), cx));
+        Self::follow_navigation(&activity, cx);
+        cx.subscribe_in(
+            &activity,
+            window,
+            |this, _, event: &ActivityEvent, window, cx| {
+                if *event == ActivityEvent::ReviewConflicts {
+                    this.open_conflicts(window, cx);
+                }
+                if *event == ActivityEvent::SeeChanges {
+                    // Waiting and refused changes are listed with the sync.
+                    this.settings
+                        .update(cx, |s, cx| s.show(super::settings::Section::Tracker, cx));
+                    this.navigate(Route::Settings, cx);
+                }
+            },
+        )
+        .detach();
+        let sidebar = cx.new(|cx| Sidebar::new(activity.clone(), cx));
+        Self::follow_navigation(&sidebar, cx);
+        // The mini reader sits beside the sidebar's edge, which moves
+        // while the sidebar folds or opens.
+        cx.observe(&sidebar, |this, _, cx| {
+            if this.reading.read(cx).presentation(cx) == Some(Presentation::Mini) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe_in(&sidebar, window, |this, _, _: &OpenPalette, window, cx| {
+            this.toggle_palette(window, cx);
+        })
+        .detach();
+        let reading = cx.new(|cx| Reading::new(services.clone(), images.clone(), cx));
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
-        let login = cx.new(|cx| LoginView::new(account.clone(), services.clone(), cx));
+        let login = cx.new(|cx| {
+            LoginView::new(account.clone(), services.clone(), cx).with_images(images.clone(), cx)
+        });
         let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
         let settings =
             cx.new(|cx| SettingsView::new(services.clone(), login.clone(), folders.clone(), cx));
@@ -131,6 +226,13 @@ impl AppRoot {
         .detach();
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
         Self::follow_navigation(&home, cx);
+        // "View all" of Home's "Trending now": Discover's trending list,
+        // nothing narrowing it, on the tab it shows. The Navigate the
+        // screen sends next shows it.
+        cx.subscribe(&home, |this, _, _: &OpenTrending, cx| {
+            this.discover.update(cx, DiscoverView::show_trending);
+        })
+        .detach();
         Self::follow_navigation(&library, cx);
         Self::follow_navigation(&schedule, cx);
         Self::follow_navigation(&discover, cx);
@@ -143,17 +245,18 @@ impl AppRoot {
         )
         .detach();
         Self::follow_navigation(&work, cx);
+        Self::follow_discover_links(&work, cx);
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
-        Self::wire_reading(&reading, &work, cx);
         cx.subscribe_in(
             &work,
             window,
-            |this, _, request: &OpenListDialog, window, cx| {
-                this.open_dialog(request.clone(), window, cx);
+            |this, _, open: &OpenEntryDialog, window, cx| {
+                this.open_entry_dialog(open.clone(), window, cx);
             },
         )
         .detach();
+        Self::wire_reading(&reading, &work, cx);
         cx.subscribe(&inbox, |this, _, event: &LinkEvent, cx| match *event {
             // The first run shows the account panel itself.
             LinkEvent::Arrived(UriTarget::Auth) if Prefs::settings(cx).first_run.is_none() => {
@@ -168,6 +271,17 @@ impl AppRoot {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // A control that had focus can leave the screen (a cover card that
+        // opened its work); the root takes focus back, so the window's keys
+        // keep working.
+        // Inside a modal, its own box takes it.
+        cx.on_focus_lost(window, |this, window, cx| {
+            let target = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.focus.clone());
+            window.focus(&target, cx);
+        })
+        .detach();
         let mut this = Self {
             history: History::default(),
             focus,
@@ -183,13 +297,20 @@ impl AppRoot {
             account,
             settings,
             first_run,
+            trending,
             inbox,
             dialog: None,
+            conflicts: None,
+            entry_dialog: None,
+            undo: None,
             palette: None,
+            images,
             palette_return: None,
             focus_root: false,
             focus_reader: false,
             notice: None,
+            activity,
+            sidebar,
         };
         // Home starts hidden behind the first run.
         this.sync_screen(cx);
@@ -242,10 +363,39 @@ impl AppRoot {
         self.palette.as_ref()
     }
 
+    /// The activity indicator.
+    #[must_use]
+    pub fn activity(&self) -> &Entity<ActivityIndicator> {
+        &self.activity
+    }
+
     /// The reading session, for tests.
     #[must_use]
     pub fn reading(&self) -> &Entity<Reading> {
         &self.reading
+    }
+
+    /// The sidebar, for tests.
+    #[cfg(test)]
+    pub(crate) fn sidebar(&self) -> &Entity<Sidebar> {
+        &self.sidebar
+    }
+
+    /// Opens a list dialog as a screen would ask, for tests.
+    #[cfg(test)]
+    pub(crate) fn open_list_dialog(
+        &mut self,
+        request: OpenListDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dialog(request, window, cx);
+    }
+
+    /// The library screen, for tests.
+    #[cfg(test)]
+    pub(crate) fn library_view(&self) -> &Entity<LibraryView> {
+        &self.library
     }
 
     /// Home, for tests.
@@ -264,6 +414,19 @@ impl AppRoot {
     #[must_use]
     pub fn schedule_view(&self) -> &Entity<ScheduleView> {
         &self.schedule
+    }
+
+    /// The settings screen, for tests.
+    #[must_use]
+    pub fn settings_view(&self) -> &Entity<SettingsView> {
+        &self.settings
+    }
+
+    /// The shared trending list, for the screens that show it: Home's
+    /// row, and Discover's trending views start from it.
+    #[must_use]
+    pub fn trending(&self) -> &Entity<Trending> {
+        &self.trending
     }
 
     /// The Discover screen, for tests.
@@ -300,6 +463,193 @@ impl AppRoot {
         cx.notify();
     }
 
+    /// Opens the dialog of changes made on both sides.
+    pub fn open_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.conflicts.is_some() {
+            return;
+        }
+        let services = self.services.clone();
+        let dialog = cx.new(|cx| ConflictDialog::new(services, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, ConflictEvent::Close, window, cx| {
+                this.conflicts = None;
+                // Back where the dialog was opened from.
+                let chip = this.activity.read(cx).focus_handle().clone();
+                window.focus(&chip, cx);
+                cx.notify();
+            },
+        )
+        .detach();
+        self.conflicts = Some(dialog);
+        cx.notify();
+    }
+
+    /// Opens the "Edit entry" dialog of the work `open` names, when its
+    /// entry can be edited now.
+    pub fn open_entry_dialog(
+        &mut self,
+        open: OpenEntryDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = open.key;
+        let s = self.services.read(cx);
+        if self.entry_dialog.is_some() || s.can_edit(key).is_err() {
+            return;
+        }
+        let Some(view) = s.entry_view(key).filter(|v| v.listed) else {
+            return;
+        };
+        let request = EditRequest {
+            title: open.title.clone(),
+            tab: convert::remote_tab(key.kind),
+            cover: open.cover,
+            values: view.values,
+            facts: view.facts,
+            format: view.format,
+            available: view.lists,
+        };
+        let images = self.images.clone();
+        let dialog = cx.new(|cx| EntryDialog::new(request, images, window, cx));
+        let title = open.title;
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, dialog, event: &EntryDialogEvent, window, cx| {
+                match event {
+                    EntryDialogEvent::Close => {}
+                    EntryDialogEvent::Save(draft) => {
+                        if let Err(why) = this.save_entry(key, dialog, draft, cx) {
+                            if let Some(why) = why {
+                                dialog.update(cx, |d, cx| d.refuse(why, cx));
+                            }
+                            return;
+                        }
+                    }
+                    EntryDialogEvent::Delete => {
+                        let deleted = this.services.update(cx, |s, cx| s.delete_entry(key, cx));
+                        if let Ok(until) = deleted {
+                            let left = until
+                                .duration_since(std::time::SystemTime::now())
+                                .unwrap_or_default();
+                            this.show_undo(key, deleted_text(&title, cx), left, window, cx);
+                        }
+                    }
+                }
+                this.entry_dialog = None;
+                if this.undo.is_none() {
+                    window.focus(&this.focus, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        self.entry_dialog = Some((dialog, key));
+        cx.notify();
+    }
+
+    /// Sends what it takes to leave `key` as `draft`, the dialog's final
+    /// state. `Err` keeps the dialog open: with the reason to show, or
+    /// `None` when the dialog now asks which progress to keep.
+    fn save_entry(
+        &mut self,
+        key: tracker::sync::WorkKey,
+        dialog: &Entity<EntryDialog>,
+        draft: &domain::entry::EntryValues,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Option<&'static str>> {
+        let s = self.services.read(cx);
+        if let Err(blocked) = s.can_edit(key) {
+            return Err(Some(
+                entry_header::Blocked::of(blocked)
+                    .map_or("entry-blocked-not-listed", entry_header::Blocked::reason),
+            ));
+        }
+        let Some(view) = s
+            .entry_view(key)
+            .filter(|v| v.listed && v.deleting.is_none())
+        else {
+            return Err(Some("entry-blocked-not-listed"));
+        };
+        let base = dialog.read(cx).base().clone();
+        let fresh = view.values;
+        // Both moved the progress, to different counts: the user picks.
+        if draft.progress != base.progress
+            && fresh.progress != base.progress
+            && fresh.progress != draft.progress
+        {
+            dialog.update(cx, |d, cx| d.ask_progress(fresh.progress, cx));
+            return Err(None);
+        }
+        let goal = entry_model::target(&fresh, &base, draft);
+        let plan = match entry_model::today() {
+            Some(today) => entry_model::plan(&fresh, &goal, view.facts, today),
+            None => entry_model::changes(&fresh, &goal),
+        };
+        self.services.update(cx, |s, cx| {
+            for change in &plan {
+                s.edit_entry(key, change, cx)
+                    .map_err(|why| Some(entry_host::refusal_message(&why)))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Offers to take back the removal of `key` for `left`.
+    fn show_undo(
+        &mut self,
+        key: tracker::sync::WorkKey,
+        text: SharedString,
+        left: std::time::Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bar = cx.new(|cx| UndoBar::new(key, text, left, cx));
+        cx.subscribe_in(
+            &bar,
+            window,
+            |this, bar, event: &UndoEvent, window, cx| match *event {
+                UndoEvent::Undo(key) => {
+                    this.services.update(cx, |s, cx| s.undo_delete(key, cx));
+                }
+                UndoEvent::Gone => {
+                    if this.undo.as_ref() == Some(bar) {
+                        // Focus on Undo goes back to the screen with it.
+                        if bar.read(cx).focused(window) {
+                            window.focus(&this.focus, cx);
+                        }
+                        this.undo = None;
+                        cx.notify();
+                    }
+                }
+            },
+        )
+        .detach();
+        bar.update(cx, |b, cx| b.focus(window, cx));
+        self.undo = Some(bar);
+        cx.notify();
+    }
+
+    /// The open "Edit entry" dialog, for tests.
+    #[must_use]
+    pub fn entry_dialog(&self) -> Option<&Entity<EntryDialog>> {
+        self.entry_dialog.as_ref().map(|(d, _)| d)
+    }
+
+    /// The undo line of the last removal, for tests.
+    #[must_use]
+    pub fn undo_bar(&self) -> Option<&Entity<UndoBar>> {
+        self.undo.as_ref()
+    }
+
+    /// The open conflicts dialog, for tests.
+    #[must_use]
+    pub fn conflict_dialog(&self) -> Option<&Entity<ConflictDialog>> {
+        self.conflicts.as_ref()
+    }
+
     /// Opens the command palette over whatever is on screen, or closes it.
     pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.is_some() {
@@ -308,7 +658,8 @@ impl AppRoot {
         }
         self.palette_return = window.focused(cx);
         let services = self.services.clone();
-        let palette = cx.new(|cx| Palette::new(&services, window, cx));
+        let images = self.images.clone();
+        let palette = cx.new(|cx| Palette::new(&services, images, window, cx));
         cx.subscribe_in(
             &palette,
             window,
@@ -365,8 +716,9 @@ impl AppRoot {
         }
     }
 
-    /// Tells Home, the Schedule and Discover whether they are seen: on
-    /// top, with neither the first run nor the full reader over them.
+    /// Tells Home, the Schedule, Discover and the tracker's work page
+    /// whether they are seen: on top, with neither the first run nor the
+    /// full reader over them.
     fn sync_seen(&mut self, cx: &mut Context<Self>) {
         let uncovered = Prefs::settings(cx).first_run.is_none() && !self.reader_full(cx);
         let home = self.history.current() == Route::Home && uncovered;
@@ -377,11 +729,26 @@ impl AppRoot {
         let discover = self.history.current() == Route::Discover && uncovered;
         self.discover
             .update(cx, |d, cx| d.set_visible(discover, cx));
+        let (remote, work) = match self.history.current() {
+            Route::Work(key) => {
+                let remote = self.remote_only(key, cx).is_some();
+                (remote && uncovered, !remote && uncovered)
+            }
+            _ => (false, false),
+        };
+        self.remote_work
+            .update(cx, |w, cx| w.set_visible(remote, cx));
+        self.work.update(cx, |w, cx| w.set_visible(work, cx));
     }
 
     /// Tells the screen now on top what it shows.
     fn sync_screen(&mut self, cx: &mut Context<Self>) {
-        self.sync_seen(cx);
+        // The library's covers are loaded ahead only while it is shown.
+        if self.history.current() != Route::Library {
+            self.images.update(cx, |images, _| images.cancel_prefetch());
+        }
+        // Opened first, then told it is shown: shown first, a page would
+        // start again the reads of the work it had open before.
         if let Route::Work(work) = self.history.current() {
             let label = self.back_label(cx);
             if let Some(remote) = self.remote_only(work, cx) {
@@ -391,6 +758,7 @@ impl AppRoot {
             }
             self.work.update(cx, |w, cx| w.open(work, label, cx));
         }
+        self.sync_seen(cx);
     }
 
     /// The tracker work behind `key` when it is not in the library or the
@@ -449,6 +817,16 @@ impl AppRoot {
         }
     }
 
+    /// Ctrl B: folds or opens the sidebar, unless the palette, a dialog
+    /// or the full reader covers it; then the key goes on.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() && self.dialog.is_none() && !self.reader_full(cx) {
+            self.sidebar.update(cx, |s, cx| s.toggle(window, cx));
+        } else {
+            cx.propagate();
+        }
+    }
+
     fn back(&mut self, cx: &mut Context<Self>) {
         self.dismiss_palette(cx);
         if self.reader_full(cx) {
@@ -500,170 +878,6 @@ impl AppRoot {
         }
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
-        let notice = self.services.read(cx).status().notice();
-        div()
-            .w(theme.layout.sidebar)
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .px(px(14.0))
-            .py(px(22.0))
-            .border_r_1()
-            .border_color(c.border)
-            .bg(c.sidebar)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(theme.spacing.md)
-                    .pt(theme.spacing.xs)
-                    .pb(px(22.0))
-                    .text_size(px(20.0))
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .child(div().size(px(26.0)).rounded(px(8.0)).bg(linear_gradient(
-                        135.0,
-                        linear_color_stop(c.accent_hover, 0.0),
-                        linear_color_stop(gpui::rgb(0x00e0_862b), 1.0),
-                    )))
-                    .child(domain::product::NAME),
-            )
-            .child(Self::search_button(cx))
-            .child(self.nav_entry("nav-home", cx.t("nav-home"), Route::Home, cx))
-            .child(self.nav_entry("nav-library", cx.t("nav-library"), Route::Library, cx))
-            .child(self.nav_entry("nav-discover", cx.t("nav-discover"), Route::Discover, cx))
-            .child(self.nav_entry("nav-schedule", cx.t("nav-schedule"), Route::Schedule, cx))
-            .child(self.nav_entry("nav-settings", cx.t("nav-settings"), Route::Settings, cx))
-            .child(self.nav_entry("nav-account", cx.t("nav-account"), Route::Login, cx))
-            .child(div().flex_1())
-            .when_some(notice, |d, notice| d.child(Self::sync_line(notice, cx)))
-    }
-
-    /// "Search", with its shortcut: opens the palette.
-    fn search_button(cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
-        div()
-            .id("nav-search")
-            .debug_selector(|| "nav-search".into())
-            .h(theme.layout.control)
-            .mb(theme.spacing.md)
-            .px(theme.spacing.md)
-            .flex()
-            .items_center()
-            .gap(theme.spacing.sm)
-            .rounded(px(9.0))
-            .border_1()
-            .border_color(c.border_strong)
-            .bg(c.surface)
-            .text_size(theme.text.body)
-            .text_color(c.text_muted)
-            .hover(move |s| s.bg(c.surface_raised).text_color(c.text))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)))
-            .child(div().flex_1().child(cx.t("nav-search")))
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(theme.radii.sm)
-                    .border_1()
-                    .border_color(c.border_strong)
-                    .text_size(px(11.0))
-                    .child(cx.t("nav-search-keys")),
-            )
-    }
-
-    /// The one quiet line the sidebar shows when sync needs attention.
-    fn sync_line(notice: Notice, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::get(cx).clone();
-        let c = theme.colors;
-        let (text, route) = match notice {
-            Notice::Waiting(n) => {
-                let mut args = FluentArgs::new();
-                args.set("count", n);
-                (cx.t_args("sync-waiting", &args), Route::Settings)
-            }
-            Notice::Refused(n) => {
-                let mut args = FluentArgs::new();
-                args.set("count", n);
-                (cx.t_args("sync-refused", &args), Route::Settings)
-            }
-            Notice::SignInExpired => (cx.t("sync-expired"), Route::Login),
-        };
-        div()
-            .id("sync-notice")
-            .debug_selector(|| "sync-notice".into())
-            .min_h(px(40.0))
-            .px(theme.spacing.md)
-            .flex()
-            .items_center()
-            .gap(theme.spacing.sm)
-            .rounded(px(8.0))
-            .text_size(theme.text.small)
-            .text_color(c.text_muted)
-            .cursor_pointer()
-            .hover(move |s| s.bg(c.surface))
-            .on_click(cx.listener(move |this, _, _, cx| this.navigate(route, cx)))
-            .child(
-                div()
-                    .size(px(6.0))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(c.text_muted),
-            )
-            .child(text)
-    }
-
-    fn nav_entry(
-        &self,
-        id: &'static str,
-        label: SharedString,
-        route: Route,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = Theme::get(cx);
-        let c = theme.colors;
-        let current = match self.history.current() {
-            Route::Work(_) | Route::Reader(_) => Route::Library,
-            r => r,
-        };
-        let on = current == route;
-        div()
-            .id(id)
-            .debug_selector(|| id.to_owned())
-            .h(theme.layout.control)
-            .px(theme.spacing.md)
-            .flex()
-            .items_center()
-            .gap(theme.spacing.md)
-            .rounded(px(9.0))
-            .text_size(theme.text.body)
-            .when(on, |d| {
-                d.bg(c.surface_raised)
-                    .text_color(c.text)
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(!on, move |d| {
-                d.text_color(c.text_muted)
-                    .hover(move |s| s.text_color(c.text))
-            })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.navigate(route, cx)))
-            .child(
-                div()
-                    .size(px(8.0))
-                    .rounded_full()
-                    .when(on, |d| d.bg(c.accent)),
-            )
-            .child(label)
-    }
-
     fn notice_bar(err: UriError, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let reason = cx.t(match err {
@@ -681,7 +895,7 @@ impl AppRoot {
             .justify_between()
             .px(theme.spacing.lg)
             .py(theme.spacing.sm)
-            .bg(theme.colors.surface_hover)
+            .bg(theme.colors.surface_raised)
             .text_color(theme.colors.text)
             .child(cx.t_args("notice-link-rejected", &args))
             .child(button(
@@ -696,10 +910,83 @@ impl AppRoot {
             ))
     }
 
+    /// The undo line, the "Edit entry" dialog and the conflicts dialog,
+    /// over the screen.
+    fn dialog_layers(
+        &self,
+        d: gpui::Stateful<gpui::Div>,
+        theme: &Theme,
+    ) -> gpui::Stateful<gpui::Div> {
+        d.when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
+            d.child(
+                div()
+                    .id("entry-dialog-backdrop")
+                    .debug_selector(|| "entry-dialog-backdrop".into())
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(theme.layout.page_pad.0)
+                    .bg(theme.colors.backdrop)
+                    .occlude()
+                    .child(dialog),
+            )
+        })
+        .when_some(self.conflicts.clone(), |d, dialog| {
+            d.child(
+                div()
+                    .id("conflict-backdrop")
+                    .debug_selector(|| "conflict-backdrop".into())
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(theme.layout.page_pad.0)
+                    .bg(theme.colors.backdrop)
+                    .occlude()
+                    .child(dialog),
+            )
+        })
+    }
+
+    /// The undo line, over the screen it belongs to: centred at its foot,
+    /// or at its top while the mini reader rests in a bottom corner, so
+    /// it never covers the card, the sidebar or its activity. Dialogs and
+    /// the reader draw over it.
+    fn undo_layer(&self, theme: &Theme, cx: &gpui::App) -> Option<gpui::Div> {
+        let bar = self.undo.clone()?;
+        let mini_low = self.reading.read(cx).view().is_some_and(|v| {
+            let v = v.read(cx);
+            v.presentation() == crate::reader_view::Presentation::Mini
+                && matches!(
+                    v.corner(),
+                    crate::reader_view::Corner::BottomLeft
+                        | crate::reader_view::Corner::BottomRight
+                )
+        });
+        let layer = div()
+            .debug_selector(|| "entry-undo-layer".into())
+            .absolute()
+            .left_0()
+            .right_0()
+            .px(theme.layout.page_pad.0)
+            .flex()
+            .justify_center()
+            .child(bar);
+        Some(if mini_low {
+            layer.top(theme.spacing.xl)
+        } else {
+            layer.bottom(theme.spacing.xl)
+        })
+    }
+
     /// The command palette over its backdrop.
     fn palette_overlay(
         palette: Entity<Palette>,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
@@ -709,7 +996,9 @@ impl AppRoot {
             .inset_0()
             .flex()
             .justify_center()
-            .pt(px(110.0))
+            .items_start()
+            .pt(super::palette::palette_top(window))
+            .px(theme.layout.page_pad.0)
             .bg(theme.colors.backdrop)
             .occlude()
             .on_mouse_down(
@@ -730,6 +1019,23 @@ impl AppRoot {
 }
 
 impl AppRoot {
+    /// The screen on top, cached so that the sidebar's hover does not
+    /// draw it again.
+    fn screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.history.current() {
+            Route::Home => cached(&self.home),
+            Route::Schedule => cached(&self.schedule),
+            Route::Library => cached(&self.library),
+            Route::Discover => cached(&self.discover),
+            Route::Work(key) if self.remote_only(key, cx).is_some() => cached(&self.remote_work),
+            Route::Work(_) => cached(&self.work),
+            // Never in the history: the reader opens over the screen.
+            Route::Reader(_) => gpui::Empty.into_any_element(),
+            Route::Settings => cached(&self.settings),
+            Route::Login => super::login::screen(&self.login, cx),
+        }
+    }
+
     /// Moves focus as the last updates asked: to the root, then to the
     /// reader.
     fn move_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -757,32 +1063,15 @@ impl Render for AppRoot {
                 .child(self.first_run.clone())
                 .into_any_element();
         }
+        let route = self.history.current();
+        self.sidebar.update(cx, |s, _| s.set_route(route));
         let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
         // Docked, a column after the screen; full or mini, over everything
         // but dialogs and the palette.
-        let reader = self.reading.update(cx, Reading::layer);
-        let screen = match self.history.current() {
-            Route::Home => self.home.clone().into_any_element(),
-            Route::Schedule => self.schedule.clone().into_any_element(),
-            Route::Library => self.library.clone().into_any_element(),
-            Route::Discover => self.discover.clone().into_any_element(),
-            Route::Work(key) if self.remote_only(key, cx).is_some() => {
-                self.remote_work.clone().into_any_element()
-            }
-            Route::Work(_) => self.work.clone().into_any_element(),
-            // Never in the history: the reader opens over the screen.
-            Route::Reader(_) => gpui::Empty.into_any_element(),
-            Route::Settings => self.settings.clone().into_any_element(),
-            Route::Login => div()
-                .p(theme.spacing.xl)
-                .flex()
-                .flex_col()
-                .gap(theme.spacing.lg)
-                .max_w(px(760.0))
-                .child(super::headline(cx.t("login-title"), cx))
-                .child(self.login.clone())
-                .into_any_element(),
-        };
+        let sidebar = self.sidebar.read(cx).shown_width(window, cx);
+        let reader = self.reading.update(cx, |r, cx| r.layer(sidebar, cx));
+        let screen = self.screen(cx);
+        let undo = self.undo_layer(&theme, cx);
         div()
             .id("root")
             .track_focus(&self.focus)
@@ -802,6 +1091,9 @@ impl Render for AppRoot {
             .on_action(cx.listener(|this, _: &CloseReading, window, cx| {
                 this.close_reading(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.toggle_sidebar(window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, _, cx| this.back(cx)),
@@ -810,16 +1102,15 @@ impl Render for AppRoot {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, _, cx| this.forward(cx)),
             )
+            .map(|d| crate::ui::window_root(d, &theme))
             .relative()
             .size_full()
             .flex()
-            .bg(theme.colors.background)
-            .text_color(theme.colors.text)
-            .font_family(theme.font_family.clone())
-            .text_size(theme.text.body)
-            .child(self.sidebar(cx))
+            .child(self.sidebar.clone())
             .child(
                 div()
+                    .debug_selector(|| "screen".into())
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -828,7 +1119,8 @@ impl Render for AppRoot {
                         this.child(Self::notice_bar(err, cx))
                     })
                     .children(reading_notice)
-                    .child(div().flex_1().min_h_0().child(screen)),
+                    .child(div().flex_1().min_h_0().child(screen))
+                    .children(undo),
             )
             .when_some(reader, |d, (_, reader)| d.child(reader))
             .when_some(self.dialog.clone(), |d, dialog| {
@@ -840,16 +1132,27 @@ impl Render for AppRoot {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .p(theme.layout.page_pad.0)
                         .bg(theme.colors.backdrop)
                         .occlude()
                         .child(dialog),
                 )
             })
+            .map(|d| self.dialog_layers(d, &theme))
             .when_some(self.palette.clone(), |d, palette| {
-                d.child(Self::palette_overlay(palette, &theme, cx))
+                d.child(Self::palette_overlay(palette, &theme, window, cx))
             })
             .into_any_element()
     }
+}
+
+/// A screen as a cached view: it draws again only when it, or something
+/// it read, changes, so a hover in the sidebar does not redraw a grid of
+/// covers.
+fn cached<V: Render>(screen: &Entity<V>) -> AnyElement {
+    let mut style = StyleRefinement::default();
+    style = style.size_full();
+    screen.clone().cached(style).into_any_element()
 }
 
 /// Brings the window forward for another launch.
@@ -893,6 +1196,7 @@ mod tests {
         settings::SettingsStore,
         theme::Theme,
     };
+    use gpui::px;
 
     fn services(cx: &mut gpui::App) -> Entity<Services> {
         cx.new(|_| Services::detached())
@@ -943,6 +1247,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_library_prefetches_its_covers_only_while_it_is_shown(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) = cx.add_window_view({
+            let images = images.clone();
+            |window, cx| AppRoot::new(images, services(cx), window, cx)
+        });
+        cx.run_until_parked();
+        let epoch =
+            |cx: &mut gpui::VisualTestContext| images.read_with(cx, |i, _| i.prefetch_epoch());
+        let start = epoch(cx);
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        cx.run_until_parked();
+        let shown = epoch(cx);
+        assert_ne!(shown, start, "the library asked for its covers");
+        cx.run_until_parked();
+        assert_eq!(epoch(cx), shown, "once");
+
+        // Left, the prefetch is cancelled; back, it is asked for again.
+        root.update(cx, |r, cx| r.navigate(Route::Settings, cx));
+        cx.run_until_parked();
+        let left = epoch(cx);
+        assert_ne!(left, shown);
+        images.read_with(cx, |i, _| assert_eq!(i.prefetch_waiting(), 0));
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        cx.run_until_parked();
+        assert_ne!(epoch(cx), left);
+    }
+
+    #[gpui::test]
     fn keyboard_shortcuts_navigate(cx: &mut TestAppContext) {
         init(cx);
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
@@ -971,66 +1305,15 @@ mod tests {
             last_error: None,
             sign_out_pending: false,
             held: 0,
+            conflicts: Vec::new(),
         })
     }
 
     fn signed_in() -> SessionState {
         SessionState::SignedIn {
             name: "example-reader".into(),
+            avatar: None,
         }
-    }
-
-    #[gpui::test]
-    fn the_sync_line_is_silent_while_healthy(cx: &mut TestAppContext) {
-        init(cx);
-        let images = cx.new(|_| ImageCache::new(1024 * 1024));
-        let services = cx.new(|_| Services::detached());
-        let (root, cx) =
-            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
-        services.update(cx, |s, cx| s.apply(status(signed_in(), 0), cx));
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("sync-notice").is_none());
-
-        services.update(cx, |s, cx| s.apply(status(signed_in(), 3), cx));
-        cx.run_until_parked();
-        let line = cx
-            .debug_bounds("sync-notice")
-            .expect("waiting changes show");
-        cx.simulate_click(line.center(), gpui::Modifiers::none());
-        root.read_with(cx, |root, _| {
-            assert_eq!(root.history().current(), Route::Settings);
-        });
-
-        services.update(cx, |s, cx| {
-            let refused = SyncStatus {
-                session: signed_in(),
-                pending: 0,
-                refused: 2,
-                last_error: None,
-                sign_out_pending: false,
-                held: 0,
-            };
-            s.apply(Event::Status(refused), cx);
-        });
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("sync-notice").is_some(),
-            "refused changes show"
-        );
-
-        services.update(cx, |s, cx| s.apply(status(SessionState::Expired, 3), cx));
-        cx.run_until_parked();
-        let line = cx
-            .debug_bounds("sync-notice")
-            .expect("an expired sign-in shows");
-        cx.simulate_click(line.center(), gpui::Modifiers::none());
-        root.read_with(cx, |root, _| {
-            assert_eq!(root.history().current(), Route::Login);
-        });
-        assert!(
-            cx.debug_bounds("login-connect").is_some(),
-            "\"Sign in again\" lands on the connect button"
-        );
     }
 
     #[gpui::test]
@@ -1087,7 +1370,105 @@ mod tests {
             )],
             custom_lists: std::collections::BTreeMap::default(),
             owner: None,
+            title_language: None,
         }
+    }
+
+    #[gpui::test]
+    fn opening_another_work_reads_only_that_work(cx: &mut TestAppContext) {
+        use crate::{
+            services::{
+                catalog::{Catalog, tests::session},
+                session::SharedSession,
+            },
+            ui::work_details::tests as fixtures,
+        };
+        init(cx);
+        let fake = fixtures::fake();
+        let (jobs, runner) = fixtures::held();
+        let shared = SharedSession::default();
+        shared.set(Some(session(None)));
+        let catalog = Arc::new(Catalog::new(fake.clone(), shared, runner, Arc::new(|| {})));
+        let services = cx.new(|_| Services::detached());
+        let lists = RemoteSnapshot {
+            entries: vec![
+                fake::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 7),
+                fake::entry(RKind::Manga, 2, "Ember Library", ListStatus::Current, 10),
+            ],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| {
+            s.set_catalog(catalog);
+            s.apply(Event::Remote(Arc::new(lists)), cx);
+        });
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        let work = |kind, id| {
+            Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+                kind,
+                id: tracker::RemoteId(id),
+            }))
+        };
+        let take = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            std::mem::take(&mut *jobs.lock().unwrap())
+        };
+        drop(take(cx));
+        root.update(cx, |r, cx| r.navigate(work(RKind::Anime, 1), cx));
+        // The first work's page arrives; its sections are asked for, and
+        // left unread when the page is hidden.
+        for job in take(cx) {
+            job();
+        }
+        assert_eq!(take(cx).len(), 3);
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        drop(take(cx));
+        root.update(cx, |r, cx| r.navigate(work(RKind::Manga, 2), cx));
+        assert_eq!(
+            take(cx).len(),
+            1,
+            "the second work's page, nothing of the first"
+        );
+    }
+
+    #[gpui::test]
+    fn the_work_page_reads_the_trackers_sections_only_while_shown(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |root, cx| root.work_view().read(cx).tracked_visible())
+        };
+        cx.simulate_keystrokes("ctrl-1");
+        let card = cx.debug_bounds("card-0").expect("the card is drawn");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        assert!(shown(cx));
+        cx.simulate_keystrokes("ctrl-1");
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.history().current(), Route::Library);
+        });
+        assert!(!shown(cx), "hidden behind another screen");
+        // A work not in the lists: the tracker's page covers this one.
+        cx.simulate_keystrokes("ctrl-1");
+        let card = cx.debug_bounds("card-0").expect("the card is drawn");
+        cx.simulate_click(card.center(), gpui::Modifiers::none());
+        assert!(shown(cx));
+        root.update(cx, |r, cx| {
+            r.navigate(
+                Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+                    kind: RKind::Anime,
+                    id: tracker::RemoteId(99),
+                })),
+                cx,
+            );
+        });
+        assert!(!shown(cx), "under the tracker's page");
     }
 
     #[gpui::test]
@@ -1244,9 +1625,16 @@ mod tests {
         cx.simulate_keystrokes("ctrl-1");
         let new = cx.debug_bounds("list-new").unwrap();
         cx.simulate_click(new.center(), gpui::Modifiers::none());
+        assert_eq!(cx.update(|_, cx| crate::ui::open_modals(cx)), 1);
         cx.simulate_input("Rainy days");
         cx.simulate_keystrokes("escape");
         assert!(root.read_with(cx, |root, _| root.dialog().is_none()));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::ui::open_modals(cx)),
+            0,
+            "the closed dialog no longer holds Tab"
+        );
         assert_eq!(worker.pump(), 0, "nothing was asked of the tracker");
         cx.run_until_parked();
         assert_eq!(fake.writes(), Vec::<FakeWrite>::new());
@@ -1518,11 +1906,20 @@ mod tests {
         let opened = root.read_with(cx, |r, cx| r.work_view().read(cx).back_label().to_string());
         assert_eq!(opened, "Home", "and the second row opened, from Home");
 
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| crate::ui::open_modals(cx)), 0);
         cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(cx.update(|_, cx| crate::ui::open_modals(cx)), 1);
         cx.simulate_keystrokes("escape");
         assert!(
             root.read_with(cx, |r, _| r.palette().is_none()),
             "Esc closes it"
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| crate::ui::open_modals(cx)),
+            0,
+            "the closed palette no longer holds Tab"
         );
 
         cx.simulate_keystrokes("ctrl-k");
@@ -1555,6 +1952,80 @@ mod tests {
         root.read_with(cx, |r, _| {
             assert_eq!(r.history().current(), Route::Settings);
         });
+    }
+
+    #[gpui::test]
+    fn the_palette_is_centred_and_fits_any_window(cx: &mut TestAppContext) {
+        let (_, _, cx) = palette_root(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        for (w, h) in [(2560.0, 1440.0), (1280.0, 700.0), (880.0, 600.0)] {
+            cx.simulate_resize(gpui::size(px(w), px(h)));
+            cx.run_until_parked();
+            let panel = cx.debug_bounds("palette").expect("drawn");
+            assert!(panel.size.width <= super::super::palette::PALETTE_MAX + px(0.5));
+            let (left, right) = (panel.left(), px(w) - panel.right());
+            assert!((left - right).abs() <= px(1.0), "{w}: {left:?} {right:?}");
+            assert!(
+                (panel.top() - px(h * 0.12)).abs() <= px(1.0),
+                "{h}: {panel:?}"
+            );
+            assert!(panel.bottom() <= px(h), "{w}x{h}: {panel:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_control_that_leaves_a_dialog_gives_focus_to_the_dialog(cx: &mut TestAppContext) {
+        init(cx);
+        let f = crate::services::sync::tests::fixture();
+        let config = crate::services::Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(crate::services::sync::tests::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: std::time::Duration::ZERO,
+        };
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let mut worker = None;
+        let services = cx.new(|cx| {
+            let (s, w) = Services::start_inline(config, cx);
+            worker = w;
+            s
+        });
+        let mut worker = worker.unwrap();
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        worker.pump();
+        worker.pass();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-1");
+        let new = cx.debug_bounds("list-new").unwrap();
+        cx.simulate_click(new.center(), gpui::Modifiers::none());
+        cx.simulate_input("Rainy days");
+        // Enter asks for the dry run: the name field goes from the
+        // dialog while it waits, and focus with it.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let dialog = root.read_with(cx, |r, _| r.dialog().cloned().expect("still open"));
+        let trap = dialog.read_with(cx, |d, _| d.trap().clone());
+        // And the dialog is centred and fits whatever the window.
+        for (w, h) in [(2560.0, 1440.0), (880.0, 600.0), (500.0, 400.0)] {
+            cx.simulate_resize(gpui::size(px(w), px(h)));
+            cx.run_until_parked();
+            let b = cx.debug_bounds("list-dialog").expect("drawn");
+            assert!(b.size.width <= super::super::lists::DIALOG_MAX + px(0.5));
+            let (left, right) = (b.left(), px(w) - b.right());
+            assert!((left - right).abs() <= px(1.0), "{w}: {left:?} {right:?}");
+            let (top, bottom) = (b.top(), px(h) - b.bottom());
+            assert!((top - bottom).abs() <= px(1.0), "{h}: {top:?} {bottom:?}");
+            assert!(b.left() >= px(0.0) && b.bottom() <= px(h), "{w}x{h}: {b:?}");
+        }
+        let root_focus = root.read_with(cx, |r, _| r.focus.clone());
+        assert!(
+            cx.update(|window, cx| trap.contains_focused(window, cx)),
+            "focus stays in the dialog"
+        );
+        assert!(!cx.update(|window, _| root_focus.is_focused(window)));
     }
 
     #[gpui::test]
@@ -1963,6 +2434,8 @@ mod tests {
             },
             title: "Kingdom of Old".into(),
             year: None,
+            titles: tracker::Title::default(),
+            cover: None,
         }];
         palette.update(cx, |p, cx| p.apply_hits(old, stale, cx));
         assert!(
@@ -1989,10 +2462,15 @@ mod tests {
 
     #[gpui::test]
     fn discover_reads_only_while_it_is_on_top(cx: &mut TestAppContext) {
-        use crate::services::{catalog::tests as catalogs, fake_catalog};
+        use crate::services::{catalog::tests as catalogs, discover::MIN_SHARED, fake_catalog};
         init(cx);
         let fake = fake_catalog::shared();
-        fake.put_work(RKind::Anime, 1, "Kite Season", false);
+        // Enough anime for Discover's anime tab to start from Home's
+        // read, too few manga for its manga tab.
+        for id in 1..=(MIN_SHARED as u64 + 6) {
+            fake.put_work(RKind::Anime, id, &format!("Anime {id}"), false);
+        }
+        fake.put_work(RKind::Manga, 900, "Paper Kites", false);
         let services = cx.new(|_| Services::detached());
         let catalog = catalogs::catalog(&fake, None);
         services.update(cx, |s, _| s.set_catalog(catalog));
@@ -2000,7 +2478,10 @@ mod tests {
         let (root, cx) =
             cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
         cx.run_until_parked();
-        assert_eq!(fake.count("browse"), 0, "not read behind Home");
+        // Home's "Trending now", anime and manga in one read: Discover,
+        // behind Home, read nothing.
+        assert_eq!(fake.count("browse"), 1, "only Home's mixed trending row");
+        assert_eq!(fake.browses()[0].kind, None, "one mixed read");
         let entry = cx
             .debug_bounds("nav-discover")
             .expect("the sidebar links Discover");
@@ -2009,16 +2490,262 @@ mod tests {
         root.read_with(cx, |r, _| {
             assert_eq!(r.history().current(), Route::Discover);
         });
-        assert_eq!(fake.count("browse"), 1);
         assert!(cx.debug_bounds("discover-card-0").is_some());
+        assert_eq!(
+            fake.count("browse"),
+            1,
+            "Discover's anime trending view started from Home's read"
+        );
+        root.update(cx, |r, cx| {
+            r.discover
+                .update(cx, |d, cx| d.set_tab(crate::nav::MediaKind::Manga, cx));
+        });
+        cx.executor().advance_clock(crate::ui::discover::DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(
+            fake.count("browse"),
+            2,
+            "one manga in Home's read is too few: the manga tab reads its own"
+        );
+        assert_eq!(
+            fake.browses()[1].kind,
+            Some(RKind::Manga),
+            "the manga tab's own list"
+        );
         cx.simulate_keystrokes("ctrl-1");
         root.update(cx, |r, cx| {
             r.discover.update(cx, |d, cx| {
-                d.set_mode(crate::services::discover::Mode::Top, cx);
+                d.set_sort(tracker::DiscoverSort::Score, cx);
             });
         });
         cx.run_until_parked();
-        assert_eq!(fake.count("browse"), 1, "hidden behind the library");
+        assert_eq!(fake.count("browse"), 2, "no read behind the library");
+    }
+
+    #[gpui::test]
+    fn home_reads_no_trending_under_the_first_run(cx: &mut TestAppContext) {
+        use crate::{
+            services::{catalog::tests as catalogs, fake_catalog},
+            settings::FirstRunStep,
+        };
+        init(cx);
+        cx.update(|cx| Prefs::update(cx, |s| s.first_run = Some(FirstRunStep::Folders)));
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Kite Season", false);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(catalogs::catalog(&fake, None)));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (_root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        assert_eq!(fake.count("browse"), 0, "Home is covered");
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)] // One link after another, on both pages.
+    fn a_works_season_genres_and_tags_open_discover_narrowed_by_them(cx: &mut TestAppContext) {
+        use crate::{
+            nav::MediaKind as Tab,
+            services::{catalog::tests as catalogs, discover::Filters},
+            ui::{discover::DEBOUNCE, work_details::tests as fixtures},
+        };
+        use tracker::{DiscoverSort, Season};
+        init(cx);
+        let fake = fixtures::fake();
+        fake.set_genres(&[("Drama", false), ("Slice of Life", false)]);
+        fake.set_tags(&[("Coming of Age", false), ("Kites", false)]);
+        let catalog = catalogs::catalog(&fake, Some(catalogs::session(None)));
+        // The anime is in the lists (its own page); the manga is not (the
+        // tracker's page).
+        let lists = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Anime,
+                1,
+                "Kite Season",
+                ListStatus::Current,
+                7,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, cx| {
+            s.set_catalog(catalog);
+            s.apply(Event::Remote(Arc::new(lists)), cx);
+        });
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.simulate_resize(gpui::size(px(1600.0), px(3200.0)));
+        cx.run_until_parked();
+        let work = |kind, id| {
+            Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+                kind,
+                id: tracker::RemoteId(id),
+            }))
+        };
+        let open = |cx: &mut gpui::VisualTestContext, route: Route, link: &'static str| {
+            root.update(cx, |r, cx| r.navigate(route, cx));
+            cx.run_until_parked();
+            let at = cx
+                .debug_bounds(link)
+                .unwrap_or_else(|| panic!("{link} is drawn"));
+            cx.simulate_click(at.center(), gpui::Modifiers::none());
+            cx.executor().advance_clock(DEBOUNCE);
+            cx.run_until_parked();
+            root.read_with(cx, |r, cx| {
+                assert_eq!(r.history().current(), Route::Discover, "{link}");
+                let d = r.discover_view().read(cx);
+                (d.tab(), d.filters(), d.drawn_filters(cx))
+            })
+        };
+        let sent = || fake.browses().pop().unwrap();
+        let back = |cx: &mut gpui::VisualTestContext, to: Route| {
+            cx.simulate_keystrokes("alt-left");
+            root.read_with(cx, |r, _| assert_eq!(r.history().current(), to));
+        };
+        let anime = work(RKind::Anime, 1);
+        let only = |f: Filters| Filters {
+            sort: DiscoverSort::Popularity,
+            ..f
+        };
+
+        // The season: that season and its year, far ahead of the clock.
+        let (tab, filters, drawn) = open(cx, anime, "work-fact-season-0");
+        assert_eq!(tab, Tab::Anime);
+        assert_eq!(
+            filters,
+            only(Filters {
+                season: Some(Season::Spring),
+                year: Some(2031),
+                ..Filters::default()
+            })
+        );
+        assert_eq!(drawn, ["2031", "Spring", "", "Most popular · Spring 2031"]);
+        let q = sent();
+        assert_eq!(
+            (q.filters.season, q.filters.year, q.filters.sort),
+            (
+                Some(Season::Spring),
+                Some(2031),
+                Some(DiscoverSort::Popularity)
+            )
+        );
+        assert!(q.filters.genres.is_empty() && q.filters.tags.is_empty());
+        back(cx, anime);
+        let own_page = |cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |r, cx| r.work_view().read(cx).tracked_visible())
+        };
+        assert!(own_page(cx), "the work's own page, as it was");
+
+        // A genre, and nothing else: the season picked before is gone.
+        let (tab, filters, drawn) = open(cx, anime, "work-fact-genres-1");
+        assert_eq!(tab, Tab::Anime);
+        assert_eq!(
+            filters,
+            only(Filters {
+                genres: vec!["Slice of Life".into()],
+                ..Filters::default()
+            })
+        );
+        assert_eq!(drawn[..3], ["Any", "Any", "Slice of Life"]);
+        let q = sent();
+        assert_eq!(q.filters.genres, ["Slice of Life"]);
+        assert_eq!((q.filters.season, q.filters.year), (None, None));
+        back(cx, anime);
+
+        // A tag.
+        let (_, filters, drawn) = open(cx, anime, "work-tag-link-1");
+        assert_eq!(
+            filters,
+            only(Filters {
+                tags: vec!["Kites".into()],
+                ..Filters::default()
+            })
+        );
+        assert_eq!(drawn[2], "Kites");
+        let q = sent();
+        assert_eq!(
+            (q.filters.tags.as_slice(), q.filters.genres.len()),
+            (&["Kites".to_owned()][..], 0)
+        );
+        back(cx, anime);
+
+        // A studio: its works, newest first, and nothing else.
+        fake.put_studio(tracker::StudioId(41), vec![vec![1]]);
+        let (_, filters, drawn) = open(cx, anime, "work-fact-studio-0");
+        assert_eq!(
+            filters,
+            Filters {
+                sort: DiscoverSort::Newest,
+                studio: Some(crate::services::discover::StudioPick {
+                    id: tracker::StudioId(41),
+                    name: "Hillside Works".into(),
+                }),
+                ..Filters::default()
+            }
+        );
+        assert!(drawn[3].starts_with("Works by Hillside Works"), "{drawn:?}");
+        let q = sent();
+        assert_eq!(q.filters.ids, Some(vec![tracker::RemoteId(1)]));
+        back(cx, anime);
+
+        // The tracker's page of a manga opens the manga tab.
+        let manga = work(RKind::Manga, 2);
+        let (tab, filters, drawn) = open(cx, manga, "work-fact-genres-0");
+        assert_eq!(tab, Tab::Manga);
+        assert_eq!(
+            filters,
+            only(Filters {
+                genres: vec!["Drama".into()],
+                ..Filters::default()
+            })
+        );
+        assert_eq!(drawn[2], "Drama");
+        let q = sent();
+        assert_eq!(
+            (q.kind, q.filters.genres.as_slice()),
+            (Some(RKind::Manga), &["Drama".to_owned()][..])
+        );
+        back(cx, manga);
+        assert!(!own_page(cx), "the tracker's page");
+    }
+
+    #[gpui::test]
+    fn view_all_of_trending_opens_discover_on_its_trending_list(cx: &mut TestAppContext) {
+        use crate::services::{catalog::tests as catalogs, discover::Filters, fake_catalog};
+        use tracker::DiscoverSort;
+        init(cx);
+        let fake = fake_catalog::shared();
+        fake.put_work(RKind::Anime, 1, "Kite Season", false);
+        let services = cx.new(|_| Services::detached());
+        services.update(cx, |s, _| s.set_catalog(catalogs::catalog(&fake, None)));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.run_until_parked();
+        root.update(cx, |r, cx| {
+            r.discover.update(cx, |d, cx| {
+                d.set_tab(crate::nav::MediaKind::Manga, cx);
+                d.set_sort(DiscoverSort::Score, cx);
+                d.update_filters(|f| f.toggle_genre("Drama"), cx);
+            });
+        });
+        let link = cx
+            .debug_bounds("home-trending-open")
+            .expect("Home shows trending");
+        cx.simulate_click(link.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |r, cx| {
+            assert_eq!(r.history().current(), Route::Discover);
+            let d = r.discover.read(cx);
+            assert_eq!(
+                d.tab(),
+                crate::nav::MediaKind::Manga,
+                "the tab shown is kept"
+            );
+            assert_eq!(d.filters(), Filters::default(), "nothing narrows it");
+            assert_eq!(d.filters().sort, DiscoverSort::Trending);
+        });
     }
 
     #[gpui::test]
@@ -2123,5 +2850,50 @@ mod tests {
             );
             assert_eq!(r.history().current(), Route::Settings);
         });
+    }
+
+    #[gpui::test]
+    fn a_cached_screen_redraws_for_its_data_and_not_for_the_sidebar(cx: &mut TestAppContext) {
+        init(cx);
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let services = cx.new(|_| Services::detached());
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services.clone(), window, cx));
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        // Not by a key: the first mouse move after a key switches the input
+        // mode, and that redraws the whole window on purpose.
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        cx.run_until_parked();
+        let library = root.read_with(cx, |r, _| r.library.clone());
+        let sidebar = root.read_with(cx, |r, _| r.sidebar.clone());
+        let renders = |cx: &mut gpui::VisualTestContext| {
+            (
+                library.read_with(cx, |l, _| l.renders),
+                sidebar.read_with(cx, |s, _| s.renders),
+            )
+        };
+        assert!(cx.debug_bounds("card-0").is_none(), "the library is empty");
+
+        // New data from the services: the screen notifies itself, so its
+        // cached frame is dropped and the new work is drawn.
+        let before = renders(cx);
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote())), cx));
+        cx.run_until_parked();
+        assert!(renders(cx).0 > before.0, "the library drew again");
+        assert!(
+            cx.debug_bounds("card-0").is_some(),
+            "the new work is on screen"
+        );
+
+        // A hover in the sidebar redraws the sidebar and the window, but
+        // the library keeps its cached frame.
+        let before = renders(cx);
+        let home = cx.debug_bounds("nav-home").expect("the entry is drawn");
+        cx.simulate_mouse_move(home.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let after = renders(cx);
+        assert!(after.1 > before.1, "the sidebar drew the hover");
+        assert_eq!(after.0, before.0, "the library was not drawn again");
+        assert!(cx.debug_bounds("card-0").is_some(), "its frame is reused");
     }
 }
