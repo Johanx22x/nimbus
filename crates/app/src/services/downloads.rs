@@ -48,23 +48,28 @@
 //!   the same rate, and at once on a change of state.
 //! - **Completion is a hook**: when every selected file is received and
 //!   checked, the download moves to `placing` and
-//!   [`Hooks::files_complete`] runs (placement into the library is the
-//!   next step of the plan, PR 12). It runs again on each start for a
+//!   [`Hooks::files_complete`] runs: placement into the library
+//!   (`super::placement`). It runs again on each start for a
 //!   download still in `placing`, so placement must pick up where it
 //!   left off. The engine may finish seeding meanwhile
 //!   ([`TorrentState::Finished`]); the download then stays in `placing`,
-//!   and placement, once over, moves it to `done` and removes the
-//!   engine's copy rather than to `seeding`.
+//!   and placement, once over ([`DownloadService::placed`]), moves it to
+//!   `done` and removes the engine's copy rather than to `seeding`.
+//!   Placement that cannot finish now, as for want of space, leaves it in
+//!   `placing` with the reason shown ([`DownloadService::hold`]) until
+//!   the next start or [`DownloadService::retry_placement`].
 //! - **Seeding ends in the engine** (ADR 0019): a seeding download the
 //!   engine reports finished moves to `done`, and its torrent is removed
 //!   from the engine with the engine's copy of the files (ADR 0020); a
-//!   removal cut short is done again on the next start.
+//!   removal that fails is tried again every [`REMOVAL_RETRY`] while the
+//!   engine runs, and on the next start.
 //! - **Bytes sent are the engine's count**: it keeps one total per
 //!   torrent over every run, so the service writes it as it is.
 //! - **Removal** deletes the engine's folder always (ADR 0020), and the
-//!   library copy only when the user asks, which is placement's job: a
-//!   removed download whose library copy must go stays in the database
-//!   until that is done. A crash halfway through finishes the same way on
+//!   library copy only when the user asks, which is placement's job
+//!   ([`LibraryCopy`]), done before the engine's copy goes: a removed
+//!   download whose library copy must go stays in the database until
+//!   that is done. A crash halfway through finishes the same way on
 //!   the next start.
 //!
 //! Every method blocks on the database or the engine: call them off the
@@ -150,12 +155,35 @@ pub trait Hooks: Send + Sync {
     fn files_complete(&self, download: DownloadId);
 }
 
-/// Hooks that do nothing, until placement exists.
+/// Hooks that do nothing, as when there is no placement.
 pub struct NoHooks;
 
 impl Hooks for NoHooks {
     fn files_complete(&self, _: DownloadId) {}
 }
+
+/// Deletes what placement put in the library, for a removed download
+/// whose user asked for its files to go too (`super::placement`).
+pub trait LibraryCopy: Send + Sync {
+    /// Deletes the library copy of the removed `download`, only what is
+    /// still as it was placed. Returns whether nothing is left to do, so
+    /// its records can go; otherwise it is tried again on the next start.
+    /// Called with the service's lock held.
+    fn delete(&self, download: &Download) -> bool;
+}
+
+/// No library copy can be deleted: a download with one keeps its records.
+pub struct NoLibrary;
+
+impl LibraryCopy for NoLibrary {
+    fn delete(&self, _: &Download) -> bool {
+        false
+    }
+}
+
+/// How often a done download's engine copy that could not be removed is
+/// tried again while the engine runs (and on every start).
+pub const REMOVAL_RETRY: Duration = Duration::from_secs(30);
 
 /// The clock the service measures write intervals with.
 pub trait Clock: Send + Sync {
@@ -198,6 +226,8 @@ pub struct Setup {
     pub notify: Notify,
     /// What runs when a download reaches a step.
     pub hooks: Arc<dyn Hooks>,
+    /// Deletes library copies on removal.
+    pub library: Arc<dyn LibraryCopy>,
     /// The clock.
     pub clock: Arc<dyn Clock>,
     /// See [`WRITE_INTERVAL`].
@@ -217,6 +247,7 @@ impl Setup {
             tracker: None,
             notify,
             hooks: Arc::new(NoHooks),
+            library: Arc::new(NoLibrary),
             clock: Arc::new(SystemClock),
             write_interval: WRITE_INTERVAL,
         }
@@ -239,6 +270,10 @@ pub struct StartRequest {
     pub work: Option<WorkKey>,
     /// The local work it is for, if there is one already.
     pub local_work: Option<WorkId>,
+    /// The tracker work's title in the user's title language
+    /// ([`super::Services::work_title`]): placement names the work's
+    /// folder after it (ADR 0020).
+    pub work_title: Option<String>,
     /// The id of the feed whose item this was, kept with the download
     /// ([`Pick::feed`]).
     pub feed: Option<String>,
@@ -316,6 +351,14 @@ pub enum FailureReason {
     /// downloads that wait ([`DownloadRow::held`]), never stored; they go
     /// on once the folder is back.
     FolderUnavailable,
+    /// Not a failure: complete, but the disk has no room to place its
+    /// files in the library. Shown on the download that waits, never
+    /// stored; placement runs again on the next start or a retry.
+    NoSpaceToPlace,
+    /// Not a failure: complete, but its files could not be placed in the
+    /// library yet (the log says why). Shown, never stored; placement
+    /// runs again on the next start or a retry.
+    NotPlaced,
     /// The engine stopped it, in its own words (one line, cleaned; they
     /// may quote a file name, so they are for the UI only).
     Engine(String),
@@ -349,6 +392,8 @@ impl FailureReason {
             Self::Lost => Some("lost"),
             Self::NoSpace => Some("no-space"),
             Self::FolderUnavailable => Some("folder-unavailable"),
+            Self::NoSpaceToPlace => Some("no-space-to-place"),
+            Self::NotPlaced => Some("not-placed"),
             Self::Engine(_) => None,
         }
     }
@@ -373,6 +418,8 @@ impl FailureReason {
             Self::Lost,
             Self::NoSpace,
             Self::FolderUnavailable,
+            Self::NoSpaceToPlace,
+            Self::NotPlaced,
         ];
         stored
             .strip_prefix(REASON_PREFIX)
@@ -390,6 +437,12 @@ impl FailureReason {
             Self::Lost => i18n.message("download-failed-lost", None),
             Self::NoSpace => i18n.message("download-failed-no-space", None),
             Self::FolderUnavailable => i18n.message("download-held-folder-unavailable", None),
+            Self::NoSpaceToPlace => {
+                let mut args = FluentArgs::new();
+                args.set("margin", size_text(FREE_SPACE_MARGIN));
+                i18n.message("download-held-no-space", Some(&args))
+            }
+            Self::NotPlaced => i18n.message("download-held-not-placed", None),
             Self::Engine(text) => {
                 let mut args = FluentArgs::new();
                 args.set("reason", text.clone());
@@ -661,13 +714,20 @@ pub fn next_state(
 
 /// Removes a done download's torrent from the engine, with the engine's
 /// copy of its files: the library holds the placed ones (ADR 0020,
-/// "Engine cleanup"). A failure is retried on the next start.
-fn remove_engine_copy(engine: &dyn Engine, id: DownloadId, hash: InfoHash) {
-    if let Err(e) = engine.remove(hash, RemoveData::Delete) {
-        tracing::warn!(
-            "cannot remove the done {id} from the engine: {}",
-            engine_log(&e)
-        );
+/// "Engine cleanup"). A failure is retried every [`REMOVAL_RETRY`] while
+/// the engine runs, and on the next start.
+fn remove_engine_copy(inner: &mut Inner, engine: &dyn Engine, id: DownloadId, hash: InfoHash) {
+    match engine.remove(hash, RemoveData::Delete) {
+        Ok(()) | Err(EngineError::NotFound) => {
+            inner.removals.remove(&hash);
+        }
+        Err(e) => {
+            tracing::warn!(
+                "cannot remove the done {id} from the engine: {}",
+                engine_log(&e)
+            );
+            inner.removals.insert(hash, id);
+        }
     }
 }
 
@@ -729,6 +789,10 @@ struct Inner {
     /// lest two engines share the root.
     stopping: Option<std::thread::JoinHandle<()>>,
     last_notify: Option<Instant>,
+    /// Done downloads whose engine copy could not be removed yet.
+    removals: BTreeMap<InfoHash, DownloadId>,
+    /// When those were last tried.
+    last_removal: Option<Instant>,
     /// Database writes of byte counts, for the coalescing tests.
     transfer_writes: u64,
 }
@@ -773,6 +837,7 @@ pub struct DownloadService {
     tracker: Option<TrackerKey>,
     notify: Notify,
     hooks: Arc<dyn Hooks>,
+    library: Arc<dyn LibraryCopy>,
     clock: Arc<dyn Clock>,
     interval: Duration,
     inner: Mutex<Inner>,
@@ -791,6 +856,7 @@ impl DownloadService {
             tracker: setup.tracker,
             notify: setup.notify,
             hooks: setup.hooks,
+            library: setup.library,
             clock: setup.clock,
             interval: setup.write_interval,
             inner: Mutex::new(Inner {
@@ -955,6 +1021,7 @@ impl DownloadService {
             selected,
             work,
             local_work,
+            work_title,
             feed,
             release_title,
         } = request;
@@ -987,6 +1054,9 @@ impl DownloadService {
                 _ => None,
             },
             work: local_work,
+            work_title: work_title
+                .map(|t| domain::text::single_line(&t))
+                .filter(|t| !domain::text::looks_blank(t)),
             added_at: self.clock.wall(),
         };
         let mut after = After::default();
@@ -1146,9 +1216,10 @@ impl DownloadService {
     }
 
     /// Removes a download: recorded as removed, its engine folder
-    /// deleted, and its row dropped, unless `delete_library_copy` asks
-    /// for files placement put in the library to go too, which placement
-    /// does (PR 12). Confirming with the user is the UI's.
+    /// deleted, and its row dropped. With `delete_library_copy`, the
+    /// files placement put in the library go too, as far as they are
+    /// still as placed ([`LibraryCopy`]). Confirming with the user is the
+    /// UI's.
     ///
     /// # Errors
     ///
@@ -1195,6 +1266,15 @@ impl DownloadService {
         // Without the engine root there is no engine copy here to delete:
         // on a disk that is away, it is deleted as a stray once the disk
         // is back ([`DownloadService::align`]).
+        // The library copy first: a file with only its intent recorded is
+        // told from the user's by the engine's copy.
+        let library_left = download.delete_library_copy
+            && self
+                .store
+                .download_files(download.id)?
+                .iter()
+                .any(|f| f.status == FileStatus::Placed || f.intent.is_some())
+            && !self.library.delete(download);
         if self.engine_root.is_dir() {
             let engine = self.ensure_engine(inner, after)?;
             match engine.remove(download.info_hash, RemoveData::Delete) {
@@ -1202,15 +1282,8 @@ impl DownloadService {
                 Err(e) => return Err(e.into()),
             }
         }
-        if download.delete_library_copy {
-            let placed = self
-                .store
-                .download_files(download.id)?
-                .iter()
-                .any(|f| f.status == FileStatus::Placed || f.intent.is_some());
-            if placed {
-                return Ok(());
-            }
+        if library_left {
+            return Ok(());
         }
         self.store.download_purge(download.id)?;
         Ok(())
@@ -1351,7 +1424,7 @@ impl DownloadService {
                 Some(s) if state == DownloadState::Done => {
                     // Its removal from the engine was cut short: it is
                     // done, and the engine's copy only waits to go.
-                    remove_engine_copy(engine, id, s.info_hash);
+                    remove_engine_copy(inner, engine, id, s.info_hash);
                 }
                 Some(s) => {
                     let engine_runs = !matches!(
@@ -1472,6 +1545,7 @@ impl DownloadService {
                 }
             }
             let now = self.clock.now();
+            Self::retry_removals(&mut inner, engine.as_ref(), now);
             let due = inner
                 .last_notify
                 .is_none_or(|t| now.duration_since(t) >= self.interval);
@@ -1523,7 +1597,7 @@ impl DownloadService {
             }
             match next {
                 DownloadState::Placing => after.complete.push(id),
-                DownloadState::Done => remove_engine_copy(engine, id, s.info_hash),
+                DownloadState::Done => remove_engine_copy(inner, engine, id, s.info_hash),
                 _ => {}
             }
             return true;
@@ -1536,6 +1610,103 @@ impl DownloadService {
             self.write_transfer(inner, id, now);
         }
         false
+    }
+
+    /// Tries again to remove the engine copies of done downloads that
+    /// could not be removed, at most once per [`REMOVAL_RETRY`].
+    fn retry_removals(inner: &mut Inner, engine: &dyn Engine, now: Instant) {
+        if inner.removals.is_empty() {
+            inner.last_removal = None;
+            return;
+        }
+        match inner.last_removal {
+            None => {
+                inner.last_removal = Some(now);
+                return;
+            }
+            Some(last) if now.duration_since(last) < REMOVAL_RETRY => return,
+            Some(_) => {}
+        }
+        inner.last_removal = Some(now);
+        let waiting: Vec<(InfoHash, DownloadId)> =
+            inner.removals.iter().map(|(h, id)| (*h, *id)).collect();
+        for (hash, id) in waiting {
+            // Only while it is still a done download.
+            if inner.rows.get(&id).map(Tracked::state) == Some(DownloadState::Done) {
+                remove_engine_copy(inner, engine, id, hash);
+            } else {
+                inner.removals.remove(&hash);
+            }
+        }
+    }
+
+    /// Placement put every readable file of `id` in the library: it
+    /// seeds, or, when the engine finished seeding it meanwhile, it is
+    /// done and the engine's copy goes (ADR 0019, ADR 0020). A download
+    /// no longer placing is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// The database failing.
+    pub fn placed(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.act(|this, inner, _| {
+            let Some(tracked) = inner.rows.get(&id) else {
+                return Ok(());
+            };
+            if tracked.state() != DownloadState::Placing {
+                return Ok(());
+            }
+            let hash = tracked.hash();
+            let engine = inner.engine();
+            let finished = engine.as_ref().is_some_and(|e| {
+                e.stats()
+                    .iter()
+                    .any(|s| s.info_hash == hash && matches!(s.state, TorrentState::Finished(_)))
+            });
+            if let Some(tracked) = inner.rows.get_mut(&id) {
+                tracked.row.held = None;
+            }
+            match engine {
+                Some(engine) if finished => {
+                    this.set_state(inner, id, DownloadState::Done, None)?;
+                    remove_engine_copy(inner, engine.as_ref(), id, hash);
+                }
+                // Without the engine, its next start sees the finish.
+                _ => this.set_state(inner, id, DownloadState::Seeding, None)?,
+            }
+            Ok(())
+        })
+    }
+
+    /// Placement of `id` could not finish now, for `reason`: it stays
+    /// placing, and the row says why ([`DownloadRow::held`]).
+    pub fn hold(&self, id: DownloadId, reason: FailureReason) {
+        let _ = self.act(|_, inner, _| {
+            if let Some(tracked) = inner.rows.get_mut(&id)
+                && tracked.state() == DownloadState::Placing
+            {
+                tracked.row.held = Some(reason);
+            }
+            Ok(())
+        });
+    }
+
+    /// Runs placement of `id` again, as when the user freed some space.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], or [`DownloadError::NotResumable`]
+    /// when it is not placing.
+    pub fn retry_placement(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.act(|_, inner, after| {
+            let tracked = inner.rows.get_mut(&id).ok_or(DownloadError::NotFound)?;
+            if tracked.state() != DownloadState::Placing {
+                return Err(DownloadError::NotResumable);
+            }
+            tracked.row.held = None;
+            after.complete.push(id);
+            Ok(())
+        })
     }
 
     fn write_transfer(&self, inner: &mut Inner, id: DownloadId, now: Instant) {

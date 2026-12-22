@@ -1,0 +1,1162 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Placement: a complete download's readable files put into the
+//! downloads library folder, that folder scanned, and the work linked to
+//! the tracker entry it was downloaded for (ADR 0020; M2 plan, "Library
+//! entry" and flow F6).
+//!
+//! The downloads folder may hold the user's own files, so placement
+//! only ever creates, and removal only ever deletes, what the database
+//! records as Teno's:
+//!
+//! - **Checked first.** A `.cbz`, `.zip` or `.epub` is opened with the
+//!   reader's [`BookLimits`] (its directory read and its pages counted,
+//!   nothing extracted); images are grouped by their folder in the
+//!   torrent, and each is held to [`BookLimits::max_entry_size`] and, by
+//!   its header, to [`ImageLimits`]. Anything else, or anything that
+//!   fails, is marked unreadable and stays in the engine's copy only,
+//!   which goes when seeding ends.
+//! - **Our names.** The work folder is named after the work's title in
+//!   the user's title language, as the download recorded it when it was
+//!   started; a book after the work and the numbers our parser reads
+//!   (`names`). Nothing the torrent names becomes a path unless it is
+//!   cleaned first, and then only as the tail of one of our names.
+//! - **Never over anything.** The file is hard-linked to the engine's
+//!   copy, which keeps seeding and is never moved; where a hard link is
+//!   not possible (another file system), it is copied: a temporary file
+//!   created new, written, synced, then renamed without replacing
+//!   (`RENAME_NOREPLACE`), and the folder synced. A name that is taken,
+//!   on disk or by any download's record, gets ` (2)`, ` (3)` and so on.
+//!   A work folder that is there is used as it is; one placement creates
+//!   is recorded right after.
+//! - **Intent first.** Each file's path is recorded before the file is
+//!   made, and confirmed after. A crash in between is settled on the
+//!   next run, before anything else ([`Placement::place`]): a file at
+//!   the intended path that is the engine's copy (same inode, or same
+//!   size and content) is confirmed; anything else is left alone, as the
+//!   user's, and the intent dropped.
+//! - **Again is harmless.** Placement runs once per completion and once
+//!   per start while the download is placing; a placed file is never
+//!   placed again, and the work folder, the scan and the link come out
+//!   the same.
+//! - **Removal with the library copy** ([`LibraryCopy::delete`])
+//!   deletes only recorded files that are still what was placed (size,
+//!   modification time and content hash), and then the folders placement
+//!   created, if they are empty.
+//!
+//! Every call blocks on the disk and the database: run them off the UI
+//! thread. [`Hooks::files_complete`] starts a thread of its own.
+
+mod names;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::SystemTime;
+
+use domain::download::{Download, DownloadFile, DownloadState, FileStatus, PlacedFile};
+use domain::ids::{DownloadId, WorkId};
+use domain::library::{ContentHash, MediaKind};
+use domain::time::Timestamp;
+use domain::tracker::TrackerLink;
+use reader::{BookLimits, ImageLimits};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
+use rustix::io::Errno;
+use sha2::{Digest, Sha256};
+use storage::Store;
+use torrent::FREE_SPACE_MARGIN;
+
+use super::downloads::{DownloadService, FailureReason, Hooks, LibraryCopy};
+use super::worker;
+
+/// Book extensions placed as files, in lowercase.
+const BOOKS: &[&str] = &["cbz", "zip", "epub"];
+/// Image extensions placed as pages of a folder, in lowercase: the
+/// scanner's list, less what the image checks cannot read.
+const IMAGES: &[&str] = &["jpg", "jpeg", "png", "webp"];
+
+/// The free space on a disk, and whether it takes hard links. The real
+/// one is [`SystemDisk`]; tests give their own.
+pub trait Disk: Send + Sync {
+    /// Bytes free for us on the file system of `folder`.
+    ///
+    /// # Errors
+    ///
+    /// What reading it failed with.
+    fn free_bytes(&self, folder: &Path) -> io::Result<u64>;
+
+    /// Whether to try a hard link before copying.
+    fn hard_links(&self) -> bool {
+        true
+    }
+}
+
+/// The file system as it is.
+pub struct SystemDisk;
+
+impl Disk for SystemDisk {
+    fn free_bytes(&self, folder: &Path) -> io::Result<u64> {
+        let stat = rustix::fs::statvfs(folder)?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+}
+
+/// Runs after placement changed what the downloads folder holds and
+/// merged it: the UI reads the library again, and sync links and syncs.
+pub type Scanned = Arc<dyn Fn() + Send + Sync>;
+
+/// What [`Placement::new`] needs.
+pub struct PlacementSetup {
+    /// The library database.
+    pub store: Store,
+    /// The managed folder manga goes to (`library.downloads_folder`).
+    pub downloads_folder: PathBuf,
+    /// The engine root, one folder per info hash inside.
+    pub engine_root: PathBuf,
+    /// Free space and hard links.
+    pub disk: Arc<dyn Disk>,
+    /// See [`Scanned`].
+    pub scanned: Scanned,
+}
+
+/// Why placement did not finish.
+#[derive(Debug)]
+pub enum PlaceError {
+    /// The download is not placing any more: removed, finished or gone.
+    Gone,
+    /// The downloads folder is not there, as when its disk is away.
+    FolderUnavailable,
+    /// A kind of media with no managed folder yet (anime, M3).
+    Unsupported,
+    /// The disk lacks room for the files plus [`FREE_SPACE_MARGIN`].
+    NoSpace {
+        /// Bytes the files to place need.
+        needed: u64,
+        /// Bytes free when it was checked.
+        available: u64,
+    },
+    /// The disk failed: what was being done, and how.
+    Io(&'static str, io::ErrorKind),
+    /// The scan of the downloads folder failed (text for the log).
+    Scan(String),
+    /// The database failed.
+    Store(storage::Error),
+}
+
+impl std::fmt::Display for PlaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gone => f.write_str("the download is not being placed"),
+            Self::FolderUnavailable => f.write_str("the downloads folder is not there"),
+            Self::Unsupported => f.write_str("no managed folder for this kind of media"),
+            Self::NoSpace { needed, available } => write!(
+                f,
+                "not enough free space to place: {needed} bytes needed, {available} free"
+            ),
+            Self::Io(what, kind) => write!(f, "cannot {what}: {kind}"),
+            Self::Scan(e) => write!(f, "cannot scan the downloads folder: {e}"),
+            Self::Store(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for PlaceError {}
+
+impl From<storage::Error> for PlaceError {
+    fn from(e: storage::Error) -> Self {
+        match e {
+            storage::Error::NotFound {
+                what: "download", ..
+            } => Self::Gone,
+            other => Self::Store(other),
+        }
+    }
+}
+
+fn io_error(what: &'static str) -> impl Fn(io::Error) -> PlaceError {
+    move |e| PlaceError::Io(what, e.kind())
+}
+
+fn errno(what: &'static str) -> impl Fn(Errno) -> PlaceError {
+    move |e| PlaceError::Io(what, io::Error::from(e).kind())
+}
+
+/// What became of the work after placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// It was linked to the download's tracker entry now.
+    Linked,
+    /// It was already linked to that entry.
+    AlreadyLinked,
+    /// It is linked to another entry of that tracker: left as it is, for
+    /// the user to settle.
+    Conflict,
+    /// The download was picked for no tracker entry.
+    NoTarget,
+    /// No work was found, as when nothing was readable.
+    NoWork,
+}
+
+/// What a finished placement did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    /// Files of the download in the library, from this run or before.
+    pub placed: usize,
+    /// Selected files that cannot be read, left in the engine's copy.
+    pub unreadable: usize,
+    /// The work they make up, after the scan.
+    pub work: Option<WorkId>,
+    /// The work's link to the tracker entry.
+    pub link: Link,
+}
+
+/// Placement. Share it behind an [`Arc`]; give it to the download
+/// service as its [`Hooks`] and [`LibraryCopy`], then
+/// [`Placement::attach`] the service.
+pub struct Placement {
+    store: Store,
+    /// The downloads folder as set now; a download keeps the one it was
+    /// first placed into ([`Download::library_root`]).
+    folder: PathBuf,
+    engine_root: PathBuf,
+    disk: Arc<dyn Disk>,
+    scanned: Scanned,
+    /// One placement or removal at a time.
+    busy: Mutex<()>,
+    service: OnceLock<Weak<DownloadService>>,
+    me: Weak<Self>,
+}
+
+impl Placement {
+    /// Placement as `setup` says, with no service attached.
+    #[must_use]
+    pub fn new(setup: PlacementSetup) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            store: setup.store,
+            folder: setup.downloads_folder,
+            engine_root: setup.engine_root,
+            disk: setup.disk,
+            scanned: setup.scanned,
+            busy: Mutex::new(()),
+            service: OnceLock::new(),
+            me: me.clone(),
+        })
+    }
+
+    /// The service whose downloads move on once placed. Only the first
+    /// call counts.
+    pub fn attach(&self, service: &Arc<DownloadService>) {
+        let _ = self.service.set(Arc::downgrade(service));
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.busy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Places download `id` and tells the service how it went: placed,
+    /// it moves on; otherwise it waits in placing, and says why.
+    pub fn run(&self, id: DownloadId) {
+        let result = self.place(id);
+        let Some(service) = self.service.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let held = match result {
+            Ok(placed) => {
+                tracing::info!(
+                    "placed {id}: {} files, {} unreadable",
+                    placed.placed,
+                    placed.unreadable
+                );
+                if let Err(e) = service.placed(id) {
+                    tracing::warn!("cannot record {id} as placed: {e}");
+                }
+                return;
+            }
+            Err(PlaceError::Gone) => return,
+            Err(PlaceError::NoSpace { .. }) => FailureReason::NoSpaceToPlace,
+            Err(PlaceError::FolderUnavailable) => FailureReason::FolderUnavailable,
+            Err(e) => {
+                tracing::warn!("cannot place {id}: {e}");
+                FailureReason::NotPlaced
+            }
+        };
+        service.hold(id, held);
+    }
+
+    /// Places download `id`, which must be placing: see the [module
+    /// documentation](self). Safe to call again, after a crash included.
+    ///
+    /// # Errors
+    ///
+    /// [`PlaceError`]; what was placed before the error stays recorded.
+    pub fn place(&self, id: DownloadId) -> Result<Placed, PlaceError> {
+        let _busy = self.lock();
+        let download = self.store.download(id)?.ok_or(PlaceError::Gone)?;
+        if download.state != DownloadState::Placing {
+            return Err(PlaceError::Gone);
+        }
+        if download.kind != MediaKind::Manga {
+            return Err(PlaceError::Unsupported);
+        }
+        // The folder it was first placed into, if it was: the setting may
+        // have changed since only once every download was done, so this
+        // is the one for a download that is still placing.
+        let root_path = download
+            .library_root
+            .clone()
+            .unwrap_or_else(|| self.folder.clone());
+        if !root_path.is_dir() {
+            return Err(PlaceError::FolderUnavailable);
+        }
+        let root_path = self.store.download_set_library_root(id, &root_path)?;
+        let root_path = root_path.as_path();
+        let root = open_dir(root_path).map_err(io_error("open the downloads folder"))?;
+        let engine = self.engine_root.join(download.info_hash.to_string());
+        self.reconcile(root_path, &download, &engine)?;
+        let files = self.store.download_files(id)?;
+        let pending: Vec<&DownloadFile> = files
+            .iter()
+            .filter(|f| f.status == FileStatus::Pending)
+            .collect();
+        let mut work_name = earlier_folder(&files);
+        if !pending.is_empty() {
+            let needed: u64 = pending.iter().map(|f| f.size).sum();
+            let available = self
+                .disk
+                .free_bytes(root_path)
+                .map_err(io_error("read the free space"))?;
+            if needed.saturating_add(FREE_SPACE_MARGIN) > available {
+                return Err(PlaceError::NoSpace { needed, available });
+            }
+            let (name, work) = self.work_dir(root_path, &root, &download, &files)?;
+            let job = Job {
+                root: root_path,
+                download: &download,
+                engine: &engine,
+                work: &work,
+                work_name: &name,
+            };
+            self.place_books(&job, &pending)?;
+            self.place_images(&job, &files)?;
+            for f in &pending {
+                if extension(&f.rel_path)
+                    .is_none_or(|e| !BOOKS.contains(&e.as_str()) && !IMAGES.contains(&e.as_str()))
+                {
+                    self.mark_unreadable(id, f.index)?;
+                }
+            }
+            work_name = Some(name);
+        }
+        self.finish(root_path, &download, work_name.as_deref())
+    }
+
+    /// Scans the downloads folder and links the work.
+    fn finish(
+        &self,
+        root: &Path,
+        download: &Download,
+        work_name: Option<&str>,
+    ) -> Result<Placed, PlaceError> {
+        let id = download.id;
+        worker::scan_folder(&self.store, root).map_err(PlaceError::Scan)?;
+        let files = self.store.download_files(id)?;
+        let count = |status| files.iter().filter(|f| f.status == status).count();
+        let (placed, unreadable) = (count(FileStatus::Placed), count(FileStatus::Unreadable));
+        let work = match work_name {
+            Some(name) if placed > 0 => self.work_at(root, Path::new(name))?,
+            _ => None,
+        };
+        let link = match (work, &download.target) {
+            (None, _) => Link::NoWork,
+            (Some(work), target) => {
+                self.store
+                    .download_set_work(id, work)
+                    .map_err(|e| match e {
+                        storage::Error::Invalid(_) => PlaceError::Gone,
+                        other => other.into(),
+                    })?;
+                match target {
+                    None => Link::NoTarget,
+                    Some(target) => match self.store.link(work, &target.tracker)? {
+                        None => {
+                            self.store.set_link(TrackerLink {
+                                work,
+                                tracker: target.tracker.clone(),
+                                remote_id: target.remote_id.clone(),
+                                status: None,
+                                score: None,
+                                remote_progress: None,
+                                synced_at: None,
+                            })?;
+                            Link::Linked
+                        }
+                        Some(l) if l.remote_id == target.remote_id => Link::AlreadyLinked,
+                        Some(_) => Link::Conflict,
+                    },
+                }
+            }
+        };
+        (self.scanned)();
+        Ok(Placed {
+            placed,
+            unreadable,
+            work,
+            link,
+        })
+    }
+
+    /// The work stored at `path` in the downloads folder, after a scan.
+    fn work_at(&self, root: &Path, path: &Path) -> Result<Option<WorkId>, PlaceError> {
+        let stored = worker::stored_folder(&self.store, root);
+        let Some(folder) = self.store.folders()?.into_iter().find(|f| f.path == stored) else {
+            return Ok(None);
+        };
+        Ok(self
+            .store
+            .works(Some(folder.id))?
+            .into_iter()
+            .find(|w| w.path == path)
+            .map(|w| w.id))
+    }
+
+    /// Settles the intents a crash left: each is confirmed when the file
+    /// there is the engine's copy, and dropped otherwise.
+    fn reconcile(&self, root: &Path, download: &Download, engine: &Path) -> Result<(), PlaceError> {
+        let id = download.id;
+        for f in self.store.download_files(id)? {
+            let (FileStatus::Pending, Some(intent)) = (f.status, &f.intent) else {
+                continue;
+            };
+            let target = root.join(intent);
+            remove_part(root, intent, id, f.index);
+            match ours(&engine.join(&f.rel_path), f.size, &target)
+                .map_err(io_error("check a placed file"))?
+            {
+                Some(hash) => {
+                    let modified = modified(&target).map_err(io_error("read a placed file"))?;
+                    self.store.download_mark_file(
+                        id,
+                        f.index,
+                        domain::download::Placement::Placed(PlacedFile {
+                            path: intent.clone(),
+                            modified,
+                            hash,
+                        }),
+                    )?;
+                }
+                None => {
+                    self.store.download_drop_intent(id, f.index)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The work folder, opened, and its name: the one an earlier run
+    /// used, the local work's own folder here, or one named after the
+    /// work's title; created if missing.
+    fn work_dir(
+        &self,
+        root_path: &Path,
+        root: &OwnedFd,
+        download: &Download,
+        files: &[DownloadFile],
+    ) -> Result<(String, OwnedFd), PlaceError> {
+        let base = match earlier_folder(files) {
+            Some(name) => name,
+            None => self.existing_work(root_path, download)?.unwrap_or_else(|| {
+                download
+                    .work_title
+                    .as_deref()
+                    .and_then(names::work_folder)
+                    .or_else(|| self.local_title(download))
+                    .unwrap_or_else(|| names::fallback_folder(download.id.raw()))
+            }),
+        };
+        for n in 1..=names::MAX_SUFFIX {
+            let name = names::attempt(&base, n, "");
+            if let Some(fd) = self.dir_at(root_path, root, &name, Path::new(&name))? {
+                return Ok((name, fd));
+            }
+        }
+        Err(PlaceError::Io(
+            "find a free folder name",
+            io::ErrorKind::AlreadyExists,
+        ))
+    }
+
+    /// The folder `name` in `parent` (at `rel` from the downloads
+    /// folder), opened without following a link, and created (and
+    /// recorded) if missing. `None` when something else has that name.
+    fn dir_at(
+        &self,
+        root: &Path,
+        parent: &OwnedFd,
+        name: &str,
+        rel: &Path,
+    ) -> Result<Option<OwnedFd>, PlaceError> {
+        match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o755)) {
+            Ok(()) => {
+                // Recorded right after: a crash in between leaves at worst
+                // an empty folder Teno will not remove.
+                self.store
+                    .download_folder_created(MediaKind::Manga, root, rel, now())?;
+                rustix::fs::fsync(parent).map_err(errno("sync the downloads folder"))?;
+            }
+            Err(Errno::EXIST) => {}
+            Err(e) => return Err(errno("create a work folder")(e)),
+        }
+        match open_dir_at(parent, name) {
+            Ok(fd) => Ok(Some(fd)),
+            Err(Errno::NOTDIR | Errno::LOOP) => Ok(None),
+            Err(e) => Err(errno("open a work folder")(e)),
+        }
+    }
+
+    /// A local work's folder in the downloads folder to place into: the
+    /// download's own local work, or one linked to its tracker entry.
+    fn existing_work(
+        &self,
+        root: &Path,
+        download: &Download,
+    ) -> Result<Option<String>, PlaceError> {
+        let stored = worker::stored_folder(&self.store, root);
+        let Some(folder) = self.store.folders()?.into_iter().find(|f| f.path == stored) else {
+            return Ok(None);
+        };
+        let mut candidates: Vec<WorkId> = download.work.into_iter().collect();
+        if let Some(target) = &download.target {
+            candidates.extend(
+                self.store
+                    .works_linked_to(&target.tracker, &target.remote_id)?,
+            );
+        }
+        for id in candidates {
+            let Some(work) = self.store.work(id)? else {
+                continue;
+            };
+            let mut parts = work.path.components();
+            let (Some(Component::Normal(name)), None) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let is_dir = std::fs::symlink_metadata(root.join(name)).is_ok_and(|m| m.is_dir());
+            if work.folder == folder.id && is_dir {
+                return Ok(Some(name.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The local work's title, cleaned, when the download has one.
+    fn local_title(&self, download: &Download) -> Option<String> {
+        let work = self.store.work(download.work?).ok()??;
+        names::work_folder(&work.title)
+    }
+
+    fn mark_unreadable(&self, id: DownloadId, index: u32) -> Result<(), PlaceError> {
+        self.store
+            .download_mark_file(id, index, domain::download::Placement::Unreadable)
+            .map_err(|e| match e {
+                storage::Error::Invalid(_) => PlaceError::Gone,
+                other => other.into(),
+            })
+    }
+
+    /// Places the pending books, each checked with the reader first.
+    fn place_books(&self, job: &Job<'_>, pending: &[&DownloadFile]) -> Result<(), PlaceError> {
+        for f in pending {
+            let Some(ext) = extension(&f.rel_path).filter(|e| BOOKS.contains(&e.as_str())) else {
+                continue;
+            };
+            let source = job.engine.join(&f.rel_path);
+            if !book_readable(&source) {
+                self.mark_unreadable(job.download.id, f.index)?;
+                continue;
+            }
+            let original = file_name(&f.rel_path);
+            let stem = names::book_stem(job.work_name, &original);
+            self.place_file(job, f, job.work, Path::new(job.work_name), &stem, &ext)?;
+        }
+        Ok(())
+    }
+
+    /// Places the pending images, a folder of pages for each folder of
+    /// them in the torrent.
+    fn place_images(&self, job: &Job<'_>, files: &[DownloadFile]) -> Result<(), PlaceError> {
+        let mut groups: BTreeMap<PathBuf, Vec<&DownloadFile>> = BTreeMap::new();
+        for f in files.iter().filter(|f| f.selected) {
+            if extension(&f.rel_path).is_some_and(|e| IMAGES.contains(&e.as_str())) {
+                let parent = f.rel_path.parent().unwrap_or(Path::new("")).to_owned();
+                groups.entry(parent).or_default().push(f);
+            }
+        }
+        let limits = BookLimits::default();
+        for (parent, mut group) in groups {
+            if !group.iter().any(|f| f.status == FileStatus::Pending) {
+                continue;
+            }
+            group.sort_by(|a, b| {
+                reader::natural_cmp(&file_name(&a.rel_path), &file_name(&b.rel_path))
+            });
+            let too_many = u64::try_from(group.len()).unwrap_or(u64::MAX) > limits.max_entries;
+            let (chapter_rel, chapter) = self.chapter_dir(job, &parent, &group)?;
+            for (i, f) in group.iter().enumerate() {
+                if f.status != FileStatus::Pending {
+                    continue;
+                }
+                let source = job.engine.join(&f.rel_path);
+                let ext = extension(&f.rel_path).unwrap_or_default();
+                if too_many || !image_readable(&source, f.size, &limits) {
+                    self.mark_unreadable(job.download.id, f.index)?;
+                    continue;
+                }
+                let stem = names::page(i, group.len());
+                self.place_file(job, f, &chapter, &chapter_rel, &stem, &ext)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The folder of pages for the images of `group`: the one an earlier
+    /// run used, or a new one named after the work and the torrent's
+    /// folder name.
+    fn chapter_dir(
+        &self,
+        job: &Job<'_>,
+        parent: &Path,
+        group: &[&DownloadFile],
+    ) -> Result<(PathBuf, OwnedFd), PlaceError> {
+        let earlier = group.iter().find_map(|f| {
+            let path = f.placed.as_ref().map(|p| &p.path).or(f.intent.as_ref())?;
+            let mut parts = path.components();
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(Component::Normal(w)), Some(Component::Normal(c)), Some(_), None)
+                    if w == job.work_name =>
+                {
+                    c.to_str().map(str::to_owned)
+                }
+                _ => None,
+            }
+        });
+        if let Some(name) = earlier
+            && let Ok(fd) = open_dir_at(job.work, &name)
+        {
+            return Ok((Path::new(job.work_name).join(&name), fd));
+        }
+        let original = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let stem = names::book_stem(job.work_name, original);
+        for n in 1..=names::MAX_SUFFIX {
+            let name = names::attempt(&stem, n, "");
+            let rel = Path::new(job.work_name).join(&name);
+            // A new folder only: a folder of the user's is never filled.
+            match rustix::fs::mkdirat(job.work, name.as_str(), Mode::from_raw_mode(0o755)) {
+                Ok(()) => {
+                    self.store
+                        .download_folder_created(MediaKind::Manga, job.root, &rel, now())?;
+                    rustix::fs::fsync(job.work).map_err(errno("sync a work folder"))?;
+                    let fd = open_dir_at(job.work, &name).map_err(errno("open a page folder"))?;
+                    return Ok((rel, fd));
+                }
+                Err(Errno::EXIST) => {}
+                Err(e) => return Err(errno("create a page folder")(e)),
+            }
+        }
+        Err(PlaceError::Io(
+            "find a free folder name",
+            io::ErrorKind::AlreadyExists,
+        ))
+    }
+
+    /// Places one file as `<stem>.<ext>` in `dir` (at `dir_rel` from the
+    /// downloads folder), or the first free ` (n)` after it: the intent
+    /// recorded, the file made, the placement recorded.
+    fn place_file(
+        &self,
+        job: &Job<'_>,
+        f: &DownloadFile,
+        dir: &OwnedFd,
+        dir_rel: &Path,
+        stem: &str,
+        ext: &str,
+    ) -> Result<(), PlaceError> {
+        let id = job.download.id;
+        let source = job.engine.join(&f.rel_path);
+        for n in 1..=names::MAX_SUFFIX {
+            let name = names::attempt(stem, n, ext);
+            if exists_at(dir, &name) {
+                continue;
+            }
+            let rel = dir_rel.join(&name);
+            match self.store.download_intend_placement(id, f.index, &rel) {
+                Ok(()) => {}
+                // Taken by another record, or the download was removed.
+                Err(storage::Error::Invalid(_)) => {
+                    if self.gone(id)? {
+                        return Err(PlaceError::Gone);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let part = part_name(id, f.index);
+            let Some(hash) = put(&source, f.size, dir, &name, &part, self.disk.hard_links())?
+            else {
+                continue;
+            };
+            let modified =
+                modified(&job.root.join(&rel)).map_err(io_error("read a placed file"))?;
+            let recorded = self.store.download_mark_file(
+                id,
+                f.index,
+                domain::download::Placement::Placed(PlacedFile {
+                    path: rel,
+                    modified,
+                    hash,
+                }),
+            );
+            return match recorded {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    // Removed meanwhile: the file is ours, made just now.
+                    let _ = rustix::fs::unlinkat(dir, name.as_str(), AtFlags::empty());
+                    if self.gone(id)? {
+                        Err(PlaceError::Gone)
+                    } else {
+                        Err(e.into())
+                    }
+                }
+            };
+        }
+        Err(PlaceError::Io(
+            "find a free file name",
+            io::ErrorKind::AlreadyExists,
+        ))
+    }
+
+    fn gone(&self, id: DownloadId) -> Result<bool, PlaceError> {
+        Ok(self
+            .store
+            .download(id)?
+            .is_none_or(|d| d.state == DownloadState::Removed))
+    }
+}
+
+/// What one placement run works on.
+struct Job<'a> {
+    /// The downloads folder this download is placed into.
+    root: &'a Path,
+    download: &'a Download,
+    engine: &'a Path,
+    work: &'a OwnedFd,
+    work_name: &'a str,
+}
+
+impl LibraryCopy for Placement {
+    /// Deletes what placement put in the library for the removed
+    /// `download`: each recorded file still as it was placed, then the
+    /// folders placement created, once empty. Returns whether nothing is
+    /// left to do, so the download's records can go.
+    fn delete(&self, download: &Download) -> bool {
+        let _busy = self.lock();
+        if download.kind != MediaKind::Manga {
+            return true;
+        }
+        // Paths are read against the folder they were placed into, never
+        // the setting as it is now. Without one, nothing was placed.
+        let Some(root) = download.library_root.as_deref() else {
+            return true;
+        };
+        if !root.is_dir() {
+            return false;
+        }
+        let Ok(files) = self.store.download_files(download.id) else {
+            return false;
+        };
+        let engine = self.engine_root.join(download.info_hash.to_string());
+        let mut done = true;
+        let mut folders = BTreeSet::new();
+        let mut deleted = false;
+        for f in &files {
+            let (rel, still_ours) = match (&f.placed, &f.intent) {
+                (Some(placed), _) => (&placed.path, still_placed(root, f, placed)),
+                (None, Some(intent)) => {
+                    remove_part(root, intent, download.id, f.index);
+                    let ours = ours(&engine.join(&f.rel_path), f.size, &root.join(intent));
+                    (intent, ours.is_ok_and(|h| h.is_some()))
+                }
+                (None, None) => continue,
+            };
+            folders.extend(
+                rel.ancestors()
+                    .skip(1)
+                    .filter(|a| !a.as_os_str().is_empty())
+                    .map(Path::to_owned),
+            );
+            if !still_ours {
+                continue;
+            }
+            match std::fs::remove_file(root.join(rel)) {
+                Ok(()) => deleted = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "cannot delete a placed file of {}: {}",
+                        download.id,
+                        e.kind()
+                    );
+                    done = false;
+                }
+            }
+        }
+        let created: BTreeSet<PathBuf> = self
+            .store
+            .download_folders_created(MediaKind::Manga, root)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut folders: Vec<PathBuf> = folders
+            .into_iter()
+            .filter(|f| created.contains(f))
+            .collect();
+        folders.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
+        for folder in folders {
+            let gone = match std::fs::remove_dir(root.join(&folder)) {
+                Ok(()) => true,
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+            };
+            if gone
+                && let Err(e) = self
+                    .store
+                    .download_folder_forget(MediaKind::Manga, root, &folder)
+            {
+                tracing::warn!("cannot forget a removed work folder: {e}");
+            }
+        }
+        if deleted {
+            match worker::scan_folder(&self.store, root) {
+                Ok(_) => (self.scanned)(),
+                Err(e) => tracing::warn!("cannot scan the downloads folder: {e}"),
+            }
+        }
+        done
+    }
+}
+
+impl Hooks for Placement {
+    fn files_complete(&self, download: DownloadId) {
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("download-place".into())
+            .spawn(move || me.run(download));
+        if let Err(e) = spawned {
+            tracing::error!("cannot place {download}: {e}");
+        }
+    }
+}
+
+fn now() -> Timestamp {
+    Timestamp::from_system_time(SystemTime::now())
+}
+
+/// The work folder an earlier run placed into, from the records.
+fn earlier_folder(files: &[DownloadFile]) -> Option<String> {
+    files.iter().find_map(|f| {
+        let path = f.placed.as_ref().map(|p| &p.path).or(f.intent.as_ref())?;
+        match path.components().next()? {
+            Component::Normal(name) => name.to_str().map(str::to_owned),
+            _ => None,
+        }
+    })
+}
+
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// The temporary name a copy of file `index` of `id` is written under,
+/// hidden from the scanner, and ours by its name alone.
+fn part_name(id: DownloadId, index: u32) -> String {
+    format!(".teno-{}-{index}.part", id.raw())
+}
+
+/// Deletes a copy's temporary file a crash left next to `intent`.
+fn remove_part(root: &Path, intent: &Path, id: DownloadId, index: u32) {
+    let Some(parent) = intent.parent() else {
+        return;
+    };
+    let Ok(dir) = open_rel_dir(root, parent) else {
+        return;
+    };
+    let _ = rustix::fs::unlinkat(&dir, part_name(id, index).as_str(), AtFlags::empty());
+}
+
+/// Whether a book opens with the reader's limits and has pages.
+fn book_readable(path: &Path) -> bool {
+    match reader::open(path, BookLimits::default()) {
+        Ok(book) => !book.pages().is_empty(),
+        Err(e) => {
+            tracing::info!("a downloaded book is not readable: {e}");
+            false
+        }
+    }
+}
+
+/// Whether an image is within the book and image limits by its header.
+fn image_readable(path: &Path, size: u64, book: &BookLimits) -> bool {
+    if size == 0 || size > book.max_entry_size {
+        return false;
+    }
+    let limits = ImageLimits::default();
+    let Ok(file) = reader::open_file(path) else {
+        return false;
+    };
+    let Ok(guessed) = image::ImageReader::new(BufReader::new(file)).with_guessed_format() else {
+        return false;
+    };
+    let Ok((width, height)) = guessed.into_dimensions() else {
+        return false;
+    };
+    width > 0
+        && height > 0
+        && width <= limits.max_side
+        && height <= limits.max_side
+        && u64::from(width) * u64::from(height) <= limits.max_pixels
+}
+
+fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+    Ok(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+fn open_dir_at(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Errno> {
+    rustix::fs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// The folder at `rel` from `root`, each step opened without following
+/// a link.
+fn open_rel_dir(root: &Path, rel: &Path) -> io::Result<OwnedFd> {
+    let mut dir = open_dir(root)?;
+    for part in rel.components() {
+        let Component::Normal(name) = part else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        dir = rustix::fs::openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+    }
+    Ok(dir)
+}
+
+/// Whether anything at all, a dangling link included, has `name` in `dir`.
+fn exists_at(dir: &OwnedFd, name: &str) -> bool {
+    !matches!(
+        rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW),
+        Err(Errno::NOENT)
+    )
+}
+
+/// The modification time as the scanner reads it.
+fn modified(path: &Path) -> io::Result<Timestamp> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(meta
+        .modified()
+        .map_or(Timestamp::EPOCH, Timestamp::from_system_time))
+}
+
+/// SHA-256 of what `reader` holds: the scanner's digest.
+fn digest(mut reader: impl Read, mut sink: Option<&mut File>) -> io::Result<ContentHash> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        if let Some(out) = sink.as_deref_mut() {
+            out.write_all(&buf[..n])?;
+        }
+    }
+    Ok(ContentHash::from_bytes(hasher.finalize().into()))
+}
+
+fn hash_path(path: &Path) -> io::Result<ContentHash> {
+    digest(reader::open_file(path)?, None)
+}
+
+/// Whether the file at `placed` is the engine's copy at `source`, of
+/// `size` bytes: the same inode (a hard link), or the same size and
+/// content (a copy). Its digest when it is.
+fn ours(source: &Path, size: u64, placed: &Path) -> io::Result<Option<ContentHash>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = match std::fs::symlink_metadata(placed) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let engine = match std::fs::symlink_metadata(source) {
+        Ok(meta) if meta.is_file() => meta,
+        // Without the engine's copy, nothing can be told apart.
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if (found.dev(), found.ino()) == (engine.dev(), engine.ino()) {
+        return hash_path(source).map(Some);
+    }
+    if found.len() != size || engine.len() != size {
+        return Ok(None);
+    }
+    let (a, b) = (hash_path(placed)?, hash_path(source)?);
+    Ok((a == b).then_some(a))
+}
+
+/// Whether a placed file is still what was placed: size, modification
+/// time and content.
+fn still_placed(root: &Path, f: &DownloadFile, placed: &PlacedFile) -> bool {
+    let path = root.join(&placed.path);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    meta.is_file()
+        && meta.len() == f.size
+        && modified(&path).is_ok_and(|m| m == placed.modified)
+        && hash_path(&path).is_ok_and(|h| h == placed.hash)
+}
+
+/// Makes `name` in `dir` the engine's file `source` of `size` bytes,
+/// never over anything: a hard link when `link` and the file system
+/// allow it, else a copy through the temporary `part`. Returns its digest,
+/// or `None` when the name was taken meanwhile.
+fn put(
+    source: &Path,
+    size: u64,
+    dir: &OwnedFd,
+    name: &str,
+    part: &str,
+    link: bool,
+) -> Result<Option<ContentHash>, PlaceError> {
+    let file = reader::open_file(source).map_err(io_error("open a downloaded file"))?;
+    let meta = rustix::fs::fstat(&file).map_err(errno("read a downloaded file"))?;
+    if u64::try_from(meta.st_size).ok() != Some(size) {
+        return Err(PlaceError::Io(
+            "read a downloaded file",
+            io::ErrorKind::InvalidData,
+        ));
+    }
+    if link {
+        match rustix::fs::linkat(rustix::fs::CWD, source, dir, name, AtFlags::empty()) {
+            Ok(()) => {
+                let placed = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(errno("read a placed file"))?;
+                if (placed.st_dev, placed.st_ino) != (meta.st_dev, meta.st_ino) {
+                    // Swapped since; not ours to touch.
+                    return Ok(None);
+                }
+                no_exec(dir, name, placed.st_mode)?;
+                rustix::fs::fsync(dir).map_err(errno("sync a work folder"))?;
+                return digest(file, None)
+                    .map(Some)
+                    .map_err(io_error("read a downloaded file"));
+            }
+            Err(Errno::EXIST) => return Ok(None),
+            Err(Errno::XDEV | Errno::PERM | Errno::NOTSUP | Errno::MLINK | Errno::ACCESS) => {}
+            Err(e) => return Err(errno("link a downloaded file")(e)),
+        }
+    }
+    let _ = rustix::fs::unlinkat(dir, part, AtFlags::empty());
+    let out = rustix::fs::openat(
+        dir,
+        part,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )
+    .map_err(errno("create a file in the library"))?;
+    let mut out = File::from(out);
+    let copied = digest(file.take(size), Some(&mut out)).and_then(|hash| {
+        out.sync_all()?;
+        Ok(hash)
+    });
+    let unlink_part = || {
+        let _ = rustix::fs::unlinkat(dir, part, AtFlags::empty());
+    };
+    let hash = match copied {
+        Ok(hash) => hash,
+        Err(e) => {
+            unlink_part();
+            return Err(PlaceError::Io("copy a downloaded file", e.kind()));
+        }
+    };
+    drop(out);
+    match rustix::fs::renameat_with(dir, part, dir, name, RenameFlags::NOREPLACE) {
+        Ok(()) => {}
+        Err(Errno::EXIST) => {
+            unlink_part();
+            return Ok(None);
+        }
+        // A file system without the flag: a hard link of the temporary
+        // file fails the same way on a taken name.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
+            let linked = rustix::fs::linkat(dir, part, dir, name, AtFlags::empty());
+            unlink_part();
+            match linked {
+                Ok(()) => {}
+                Err(Errno::EXIST) => return Ok(None),
+                Err(e) => return Err(errno("place a copied file")(e)),
+            }
+        }
+        Err(e) => {
+            unlink_part();
+            return Err(errno("place a copied file")(e));
+        }
+    }
+    rustix::fs::fsync(dir).map_err(errno("sync a work folder"))?;
+    Ok(Some(hash))
+}
+
+/// Takes the executable bits off a placed file.
+fn no_exec(dir: &OwnedFd, name: &str, mode: u32) -> Result<(), PlaceError> {
+    if mode & 0o111 == 0 {
+        return Ok(());
+    }
+    rustix::fs::chmodat(
+        dir.as_fd(),
+        name,
+        Mode::from_raw_mode((mode & 0o7777) & !0o111),
+        AtFlags::empty(),
+    )
+    .map_err(errno("set a placed file's mode"))
+}

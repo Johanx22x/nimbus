@@ -1048,5 +1048,7 @@ download-error-feed-gone = The feed this came from was deleted or turned off, so
 download-error-not-now = That cannot be done with the download as it is now.
 download-error-other = The download could not go ahead: { $reason }
 download-held-folder-unavailable = The downloads folder is not there, as when its disk is not connected. It goes on once the folder is back.
+download-held-no-space = There is not enough free space to add its files to the library: { $margin } must stay free. Free some space; it tries again on the next start, or when you retry.
+download-held-not-placed = Its files could not be added to the library yet. It tries again on the next start, or when you retry.
 download-error-folder-unavailable = The downloads folder is not there, as when its disk is not connected. Connect it and try again.
 download-failed-files-missing = Some of its files were deleted or changed, so it was not downloaded again. Remove it, or add it again to start over.

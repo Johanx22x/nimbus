@@ -35,7 +35,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`, app) |
 | ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API, cover images and feeds | in use (`tracker`, `fetch`, `sources`) |
 | url | MIT OR Apache-2.0 | Validating feed URL templates and feed links (already in the tree through ureq) | in use (`sources`) |
-| icu_normalizer | Unicode-3.0 | NFKC normalisation, so torrent paths that a file system would merge (case, NFC and NFD, compatibility forms) are refused as collisions; release titles compared with a work's titles (ADR 0021). Already in the tree through url's IDNA support | in use (`torrent`, `parser`) |
+| icu_normalizer | Unicode-3.0 | NFKC normalisation, so torrent paths that a file system would merge (case, NFC and NFD, compatibility forms) are refused as collisions; release titles compared with a work's titles (ADR 0021). Already in the tree through url's IDNA support; also NFC for the names placement gives library files (ADR 0020) | in use (`torrent`, `parser`, `app`) |
 | icu_properties | Unicode-3.0 | Unicode general categories, so marks stay in their word when release titles are compared (ADR 0021). Already in the tree through icu_normalizer | in use (`parser`) |
 | rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`, `sources`) |
 | aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`, `sources`) |

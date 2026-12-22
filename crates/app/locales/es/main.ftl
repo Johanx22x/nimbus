@@ -1056,5 +1056,7 @@ download-error-feed-gone = La fuente de la que venía se borró o se desactivó,
 download-error-not-now = Eso no se puede hacer con la descarga tal como está ahora.
 download-error-other = La descarga no pudo seguir: { $reason }
 download-held-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Seguirá cuando vuelva la carpeta.
+download-held-no-space = No hay espacio libre suficiente para añadir sus archivos a la biblioteca: deben quedar { $margin } libres. Libera espacio; se vuelve a intentar al iniciar de nuevo o cuando lo reintentes.
+download-held-not-placed = Todavía no se pudieron añadir sus archivos a la biblioteca. Se vuelve a intentar al iniciar de nuevo o cuando lo reintentes.
 download-error-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Conéctalo y vuelve a intentarlo.
 download-failed-files-missing = Se borraron o cambiaron algunos de sus archivos, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.

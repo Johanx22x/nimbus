@@ -159,7 +159,13 @@ layout into the second, and whether seeding can continue meanwhile.
   placed file went, and the work folders Teno created (`downloads`,
   `download_files`, `download_folders` in
   `crates/storage/src/schema.rs`); the engine's own fast-resume files
-  stay out of the database.
+  stay out of the database. A download also records the work's title as
+  started (`work_title`), which names the work folder on any later
+  start, and the managed folder it was first placed into
+  (`library_root`): the setting may move later, and placed paths and
+  the work folders Teno created (`download_folders.root`) are always
+  read against the root they were placed in, never the setting as it is
+  now. Placement is `crates/app/src/services/placement.rs`.
 - A user who already keeps manga in `~/Manga` sees downloads appear next
   to their own series; a series folder of the same name is shared, and
   Teno's files in it are told apart only by the database, not by name.
