@@ -146,3 +146,8 @@ maintainer. Its files carry the plain MPL-2.0 header, without the
   Nothing is read from the group's bracket, and nothing is guessed: no
   word, no language. Such a bracket is generic, so `[English]` is no
   longer taken for a group. Languages never change a score.
+- 2026-12-22, anime: M3 built its own anime parser (`parser::anime`)
+  rather than anitomy-ng, as [ADR-0023](0023-anime-release-names-and-episode-mapping.md)
+  records (accepted by the maintainer's delegation, 2026-12-22). The
+  "anitomy-ng stays planned for M3" point above is superseded: it is not
+  used, and the register lists it as considered and left out.
