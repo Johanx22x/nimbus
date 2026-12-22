@@ -98,6 +98,7 @@ outside the main workspace with its own lock file:
 | `magnet` | A magnet link: parse, rebuild, parse again (`domain::magnet`) |
 | `engine_state` | A saved state file (format 1 or 2) against a saved .torrent, as the next start reads it (`torrent`) |
 | `placement_name` | A work title and a torrent's file name: the folder and file names placement makes (`app`) |
+| `container_sniff` | A video file's first bytes: the Matroska, WebM and MP4 magic check (`domain`) |
 
 They need [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and a
 nightly compiler. With only a stable one, `RUSTC_BOOTSTRAP=1` lets it take

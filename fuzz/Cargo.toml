@@ -168,3 +168,10 @@ path = "fuzz_targets/placement_name.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "container_sniff"
+path = "fuzz_targets/container_sniff.rs"
+test = false
+doc = false
+bench = false
