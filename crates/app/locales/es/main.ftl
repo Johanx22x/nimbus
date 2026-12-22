@@ -1097,6 +1097,6 @@ network-error-rate-high = Supera el límite más alto.
 network-error-ratio = Escribe un número como 1 o 1,5.
 network-error-ratio-high = El ratio puede ser como mucho 100.
 network-error-hours-high = Como mucho 8760 horas, un año.
-network-error-port = Escribe un puerto del 1 al 65535.
+network-error-port = Escribe un puerto del 1024 al 65535.
 network-error-port-order = El último puerto no puede ser menor que el primero.
 network-error-apply = El motor de descargas no aceptó los ajustes nuevos.

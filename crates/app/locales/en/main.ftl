@@ -1089,6 +1089,6 @@ network-error-rate-high = That is more than the highest limit.
 network-error-ratio = Enter a number such as 1 or 1.5.
 network-error-ratio-high = The ratio can be at most 100.
 network-error-hours-high = At most 8760 hours, one year.
-network-error-port = Enter a port from 1 to 65535.
+network-error-port = Enter a port from 1024 to 65535.
 network-error-port-order = The last port must not be below the first.
 network-error-apply = The download engine did not take the new settings.

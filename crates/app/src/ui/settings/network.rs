@@ -214,10 +214,13 @@ pub fn parse_ratio(text: &str) -> Result<Option<u32>, &'static str> {
 ///
 /// # Errors
 ///
-/// The message id for anything but a port from 1 to 65535.
+/// The message id for anything but a port from
+/// [`PortRange::MIN_PORT`] to 65535.
 pub fn parse_port(text: &str) -> Result<u16, &'static str> {
     match whole(text, u32::from(u16::MAX), "network-error-port") {
-        Ok(Some(n)) if n > 0 => u16::try_from(n).map_err(|_| "network-error-port"),
+        Ok(Some(n)) if n >= u32::from(PortRange::MIN_PORT) => {
+            u16::try_from(n).map_err(|_| "network-error-port")
+        }
         _ => Err("network-error-port"),
     }
 }

@@ -114,10 +114,15 @@ impl PortRange {
         to: 6889,
     };
 
-    /// Whether the engine can use it: no port 0, `from` up to `to`.
+    /// The lowest port listened on: those below need privileges the app
+    /// does not have, so a listener there could never start.
+    pub const MIN_PORT: u16 = 1024;
+
+    /// Whether the engine can use it: no port below
+    /// [`PortRange::MIN_PORT`], `from` up to `to`.
     #[must_use]
     pub fn is_valid(self) -> bool {
-        self.from != 0 && self.from <= self.to
+        self.from >= Self::MIN_PORT && self.from <= self.to
     }
 }
 
@@ -1153,6 +1158,27 @@ mod tests {
             );
             assert_eq!(store.get().network, NetworkPrefs::default(), "{network}");
         }
+    }
+
+    #[test]
+    fn ports_below_1024_are_not_used() {
+        let low = NetworkPrefs {
+            listen: true,
+            ports: PortRange { from: 80, to: 90 },
+            ..NetworkPrefs::default()
+        };
+        assert!(!low.ports.is_valid());
+        assert!(matches!(
+            low.engine_settings().listen,
+            torrent::Listen::On { ref ports, .. } if *ports == (6881..=6889)
+        ));
+        assert!(
+            PortRange {
+                from: 1024,
+                to: 1024
+            }
+            .is_valid()
+        );
     }
 
     #[test]

@@ -38,6 +38,8 @@ struct FakeControl {
     calls: Mutex<Vec<NetworkSettings>>,
     root: Mutex<PathBuf>,
     in_use: Mutex<bool>,
+    /// The engine refuses every change.
+    refuse: Mutex<bool>,
 }
 
 impl NetworkControl for FakeControl {
@@ -47,6 +49,9 @@ impl NetworkControl for FakeControl {
 
     fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError> {
         self.calls.lock().unwrap().push(settings.clone());
+        if *self.refuse.lock().unwrap() {
+            return Err(DownloadError::Engine(torrent::EngineError::Cancelled));
+        }
         Ok(self.engine.set_network(settings)?)
     }
 
@@ -99,6 +104,7 @@ fn open(cx: &mut TestAppContext) -> Screen<'_> {
         calls: Mutex::new(Vec::new()),
         root: Mutex::new(dir.path().join("Manga").join(".engine")),
         in_use: Mutex::new(false),
+        refuse: Mutex::new(false),
     });
     let services = cx.new(|_| Services::detached());
     let (host, cx) = cx.add_window_view(move |window, cx| {
@@ -367,8 +373,14 @@ fn wrong_numbers_are_said_under_their_field_and_not_applied(cx: &mut TestAppCont
     s.type_in(Number::PortFrom, "70000", Duration::ZERO);
     assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
     assert!(s.drawn("network-port-from-error").is_some());
+    s.type_in(Number::PortFrom, "80", Duration::ZERO);
+    assert_eq!(
+        s.error(Number::PortFrom),
+        Some("network-error-port"),
+        "privileged"
+    );
     s.type_in(Number::PortFrom, "9000", Duration::ZERO);
-    s.type_in(Number::PortTo, "10", Duration::ZERO);
+    s.type_in(Number::PortTo, "8000", Duration::ZERO);
     assert_eq!(s.error(Number::PortTo), Some("network-error-port-order"));
     s.settle();
     assert_eq!(s.calls(), applied);
@@ -514,6 +526,8 @@ fn numbers_read_as_typed() {
     assert_eq!(ratio_text(105), "1.05");
     assert_eq!(parse_port("6881"), Ok(6881));
     assert_eq!(parse_port("0"), Err("network-error-port"));
+    assert_eq!(parse_port("1023"), Err("network-error-port"), "privileged");
+    assert_eq!(parse_port("1024"), Ok(1024));
     assert_eq!(parse_port("65536"), Err("network-error-port"));
     assert_eq!(parse_port(""), Err("network-error-port"));
 }
