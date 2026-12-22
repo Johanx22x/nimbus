@@ -142,7 +142,7 @@ fn an_episode_plays_with_its_subtitles_and_title() {
     assert!(!stream);
     assert_eq!(start, None);
     assert_eq!(subtitles, 1);
-    assert_eq!(fx.playback.playing(), Some(one));
+    assert_eq!(fx.playback.playing(), Some(Episode::Chapter(one)));
     fx.play(two);
     let Call::Open { subtitles, .. } = fx.last_open() else {
         unreachable!()
@@ -249,13 +249,13 @@ fn only_a_library_video_plays() {
         b"#EXTM3U\nhttp://198.51.100.1/x\n",
     )
     .unwrap();
-    assert_eq!(
+    assert!(matches!(
         fx.playback.play_chapter(one, "Example Anime - 1"),
         Err(PlaybackError::NotPlayable)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         fx.playback.play_chapter(ChapterId::from_raw(9999), "x"),
         Err(PlaybackError::NotFound)
-    );
+    ));
     assert_eq!(fx.player.calls(), Vec::new());
 }

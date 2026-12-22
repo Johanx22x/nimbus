@@ -1,0 +1,279 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A cached episode streamed to the scripted player through the
+//! download service, on the in-memory engine. Fictional names only.
+
+use std::os::unix::fs::DirBuilderExt as _;
+
+use domain::download::{AnimeFile, FileRole};
+use domain::library::CompanionRole;
+use domain::time::Timestamp;
+use player::{Call, FakeMedia, FakePlayer, LoadId, Player as _};
+use sha1::{Digest as _, Sha1};
+use torrent::Cancel;
+
+use super::*;
+use crate::services::playback::{Episode, Playback, PlaybackError, StoreSink, StreamedCompanion};
+
+/// A fictional two-file .torrent with real piece hashes, so the engine
+/// serves its bytes.
+fn real_torrent(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+    let all: Vec<u8> = files.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+    let mut info = b"d5:filesl".to_vec();
+    for (path, data) in files {
+        info.extend(format!("d6:lengthi{}e4:pathl", data.len()).bytes());
+        bencode_str(&mut info, path.as_bytes());
+        info.extend(b"ee");
+    }
+    info.push(b'e');
+    bencode_str(&mut info, b"name");
+    bencode_str(&mut info, name.as_bytes());
+    bencode_str(&mut info, b"piece length");
+    info.extend(format!("i{PIECE}e").bytes());
+    let pieces: Vec<u8> = all
+        .chunks(PIECE)
+        .flat_map(|c| Sha1::digest(c).to_vec())
+        .collect();
+    bencode_str(&mut info, b"pieces");
+    bencode_str(&mut info, &pieces);
+    info.push(b'e');
+    let mut out = b"d4:info".to_vec();
+    out.extend(info);
+    out.push(b'e');
+    out
+}
+
+/// Four pieces that start as Matroska.
+fn episode() -> Vec<u8> {
+    let mut out = crate::services::scan::video::tests::mkv();
+    out.extend((0..4 * PIECE - out.len()).map(|i| u8::try_from(i % 251).unwrap()));
+    out
+}
+
+const SUBS: &[u8] = b"[Script Info]\nTitle: Example\n";
+
+struct Streamed {
+    fx: Fixture,
+    id: DownloadId,
+    player: Arc<FakePlayer>,
+    playback: Playback,
+    data: Vec<u8>,
+}
+
+impl Streamed {
+    /// One cached episode and its subtitles, started as Play does, with
+    /// none of its bytes in yet.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir.path().join("cache/stream"))
+            .unwrap();
+        let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+        let fx = Fixture::build(
+            dir,
+            store,
+            Arc::new(NoLibrary),
+            Some((1 << 40, "cache/stream")),
+        );
+        let video = episode();
+        let bytes = real_torrent(
+            "Example Anime",
+            &[
+                ("Example Anime - 01.mkv", &video),
+                ("Example Anime - 01.ass", SUBS),
+            ],
+        );
+        let m = Metainfo::from_torrent(&bytes).unwrap();
+        let file = |role, companion_of| AnimeFile {
+            role,
+            companion_of,
+            season: None,
+            episodes: None,
+        };
+        let id = fx
+            .service
+            .start(StartRequest {
+                source: Source::Torrent(m.clone()),
+                metainfo: m,
+                selected: vec![0, 1],
+                work: Some(WorkKey {
+                    kind: RemoteKind::Anime,
+                    id: RemoteId(777),
+                }),
+                local_work: None,
+                work_title: Some("Example Anime".into()),
+                feed: None,
+                release_title: "Example Anime - 01".into(),
+                purpose: DownloadPurpose::Cache,
+                anime: BTreeMap::from([
+                    (0, file(FileRole::Video, None)),
+                    (1, file(FileRole::Subtitle, Some(0))),
+                ]),
+            })
+            .unwrap();
+        let player = Arc::new(FakePlayer::new());
+        let playback = Playback::new(
+            player.clone(),
+            fx.store.clone(),
+            Arc::new(StoreSink(fx.store.clone())),
+            Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+        )
+        .with_streams(fx.service.clone());
+        let data = [video.as_slice(), SUBS].concat();
+        Self {
+            fx,
+            id,
+            player,
+            playback,
+            data,
+        }
+    }
+
+    fn engine(&self) -> Arc<FakeEngine> {
+        self.fx.launcher.engine()
+    }
+
+    /// The first piece of the video in: enough to say what it is.
+    fn first_piece_in(&self) {
+        let hash = self.fx.hash(self.id);
+        self.engine().set_data(hash, self.data.clone()).unwrap();
+        self.engine().set_peers(hash, 1).unwrap();
+        self.engine().receive(hash, 0, 0..PIECE as u64).unwrap();
+    }
+
+    fn play(&self, file: usize) -> Result<LoadId, PlaybackError> {
+        self.player.script(FakeMedia::lasting(1440.0));
+        self.playback.play_stream(
+            self.id,
+            file,
+            &[StreamedCompanion {
+                file: 1,
+                role: CompanionRole::Subtitle,
+                language: Some("en".into()),
+                label: None,
+            }],
+            "Example Anime - 1",
+            &Cancel::new(),
+        )
+    }
+
+    fn playing(&self) -> bool {
+        self.fx.service.lock().playing.contains(&self.id)
+    }
+
+    fn pump(&self, by: Duration) {
+        let events = self.player.events();
+        self.player.advance(by);
+        while let Ok(event) = events.try_recv() {
+            self.playback.handle(&event);
+        }
+    }
+}
+
+/// Play streams the cached episode by a loopback URL with its
+/// subtitles, seeking by keyframes while it is incomplete; it is kept
+/// from eviction while it plays, and its position is saved on the file.
+#[test]
+fn a_cached_episode_streams_with_its_subtitles() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    let calls = s.player.calls();
+    let Some(Call::Open {
+        stream,
+        subtitles,
+        keyframe_seeks,
+        title,
+        ..
+    }) = calls.first().cloned()
+    else {
+        panic!("{calls:?}")
+    };
+    assert!(stream);
+    assert_eq!(subtitles, 1);
+    assert!(keyframe_seeks, "incomplete");
+    assert_eq!(title, "Example Anime - 1");
+    assert!(s.playing());
+    assert_eq!(
+        s.playback.playing(),
+        Some(Episode::Streamed {
+            download: s.id,
+            file: 0
+        })
+    );
+    s.pump(Duration::from_secs(3));
+    let files = s.fx.store.download_files(s.id).unwrap();
+    assert!(files[0].playback.is_some(), "{files:?}");
+}
+
+/// Ended, the episode no longer plays: the cap holds over it again, and
+/// what is still coming waits.
+#[test]
+fn an_ended_stream_lets_the_download_go() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    s.player.stop().unwrap();
+    s.pump(Duration::ZERO);
+    assert!(!s.playing());
+    assert_eq!(s.playback.playing(), None);
+    assert_eq!(s.fx.stored(s.id).state, DownloadState::Paused);
+}
+
+/// A file that does not start as a video never reaches the player, and
+/// the download is let go.
+#[test]
+fn a_stream_that_is_not_a_video_is_refused() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    let hash = s.fx.hash(s.id);
+    s.engine().complete(hash).unwrap();
+    assert!(matches!(s.play(1), Err(PlaybackError::Stream(_))));
+    assert_eq!(s.player.calls(), Vec::new());
+    assert!(!s.playing());
+}
+
+/// A whole file seeks exactly.
+#[test]
+fn a_whole_file_seeks_exactly() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.engine().complete(s.fx.hash(s.id)).unwrap();
+    s.play(0).expect("plays");
+    let Some(Call::Open { keyframe_seeks, .. }) = s.player.calls().first().cloned() else {
+        panic!()
+    };
+    assert!(!keyframe_seeks);
+}
+
+/// Without a stream server, streaming is refused before anything starts.
+#[test]
+fn playing_a_stream_needs_the_download_service() {
+    let s = Streamed::new();
+    let bare = Playback::new(
+        s.player.clone(),
+        s.fx.store.clone(),
+        Arc::new(StoreSink(s.fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    );
+    assert!(matches!(
+        bare.play_stream(s.id, 0, &[], "x", &Cancel::new()),
+        Err(PlaybackError::Stream(_))
+    ));
+    assert!(!s.playing());
+}
+
+/// Played again, the same download goes on playing: replacing its own
+/// stream does not let it go.
+#[test]
+fn playing_the_same_download_again_keeps_it_playing() {
+    let s = Streamed::new();
+    s.first_piece_in();
+    s.play(0).expect("plays");
+    s.play(0).expect("plays again");
+    s.pump(Duration::ZERO);
+    assert!(s.playing());
+}

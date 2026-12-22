@@ -19,6 +19,7 @@ use tracker::{MediaKind as RemoteKind, RemoteId};
 use super::*;
 
 mod cache;
+mod stream;
 
 const PIECE: usize = 16 * 1024;
 

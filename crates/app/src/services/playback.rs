@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use domain::episode::{PlaybackPosition, Watched};
-use domain::ids::ChapterId;
+use domain::ids::{ChapterId, DownloadId};
 use domain::library::CompanionRole;
 use domain::media::{SNIFF_LEN, sniff};
 use domain::playback::EpisodeProgress;
@@ -37,6 +37,9 @@ use domain::time::Timestamp;
 use player::ipc::MediaTime;
 use player::{EndReason, ExternalTrack, LoadId, Location, Media, Player, PlayerEvent, Snapshot};
 use storage::Store;
+use torrent::{Cancel, StreamHandle, StreamPhase};
+
+use super::downloads::{DownloadError, DownloadService};
 
 /// How often the position is saved while playing.
 pub const SAVE_EVERY: Duration = Duration::from_secs(10);
@@ -52,11 +55,26 @@ pub const RESUME_TAIL: Duration = Duration::from_secs(30);
 /// seek, saved at once.
 const SEEK_JUMP: Duration = Duration::from_secs(15);
 
+/// An episode that plays: a chapter of the library, or a video of a
+/// download still in the engine, streamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Episode {
+    /// A library file.
+    Chapter(ChapterId),
+    /// File `file` (its index in the torrent) of download `download`.
+    Streamed {
+        /// The download.
+        download: DownloadId,
+        /// The video's index in the torrent.
+        file: u32,
+    },
+}
+
 /// Where an episode's progress is written.
 pub trait ProgressSink: Send + Sync {
-    /// Records `progress` of `chapter`, with the tracker update it calls
+    /// Records `progress` of `episode`, with the tracker update it calls
     /// for. Errors are the sink's to report: playback goes on.
-    fn record(&self, chapter: ChapterId, progress: EpisodeProgress);
+    fn record(&self, episode: Episode, progress: EpisodeProgress);
 }
 
 /// Writes straight to the store, with no tracker: for a library with no
@@ -64,15 +82,79 @@ pub trait ProgressSink: Send + Sync {
 pub struct StoreSink(pub Store);
 
 impl ProgressSink for StoreSink {
-    fn record(&self, chapter: ChapterId, progress: EpisodeProgress) {
-        if let Err(e) = self.0.record_playback(chapter, progress, None) {
-            tracing::warn!("cannot record playback of {chapter}: {e}");
+    fn record(&self, episode: Episode, progress: EpisodeProgress) {
+        let written = match episode {
+            Episode::Chapter(chapter) => self.0.record_playback(chapter, progress, None).map(drop),
+            Episode::Streamed { download, file } => self
+                .0
+                .download_record_playback(download, file, progress)
+                .map(drop),
+        };
+        if let Err(e) = written {
+            tracing::warn!("cannot record playback of {episode:?}: {e}");
         }
     }
 }
 
-/// Why an episode cannot be played.
+/// The streams a played download is served by: in the app, the download
+/// service (ADR 0026).
+pub trait Streams: Send + Sync {
+    /// A cached download starts playing: never evicted while it plays,
+    /// and fetched again if it was left unfinished.
+    ///
+    /// # Errors
+    ///
+    /// What the download service failed with.
+    fn start(&self, download: DownloadId) -> Result<(), DownloadError>;
+
+    /// A stream of file `file` of `download`.
+    ///
+    /// # Errors
+    ///
+    /// What the download service or the engine failed with.
+    fn open(&self, download: DownloadId, file: usize) -> Result<StreamHandle, DownloadError>;
+
+    /// It stopped playing: one still coming is paused, and the cache's
+    /// cap holds again.
+    fn stop(&self, download: DownloadId);
+}
+
+impl Streams for DownloadService {
+    fn start(&self, download: DownloadId) -> Result<(), DownloadError> {
+        self.play_cached(download)
+    }
+
+    fn open(&self, download: DownloadId, file: usize) -> Result<StreamHandle, DownloadError> {
+        self.stream(download, file)
+    }
+
+    fn stop(&self, download: DownloadId) {
+        if let Err(e) = self.stop_playing(download) {
+            tracing::warn!("cannot settle {download} after playing it: {e}");
+        }
+    }
+}
+
+/// A file played beside a streamed video: subtitles or audio, by index
+/// in the same torrent.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedCompanion {
+    /// Its index in the torrent.
+    pub file: usize,
+    /// What it is.
+    pub role: CompanionRole,
+    /// Its language tag, if its name gave one.
+    pub language: Option<String>,
+    /// Its label, if its name gave one.
+    pub label: Option<String>,
+}
+
+/// How long a stream may take to deliver the bytes that say what it is,
+/// before playing is given up.
+pub const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Why an episode cannot be played.
+#[derive(Debug)]
 pub enum PlaybackError {
     /// No such episode, or its library folder is gone from the database.
     NotFound,
@@ -82,6 +164,8 @@ pub enum PlaybackError {
     Player,
     /// The database failed.
     Store,
+    /// The download or its stream failed.
+    Stream(DownloadError),
 }
 
 impl std::fmt::Display for PlaybackError {
@@ -91,6 +175,7 @@ impl std::fmt::Display for PlaybackError {
             Self::NotPlayable => "the file cannot be played",
             Self::Player => "the player refused the file",
             Self::Store => "the library could not be read",
+            Self::Stream(_) => "the episode could not be streamed",
         })
     }
 }
@@ -108,7 +193,7 @@ impl From<storage::Error> for PlaybackError {
 #[derive(Debug, Clone)]
 struct Playing {
     load: LoadId,
-    chapter: ChapterId,
+    episode: Episode,
     position: Option<MediaTime>,
     duration: Option<MediaTime>,
     paused: bool,
@@ -124,6 +209,10 @@ pub struct Playback {
     sink: Arc<dyn ProgressSink>,
     now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     playing: Mutex<Option<Playing>>,
+    /// The streams of what plays, kept open while it plays, with the
+    /// download they serve.
+    open: Mutex<Option<(DownloadId, Vec<StreamHandle>)>>,
+    streams: Option<Arc<dyn Streams>>,
 }
 
 impl Playback {
@@ -141,7 +230,16 @@ impl Playback {
             sink,
             now,
             playing: Mutex::new(None),
+            open: Mutex::new(None),
+            streams: None,
         }
+    }
+
+    /// Streams downloads through `streams` too.
+    #[must_use]
+    pub fn with_streams(mut self, streams: Arc<dyn Streams>) -> Self {
+        self.streams = Some(streams);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Playing>> {
@@ -150,8 +248,8 @@ impl Playback {
 
     /// The episode playing, if one is.
     #[must_use]
-    pub fn playing(&self) -> Option<ChapterId> {
-        self.lock().as_ref().map(|p| p.chapter)
+    pub fn playing(&self) -> Option<Episode> {
+        self.lock().as_ref().map(|p| p.episode)
     }
 
     /// Plays `chapter`, an episode of the library, shown as `title`,
@@ -182,13 +280,11 @@ impl Playback {
                 let Ok(location) = Location::file(&root.join(&companion.path)) else {
                     continue;
                 };
-                let mut track = ExternalTrack::new(location);
-                if let Some(lang) = &companion.language {
-                    track = track.lang(lang);
-                }
-                if let Some(label) = &companion.label {
-                    track = track.titled(label);
-                }
+                let track = external(
+                    location,
+                    companion.language.as_deref(),
+                    companion.label.as_deref(),
+                );
                 let added = match companion.role {
                     CompanionRole::Subtitle => media.clone().subtitle(track),
                     CompanionRole::Audio => media.clone().audio(track),
@@ -200,25 +296,121 @@ impl Playback {
             }
         }
         let before = self.store.episode_progress(chapter)?;
-        if let Some(p) = before {
-            if let Some(at) = p.position.and_then(resume_at)
-                && let Some(at) = MediaTime::from_secs(at.as_secs_f64())
-            {
-                media = media.start_at(at);
+        let media = resumed(media, before);
+        self.start(Episode::Chapter(chapter), media, before, None)
+    }
+
+    /// Streams video `file` of `download` from the engine, with
+    /// `companions` of the same torrent, shown as `title`, from where it
+    /// was left. The stream's first bytes must be Matroska, `WebM` or MP4
+    /// before mpv sees its URL (ADR 0026); until the file is whole,
+    /// seeks go to keyframes. Blocks until those bytes are in, at most
+    /// [`FIRST_BYTES_TIMEOUT`] or until `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// [`PlaybackError::Stream`] when no streams were given, or the
+    /// download or its stream failed (a timeout, a cancel, the file not
+    /// a video); [`PlaybackError::Player`]; [`PlaybackError::Store`].
+    pub fn play_stream(
+        &self,
+        download: DownloadId,
+        file: usize,
+        companions: &[StreamedCompanion],
+        title: &str,
+        cancel: &Cancel,
+    ) -> Result<LoadId, PlaybackError> {
+        let streams = self
+            .streams
+            .clone()
+            .ok_or(PlaybackError::Stream(DownloadError::NotFound))?;
+        let index = u32::try_from(file).map_err(|_| PlaybackError::NotFound)?;
+        let before = self
+            .store
+            .download_files(download)?
+            .into_iter()
+            .find(|f| f.index == index)
+            .ok_or(PlaybackError::NotFound)?
+            .playback;
+        streams.start(download).map_err(PlaybackError::Stream)?;
+        let opened = (|| {
+            let video = streams
+                .open(download, file)
+                .map_err(PlaybackError::Stream)?;
+            let container = video
+                .check_container(FIRST_BYTES_TIMEOUT, cancel)
+                .map_err(|e| PlaybackError::Stream(e.into()))?;
+            let complete = video.status().phase == StreamPhase::Complete;
+            let location = Location::loopback(video.url().for_player())
+                .map_err(|_| PlaybackError::NotPlayable)?;
+            let mut media = Media::new(location, container, title)
+                .map_err(|_| PlaybackError::NotPlayable)?
+                .keyframe_seeks(!complete);
+            let mut handles = vec![video];
+            for companion in companions {
+                let Ok(handle) = streams.open(download, companion.file) else {
+                    continue;
+                };
+                let Ok(location) = Location::loopback(handle.url().for_player()) else {
+                    continue;
+                };
+                let track = external(
+                    location,
+                    companion.language.as_deref(),
+                    companion.label.as_deref(),
+                );
+                let added = match companion.role {
+                    CompanionRole::Subtitle => media.clone().subtitle(track),
+                    CompanionRole::Audio => media.clone().audio(track),
+                };
+                if let Ok(with) = added {
+                    media = with;
+                    handles.push(handle);
+                }
             }
-            if let Some(ms) = p.played_ms {
-                media = media.played_before(Duration::from_millis(u64::from(ms)));
+            Ok((media, handles))
+        })();
+        let (media, handles) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                streams.stop(download);
+                return Err(e);
             }
-        }
+        };
+        let media = resumed(media, before);
+        self.start(
+            Episode::Streamed {
+                download,
+                file: index,
+            },
+            media,
+            before,
+            Some((download, handles)),
+        )
+    }
+
+    fn start(
+        &self,
+        episode: Episode,
+        media: Media,
+        before: Option<EpisodeProgress>,
+        streams: Option<(DownloadId, Vec<StreamHandle>)>,
+    ) -> Result<LoadId, PlaybackError> {
         // What plays now is saved before it is replaced.
         self.save_now();
-        let load = self.player.open(media).map_err(|e| {
-            tracing::warn!("the player refused an episode: {e}");
-            PlaybackError::Player
-        })?;
+        let load = match self.player.open(media) {
+            Ok(load) => load,
+            Err(e) => {
+                tracing::warn!("the player refused an episode: {e}");
+                if let (Some(s), Some((download, _))) = (&self.streams, &streams) {
+                    s.stop(*download);
+                }
+                return Err(PlaybackError::Player);
+            }
+        };
         *self.lock() = Some(Playing {
             load,
-            chapter,
+            episode,
             position: None,
             duration: None,
             paused: false,
@@ -226,7 +418,36 @@ impl Playback {
             watched: before.and_then(|p| p.watched),
             saved_at: None,
         });
+        // The streams of what played before close after the new load; a
+        // download that goes on playing (another file of the same batch)
+        // is not let go.
+        let next = streams.as_ref().map(|(download, _)| *download);
+        let old = std::mem::replace(&mut *self.open_lock(), streams);
+        match old {
+            Some((download, handles)) if Some(download) == next => drop(handles),
+            old => self.close(old),
+        }
         Ok(load)
+    }
+
+    fn open_lock(&self) -> MutexGuard<'_, Option<(DownloadId, Vec<StreamHandle>)>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the streams of a download no longer played.
+    fn close(&self, streams: Option<(DownloadId, Vec<StreamHandle>)>) {
+        if let Some((download, handles)) = streams {
+            drop(handles);
+            if let Some(s) = &self.streams {
+                s.stop(download);
+            }
+        }
+    }
+
+    /// What played ended: its streams close.
+    fn ended(&self) {
+        let old = self.open_lock().take();
+        self.close(old);
     }
 
     /// The library folder `work` is in.
@@ -275,6 +496,9 @@ impl Playback {
                         None
                     }
                 };
+                if ended.is_some() {
+                    self.ended();
+                }
                 if let Some(mut p) = ended {
                     p.played = p.played.max(progress.played);
                     if progress.watched && p.watched.is_none() {
@@ -288,6 +512,7 @@ impl Playback {
             }
             PlayerEvent::Exited { .. } => {
                 let gone = self.lock().take();
+                self.ended();
                 if let Some(p) = gone {
                     self.write(&p, now);
                 }
@@ -343,11 +568,39 @@ impl Playback {
         if progress.position.is_none() && progress.watched.is_none() {
             return;
         }
-        self.sink.record(p.chapter, progress);
+        self.sink.record(p.episode, progress);
         if let Some(current) = self.lock().as_mut().filter(|c| c.load == p.load) {
             current.saved_at = Some(now);
         }
     }
+}
+
+/// `media` from where `before` left it, with the time played before
+/// counting toward the watched rule again.
+fn resumed(mut media: Media, before: Option<EpisodeProgress>) -> Media {
+    if let Some(p) = before {
+        if let Some(at) = p.position.and_then(resume_at)
+            && let Some(at) = MediaTime::from_secs(at.as_secs_f64())
+        {
+            media = media.start_at(at);
+        }
+        if let Some(ms) = p.played_ms {
+            media = media.played_before(Duration::from_millis(u64::from(ms)));
+        }
+    }
+    media
+}
+
+/// An external track at `location`, tagged as its name said.
+fn external(location: Location, language: Option<&str>, label: Option<&str>) -> ExternalTrack {
+    let mut track = ExternalTrack::new(location);
+    if let Some(lang) = language {
+        track = track.lang(lang);
+    }
+    if let Some(label) = label {
+        track = track.titled(label);
+    }
+    track
 }
 
 /// Where a saved position resumes, if it does.
