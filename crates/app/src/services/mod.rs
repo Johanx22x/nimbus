@@ -769,6 +769,7 @@ impl Services {
                 }
             })
         };
+        let links_changed: downloads::LinksChanged = scanned.clone();
         let placement = placement::Placement::new(placement::PlacementSetup {
             store: store.clone(),
             downloads_folder,
@@ -779,6 +780,7 @@ impl Services {
         let mut setup = downloads::Setup::new(store.clone(), engine_root, notify);
         setup.network = network;
         setup.tracker.clone_from(&self.tracker_key);
+        setup.links_changed = links_changed;
         setup.hooks = Arc::clone(&placement) as Arc<dyn downloads::Hooks>;
         setup.library = Arc::clone(&placement) as Arc<dyn downloads::LibraryCopy>;
         let service = downloads::DownloadService::new(setup);

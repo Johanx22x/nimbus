@@ -54,7 +54,7 @@ use crate::{
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         Changed, Services, convert,
-        downloads::{DownloadControl, DownloadRow, FailureReason, size_text},
+        downloads::{DownloadControl, DownloadRow, FailureReason, LinkChoice, size_text},
     },
     theme::Theme,
     ui::activity,
@@ -137,8 +137,20 @@ pub enum Note {
     Failed(FailureReason),
     /// It waits, for this reason.
     Held(FailureReason),
-    /// Its work is linked to another tracker entry, left as it was.
-    Conflict,
+    /// Its work is linked to another tracker entry, left as it was for
+    /// the user to settle.
+    Conflict {
+        /// The title of the entry the work is linked to, when known.
+        current: Option<SharedString>,
+        /// The title of the entry the download was picked for, when known.
+        picked: Option<SharedString>,
+    },
+}
+
+impl Note {
+    const fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict { .. })
+    }
 }
 
 /// What a button of a row does.
@@ -158,6 +170,10 @@ pub enum Act {
     OpenWork,
     /// Keep the work's link as it is.
     KeepLink,
+    /// Link the work to the entry the download was picked for.
+    LinkPicked,
+    /// Link the work to no entry of the tracker.
+    Unlink,
     /// Ask to remove it.
     Remove,
 }
@@ -172,6 +188,8 @@ impl Act {
             Self::OpenFolder => "downloads-open-folder",
             Self::OpenWork => "downloads-open-work",
             Self::KeepLink => "downloads-keep-link",
+            Self::LinkPicked => "downloads-link-picked",
+            Self::Unlink => "downloads-unlink",
             Self::Remove => "downloads-remove",
         }
     }
@@ -185,6 +203,8 @@ impl Act {
             Self::OpenFolder => "open-folder",
             Self::OpenWork => "open-work",
             Self::KeepLink => "keep-link",
+            Self::LinkPicked => "link-picked",
+            Self::Unlink => "unlink",
             Self::Remove => "remove",
         }
     }
@@ -242,7 +262,7 @@ impl Item {
                 Some(Note::Failed(FailureReason::Engine(String::new())))
             }
             (_, _, Some(reason)) => Some(Note::Held(reason.clone())),
-            _ if d.link_conflict => Some(Note::Conflict),
+            _ if d.link_conflict => Some(conflict_note(d, services)),
             _ => None,
         };
         let group = match d.state {
@@ -288,8 +308,8 @@ impl Item {
     #[must_use]
     pub fn acts(&self) -> Vec<Act> {
         let mut acts = Vec::with_capacity(3);
-        if self.note == Some(Note::Conflict) {
-            acts.extend([Act::OpenWork, Act::KeepLink]);
+        if self.note.as_ref().is_some_and(Note::is_conflict) {
+            acts.extend([Act::OpenWork, Act::KeepLink, Act::LinkPicked, Act::Unlink]);
         } else {
             match self.state {
                 DownloadState::Metadata
@@ -307,6 +327,55 @@ impl Item {
         }
         acts.push(Act::Remove);
         acts
+    }
+}
+
+/// What a row with a link conflict says: the titles of the entry its
+/// work is linked to and of the one it was picked for, as far as the
+/// lists or pages read this session name them.
+fn conflict_note(d: &domain::download::Download, services: &Services) -> Note {
+    let title = |key| {
+        services
+            .work_title(key)
+            .map(|t| domain::text::single_line(&t).into())
+    };
+    let kind = convert::to_remote_kind(d.kind);
+    let key = |remote: &domain::tracker::RemoteId| {
+        convert::to_remote_id(remote).map(|id| tracker::sync::WorkKey { kind, id })
+    };
+    let current = d
+        .work
+        .and_then(|work| services.local().works.iter().find(|w| w.work.id == work))
+        .and_then(|w| w.link.as_ref())
+        .and_then(|l| key(&l.remote_id))
+        .and_then(title);
+    let picked = d
+        .target
+        .as_ref()
+        .and_then(|t| key(&t.remote_id))
+        .and_then(title)
+        .or_else(|| {
+            d.work_title
+                .as_deref()
+                .map(|t| domain::text::single_line(t).into())
+        });
+    Note::Conflict { current, picked }
+}
+
+/// The one line a link conflict says: both titles when they are known.
+fn conflict_text(
+    current: Option<&SharedString>,
+    picked: Option<&SharedString>,
+    cx: &gpui::App,
+) -> SharedString {
+    match (current, picked) {
+        (Some(current), Some(picked)) => {
+            let mut args = FluentArgs::new();
+            args.set("current", current.to_string());
+            args.set("picked", picked.to_string());
+            cx.t_args("downloads-conflict-titles", &args)
+        }
+        _ => cx.t("downloads-conflict"),
     }
 }
 
@@ -944,6 +1013,8 @@ impl DownloadsView {
                 Act::StopSeeding => control.stop_seeding(id).map(|()| None),
                 Act::Retry => control.retry_placement(id).map(|()| None),
                 Act::KeepLink => control.keep_link(id).map(|()| None),
+                Act::LinkPicked => control.settle_link(id, LinkChoice::Picked).map(|()| None),
+                Act::Unlink => control.settle_link(id, LinkChoice::Unlink).map(|()| None),
                 Act::Remove => control.remove(id, delete).map(|()| None),
                 Act::OpenFolder => control.library_folder(id),
                 Act::OpenWork => Ok(None),
@@ -1276,7 +1347,9 @@ impl DownloadsView {
             Some(Note::Held(reason)) => div()
                 .text_color(c.accent)
                 .child(SharedString::from(reason.message(i18n))),
-            Some(Note::Conflict) => div().text_color(c.accent).child(cx.t("downloads-conflict")),
+            Some(Note::Conflict { current, picked }) => div()
+                .text_color(c.accent)
+                .child(conflict_text(current.as_ref(), picked.as_ref(), cx)),
             None => div()
                 .flex()
                 .gap(theme.spacing.md)

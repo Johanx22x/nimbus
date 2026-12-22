@@ -118,6 +118,12 @@ impl DownloadControl for Counting {
         self.call(format!("keep link {id}"), |s| s.keep_link(id))
     }
 
+    fn settle_link(&self, id: DownloadId, choice: LinkChoice) -> Result<(), DownloadError> {
+        self.call(format!("settle link {id} {choice:?}"), |s| {
+            s.settle_link(id, choice)
+        })
+    }
+
     fn library_folder(&self, id: DownloadId) -> Result<Option<PathBuf>, DownloadError> {
         self.calls.lock().unwrap().push(format!("folder {id}"));
         match &self.service {
@@ -575,9 +581,18 @@ fn a_link_conflict_offers_the_work_and_keeping_the_link(cx: &mut TestAppContext)
     st.fx.service.note_conflict(st.done);
     let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
     let item = s.item(st.done);
-    assert_eq!(item.note, Some(Note::Conflict));
+    assert!(item.note.as_ref().is_some_and(Note::is_conflict));
     assert_eq!(item.group, Group::Attention);
-    assert_eq!(item.acts(), [Act::OpenWork, Act::KeepLink, Act::Remove]);
+    assert_eq!(
+        item.acts(),
+        [
+            Act::OpenWork,
+            Act::KeepLink,
+            Act::LinkPicked,
+            Act::Unlink,
+            Act::Remove
+        ]
+    );
     let route = item.work.expect("the tracker entry it was picked for");
     s.click(sel("open-work", st.done));
     assert_eq!(*s.went.borrow(), [route]);
@@ -589,6 +604,49 @@ fn a_link_conflict_offers_the_work_and_keeping_the_link(cx: &mut TestAppContext)
     assert_eq!(s.calls(), [format!("keep link {}", st.done)]);
     assert_eq!(s.item(st.done).note, None);
     assert_eq!(s.item(st.done).group, Group::Done);
+}
+
+/// The line names both entries when their titles are known, and says
+/// it plainly otherwise; the other two answers call the service.
+#[gpui::test]
+fn a_link_conflict_names_both_entries_and_can_relink_or_unlink(cx: &mut TestAppContext) {
+    let st = states();
+    st.fx.service.note_conflict(st.done);
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    let line = |current: Option<&str>, picked: Option<&str>, s: &mut Screen<'_>| {
+        let (current, picked) = (
+            current.map(SharedString::from),
+            picked.map(SharedString::from),
+        );
+        s.cx.update(|_, cx| conflict_text(current.as_ref(), picked.as_ref(), cx).to_string())
+    };
+    assert_eq!(
+        line(Some("Lantern Atlas"), Some("Salt Road"), &mut s),
+        "Its work is linked to Lantern Atlas on the tracker, not to Salt Road."
+    );
+    assert_eq!(
+        line(None, Some("Salt Road"), &mut s),
+        "Its work is linked to another tracker entry, and the link was left as it is."
+    );
+    let Some(Note::Conflict { picked, .. }) = s.item(st.done).note else {
+        panic!("a conflict");
+    };
+    assert!(picked.is_some(), "the title it was picked under");
+    s.click(sel("link-picked", st.done));
+    assert_eq!(
+        s.calls(),
+        [format!("settle link {} Picked", st.done)],
+        "the service settles it"
+    );
+}
+
+#[gpui::test]
+fn unlinking_a_conflict_asks_the_service(cx: &mut TestAppContext) {
+    let st = states();
+    st.fx.service.note_conflict(st.done);
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    s.click(sel("unlink", st.done));
+    assert_eq!(s.calls(), [format!("settle link {} Unlink", st.done)]);
 }
 
 #[gpui::test]
