@@ -323,6 +323,7 @@ fn start_downloads(services: &gpui::Entity<Services>, cx: &mut App) {
     let folders = crate::services::DownloadFolders {
         downloads_folder: folder,
         engine_root: root,
+        anime_downloads_folder: library.anime_downloads_folder(),
         anime_engine_root: library.anime_engine_root(),
         cache_root: crate::settings::stream_cache_root(),
         cache_cap: settings.stream_cache.cap_bytes(),

@@ -2052,6 +2052,7 @@ fn a_download_goes_from_the_engine_into_the_library_and_out_again() {
         store: store.clone(),
         downloads_folder: dir.path().join("Manga"),
         engine_root: dir.path().join("Manga/.engine"),
+        anime: None,
         disk: Arc::new(Roomy),
         scanned: Arc::new(|| {}),
         repackers: Arc::new(|| None),

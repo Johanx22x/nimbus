@@ -62,9 +62,22 @@
 //!   without following a link, and a file is unlinked only if its name
 //!   still holds the file that was checked.
 //!
+//! - **Anime** goes to the anime folder by the same rules (M3 plan,
+//!   scope 13; `anime`): only videos whose first bytes are Matroska,
+//!   `WebM` or MP4 ([`domain::media::sniff`]), named by the work and our
+//!   numbers (`<work>/Season 02/<work> - S02E05.mkv`, extras in
+//!   `Specials/`); the subtitles and audio paired with a placed video,
+//!   checked by their size and first bytes, under its stem with their
+//!   language (`… - S02E05.es-419.ass`); fonts only in the work's
+//!   `Fonts/` folder. The whole-file hash is computed while copying. A
+//!   cached episode kept (ADR 0026) is placed the same way once it is a
+//!   download, and the playback of each video moves to its chapter when
+//!   the work is recorded (`Store::download_set_work`).
+//!
 //! Every call blocks on the disk and the database: run them off the UI
 //! thread. [`Hooks::files_complete`] starts a thread of its own.
 
+mod anime;
 mod names;
 #[cfg(test)]
 mod tests;
@@ -81,13 +94,15 @@ pub mod fuzzing {
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::SystemTime;
 
-use domain::download::{Download, DownloadFile, DownloadState, FileStatus, PlacedFile};
+use domain::download::{
+    Download, DownloadFile, DownloadPurpose, DownloadState, FileStatus, PlacedFile,
+};
 use domain::ids::{DownloadId, WorkId};
 use domain::library::{ContentHash, MediaKind};
 use domain::time::Timestamp;
@@ -153,12 +168,25 @@ pub struct PlacementSetup {
     pub downloads_folder: PathBuf,
     /// The engine root, one folder per info hash inside.
     pub engine_root: PathBuf,
+    /// The managed folder anime goes to
+    /// (`library.anime_downloads_folder`) and its engine root, if anime
+    /// has a folder.
+    pub anime: Option<AnimeFolders>,
     /// Free space and block clones.
     pub disk: Arc<dyn Disk>,
     /// See [`Scanned`].
     pub scanned: Scanned,
     /// See [`Repackers`].
     pub repackers: Repackers,
+}
+
+/// The anime folder and the engine root inside it.
+#[derive(Debug, Clone)]
+pub struct AnimeFolders {
+    /// The managed folder (`~/Anime` by default).
+    pub downloads: PathBuf,
+    /// The engine's anime root, `.engine` inside it.
+    pub engine_root: PathBuf,
 }
 
 /// Why placement did not finish.
@@ -168,7 +196,8 @@ pub enum PlaceError {
     Gone,
     /// The downloads folder is not there, as when its disk is away.
     FolderUnavailable,
-    /// A kind of media with no managed folder yet (anime, M3).
+    /// A kind of media with no managed folder: anime without a home
+    /// directory or a setting.
     Unsupported,
     /// The disk lacks room for the files plus [`FREE_SPACE_MARGIN`].
     NoSpace {
@@ -256,11 +285,12 @@ pub struct Placed {
     pub link: Link,
 }
 
-/// The downloads folder and the engine root.
+/// The downloads folder and the engine root, for manga and anime.
 #[derive(Debug, Clone)]
 struct Folders {
     downloads: PathBuf,
     engine_root: PathBuf,
+    anime: Option<AnimeFolders>,
 }
 
 /// Placement. Share it behind an [`Arc`]; give it to the download
@@ -291,6 +321,7 @@ impl Placement {
             folders: RwLock::new(Folders {
                 downloads: setup.downloads_folder,
                 engine_root: setup.engine_root,
+                anime: setup.anime,
             }),
             disk: setup.disk,
             scanned: setup.scanned,
@@ -324,8 +355,14 @@ impl Placement {
         self.folders().downloads
     }
 
-    fn engine_root(&self) -> PathBuf {
-        self.folders().engine_root
+    /// The managed folder new placements of `kind` go to, and its engine
+    /// root; `None` for anime without a folder.
+    fn roots(&self, kind: MediaKind) -> Option<(PathBuf, PathBuf)> {
+        let folders = self.folders();
+        match kind {
+            MediaKind::Manga => Some((folders.downloads, folders.engine_root)),
+            MediaKind::Anime => folders.anime.map(|a| (a.downloads, a.engine_root)),
+        }
     }
 
     /// Places download `id` and tells the service how it went: placed,
@@ -371,26 +408,23 @@ impl Placement {
     pub fn place(&self, id: DownloadId) -> Result<Placed, PlaceError> {
         let _busy = self.lock();
         let download = self.store.download(id)?.ok_or(PlaceError::Gone)?;
-        if download.state != DownloadState::Placing {
+        // A cached episode is never placed: the cache keeps it until it
+        // is kept (ADR 0026).
+        if download.state != DownloadState::Placing || download.purpose == DownloadPurpose::Cache {
             return Err(PlaceError::Gone);
         }
-        if download.kind != MediaKind::Manga {
-            return Err(PlaceError::Unsupported);
-        }
+        let (folder, engine_root) = self.roots(download.kind).ok_or(PlaceError::Unsupported)?;
         // The folder it was first placed into, if it was: the setting may
         // have changed since only once every download was done, so this
         // is the one for a download that is still placing.
-        let root_path = download
-            .library_root
-            .clone()
-            .unwrap_or_else(|| self.downloads_folder());
+        let root_path = download.library_root.clone().unwrap_or(folder);
         if !root_path.is_dir() {
             return Err(PlaceError::FolderUnavailable);
         }
         let root_path = self.store.download_set_library_root(id, &root_path)?;
         let root_path = root_path.as_path();
         let root = open_dir(root_path).map_err(io_error("open the downloads folder"))?;
-        let engine = self.engine_root().join(download.info_hash.to_string());
+        let engine = engine_root.join(download.info_hash.to_string());
         self.reconcile(root_path, &download, &engine)?;
         let files = self.store.download_files(id)?;
         let pending: Vec<&DownloadFile> = files
@@ -416,15 +450,19 @@ impl Placement {
                 work: &work,
                 work_name: &name,
             };
-            waiting = self.place_books(&job, &pending)?;
-            self.place_images(&job, &files)?;
-            for f in &pending {
-                if extension(&f.rel_path).is_none_or(|e| {
-                    !BOOKS.contains(&e.as_str())
-                        && !IMAGES.contains(&e.as_str())
-                        && !repack::repackable_extension(&e)
-                }) {
-                    self.mark_unreadable(id, f.index)?;
+            if download.kind == MediaKind::Anime {
+                self.place_anime(&job, &files)?;
+            } else {
+                waiting = self.place_books(&job, &pending)?;
+                self.place_images(&job, &files)?;
+                for f in &pending {
+                    if extension(&f.rel_path).is_none_or(|e| {
+                        !BOOKS.contains(&e.as_str())
+                            && !IMAGES.contains(&e.as_str())
+                            && !repack::repackable_extension(&e)
+                    }) {
+                        self.mark_unreadable(id, f.index)?;
+                    }
                 }
             }
             work_name = Some(name);
@@ -517,7 +555,7 @@ impl Placement {
             remove_part(root, intent, id, f.index);
             // Told only once a file is there: a repacked one is repacked
             // again, which a crash during the first repack makes pointless.
-            let expected = || self.expected(&engine.join(&f.rel_path), &f, intent);
+            let expected = || self.expected(download.kind, &engine.join(&f.rel_path), &f, intent);
             match ours(expected, &target).map_err(io_error("check a placed file"))? {
                 Some(hash) => {
                     let modified = modified(&target).map_err(io_error("read a placed file"))?;
@@ -562,7 +600,9 @@ impl Placement {
         };
         for n in 1..=names::MAX_SUFFIX {
             let name = names::attempt(&base, n, "");
-            if let Some(fd) = self.dir_at(root_path, root, &name, Path::new(&name))? {
+            if let Some(fd) =
+                self.dir_at(download.kind, root_path, root, &name, Path::new(&name))?
+            {
                 return Ok((name, fd));
             }
         }
@@ -577,6 +617,7 @@ impl Placement {
     /// recorded) if missing. `None` when something else has that name.
     fn dir_at(
         &self,
+        kind: MediaKind,
         root: &Path,
         parent: &OwnedFd,
         name: &str,
@@ -586,8 +627,7 @@ impl Placement {
             Ok(()) => {
                 // Recorded right after: a crash in between leaves at worst
                 // an empty folder Teno will not remove.
-                self.store
-                    .download_folder_created(MediaKind::Manga, root, rel, now())?;
+                self.store.download_folder_created(kind, root, rel, now())?;
                 rustix::fs::fsync(parent).map_err(errno("sync the downloads folder"))?;
             }
             Err(Errno::EXIST) => {}
@@ -819,11 +859,17 @@ impl Placement {
 
     /// What the file placed from file `f` (whose engine copy is
     /// `source`) at `path` must be: its size, when known, and its digest.
-    /// A copy is the engine's file; a repacked file is what repacking it
-    /// again gives. `None` when that cannot be told, as when the engine's
+    /// A copy is the engine's file (every anime file is one); a repacked
+    /// file is what repacking it again gives. `None` when that cannot be told, as when the engine's
     /// copy is gone or there is no repacker.
-    fn expected(&self, source: &Path, f: &DownloadFile, path: &Path) -> Option<(u64, ContentHash)> {
-        if !renamed(f, path) {
+    fn expected(
+        &self,
+        kind: MediaKind,
+        source: &Path,
+        f: &DownloadFile,
+        path: &Path,
+    ) -> Option<(u64, ContentHash)> {
+        if copied(kind, f, path) {
             return engine_hash(source, f.size).map(|h| (f.size, h));
         }
         match repack::sniff(source).ok()? {
@@ -939,8 +985,27 @@ impl Placement {
         stem: &str,
         ext: &str,
     ) -> Result<(), PlaceError> {
+        let source = open_source(&job.engine.join(&f.rel_path), f.size)?;
+        self.place_open(job, f, &source, dir, dir_rel, stem, ext)
+    }
+
+    /// [`Placement::place_file`] from the engine's file `source`, open
+    /// already, as when its first bytes were checked on it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one place for the attempt loop of every kind of file"
+    )]
+    fn place_open(
+        &self,
+        job: &Job<'_>,
+        f: &DownloadFile,
+        source: &File,
+        dir: &OwnedFd,
+        dir_rel: &Path,
+        stem: &str,
+        ext: &str,
+    ) -> Result<(), PlaceError> {
         let id = job.download.id;
-        let source = job.engine.join(&f.rel_path);
         for n in 1..=names::MAX_SUFFIX {
             let name = names::attempt(stem, n, ext);
             if exists_at(dir, &name) {
@@ -959,7 +1024,7 @@ impl Placement {
                 Err(e) => return Err(e.into()),
             }
             let part = part_name(id, f.index);
-            let Some(hash) = put(&source, f.size, dir, &name, &part, self.disk.clones())? else {
+            let Some(hash) = put(source, f.size, dir, &name, &part, self.disk.clones())? else {
                 continue;
             };
             return self.record_placed(job, f, dir, &name, rel, hash);
@@ -995,9 +1060,7 @@ impl LibraryCopy for Placement {
     /// left to do, so the download's records can go.
     fn delete(&self, download: &Download) -> bool {
         let _busy = self.lock();
-        if download.kind != MediaKind::Manga {
-            return true;
-        }
+        let kind = download.kind;
         // Paths are read against the folder they were placed into, never
         // the setting as it is now. Without one, nothing was placed.
         let Some(root) = download.library_root.as_deref() else {
@@ -1009,7 +1072,11 @@ impl LibraryCopy for Placement {
         let Ok(files) = self.store.download_files(download.id) else {
             return false;
         };
-        let engine = self.engine_root().join(download.info_hash.to_string());
+        // The engine's copy tells an intent-only file; without an engine
+        // root for its kind no such file is taken for ours.
+        let engine = self
+            .roots(kind)
+            .map(|(_, engine_root)| engine_root.join(download.info_hash.to_string()));
         let mut done = true;
         let mut folders = BTreeSet::new();
         let mut deleted = false;
@@ -1030,7 +1097,7 @@ impl LibraryCopy for Placement {
             );
             let removed = if let Some(placed) = &f.placed {
                 // A repacked file has a size of its own, not the engine's.
-                let size = (!renamed(f, rel)).then_some(f.size);
+                let size = copied(kind, f, rel).then_some(f.size);
                 delete_if(root, rel, |file, meta| {
                     still_placed(file, meta, size, placed)
                 })
@@ -1038,7 +1105,9 @@ impl LibraryCopy for Placement {
                 // Only the intent: ours if it is what placement makes of
                 // the engine's copy, told only once a file is there.
                 delete_if(root, rel, |file, meta| {
-                    self.expected(&engine.join(&f.rel_path), f, rel)
+                    engine
+                        .as_ref()
+                        .and_then(|engine| self.expected(kind, &engine.join(&f.rel_path), f, rel))
                         .is_some_and(|(size, hash)| {
                             meta.len() == size && digest(file, None).is_ok_and(|h| h == hash)
                         })
@@ -1058,7 +1127,7 @@ impl LibraryCopy for Placement {
         }
         let created: BTreeSet<PathBuf> = self
             .store
-            .download_folders_created(MediaKind::Manga, root)
+            .download_folders_created(kind, root)
             .unwrap_or_default()
             .into_iter()
             .collect();
@@ -1069,11 +1138,7 @@ impl LibraryCopy for Placement {
         folders.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
         for folder in folders {
             let gone = remove_empty_dir(root, &folder);
-            if gone
-                && let Err(e) = self
-                    .store
-                    .download_folder_forget(MediaKind::Manga, root, &folder)
-            {
+            if gone && let Err(e) = self.store.download_folder_forget(kind, root, &folder) {
                 tracing::warn!("cannot forget a removed work folder: {e}");
             }
         }
@@ -1107,10 +1172,9 @@ impl Hooks for Placement {
         let downloads = engine_root
             .parent()
             .map_or_else(|| engine_root.to_path_buf(), Path::to_path_buf);
-        *self.folders.write().unwrap_or_else(PoisonError::into_inner) = Folders {
-            downloads,
-            engine_root: engine_root.to_path_buf(),
-        };
+        let mut folders = self.folders.write().unwrap_or_else(PoisonError::into_inner);
+        folders.downloads = downloads;
+        folders.engine_root = engine_root.to_path_buf();
     }
 }
 
@@ -1140,6 +1204,12 @@ fn extension(path: &Path) -> Option<String> {
 /// under another name placed as a `.cbz`.
 fn renamed(f: &DownloadFile, path: &Path) -> bool {
     extension(&f.rel_path) != extension(path)
+}
+
+/// Whether the file placed from `f` at `path` is a copy of the engine's,
+/// of its size: every anime file, and a book not renamed.
+fn copied(kind: MediaKind, f: &DownloadFile, path: &Path) -> bool {
+    kind == MediaKind::Anime || !renamed(f, path)
 }
 
 /// Whether the ZIP at `path` is an EPUB, by its `mimetype` entry.
@@ -1390,19 +1460,9 @@ fn engine_hash(source: &Path, size: u64) -> Option<ContentHash> {
     hash_path(source).ok()
 }
 
-/// Makes `name` in `dir` a copy of the engine's file `source` of `size`
-/// bytes, never over anything, through the temporary `part`: its blocks
-/// cloned when `clone` and the file system allow it, else its bytes
-/// copied. Returns its digest, or `None` when the name was taken
-/// meanwhile.
-fn put(
-    source: &Path,
-    size: u64,
-    dir: &OwnedFd,
-    name: &str,
-    part: &str,
-    clone: bool,
-) -> Result<Option<ContentHash>, PlaceError> {
+/// The engine's file at `source`, opened without following a link at
+/// its name, which must be a regular file of `size` bytes.
+fn open_source(source: &Path, size: u64) -> Result<File, PlaceError> {
     let file = reader::open_file(source).map_err(io_error("open a downloaded file"))?;
     let meta = rustix::fs::fstat(&file).map_err(errno("read a downloaded file"))?;
     if u64::try_from(meta.st_size).ok() != Some(size) {
@@ -1411,10 +1471,28 @@ fn put(
             io::ErrorKind::InvalidData,
         ));
     }
+    Ok(file)
+}
+
+/// Makes `name` in `dir` a copy of the engine's open file `file` of `size`
+/// bytes ([`open_source`]), never over anything, through the temporary
+/// `part`: its blocks cloned when `clone` and the file system allow it,
+/// else its bytes copied, the digest taken from the same read. Returns
+/// its digest, or `None` when the name was taken meanwhile.
+fn put(
+    mut file: &File,
+    size: u64,
+    dir: &OwnedFd,
+    name: &str,
+    part: &str,
+    clone: bool,
+) -> Result<Option<ContentHash>, PlaceError> {
+    file.seek(io::SeekFrom::Start(0))
+        .map_err(io_error("read a downloaded file"))?;
     let filled = put_with(dir, name, part, |out| {
         // A clone shares the engine's blocks but not its inode: what the
         // engine writes later is its own (copy on write).
-        let cloned = clone && rustix::fs::ioctl_ficlone(&*out, &file).is_ok();
+        let cloned = clone && rustix::fs::ioctl_ficlone(&*out, file).is_ok();
         if cloned {
             digest(file.take(size), None).and_then(|hash| {
                 if out.metadata()?.len() != size {

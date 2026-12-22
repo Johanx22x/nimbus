@@ -13,7 +13,10 @@
 
 use std::fmt::Write as _;
 
+use domain::episode::{EpisodeRange, Season};
+use domain::library::Number;
 use icu_normalizer::ComposingNormalizerBorrowed;
+use parser::anime;
 use parser::manga::{self, Confidence, Kind, MangaName, NumberRange, Parsed};
 use torrent::names::NameError;
 
@@ -178,16 +181,22 @@ fn numbers(name: &MangaName) -> Option<(String, bool)> {
     Some((parts.join(" "), all_sure))
 }
 
+/// `original` without its extension, when it has a real one: at most
+/// five characters, no space.
+fn original_stem(original: &str) -> &str {
+    original
+        .rsplit_once('.')
+        .filter(|(stem, ext)| !stem.is_empty() && ext.len() <= 5 && !ext.contains(' '))
+        .map_or(original, |(stem, _)| stem)
+}
+
 /// The stem (the name before any clash suffix and extension) of a book
 /// whose torrent file or folder is named `original`, in the work folder
 /// `work`: `<work> v01`, or `<work> v01 - <original stem>` when the
 /// numbers are unsure, or `<work> - <original stem>` without any.
 #[must_use]
 pub fn book_stem(work: &str, original: &str) -> String {
-    let stem = original
-        .rsplit_once('.')
-        .filter(|(stem, ext)| !stem.is_empty() && ext.len() <= 5 && !ext.contains(' '))
-        .map_or(original, |(stem, _)| stem);
+    let stem = original_stem(original);
     let parsed = manga::parse_name(original);
     let kept = clean(stem, MAX_STEM_BYTES);
     let name = match (numbers(&parsed), kept) {
@@ -199,6 +208,169 @@ pub fn book_stem(work: &str, original: &str) -> String {
         (None, None) => format!("{work} - book"),
     };
     clean(&name, MAX_STEM_BYTES).unwrap_or_else(|| cut(work, MAX_STEM_BYTES).to_owned())
+}
+
+/// Longest episode stem, in bytes: shorter than a book's, so that a
+/// companion's language and label, its clash suffix and its extension fit
+/// after it within 255 bytes.
+pub const MAX_EPISODE_STEM_BYTES: usize = 180;
+
+/// Longest label kept in a companion's name, in bytes.
+pub const MAX_LABEL_BYTES: usize = 32;
+
+/// The folder inside the work folder that holds specials, films and
+/// other extras, and episodes of season 0.
+pub const SPECIALS: &str = "Specials";
+
+/// The folder inside the work folder that holds the fonts subtitles use.
+pub const FONTS: &str = "Fonts";
+
+/// What our numbers say of one video file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpisodeNumbers {
+    /// What it holds.
+    pub kind: anime::Kind,
+    /// Its season, if known.
+    pub season: Option<Season>,
+    /// Its episodes, if known; for an extra, its number within its kind.
+    pub episodes: Option<EpisodeRange>,
+    /// Whether the numbers are sure enough to name it by alone.
+    pub sure: bool,
+}
+
+/// Where in the work folder an episode goes, and its stem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeName {
+    /// The folder inside the work folder (`Season 02`, `Specials`), or
+    /// `None` for the work folder itself.
+    pub folder: Option<String>,
+    /// The name before any clash suffix and extension.
+    pub stem: String,
+}
+
+/// An episode number as names write it: at least two digits, and the
+/// fraction, if any, without trailing zeros (`05`, `12.5`, `105`).
+fn episode_number(n: Number) -> String {
+    let t = n.thousandths();
+    let mut out = format!("{:02}", t / 1000);
+    if !t.is_multiple_of(1000) {
+        let fraction = format!("{:03}", t % 1000);
+        let _ = write!(out, ".{}", fraction.trim_end_matches('0'));
+    }
+    out
+}
+
+/// `E05` or `E01-E02`, after `prefix` (`E` for episodes, empty for an
+/// extra's own number).
+fn episode_range(range: EpisodeRange, prefix: &str) -> String {
+    let mut out = format!("{prefix}{}", episode_number(range.start().number()));
+    if !range.is_single() {
+        let _ = write!(out, "-{prefix}{}", episode_number(range.end().number()));
+    }
+    out
+}
+
+/// The word an extra's name gives its kind, as the parser reads it back.
+const fn kind_word(kind: anime::Kind) -> &'static str {
+    match kind {
+        anime::Kind::Regular => "",
+        anime::Kind::Special => "SP",
+        anime::Kind::Ova => "OVA",
+        anime::Kind::Oad => "OAD",
+        anime::Kind::Ona => "ONA",
+        anime::Kind::Movie => "Movie",
+        anime::Kind::Recap => "Recap",
+        anime::Kind::CreditlessOpening => "NCOP",
+        anime::Kind::CreditlessEnding => "NCED",
+        anime::Kind::Preview => "PV",
+    }
+}
+
+/// The folder and stem of a video whose torrent file is named `original`,
+/// in the work folder `work`, from our numbers:
+///
+/// - an episode of a known season: `Season 02/<work> - S02E05`, a range
+///   as `S02E01-E02`; season 0 goes to `Specials/` (`S00E01`);
+/// - an episode with no season: `<work> - E05`, in the work folder;
+/// - a special, OVA, film or other extra: `Specials/<work> - OVA 01`;
+/// - without a number, or unsure ones, the original stem, cleaned, after
+///   ` - `, as for books.
+///
+/// The version (`v2`) is never kept.
+#[must_use]
+pub fn episode(work: &str, numbers: &EpisodeNumbers, original: &str) -> EpisodeName {
+    let (folder, marker) = match (numbers.kind, numbers.season, numbers.episodes) {
+        (anime::Kind::Regular, Some(season), episodes) if season.get() == 0 => (
+            Some(SPECIALS.to_owned()),
+            episodes.map(|e| format!("S00{}", episode_range(e, "E"))),
+        ),
+        (anime::Kind::Regular, Some(season), Some(episodes)) => (
+            Some(format!("Season {:02}", season.get())),
+            Some(format!(
+                "S{:02}{}",
+                season.get(),
+                episode_range(episodes, "E")
+            )),
+        ),
+        (anime::Kind::Regular, _, episodes) => (None, episodes.map(|e| episode_range(e, "E"))),
+        (kind, _, episodes) => {
+            let label = kind_word(kind);
+            (
+                Some(SPECIALS.to_owned()),
+                Some(match episodes {
+                    Some(e) => format!("{label} {}", episode_range(e, "")),
+                    None => label.to_owned(),
+                }),
+            )
+        }
+    };
+    let kept = clean(original_stem(original), MAX_EPISODE_STEM_BYTES);
+    let sure = numbers.sure && numbers.episodes.is_some();
+    let name = match (marker, kept) {
+        (Some(marker), Some(kept)) if !sure => {
+            format!("{work} - {marker} - {kept}")
+        }
+        (Some(marker), _) => format!("{work} - {marker}"),
+        (None, Some(kept)) => format!("{work} - {kept}"),
+        (None, None) => format!("{work} - episode"),
+    };
+    let stem = clean(&name, MAX_EPISODE_STEM_BYTES)
+        .unwrap_or_else(|| cut(work, MAX_EPISODE_STEM_BYTES).to_owned());
+    EpisodeName { folder, stem }
+}
+
+/// The stem of a companion of the video placed as `video` (its stem,
+/// clash suffix included), from what of the companion's own name is not
+/// its video's (`suffix`, as the scanner pairs it): `<video>.<label>.<language>`,
+/// either part left out when there is none, so the scanner reads the
+/// same language and label back. The label is cleaned and cut to
+/// [`MAX_LABEL_BYTES`]; the language is a tag the scanner took
+/// (`en`, `es-419`).
+#[must_use]
+pub fn companion(video: &str, suffix: &str) -> String {
+    let (language, label) = crate::services::scan::video::language_and_label(suffix);
+    let label = label
+        .map(|l| l.replace('.', " "))
+        .and_then(|l| clean(&l, MAX_LABEL_BYTES));
+    let mut name = video.to_owned();
+    for part in [label, language].into_iter().flatten() {
+        name.push('.');
+        name.push_str(&part);
+    }
+    if torrent::names::check_component(name.as_bytes()).is_ok() {
+        name
+    } else {
+        video.to_owned()
+    }
+}
+
+/// The stem of a font whose torrent file is named `original`, placed in
+/// the work's [`FONTS`] folder: its own stem, cleaned, or `font` when
+/// nothing of it is left. Subtitles find a font by the family it holds,
+/// never by its file name.
+#[must_use]
+pub fn font(original: &str) -> String {
+    clean(original_stem(original), MAX_STEM_BYTES).unwrap_or_else(|| "font".to_owned())
 }
 
 /// The name of try `attempt` (from 1) at placing `stem` with the
@@ -372,6 +544,206 @@ mod tests {
             book_stem("Example Manga", "Extra. Side story"),
             "Example Manga - Extra. Side story"
         );
+    }
+
+    fn numbers(
+        kind: anime::Kind,
+        season: Option<u32>,
+        episodes: Option<(u32, u32)>,
+        sure: bool,
+    ) -> EpisodeNumbers {
+        let n = |t| domain::episode::EpisodeNumber::new(Number::from_thousandths(t));
+        EpisodeNumbers {
+            kind,
+            season: season.map(Season::new),
+            episodes: episodes.and_then(|(a, b)| EpisodeRange::new(n(a), n(b))),
+            sure,
+        }
+    }
+
+    fn name(folder: Option<&str>, stem: &str) -> EpisodeName {
+        EpisodeName {
+            folder: folder.map(str::to_owned),
+            stem: stem.to_owned(),
+        }
+    }
+
+    #[test]
+    fn episodes_are_named_by_season_and_number() {
+        use anime::Kind::{CreditlessOpening, Movie, Ova, Regular, Special};
+        let work = "Example Anime";
+        let original = "[Group] Ex Anime - 05v2 [1080p].mkv";
+        let cases = [
+            (
+                numbers(Regular, Some(2), Some((5000, 5000)), true),
+                name(Some("Season 02"), "Example Anime - S02E05"),
+            ),
+            (
+                numbers(Regular, None, Some((5000, 5000)), true),
+                name(None, "Example Anime - E05"),
+            ),
+            (
+                numbers(Regular, Some(1), Some((105_000, 105_000)), true),
+                name(Some("Season 01"), "Example Anime - S01E105"),
+            ),
+            (
+                numbers(Regular, Some(1), Some((5500, 5500)), true),
+                name(Some("Season 01"), "Example Anime - S01E05.5"),
+            ),
+            // A multi-episode file is named with its range.
+            (
+                numbers(Regular, Some(1), Some((1000, 2000)), true),
+                name(Some("Season 01"), "Example Anime - S01E01-E02"),
+            ),
+            (
+                numbers(Regular, None, Some((1000, 12_000)), true),
+                name(None, "Example Anime - E01-E12"),
+            ),
+            // Season 0 holds the specials.
+            (
+                numbers(Regular, Some(0), Some((1000, 1000)), true),
+                name(Some("Specials"), "Example Anime - S00E01"),
+            ),
+            (
+                numbers(Ova, None, Some((1000, 1000)), true),
+                name(Some("Specials"), "Example Anime - OVA 01"),
+            ),
+            (
+                numbers(Special, Some(2), Some((2000, 2000)), true),
+                name(Some("Specials"), "Example Anime - SP 02"),
+            ),
+            (
+                numbers(CreditlessOpening, None, Some((1000, 2000)), true),
+                name(Some("Specials"), "Example Anime - NCOP 01-02"),
+            ),
+            // Unsure numbers, or none, keep the original stem.
+            (
+                numbers(Movie, None, None, false),
+                name(
+                    Some("Specials"),
+                    "Example Anime - Movie - [Group] Ex Anime - 05v2 [1080p]",
+                ),
+            ),
+            (
+                numbers(Regular, None, Some((5000, 5000)), false),
+                name(
+                    None,
+                    "Example Anime - E05 - [Group] Ex Anime - 05v2 [1080p]",
+                ),
+            ),
+            (
+                numbers(Regular, Some(3), None, false),
+                name(None, "Example Anime - [Group] Ex Anime - 05v2 [1080p]"),
+            ),
+        ];
+        for (numbers, want) in cases {
+            assert_eq!(episode(work, &numbers, original), want, "{numbers:?}");
+        }
+        assert_eq!(
+            episode(work, &numbers(Regular, None, None, false), "...mkv"),
+            name(None, "Example Anime - episode")
+        );
+        assert_eq!(
+            episode(work, &numbers(Regular, None, None, false), "..."),
+            name(None, "Example Anime - episode")
+        );
+    }
+
+    #[test]
+    fn episode_names_read_back_as_the_same_numbers() {
+        use anime::Kind::{Ova, Regular, Special};
+        let cases = [
+            numbers(Regular, Some(2), Some((5000, 5000)), true),
+            numbers(Regular, None, Some((7000, 7000)), true),
+            numbers(Regular, Some(1), Some((12_500, 12_500)), true),
+            numbers(Regular, Some(1), Some((1000, 2000)), true),
+            numbers(Regular, Some(0), Some((3000, 3000)), true),
+            numbers(Ova, None, Some((1000, 1000)), true),
+            numbers(Special, None, Some((4000, 4000)), true),
+        ];
+        // Titles that end with a number or hold a dash stay titles.
+        for work in ["Example Anime", "Example Anime 2", "Example - Side Story"] {
+            for numbers in cases {
+                let placed = episode(work, &numbers, "x.mkv");
+                let read = anime::parse(&format!("{}.mkv", placed.stem));
+                let (season, episodes) = parser::episodes::file_numbers(&read);
+                assert_eq!(read.kind, numbers.kind, "{}", placed.stem);
+                assert_eq!(episodes, numbers.episodes, "{}", placed.stem);
+                if numbers.kind == Regular {
+                    assert_eq!(season, numbers.season, "{}", placed.stem);
+                }
+                assert_eq!(read.title.as_deref(), Some(work), "{}", placed.stem);
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_video_names_never_leave_the_work_folder() {
+        let unsure = numbers(anime::Kind::Regular, None, Some((1000, 1000)), false);
+        for original in [
+            "../../.secret/../x.mkv",
+            "/etc/passwd",
+            "a\\b.mkv",
+            "\u{202e}vkm.exe",
+            "CON.mkv",
+        ] {
+            let placed = episode("Example Anime", &unsure, original);
+            assert!(
+                !placed.stem.contains(['/', '\\']) && !placed.stem.starts_with('.'),
+                "{placed:?}"
+            );
+            assert!(torrent::names::check_component(placed.stem.as_bytes()).is_ok());
+        }
+        let long = format!("{}.mkv", "Long Original Name ".repeat(20));
+        let placed = episode(&"Example Anime ".repeat(20), &unsure, &long);
+        assert!(placed.stem.len() <= MAX_EPISODE_STEM_BYTES);
+    }
+
+    #[test]
+    fn companions_keep_their_label_and_language() {
+        let video = "Example Anime - S02E05";
+        assert_eq!(companion(video, "es-419"), "Example Anime - S02E05.es-419");
+        assert_eq!(
+            companion(video, "Signs.en"),
+            "Example Anime - S02E05.Signs.en"
+        );
+        assert_eq!(companion(video, ""), video);
+        assert_eq!(
+            companion(video, "English"),
+            "Example Anime - S02E05.English"
+        );
+        // Hostile suffixes are cleaned; a separator never gets through.
+        assert_eq!(companion(video, "../../x/.."), "Example Anime - S02E05.x");
+        let long = companion(video, &"Label ".repeat(40));
+        assert!(long.len() <= video.len() + 1 + MAX_LABEL_BYTES, "{long}");
+        // The scanner reads back what was kept.
+        for suffix in ["es-419", "Signs.en", "[pt-BR] Full", "English"] {
+            let placed = companion(video, suffix);
+            let rest = placed.strip_prefix(video).unwrap();
+            let rest = rest.strip_prefix('.').unwrap_or(rest);
+            assert_eq!(
+                crate::services::scan::video::language_and_label(rest),
+                crate::services::scan::video::language_and_label(suffix),
+                "{suffix}"
+            );
+        }
+        // The longest episode stem, a clash suffix and an extension still
+        // fit in a file name.
+        let widest = format!("{} (9999)", "a".repeat(MAX_EPISODE_STEM_BYTES));
+        let name = attempt(
+            &companion(&widest, &format!("{}.zh-Hans", "b".repeat(80))),
+            9999,
+            "ass",
+        );
+        assert!(name.len() <= 255, "{}", name.len());
+    }
+
+    #[test]
+    fn fonts_keep_their_cleaned_stem() {
+        assert_eq!(font("Example Sans Bold.ttf"), "Example Sans Bold");
+        assert_eq!(font("../.hidden.otf"), "hidden");
+        assert_eq!(font("....ttf"), "font");
+        assert_eq!(font(".."), "font");
     }
 
     #[test]

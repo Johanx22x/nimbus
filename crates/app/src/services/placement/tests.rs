@@ -160,6 +160,10 @@ impl Fx {
             store: store.clone(),
             downloads_folder: dir.path().join("Manga"),
             engine_root: dir.path().join("Manga/.engine"),
+            anime: Some(AnimeFolders {
+                downloads: dir.path().join("Anime"),
+                engine_root: dir.path().join("Anime/.engine"),
+            }),
             disk: Arc::clone(&disk) as Arc<dyn Disk>,
             scanned: Arc::new(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
@@ -953,6 +957,7 @@ fn removal_reads_the_folder_a_download_was_placed_into() {
         store: fx.store.clone(),
         downloads_folder: elsewhere.clone(),
         engine_root: elsewhere.join(".engine"),
+        anime: None,
         disk: Arc::clone(&fx.disk) as Arc<dyn Disk>,
         scanned: Arc::new(|| {}),
         repackers: Arc::new(|| None),
