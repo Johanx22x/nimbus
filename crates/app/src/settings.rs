@@ -63,17 +63,23 @@ pub struct NetworkPrefs {
     /// Connect to peers on this machine or the local network, and let
     /// them connect. Off by default: a torrent from a public feed must
     /// not make the engine probe the user's LAN.
+    #[serde(deserialize_with = "lenient_off")]
     pub allow_lan: bool,
     /// Find peers through the DHT.
+    #[serde(deserialize_with = "lenient_off")]
     pub dht: bool,
     /// Ask the torrents' trackers for peers.
+    #[serde(deserialize_with = "lenient_on")]
     pub trackers: bool,
     /// Accept incoming connections, on every interface, at the first
     /// free port of [`NetworkPrefs::ports`].
+    #[serde(deserialize_with = "lenient_off")]
     pub listen: bool,
     /// The ports to listen on, while [`NetworkPrefs::listen`].
+    #[serde(deserialize_with = "lenient_ports")]
     pub ports: PortRange,
     /// Ask the router to forward the port (`UPnP`), while listening.
+    #[serde(deserialize_with = "lenient_off")]
     pub upnp: bool,
     /// Receive cap for every download together, KiB/s; 0 is none.
     #[serde(deserialize_with = "lenient_rate")]
@@ -188,6 +194,42 @@ impl NetworkPrefs {
             },
         }
     }
+}
+
+/// A saved value, or `None` for one of another type, as a hand edit may
+/// leave: one broken value must not make the whole file unreadable.
+struct Lenient<T>(Option<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lenient<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either<T> {
+            Value(T),
+            Other(serde::de::IgnoredAny),
+        }
+        Ok(Self(match Either::deserialize(d)? {
+            Either::Value(v) => Some(v),
+            Either::Other(_) => None,
+        }))
+    }
+}
+
+/// A switch that is off by default; anything but `true` or `false`
+/// reads as off.
+fn lenient_off<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Lenient::deserialize(d)?.0.unwrap_or(false))
+}
+
+/// A switch that is on by default; anything but `true` or `false` reads
+/// as on.
+fn lenient_on<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Lenient::deserialize(d)?.0.unwrap_or(true))
+}
+
+/// A port range; one that is not two ports reads as the default range.
+fn lenient_ports<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PortRange, D::Error> {
+    Ok(Lenient::deserialize(d)?.0.unwrap_or_default())
 }
 
 /// A rate cap as saved; anything but a whole number reads as no cap.
@@ -1090,6 +1132,27 @@ mod tests {
         }
         .engine_settings();
         engine.check().expect("a range the engine takes");
+    }
+
+    #[test]
+    fn broken_switches_and_ports_keep_the_rest_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        for network in [
+            "listen = \"yes\"\ndht = 1\ntrackers = [true]\nupnp = { on = true }\nallow_lan = \"no\"\n",
+            "ports = { from = 70000, to = 6889 }\n",
+            "ports = { from = -1, to = \"high\" }\n",
+            "ports = 6881\n",
+        ] {
+            fs::write(&path, format!("language = \"en\"\n[network]\n{network}")).unwrap();
+            let store = SettingsStore::load(path.clone());
+            assert_eq!(
+                store.get().language.as_deref(),
+                Some("en"),
+                "the file parsed: {network}"
+            );
+            assert_eq!(store.get().network, NetworkPrefs::default(), "{network}");
+        }
     }
 
     #[test]
