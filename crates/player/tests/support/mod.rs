@@ -32,16 +32,23 @@ pub fn private_dir() -> tempfile::TempDir {
     dir
 }
 
-/// Runs ffmpeg quietly; `false` when it is missing or fails.
+/// Runs ffmpeg quietly; `false` when it is missing or fails, with what
+/// it said on the test's output.
 pub fn ffmpeg(args: &[&str]) -> bool {
-    Process::new("ffmpeg")
+    let Ok(out) = Process::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .stderr(Stdio::piped())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        eprintln!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    out.status.success()
 }
 
 /// Whether ffmpeg runs at all.
@@ -81,6 +88,19 @@ pub fn clip(
     chapters: &[(u32, &str)],
     extra: &[&str],
 ) -> bool {
+    clip_with(path, secs, audio, chapters, &[], extra)
+}
+
+/// [`clip`] with more inputs (`-i` and their options), numbered after
+/// the video, the audio and the chapters' metadata.
+pub fn clip_with(
+    path: &Path,
+    secs: u32,
+    audio: &[&str],
+    chapters: &[(u32, &str)],
+    inputs: &[&str],
+    extra: &[&str],
+) -> bool {
     let dir = path.parent().unwrap();
     let mut args: Vec<String> = vec![
         "-f".into(),
@@ -118,6 +138,7 @@ pub fn clip(
         args.extend(["-i".into(), meta.to_str().unwrap().into()]);
         audio.len() + 1
     });
+    args.extend(inputs.iter().map(|s| (*s).to_owned()));
     for i in 0..=audio.len() {
         args.extend(["-map".into(), i.to_string()]);
     }
