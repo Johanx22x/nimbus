@@ -1354,7 +1354,8 @@ mod tests {
     fn our_operations_parse() {
         let ours = super::super::queries::ALL
             .iter()
-            .chain(super::super::details::QUERIES.iter());
+            .chain(super::super::details::QUERIES.iter())
+            .chain(super::super::chain::QUERIES.iter());
         for (name, src) in ours {
             parse(src).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
@@ -1402,7 +1403,10 @@ mod live {
 
         let mut failures = Vec::new();
         // The work page's reads live in their own file, checked the same.
-        let ours = queries::ALL.iter().chain(details::QUERIES.iter());
+        let ours = queries::ALL
+            .iter()
+            .chain(details::QUERIES.iter())
+            .chain(crate::anilist::chain::QUERIES.iter());
         for (name, src) in ours {
             for e in validate(&schema, src) {
                 failures.push(format!("{name}: {e}"));

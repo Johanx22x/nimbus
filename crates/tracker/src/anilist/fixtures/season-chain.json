@@ -1,0 +1,52 @@
+{
+  "data": {
+    "Media": {
+      "id": 101,
+      "isAdult": false,
+      "format": "TV",
+      "episodes": 24,
+      "status": "FINISHED",
+      "season": "SPRING",
+      "seasonYear": 2031,
+      "relations": {
+        "edges": [
+          {
+            "relationType": "SOURCE",
+            "node": { "id": 900, "type": "MANGA", "format": "MANGA", "episodes": null, "status": "FINISHED", "season": null, "seasonYear": null }
+          },
+          {
+            "relationType": "SEQUEL",
+            "node": { "id": 102, "type": "ANIME", "isAdult": false, "format": "TV", "episodes": 12, "status": "RELEASING", "season": "FALL", "seasonYear": 2032 }
+          },
+          {
+            "relationType": "SEQUEL",
+            "node": { "id": 150, "type": "ANIME", "isAdult": false, "format": "OVA", "episodes": 2, "status": "FINISHED", "season": null, "seasonYear": 2031 }
+          },
+          {
+            "relationType": "SIDE_STORY",
+            "node": { "id": 151, "type": "ANIME", "isAdult": false, "format": "SPECIAL", "episodes": 1, "status": "FINISHED", "season": null, "seasonYear": 2031 }
+          },
+          {
+            "relationType": "PREQUEL",
+            "node": { "id": 901, "type": "MANGA", "format": "ONE_SHOT", "episodes": null, "status": "FINISHED", "season": null, "seasonYear": null }
+          },
+          {
+            "relationType": "SEQUEL",
+            "node": { "id": 101, "type": "ANIME", "isAdult": false, "format": "TV", "episodes": 24, "status": "FINISHED", "season": "SPRING", "seasonYear": 2031 }
+          },
+          {
+            "relationType": "SEQUEL",
+            "node": { "id": null, "type": "ANIME", "isAdult": false, "format": "TV", "episodes": 12, "status": "FINISHED", "season": null, "seasonYear": null }
+          },
+          {
+            "relationType": "SEQUEL",
+            "node": { "id": 152, "type": "ANIME", "isAdult": false, "format": "HOLOGRAM", "episodes": -3, "status": "SOMEDAY", "season": "MONSOON", "seasonYear": 99999 }
+          },
+          { "relationType": "SEQUEL", "node": null },
+          { "relationType": "SEQUEL", "node": "not a work" },
+          null
+        ]
+      }
+    }
+  }
+}

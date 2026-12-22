@@ -16,6 +16,8 @@
 //!   [`image::ImageUrl`]s, and their text is plain ([`text`]).
 //! - [`details`] holds the rest of a work's page: facts, tags, related
 //!   works, cast, staff and episodes.
+//! - [`chain`] builds an anime's season chain, to map absolute episode
+//!   numbers onto the right season's entry.
 //!
 //! Security baseline (docs/process.md): tokens live only in
 //! [`AccessToken`]; HTTP is HTTPS-only, never follows redirects, and has
@@ -24,6 +26,7 @@
 pub mod anilist;
 pub mod backup;
 pub mod catalog;
+pub mod chain;
 pub mod details;
 pub mod editor;
 mod error;
@@ -47,6 +50,7 @@ pub use catalog::{
     NextAiring, PageRequest, ReleaseStatus, ResultPage, SearchQuery, Season, SeasonYear, Studio,
     StudioId, Tag, TimeRange, TitleOrder,
 };
+pub use chain::{ChainEntry, ChainNode, ChainWork, SeasonChain};
 pub use details::{
     CharacterCredit, CharacterRole, Credits, EpisodeInfo, Person, RankKind, RankScope, Ranking,
     RelatedWork, Relation, SourceMaterial, StaffCredit, Trailer, VoiceCredit, WorkFacts, WorkTag,
@@ -321,6 +325,27 @@ pub trait Tracker: Send + Sync {
         _id: RemoteId,
     ) -> Result<Vec<EpisodeInfo>, Error> {
         Err(Error::Unsupported("episodes"))
+    }
+
+    /// The season chain of an anime: its seasons in order by prequel and
+    /// sequel, with their episode counts and the films and specials
+    /// around them, built by the rules of [`chain`], adult works left out
+    /// unless `adult` allows them. At most [`chain::MAX_CHAIN_READS`]
+    /// requests; an adapter may keep what it read for the session, so
+    /// asking again for any work of the same chain is cheap, but filters
+    /// it again for each call.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] when there is no such anime, or it is left out
+    /// as adult; see [`Error`].
+    fn season_chain(
+        &self,
+        _token: Option<&AccessToken>,
+        _id: RemoteId,
+        _adult: AdultContent,
+    ) -> Result<SeasonChain, Error> {
+        Err(Error::Unsupported("season chains"))
     }
 
     /// When the tracker last changed each of `ids` (works of `kind`), in
