@@ -2587,6 +2587,7 @@ mod playback_tests {
                     next_number: None,
                     resumed: false,
                     cached: false,
+                    auto_next: true,
                     snapshot: player::Snapshot::default(),
                     loading: None,
                     stream: None,
