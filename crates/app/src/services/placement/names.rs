@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 
 use icu_normalizer::ComposingNormalizerBorrowed;
 use parser::manga::{self, Confidence, Kind, MangaName, NumberRange, Parsed};
+use torrent::names::NameError;
 
 /// Longest work folder name, in bytes (ADR 0020).
 pub const MAX_FOLDER_BYTES: usize = 120;
@@ -30,12 +31,6 @@ pub const MAX_SUFFIX: u32 = 9_999;
 const NFC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::new_nfc();
 const NFKC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::new_nfkc();
 
-/// Names Windows reserves for devices, with or without an extension.
-const DEVICES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
 /// `raw` made into one safe path component of at most `max_bytes` bytes,
 /// or `None` when nothing is left of it.
 ///
@@ -44,8 +39,8 @@ const DEVICES: &[&str] = &[
 /// one, and characters file systems reserve turned into spaces (a colon
 /// into ` - `); characters that normalise to dots written as those dots;
 /// runs of white space made one space; leading dots, dashes and spaces
-/// and trailing dots and spaces trimmed; a device name given a `_`; cut
-/// to `max_bytes` on a character boundary.
+/// and trailing dots and spaces trimmed; cut to `max_bytes` on a
+/// character boundary; a device name given a `_`.
 #[must_use]
 pub fn clean(raw: &str, max_bytes: usize) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
@@ -85,12 +80,20 @@ pub fn clean(raw: &str, max_bytes: usize) -> Option<String> {
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    name = trim(&name).to_owned();
-    let device = name.split('.').next().unwrap_or_default();
-    if DEVICES.iter().any(|d| d.eq_ignore_ascii_case(device)) {
-        name.insert(device.len(), '_');
+    name = trim(cut(&name, max_bytes)).to_owned();
+    // A device name, by the torrent crate's own rule (`COM0`, `LPT¹`,
+    // `CONIN$` and the rest), gets a `_` after its stem, with room made
+    // for it within the limit.
+    if torrent::names::check_component(name.as_bytes()) == Err(NameError::DeviceName) {
+        name = cut(&name, max_bytes.saturating_sub(1)).to_owned();
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
+        name.insert(stem.len(), '_');
+        name = trim(&name).to_owned();
     }
-    let name = trim(cut(&name, max_bytes)).to_owned();
     (!name.is_empty() && torrent::names::check_component(name.as_bytes()).is_ok()).then_some(name)
 }
 
@@ -242,6 +245,15 @@ mod tests {
             ("Wait‥ ", Some("Wait")),
             ("Tab\tand\nnewline", Some("Tab and newline")),
             ("Ends with dots...", Some("Ends with dots")),
+            // What normalises (NFKC) to a slash or to dots is repaired.
+            ("Care \u{2105} Example", Some("Care Example")),
+            ("\u{ff0e}hidden", Some("hidden")),
+            ("Wait\u{ff0e}", Some("Wait")),
+            // Every device name the torrent crate refuses is repaired.
+            ("COM0", Some("COM0_")),
+            ("lpt\u{b9}.cbz", Some("lpt\u{b9}_.cbz")),
+            ("CONIN$", Some("CONIN$_")),
+            ("CON .cbz", Some("CON_ .cbz")),
         ];
         for (raw, want) in cases {
             assert_eq!(clean(raw, 120).as_deref(), want, "{raw:?}");
@@ -270,18 +282,21 @@ mod tests {
             "trail ",
             "a:b",
             "Ex\u{2215}ample",
-            "\u{2024}\u{2024}",
+            "\u{2024}\u{2024}x",
             "ｆｕｌｌ",
             "x\u{e0001}y",
         ];
+        // Each is repaired into a name, not refused, and passes.
         for raw in samples {
-            if let Some(name) = clean(raw, 255) {
-                assert!(
-                    torrent::names::check_component(name.as_bytes()).is_ok(),
-                    "{raw:?} gave {name:?}"
-                );
-            }
+            let name = clean(raw, 255).unwrap_or_else(|| panic!("{raw:?} refused"));
+            assert!(
+                torrent::names::check_component(name.as_bytes()).is_ok(),
+                "{raw:?} gave {name:?}"
+            );
         }
+        // A device name cut to the limit stays within it.
+        let device = clean("COM1", 4).unwrap();
+        assert!(device.len() <= 4 && torrent::names::check_component(device.as_bytes()).is_ok());
     }
 
     #[test]
@@ -317,6 +332,26 @@ mod tests {
         assert!(
             !hostile.contains('/') && !hostile.starts_with('.'),
             "{hostile}"
+        );
+    }
+
+    #[test]
+    fn long_names_stay_within_a_file_name_with_any_suffix() {
+        let work = work_folder(&"Example Manga ".repeat(20)).unwrap();
+        assert!(work.len() <= MAX_FOLDER_BYTES);
+        let original = format!("{} 7.cbz", "Long Original Name ".repeat(20));
+        let stem = book_stem(&work, &original);
+        assert!(stem.len() <= MAX_STEM_BYTES, "{}", stem.len());
+        let last = attempt(&stem, MAX_SUFFIX, "epub");
+        assert!(last.len() <= 255, "{}", last.len());
+        assert!(torrent::names::check_component(last.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn only_a_real_extension_is_taken_off_the_kept_stem() {
+        assert_eq!(
+            book_stem("Example Manga", "Extra. Side story"),
+            "Example Manga - Extra. Side story"
         );
     }
 
