@@ -1131,3 +1131,27 @@ fn play_hooks_before_the_reconcile_find_the_episode() {
     fx.service.stop_playing(id).unwrap();
     assert_eq!(fx.stored(id).state, DownloadState::Paused);
 }
+
+/// A Keep of an unfinished episode cut short after the engine moved it,
+/// before the database heard: on the next start its folder is in the
+/// library root, not missing, and the engine's next start records the
+/// Keep.
+#[test]
+fn a_paused_episode_kept_halfway_is_not_missing() {
+    let fx = Fixture::with_cache(ROOMY);
+    private_dir(&fx.anime_root());
+    let id = fx.start_anime(19, DownloadPurpose::Cache);
+    fx.launcher
+        .engine()
+        .move_to(fx.hash(id), RootKind::Anime)
+        .unwrap();
+    fx.service.pause(id).unwrap();
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Cache);
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+    fx.service.resume(id).unwrap();
+    let d = fx.stored(id);
+    assert_eq!(d.purpose, DownloadPurpose::Download);
+    assert_eq!(d.state, DownloadState::Downloading);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+}

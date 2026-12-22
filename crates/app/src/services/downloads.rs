@@ -1307,8 +1307,16 @@ impl DownloadService {
             .iter()
             .filter(|(_, t)| t.state() == DownloadState::Paused)
             .filter(|(_, t)| {
-                self.root_for(&t.row.download)
-                    .is_some_and(|root| root.is_dir() && !root.join(t.hash().to_string()).is_dir())
+                let folder = t.hash().to_string();
+                let missing = |root: &Path| root.is_dir() && !root.join(&folder).is_dir();
+                // A cached episode whose Keep was cut short after the
+                // engine moved it is in its library root: the engine's
+                // next start records the Keep (align).
+                let kept = t.row.download.purpose == DownloadPurpose::Cache
+                    && self
+                        .library_root_of(t.row.download.kind)
+                        .is_some_and(|root| root.join(&folder).is_dir());
+                !kept && self.root_for(&t.row.download).is_some_and(|r| missing(&r))
             })
             .map(|(id, _)| *id)
             .collect();
@@ -2646,6 +2654,15 @@ impl DownloadService {
             RootKind::Manga => Some(self.engine_root()),
             RootKind::Anime => self.anime_engine_root.clone(),
             RootKind::Cache => self.cache_root.clone(),
+        }
+    }
+
+    /// The engine root of `kind`'s library, if there is one.
+    fn library_root_of(&self, kind: MediaKind) -> Option<PathBuf> {
+        match RootKind::library(kind) {
+            RootKind::Manga => Some(self.engine_root()),
+            RootKind::Anime => self.anime_engine_root.clone(),
+            RootKind::Cache => None,
         }
     }
 
