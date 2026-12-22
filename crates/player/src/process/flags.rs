@@ -29,6 +29,16 @@ pub(crate) struct Plan<'a> {
 /// The file descriptor the IPC socket is on in mpv: its standard input.
 pub(crate) const IPC_FD: &str = "fd://0";
 
+/// The only formats libavformat may open, for the file and for
+/// external tracks: `mov` (MP4), `matroska` (and `WebM`), and the
+/// `ass` (also SSA), `srt` and `webvtt` subtitle formats. Without it, a
+/// file mpv's Matroska reader refuses falls through to probing, and
+/// probing can pick SDP, which opens network ports (found on mpv 0.42
+/// with `FFmpeg` n9.1). The brackets quote the commas in mpv's key-value
+/// list syntax. Never `--demuxer-lavf-format`: it applies to every
+/// libavformat instance and breaks subtitle files.
+pub(crate) const LAVF_FORMATS: &str = "mov,matroska,ass,srt,webvtt";
+
 /// One `--name=value` flag and what `options/name` must read back as.
 pub(crate) struct Flag {
     pub(crate) name: OptionName,
@@ -87,6 +97,14 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         off(OptionName::new("options/ytdl")),
         off(OptionName::new("options/access-references")),
         off(OptionName::new("options/load-unsafe-playlists")),
+        Flag {
+            name: OptionName::new("options/demuxer-lavf-o"),
+            arg: format!("--demuxer-lavf-o=format_whitelist=[{LAVF_FORMATS}]"),
+            expect: Scalar::Pairs(vec![(
+                "format_whitelist".to_owned(),
+                LAVF_FORMATS.to_owned(),
+            )]),
+        },
         off(OptionName::new("options/load-auto-profiles")),
         off(OptionName::new("options/use-filedir-conf")),
         // The console runs any command typed into it (the plan's

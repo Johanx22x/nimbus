@@ -13,8 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use player::ipc::{
-    AddFlag, Client, Command, EndReason, Ended, Event, LoadMode, MediaTime, OptionName, Property,
-    PropertyValue, Scalar, SeekPrecision, SeekTarget, Setting, Target, TrackKind, connect,
+    AddFlag, Client, Command, Demuxers, EndReason, Ended, Event, LoadMode, MediaTime, OptionName,
+    Property, PropertyValue, Scalar, SeekPrecision, SeekTarget, Setting, Target, TrackKind,
+    connect,
 };
 
 const WAIT: Duration = Duration::from_secs(3);
@@ -138,6 +139,7 @@ fn load_and_inspect(client: &Client, events: &mpsc::Receiver<Event>, dir: &Path)
             &Command::LoadFile {
                 target: Target::file(&media).unwrap(),
                 mode: LoadMode::Replace,
+                demuxers: Demuxers::default(),
             },
             WAIT,
         )
@@ -236,6 +238,7 @@ fn real_mpv_speaks_the_protocol() {
             &Command::LoadFile {
                 target: Target::file(&broken).unwrap(),
                 mode: LoadMode::Replace,
+                demuxers: Demuxers::default(),
             },
             WAIT,
         )

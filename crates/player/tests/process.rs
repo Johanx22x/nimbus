@@ -11,7 +11,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use player::ipc::{OptionName, Property, PropertyValue, Scalar};
+use player::ipc::{
+    AddFlag, Command, Demuxers, EndReason, Event, LoadMode, OptionName, Property, PropertyValue,
+    Scalar, Target,
+};
 use player::process::{LaunchOptions, MIN_VERSION, MpvBinary, MpvProcess, Notice, Output};
 
 const WAIT: Duration = Duration::from_secs(3);
@@ -273,4 +276,138 @@ fn the_log_is_kept_in_the_run_folder_only_when_asked() {
     }
     assert!(process.shutdown().clean());
     assert!(!run_dir.exists());
+}
+
+/// A session description that, if any demuxer accepted it, would make
+/// mpv open UDP ports on this machine.
+const SDP: &str = "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=Example\nc=IN IP4 127.0.0.1\nt=0 0\n\
+                   m=audio 47821 RTP/AVP 0\nm=video 47823 RTP/AVP 96\n";
+
+/// One second of silence in Matroska, made by the installed mpv's
+/// encoder from a generated source (test media is generated, never
+/// shipped).
+fn write_mka(binary: &MpvBinary, path: &Path) {
+    let status = std::process::Command::new(binary.path())
+        .args([
+            "--no-config",
+            "--terminal=no",
+            "av://lavfi:anullsrc=r=8000:cl=mono",
+            "--length=1",
+            "--of=matroska",
+            "--oac=pcm_s16le",
+        ])
+        .arg(format!("--o={}", path.display()))
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success() && path.exists());
+}
+
+fn wait_for(
+    notices: &std::sync::mpsc::Receiver<Notice>,
+    what: &str,
+    want: impl Fn(&Event) -> bool,
+) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match notices.recv_timeout(left) {
+            Ok(Notice::Event(e)) if want(&e) => return,
+            Ok(_) => {}
+            Err(e) => panic!("no {what}: {e}"),
+        }
+    }
+}
+
+/// mpv holds its IPC socket and nothing else that is a socket.
+fn only_the_ipc_socket(pid: u32) {
+    let held = socket_inodes(pid);
+    assert_eq!(held.len(), 1, "mpv holds other sockets: {held:?}");
+    let fd0 = fs::read_link(format!("/proc/{pid}/fd/0")).unwrap();
+    let inode: u64 = fd0
+        .to_str()
+        .and_then(|t| t.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok())
+        .unwrap();
+    assert!(held.contains(&inode));
+}
+
+#[test]
+fn a_session_description_posing_as_media_opens_no_ports() {
+    let Some(binary) = installed() else {
+        return;
+    };
+    let runtime = private_dir();
+    let media = private_dir();
+    let options = LaunchOptions::new(runtime.path(), media.path())
+        .output(Output::Headless)
+        .environment(vars(&[]));
+    let (process, notices) = MpvProcess::spawn(&binary, &options).unwrap();
+    let client = process.client();
+    let pid = process.pid();
+    let failed = |e: &Event| {
+        matches!(
+            e,
+            Event::EndFile {
+                reason: EndReason::Error,
+                ..
+            }
+        )
+    };
+
+    let fake = media.path().join("Example Show - 01.mkv");
+    fs::write(&fake, SDP).unwrap();
+    // Probed freely, and pinned to the Matroska reader: both fail.
+    for demuxers in [Demuxers::default(), Demuxers::MATROSKA, Demuxers::MP4] {
+        client
+            .run(
+                &Command::LoadFile {
+                    target: Target::file(&fake).unwrap(),
+                    mode: LoadMode::Replace,
+                    demuxers,
+                },
+                WAIT,
+            )
+            .unwrap();
+        wait_for(&notices, "end-file with an error", failed);
+        only_the_ipc_socket(pid);
+    }
+
+    // As an external subtitle or audio track of a real file.
+    let real = media.path().join("Example Show - 02.mka");
+    write_mka(&binary, &real);
+    client
+        .run(
+            &Command::LoadFile {
+                target: Target::file(&real).unwrap(),
+                mode: LoadMode::Replace,
+                demuxers: Demuxers::MATROSKA,
+            },
+            WAIT,
+        )
+        .unwrap();
+    wait_for(&notices, "file-loaded", |e| *e == Event::FileLoaded);
+    for sub in [true, false] {
+        let target = Target::file(&fake).unwrap();
+        let command = if sub {
+            Command::SubAdd {
+                target,
+                flag: AddFlag::Select,
+                title: None,
+                lang: None,
+            }
+        } else {
+            Command::AudioAdd {
+                target,
+                flag: AddFlag::Select,
+                title: None,
+                lang: None,
+            }
+        };
+        assert!(client.run(&command, WAIT).is_err(), "sub={sub}");
+        only_the_ipc_socket(pid);
+    }
+    assert!(process.shutdown().clean());
 }

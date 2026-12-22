@@ -64,14 +64,15 @@ impl OptionName {
     /// (`http-header-fields`, `http-proxy`, `referrer`, the raw `*-o`
     /// option lists, `script-opts`) or name other files and URLs to
     /// open (`playlist`, `external-files`, `sub-files`, `audio-files`,
-    /// `cover-art-files`).
-    pub const DENIED: [&'static str; 12] = [
+    /// `cover-art-files`). `demuxer-lavf-o` is not among them: the
+    /// launch set replaces it with the demuxer allowlist and reads it
+    /// back.
+    pub const DENIED: [&'static str; 11] = [
         "http-header-fields",
         "http-proxy",
         "referrer",
         "ytdl-raw-options",
         "stream-lavf-o",
-        "demuxer-lavf-o",
         "script-opts",
         "playlist",
         "external-files",
@@ -327,6 +328,11 @@ pub enum Scalar {
     Float(f64),
     /// Text, cleaned and capped; empty when nothing visible is left.
     Text(String),
+    /// A key-value list (`demuxer-lavf-o`): at most
+    /// [`MAX_METADATA_ENTRIES`](super::MAX_METADATA_ENTRIES) pairs in
+    /// mpv's key order, keys cleaned and capped like tags, values like
+    /// text. A list with a value that is not text is refused.
+    Pairs(Vec<(String, String)>),
 }
 
 impl std::fmt::Debug for Scalar {
@@ -336,6 +342,7 @@ impl std::fmt::Debug for Scalar {
             Self::Int(i) => f.debug_tuple("Int").field(i).finish(),
             Self::Float(x) => f.debug_tuple("Float").field(x).finish(),
             Self::Text(t) => f.debug_tuple("Text").field(&Hidden(t)).finish(),
+            Self::Pairs(p) => f.debug_tuple("Pairs").field(&p.len()).finish(),
         }
     }
 }
@@ -349,7 +356,19 @@ impl Scalar {
                 None => Self::Float(Some(n.as_f64()?).filter(|f| f.is_finite())?),
             },
             Value::String(s) => Self::Text(clean(s, MAX_TEXT_BYTES).unwrap_or_default()),
-            Value::Null | Value::Array(_) | Value::Object(_) => return None,
+            Value::Object(map) => {
+                if map.len() > super::MAX_METADATA_ENTRIES {
+                    return None;
+                }
+                let mut pairs = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    let key = clean(k, super::MAX_TAG_BYTES)?;
+                    let value = clean(v.as_str()?, MAX_TEXT_BYTES).unwrap_or_default();
+                    pairs.push((key, value));
+                }
+                Self::Pairs(pairs)
+            }
+            Value::Null | Value::Array(_) => return None,
         })
     }
 }

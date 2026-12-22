@@ -89,6 +89,15 @@ fn check(value: &PropertyValue) {
             }
         }
         PropertyValue::Scalar(Scalar::Float(f)) => assert!(f.is_finite()),
+        PropertyValue::Scalar(Scalar::Pairs(pairs)) => {
+            assert!(pairs.len() <= MAX_METADATA_ENTRIES);
+            for (k, v) in pairs {
+                shown(k, MAX_TAG_BYTES);
+                if !v.is_empty() {
+                    shown(v, MAX_TEXT_BYTES);
+                }
+            }
+        }
         _ => {}
     }
 }

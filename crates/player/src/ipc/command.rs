@@ -177,6 +177,70 @@ pub enum LoadMode {
     AppendPlay,
 }
 
+/// A demuxer mpv may be told to use for one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Demuxer {
+    /// mpv's own Matroska reader (`mkv`).
+    Mkv,
+    /// libavformat (`lavf`), held to the launch set's format allowlist.
+    Lavf,
+}
+
+impl Demuxer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mkv => "mkv",
+            Self::Lavf => "lavf",
+        }
+    }
+}
+
+/// The demuxers for one `loadfile`, passed as its per-file options so
+/// they last for that file only. `None` leaves mpv's probing, which the
+/// launch set's libavformat allowlist still bounds. Pinning the main
+/// demuxer keeps a file that fails one reader from falling through to
+/// probing by another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Demuxers {
+    /// `demuxer`: the file itself.
+    pub main: Option<Demuxer>,
+    /// `sub-demuxer`: external subtitle files added while it plays.
+    pub sub: Option<Demuxer>,
+    /// `audio-demuxer`: external audio files added while it plays.
+    pub audio: Option<Demuxer>,
+}
+
+impl Demuxers {
+    /// A Matroska or `WebM` file: mpv's own reader, external tracks
+    /// through libavformat.
+    pub const MATROSKA: Self = Self {
+        main: Some(Demuxer::Mkv),
+        sub: Some(Demuxer::Lavf),
+        audio: Some(Demuxer::Lavf),
+    };
+
+    /// An MP4 file: libavformat for it and its external tracks.
+    pub const MP4: Self = Self {
+        main: Some(Demuxer::Lavf),
+        sub: Some(Demuxer::Lavf),
+        audio: Some(Demuxer::Lavf),
+    };
+
+    /// The per-file option list, or `None` when nothing is set. Fixed
+    /// words only, so nothing needs escaping.
+    fn options(self) -> Option<String> {
+        let list: Vec<String> = [
+            ("demuxer", self.main),
+            ("sub-demuxer", self.sub),
+            ("audio-demuxer", self.audio),
+        ]
+        .into_iter()
+        .filter_map(|(key, d)| d.map(|d| format!("{key}={}", d.name())))
+        .collect();
+        (!list.is_empty()).then(|| list.join(","))
+    }
+}
+
 /// Where `seek` goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeekTarget {
@@ -305,6 +369,8 @@ pub enum Command {
         target: Target,
         /// Where it goes in the playlist.
         mode: LoadMode,
+        /// The demuxers for this file.
+        demuxers: Demuxers,
     },
     /// `seek`.
     Seek {
@@ -359,10 +425,15 @@ pub enum Command {
 impl fmt::Debug for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LoadFile { target, mode } => f
+            Self::LoadFile {
+                target,
+                mode,
+                demuxers,
+            } => f
                 .debug_struct("LoadFile")
                 .field("target", target)
                 .field("mode", mode)
+                .field("demuxers", demuxers)
                 .finish(),
             Self::Seek { to, precision } => f
                 .debug_struct("Seek")
@@ -445,14 +516,11 @@ impl Command {
     pub(crate) fn args(&self) -> Result<Vec<Value>, EncodeError> {
         let name = json!(self.name());
         Ok(match self {
-            Self::LoadFile { target, mode } => {
-                let mode = match mode {
-                    LoadMode::Replace => "replace",
-                    LoadMode::Append => "append",
-                    LoadMode::AppendPlay => "append+play",
-                };
-                vec![name, json!(target.as_str()), json!(mode)]
-            }
+            Self::LoadFile {
+                target,
+                mode,
+                demuxers,
+            } => load_file(name, target, *mode, *demuxers),
             Self::Seek { to, precision } => {
                 let (secs, mode) = match *to {
                     SeekTarget::Absolute(t) => (t.as_secs(), "absolute"),
@@ -538,6 +606,21 @@ impl Command {
             }
         })
     }
+}
+
+fn load_file(name: Value, target: &Target, mode: LoadMode, demuxers: Demuxers) -> Vec<Value> {
+    let mode = match mode {
+        LoadMode::Replace => "replace",
+        LoadMode::Append => "append",
+        LoadMode::AppendPlay => "append+play",
+    };
+    let mut args = vec![name, json!(target.as_str()), json!(mode)];
+    if let Some(options) = demuxers.options() {
+        // `loadfile <url> <flags> <index> <options>`; -1 is "no index"
+        // (mpv 0.38 and later).
+        args.extend([json!(-1), json!(options)]);
+    }
+    args
 }
 
 impl Setting {

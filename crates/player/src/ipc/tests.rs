@@ -178,13 +178,47 @@ fn commands_are_arrays_of_typed_arguments() {
             Command::LoadFile {
                 target: file.clone(),
                 mode: LoadMode::Replace,
+                demuxers: Demuxers::default(),
             },
             json!(["loadfile", "/media/Example Show/01, part 1.mkv", "replace"]),
         ),
         (
             Command::LoadFile {
+                target: file.clone(),
+                mode: LoadMode::Replace,
+                demuxers: Demuxers::MATROSKA,
+            },
+            json!([
+                "loadfile",
+                "/media/Example Show/01, part 1.mkv",
+                "replace",
+                -1,
+                "demuxer=mkv,sub-demuxer=lavf,audio-demuxer=lavf"
+            ]),
+        ),
+        (
+            Command::LoadFile {
+                target: file.clone(),
+                mode: LoadMode::Append,
+                demuxers: Demuxers {
+                    main: Some(Demuxer::Lavf),
+                    sub: None,
+                    audio: Some(Demuxer::Mkv),
+                },
+            },
+            json!([
+                "loadfile",
+                "/media/Example Show/01, part 1.mkv",
+                "append",
+                -1,
+                "demuxer=lavf,audio-demuxer=mkv"
+            ]),
+        ),
+        (
+            Command::LoadFile {
                 target: url,
                 mode: LoadMode::AppendPlay,
+                demuxers: Demuxers::default(),
             },
             json!([
                 "loadfile",
@@ -438,6 +472,7 @@ fn targets_never_show_in_debug_output() {
     let command = Command::LoadFile {
         target: url,
         mode: LoadMode::Replace,
+        demuxers: Demuxers::MP4,
     };
     let shown = format!("{command:?} {file:?}");
     assert!(!shown.contains("secret"), "{shown}");
@@ -987,7 +1022,23 @@ fn option_values_are_scalars() {
         Some(PropertyValue::Scalar(Scalar::Text(String::new())))
     );
     assert_eq!(value_of(p, "[]"), None);
-    assert_eq!(value_of(p, "{}"), None);
+    assert_eq!(
+        value_of(p, "{}"),
+        Some(PropertyValue::Scalar(Scalar::Pairs(Vec::new())))
+    );
+    assert_eq!(
+        value_of(p, r#"{"format_whitelist":"mov,matroska","x\n":"a\u0000"}"#),
+        Some(PropertyValue::Scalar(Scalar::Pairs(vec![
+            ("format_whitelist".into(), "mov,matroska".into()),
+            ("x".into(), "a".into()),
+        ])))
+    );
+    assert_eq!(value_of(p, r#"{"a":1}"#), None);
+    assert_eq!(value_of(p, r#"{"\u200b":"a"}"#), None);
+    let many: Vec<String> = (0..=MAX_METADATA_ENTRIES)
+        .map(|i| format!("\"k{i}\":\"v\""))
+        .collect();
+    assert_eq!(value_of(p, &format!("{{{}}}", many.join(","))), None);
 }
 
 #[test]
@@ -1359,6 +1410,13 @@ fn check_value(value: &PropertyValue) {
             assert!(t.len() <= MAX_TEXT_BYTES && (t.is_empty() || shown(t)));
         }
         PropertyValue::Scalar(Scalar::Float(f)) => assert!(f.is_finite()),
+        PropertyValue::Scalar(Scalar::Pairs(pairs)) => {
+            assert!(pairs.len() <= MAX_METADATA_ENTRIES);
+            for (k, v) in pairs {
+                assert!(shown(k) && k.len() <= MAX_TAG_BYTES);
+                assert!(v.len() <= MAX_TEXT_BYTES && (v.is_empty() || shown(v)));
+            }
+        }
         _ => {}
     }
 }

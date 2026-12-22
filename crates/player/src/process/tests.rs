@@ -441,6 +441,7 @@ fn the_command_line_holds_every_security_flag_and_nothing_secret() {
         "--log-file=",
         "--screenshot-dir=/home/someone/Pictures",
         "--screenshot-template=teno-%tY%tm%td-%tH%tM%tS",
+        "--demuxer-lavf-o=format_whitelist=[mov,matroska,ass,srt,webvtt]",
     ] {
         assert!(args.iter().any(|a| a == want), "{want} missing: {args:?}");
     }
@@ -461,6 +462,7 @@ fn the_command_line_holds_every_security_flag_and_nothing_secret() {
     );
     // Every flag is one argument, and every security flag is read back.
     assert!(args.iter().all(|a| a.starts_with("--") && a.contains('=')));
+    assert!(!args.iter().any(|a| a.starts_with("--demuxer-lavf-format")));
     let checks = flags::security_flags(&plan(false, Output::Window, false));
     assert_eq!(checks.len() + 1, args.len());
 
@@ -516,6 +518,9 @@ fn a_flag_that_did_not_take_refuses_the_process() {
             let value = match &f.expect {
                 ipc::Scalar::Bool(b) => json!(b),
                 ipc::Scalar::Text(t) => json!(t),
+                ipc::Scalar::Pairs(p) => {
+                    Value::Object(p.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
+                }
                 other => panic!("unexpected {other:?}"),
             };
             (f.name.as_str().to_owned(), value)
@@ -535,6 +540,11 @@ fn a_flag_that_did_not_take_refuses_the_process() {
         ("options/input-ipc-server", json!("/tmp/mpv.sock")),
         ("options/config", json!("yes")),
         ("options/watch-later-dir", Value::Null),
+        ("options/demuxer-lavf-o", json!({})),
+        (
+            "options/demuxer-lavf-o",
+            json!({"format_whitelist": "mov,matroska,sdp"}),
+        ),
     ] {
         let answers = honest.clone();
         let client = scripted_peer(move |name| {
