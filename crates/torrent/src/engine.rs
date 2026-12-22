@@ -13,10 +13,12 @@
 //!   [`Metainfo::from_torrent`], fetched metadata through
 //!   [`Metainfo::from_torrent`] on what the engine fetched, and a magnet
 //!   link is a [`Magnet`], which already dropped what it does not allow.
-//! - Every torrent lives in its own folder under the engine root, named
-//!   by its info hash in lowercase hex ([`InfoHash`]'s `Display`), created
-//!   empty by us (spike S3, finding 6; ADR 0020). Nothing is written
-//!   outside the root ([the engine root](crate#the-engine-root)).
+//! - Every torrent lives in its own folder under one of the engine
+//!   roots ([`RootKind`]: one per kind of download, plus the stream
+//!   cache), named by its info hash in lowercase hex ([`InfoHash`]'s
+//!   `Display`), created empty by us (spike S3, finding 6; ADR 0020).
+//!   Nothing is written outside the roots
+//!   ([the engine roots](crate#the-engine-roots)).
 //! - Torrent names never reach a path we build or a log line. Our own
 //!   errors name the step that failed, not the file; the engine's own
 //!   words ([`EngineError::Engine`], [`Failure::Engine`]) are cleaned to
@@ -39,15 +41,120 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use domain::download::InfoHash;
+use domain::library::MediaKind;
 use domain::magnet::Magnet;
 
 use crate::metainfo::{Metainfo, MetainfoError};
 use crate::seeding::{SeedEnd, SeedLimits};
+
+/// Which engine root a torrent lives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum RootKind {
+    /// `<manga downloads folder>/.engine` (ADR 0020).
+    #[default]
+    Manga,
+    /// `<anime downloads folder>/.engine` (ADR 0020).
+    Anime,
+    /// The stream cache (ADR 0026): episodes played, not downloaded.
+    /// Private to the engine, never inside a library folder.
+    Cache,
+}
+
+impl RootKind {
+    /// Every kind, in order.
+    pub const ALL: [Self; 3] = [Self::Manga, Self::Anime, Self::Cache];
+
+    /// Stable lowercase name, as the engine writes it in its own files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manga => "manga",
+            Self::Anime => "anime",
+            Self::Cache => "cache",
+        }
+    }
+
+    /// The kind named by [`RootKind::as_str`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == name)
+    }
+
+    /// The library root downloads of `kind` go to.
+    #[must_use]
+    pub const fn library(kind: MediaKind) -> Self {
+        match kind {
+            MediaKind::Manga => Self::Manga,
+            MediaKind::Anime => Self::Anime,
+        }
+    }
+
+    /// Whether it is the root of a library folder, not the cache.
+    #[must_use]
+    pub const fn is_library(self) -> bool {
+        !matches!(self, Self::Cache)
+    }
+}
+
+impl fmt::Display for RootKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The engine roots an engine starts with. A kind left out has no root
+/// this run: adding to it or moving into it fails with
+/// [`EngineError::NoRoot`], and torrents saved in it stay where they are,
+/// unseen, until a run that has it.
+///
+/// Each root is created 0700 when missing and refused when it is not
+/// ours or open to others. No root may be inside another, and the stream
+/// cache is never inside a library folder (the folder a library root is
+/// in) nor holds one: the cache is not part of the library until a
+/// torrent is moved out of it ([`Engine::move_to`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Roots {
+    /// The manga root.
+    pub manga: Option<PathBuf>,
+    /// The anime root.
+    pub anime: Option<PathBuf>,
+    /// The stream cache's root.
+    pub cache: Option<PathBuf>,
+}
+
+impl Roots {
+    /// Only a manga root, as before anime (M2).
+    #[must_use]
+    pub fn manga(path: PathBuf) -> Self {
+        Self {
+            manga: Some(path),
+            ..Self::default()
+        }
+    }
+
+    /// The root of `kind`, if there is one.
+    #[must_use]
+    pub fn get(&self, kind: RootKind) -> Option<&Path> {
+        match kind {
+            RootKind::Manga => self.manga.as_deref(),
+            RootKind::Anime => self.anime.as_deref(),
+            RootKind::Cache => self.cache.as_deref(),
+        }
+    }
+
+    /// The roots there are, in [`RootKind::ALL`] order.
+    pub fn iter(&self) -> impl Iterator<Item = (RootKind, &Path)> {
+        RootKind::ALL
+            .into_iter()
+            .filter_map(|kind| self.get(kind).map(|path| (kind, path)))
+    }
+}
 
 /// A torrent to look at before adding it.
 #[derive(Debug, Clone)]
@@ -149,6 +256,9 @@ pub struct AddRequest {
     /// This torrent's own seeding limits; `None` follows
     /// [`NetworkSettings::seeding`], whatever it is at the time.
     pub seeding: Option<SeedLimits>,
+    /// The root its folder is made in: a library root for a download,
+    /// [`RootKind::Cache`] for a stream (ADR 0026).
+    pub root: RootKind,
 }
 
 /// What [`Engine::remove`] does with the torrent's folder.
@@ -210,6 +320,8 @@ impl fmt::Display for Failure {
 pub struct Stats {
     /// The torrent.
     pub info_hash: InfoHash,
+    /// The root its folder is in.
+    pub root: RootKind,
     /// Its state.
     pub state: TorrentState,
     /// Total size of the selected files.
@@ -465,8 +577,11 @@ pub enum EngineError {
         /// Bytes free when it was checked.
         available: u64,
     },
-    /// The engine root is not a folder of ours, closed to others.
+    /// The engine root is not a folder of ours, closed to others, or the
+    /// roots overlap.
     UnsafeRoot(&'static str),
+    /// The engine was started without a root of this kind.
+    NoRoot(RootKind),
     /// A folder or state file could not be read or written.
     Io(&'static str, std::io::ErrorKind),
     /// The settings are invalid.
@@ -503,6 +618,7 @@ impl fmt::Display for EngineError {
                  and {FREE_SPACE_MARGIN} must stay free"
             ),
             Self::UnsafeRoot(why) => write!(f, "unsafe download folder: {why}"),
+            Self::NoRoot(kind) => write!(f, "no {kind} download folder"),
             Self::Io(what, kind) => write!(f, "could not {what}: {kind}"),
             Self::Settings(what) => write!(f, "invalid network setting: {what}"),
             Self::Engine(e) => write!(f, "engine error: {e}"),
@@ -603,6 +719,30 @@ pub trait Engine: Send + Sync {
     /// [`EngineError::NotFound`] when there was nothing to remove,
     /// [`EngineError::Io`].
     fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError>;
+
+    /// Moves a torrent and its files to the root `to`, as "Keep" moves a
+    /// cached episode into the anime root (ADR 0026), without fetching
+    /// anything again. The files are renamed when both roots are on one
+    /// file system; otherwise copied, each copy read back and compared,
+    /// and only then the originals deleted. The torrent then goes on from
+    /// its new folder as it was (seeding a complete one, paused if it
+    /// was), once the engine has checked the pieces there. A finished
+    /// torrent moves too, and stays finished.
+    ///
+    /// The move is journalled first: an engine stopped halfway (a crash,
+    /// a power cut) finishes it or undoes it on its next start, so the
+    /// torrent is always in exactly one root, whole. Moving to the root it
+    /// is in does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`]; [`EngineError::NoRoot`] without a root
+    /// of `to`; [`EngineError::FolderExists`] when something is already
+    /// where its folder goes; [`EngineError::NoSpace`] for a copy that
+    /// does not fit; [`EngineError::Engine`] for a failed torrent, or what
+    /// the engine failed with; [`EngineError::Io`], with the torrent left
+    /// where it was.
+    fn move_to(&self, torrent: InfoHash, to: RootKind) -> Result<(), EngineError>;
 
     /// Every torrent's numbers, now. Also a policy tick: seeding time is
     /// counted and the seeding limits applied ([`crate::seeding`]), as on
