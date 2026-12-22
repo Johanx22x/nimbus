@@ -10,7 +10,7 @@ use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use async_channel::{Sender, TrySendError};
+use async_channel::Sender;
 
 use super::mirror::{Mirror, Out};
 use super::{Inbox, PUBLISH_EVERY, Shared};
@@ -168,11 +168,8 @@ impl Worker {
     }
 
     fn emit(&self, event: PlayerEvent) {
-        match self.events.try_send(event) {
-            Ok(()) | Err(TrySendError::Closed(_)) => {}
-            Err(TrySendError::Full(_)) => {
-                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            }
+        if !crate::contract::offer(&self.events, event) {
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 

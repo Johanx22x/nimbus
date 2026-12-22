@@ -687,9 +687,28 @@ pub trait Player: Send + Sync {
     fn snapshot(&self) -> Snapshot;
 
     /// The events. One consumer: every clone of the receiver shares one
-    /// queue. If the queue is full, events are dropped (and counted by
-    /// the implementation); [`Player::snapshot`] still holds the state.
+    /// queue. States stop being queued once it is half full, and other
+    /// events once it is full; what is dropped is counted by the
+    /// implementation, and [`Player::snapshot`] still holds the state.
     fn events(&self) -> async_channel::Receiver<PlayerEvent>;
+}
+
+/// Queues `event` for the consumer; `false` when it was dropped. A
+/// state is only queued while the queue is less than half full: states
+/// are coalesced into [`Player::snapshot`] anyway, so a consumer that
+/// stalls loses some of them, never the half of the queue kept for
+/// discrete events ([`PlayerEvent::Ended`] carries the final counts,
+/// which no snapshot keeps).
+pub(crate) fn offer(events: &async_channel::Sender<PlayerEvent>, event: PlayerEvent) -> bool {
+    if matches!(event, PlayerEvent::State(_))
+        && events.capacity().is_some_and(|cap| events.len() >= cap / 2)
+    {
+        return false;
+    }
+    match events.try_send(event) {
+        Ok(()) | Err(async_channel::TrySendError::Closed(_)) => true,
+        Err(async_channel::TrySendError::Full(_)) => false,
+    }
 }
 
 /// Where a chapter step lands, as mpv 0.42's `add chapter` does (checked
@@ -771,6 +790,21 @@ mod tests {
             Location::loopback("http://example.test/a"),
             Err(TargetError::NotLoopback)
         );
+    }
+
+    #[test]
+    fn states_fill_half_the_queue_and_the_rest_is_kept_for_events() {
+        let (tx, rx) = async_channel::bounded(8);
+        let state = || PlayerEvent::State(Box::default());
+        let ended = PlayerEvent::FileLoaded { load: LoadId(1) };
+        let queued: Vec<bool> = (0..6).map(|_| offer(&tx, state())).collect();
+        assert_eq!(queued, [true, true, true, true, false, false]);
+        assert!((0..4).all(|_| offer(&tx, ended.clone())));
+        assert!(!offer(&tx, ended.clone()));
+        assert_eq!(rx.len(), 8);
+        drop(rx);
+        // A consumer that is gone is not a drop.
+        assert!(offer(&tx, ended));
     }
 
     #[test]

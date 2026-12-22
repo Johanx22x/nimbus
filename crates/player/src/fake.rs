@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender, TrySendError};
+use async_channel::{Receiver, Sender};
 
 use crate::clock::{Sample, WatchClock};
 use crate::contract::{
@@ -321,9 +321,8 @@ impl Inner {
     }
 
     fn emit(&mut self, event: PlayerEvent) {
-        match self.events.try_send(event) {
-            Ok(()) | Err(TrySendError::Closed(_)) => {}
-            Err(TrySendError::Full(_)) => self.dropped += 1,
+        if !crate::contract::offer(&self.events, event) {
+            self.dropped += 1;
         }
     }
 

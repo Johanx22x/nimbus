@@ -551,3 +551,20 @@ fn a_full_queue_drops_and_counts() {
     // The state is still there.
     assert_eq!(player.snapshot().position, Some(t(300.0)));
 }
+
+#[test]
+fn states_never_crowd_out_the_end_of_a_load() {
+    let player = FakePlayer::new();
+    let rx = player.events();
+    let load = player.open(media("x")).unwrap();
+    // A consumer that stalls for a long episode: the states pile up.
+    player.advance(Duration::from_mins(50));
+    player.stop().unwrap();
+    // The states are in the snapshot anyway; the end of the load, with
+    // its final counts, is not, so it must still arrive.
+    let ended = events(&rx)
+        .into_iter()
+        .any(|e| matches!(e, PlayerEvent::Ended { load: l, .. } if l == load));
+    assert!(ended);
+    assert!(player.dropped_events() > 0);
+}
