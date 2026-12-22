@@ -12,7 +12,11 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use domain::{ids::WorkId, library::MediaKind};
+use domain::{
+    ids::WorkId,
+    library::MediaKind,
+    tracker::{RemoteId, TrackerKey},
+};
 use parser::{
     manga::Number,
     matching::{self, Comparison, Coverage, Holdings, Match, Strength, Titles, Work},
@@ -61,6 +65,34 @@ pub fn holdings(store: &Store, id: WorkId) -> storage::Result<Holdings> {
         if let Some(n) = chapter.number {
             have.chapters.insert(number(n));
         }
+    }
+    Ok(have)
+}
+
+/// What the library has of a work: of the local work `local`, and of
+/// every local work linked to the tracker entry `linked` (a page of a
+/// tracker entry knows no local work; the same series may sit in two
+/// folders). Each work counts once.
+///
+/// # Errors
+///
+/// Database errors only.
+pub fn holdings_of(
+    store: &Store,
+    local: Option<WorkId>,
+    linked: Option<(&TrackerKey, &RemoteId)>,
+) -> storage::Result<Holdings> {
+    let mut works: Vec<WorkId> = local.into_iter().collect();
+    if let Some((tracker, remote)) = linked {
+        works.extend(store.works_linked_to(tracker, remote)?);
+    }
+    works.sort_unstable();
+    works.dedup();
+    let mut have = Holdings::default();
+    for work in works {
+        let more = holdings(store, work)?;
+        have.volumes.extend(more.volumes);
+        have.chapters.extend(more.chapters);
     }
     Ok(have)
 }

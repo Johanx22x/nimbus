@@ -337,6 +337,127 @@ fn holdings_come_from_the_files_on_disk() {
     );
 }
 
+/// Links `work` to the entry `remote` of the tracker "fake".
+pub(crate) fn link(store: &Store, work: WorkId, remote: &str) {
+    store
+        .set_link(domain::tracker::TrackerLink {
+            work,
+            tracker: TrackerKey::new("fake").unwrap(),
+            remote_id: RemoteId::new(remote).unwrap(),
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_tracker_entry_has_what_its_linked_works_have() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, work) = library(dir.path(), &["v01", "v02"]);
+    let tracker = TrackerKey::new("fake").unwrap();
+    let remote = RemoteId::new("6").unwrap();
+    // Not linked yet: a page of the entry knows nothing on disk.
+    let none = holdings_of(&store, None, Some((&tracker, &remote))).unwrap();
+    assert_eq!(none, Holdings::default());
+
+    link(&store, work, "6");
+    let have = holdings_of(&store, None, Some((&tracker, &remote))).unwrap();
+    assert_eq!(
+        have.volumes.iter().copied().collect::<Vec<_>>(),
+        [Number::whole(1), Number::whole(2)]
+    );
+    // The work named and linked counts once.
+    assert_eq!(
+        holdings_of(&store, Some(work), Some((&tracker, &remote))).unwrap(),
+        have
+    );
+    // Another entry's works are not this one's.
+    let other = RemoteId::new("7").unwrap();
+    assert_eq!(
+        holdings_of(&store, None, Some((&tracker, &other))).unwrap(),
+        Holdings::default()
+    );
+}
+
+#[test]
+fn two_folders_of_one_entry_add_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, first) = library(dir.path(), &["v01"]);
+    let second = add_work(&store, &dir.path().join("second"), &["v03", "c020"]);
+    link(&store, first, "6");
+    link(&store, second, "6");
+    let tracker = TrackerKey::new("fake").unwrap();
+    let remote = RemoteId::new("6").unwrap();
+    let have = holdings_of(&store, Some(first), Some((&tracker, &remote))).unwrap();
+    assert_eq!(
+        have.volumes.into_iter().collect::<Vec<_>>(),
+        [Number::whole(1), Number::whole(3)]
+    );
+    assert_eq!(
+        have.chapters.into_iter().collect::<Vec<_>>(),
+        [Number::whole(20)]
+    );
+    // Without a tracker entry, only the work named.
+    let own = holdings_of(&store, Some(first), None).unwrap();
+    assert_eq!(
+        own.volumes.into_iter().collect::<Vec<_>>(),
+        [Number::whole(1)]
+    );
+    assert!(own.chapters.is_empty());
+}
+
+#[test]
+fn a_group_names_its_releases_past_the_hidden_ones() {
+    let feeds = Feeds::new();
+    let (_, a) = feeds.add("Feed A", PLAIN);
+    a.put([
+        release("x", "Example Manga Gaiden v01", 1),
+        release(
+            "x",
+            "Example Manga Another Entirely Different Long Story v09",
+            2,
+        ),
+        release("x", "Example Manga v01", 3),
+        release("x", "Example Manga v01 (Digital)", 30),
+    ]);
+    let results = search(&feeds, "Example Manga");
+    let titles = |g: &Group| -> Vec<String> {
+        g.items
+            .iter()
+            .map(|&i| results.found[i].release.item.title.clone())
+            .collect()
+    };
+    let groups = results.groups(false, &Holdings::default());
+    assert_eq!(groups.len(), 1);
+    let mut shown = titles(&groups[0]);
+    shown.sort();
+    assert_eq!(shown, ["Example Manga v01", "Example Manga v01 (Digital)"]);
+    let with_weak = results.groups(true, &Holdings::default());
+    let all: Vec<String> = with_weak.iter().flat_map(titles).collect();
+    assert!(all.contains(&"Example Manga Gaiden v01".to_owned()));
+    assert!(
+        !all.iter().any(|t| t.contains("Another")),
+        "dropped: {all:?}"
+    );
+}
+
+#[test]
+fn a_part_chapter_on_disk_keeps_its_part() {
+    assert_eq!(
+        number(domain::library::Number::from_thousandths(10_500)),
+        Number {
+            whole: 10,
+            thousandths: 500
+        }
+    );
+    assert_eq!(
+        number(domain::library::Number::from_thousandths(7_000)),
+        Number::whole(7)
+    );
+}
+
 #[test]
 fn sizes_read_as_people_write_them() {
     assert_eq!(size_text(312_000_000), "312 MB");
@@ -348,13 +469,21 @@ fn sizes_read_as_people_write_them() {
 /// A library in `dir` with one manga, "Example Manga", whose files are
 /// named by `files`: `v01` is volume 1, `c010` chapter 10.
 pub(crate) fn library(dir: &std::path::Path, files: &[&str]) -> (Store, WorkId) {
+    let store = Store::open(dir.join("db.sqlite3")).unwrap();
+    let work = add_work(&store, &dir.join("library"), files);
+    (store, work)
+}
+
+/// Adds the library folder `folder` to `store`, with one manga, "Example
+/// Manga", whose files are named as [`library`] names them; returns it.
+pub(crate) fn add_work(store: &Store, folder: &std::path::Path, files: &[&str]) -> WorkId {
     use domain::{
         library::{
             ChapterFile, ContentHash, Number as Num, ScannedChapter, ScannedLibrary, ScannedWork,
         },
         time::Timestamp,
     };
-    let store = Store::open(dir.join("db.sqlite3")).unwrap();
+    let before = store.works(None).unwrap().len();
     let chapters = files
         .iter()
         .enumerate()
@@ -362,6 +491,7 @@ pub(crate) fn library(dir: &std::path::Path, files: &[&str]) -> (Store, WorkId) 
             let n: u32 = f[1..].parse().unwrap();
             let mut hash = [0u8; 32];
             hash[0] = u8::try_from(i + 1).unwrap();
+            hash[1] = u8::try_from(before + 1).unwrap();
             ScannedChapter {
                 volume: f.starts_with('v').then(|| Num::whole(n)).flatten(),
                 number: f.starts_with('c').then(|| Num::whole(n)).flatten(),
@@ -378,7 +508,7 @@ pub(crate) fn library(dir: &std::path::Path, files: &[&str]) -> (Store, WorkId) 
     store
         .upsert_library(
             ScannedLibrary {
-                folder: dir.join("library"),
+                folder: folder.to_owned(),
                 works: vec![ScannedWork {
                     path: "Example Manga".into(),
                     title: "Example Manga".into(),
@@ -389,6 +519,7 @@ pub(crate) fn library(dir: &std::path::Path, files: &[&str]) -> (Store, WorkId) 
             Timestamp::from_millis(1),
         )
         .unwrap();
-    let work = store.works(None).unwrap()[0].id;
-    (store, work)
+    let works = store.works(None).unwrap();
+    assert_eq!(works.len(), before + 1, "one work more");
+    works.into_iter().map(|w| w.id).max().unwrap()
 }
