@@ -1,0 +1,674 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Playback of library episodes on the scripted player and a temporary
+//! library. Fictional names only.
+
+use std::cell::Cell;
+use std::fs;
+
+use player::ipc::{Track, TrackId, TrackKind, TrackList, TrackSelection};
+use player::{Call, Control, FakeMedia, FakePlayer};
+
+use super::*;
+use crate::services::scan::video::tests::mkv;
+use crate::services::scan::{KnownFiles, scan};
+
+/// A library of one anime work with two episodes, the first with
+/// English subtitles beside it, on the scripted player.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    store: Store,
+    player: Arc<FakePlayer>,
+    playback: Playback,
+    /// The time the events are handled at, moved on with the player.
+    at: Cell<Instant>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Anime");
+        let work = root.join("Example Anime");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("Example Anime - 01.mkv"), mkv()).unwrap();
+        fs::write(work.join("Example Anime - 02.mkv"), mkv()).unwrap();
+        fs::write(
+            work.join("Example Anime - 01.en.ass"),
+            "[Script Info]\nTitle: Example\n",
+        )
+        .unwrap();
+        let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+        store
+            .upsert_library(
+                scan(&root, &KnownFiles::new()).unwrap(),
+                Timestamp::from_millis(1_800_000_000_000),
+            )
+            .unwrap();
+        let player = Arc::new(FakePlayer::new());
+        let playback = Playback::new(
+            player.clone(),
+            store.clone(),
+            Arc::new(StoreSink(store.clone())),
+            Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+        );
+        Self {
+            _dir: dir,
+            root,
+            store,
+            player,
+            playback,
+            at: Cell::new(Instant::now()),
+        }
+    }
+
+    /// The episodes, in number order.
+    fn episodes(&self) -> Vec<ChapterId> {
+        let work = self.store.works(None).unwrap()[0].id;
+        let mut chapters = self.store.chapters(work).unwrap();
+        chapters.sort_by_key(|c| c.number);
+        chapters.into_iter().map(|c| c.id).collect()
+    }
+
+    /// Plays `chapter` of a 24-minute file.
+    fn play(&self, chapter: ChapterId) -> LoadId {
+        self.player.script(FakeMedia::lasting(1440.0));
+        let load = self
+            .playback
+            .play_chapter(chapter, "Example Anime - 1")
+            .unwrap();
+        self.pump(Duration::ZERO);
+        load
+    }
+
+    /// Lets `by` pass on the player, and hands every event to playback.
+    fn pump(&self, by: Duration) {
+        let events = self.player.events();
+        let mut left = by;
+        loop {
+            let step = left.min(Duration::from_secs(1));
+            if !step.is_zero() {
+                self.player.advance(step);
+                self.at.set(self.at.get() + step);
+                left -= step;
+            }
+            while let Ok(event) = events.try_recv() {
+                self.playback.handle_at(&event, self.at.get());
+            }
+            if left.is_zero() {
+                break;
+            }
+        }
+    }
+
+    fn saved(&self, chapter: ChapterId) -> Option<EpisodeProgress> {
+        self.store.episode_progress(chapter).unwrap()
+    }
+
+    fn last_open(&self) -> Call {
+        self.player
+            .calls()
+            .into_iter()
+            .rev()
+            .find(|c| matches!(c, Call::Open { .. }))
+            .expect("an open")
+    }
+}
+
+fn secs(p: &EpisodeProgress) -> u64 {
+    p.position.expect("a position").position().as_secs()
+}
+
+/// A library episode plays by path, titled as asked, with the subtitles
+/// found beside it, from the start the first time.
+#[test]
+fn an_episode_plays_with_its_subtitles_and_title() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    fx.play(one);
+    let Call::Open {
+        title,
+        stream,
+        start,
+        subtitles,
+        ..
+    } = fx.last_open()
+    else {
+        unreachable!()
+    };
+    assert_eq!(title, "Example Anime - 1");
+    assert!(!stream);
+    assert_eq!(start, None);
+    assert_eq!(subtitles, 1);
+    assert_eq!(fx.playback.playing(), Some(Episode::Chapter(one)));
+    fx.play(two);
+    let Call::Open { subtitles, .. } = fx.last_open() else {
+        unreachable!()
+    };
+    assert_eq!(subtitles, 0, "episode 2 has none");
+}
+
+/// The position is saved every ten seconds while playing, not more.
+#[test]
+fn the_position_is_saved_every_ten_seconds() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(4));
+    let first = fx.saved(one).expect("saved at the first state");
+    assert!(secs(&first) <= 4, "{first:?}");
+    fx.pump(Duration::from_secs(4));
+    assert_eq!(fx.saved(one), Some(first), "not yet ten seconds");
+    fx.pump(Duration::from_secs(8));
+    let later = fx.saved(one).unwrap();
+    // Saved at ten seconds since the first save: what the state then said.
+    assert!(secs(&later) >= 9, "{later:?}");
+    assert!(later.watched.is_none());
+}
+
+/// A seek is saved at once.
+#[test]
+fn a_seek_is_saved_at_once() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(2));
+    fx.player.jump(MediaTime::from_secs(600.0).unwrap());
+    fx.pump(Duration::from_secs(1));
+    assert!(secs(&fx.saved(one).unwrap()) >= 600);
+}
+
+/// The next play resumes where the last one stopped, but not from the
+/// first seconds or the credits.
+#[test]
+fn the_next_play_resumes_where_it_stopped() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    // Each write newer than the one before, and than any save of a play.
+    let stamp = Cell::new(1_900_000_000_000_i64);
+    let resume = |position: u64| {
+        stamp.set(stamp.get() + 1);
+        fx.store
+            .record_playback(
+                one,
+                EpisodeProgress {
+                    position: Some(PlaybackPosition::from_millis(position, 1_440_000).unwrap()),
+                    played_ms: None,
+                    watched: None,
+                    updated_at: Timestamp::from_millis(stamp.get()),
+                },
+                None,
+            )
+            .unwrap();
+        fx.play(one);
+        let Call::Open { start, .. } = fx.last_open() else {
+            unreachable!()
+        };
+        start.map(MediaTime::as_secs)
+    };
+    assert_eq!(resume(600_000), Some(600.0));
+    assert_eq!(resume(1_430_000), None, "in the credits");
+    assert_eq!(resume(5_000), None, "the first seconds");
+    assert_eq!(resume(5_001), Some(5.001));
+    assert_eq!(resume(1_410_000), None, "30 s before the end");
+    assert_eq!(resume(1_409_999), Some(1409.999));
+}
+
+/// Played to the threshold, the episode is watched, once.
+#[test]
+fn played_to_the_threshold_it_is_watched() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(600));
+    assert!(fx.saved(one).unwrap().watched.is_none());
+    fx.pump(Duration::from_secs(700));
+    let watched = fx.saved(one).unwrap();
+    assert!(watched.watched.is_some(), "{watched:?}");
+    assert!(watched.played_ms.unwrap() >= 1_200_000);
+}
+
+/// Stopping saves where it stood, and nothing plays after.
+#[test]
+fn stopping_saves_the_last_position() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(13));
+    fx.player.stop().unwrap();
+    fx.pump(Duration::ZERO);
+    let saved = fx.saved(one).unwrap();
+    assert!(secs(&saved) >= 13);
+    assert_eq!(saved.watched, None, "stopped early");
+    assert_eq!(fx.playback.playing(), None);
+}
+
+/// Pausing saves at once.
+#[test]
+fn pausing_saves_at_once() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(5));
+    fx.player.control(player::Control::Pause).unwrap();
+    // The state that says it paused, and no other.
+    fx.pump(Duration::ZERO);
+    assert!(secs(&fx.saved(one).unwrap()) >= 4);
+}
+
+/// mpv going away mid-episode keeps where it was.
+#[test]
+fn mpv_going_away_saves_the_position() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fx.play(one);
+    fx.pump(Duration::from_secs(6));
+    fx.player.exit(false, None);
+    fx.pump(Duration::ZERO);
+    assert!(secs(&fx.saved(one).unwrap()) >= 5);
+    assert_eq!(fx.playback.playing(), None);
+}
+
+/// Another episode saves the one before first.
+#[test]
+fn another_episode_saves_the_one_before() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    fx.play(one);
+    fx.pump(Duration::from_secs(7));
+    fx.play(two);
+    assert!(secs(&fx.saved(one).unwrap()) >= 6);
+    assert_eq!(fx.playback.playing(), Some(Episode::Chapter(two)));
+}
+
+/// Only a video of the library plays: a file that is not one, or a
+/// chapter that is not an episode, is refused, and the player not asked.
+#[test]
+fn only_a_library_video_plays() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    fs::write(
+        fx.root.join("Example Anime/Example Anime - 01.mkv"),
+        b"#EXTM3U\nhttp://198.51.100.1/x\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        fx.playback.play_chapter(one, "Example Anime - 1"),
+        Err(PlaybackError::NotPlayable)
+    ));
+    assert!(matches!(
+        fx.playback.play_chapter(ChapterId::from_raw(9999), "x"),
+        Err(PlaybackError::NotFound)
+    ));
+    assert_eq!(fx.player.calls(), Vec::new());
+}
+
+/// With no tracker, a write lands in the library and the sync worker
+/// hears that nothing was queued; the lists are not needed.
+#[test]
+fn the_sync_sink_writes_and_tells_the_worker() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    let (tx, rx) = mpsc::channel();
+    let sink = SyncSink {
+        store: fx.store.clone(),
+        key: None,
+        signed: SignedInAccount::default(),
+        image_hosts: &[],
+        sync: Some(tx),
+    };
+    let progress = EpisodeProgress {
+        position: Some(PlaybackPosition::from_millis(60_000, 1_440_000).unwrap()),
+        played_ms: Some(60_000),
+        watched: None,
+        updated_at: Timestamp::from_millis(1_900_000_000_000),
+    };
+    sink.record(Episode::Chapter(one), progress);
+    assert_eq!(secs(&fx.saved(one).unwrap()), 60);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::ProgressSaved { queued: false })
+    ));
+}
+
+/// Japanese and English audio, English and Spanish subtitles; the first
+/// of each playing.
+fn tracks() -> TrackList {
+    let track = |id: u16, kind, lang: &str, selected| Track {
+        id: TrackId::new(id).unwrap(),
+        kind,
+        lang: Some(lang.into()),
+        title: None,
+        default: false,
+        forced: false,
+        external: false,
+        selected,
+    };
+    TrackList {
+        tracks: vec![
+            track(1, TrackKind::Audio, "ja", true),
+            track(2, TrackKind::Audio, "en", false),
+            track(1, TrackKind::Sub, "en", true),
+            track(2, TrackKind::Sub, "es", false),
+        ],
+        truncated: false,
+    }
+}
+
+impl Fixture {
+    /// Plays `chapter` of a file with [`tracks`].
+    fn play_with_tracks(&self, chapter: ChapterId) {
+        self.player
+            .script(FakeMedia::lasting(1440.0).with_tracks(tracks()));
+        self.playback
+            .play_chapter(chapter, "Example Anime - 2")
+            .unwrap();
+        self.pump(Duration::from_secs(1));
+    }
+
+    fn track_calls(&self) -> Vec<Control> {
+        self.player
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Control(c @ (Control::AudioTrack(_) | Control::SubtitleTrack(_))) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn work(&self) -> TrackPrefsOwner {
+        TrackPrefsOwner::Work(self.store.works(None).unwrap()[0].id)
+    }
+}
+
+fn id(n: u16) -> TrackSelection {
+    TrackSelection::Id(TrackId::new(n).unwrap())
+}
+
+/// Tracks the user picks are kept for the work, and asked for when its
+/// next episode loads; nothing is asked for before any were picked.
+#[test]
+fn tracks_the_user_picks_are_kept_for_the_work() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    fx.play_with_tracks(two);
+    assert_eq!(fx.track_calls(), [], "nothing saved yet");
+    assert_eq!(fx.store.track_prefs(&fx.work()).unwrap(), None);
+    fx.player.control(Control::AudioTrack(id(2))).unwrap();
+    fx.player.control(Control::SubtitleTrack(id(2))).unwrap();
+    fx.pump(Duration::from_secs(1));
+    let kept = fx.store.track_prefs(&fx.work()).unwrap().expect("kept");
+    assert_eq!(kept.audio.language.as_deref(), Some("en"));
+    assert_eq!(kept.subtitle.language.as_deref(), Some("es"));
+    assert!(kept.subtitles_on);
+
+    let before = fx.track_calls().len();
+    fx.play_with_tracks(two);
+    assert_eq!(
+        fx.track_calls()[before..],
+        [Control::AudioTrack(id(2)), Control::SubtitleTrack(id(2))]
+    );
+    fx.pump(Duration::from_secs(3));
+    assert_eq!(fx.store.track_prefs(&fx.work()).unwrap(), Some(kept));
+
+    // Once they show, a change at once is the user's.
+    fx.play_with_tracks(two);
+    fx.player.control(Control::AudioTrack(id(1))).unwrap();
+    fx.pump(Duration::from_millis(500));
+    let now = fx.store.track_prefs(&fx.work()).unwrap().unwrap();
+    assert_eq!(now.audio.language.as_deref(), Some("ja"));
+}
+
+/// Subtitles turned off stay off.
+#[test]
+fn subtitles_turned_off_stay_off() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    fx.play_with_tracks(two);
+    fx.player
+        .control(Control::SubtitleTrack(TrackSelection::Off))
+        .unwrap();
+    fx.pump(Duration::from_secs(1));
+    let kept = fx.store.track_prefs(&fx.work()).unwrap().expect("kept");
+    assert!(!kept.subtitles_on);
+    let before = fx.track_calls().len();
+    fx.play_with_tracks(two);
+    assert_eq!(
+        fx.track_calls()[before..],
+        [
+            Control::AudioTrack(id(1)),
+            Control::SubtitleTrack(TrackSelection::Off)
+        ]
+    );
+}
+
+/// A saved language the file does not have leaves mpv's choice.
+#[test]
+fn a_language_the_file_lacks_leaves_the_players_choice() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    fx.store
+        .set_track_prefs(
+            &fx.work(),
+            &TrackPrefs {
+                audio: TrackChoice {
+                    language: Some("fr".into()),
+                    name: None,
+                },
+                subtitle: TrackChoice {
+                    language: Some("de".into()),
+                    name: None,
+                },
+                subtitles_on: true,
+            },
+            Timestamp::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
+    fx.play_with_tracks(two);
+    assert_eq!(fx.track_calls(), []);
+    fx.pump(Duration::from_secs(3));
+    assert_eq!(
+        fx.store
+            .track_prefs(&fx.work())
+            .unwrap()
+            .unwrap()
+            .audio
+            .language
+            .as_deref(),
+        Some("fr"),
+        "not overwritten by what mpv chose"
+    );
+}
+
+/// The next episode is the next number of the same work, none after the
+/// last; a chapter that is not an episode is not found.
+#[test]
+fn the_next_episode_follows_the_numbers() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    assert_eq!(fx.playback.next_episode(one).unwrap(), Some(two));
+    assert_eq!(fx.playback.next_episode(two).unwrap(), None);
+    assert!(matches!(
+        fx.playback.next_episode(ChapterId::from_raw(9999)),
+        Err(PlaybackError::NotFound)
+    ));
+}
+
+/// A gap is skipped, another season is not next, and a file gone from
+/// disk is not offered.
+#[test]
+fn the_next_episode_skips_gaps_seasons_and_missing_files() {
+    let fx = Fixture::new();
+    let work = fx.root.join("Example Anime");
+    fs::write(work.join("Example Anime - 05.mkv"), mkv()).unwrap();
+    fs::write(work.join("Example Anime - 04.mkv"), mkv()).unwrap();
+    fs::write(work.join("Example Anime S2 - 03.mkv"), mkv()).unwrap();
+    fx.store
+        .upsert_library(
+            scan(&fx.root, &KnownFiles::new()).unwrap(),
+            Timestamp::from_millis(1_800_000_000_001),
+        )
+        .unwrap();
+    let by_name = |name: &str| {
+        let work = fx.store.works(None).unwrap()[0].id;
+        fx.store
+            .chapters(work)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.file.path.ends_with(name))
+            .unwrap_or_else(|| panic!("{name}"))
+            .id
+    };
+    let two = by_name("Example Anime - 02.mkv");
+    let four = by_name("Example Anime - 04.mkv");
+    assert_eq!(fx.playback.next_episode(two).unwrap(), Some(four));
+    fs::remove_file(work.join("Example Anime - 04.mkv")).unwrap();
+    fx.store
+        .upsert_library(
+            scan(&fx.root, &KnownFiles::new()).unwrap(),
+            Timestamp::from_millis(1_800_000_000_002),
+        )
+        .unwrap();
+    let five = by_name("Example Anime - 05.mkv");
+    assert_eq!(fx.playback.next_episode(two).unwrap(), Some(five));
+    let s2 = by_name("Example Anime S2 - 03.mkv");
+    assert_eq!(
+        fx.store.episode(s2).unwrap().and_then(|e| e.season),
+        Some(domain::episode::Season::new(2))
+    );
+    assert_eq!(
+        fx.playback.next_episode(five).unwrap(),
+        None,
+        "S2 is not next"
+    );
+}
+
+/// While the choices asked for have not shown, what the player shows is
+/// not the user's: it is neither kept nor taken as theirs, and after
+/// the wait a change is kept again.
+#[test]
+fn a_choice_not_yet_shown_is_waited_for() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    let saved = TrackPrefs {
+        // The audio playing already; the subtitles not.
+        audio: TrackChoice {
+            language: Some("ja".into()),
+            name: None,
+        },
+        subtitle: TrackChoice {
+            language: Some("es".into()),
+            name: None,
+        },
+        subtitles_on: true,
+    };
+    fx.store
+        .set_track_prefs(
+            &fx.work(),
+            &saved,
+            Timestamp::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
+    // mpv does not take the change yet.
+    fx.player
+        .refuse_controls(Some(player::ipc::MpvError::PropertyUnavailable));
+    fx.play_with_tracks(two);
+    fx.player.refuse_controls(None);
+    fx.player
+        .control(Control::SubtitleTrack(TrackSelection::Off))
+        .unwrap();
+    fx.pump(Duration::from_millis(500));
+    assert_eq!(
+        fx.store.track_prefs(&fx.work()).unwrap(),
+        Some(saved.clone()),
+        "not the user's yet"
+    );
+    fx.pump(Duration::from_secs(2));
+    assert_eq!(fx.store.track_prefs(&fx.work()).unwrap(), Some(saved));
+    fx.player.control(Control::SubtitleTrack(id(1))).unwrap();
+    fx.pump(Duration::from_millis(500));
+    let kept = fx.store.track_prefs(&fx.work()).unwrap().unwrap();
+    assert_eq!(kept.subtitle.language.as_deref(), Some("en"));
+}
+
+/// A saved name picks that track among those of its language.
+#[test]
+fn a_saved_name_picks_its_track() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    let track = |id: u16, title: &str, selected| Track {
+        id: TrackId::new(id).unwrap(),
+        kind: TrackKind::Audio,
+        lang: Some("en".into()),
+        title: Some(title.into()),
+        default: false,
+        forced: false,
+        external: false,
+        selected,
+    };
+    fx.store
+        .set_track_prefs(
+            &fx.work(),
+            &TrackPrefs {
+                audio: TrackChoice {
+                    language: Some("EN".into()),
+                    name: Some("Commentary".into()),
+                },
+                subtitle: TrackChoice::default(),
+                subtitles_on: true,
+            },
+            Timestamp::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
+    fx.player
+        .script(FakeMedia::lasting(1440.0).with_tracks(TrackList {
+            tracks: vec![track(1, "Main", true), track(2, "Commentary", false)],
+            truncated: false,
+        }));
+    fx.playback.play_chapter(two, "Example Anime - 2").unwrap();
+    fx.pump(Duration::from_secs(1));
+    assert_eq!(fx.track_calls(), [Control::AudioTrack(id(2))]);
+}
+
+/// Followed on its own thread, every state reaches the bar with the
+/// episode playing, the end says nothing plays, and the thread ends
+/// when Teno quits the player.
+#[test]
+fn followed_the_bar_hears_what_plays_until_the_player_closes() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    let playback = Arc::new(Playback::new(
+        fx.player.clone(),
+        fx.store.clone(),
+        Arc::new(StoreSink(fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    ));
+    let (tx, rx) = mpsc::channel();
+    let thread = playback
+        .follow(move |now| {
+            let _ = tx.send(now);
+        })
+        .unwrap();
+    fx.player.script(FakeMedia::lasting(1440.0));
+    playback.play_chapter(one, "Example Anime - 1").unwrap();
+    fx.player.advance(Duration::from_secs(2));
+    let wait = Duration::from_secs(5);
+    let playing = rx.recv_timeout(wait).unwrap();
+    assert_eq!(playing.episode, Some(Episode::Chapter(one)));
+    playback.stop();
+    let ended = std::iter::from_fn(|| rx.recv_timeout(wait).ok())
+        .find(|n| n.episode.is_none())
+        .expect("the end reported");
+    assert!(ended.snapshot.load.is_none() || !ended.snapshot.loaded);
+    assert!(fx.saved(one).is_some());
+    playback.quit();
+    thread.join().unwrap();
+}

@@ -481,6 +481,9 @@ fn particles_and_long_vowels() {
     assert_eq!(romanise("Kuuki Aaru Eeto Oniisan"), "kuki aru eto onisan");
     // A roman numeral left by folding reads as the normaliser reads it.
     assert_eq!(romanise("iiv"), "4");
+    // Found by the fixed-point property: `wou` folds to `wo`, read as `o`.
+    assert_eq!(romanise("wOu-"), romanise(&romanise("wOu-")));
+    assert_eq!(romanise("Kimi wou"), "kimi o");
 }
 
 #[test]

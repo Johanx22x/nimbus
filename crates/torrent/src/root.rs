@@ -62,8 +62,11 @@ const STATE_HEADER: &str = "teno-engine-state 2";
 const STATE_HEADER_V1: &str = "teno-engine-state 1";
 /// Largest state file read back: the selection of 10,000 files fits.
 const MAX_STATE_BYTES: u64 = 128 * 1024;
-/// First line of a move journal; the second names the root it goes to.
-const MOVE_HEADER: &str = "teno-engine-move 1";
+/// First line of a move journal; the second names the kind of root it
+/// goes to, the third that root's canonical path, its bytes in hex.
+const MOVE_HEADER: &str = "teno-engine-move 2";
+/// Largest move journal read back: a path of `PATH_MAX` bytes fits.
+const MAX_MOVE_BYTES: u64 = 16 * 1024;
 /// Suffix of a copy coming in from another root.
 const PART_SUFFIX: &str = ".part";
 /// Read and write size of a copy between roots.
@@ -352,23 +355,38 @@ impl Root {
         self.state_dir().join(format!("{hash}.move"))
     }
 
-    /// Records that `hash` is leaving this root for `to`.
-    fn write_move(&self, hash: InfoHash, to: RootKind) -> Result<(), EngineError> {
-        let text = format!("{MOVE_HEADER}\n{to}\n");
+    /// Records that `hash` is leaving this root for `dest`, of kind `to`:
+    /// the kind and the folder, so a start whose root of that kind is
+    /// another folder does not settle the move there.
+    fn write_move(&self, hash: InfoHash, to: RootKind, dest: &Root) -> Result<(), EngineError> {
+        let mut text = format!("{MOVE_HEADER}\n{to}\n");
+        for byte in dest.path.as_os_str().as_encoded_bytes() {
+            let _ = write!(text, "{byte:02x}");
+        }
+        text.push('\n');
         write_atomic(&self.state_dir(), &self.move_journal(hash), text.as_bytes())
     }
 
-    /// The root a journalled move of `hash` goes to; `None` when there
-    /// is no journal, or it does not read back.
-    fn read_move(&self, hash: InfoHash) -> Option<RootKind> {
-        let bytes = read_capped(&self.move_journal(hash), 64)?;
+    /// The kind and the folder of the root a journalled move of `hash`
+    /// goes to; `None` when there is no journal, or it does not read back.
+    fn read_move(&self, hash: InfoHash) -> Option<(RootKind, PathBuf)> {
+        use std::os::unix::ffi::OsStringExt as _;
+        let bytes = read_capped(&self.move_journal(hash), MAX_MOVE_BYTES)?;
         let text = std::str::from_utf8(&bytes).ok()?;
         let mut lines = text.lines();
         if lines.next()? != MOVE_HEADER {
             return None;
         }
         let to = RootKind::from_name(lines.next()?)?;
-        lines.next().is_none().then_some(to)
+        let hex = lines.next()?.as_bytes();
+        if hex.is_empty() || hex.len() % 2 != 0 || lines.next().is_some() {
+            return None;
+        }
+        let path = hex
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        Some((to, PathBuf::from(std::ffi::OsString::from_vec(path))))
     }
 
     /// Drops the journal of a move of `hash` out of this root.
@@ -544,20 +562,23 @@ impl RootSet {
     /// Finishes or undoes every move an earlier run left journalled
     /// ([`relocate`]): a move whose folder is in place in the root it went
     /// to is finished, any other undone. A move to a root this run does
-    /// not have waits for a run that has it. Returns the torrents it
+    /// not have, or has on another folder, waits for a run that has it.
+    /// Returns the torrents it
     /// could not settle, which stay where the journal left them.
     pub fn recover(&self) -> Vec<InfoHash> {
         let mut unsettled = Vec::new();
         for (_, from) in self.distinct() {
             for hash in from.moves() {
-                let Some(to) = from.read_move(hash) else {
+                let Some((to, path)) = from.read_move(hash) else {
                     // Not ours to read: the torrent stays where it is.
                     if from.clear_move(hash).is_err() {
                         unsettled.push(hash);
                     }
                     continue;
                 };
-                let Ok(dest) = self.get(to) else {
+                // A root of that kind on another folder is not where it
+                // went: the move waits for a start on that folder.
+                let Some(dest) = self.get(to).ok().filter(|dest| dest.path == path) else {
                     unsettled.push(hash);
                     continue;
                 };
@@ -752,7 +773,7 @@ fn relocate_until(
     }
     // Ours, from a move that never got this far.
     to.remove_part(hash).map_err(Moved::before)?;
-    from.write_move(hash, to_kind).map_err(Moved::before)?;
+    from.write_move(hash, to_kind, to).map_err(Moved::before)?;
     if steps == 1 {
         return Ok(());
     }
@@ -762,10 +783,14 @@ fn relocate_until(
         Moved::before(error)
     };
     let renamed = match transfer {
-        Transfer::Auto => match fs::rename(&source, &target) {
+        Transfer::Auto => match rename_noreplace(&source, &target) {
             Ok(()) => true,
             // Two file systems, or two mounts of one.
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => false,
+            // Made there since the check.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(undo(EngineError::FolderExists));
+            }
             Err(e) => {
                 return Err(undo(EngineError::Io(
                     "move the download's folder",
@@ -784,8 +809,13 @@ fn relocate_until(
         if steps == 2 {
             return Ok(());
         }
-        fs::rename(&part, &target)
-            .map_err(|e| undo(EngineError::Io("move the download's folder", e.kind())))?;
+        rename_noreplace(&part, &target).map_err(|e| {
+            undo(if e.kind() == io::ErrorKind::AlreadyExists {
+                EngineError::FolderExists
+            } else {
+                EngineError::Io("move the download's folder", e.kind())
+            })
+        })?;
     }
     let after = |error: EngineError| Moved {
         error,
@@ -807,6 +837,20 @@ fn relocate_until(
         return Ok(());
     }
     from.clear_move(hash).map_err(after)
+}
+
+/// Renames `from` to `to`, refusing to replace anything there, as an
+/// empty folder a plain rename would replace (`RENAME_NOREPLACE`). On a
+/// file system without the flag, a plain rename: a folder there is then
+/// replaced only when empty.
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags};
+    use rustix::io::Errno;
+    match rustix::fs::renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => fs::rename(from, to),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Settles a move [`relocate`] committed but did not finish, as the next
@@ -1516,7 +1560,9 @@ mod tests {
             set.get(RootKind::Anime).expect("anime"),
         );
         let hash = saved.metainfo.info_hashes.primary();
-        cache.write_move(hash, RootKind::Anime).expect("journal");
+        cache
+            .write_move(hash, RootKind::Anime, anime)
+            .expect("journal");
         let part = anime.part_folder(hash);
         DirBuilder::new().mode(0o700).create(&part).expect("mkdir");
         fs::write(part.join("Example Manga v01.cbz"), b"01234").expect("write");
@@ -1527,7 +1573,10 @@ mod tests {
         })
         .expect("open");
         assert_eq!(cache_only.recover(), vec![hash]);
-        assert_eq!(cache.read_move(hash), Some(RootKind::Anime));
+        assert_eq!(
+            cache.read_move(hash),
+            Some((RootKind::Anime, anime.path().to_owned()))
+        );
         assert!(part.exists());
         assert_eq!(set.recover(), Vec::<InfoHash>::new());
         assert_eq!(whole_in(&set, &saved), RootKind::Cache);
@@ -1535,6 +1584,113 @@ mod tests {
         fs::write(cache.move_journal(hash), "teno-engine-move 1\nelsewhere\n").expect("write");
         assert_eq!(set.recover(), Vec::<InfoHash>::new());
         assert_eq!(whole_in(&set, &saved), RootKind::Cache);
+    }
+
+    /// A move journalled to one anime folder is not settled against
+    /// another: with the anime root set elsewhere since, the committed
+    /// folder is neither taken for missing nor touched; the journal waits
+    /// for a start whose anime root is the folder it names.
+    #[test]
+    fn a_move_to_another_folder_than_the_journals_waits() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (set, saved) = cached(temp.path());
+        let (cache, anime) = (
+            set.get(RootKind::Cache).expect("cache"),
+            set.get(RootKind::Anime).expect("anime"),
+        );
+        let hash = saved.metainfo.info_hashes.primary();
+        // Committed: the folder is in the anime root, nothing saved there.
+        relocate_until(cache, anime, RootKind::Anime, &saved, Transfer::Auto, 3).expect("steps");
+        assert!(anime.folder(hash).is_dir());
+        let elsewhere = RootSet::open(&Roots {
+            anime: Some(temp.path().join("Elsewhere/.engine")),
+            cache: Some(temp.path().join("cache")),
+            ..Roots::default()
+        })
+        .expect("open");
+        assert_eq!(elsewhere.recover(), vec![hash]);
+        assert!(cache.read_move(hash).is_some(), "the journal waits");
+        assert!(anime.folder(hash).is_dir(), "the moved folder is kept");
+        assert!(cache.has_state(hash));
+        // Back on the folder it names, the move is finished.
+        assert_eq!(set.recover(), Vec::<InfoHash>::new());
+        assert_eq!(whole_in(&set, &saved), RootKind::Anime);
+    }
+
+    /// A journal reads back only whole: its kind, and a folder in hex of
+    /// even length, nothing after.
+    #[test]
+    fn a_journal_reads_back_only_whole() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (set, saved) = cached(temp.path());
+        let (cache, anime) = (
+            set.get(RootKind::Cache).expect("cache"),
+            set.get(RootKind::Anime).expect("anime"),
+        );
+        let hash = saved.metainfo.info_hashes.primary();
+        cache
+            .write_move(hash, RootKind::Anime, anime)
+            .expect("journal");
+        let good = fs::read_to_string(cache.move_journal(hash)).expect("read");
+        assert_eq!(
+            cache.read_move(hash),
+            Some((RootKind::Anime, anime.path().to_owned()))
+        );
+        let hex = good.lines().nth(2).expect("folder").to_owned();
+        for bad in [
+            format!("{MOVE_HEADER}\nanime\n\n"),
+            format!("{MOVE_HEADER}\nanime\n{}\n", &hex[1..]),
+            format!("{MOVE_HEADER}\nanime\n{hex}\nmore\n"),
+            format!("{MOVE_HEADER}\nanime\n{}zz\n", &hex[2..]),
+            format!("{MOVE_HEADER}\nanime\n"),
+        ] {
+            fs::write(cache.move_journal(hash), &bad).expect("write");
+            assert_eq!(cache.read_move(hash), None, "{bad:?}");
+        }
+    }
+
+    /// A rename the root it goes to refuses leaves the torrent where it
+    /// was, the error the file system's.
+    #[test]
+    fn a_refused_rename_leaves_the_torrent_where_it_was() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (set, saved) = cached(temp.path());
+        let (cache, anime) = (
+            set.get(RootKind::Cache).expect("cache"),
+            set.get(RootKind::Anime).expect("anime"),
+        );
+        fs::set_permissions(anime.path(), fs::Permissions::from_mode(0o500)).expect("chmod");
+        let failed =
+            relocate(cache, anime, RootKind::Anime, &saved, Transfer::Auto).expect_err("refused");
+        fs::set_permissions(anime.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert!(!failed.committed);
+        assert_eq!(
+            failed.error,
+            EngineError::Io(
+                "move the download's folder",
+                io::ErrorKind::PermissionDenied
+            )
+        );
+        assert_eq!(whole_in(&set, &saved), RootKind::Cache);
+    }
+
+    /// The renames of a move never replace what is at their target, an
+    /// empty folder included, which a plain rename would.
+    #[test]
+    fn a_move_rename_never_replaces_a_folder() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+        fs::create_dir(&from).expect("mkdir");
+        fs::write(from.join("file"), b"x").expect("write");
+        fs::create_dir(&to).expect("mkdir");
+        let err = rename_noreplace(&from, &to).expect_err("refused");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(from.join("file").is_file());
+        assert!(to.is_dir());
+        fs::remove_dir(&to).expect("rmdir");
+        rename_noreplace(&from, &to).expect("renamed");
+        assert!(to.join("file").is_file());
     }
 
     /// A torrent saved in two roots, as a crash between the steps of a
