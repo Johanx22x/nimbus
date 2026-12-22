@@ -1084,3 +1084,18 @@ fn a_system_program_passes_the_checks_and_other_things_do_not() {
         Err(ToolError::Unsafe)
     );
 }
+
+#[test]
+fn above_its_folder_only_a_sticky_folder_may_be_writable_by_others() {
+    let dir = stub_dir();
+    let program = stub(dir.path(), "exit 0");
+    if Tool::unsandboxed(&program).is_err() {
+        eprintln!("skipped: the temporary folder is not safe for a stub");
+        return;
+    }
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(Tool::unsandboxed(&program), Err(ToolError::Unsafe));
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1777)).unwrap();
+    assert!(Tool::unsandboxed(&program).is_ok());
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+}
