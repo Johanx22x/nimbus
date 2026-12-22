@@ -348,8 +348,9 @@ impl Placement {
             return self.mark_unreadable(id, f.index);
         }
         let dir = open_rel_dir(job.root, &dir_rel).map_err(errno("open a work folder"))?;
-        let stem = names::companion(&video_stem, suffix);
-        self.place_open(job, f, &source, &dir, &dir_rel, &stem, &ext)
+        self.place_named(job, f, &source, &dir, &dir_rel, |n| {
+            names::attempt(&names::companion(&video_stem, suffix, n), 1, &ext)
+        })
     }
 }
 

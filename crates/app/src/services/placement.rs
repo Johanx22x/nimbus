@@ -1005,9 +1005,25 @@ impl Placement {
         stem: &str,
         ext: &str,
     ) -> Result<(), PlaceError> {
+        self.place_named(job, f, source, dir, dir_rel, |n| {
+            names::attempt(stem, n, ext)
+        })
+    }
+
+    /// [`Placement::place_open`] under the name `name` gives try `n`
+    /// (from 1).
+    fn place_named(
+        &self,
+        job: &Job<'_>,
+        f: &DownloadFile,
+        source: &File,
+        dir: &OwnedFd,
+        dir_rel: &Path,
+        name: impl Fn(u32) -> String,
+    ) -> Result<(), PlaceError> {
         let id = job.download.id;
         for n in 1..=names::MAX_SUFFIX {
-            let name = names::attempt(stem, n, ext);
+            let name = name(n);
             if exists_at(dir, &name) {
                 continue;
             }

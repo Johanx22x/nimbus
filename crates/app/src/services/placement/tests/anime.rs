@@ -661,6 +661,82 @@ fn a_users_episode_is_never_overwritten_and_companions_follow_ours() {
     );
 }
 
+/// A companion whose name is taken (a second English subtitle, or a
+/// file of the user's) keeps its language and its video: the clash
+/// suffix goes into its label, never after the language nor onto the
+/// video's stem, where the scanner would read another video's.
+#[test]
+fn a_companions_clash_keeps_its_language_and_its_video() {
+    let fx = Fx::new();
+    let users = fx
+        .anime()
+        .join("Example Anime/Season 02/Example Anime - S02E05.ass");
+    fs::create_dir_all(users.parent().unwrap()).unwrap();
+    fs::write(&users, b"the user's own subtitle").unwrap();
+    let subtitle = AnimeFile {
+        role: FileRole::Subtitle,
+        companion_of: Some(0),
+        season: None,
+        episodes: None,
+    };
+    let id = fx.add_anime_as(
+        19,
+        Some("Example Anime"),
+        None,
+        &[
+            ("Example Anime S2 - 05.mkv", Media::Mkv),
+            ("Example Anime S2 - 05.en.ass", Media::Ass),
+            ("Subs/Example Anime S2 - 05.en.ass", Media::Ass),
+            ("Example Anime S2 - 05.ass", Media::Ass),
+            ("Example Anime S2 - 05.Signs.en.ass", Media::Ass),
+            ("Extra/Example Anime S2 - 05.Signs.en.ass", Media::Ass),
+        ],
+        &[
+            (1, subtitle),
+            (2, subtitle),
+            (3, subtitle),
+            (4, subtitle),
+            (5, subtitle),
+        ],
+        DownloadPurpose::Download,
+    );
+    fx.placement.place(id).unwrap();
+    assert_eq!(fs::read(&users).unwrap(), b"the user's own subtitle");
+    assert_eq!(
+        fx.anime_library(),
+        [
+            "Example Anime/Season 02/Example Anime - S02E05.(2).ass",
+            "Example Anime/Season 02/Example Anime - S02E05.(2).en.ass",
+            "Example Anime/Season 02/Example Anime - S02E05.Signs (2).en.ass",
+            "Example Anime/Season 02/Example Anime - S02E05.Signs.en.ass",
+            "Example Anime/Season 02/Example Anime - S02E05.ass",
+            "Example Anime/Season 02/Example Anime - S02E05.en.ass",
+            "Example Anime/Season 02/Example Anime - S02E05.mkv",
+        ]
+    );
+    // The scanner reads each language back, after the video's stem.
+    let video = "Example Anime - S02E05.";
+    for (index, language) in [
+        (1, Some("en")),
+        (2, Some("en")),
+        (3, None),
+        (4, Some("en")),
+        (5, Some("en")),
+    ] {
+        let placed = fx.anime_placed(id, index);
+        let name = placed.file_name().unwrap().to_str().unwrap();
+        let suffix = name
+            .strip_prefix(video)
+            .and_then(|rest| rest.strip_suffix(".ass"))
+            .unwrap_or_else(|| panic!("{name} is not its video's"));
+        assert_eq!(
+            video::language_and_label(suffix).0.as_deref(),
+            language,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn a_video_copied_before_a_crash_is_confirmed_and_its_part_goes() {
     let fx = Fx::new();

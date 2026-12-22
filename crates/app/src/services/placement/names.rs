@@ -339,28 +339,42 @@ pub fn episode(work: &str, numbers: &EpisodeNumbers, original: &str) -> EpisodeN
     EpisodeName { folder, stem }
 }
 
-/// The stem of a companion of the video placed as `video` (its stem,
-/// clash suffix included), from what of the companion's own name is not
-/// its video's (`suffix`, as the scanner pairs it): `<video>.<label>.<language>`,
-/// either part left out when there is none, so the scanner reads the
-/// same language and label back. The label is cleaned and cut to
-/// [`MAX_LABEL_BYTES`]; the language is a tag the scanner took
-/// (`en`, `es-419`).
+/// The stem of try `attempt` (from 1) at placing a companion of the
+/// video placed as `video` (its stem, clash suffix included), from what
+/// of the companion's own name is not its video's (`suffix`, as the
+/// scanner pairs it): `<video>.<label>.<language>`, either part left out
+/// when there is none, so the scanner reads the same language and label
+/// back. The label is cleaned and cut to [`MAX_LABEL_BYTES`]; the
+/// language is a tag the scanner took (`en`, `es-419`).
+///
+/// A clash suffix goes into the label (`<video>.Signs (2).en`, or
+/// `<video>.(2).en` without one): after the language it would hide the
+/// language, and on the video's stem the scanner would pair it with
+/// another video (`<video> (2)`).
 #[must_use]
-pub fn companion(video: &str, suffix: &str) -> String {
+pub fn companion(video: &str, suffix: &str, attempt: u32) -> String {
     let (language, label) = crate::services::scan::video::language_and_label(suffix);
-    let label = label
+    let mut label = label
         .map(|l| l.replace('.', " "))
         .and_then(|l| clean(&l, MAX_LABEL_BYTES));
+    let clash = (attempt > 1).then(|| format!("({attempt})"));
+    if let Some(clash) = &clash {
+        label = Some(match label {
+            Some(label) => format!("{label} {clash}"),
+            None => clash.clone(),
+        });
+    }
     let mut name = video.to_owned();
     for part in [label, language].into_iter().flatten() {
         name.push('.');
         name.push_str(&part);
     }
     if torrent::names::check_component(name.as_bytes()).is_ok() {
-        name
-    } else {
-        video.to_owned()
+        return name;
+    }
+    match clash {
+        Some(clash) => format!("{video}.{clash}"),
+        None => video.to_owned(),
     }
 }
 
@@ -736,23 +750,37 @@ mod tests {
     #[test]
     fn companions_keep_their_label_and_language() {
         let video = "Example Anime - S02E05";
-        assert_eq!(companion(video, "es-419"), "Example Anime - S02E05.es-419");
         assert_eq!(
-            companion(video, "Signs.en"),
+            companion(video, "es-419", 1),
+            "Example Anime - S02E05.es-419"
+        );
+        assert_eq!(
+            companion(video, "Signs.en", 1),
             "Example Anime - S02E05.Signs.en"
         );
-        assert_eq!(companion(video, ""), video);
+        assert_eq!(companion(video, "", 1), video);
+        // A clash suffix goes into the label, never after the language
+        // nor onto the video's stem.
+        assert_eq!(companion(video, "en", 2), "Example Anime - S02E05.(2).en");
         assert_eq!(
-            companion(video, "English"),
+            companion(video, "Signs.en", 3),
+            "Example Anime - S02E05.Signs (3).en"
+        );
+        assert_eq!(companion(video, "", 2), "Example Anime - S02E05.(2)");
+        assert_eq!(
+            companion(video, "English", 1),
             "Example Anime - S02E05.English"
         );
         // Hostile suffixes are cleaned; a separator never gets through.
-        assert_eq!(companion(video, "../../x/.."), "Example Anime - S02E05.x");
-        let long = companion(video, &"Label ".repeat(40));
+        assert_eq!(
+            companion(video, "../../x/..", 1),
+            "Example Anime - S02E05.x"
+        );
+        let long = companion(video, &"Label ".repeat(40), 1);
         assert!(long.len() <= video.len() + 1 + MAX_LABEL_BYTES, "{long}");
         // The scanner reads back what was kept.
         for suffix in ["es-419", "Signs.en", "[pt-BR] Full", "English"] {
-            let placed = companion(video, suffix);
+            let placed = companion(video, suffix, 1);
             let rest = placed.strip_prefix(video).unwrap();
             let rest = rest.strip_prefix('.').unwrap_or(rest);
             assert_eq!(
@@ -765,8 +793,8 @@ mod tests {
         // fit in a file name.
         let widest = format!("{} (9999)", "a".repeat(MAX_EPISODE_STEM_BYTES));
         let name = attempt(
-            &companion(&widest, &format!("{}.zh-Hans", "b".repeat(80))),
-            9999,
+            &companion(&widest, &format!("{}.zh-Hans", "b".repeat(80)), MAX_SUFFIX),
+            1,
             "ass",
         );
         assert!(name.len() <= 255, "{}", name.len());

@@ -251,7 +251,9 @@ layout into the second, and whether seeding can continue meanwhile.
     (our parser's, or a match made on them), else from the file name.
   - A companion is named `<video stem>.<label>.<language>.<ext>`, with
     the video's placed stem (clash suffix included), so the scanner
-    pairs it back by its stem.
+    pairs it back by its stem. Its own clash suffix goes into its label
+    (`<video stem>.Signs (2).en.ass`, `<video stem>.(2).en.ass`), so it
+    keeps its language and its video.
   - A cached download is never placed; kept, it is placed as any
     download, and the playback of its videos moves to the chapters the
     scan made (`Store::download_set_work`).
