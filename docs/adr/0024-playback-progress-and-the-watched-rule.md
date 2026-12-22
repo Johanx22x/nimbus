@@ -85,3 +85,27 @@ rewatch and conflicts.
 - Users finding 85% too early on long specials or films: the setting
   covers it, a per-kind default would reopen this.
 - A tracker that counts partial episodes.
+
+## Implementation notes
+
+- 2026-12-22: schema V9 keeps the played time with the position
+  (`played_ms` on `chapter_progress` and `download_files`): the watch
+  clock's credit for the next session, never past the duration, the
+  larger of two records kept (`EpisodeProgress::merge`). A saved
+  position is never credit. It moves with the rest on placement.
+- 2026-12-22: watched to the outbox (`crates/domain/src/watched.rs`,
+  `sync::record_playback`). An episode within the linked entry's known
+  count is that entry's; past it, it goes through the season chain to
+  the linked entry or a later season, and is otherwise clamped to the
+  count. A file naming a season is sent only when every episode of the
+  work that names a season names the same one, since release seasons
+  need not be the tracker's. Another entry is updated through the
+  local work linked to it, else by its id, and only when the last lists
+  show it on a list. Planning becomes Current on the first watched
+  episode, and reaching the known count sets Completed (Planning,
+  Current, Paused); Paused otherwise stays Paused. Completed and
+  Dropped entries are never sent anything. A Repeating entry keeps its
+  status and is sent an episode only when nothing higher was watched
+  on this device; a kept rewatch (`rewatch_from`) counts the episode
+  just watched. The pass counts an anime work's own progress by the
+  same rules, leaving out episodes past the known count.
