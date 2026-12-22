@@ -819,3 +819,16 @@ async fn one_request_per_connection() {
     assert_eq!(response.status, 206);
     assert_eq!(response.body, bytes[..10]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_port_is_closed_when_shutdown_returns() {
+    for _ in 0..200 {
+        let server = start();
+        let addr = server.addr();
+        server.shutdown().await;
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "the port is still open"
+        );
+    }
+}

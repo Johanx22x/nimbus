@@ -346,6 +346,12 @@ impl Server {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut routes = self.shared.routes();
+            // Checked again under the lock: `stop` sets the flag before
+            // it drains the table, so a route is either drained or never
+            // inserted.
+            if *self.shared.stopped.borrow() {
+                return Err(RouteError::Stopped);
+            }
             if routes.len() >= MAX_ROUTES {
                 return Err(RouteError::Full);
             }
@@ -439,7 +445,11 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, alive: mpsc::Se
             drop(alive);
         });
     }
-    // Dropping the listener here closes the port.
+    // Close the port before giving up `alive`: `shutdown` returns once
+    // the last sender is gone, and parameters drop in reverse order, so
+    // left to itself `alive` would go first.
+    drop(listener);
+    drop(alive);
 }
 
 /// What the head phase decided.
