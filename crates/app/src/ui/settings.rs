@@ -20,7 +20,7 @@ use super::{
     icons::{Icon, icon},
     layout::{self, ContentBox, page_row},
     login::LoginView,
-    segmented, state_panel,
+    segmented,
 };
 use crate::{
     i18n::Translate,
@@ -42,7 +42,7 @@ pub enum Section {
     Library,
     /// Reader defaults.
     Reader,
-    /// The player; nothing to set yet.
+    /// The player: mpv, how Play picks, tracks and watching.
     Player,
     /// Feeds, from M2.
     Feeds,
@@ -90,6 +90,7 @@ pub struct SettingsView {
     folders: Entity<FoldersView>,
     feeds: Entity<FeedsView>,
     network: Entity<NetworkView>,
+    player: Entity<PlayerView>,
     scroll: SmoothScrollHandle,
 }
 
@@ -107,6 +108,7 @@ impl SettingsView {
         // The feed editor opens over the whole screen.
         cx.observe(&feeds, |_, _, cx| cx.notify()).detach();
         let network = cx.new(|cx| NetworkView::new(services.clone(), cx));
+        let player = cx.new(|cx| PlayerView::new(services.clone(), cx));
         Self {
             section: Section::default(),
             services,
@@ -114,6 +116,7 @@ impl SettingsView {
             folders,
             feeds,
             network,
+            player,
             scroll: SmoothScrollHandle::new(),
         }
     }
@@ -128,6 +131,12 @@ impl SettingsView {
     #[must_use]
     pub fn network(&self) -> &Entity<NetworkView> {
         &self.network
+    }
+
+    /// Settings → Player.
+    #[must_use]
+    pub fn player(&self) -> &Entity<PlayerView> {
+        &self.player
     }
 
     /// The section on screen.
@@ -526,25 +535,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// A section with nothing to set yet: the prototype's "arrives later"
-    /// panel.
-    fn later(title: &str, note: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = Theme::get(cx).clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.md)
-            .child(Self::title(cx.t(title), cx))
-            .child(state_panel(
-                "settings-later",
-                None,
-                cx.t("settings-later-title"),
-                Some(cx.t(note)),
-                cx,
-            ))
-            .into_any_element()
-    }
-
     /// The screen in an area `area` wide: the section list and the
     /// section, centred in the content box, the section at most
     /// [`SECTION_MAX`] wide.
@@ -562,7 +552,13 @@ impl SettingsView {
                 .child(self.folders.clone())
                 .into_any_element(),
             Section::Reader => Self::reader(cx),
-            Section::Player => Self::later("settings-player", "settings-player-note", cx),
+            Section::Player => div()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.md)
+                .child(Self::title(cx.t("settings-player"), cx))
+                .child(self.player.clone())
+                .into_any_element(),
             Section::Feeds => div()
                 .flex()
                 .flex_col()
@@ -749,7 +745,9 @@ impl Render for SettingsView {
 }
 
 pub mod network;
+pub mod player;
 #[cfg(test)]
 mod tests;
 
 use network::NetworkView;
+use player::PlayerView;

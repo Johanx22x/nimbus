@@ -250,7 +250,13 @@ fn sections_within(
             "settings-fit-height",
             "language-es",
             "about-licence-0",
-            "settings-later",
+            "player",
+            "player-mpv-change",
+            "player-sub",
+            "player-quality-2160",
+            "player-keeps",
+            "player-watched-at",
+            "network-anime-folder-change",
         ] {
             if let Some(b) = drawn(cx, selector) {
                 assert!(
