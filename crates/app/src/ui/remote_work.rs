@@ -141,6 +141,7 @@ impl EventEmitter<Back> for RemoteWorkView {}
 impl EventEmitter<Navigate> for RemoteWorkView {}
 impl EventEmitter<super::discover::OpenDiscover> for RemoteWorkView {}
 impl EventEmitter<OpenEntryDialog> for RemoteWorkView {}
+impl EventEmitter<super::find_volumes::OpenFindVolumes> for RemoteWorkView {}
 
 impl TrackedHost for RemoteWorkView {
     fn tracked(&mut self) -> &mut Tracked {
@@ -537,6 +538,7 @@ impl RemoteWorkView {
             .collect::<Vec<_>>()
             .join(" · ");
         let listed = lists.entry.is_some();
+        let shown_title = title.clone();
         let mut controls = Some(lists.controls);
         let status = if listed {
             div()
@@ -599,6 +601,25 @@ impl RemoteWorkView {
             )
             .when_some(lists.note, ParentElement::child)
             .when_some(lists.refusal, ParentElement::child)
+            .when(d.card.media.kind == RemoteKind::Manga, |el| {
+                let open = super::find_volumes::OpenFindVolumes {
+                    title: shown_title,
+                    titles: crate::services::match_titles::MatchTitles::of(&d.card.media),
+                    local: None,
+                };
+                el.child(
+                    div().flex().child(
+                        action_button(
+                            "remote-work-find",
+                            cx.t("work-find-volumes"),
+                            ButtonKind::Secondary,
+                            cx,
+                        )
+                        .debug_selector(|| "work-find-volumes".into())
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone()))),
+                    ),
+                )
+            })
             .children(synopsis)
             .into_any_element()
     }

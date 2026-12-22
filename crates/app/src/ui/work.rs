@@ -258,6 +258,7 @@ impl EventEmitter<super::discover::OpenDiscover> for WorkView {}
 impl EventEmitter<OpenEntryDialog> for WorkView {}
 impl EventEmitter<Back> for WorkView {}
 impl EventEmitter<ReadChapter> for WorkView {}
+impl EventEmitter<super::find_volumes::OpenFindVolumes> for WorkView {}
 
 impl WorkView {
     /// A page with nothing open.
@@ -661,6 +662,16 @@ impl WorkView {
                 cx.emit(Navigate(Route::Reader(key)));
             }))
         });
+        let find_button = self.find_request(item, cx).map(|open| {
+            action_button(
+                "work-find-volumes",
+                cx.t("work-find-volumes"),
+                ButtonKind::Secondary,
+                cx,
+            )
+            .debug_selector(|| "work-find-volumes".into())
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
+        });
         div()
             .flex()
             .flex_col()
@@ -689,11 +700,47 @@ impl WorkView {
                     .gap(theme.spacing.md)
                     .mt(theme.spacing.xs)
                     .children(continue_button)
+                    .children(find_button)
                     .children(status),
             )
             .children(controls)
             .child(Self::stats(item, cx))
             .into_any_element()
+    }
+
+    /// What "Find volumes" searches for, for a manga: the tracker's
+    /// titles when the work has an entry there, else its title on disk.
+    fn find_request(
+        &self,
+        item: &Item,
+        cx: &gpui::App,
+    ) -> Option<super::find_volumes::OpenFindVolumes> {
+        use crate::services::match_titles::MatchTitles;
+        if item.tab != MediaKind::Manga {
+            return None;
+        }
+        // The entry the page shows, else the work's page kept on disk.
+        let tracker = item
+            .entry
+            .as_ref()
+            .map(|e| MatchTitles::of(&e.media))
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                item.remote
+                    .and_then(|key| self.services.read(cx).match_titles(key))
+            });
+        let titles = tracker
+            .or_else(|| {
+                item.local
+                    .as_ref()
+                    .map(|w| MatchTitles::local(&w.work.title))
+            })
+            .filter(|t| !t.is_empty())?;
+        Some(super::find_volumes::OpenFindVolumes {
+            title: item.title.clone(),
+            titles,
+            local: item.local.as_ref().map(|w| w.work.id),
+        })
     }
 
     /// The section's heading row, then its list with the list's tools;
@@ -1235,6 +1282,61 @@ mod tests {
         cx.run_until_parked();
         assert!(recorder.asked(&url("list-cover/4.png")));
         assert!(recorder.asked(&url("list-banner/4.png")));
+    }
+
+    #[gpui::test]
+    fn a_listed_manga_offers_find_volumes_with_its_tracker_titles(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+        use gpui::AppContext as _;
+        use tracker::{ListStatus, MediaKind as RKind, fake, sync::WorkKey as RemoteKey};
+
+        use crate::{
+            services::{model::RemoteSnapshot, worker::Event},
+            ui::find_volumes::OpenFindVolumes,
+        };
+        crate::ui::library::tests::init(cx);
+        let services = cx.new(|_| Services::detached());
+        let mut manga = fake::entry(RKind::Manga, 6, "Example Manga", ListStatus::Current, 1);
+        manga.media.synonyms = vec!["Sample Synonym".into()];
+        let remote = RemoteSnapshot {
+            entries: vec![
+                manga,
+                fake::entry(RKind::Anime, 7, "Kite Season", ListStatus::Current, 1),
+            ],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) = cx.add_window_view(|_, cx| WorkView::new(services, images, cx));
+        cx.simulate_resize(gpui::size(px(1280.0), px(900.0)));
+        let asked: Rc<RefCell<Vec<OpenFindVolumes>>> = Rc::default();
+        let seen = asked.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, open: &OpenFindVolumes, _| {
+                seen.borrow_mut().push(open.clone());
+            })
+            .detach();
+        });
+        let key = |kind, id| {
+            WorkKey::Remote(RemoteKey {
+                kind,
+                id: tracker::RemoteId(id),
+            })
+        };
+        view.update(cx, |v, cx| v.open(key(RKind::Anime, 7), "Home".into(), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("work-find-volumes").is_none(), "manga only");
+
+        view.update(cx, |v, cx| v.open(key(RKind::Manga, 6), "Home".into(), cx));
+        cx.run_until_parked();
+        let at = cx.debug_bounds("work-find-volumes").expect("the button");
+        cx.simulate_click(at.center(), gpui::Modifiers::none());
+        let asked = asked.borrow();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].titles.main(), Some("Example Manga"));
+        assert_eq!(asked[0].titles.synonyms, ["Sample Synonym"]);
+        assert_eq!(asked[0].local, None);
     }
 
     /// A window over a listed anime with `episodes` episodes, open.

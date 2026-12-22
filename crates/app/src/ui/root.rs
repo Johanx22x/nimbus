@@ -25,6 +25,7 @@ use super::{
         undo::{UndoBar, UndoEvent},
     },
     feeds::FeedsView,
+    find_volumes::{FindEvent, FindVolumes, OpenFindVolumes},
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
     home::{HomeView, OpenTrending},
@@ -86,6 +87,10 @@ pub struct AppRoot {
     conflicts: Option<Entity<ConflictDialog>>,
     /// The "Edit entry" dialog, when open, and the work it edits.
     entry_dialog: Option<(Entity<EntryDialog>, tracker::sync::WorkKey)>,
+    /// "Find volumes", when open, and the screen it was opened on.
+    find: Option<(Entity<FindVolumes>, Route)>,
+    /// The user's feeds, which "Find volumes" searches.
+    feed_service: FeedsService,
     /// The way back from the last removal, while it can be taken back.
     undo: Option<Entity<UndoBar>>,
     palette: Option<Entity<Palette>>,
@@ -129,6 +134,65 @@ impl AppRoot {
         .detach();
     }
 
+    /// Opens "Find volumes" when a work page asks.
+    fn follow_find<V: gpui::EventEmitter<OpenFindVolumes>>(
+        screen: &Entity<V>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            screen,
+            window,
+            |this, _, open: &OpenFindVolumes, window, cx| {
+                this.open_find(open.clone(), window, cx);
+            },
+        )
+        .detach();
+    }
+
+    /// Opens "Find volumes" over the work page, searching at once.
+    pub fn open_find(
+        &mut self,
+        open: OpenFindVolumes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find.is_some() {
+            return;
+        }
+        let service = self.feed_service.clone();
+        let store = self.services.read(cx).store().cloned();
+        let panel = cx.new(|cx| FindVolumes::new(open, service, store, window, cx));
+        cx.subscribe_in(&panel, window, |this, _, event: &FindEvent, window, cx| {
+            // The file selection that follows takes a pick (M2 PR 15);
+            // until it lands, a pick only closes the panel.
+            if *event == FindEvent::AddFeed {
+                this.settings
+                    .update(cx, |s, cx| s.show(super::settings::Section::Feeds, cx));
+                this.navigate(Route::Settings, cx);
+            }
+            this.close_find(cx);
+            window.focus(&this.focus, cx);
+        })
+        .detach();
+        self.find = Some((panel, self.history.current()));
+        cx.notify();
+    }
+
+    /// Closes "Find volumes", stopping its search.
+    fn close_find(&mut self, cx: &mut Context<Self>) {
+        if let Some((panel, _)) = self.find.take() {
+            panel.update(cx, |p, _| p.stop());
+            cx.notify();
+        }
+    }
+
+    /// The open "Find volumes", for tests.
+    #[must_use]
+    pub fn find_volumes(&self) -> Option<&Entity<FindVolumes>> {
+        self.find.as_ref().map(|(p, _)| p)
+    }
+
     /// Builds the screens and focuses the root, so shortcuts work at once.
     #[allow(clippy::too_many_lines)] // One screen after another, then the wiring.
     pub fn new(
@@ -169,6 +233,7 @@ impl AppRoot {
         .detach();
         Self::follow_navigation(&remote_work, cx);
         Self::follow_discover_links(&remote_work, cx);
+        Self::follow_find(&remote_work, window, cx);
         let work = cx.new(|cx| WorkView::new(services.clone(), images.clone(), cx));
         let activity = cx.new(|cx| ActivityIndicator::new(services.clone(), images.clone(), cx));
         Self::follow_navigation(&activity, cx);
@@ -212,7 +277,7 @@ impl AppRoot {
             .try_global::<FeedsService>()
             .cloned()
             .unwrap_or_else(FeedsService::detached);
-        let feeds = cx.new(|cx| FeedsView::new(feed_service, cx));
+        let feeds = cx.new(|cx| FeedsView::new(feed_service.clone(), cx));
         let settings = cx.new(|cx| {
             SettingsView::new(services.clone(), login.clone(), folders.clone(), feeds, cx)
         });
@@ -254,6 +319,7 @@ impl AppRoot {
         .detach();
         Self::follow_navigation(&work, cx);
         Self::follow_discover_links(&work, cx);
+        Self::follow_find(&work, window, cx);
         cx.subscribe(&work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
         cx.subscribe_in(
@@ -310,6 +376,8 @@ impl AppRoot {
             dialog: None,
             conflicts: None,
             entry_dialog: None,
+            find: None,
+            feed_service,
             undo: None,
             palette: None,
             images,
@@ -755,6 +823,15 @@ impl AppRoot {
         if self.history.current() != Route::Library {
             self.images.update(cx, |images, _| images.cancel_prefetch());
         }
+        // "Find volumes" belongs to the page it was opened on: leaving it
+        // stops the search.
+        if self
+            .find
+            .as_ref()
+            .is_some_and(|(_, on)| *on != self.history.current())
+        {
+            self.close_find(cx);
+        }
         // The feed editor is a modal of the settings screen: left open on
         // another screen, it would hold Tab where nothing is drawn.
         if self.history.current() != Route::Settings {
@@ -931,7 +1008,23 @@ impl AppRoot {
         d: gpui::Stateful<gpui::Div>,
         theme: &Theme,
     ) -> gpui::Stateful<gpui::Div> {
-        d.when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
+        d.when_some(self.find.clone(), |d, (panel, _)| {
+            d.child(
+                div()
+                    .id("find-backdrop")
+                    .debug_selector(|| "find-backdrop".into())
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(theme.layout.page_pad.0)
+                    .bg(theme.colors.backdrop)
+                    .occlude()
+                    .child(panel),
+            )
+        })
+        .when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
             d.child(
                 div()
                     .id("entry-dialog-backdrop")
@@ -1287,6 +1380,67 @@ mod tests {
             before,
             "no trap is left on a screen not drawn"
         );
+    }
+
+    /// "Find volumes" open on a work page of a root over `feeds`.
+    fn root_with_find<'a>(
+        feeds: &crate::feeds::find::tests::Feeds,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+        init(cx);
+        cx.update(|cx| cx.set_global(feeds.service.clone()));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services(cx), window, cx));
+        cx.run_until_parked();
+        let page = Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+            kind: RKind::Manga,
+            id: tracker::RemoteId(2),
+        }));
+        root.update(cx, |r, cx| r.navigate(page, cx));
+        cx.run_until_parked();
+        let open = OpenFindVolumes {
+            title: "Example Manga".into(),
+            titles: crate::feeds::find::tests::titles("Example Manga"),
+            local: None,
+        };
+        cx.update(|window, cx| root.update(cx, |r, cx| r.open_find(open, window, cx)));
+        (root, cx)
+    }
+
+    #[gpui::test]
+    fn leaving_the_page_stops_find_volumes(cx: &mut TestAppContext) {
+        use crate::feeds::find::tests::{Feeds, PLAIN};
+        let feeds = Feeds::new();
+        let (_, a) = feeds.add("Feed A", PLAIN);
+        a.put([sources::fake::release("x", "Example Manga v01", 1)]);
+        let (root, cx) = root_with_find(&feeds, cx);
+        assert!(root.read_with(cx, |r, _| r.find_volumes().is_some()));
+        // Left before the search ran: it never reaches the feeds.
+        root.update(cx, |r, cx| r.navigate(Route::Library, cx));
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, _| r.find_volumes().is_none()));
+        assert_eq!(a.queries().len(), 0);
+        assert!(cx.debug_bounds("find-backdrop").is_none());
+    }
+
+    #[gpui::test]
+    fn find_volumes_with_no_feed_leads_to_settings_feeds(cx: &mut TestAppContext) {
+        let feeds = crate::feeds::find::tests::Feeds::new();
+        let (root, cx) = root_with_find(&feeds, cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("find-backdrop").is_some());
+        let at = cx.debug_bounds("find-add-feed").unwrap();
+        cx.simulate_click(at.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |r, cx| {
+            assert!(r.find_volumes().is_none());
+            assert_eq!(r.history().current(), Route::Settings);
+            assert_eq!(
+                r.settings_view().read(cx).section(),
+                super::super::settings::Section::Feeds
+            );
+        });
     }
 
     #[gpui::test]

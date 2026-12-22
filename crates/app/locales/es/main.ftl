@@ -1042,3 +1042,41 @@ feeds-test-error-unreachable = No se pudo llegar a la fuente.
 feeds-test-error-tls = Falló la conexión segura con la fuente.
 feeds-test-error-connection = Falló la conexión con la fuente.
 feeds-test-error-failed = La fuente falló de forma inesperada.
+
+## Buscar tomos (flujo F3)
+
+work-find-volumes = Buscar tomos
+find-title = Buscar tomos
+find-close = Cerrar
+find-query-placeholder = Texto de búsqueda
+find-titles = Títulos
+find-search = Buscar
+find-searching = Buscando…
+find-feed-found = { $count ->
+    [one] 1 elemento
+   *[other] { $count } elementos
+}
+find-key-locked = El llavero está bloqueado, así que no se pudo leer la clave de esta fuente.
+find-show-weak = { $count ->
+    [one] Mostrar 1 coincidencia débil
+   *[other] Mostrar { $count } coincidencias débiles
+}
+find-releases = { $count ->
+    [one] 1 publicación
+   *[other] { $count } publicaciones
+}
+find-pick = Descargar
+find-kind-extra = Extras
+find-kind-special = Especial
+find-no-feeds = Aún no hay fuentes
+find-feeds-off = Todas las fuentes están desactivadas
+find-open-feeds = Abrir fuentes
+find-nothing = Ninguna publicación coincide
+find-volume = Tomo { $number }
+find-volumes = Tomos { $from }–{ $to }
+find-chapter = Capítulo { $number }
+find-chapters = Capítulos { $from }–{ $to }
+find-no-number = Sin tomo ni capítulo
+find-new = Nuevo
+find-partly-new = { $owned } de { $total } en disco
+find-owned = En disco

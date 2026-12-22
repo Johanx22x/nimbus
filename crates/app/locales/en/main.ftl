@@ -1034,3 +1034,41 @@ feeds-test-error-unreachable = The feed could not be reached.
 feeds-test-error-tls = The feed's secure connection failed.
 feeds-test-error-connection = The connection to the feed failed.
 feeds-test-error-failed = The feed failed unexpectedly.
+
+## Find volumes (flow F3)
+
+work-find-volumes = Find volumes
+find-title = Find volumes
+find-close = Close
+find-query-placeholder = Search text
+find-titles = Titles
+find-search = Search
+find-searching = Searching…
+find-feed-found = { $count ->
+    [one] 1 item
+   *[other] { $count } items
+}
+find-key-locked = The keyring is locked, so this feed's key could not be read.
+find-show-weak = { $count ->
+    [one] Show 1 weak match
+   *[other] Show { $count } weak matches
+}
+find-releases = { $count ->
+    [one] 1 release
+   *[other] { $count } releases
+}
+find-pick = Download
+find-kind-extra = Extras
+find-kind-special = Special
+find-no-feeds = No feeds yet
+find-feeds-off = Every feed is turned off
+find-open-feeds = Open feeds
+find-nothing = No matching releases
+find-volume = Volume { $number }
+find-volumes = Volumes { $from }–{ $to }
+find-chapter = Chapter { $number }
+find-chapters = Chapters { $from }–{ $to }
+find-no-number = No volume or chapter
+find-new = New
+find-partly-new = { $owned } of { $total } on disk
+find-owned = On disk
