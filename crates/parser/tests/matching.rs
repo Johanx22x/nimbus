@@ -508,7 +508,14 @@ mod properties {
 
     /// Distinct words that start with a to h, so none is a roman numeral.
     fn words() -> impl Strategy<Value = Vec<String>> {
-        prop::collection::btree_set("[a-h][a-z]{2,7}", 1..6)
+        words_from(1)
+    }
+
+    /// As [`words`], at least `min` of them. Generated rather than
+    /// filtered with `prop_assume!`: a filter that rejects one case in
+    /// five aborts a long run once proptest's global reject limit is hit.
+    fn words_from(min: usize) -> impl Strategy<Value = Vec<String>> {
+        prop::collection::btree_set("[a-h][a-z]{2,7}", min..6)
             .prop_map(|set| set.into_iter().collect::<Vec<_>>())
             .prop_shuffle()
     }
@@ -555,8 +562,7 @@ mod properties {
         }
 
         #[test]
-        fn exact_beats_reordered_beats_partial(title in words()) {
-            prop_assume!(title.len() >= 2);
+        fn exact_beats_reordered_beats_partial(title in words_from(2)) {
             let work = work_of(&title.join(" "));
             let exact = work.score(&titled(&title.join(" "))).score;
             let mut reversed = title.clone();
