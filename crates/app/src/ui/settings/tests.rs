@@ -76,7 +76,14 @@ fn reader_defaults_are_saved(cx: &mut TestAppContext) {
     assert!(!cx.update(|_, cx| Prefs::settings(cx).reader.rtl));
     click(cx, "settings-mode-webtoon");
     click(cx, "reader-rtl");
+    // A fit the reader kept for a mode gives way to a new default.
+    cx.update(|_, cx| {
+        Prefs::update(cx, |s| {
+            s.reader_layout.fits.insert("single".into(), "original".into());
+        });
+    });
     click(cx, "settings-fit-width");
+    assert!(cx.update(|_, cx| Prefs::settings(cx).reader_layout.fits.is_empty()));
     assert_eq!(
         cx.update(|_, cx| Prefs::settings(cx).reader),
         ReaderSettings {
