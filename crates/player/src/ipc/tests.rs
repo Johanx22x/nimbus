@@ -1407,6 +1407,7 @@ fn chapters_come_sorted_by_their_start() {
         .iter()
         .map(|c| (c.title.as_deref(), c.time.as_secs()))
         .collect();
+    assert!(!list.truncated);
     // Stable: equal starts keep mpv's order.
     assert_eq!(
         order,
