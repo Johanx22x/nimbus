@@ -46,6 +46,7 @@ pub mod stream;
 pub mod streaming;
 mod subscribers;
 pub mod trackers;
+mod verified;
 
 pub use bencode::DecodeError;
 pub use engine::{

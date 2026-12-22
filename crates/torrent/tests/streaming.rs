@@ -630,6 +630,103 @@ fn a_finished_torrent_streams_from_disk_and_bad_bytes_are_cut() {
     assert!(!stream.is_open());
 }
 
+/// The verified-pieces record (`crate::verified`) forged after a file
+/// changed, its stamp and digest made to match, as someone who can write
+/// the engine root could: whatever librqbit then makes of the torrent,
+/// the changed bytes are never served. Either its sample check reads the
+/// changed piece and everything is checked again, so the piece is not
+/// held, or it takes the record, and the stream server's own hash check
+/// cuts the response off.
+#[test]
+fn a_forged_verified_record_never_serves_changed_bytes() {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let temp = tempfile::tempdir().expect("temp");
+    let batch = Batch::new(14, 200 * 1024);
+    let base = temp.path().join("engine");
+    let (hash, file, record);
+    {
+        let engine = leecher(&base, offline());
+        let mut add = request(batch.metainfo(), &[0, 1], RootKind::Cache);
+        add.paused = true;
+        hash = engine.add(add).expect("add");
+        let root = engine.root(RootKind::Cache).expect("cache");
+        let folder = root.join(hash.to_string());
+        record = root.join(".state").join(format!("{hash}.verified"));
+        fs::write(folder.join("Example Anime 01.ass"), &batch.subs).expect("write");
+        file = folder.join("Example Anime 01.mkv");
+        fs::write(&file, &batch.video).expect("write");
+        engine.shutdown();
+    }
+    // Checked in full once; the clean shutdown records it.
+    {
+        let engine = leecher(&base, offline());
+        wait_for(&engine, hash, WAIT, "checked", |s| {
+            s.state != TorrentState::Checking && s.is_finished()
+        });
+        engine.shutdown();
+    }
+    let at = 150_000u64;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file)
+        .expect("open");
+    let mut byte = [0u8; 1];
+    f.read_exact_at(&mut byte, at).expect("read");
+    f.write_all_at(&[byte[0] ^ 0xFF], at).expect("write");
+    drop(f);
+    let meta = fs::metadata(&file).expect("stat");
+    let stamp = format!(
+        "file 1 {} {} {} {} {} {} {}",
+        meta.len(),
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    );
+    let text = fs::read_to_string(&record).expect("a record");
+    let mut body: String = text
+        .lines()
+        .filter(|l| !l.starts_with("sha256 "))
+        .map(|l| {
+            if l.starts_with("file 1 ") {
+                format!("{stamp}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let digest = sha2::Sha256::digest(body.as_bytes());
+    body.push_str("sha256 ");
+    for b in digest {
+        write!(body, "{b:02x}").expect("hex");
+    }
+    body.push('\n');
+    fs::write(&record, body).expect("forge");
+
+    let engine = leecher(&base, offline());
+    engine.resume(hash).expect("resume");
+    let stats = wait_for(&engine, hash, WAIT, "checked", |s| {
+        s.state != TorrentState::Checking
+    });
+    let selected = (batch.subs.len() + batch.video.len()) as u64;
+    if stats.have_bytes < selected {
+        // Caught by the sample: the changed piece is not held.
+        assert_eq!(stats.have_bytes, selected - PIECE as u64);
+    } else {
+        let stream = engine.stream(hash, 1).expect("stream");
+        let answer = get(&stream, (at - 10, at + 10));
+        assert_eq!(answer.content_length, Some(21));
+        assert_eq!(answer.body.len(), 0, "a changed byte was served");
+        assert_range(&stream, &batch.video, 0, 50_000);
+    }
+    engine.shutdown();
+}
+
 /// Keep while playing: a read of a piece not served yet waits out the
 /// move, held at its copy, and is then served from the new folder; the
 /// stream stays open through it.
