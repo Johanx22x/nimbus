@@ -2422,3 +2422,50 @@ fn a_pass_keeps_the_entrys_cover_with_the_link() {
         "kept once the entry leaves the lists"
     );
 }
+
+/// A work the user unlinked stays unlinked: the next pass does not link
+/// it again by its title. Linking it again by hand lifts that, so a
+/// later unlink that was not the user's lets title matching link it.
+#[test]
+fn a_work_the_user_unlinked_is_not_linked_again_by_title() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        1,
+    ));
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let key = e.key().clone();
+    let work = f.store.works(None).unwrap()[0].id;
+    let linked = |f: &Fixture| f.store.link(work, &key).unwrap().map(|l| l.remote_id);
+    assert_eq!(linked(&f), Some(convert::to_domain_remote(RemoteId(10))));
+
+    assert!(f.store.unlink_by_user(work, &key).unwrap());
+    e.cycle(now());
+    assert_eq!(linked(&f), None, "the user's unlink sticks");
+    e.cycle(now());
+    assert_eq!(linked(&f), None, "and keeps sticking");
+
+    f.store
+        .set_link(TrackerLink {
+            work,
+            tracker: key.clone(),
+            remote_id: convert::to_domain_remote(RemoteId(10)),
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+        })
+        .unwrap();
+    assert!(f.store.auto_link_off(&key).unwrap().is_empty(), "lifted");
+    assert!(f.store.remove_link(work, &key).unwrap());
+    e.cycle(now());
+    assert_eq!(
+        linked(&f),
+        Some(convert::to_domain_remote(RemoteId(10))),
+        "title matching links it again"
+    );
+}

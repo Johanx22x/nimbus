@@ -358,6 +358,9 @@ CREATE TABLE entry_conflicts (
 ///   page showed it, so a linked work keeps the tracker's cover once its
 ///   entry leaves the lists. It is checked again when read, cleared when
 ///   the link moves to another entry, and `NULL` for links from before.
+/// - `auto_link_off` lists the works the user unlinked from a tracker, so
+///   sync's title matching does not link them to that tracker again. Any
+///   new link of the work to that tracker clears it.
 /// - `download_folders` lists the work folders Teno created itself in a
 ///   managed folder (`root`, absolute; recorded right after creating one,
 ///   never for one that was already there), so removal may delete a work
@@ -468,6 +471,12 @@ CREATE TABLE download_folders (
     path       BLOB NOT NULL CHECK (length(path) >= 1),
     created_at INTEGER NOT NULL,
     PRIMARY KEY (kind, root, path)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE auto_link_off (
+    work_id INTEGER NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    tracker TEXT NOT NULL,
+    PRIMARY KEY (work_id, tracker)
 ) STRICT, WITHOUT ROWID;
 ";
 

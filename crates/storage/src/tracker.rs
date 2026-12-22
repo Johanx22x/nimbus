@@ -3,6 +3,8 @@
 
 //! Links between works and tracker entries.
 
+use std::collections::BTreeSet;
+
 use domain::ids::WorkId;
 use domain::time::Timestamp;
 use domain::tracker::{
@@ -287,7 +289,9 @@ impl Store {
     }
 
     /// Creates or replaces the link between `link.work` and `link.tracker`.
-    /// A work has at most one link per tracker.
+    /// A work has at most one link per tracker. A user's earlier unlink
+    /// ([`Store::unlink_by_user`]) no longer holds once the work is linked
+    /// again.
     ///
     /// # Errors
     ///
@@ -316,6 +320,10 @@ impl Store {
                     link.remote_progress,
                     link.synced_at.map(Timestamp::as_millis),
                 ],
+            )?;
+            tx.execute(
+                "DELETE FROM auto_link_off WHERE work_id = ?1 AND tracker = ?2",
+                params![link.work.raw(), link.tracker.as_str()],
             )?;
             Ok(())
         })
@@ -386,6 +394,49 @@ impl Store {
                 params![work.raw(), tracker.as_str()],
             )?;
             Ok(removed > 0)
+        })
+    }
+
+    /// Removes a work's link to a tracker as the user asked, and keeps
+    /// sync from linking the work to that tracker again by its title
+    /// ([`Store::auto_link_off`]) until it is linked some other way
+    /// ([`Store::set_link`]). Returns whether there was a link.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if the work does not exist.
+    pub fn unlink_by_user(&self, work: WorkId, tracker: &TrackerKey) -> Result<bool> {
+        let tracker = tracker.clone();
+        self.write(move |tx| {
+            require_work(tx, work)?;
+            let removed = tx.execute(
+                "DELETE FROM tracker_links WHERE work_id = ?1 AND tracker = ?2",
+                params![work.raw(), tracker.as_str()],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO auto_link_off (work_id, tracker) VALUES (?1, ?2)",
+                params![work.raw(), tracker.as_str()],
+            )?;
+            Ok(removed > 0)
+        })
+    }
+
+    /// The works the user unlinked from `tracker` ([`Store::unlink_by_user`])
+    /// and that are not linked to it since: sync does not link them by
+    /// their title.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn auto_link_off(&self, tracker: &TrackerKey) -> Result<BTreeSet<WorkId>> {
+        let tracker = tracker.clone();
+        self.read(move |tx| {
+            let mut stmt = tx
+                .prepare("SELECT work_id FROM auto_link_off WHERE tracker = ?1 ORDER BY work_id")?;
+            let rows = stmt
+                .query_map([tracker.as_str()], |row| Ok(WorkId::from_raw(row.get(0)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
         })
     }
 

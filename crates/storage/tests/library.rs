@@ -920,3 +920,40 @@ fn a_link_keeps_its_cover_until_it_moves_to_another_entry() {
     let other = TrackerKey::new("example-2").unwrap();
     assert_eq!(f.store.link_covers(&other).unwrap(), []);
 }
+
+/// A user's unlink is remembered for that tracker only, until the work
+/// is linked to it again; an unknown work is refused.
+#[test]
+fn a_users_unlink_holds_until_the_work_is_linked_again() {
+    let f = Fixture::new();
+    f.store.upsert_library(sample(folder()), at(10)).unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let tracker = TrackerKey::new("example").unwrap();
+    let other = TrackerKey::new("example-2").unwrap();
+    link_and_queue(&f, series, "101");
+    assert!(f.store.auto_link_off(&tracker).unwrap().is_empty());
+    assert!(f.store.unlink_by_user(series, &tracker).unwrap());
+    assert_eq!(f.store.link(series, &tracker).unwrap(), None);
+    assert_eq!(
+        f.store
+            .auto_link_off(&tracker)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [series]
+    );
+    assert!(f.store.auto_link_off(&other).unwrap().is_empty());
+    assert!(
+        !f.store.unlink_by_user(series, &tracker).unwrap(),
+        "no link left"
+    );
+    link_and_queue(&f, series, "202");
+    assert!(
+        f.store.auto_link_off(&tracker).unwrap().is_empty(),
+        "linked again"
+    );
+    assert!(matches!(
+        f.store.unlink_by_user(WorkId::from_raw(9999), &tracker),
+        Err(storage::Error::NotFound { .. })
+    ));
+}

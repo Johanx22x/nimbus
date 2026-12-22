@@ -1608,8 +1608,9 @@ impl DownloadService {
 
     /// Settles the link conflict of `id` as the user chose
     /// ([`LinkChoice`]): its work keeps its link, is linked to the entry
-    /// the download was picked for, or is unlinked from that tracker.
-    /// Then the conflict is no longer shown, and the library is read
+    /// the download was picked for, or is unlinked from that tracker,
+    /// which sync then does not undo by matching titles
+    /// ([`storage::Store::unlink_by_user`]). Then the conflict is no longer shown, and the library is read
     /// again when the link changed. A new link starts with no tracker
     /// state: the next sync mirrors the entry into it.
     ///
@@ -1636,7 +1637,7 @@ impl DownloadService {
                 synced_at: None,
             })?,
             LinkChoice::Unlink => {
-                self.store.remove_link(work, &target.tracker)?;
+                self.store.unlink_by_user(work, &target.tracker)?;
             }
             LinkChoice::Keep => {}
         }

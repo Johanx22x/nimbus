@@ -1184,6 +1184,10 @@ fn a_link_conflict_can_unlink_the_work_or_keep_it() {
     fx.service.note_conflict(id);
     fx.service.settle_link(id, LinkChoice::Unlink).unwrap();
     assert_eq!(fx.store.link(work, &tracker).unwrap(), None);
+    assert!(
+        fx.store.auto_link_off(&tracker).unwrap().contains(&work),
+        "sync does not link it again by title"
+    );
     assert!(!fx.stored(id).link_conflict);
     assert_eq!(fx.recorder.links.load(Ordering::SeqCst), 1);
     // Without a work there is nothing to link.

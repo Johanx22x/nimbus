@@ -1085,12 +1085,15 @@ impl Engine {
         let mut links: BTreeMap<WorkId, TrackerLink> = BTreeMap::new();
         let mut kinds: BTreeMap<WorkId, library::MediaKind> = BTreeMap::new();
         let mut unlinked = Vec::new();
+        // Works the user unlinked are not matched by title again.
+        let refused = store.auto_link_off(key)?;
         for work in store.works(None)? {
             kinds.insert(work.id, work.kind);
             match store.link(work.id, key)? {
                 Some(l) => {
                     links.insert(work.id, l);
                 }
+                None if refused.contains(&work.id) => {}
                 None => unlinked.push((work.id, work.kind, work.title)),
             }
         }
