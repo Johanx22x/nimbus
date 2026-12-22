@@ -110,7 +110,8 @@ impl Disk {
     }
 
     /// A download in the stream cache for entry 1, holding episode `n`
-    /// as its file 0.
+    /// as its file 0 with English subtitles (1) and an audio track (2),
+    /// and episode `n + 1` as its file 3 with its own subtitles (4).
     fn cache(&self, n: u32) -> DownloadId {
         let new = NewDownload {
             info_hash: InfoHash::from_bytes(&[u8::try_from(n).unwrap(); 20]).unwrap(),
@@ -128,20 +129,56 @@ impl Disk {
             added_at: Timestamp::from_millis(1),
             purpose: DownloadPurpose::Cache,
         };
-        let episode = EpisodeRange::single(EpisodeNumber::whole(n).unwrap());
-        let files = vec![NewFile {
-            index: 0,
-            rel_path: format!("Kite Season - {n:02}.mkv").into(),
+        let file = |index: u32, name: String, role, companion_of, episode: Option<u32>| NewFile {
+            index,
+            rel_path: name.into(),
             size: 100,
             selected: true,
             volumes: None,
             anime: Some(AnimeFile {
-                role: FileRole::Video,
-                companion_of: None,
+                role,
+                companion_of,
                 season: None,
-                episodes: Some(episode),
+                episodes: episode.map(|e| EpisodeRange::single(EpisodeNumber::whole(e).unwrap())),
             }),
-        }];
+        };
+        let files = vec![
+            file(
+                0,
+                format!("Kite Season - {n:02}.mkv"),
+                FileRole::Video,
+                None,
+                Some(n),
+            ),
+            file(
+                1,
+                format!("Kite Season - {n:02}.en.ass"),
+                FileRole::Subtitle,
+                Some(0),
+                None,
+            ),
+            file(
+                2,
+                format!("Kite Season - {n:02}.mka"),
+                FileRole::Audio,
+                Some(0),
+                None,
+            ),
+            file(
+                3,
+                format!("Kite Season - {:02}.mkv", n + 1),
+                FileRole::Video,
+                None,
+                Some(n + 1),
+            ),
+            file(
+                4,
+                format!("Kite Season - {:02}.en.ass", n + 1),
+                FileRole::Subtitle,
+                Some(3),
+                None,
+            ),
+        ];
         self.store.download_add(&new, files).unwrap().id
     }
 }
@@ -434,6 +471,28 @@ fn a_cached_stream_plays_from_the_cache_and_shows_while_it_streams(cx: &mut Test
     );
     assert_eq!(six.note.as_deref(), Some("Cached"));
     assert!(!six.watch.find);
+    // What plays with it: its own subtitles and audio, not the next's.
+    let companions = rig.view.read_with(rig.cx, |v, _| {
+        let c = v.cached.iter().find(|c| c.number == 6).unwrap();
+        c.companions
+            .iter()
+            .map(|c| (c.file, c.role))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        companions,
+        [
+            (1, domain::library::CompanionRole::Subtitle),
+            (2, domain::library::CompanionRole::Audio)
+        ]
+    );
+    assert_eq!(
+        rig.row(7).watch.play,
+        Some(Play::Cached {
+            download: id,
+            file: 3
+        })
+    );
     // It streams: the service reports what has arrived.
     let services = rig.services();
     services.update(rig.cx, |s, cx| {
@@ -493,4 +552,65 @@ fn at_360_px_the_dates_go_and_the_rest_fits(cx: &mut TestAppContext) {
 #[gpui::test]
 fn at_2560_px_the_list_keeps_its_width_and_its_dates(cx: &mut TestAppContext) {
     fits(cx, 2560.0, true);
+}
+
+#[gpui::test]
+fn a_stream_cached_while_the_page_is_open_shows_on_its_row(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let (mut rig, _) = kite_on_disk(cx, &disk, (1600.0, 900.0), |_, _| {});
+    assert_eq!(rig.row(6).watch.play, Some(Play::Episode(6)));
+    let id = disk.cache(6);
+    // The download service reports a download for another work: nothing
+    // to read again.
+    let report = |remote: u64| activity::Download {
+        id: u64::try_from(id.raw()).unwrap(),
+        name: "Kite Season - 06".into(),
+        progress: 0.0,
+        rate: 0,
+        peers: 0,
+        paused: false,
+        eta: None,
+        remote: Some(RemoteKey {
+            kind: RKind::Anime,
+            id: tracker::RemoteId(remote),
+        }),
+        work: None,
+    };
+    let services = rig.services();
+    services.update(rig.cx, |s, cx| {
+        s.apply(Event::Downloads(vec![report(3)]), cx);
+    });
+    rig.draw();
+    assert_eq!(rig.row(6).watch.play, Some(Play::Episode(6)));
+    services.update(rig.cx, |s, cx| {
+        s.apply(Event::Downloads(vec![report(1)]), cx);
+    });
+    rig.draw();
+    assert_eq!(
+        rig.row(6).watch.play,
+        Some(Play::Cached {
+            download: id,
+            file: 0
+        })
+    );
+}
+
+#[test]
+fn a_file_of_no_length_yet_has_no_position() {
+    let mut snapshot = player::Snapshot::default();
+    snapshot.position = player::ipc::MediaTime::from_secs(0.0);
+    snapshot.duration = player::ipc::MediaTime::from_secs(0.0);
+    let now = NowPlaying {
+        episode: Some(playback::Episode::Chapter(ChapterId::from_raw(1))),
+        snapshot: snapshot.clone(),
+    };
+    assert_eq!(live_of(Some(&now), &[]).unwrap().at, None);
+    snapshot.position = player::ipc::MediaTime::from_secs(5.0);
+    snapshot.duration = player::ipc::MediaTime::from_secs(0.0);
+    let now = NowPlaying {
+        episode: now.episode,
+        snapshot,
+    };
+    assert_eq!(live_of(Some(&now), &[]).unwrap().at, None);
+    assert_eq!(live_of(None, &[]), None);
 }

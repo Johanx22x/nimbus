@@ -165,6 +165,8 @@ fn a_partly_watched_episode_has_its_bar_and_the_next_row_its_time() {
     assert_eq!(rows[1].state, State::Next);
     assert_eq!(rows[1].note.as_deref(), Some("next 760"));
     assert_eq!(rows[2].watch.resume, None, "at the start: no bar");
+    let resumes: Vec<_> = rows.iter().map(|r| r.watch.at_secs).collect();
+    assert_eq!(resumes, [None, Some(760), None]);
 }
 
 #[test]
