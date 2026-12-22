@@ -173,6 +173,11 @@ fn anything_in_doubt_opens_the_list() {
         pick(&other_episode, &wish, None),
         Err(NeedsChoice::NoRelease)
     );
+    let enough = [("[A] Example Anime - 03 [1080p][Sub EN]", 5)];
+    assert!(
+        pick(&enough, &wish, None).is_ok(),
+        "the minimum itself passes"
+    );
     let few = [("[A] Example Anime - 03 [1080p][Sub EN]", 4)];
     assert_eq!(pick(&few, &wish, None), Err(NeedsChoice::FewSeeders));
     let avi = [("[A] Example Anime - 03 [1080p][Sub EN].avi", 50)];
@@ -192,6 +197,31 @@ fn anything_in_doubt_opens_the_list() {
     let r = results(SEASON_2, &[good]);
     assert_eq!(
         pick_for_play(&r, &on(SEASON_2), ep(3), &wish, None),
+        PlayChoice::NeedsChoice(NeedsChoice::NotExact)
+    );
+    // A film on its own page is matched as likely only; elsewhere it
+    // covers nothing.
+    let film = Episodes::new(
+        RemoteId(900),
+        None,
+        None,
+        Some(&fake_chain(&[(1, Some(12), true), (2, Some(12), true)])),
+    );
+    let r = results(SEASON_1, &[("[A] Example Anime Movie [1080p][Sub EN]", 50)]);
+    assert_eq!(
+        pick_for_play(&r, &film, ep(1), &wish, None),
+        PlayChoice::NeedsChoice(NeedsChoice::NoRelease),
+        "scored for the series page, it has no reading"
+    );
+    let work = AnimeWork::new(&titles("Example Anime Movie"), film.clone());
+    let mut r = AnimeResults::default();
+    let mut item = release("x", "[A] Example Anime Movie [1080p][Sub EN]", 1);
+    item.item.seeders = Some(50);
+    r.found
+        .push(score(&FeedId::parse("feed").unwrap(), item, &work));
+    r.chosen.push(0);
+    assert_eq!(
+        pick_for_play(&r, &film, ep(1), &wish, None),
         PlayChoice::NeedsChoice(NeedsChoice::NotExact)
     );
     // A weak title never plays on its own.
