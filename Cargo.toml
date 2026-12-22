@@ -22,8 +22,11 @@ publish = false
 # librqbit's HTTP tracker client, patched so that Teno's own client, with
 # a timeout, a size cap, no redirects and no LAN targets, does the
 # requests (ADR 0029, vendor/librqbit-tracker-comms/TENO-PATCH.md).
+# hayro-syntax, the PDF parser, patched so that its page-tree walk is
+# bounded (ADR 0027, vendor/hayro-syntax/TENO-PATCH.md).
 [patch.crates-io]
 librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
+hayro-syntax = { path = "vendor/hayro-syntax" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -59,4 +62,8 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.pixels]
+opt-level = 3
+# The PDF parser skips every element of an array it reads: unoptimised,
+# the 256 MiB object stream in crates/reader/tests/pdf.rs took 11 s.
+[profile.dev.package.hayro-syntax]
 opt-level = 3

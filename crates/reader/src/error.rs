@@ -150,7 +150,8 @@ pub enum ReaderError {
     /// The book has more pages than allowed.
     #[error("too many pages: {count} (limit {limit})")]
     TooManyPages {
-        /// Pages found.
+        /// Pages found; for a PDF, one past the limit, where the page-tree
+        /// walk stops.
         count: usize,
         /// The configured limit.
         limit: usize,
