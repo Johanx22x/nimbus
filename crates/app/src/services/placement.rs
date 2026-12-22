@@ -17,6 +17,16 @@
 //!   its header, to [`ImageLimits`]. Anything else, or anything that
 //!   fails, is marked unreadable and stays in the engine's copy only,
 //!   which goes when seeding ends.
+//! - **RAR, 7z and tar** (`.cbr`, `.rar`, `.cb7`, `.7z`, `.cbt`, `.tar`)
+//!   are told by their bytes: one that is really a ZIP is placed as the
+//!   `.cbz` (or `.epub`) it is; a real one is repacked as a `.cbz` by
+//!   [`super::repack`], outside the app process (ADR 0027), written to
+//!   the temporary file and checked with the reader like any book. The
+//!   engine's copy stays as it is, for seeding. Without `bsdtar` such a
+//!   file waits, and the download says why, until a retry finds it.
+//!   A repacked file has a size of its own, so its record is checked by
+//!   its time and content only, and a copy a crash left is recognised by
+//!   repacking the engine's file again, which gives the same bytes.
 //! - **Our names.** The work folder is named after the work's title in
 //!   the user's title language, as the download recorded it when it was
 //!   started; a book after the work and the numbers our parser reads
@@ -90,6 +100,7 @@ use storage::Store;
 use torrent::FREE_SPACE_MARGIN;
 
 use super::downloads::{DownloadService, FailureReason, Hooks, LibraryCopy};
+use super::repack::{self, Format, RepackError, Repacker};
 use super::worker;
 
 /// Book extensions placed as files, in lowercase.
@@ -125,6 +136,11 @@ impl Disk for SystemDisk {
     }
 }
 
+/// Gives the repacker for RAR, 7z and tar archives, when there is one
+/// ([`Repacker::system`] in the app). Asked each time one is needed, so
+/// a `bsdtar` installed meanwhile is found on a retry.
+pub type Repackers = Arc<dyn Fn() -> Option<Arc<Repacker>> + Send + Sync>;
+
 /// Runs after placement changed what the downloads folder holds and
 /// merged it: the UI reads the library again, and sync links and syncs.
 pub type Scanned = Arc<dyn Fn() + Send + Sync>;
@@ -141,6 +157,8 @@ pub struct PlacementSetup {
     pub disk: Arc<dyn Disk>,
     /// See [`Scanned`].
     pub scanned: Scanned,
+    /// See [`Repackers`].
+    pub repackers: Repackers,
 }
 
 /// Why placement did not finish.
@@ -163,6 +181,9 @@ pub enum PlaceError {
     Io(&'static str, io::ErrorKind),
     /// The scan of the downloads folder failed (text for the log).
     Scan(String),
+    /// Some files are RAR, 7z or tar archives, and there is no `bsdtar`
+    /// to repack them; the rest is placed.
+    NeedsRepacker,
     /// The database failed.
     Store(storage::Error),
 }
@@ -179,6 +200,7 @@ impl std::fmt::Display for PlaceError {
             ),
             Self::Io(what, kind) => write!(f, "cannot {what}: {kind}"),
             Self::Scan(e) => write!(f, "cannot scan the downloads folder: {e}"),
+            Self::NeedsRepacker => f.write_str("some files need bsdtar to be placed"),
             Self::Store(e) => e.fmt(f),
         }
     }
@@ -253,6 +275,7 @@ pub struct Placement {
     folders: RwLock<Folders>,
     disk: Arc<dyn Disk>,
     scanned: Scanned,
+    repackers: Repackers,
     /// One placement or removal at a time.
     busy: Mutex<()>,
     service: OnceLock<Weak<DownloadService>>,
@@ -271,6 +294,7 @@ impl Placement {
             }),
             disk: setup.disk,
             scanned: setup.scanned,
+            repackers: setup.repackers,
             busy: Mutex::new(()),
             service: OnceLock::new(),
             me: me.clone(),
@@ -329,6 +353,7 @@ impl Placement {
             Err(PlaceError::Gone) => return,
             Err(PlaceError::NoSpace { .. }) => FailureReason::NoSpaceToPlace,
             Err(PlaceError::FolderUnavailable) => FailureReason::FolderUnavailable,
+            Err(PlaceError::NeedsRepacker) => FailureReason::NeedsRepacker,
             Err(e) => {
                 tracing::warn!("cannot place {id}: {e}");
                 FailureReason::NotPlaced
@@ -373,6 +398,7 @@ impl Placement {
             .filter(|f| f.status == FileStatus::Pending)
             .collect();
         let mut work_name = earlier_folder(&files);
+        let mut waiting = false;
         if !pending.is_empty() {
             let needed: u64 = pending.iter().map(|f| f.size).sum();
             let available = self
@@ -390,18 +416,24 @@ impl Placement {
                 work: &work,
                 work_name: &name,
             };
-            self.place_books(&job, &pending)?;
+            waiting = self.place_books(&job, &pending)?;
             self.place_images(&job, &files)?;
             for f in &pending {
-                if extension(&f.rel_path)
-                    .is_none_or(|e| !BOOKS.contains(&e.as_str()) && !IMAGES.contains(&e.as_str()))
-                {
+                if extension(&f.rel_path).is_none_or(|e| {
+                    !BOOKS.contains(&e.as_str())
+                        && !IMAGES.contains(&e.as_str())
+                        && !repack::repackable_extension(&e)
+                }) {
                     self.mark_unreadable(id, f.index)?;
                 }
             }
             work_name = Some(name);
         }
-        self.finish(root_path, &download, work_name.as_deref())
+        let placed = self.finish(root_path, &download, work_name.as_deref())?;
+        if waiting {
+            return Err(PlaceError::NeedsRepacker);
+        }
+        Ok(placed)
     }
 
     /// Scans the downloads folder and links the work.
@@ -483,9 +515,8 @@ impl Placement {
             };
             let target = root.join(intent);
             remove_part(root, intent, id, f.index);
-            match ours(&engine.join(&f.rel_path), f.size, &target)
-                .map_err(io_error("check a placed file"))?
-            {
+            let expected = self.expected(&engine.join(&f.rel_path), &f, intent);
+            match ours(expected, &target).map_err(io_error("check a placed file"))? {
                 Some(hash) => {
                     let modified = modified(&target).map_err(io_error("read a placed file"))?;
                     self.store.download_mark_file(
@@ -619,22 +650,189 @@ impl Placement {
             })
     }
 
-    /// Places the pending books, each checked with the reader first.
-    fn place_books(&self, job: &Job<'_>, pending: &[&DownloadFile]) -> Result<(), PlaceError> {
+    /// Places the pending books, each checked with the reader first; RAR,
+    /// 7z and tar archives by what they hold. Whether any waits for a
+    /// repacker.
+    fn place_books(&self, job: &Job<'_>, pending: &[&DownloadFile]) -> Result<bool, PlaceError> {
+        let mut waiting = false;
         for f in pending {
-            let Some(ext) = extension(&f.rel_path).filter(|e| BOOKS.contains(&e.as_str())) else {
+            let Some(ext) = extension(&f.rel_path) else {
                 continue;
             };
             let source = job.engine.join(&f.rel_path);
-            if !book_readable(&source) {
-                self.mark_unreadable(job.download.id, f.index)?;
-                continue;
-            }
             let original = file_name(&f.rel_path);
             let stem = names::book_stem(job.work_name, &original);
-            self.place_file(job, f, job.work, Path::new(job.work_name), &stem, &ext)?;
+            let dir_rel = Path::new(job.work_name);
+            if BOOKS.contains(&ext.as_str()) {
+                if !book_readable(&source) {
+                    self.mark_unreadable(job.download.id, f.index)?;
+                    continue;
+                }
+                self.place_file(job, f, job.work, dir_rel, &stem, &ext)?;
+                continue;
+            }
+            if !repack::repackable_extension(&ext) {
+                continue;
+            }
+            match repack::sniff(&source) {
+                // A ZIP under another name: placed as the ZIP it is.
+                Ok(Format::Zip) => {
+                    if !book_readable(&source) {
+                        self.mark_unreadable(job.download.id, f.index)?;
+                        continue;
+                    }
+                    let ext = if is_epub(&source) { "epub" } else { "cbz" };
+                    self.place_file(job, f, job.work, dir_rel, &stem, ext)?;
+                }
+                Ok(format) if format.repacked() => match (self.repackers)() {
+                    Some(repacker) => self.place_repacked(job, f, &repacker, &stem)?,
+                    None => waiting = true,
+                },
+                _ => self.mark_unreadable(job.download.id, f.index)?,
+            }
         }
-        Ok(())
+        Ok(waiting)
+    }
+
+    /// Repacks file `f` as `<stem>.cbz` in the work folder, or the first
+    /// free ` (n)` after it: the intent recorded, the CBZ written to a
+    /// temporary file and checked with the reader, renamed without
+    /// replacing, the placement recorded. One that cannot be repacked is
+    /// marked unreadable.
+    fn place_repacked(
+        &self,
+        job: &Job<'_>,
+        f: &DownloadFile,
+        repacker: &Repacker,
+        stem: &str,
+    ) -> Result<(), PlaceError> {
+        let id = job.download.id;
+        let source = job.engine.join(&f.rel_path);
+        let dir_rel = Path::new(job.work_name);
+        let part = part_name(id, f.index);
+        let checks = std::cell::Cell::new(0u32);
+        // Asked between entries: removing the download stops the run.
+        let cancel = || {
+            checks.set(checks.get().wrapping_add(1));
+            checks.get().is_multiple_of(32) && self.gone(id).unwrap_or(false)
+        };
+        for n in 1..=names::MAX_SUFFIX {
+            let name = names::attempt(stem, n, "cbz");
+            if exists_at(job.work, &name) {
+                continue;
+            }
+            let rel = dir_rel.join(&name);
+            match self.store.download_intend_placement(id, f.index, &rel) {
+                Ok(()) => {}
+                Err(storage::Error::Invalid(_)) => {
+                    if self.gone(id)? {
+                        return Err(PlaceError::Gone);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let part_path = job.root.join(dir_rel).join(&part);
+            let filled = put_with(job.work, &name, &part, |out| {
+                match repacker.repack(&source, &mut *out, &cancel) {
+                    Ok(done) => {
+                        out.sync_all()
+                            .map_err(|e| PlaceError::Io("write a repacked book", e.kind()))?;
+                        if book_readable(&part_path) {
+                            Ok(Some(done.hash))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Err(RepackError::Write(kind)) => {
+                        Err(PlaceError::Io("write a repacked book", kind))
+                    }
+                    Err(RepackError::Cancelled) => Err(PlaceError::Gone),
+                    Err(e) => {
+                        tracing::info!("a downloaded archive cannot be repacked: {e}");
+                        Ok(None)
+                    }
+                }
+            });
+            let hash = match filled {
+                Ok(Filled::Placed(hash)) => hash,
+                Ok(Filled::Taken) => continue,
+                Ok(Filled::Refused) => {
+                    self.store.download_drop_intent(id, f.index)?;
+                    return self.mark_unreadable(id, f.index);
+                }
+                Err(PlaceError::Gone) if !self.gone(id)? => {
+                    // The app is quitting: the intent stays for the next
+                    // run, which removes the temporary file first.
+                    return Err(PlaceError::Io(
+                        "repack a downloaded archive",
+                        io::ErrorKind::Interrupted,
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            return self.record_placed(job, f, job.work, &name, rel, hash);
+        }
+        Err(PlaceError::Io(
+            "find a free file name",
+            io::ErrorKind::AlreadyExists,
+        ))
+    }
+
+    /// Records file `f` as placed at `rel` (named `name` in `dir`); a
+    /// download removed meanwhile loses the file made just now.
+    fn record_placed(
+        &self,
+        job: &Job<'_>,
+        f: &DownloadFile,
+        dir: &OwnedFd,
+        name: &str,
+        rel: PathBuf,
+        hash: ContentHash,
+    ) -> Result<(), PlaceError> {
+        let id = job.download.id;
+        let modified = modified(&job.root.join(&rel)).map_err(io_error("read a placed file"))?;
+        let recorded = self.store.download_mark_file(
+            id,
+            f.index,
+            domain::download::Placement::Placed(PlacedFile {
+                path: rel,
+                modified,
+                hash,
+            }),
+        );
+        match recorded {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Removed meanwhile: the file is ours, made just now.
+                let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
+                if self.gone(id)? {
+                    Err(PlaceError::Gone)
+                } else {
+                    Err(e.into())
+                }
+            }
+        }
+    }
+
+    /// What the file placed from file `f` (whose engine copy is
+    /// `source`) at `path` must be: its size, when known, and its digest.
+    /// A copy is the engine's file; a repacked file is what repacking it
+    /// again gives. `None` when that cannot be told, as when the engine's
+    /// copy is gone or there is no repacker.
+    fn expected(&self, source: &Path, f: &DownloadFile, path: &Path) -> Option<(u64, ContentHash)> {
+        if !renamed(f, path) {
+            return engine_hash(source, f.size).map(|h| (f.size, h));
+        }
+        match repack::sniff(source).ok()? {
+            Format::Zip => engine_hash(source, f.size).map(|h| (f.size, h)),
+            format if format.repacked() => {
+                let repacker = (self.repackers)()?;
+                let done = repacker.repack(source, io::sink(), &|| false).ok()?;
+                Some((done.size, done.hash))
+            }
+            _ => None,
+        }
     }
 
     /// Places the pending images, a folder of pages for each folder of
@@ -762,29 +960,7 @@ impl Placement {
             let Some(hash) = put(&source, f.size, dir, &name, &part, self.disk.clones())? else {
                 continue;
             };
-            let modified =
-                modified(&job.root.join(&rel)).map_err(io_error("read a placed file"))?;
-            let recorded = self.store.download_mark_file(
-                id,
-                f.index,
-                domain::download::Placement::Placed(PlacedFile {
-                    path: rel,
-                    modified,
-                    hash,
-                }),
-            );
-            return match recorded {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    // Removed meanwhile: the file is ours, made just now.
-                    let _ = rustix::fs::unlinkat(dir, name.as_str(), AtFlags::empty());
-                    if self.gone(id)? {
-                        Err(PlaceError::Gone)
-                    } else {
-                        Err(e.into())
-                    }
-                }
-            };
+            return self.record_placed(job, f, dir, &name, rel, hash);
         }
         Err(PlaceError::Io(
             "find a free file name",
@@ -851,16 +1027,19 @@ impl LibraryCopy for Placement {
                     .map(Path::to_owned),
             );
             let removed = if let Some(placed) = &f.placed {
+                // A repacked file has a size of its own, not the engine's.
+                let size = (!renamed(f, rel)).then_some(f.size);
                 delete_if(root, rel, |file, meta| {
-                    still_placed(file, meta, f.size, placed)
+                    still_placed(file, meta, size, placed)
                 })
             } else {
-                // Only the intent: ours if it is the engine's copy.
-                let Some(hash) = engine_hash(&engine.join(&f.rel_path), f.size) else {
+                // Only the intent: ours if it is what placement makes of
+                // the engine's copy.
+                let Some((size, hash)) = self.expected(&engine.join(&f.rel_path), f, rel) else {
                     continue;
                 };
                 delete_if(root, rel, |file, meta| {
-                    meta.len() == f.size && digest(file, None).is_ok_and(|h| h == hash)
+                    meta.len() == size && digest(file, None).is_ok_and(|h| h == hash)
                 })
             };
             match removed {
@@ -952,6 +1131,21 @@ fn extension(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
+}
+
+/// Whether the file placed from `f` at `path` took another extension
+/// than the engine's file: a RAR, 7z or tar archive repacked, or a ZIP
+/// under another name placed as a `.cbz`.
+fn renamed(f: &DownloadFile, path: &Path) -> bool {
+    extension(&f.rel_path) != extension(path)
+}
+
+/// Whether the ZIP at `path` is an EPUB, by its `mimetype` entry.
+fn is_epub(path: &Path) -> bool {
+    let mut head = Vec::with_capacity(58);
+    reader::open_file(path)
+        .and_then(|f| f.take(58).read_to_end(&mut head))
+        .is_ok_and(|_| head.get(30..58) == Some(b"mimetypeapplication/epub+zip".as_slice()))
 }
 
 fn file_name(path: &Path) -> String {
@@ -1143,34 +1337,36 @@ fn hash_path(path: &Path) -> io::Result<ContentHash> {
     digest(reader::open_file(path)?, None)
 }
 
-/// Whether the file at `placed` is the engine's copy at `source`, of
-/// `size` bytes: the same size and content. Its digest when it is.
-fn ours(source: &Path, size: u64, placed: &Path) -> io::Result<Option<ContentHash>> {
+/// Whether the file at `placed` is what placement makes (`expected`: its
+/// size and digest; `None` when that cannot be told, as without the
+/// engine's copy). Its digest when it is.
+fn ours(expected: Option<(u64, ContentHash)>, placed: &Path) -> io::Result<Option<ContentHash>> {
     let found = match std::fs::symlink_metadata(placed) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let engine = match std::fs::symlink_metadata(source) {
-        Ok(meta) if meta.is_file() => meta,
-        // Without the engine's copy, nothing can be told apart.
-        Ok(_) => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+    let Some((size, hash)) = expected else {
+        return Ok(None);
     };
-    if found.len() != size || engine.len() != size {
+    if found.len() != size {
         return Ok(None);
     }
-    let (a, b) = (hash_path(placed)?, hash_path(source)?);
-    Ok((a == b).then_some(a))
+    Ok((hash_path(placed)? == hash).then_some(hash))
 }
 
-/// Whether the open placed file `file` is still what was placed: size,
-/// modification time and content.
-fn still_placed(file: &File, meta: &std::fs::Metadata, size: u64, placed: &PlacedFile) -> bool {
+/// Whether the open placed file `file` is still what was placed: size
+/// (when it is known: a repacked file's is not recorded), modification
+/// time and content.
+fn still_placed(
+    file: &File,
+    meta: &std::fs::Metadata,
+    size: Option<u64>,
+    placed: &PlacedFile,
+) -> bool {
     meta.is_file()
-        && meta.len() == size
+        && size.is_none_or(|size| meta.len() == size)
         && meta
             .modified()
             .map_or(Timestamp::EPOCH, Timestamp::from_system_time)
@@ -1209,6 +1405,53 @@ fn put(
             io::ErrorKind::InvalidData,
         ));
     }
+    let filled = put_with(dir, name, part, |out| {
+        // A clone shares the engine's blocks but not its inode: what the
+        // engine writes later is its own (copy on write).
+        let cloned = clone && rustix::fs::ioctl_ficlone(&*out, &file).is_ok();
+        if cloned {
+            digest(file.take(size), None).and_then(|hash| {
+                if out.metadata()?.len() != size {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(hash)
+            })
+        } else {
+            out.set_len(0)
+                .and_then(|()| digest(file.take(size), Some(out)))
+        }
+        .and_then(|hash| {
+            out.sync_all()?;
+            Ok(Some(hash))
+        })
+        .map_err(|e| PlaceError::Io("copy a downloaded file", e.kind()))
+    })?;
+    Ok(match filled {
+        Filled::Placed(hash) => Some(hash),
+        Filled::Taken | Filled::Refused => None,
+    })
+}
+
+/// What [`put_with`] did.
+enum Filled {
+    /// The file is in place, with this digest.
+    Placed(ContentHash),
+    /// The name was taken meanwhile; nothing is left behind.
+    Taken,
+    /// `fill` refused what it wrote; nothing is left behind.
+    Refused,
+}
+
+/// Makes `name` in `dir`, never over anything, through the temporary
+/// `part`, created new and filled by `fill`, which syncs it and returns
+/// its digest, or `None` to throw it away. The folder is synced once the
+/// name is taken.
+fn put_with(
+    dir: &OwnedFd,
+    name: &str,
+    part: &str,
+    fill: impl FnOnce(&mut File) -> Result<Option<ContentHash>, PlaceError>,
+) -> Result<Filled, PlaceError> {
     let _ = rustix::fs::unlinkat(dir, part, AtFlags::empty());
     let out = rustix::fs::openat(
         dir,
@@ -1218,32 +1461,18 @@ fn put(
     )
     .map_err(errno("create a file in the library"))?;
     let mut out = File::from(out);
-    // A clone shares the engine's blocks but not its inode: what the
-    // engine writes later is its own (copy on write).
-    let cloned = clone && rustix::fs::ioctl_ficlone(&out, &file).is_ok();
-    let copied = if cloned {
-        digest(file.take(size), None).and_then(|hash| {
-            if out.metadata()?.len() != size {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok(hash)
-        })
-    } else {
-        out.set_len(0)
-            .and_then(|()| digest(file.take(size), Some(&mut out)))
-    }
-    .and_then(|hash| {
-        out.sync_all()?;
-        Ok(hash)
-    });
     let unlink_part = || {
         let _ = rustix::fs::unlinkat(dir, part, AtFlags::empty());
     };
-    let hash = match copied {
-        Ok(hash) => hash,
+    let hash = match fill(&mut out) {
+        Ok(Some(hash)) => hash,
+        Ok(None) => {
+            unlink_part();
+            return Ok(Filled::Refused);
+        }
         Err(e) => {
             unlink_part();
-            return Err(PlaceError::Io("copy a downloaded file", e.kind()));
+            return Err(e);
         }
     };
     drop(out);
@@ -1251,7 +1480,7 @@ fn put(
         Ok(()) => {}
         Err(Errno::EXIST) => {
             unlink_part();
-            return Ok(None);
+            return Ok(Filled::Taken);
         }
         // A file system without the flag: a hard link of the temporary
         // file fails the same way on a taken name.
@@ -1260,7 +1489,7 @@ fn put(
             unlink_part();
             match linked {
                 Ok(()) => {}
-                Err(Errno::EXIST) => return Ok(None),
+                Err(Errno::EXIST) => return Ok(Filled::Taken),
                 Err(e) => return Err(errno("place a copied file")(e)),
             }
         }
@@ -1270,5 +1499,5 @@ fn put(
         }
     }
     rustix::fs::fsync(dir).map_err(errno("sync a work folder"))?;
-    Ok(Some(hash))
+    Ok(Filled::Placed(hash))
 }
