@@ -537,9 +537,31 @@ impl FileSelection {
         self.shown = now;
     }
 
+    /// How many parts of the magnet link the magnet rules left out
+    /// (web seeds, peer addresses, refused trackers…); 0 for a .torrent
+    /// file. A .torrent link that redirected to a magnet counts once
+    /// read.
+    #[must_use]
+    pub fn ignored_parts(&self) -> usize {
+        match (&self.source, &self.open.picked.link) {
+            (Some(Source::Magnet(m)), _) | (None, ReleaseLink::Magnet(m)) => m.dropped(),
+            _ => 0,
+        }
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
+        let ignored = self.ignored_parts();
+        let ignored = (ignored > 0).then(|| {
+            let mut a = FluentArgs::new();
+            a.set("count", ignored);
+            div()
+                .debug_selector(|| "files-ignored".into())
+                .text_size(theme.text.caption)
+                .text_color(c.text_muted)
+                .child(cx.t_args("files-ignored", &a))
+        });
         div()
             .flex_none()
             .px(px(SIDE))
@@ -572,7 +594,8 @@ impl FileSelection {
                             .child(SharedString::from(
                                 self.open.picked.release.item.title.clone(),
                             )),
-                    ),
+                    )
+                    .children(ignored),
             )
             .child(
                 icon_button("files-close", Icon::Close, cx.t("files-close"), 34.0, cx)

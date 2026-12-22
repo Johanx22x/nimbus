@@ -1271,6 +1271,10 @@ files-selected = { $count ->
     [one] 1 archivo, { $size }
    *[other] { $count } archivos, { $size }
 }
+files-ignored = { $count ->
+    [one] Se ignoró 1 parte de este enlace
+   *[other] Se ignoraron { $count } partes de este enlace
+}
 files-free = { $size } libres
 files-download = Descargar
 files-unavailable = Las descargas necesitan la base de datos de la biblioteca, que no se pudo abrir.

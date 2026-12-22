@@ -1263,6 +1263,10 @@ files-selected = { $count ->
     [one] 1 file, { $size }
    *[other] { $count } files, { $size }
 }
+files-ignored = { $count ->
+    [one] 1 part of this link was ignored
+   *[other] { $count } parts of this link were ignored
+}
 files-free = { $size } free
 files-download = Download
 files-unavailable = Downloads need the library database, which could not be opened.
