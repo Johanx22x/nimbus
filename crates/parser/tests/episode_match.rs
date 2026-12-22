@@ -733,6 +733,138 @@ mod properties {
     }
 }
 
+#[test]
+fn a_count_of_zero_is_unknown() {
+    let m = run(
+        "Example Anime - 05",
+        &series(1, None),
+        &chain(&[(1, Some(0), true)]),
+    );
+    assert_eq!(spans(&m), one(1, Some(1), "5"));
+    assert!(has(&m, Reason::TotalUnknown));
+    let m = run("Example Anime - 05", &series(1, Some(0)), &Chain::unknown());
+    assert_eq!(spans(&m), one(1, None, "5"));
+    assert!(has(&m, Reason::TotalUnknown));
+}
+
+#[test]
+fn a_number_past_the_targets_total_says_so() {
+    let m = run(
+        "Example Anime - 13",
+        &series(1, Some(12)),
+        &Chain::unknown(),
+    );
+    assert_eq!(m.reasons(), &[Reason::ChainUnknown, Reason::PastTotal]);
+}
+
+#[test]
+fn part_one_is_no_part_marker() {
+    let release = AnimeRelease {
+        part: Some(1),
+        episodes: Some(parsed(n(3, 0), n(3, 0))),
+        ..AnimeRelease::default()
+    };
+    let m = match_release(&release, &series(1, Some(24)), &two_seasons());
+    assert_eq!(m.confidence(), Confidence::Exact, "{m:?}");
+    assert!(!has(&m, Reason::PartMarker));
+}
+
+#[test]
+fn a_range_with_a_decimal_end_does_not_match() {
+    let release = AnimeRelease {
+        episodes: Some(parsed(n(12, 0), n(12, 500))),
+        ..AnimeRelease::default()
+    };
+    let m = match_release(&release, &series(1, Some(24)), &two_seasons());
+    assert!(has(&m, Reason::DecimalRange), "{m:?}");
+}
+
+#[test]
+fn a_season_marker_on_another_entry_is_mapped_across() {
+    let m = run(
+        "Example Anime S2 - 03",
+        &series(1, Some(24)),
+        &two_seasons(),
+    );
+    assert!(has(&m, Reason::MappedAcrossChain));
+    let m = run(
+        "Example Anime S2 - 03",
+        &series(2, Some(12)),
+        &two_seasons(),
+    );
+    assert_eq!(m.reasons(), &[]);
+    // From the first season's page, an absolute number in season 2 is
+    // on another entry too.
+    let m = run(
+        "Example Anime S2 - 27",
+        &series(1, Some(24)),
+        &two_seasons(),
+    );
+    assert!(has(&m, Reason::MappedAcrossChain));
+    assert!(has(&m, Reason::SeasonWithAbsoluteNumber));
+}
+
+#[test]
+fn a_season_range_starting_at_its_last_episode_is_cut_to_it() {
+    let m = run(
+        "Example Anime S2 - 12-14",
+        &series(2, Some(12)),
+        &two_seasons(),
+    );
+    assert_eq!(spans(&m), one(2, Some(2), "12"));
+    assert!(has(&m, Reason::ClampedToTotal));
+}
+
+#[test]
+fn a_one_season_batch_covers_only_that_season() {
+    let c = chain(&[
+        (1, Some(12), true),
+        (2, Some(12), true),
+        (3, Some(12), true),
+    ]);
+    let release = AnimeRelease {
+        season: Some(season(2, 2)),
+        batch: true,
+        ..AnimeRelease::default()
+    };
+    let m = match_release(&release, &series(1, Some(12)), &c);
+    assert_eq!(spans(&m), one(2, Some(2), "1-12"));
+    assert!(!has(&m, Reason::SpansSeasons));
+    assert!(!has(&m, Reason::SeasonsPastChain));
+    let release = AnimeRelease {
+        season: Some(season(2, 3)),
+        ..release
+    };
+    let m = match_release(&release, &series(1, Some(12)), &c);
+    assert_eq!(spans(&m).first().map(Vec::len), Some(2));
+    assert!(has(&m, Reason::SpansSeasons));
+    assert!(!has(&m, Reason::SeasonsPastChain));
+    let release = AnimeRelease {
+        season: Some(season(2, 4)),
+        ..release
+    };
+    let m = match_release(&release, &series(1, Some(12)), &c);
+    assert!(has(&m, Reason::SeasonsPastChain));
+}
+
+#[test]
+fn an_extra_at_its_last_number_is_not_cut() {
+    let ova = extra_entry(90, EntryKind::Ova, Some(2));
+    let m = run("Example Anime OVA - 02", &ova, &Chain::unknown());
+    assert_eq!(m.reasons(), &[Reason::ExtraOfEntry]);
+}
+
+#[test]
+fn a_season_range_from_season_0_is_not_on_the_chain() {
+    let release = AnimeRelease {
+        season: Some(season(0, 2)),
+        episodes: Some(parsed(n(1, 0), n(3, 0))),
+        ..AnimeRelease::default()
+    };
+    let m = match_release(&release, &series(1, Some(24)), &two_seasons());
+    assert_eq!(m.reasons(), &[Reason::SeasonNotInChain]);
+}
+
 mod holdings {
     use std::collections::BTreeSet;
 

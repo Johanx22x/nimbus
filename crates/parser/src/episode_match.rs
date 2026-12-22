@@ -562,7 +562,7 @@ fn whole_range(start: u32, end: u32) -> Result<EpisodeRange, Reason> {
     EpisodeRange::new(n(start)?, n(end)?).ok_or(Reason::OutOfRange)
 }
 
-/// The whole season number of `n`, `Season(i + 1)` for chain index `i`.
+/// The season number of chain index `i`: `i + 1`.
 fn season_at(i: usize) -> Option<Season> {
     u32::try_from(i).ok()?.checked_add(1).map(Season::new)
 }
@@ -620,6 +620,7 @@ impl<Id: Clone + PartialEq> Matcher<'_, Id> {
             if range.is_range() {
                 return vec![Err(Reason::DecimalRange)];
             }
+            self.note(Reason::Decimal);
             let floor = range.start.whole;
             return self
                 .regular(seasons, floor.max(1), floor.max(1))
@@ -800,7 +801,6 @@ impl<Id: Clone + PartialEq> Matcher<'_, Id> {
                     && let Coverage::Episodes(spans) = &reading.coverage
                     && spans.iter().all(|s| s.entry == entry.id)
                 {
-                    reading.reasons.retain(|r| *r != Reason::MappedAcrossChain);
                     reading.reasons.push(Reason::SeasonWithAbsoluteNumber);
                     return Ok(reading);
                 }
@@ -977,11 +977,6 @@ fn beside<Id>(
     };
     let [span] = <[Span<Id>; 1]>::try_from(spans).map_err(|_| Reason::OutOfRange)?;
     let at = number(span.episodes.start().number().floor()).ok_or(Reason::OutOfRange)?;
-    let mut reasons = reading.reasons;
-    reasons.push(match kind {
-        ExtraKind::Prologue => Reason::EpisodeZero,
-        _ => Reason::Decimal,
-    });
     Ok(Reading {
         coverage: Coverage::Extra(Extra {
             entry: span.entry,
@@ -990,6 +985,6 @@ fn beside<Id>(
                 DomainNumber::from_thousandths(at),
             ))),
         }),
-        reasons,
+        reasons: reading.reasons,
     })
 }
