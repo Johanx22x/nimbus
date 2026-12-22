@@ -306,3 +306,31 @@ fn only_a_library_video_plays() {
     ));
     assert_eq!(fx.player.calls(), Vec::new());
 }
+
+/// With no tracker, a write lands in the library and the sync worker
+/// hears that nothing was queued; the lists are not needed.
+#[test]
+fn the_sync_sink_writes_and_tells_the_worker() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    let (tx, rx) = mpsc::channel();
+    let sink = SyncSink {
+        store: fx.store.clone(),
+        key: None,
+        signed: SignedInAccount::default(),
+        image_hosts: &[],
+        sync: Some(tx),
+    };
+    let progress = EpisodeProgress {
+        position: Some(PlaybackPosition::from_millis(60_000, 1_440_000).unwrap()),
+        played_ms: Some(60_000),
+        watched: None,
+        updated_at: Timestamp::from_millis(1_900_000_000_000),
+    };
+    sink.record(Episode::Chapter(one), progress);
+    assert_eq!(secs(&fx.saved(one).unwrap()), 60);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::ProgressSaved { queued: false })
+    ));
+}

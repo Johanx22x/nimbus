@@ -39,7 +39,17 @@ use player::{EndReason, ExternalTrack, LoadId, Location, Media, Player, PlayerEv
 use storage::Store;
 use torrent::{Cancel, StreamHandle, StreamPhase};
 
+use std::sync::mpsc;
+
+use super::model::RemoteSnapshot;
+use domain::tracker::TrackerKey;
+use tracker::UserId;
+
 use super::downloads::{DownloadError, DownloadService};
+use super::last_lists;
+use super::session::SignedInAccount;
+use super::sync::{self, WatchContext};
+use super::worker::Command;
 
 /// How often the position is saved while playing.
 pub const SAVE_EVERY: Duration = Duration::from_secs(10);
@@ -92,6 +102,84 @@ impl ProgressSink for StoreSink {
         };
         if let Err(e) = written {
             tracing::warn!("cannot record playback of {episode:?}: {e}");
+        }
+    }
+}
+
+/// Writes with the tracker update each write calls for, as reading
+/// progress does: through [`sync::record_playback`] when a tracker is
+/// set, then tells the sync worker, which sends a queued update after a
+/// quiet moment and refreshes the library.
+///
+/// The lists last read are what the update is worked out against; they
+/// are read only for a write that marks the episode watched. No season
+/// chain is known here yet, so an episode past the linked entry's count
+/// is held (ADR 0024). A streamed episode is recorded on its download's
+/// file only: it is not in the library, so the tracker hears of it once
+/// it is placed there.
+pub struct SyncSink {
+    /// The library.
+    pub store: Store,
+    /// The tracker the library syncs with, if any.
+    pub key: Option<TrackerKey>,
+    /// The account signed in to it.
+    pub signed: SignedInAccount,
+    /// The hosts the lists' covers may come from.
+    pub image_hosts: &'static [&'static str],
+    /// The sync worker, if it runs.
+    pub sync: Option<mpsc::Sender<Command>>,
+}
+
+impl SyncSink {
+    /// The lists last read for `key`, if any.
+    fn last_lists(&self, key: &TrackerKey) -> Option<RemoteSnapshot> {
+        let (owner, text) = self
+            .store
+            .remote_lists(key)
+            .inspect_err(|e| tracing::warn!("cannot read the lists last seen: {e}"))
+            .ok()??;
+        let user = UserId(owner.as_str().parse().ok()?);
+        Some(last_lists::decode(&text, user, self.image_hosts))
+    }
+}
+
+impl ProgressSink for SyncSink {
+    fn record(&self, episode: Episode, progress: EpisodeProgress) {
+        let Episode::Chapter(chapter) = episode else {
+            StoreSink(self.store.clone()).record(episode, progress);
+            return;
+        };
+        let written = match &self.key {
+            Some(key) => {
+                let lists = progress
+                    .watched
+                    .is_some()
+                    .then(|| self.last_lists(key))
+                    .flatten();
+                sync::record_playback(
+                    &self.store,
+                    key,
+                    &self.signed,
+                    chapter,
+                    progress,
+                    WatchContext {
+                        lists: lists.as_ref(),
+                        chain: None,
+                    },
+                )
+            }
+            None => self
+                .store
+                .record_playback(chapter, progress, None)
+                .map(|_| false),
+        };
+        let queued = written.unwrap_or_else(|e| {
+            tracing::warn!("cannot record playback of {chapter}: {e}");
+            false
+        });
+        if let Some(sync) = &self.sync {
+            // A worker gone is quitting: what was written stays written.
+            let _ = sync.send(Command::ProgressSaved { queued });
         }
     }
 }
