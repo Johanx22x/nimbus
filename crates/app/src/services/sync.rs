@@ -10,7 +10,8 @@
 //!    from the tracker. Without one, changes stay in the outbox.
 //! 2. Reads both lists (one request each) and the custom list names.
 //! 3. Links local works to entries whose title matches exactly one entry
-//!    of the same kind ([`auto_link`]); no catalogue search.
+//!    of the same kind ([`auto_link`]); no catalogue search, and never a
+//!    work the user unlinked ([`storage::Store::unlink_by_user`]).
 //! 4. Plans with [`tracker::sync::plan`] and pushes with
 //!    [`tracker::sync::push`]: the tracker crate owns the rules, and its
 //!    HTTP client owns the rate limiter.
