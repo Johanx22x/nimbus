@@ -7397,6 +7397,7 @@ version = "0.0.0"
 dependencies = [
  "async-channel",
  "domain",
+ "getrandom 0.3.4",
  "icu_normalizer",
  "librqbit",
  "proptest",

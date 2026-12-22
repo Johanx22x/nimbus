@@ -45,7 +45,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming | in use (`tracker`, app) |
 | form_urlencoded | MIT OR Apache-2.0 | Login redirect parsing, authorize URL | in use (`tracker`) |
 | base64 | MIT OR Apache-2.0 | Login state, token expiry (JWT payload) | in use (`tracker`) |
-| getrandom | MIT OR Apache-2.0 | Login state and feed ids from the OS random source | in use (`tracker`, app) |
+| getrandom | MIT OR Apache-2.0 | Login state, feed ids and stream route tokens from the OS random source | in use (`tracker`, `torrent`, app) |
 | zeroize | Apache-2.0 OR MIT | Wipes tokens, received login links and feed API keys from memory | in use (`tracker`, app, `sources`) |
 | directories | MIT OR Apache-2.0 | XDG paths: the database (`storage` crate) and app settings | in use (M1) |
 | toml | MIT OR Apache-2.0 | Config | in use (app settings) |

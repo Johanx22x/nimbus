@@ -25,6 +25,7 @@ fetch = { path = "../crates/fetch" }
 parser = { path = "../crates/parser" }
 reader = { path = "../crates/reader" }
 sources = { path = "../crates/sources" }
+torrent = { path = "../crates/torrent" }
 tracker = { path = "../crates/tracker" }
 # Not used directly. The fuzz build turns debug assertions on for the
 # crates but not for proc macros, and GPUI's macros only define the
@@ -114,6 +115,13 @@ bench = false
 [[bin]]
 name = "url_template"
 path = "fuzz_targets/url_template.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_request"
+path = "fuzz_targets/stream_request.rs"
 test = false
 doc = false
 bench = false

@@ -14,7 +14,8 @@
 //! librqbit, and, with the `test-support` feature, `fake::FakeEngine`
 //! in memory. Both keep each torrent in its own folder under one root
 //! (ADR 0020), as below. [`seeding`] decides when a finished download
-//! stops seeding (ADR 0019).
+//! stops seeding (ADR 0019). [`stream`] is the loopback HTTP server mpv
+//! reads streams from.
 //!
 //! # The engine root
 //!
@@ -32,6 +33,7 @@ pub mod names;
 mod root;
 pub mod seeding;
 pub mod session;
+pub mod stream;
 mod subscribers;
 
 pub use bencode::DecodeError;
