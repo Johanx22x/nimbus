@@ -957,3 +957,4 @@ download-error-not-now = Eso no se puede hacer con la descarga tal como está ah
 download-error-other = La descarga no pudo seguir: { $reason }
 download-held-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Seguirá cuando vuelva la carpeta.
 download-error-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Conéctalo y vuelve a intentarlo.
+download-failed-files-missing = Se borraron o cambiaron algunos de sus archivos, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.

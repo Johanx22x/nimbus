@@ -19,7 +19,10 @@
 //! - **Each start reconciles** ([`DownloadService::reconcile`]): a
 //!   download the engine reports with its folder gone, or with saved
 //!   state it cannot read, fails with our own reason ([`FailureReason`]);
-//!   one the engine no longer knows fails as [`FailureReason::Lost`].
+//!   one the engine no longer knows fails as [`FailureReason::Lost`];
+//!   a complete one with a selected file gone or cut short fails as
+//!   [`FailureReason::FilesMissing`], checked before the engine starts,
+//!   and so does one the engine starts downloading again.
 //!   None of them is downloaded again: the user removes it, or adds it
 //!   again (flow F7). The exception is a download whose start was cut
 //!   short before the engine got it (still `queued` or `metadata`): the
@@ -292,6 +295,9 @@ pub enum FailureReason {
     FolderMissing,
     /// The engine could not read its saved state back.
     BadState,
+    /// A complete download's files are gone or changed, in part, as when
+    /// some were deleted by hand. It is not downloaded again.
+    FilesMissing,
     /// The engine no longer knows it.
     Lost,
     /// The disk had no room for it.
@@ -330,6 +336,7 @@ impl FailureReason {
         match self {
             Self::FolderMissing => Some("folder-missing"),
             Self::BadState => Some("bad-state"),
+            Self::FilesMissing => Some("files-missing"),
             Self::Lost => Some("lost"),
             Self::NoSpace => Some("no-space"),
             Self::FolderUnavailable => Some("folder-unavailable"),
@@ -353,6 +360,7 @@ impl FailureReason {
         let known = [
             Self::FolderMissing,
             Self::BadState,
+            Self::FilesMissing,
             Self::Lost,
             Self::NoSpace,
             Self::FolderUnavailable,
@@ -369,6 +377,7 @@ impl FailureReason {
         match self {
             Self::FolderMissing => i18n.message("download-failed-folder-missing", None),
             Self::BadState => i18n.message("download-failed-bad-state", None),
+            Self::FilesMissing => i18n.message("download-failed-files-missing", None),
             Self::Lost => i18n.message("download-failed-lost", None),
             Self::NoSpace => i18n.message("download-failed-no-space", None),
             Self::FolderUnavailable => i18n.message("download-held-folder-unavailable", None),
@@ -601,7 +610,10 @@ pub fn needs_engine(state: DownloadState) -> bool {
 ///
 /// A finished, failed or removed download never moves; a paused one
 /// moves only to failed; a complete one (placing, seeding) only to
-/// failed, so a restart's check does not take it back to verifying.
+/// failed, so a restart's check does not take it back to verifying, and
+/// one the engine starts downloading again, having found pieces missing,
+/// fails as [`FailureReason::FilesMissing`] rather than be downloaded
+/// again without a word.
 #[must_use]
 pub fn next_state(
     stored: DownloadState,
@@ -624,6 +636,9 @@ pub fn next_state(
                 TorrentState::Paused | TorrentState::Failed(_) => return None,
             };
             (next != stored).then_some((next, None))
+        }
+        D::Placing | D::Seeding if *engine == TorrentState::Downloading => {
+            Some((D::Failed, Some(FailureReason::FilesMissing)))
         }
         _ => None,
     }
@@ -778,6 +793,7 @@ impl DownloadService {
             // the same time is not undone by an older list.
             let removed = self.load(&mut inner)?;
             self.check_paused_folders(&mut inner);
+            self.check_complete_files(&mut inner);
             let wanted =
                 !removed.is_empty() || inner.rows.values().any(|t| needs_engine(t.state()));
             let engine = wanted
@@ -855,6 +871,43 @@ impl DownloadService {
             .collect();
         for id in missing {
             self.fail(inner, id, &FailureReason::FolderMissing);
+        }
+    }
+
+    /// A complete download's files are all on disk until seeding ends,
+    /// but the engine, finding some gone, would download them again:
+    /// this checks, before the engine starts, that every selected file is
+    /// still in its engine folder at its size. A folder gone altogether
+    /// is the engine's to report ([`FailureReason::FolderMissing`]); a
+    /// missing root, a disk that is away.
+    fn check_complete_files(&self, inner: &mut Inner) {
+        if !self.engine_root.is_dir() {
+            return;
+        }
+        let complete: Vec<(DownloadId, InfoHash)> = inner
+            .rows
+            .iter()
+            .filter(|(_, t)| matches!(t.state(), DownloadState::Placing | DownloadState::Seeding))
+            .map(|(id, t)| (*id, t.hash()))
+            .collect();
+        for (id, hash) in complete {
+            let folder = self.engine_root.join(hash.to_string());
+            if !folder.is_dir() {
+                continue;
+            }
+            let intact = match self.store.download_files(id) {
+                Ok(files) => files
+                    .iter()
+                    .filter(|f| f.selected)
+                    .all(|f| file_intact(&folder, &f.rel_path, f.size)),
+                Err(e) => {
+                    tracing::warn!("cannot read the files of {id}: {e}");
+                    continue;
+                }
+            };
+            if !intact {
+                self.fail(inner, id, &FailureReason::FilesMissing);
+            }
         }
     }
 
@@ -1592,6 +1645,18 @@ impl DownloadService {
             self.ingest(generation, &engine.stats());
         }
     }
+}
+
+/// Whether `rel_path` is a file in `folder` of `size` bytes. A path that
+/// is not plainly inside the folder, or a link, does not count.
+fn file_intact(folder: &Path, rel_path: &Path, size: u64) -> bool {
+    let plain = rel_path.components().count() > 0
+        && rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    plain
+        && std::fs::symlink_metadata(folder.join(rel_path))
+            .is_ok_and(|m| m.is_file() && m.len() == size)
 }
 
 /// Text fit to store as a name: on one line, hidden characters gone; the

@@ -949,3 +949,4 @@ download-error-not-now = That cannot be done with the download as it is now.
 download-error-other = The download could not go ahead: { $reason }
 download-held-folder-unavailable = The downloads folder is not there, as when its disk is not connected. It goes on once the folder is back.
 download-error-folder-unavailable = The downloads folder is not there, as when its disk is not connected. Connect it and try again.
+download-failed-files-missing = Some of its files were deleted or changed, so it was not downloaded again. Remove it, or add it again to start over.

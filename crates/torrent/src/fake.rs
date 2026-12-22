@@ -15,7 +15,9 @@
 //! The swarm is scripted: [`FakeEngine::publish`] makes a torrent's
 //! metadata reachable by magnet link, [`FakeEngine::set_have`] and
 //! [`FakeEngine::complete`] move a download along, [`FakeEngine::fail`]
-//! stops one, [`FakeEngine::fail_next`] fails the next call.
+//! stops one, [`FakeEngine::fail_next`] fails the next call. It writes
+//! no file of a torrent; on a restart, what it has of one is what its
+//! check finds there: the selected files present at their full size.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -85,11 +87,17 @@ impl FakeEngine {
                     (Some(_), false) => Some(Failure::FolderMissing),
                     (Some(_), true) => None,
                 };
+                let have = match (&entry.saved, &inner.root) {
+                    (Some(saved), Some(root)) if failure.is_none() => {
+                        on_disk(root, entry.info_hash, saved)
+                    }
+                    _ => 0,
+                };
                 inner.torrents.insert(
                     entry.info_hash,
                     Torrent {
                         saved: entry.saved,
-                        have: 0,
+                        have,
                         uploaded: 0,
                         failure,
                     },
@@ -206,6 +214,24 @@ impl FakeEngine {
             None => Ok(()),
         }
     }
+}
+
+/// The selected bytes a restart's check finds on disk: the selected
+/// files that are there at their full size, as the real engine's check
+/// of the pieces would.
+fn on_disk(root: &Root, hash: InfoHash, saved: &Saved) -> u64 {
+    let folder = root.folder(hash);
+    saved
+        .metainfo
+        .files
+        .iter()
+        .filter(|f| saved.selected.contains(&f.index))
+        .filter(|f| {
+            let path = f.path.iter().fold(folder.clone(), |p, c| p.join(c));
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == f.length)
+        })
+        .map(|f| f.length)
+        .sum()
 }
 
 impl Torrent {

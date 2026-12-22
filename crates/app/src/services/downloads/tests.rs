@@ -207,6 +207,27 @@ impl Fixture {
         fs::rename(self.dir.path().join("away"), self.dir.path().join("Manga")).unwrap();
     }
 
+    /// Writes the selected files of `id` in its engine folder, at their
+    /// sizes, as the engine leaves a complete download.
+    fn write_files(&self, id: DownloadId) {
+        let folder = self.root().join(self.hash(id).to_string());
+        for file in self.store.download_files(id).unwrap() {
+            if file.selected {
+                let path = folder.join(&file.rel_path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::File::create(&path).unwrap().set_len(file.size).unwrap();
+            }
+        }
+    }
+
+    /// The path of the first selected file of `id`.
+    fn first_file(&self, id: DownloadId) -> PathBuf {
+        let file = self.store.download_files(id).unwrap().remove(0);
+        self.root()
+            .join(self.hash(id).to_string())
+            .join(file.rel_path)
+    }
+
     fn manga(&self) -> PathBuf {
         self.dir.path().join("Manga")
     }
@@ -594,6 +615,7 @@ fn a_torrent_no_download_names_is_removed_from_the_engine() {
 fn a_download_still_placing_runs_the_hook_again_on_restart() {
     let fx = Fixture::new();
     let id = fx.start(16);
+    fx.write_files(id);
     fx.launcher.engine().complete(fx.hash(id)).unwrap();
     fx.service.pump_now();
     assert_eq!(fx.stored(id).state, DownloadState::Placing);
@@ -825,6 +847,7 @@ fn stored_reasons_read_back() {
         FailureReason::BadState,
         FailureReason::Lost,
         FailureReason::NoSpace,
+        FailureReason::FilesMissing,
         FailureReason::Engine("a piece failed its check".into()),
     ] {
         assert_eq!(FailureReason::from_stored(&r.to_stored()), r);
@@ -840,6 +863,7 @@ fn stored_reasons_read_back() {
             FailureReason::BadState,
             FailureReason::Lost,
             FailureReason::NoSpace,
+            FailureReason::FilesMissing,
         ] {
             let text = r.message(&i18n);
             assert!(!text.starts_with("download-"), "{lang}: {text}");
@@ -880,7 +904,13 @@ fn engine_states_map_to_download_states() {
         None,
         "complete stays complete"
     );
-    assert_eq!(next_state(D::Seeding, &T::Downloading), None);
+    for complete in [D::Placing, D::Seeding] {
+        assert_eq!(
+            next_state(complete, &T::Downloading),
+            Some((D::Failed, Some(FailureReason::FilesMissing))),
+            "a complete download is not downloaded again"
+        );
+    }
     assert_eq!(
         next_state(D::Paused, &missing),
         Some((D::Failed, Some(FailureReason::FolderMissing)))
@@ -1083,4 +1113,78 @@ fn a_download_removed_while_the_folder_is_missing_is_cleaned_up_later() {
     let fx = fx.restart();
     fx.service.start(request(47)).unwrap();
     assert!(!fx.root().join(hash.to_string()).exists(), "the stray went");
+}
+
+/// A complete download, as the engine leaves it on disk, and placing.
+fn complete_download(fx: &Fixture, seed: u8) -> DownloadId {
+    let id = fx.start(seed);
+    fx.write_files(id);
+    fx.launcher.engine().complete(fx.hash(id)).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Placing);
+    id
+}
+
+#[test]
+fn a_complete_download_whose_file_was_deleted_fails_and_is_not_downloaded_again() {
+    let fx = Fixture::new();
+    let id = complete_download(&fx, 50);
+    let kept = complete_download(&fx, 51);
+    fx.service.shutdown();
+    fs::remove_file(fx.first_file(id)).unwrap();
+    let fx = fx.restart();
+    let d = fx.stored(id);
+    assert_eq!(d.state, DownloadState::Failed);
+    assert_eq!(reason(&d), Some(FailureReason::FilesMissing));
+    assert_eq!(fx.stored(kept).state, DownloadState::Placing, "intact");
+    let engine = fx.launcher.engine();
+    let hash = fx.hash(id);
+    assert!(
+        engine
+            .stats()
+            .iter()
+            .any(|s| s.info_hash == hash && s.state == TorrentState::Paused),
+        "stopped in the engine"
+    );
+    assert_eq!(
+        *fx.recorder.complete.lock().unwrap(),
+        vec![kept],
+        "no placement for it"
+    );
+    let message = reason(&d).unwrap().message(&english());
+    assert!(message.contains("not downloaded again"), "{message}");
+}
+
+#[test]
+fn a_complete_download_whose_file_was_cut_short_fails() {
+    let fx = Fixture::new();
+    let id = complete_download(&fx, 52);
+    fx.service.shutdown();
+    let file = fx.first_file(id);
+    let size = fs::metadata(&file).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(size - 1)
+        .unwrap();
+    let fx = fx.restart();
+    let d = fx.stored(id);
+    assert_eq!(d.state, DownloadState::Failed);
+    assert_eq!(reason(&d), Some(FailureReason::FilesMissing));
+    assert!(!fx.service.engine_running(), "nothing left for it to do");
+}
+
+/// What the file check cannot see, the engine's own check can: pieces
+/// it finds missing on a complete download.
+#[test]
+fn a_complete_download_the_engine_starts_downloading_again_fails() {
+    let fx = Fixture::new();
+    let id = complete_download(&fx, 53);
+    let engine = fx.launcher.engine();
+    engine.set_have(fx.hash(id), PIECE as u64).unwrap();
+    fx.service.pump_now();
+    let d = fx.stored(id);
+    assert_eq!(d.state, DownloadState::Failed);
+    assert_eq!(reason(&d), Some(FailureReason::FilesMissing));
 }
