@@ -23,6 +23,7 @@ pub mod progress;
 pub mod text;
 pub mod time;
 pub mod tracker;
+pub mod watched;
 
 /// A value that does not have the expected form.
 #[derive(Debug, Clone, PartialEq, Eq)]

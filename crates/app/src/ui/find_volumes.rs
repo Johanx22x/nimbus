@@ -65,7 +65,7 @@ use super::{
 };
 use crate::{
     feeds::{
-        KeyError,
+        FeedMedia, KeyError,
         find::{self, FeedFailure, FeedState, Found, Group, Picked, Results},
         service::{FeedsService, OpenError},
     },
@@ -362,7 +362,7 @@ impl FindVolumes {
         let stop = cancel.clone();
         let search = cx.background_spawn(async move {
             let work = find::work(&titles);
-            find::run(&service, &query, &work, &stop, |update| {
+            find::run(&service, FeedMedia::Manga, &query, &work, &stop, |update| {
                 let _ = tx.send_blocking(update);
             });
         });

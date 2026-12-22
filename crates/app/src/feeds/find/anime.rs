@@ -271,7 +271,7 @@ pub fn run(
         return;
     }
     search(
-        &service.searchable_for(FeedMedia::Anime),
+        &service.searchable(FeedMedia::Anime),
         query,
         cancel,
         |feed, r| score(feed, r, work),

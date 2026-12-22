@@ -508,6 +508,7 @@ pub(crate) mod tests {
                 second,
                 EpisodeProgress {
                     position: Some(position),
+                    played_ms: None,
                     watched: None,
                     updated_at: Timestamp::from_millis(5),
                 },
@@ -566,6 +567,7 @@ pub(crate) mod tests {
                 chapter,
                 EpisodeProgress {
                     position: Some(PlaybackPosition::from_millis(1_000, 2_000).unwrap()),
+                    played_ms: None,
                     watched: Some(domain::episode::Watched {
                         at: Timestamp::from_millis(3),
                     }),

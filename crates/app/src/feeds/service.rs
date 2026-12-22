@@ -435,32 +435,25 @@ impl FeedsService {
             .map_err(TestError::Search)
     }
 
-    /// The enabled feeds, opened for searching, with their keys, in the
-    /// file's order; a feed that cannot be opened comes with its error.
-    /// A key is read with [`FeedKeys::lookup`], so a keyring that does
-    /// not answer is said as such, not as a missing key. With the feeds,
-    /// how many the file has in all, enabled or not.
+    /// The enabled feeds searched for `media`, opened for searching, with
+    /// their keys, in the file's order; a feed that cannot be opened
+    /// comes with its error. A key is read with [`FeedKeys::lookup`], so a
+    /// keyring that does not answer is said as such, not as a missing
+    /// key. With the feeds, how many of the file's are searched for
+    /// `media`, enabled or not.
     #[must_use]
-    pub fn searchable(&self) -> Searchable {
-        self.searchable_where(|_| true)
-    }
-
-    /// As [`Self::searchable`], for the feeds searched for `media` only:
-    /// the enabled ones of them, and how many the file has in all.
-    #[must_use]
-    pub fn searchable_for(&self, media: FeedMedia) -> Searchable {
-        self.searchable_where(|f| f.media().contains(&media))
-    }
-
-    fn searchable_where(&self, keep: impl Fn(&Feed) -> bool) -> Searchable {
+    pub fn searchable(&self, media: FeedMedia) -> Searchable {
         let (feeds, total): (Vec<Feed>, usize) = self.with_store(|s| {
             (
                 s.feeds()
                     .iter()
-                    .filter(|f| keep(f) && f.enabled())
+                    .filter(|f| f.serves(media))
                     .cloned()
                     .collect(),
-                s.feeds().iter().filter(|f| keep(f)).count(),
+                s.feeds()
+                    .iter()
+                    .filter(|f| f.media().contains(&media))
+                    .count(),
             )
         });
         let feeds = feeds
@@ -558,9 +551,10 @@ impl std::fmt::Debug for SearchFeed {
 /// What [`FeedsService::searchable`] gives.
 #[derive(Debug, Default)]
 pub struct Searchable {
-    /// The enabled feeds, in the file's order.
+    /// The enabled feeds of the media asked for, in the file's order.
     pub feeds: Vec<SearchFeed>,
-    /// How many feeds the file has, enabled or not.
+    /// How many feeds of the file are searched for that media, enabled
+    /// or not.
     pub total: usize,
 }
 
@@ -944,9 +938,55 @@ pub(crate) mod tests {
             .save(None, &draft(plain), KeyEdit::Keep)
             .unwrap();
         rig.service.set_enabled(&off.id, false).unwrap();
-        let searchable = rig.service.searchable();
+        let searchable = rig.service.searchable(FeedMedia::Manga);
         let ids: Vec<FeedId> = searchable.feeds.into_iter().map(|f| f.id).collect();
         assert_eq!(ids, [on.id]);
         assert_eq!(searchable.total, 2);
+    }
+
+    #[test]
+    fn a_search_uses_only_the_feeds_of_its_media() {
+        let rig = fake_service();
+        let plain = "https://feeds.example/search?q={query}";
+        let with = |media: Vec<FeedMedia>| FeedDraft {
+            media,
+            ..draft(plain)
+        };
+        let manga = rig
+            .service
+            .save(None, &with(vec![FeedMedia::Manga]), KeyEdit::Keep)
+            .unwrap();
+        let anime = rig
+            .service
+            .save(None, &with(vec![FeedMedia::Anime]), KeyEdit::Keep)
+            .unwrap();
+        let both = rig
+            .service
+            .save(
+                None,
+                &with(vec![FeedMedia::Manga, FeedMedia::Anime]),
+                KeyEdit::Keep,
+            )
+            .unwrap();
+        let off = rig
+            .service
+            .save(None, &with(vec![FeedMedia::Anime]), KeyEdit::Keep)
+            .unwrap();
+        rig.service.set_enabled(&off.id, false).unwrap();
+        let ids = |media| {
+            let s = rig.service.searchable(media);
+            let ids: Vec<FeedId> = s.feeds.into_iter().map(|f| f.id).collect();
+            (ids, s.total)
+        };
+        assert_eq!(
+            ids(FeedMedia::Manga),
+            (vec![manga.id.clone(), both.id.clone()], 2)
+        );
+        assert_eq!(ids(FeedMedia::Anime), (vec![anime.id, both.id], 3));
+        // Turning a feed off keeps its media.
+        let back = FeedsStore::load(rig.path.clone());
+        assert_eq!(back.feed(&off.id).unwrap().media(), [FeedMedia::Anime]);
+        // A torrent link is still fetched through the feed that gave it.
+        assert!(rig.service.open_one(&manga.id).is_some());
     }
 }

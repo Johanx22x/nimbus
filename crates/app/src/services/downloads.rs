@@ -94,8 +94,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use domain::download::{
-    Download, DownloadPurpose, DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash,
-    NewDownload, NewFile, VolumeRange,
+    AnimeFile, Download, DownloadPurpose, DownloadSource, DownloadState, DownloadTarget,
+    FileStatus, InfoHash, NewDownload, NewFile, VolumeRange,
 };
 use domain::ids::{DownloadId, WorkId};
 use domain::library::{MediaKind, Number};
@@ -109,15 +109,19 @@ use storage::Store;
 use torrent::metainfo::Metainfo;
 use torrent::{
     AddRequest, Cancel, Engine, EngineError, FREE_SPACE_MARGIN, Failure, InspectOptions,
-    NetworkSettings, RemoveData, SeedLimits, Session, SessionConfig, Source, Stats, TorrentState,
+    NetworkSettings, RemoveData, RootKind, Roots, SeedLimits, Session, SessionConfig, Source,
+    Stats, TorrentState,
 };
 use tracker::sync::WorkKey;
 
 use super::{activity, convert};
 use crate::i18n::I18n;
 
+mod cache;
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub use cache::{DEFAULT_CACHE_CAP, Evicted};
 
 /// The shortest time between two writes of one download's byte counts,
 /// and between two updates of the UI that are not a change of state (M2
@@ -127,7 +131,7 @@ pub const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 /// Starts an engine. The real one is [`SessionLauncher`]; tests give an
 /// in-memory one.
 pub trait Launch: Send + Sync {
-    /// Starts an engine on the engine root `root` with `network`,
+    /// Starts an engine on the engine roots `roots` with `network`,
     /// resuming what it saved there.
     ///
     /// # Errors
@@ -135,7 +139,7 @@ pub trait Launch: Send + Sync {
     /// What starting the engine failed with.
     fn launch(
         &self,
-        root: &Path,
+        roots: &Roots,
         network: &NetworkSettings,
     ) -> Result<Arc<dyn Engine>, EngineError>;
 }
@@ -146,10 +150,10 @@ pub struct SessionLauncher;
 impl Launch for SessionLauncher {
     fn launch(
         &self,
-        root: &Path,
+        roots: &Roots,
         network: &NetworkSettings,
     ) -> Result<Arc<dyn Engine>, EngineError> {
-        let mut config = SessionConfig::new(root.to_owned());
+        let mut config = SessionConfig::with_roots(roots.clone());
         config.network = network.clone();
         Ok(Arc::new(Session::start(config)?))
     }
@@ -412,6 +416,14 @@ pub struct Setup {
     /// The engine root, `<downloads folder>/.engine` (ADR 0020): one
     /// folder per info hash inside.
     pub engine_root: PathBuf,
+    /// The anime engine root, `<anime downloads folder>/.engine`
+    /// (ADR 0020), if anime downloads have a folder.
+    pub anime_engine_root: Option<PathBuf>,
+    /// The stream cache's root, private to the engine and never inside a
+    /// library folder (ADR 0026), if there is one.
+    pub cache_root: Option<PathBuf>,
+    /// The most the stream cache holds, bytes.
+    pub cache_cap: u64,
     /// Starts the engine.
     pub launcher: Arc<dyn Launch>,
     /// The engine's network settings.
@@ -441,6 +453,9 @@ impl Setup {
             store,
             launcher: Arc::new(SessionLauncher),
             engine_root,
+            anime_engine_root: None,
+            cache_root: None,
+            cache_cap: DEFAULT_CACHE_CAP,
             network: NetworkSettings::default(),
             tracker: None,
             notify,
@@ -478,6 +493,13 @@ pub struct StartRequest {
     pub feed: Option<String>,
     /// The feed item's title.
     pub release_title: String,
+    /// Why it is fetched: a download for the library, or an episode
+    /// played that is not on disk, into the stream cache (ADR 0026).
+    pub purpose: DownloadPurpose,
+    /// What the anime file selection found for each file, by index:
+    /// role, the video a companion goes with, season and episodes.
+    /// Placement names the files from it (ADR 0020); empty for manga.
+    pub anime: BTreeMap<usize, AnimeFile>,
 }
 
 /// The torrent link of a release the user picked, with the id of the
@@ -783,7 +805,7 @@ impl DownloadError {
 fn engine_message_id(e: &EngineError) -> &'static str {
     match e {
         EngineError::Metainfo(_) | EngineError::Mismatch(_) => "download-error-bad-torrent",
-        EngineError::Unsupported(_) => "download-error-unsupported",
+        EngineError::Unsupported(_) | EngineError::NotPlayable => "download-error-unsupported",
         EngineError::NoPeerSource => "download-error-no-peers",
         EngineError::MetadataTimeout => "download-error-metadata-timeout",
         EngineError::Cancelled => "download-error-cancelled",
@@ -791,14 +813,18 @@ fn engine_message_id(e: &EngineError) -> &'static str {
         EngineError::NotFound => "download-error-not-found",
         EngineError::InvalidSelection => "download-error-invalid-selection",
         EngineError::NoSpace { .. } => "download-error-no-space",
-        EngineError::FolderExists | EngineError::UnsafeRoot(_) | EngineError::Io(..) => {
-            "download-error-folder"
-        }
+        EngineError::FolderExists
+        | EngineError::UnsafeRoot(_)
+        | EngineError::NoRoot(_)
+        | EngineError::Io(..) => "download-error-folder",
         EngineError::Finished | EngineError::NotComplete => "download-error-not-now",
         EngineError::Settings(_) => "download-error-settings",
-        EngineError::Engine(_) | EngineError::Panicked | EngineError::Stopped => {
-            "download-error-engine"
-        }
+        EngineError::Engine(_)
+        | EngineError::Panicked
+        | EngineError::Stopped
+        | EngineError::Route(_)
+        | EngineError::StreamTimeout
+        | EngineError::StreamClosed => "download-error-engine",
     }
 }
 
@@ -984,7 +1010,13 @@ fn folder_inside(root: &Path, relative: &Path) -> Option<PathBuf> {
 }
 
 fn remove_engine_copy(inner: &mut Inner, engine: &dyn Engine, id: DownloadId, hash: InfoHash) {
-    match engine.remove(hash, RemoveData::Delete) {
+    // A done download is always a library one; a row gone meanwhile was
+    // one of the manga root, the only root before the stream cache.
+    let root = inner
+        .rows
+        .get(&id)
+        .map_or(RootKind::Manga, |t| root_kind(&t.row.download));
+    match engine.remove(hash, RemoveData::Delete, root) {
         Ok(()) | Err(EngineError::NotFound) => {
             inner.removals.remove(&hash);
         }
@@ -1036,6 +1068,12 @@ impl Tracked {
 struct Running {
     engine: Arc<dyn Engine>,
     generation: u64,
+    /// The stream the stats thread reads, for
+    /// [`DownloadService::pump_now`] to drop what it outdates.
+    stats: Option<async_channel::Receiver<Vec<Stats>>>,
+    /// The roots it was started with: a download whose root is not among
+    /// them waits for it.
+    roots: Roots,
 }
 
 #[derive(Default)]
@@ -1068,6 +1106,10 @@ struct Inner {
     /// Metadata waits under way ([`DownloadService::inspect`]): the
     /// engine is not stopped while one runs.
     inspecting: usize,
+    /// The most the stream cache holds, bytes.
+    cache_cap: u64,
+    /// The cached downloads playing now: never evicted.
+    playing: BTreeSet<DownloadId>,
 }
 
 impl Inner {
@@ -1100,6 +1142,8 @@ impl Inner {
 struct After {
     complete: Vec<DownloadId>,
     notify: Option<Vec<activity::Download>>,
+    /// A cached download completed: the cache's cap is enforced.
+    cache_grew: bool,
 }
 
 /// The download service. Share it behind an [`Arc`].
@@ -1108,6 +1152,8 @@ pub struct DownloadService {
     /// Changed only by [`DownloadService::set_engine_root`], under the
     /// lock of `inner`, while nothing uses it.
     engine_root: RwLock<PathBuf>,
+    anime_engine_root: Option<PathBuf>,
+    cache_root: Option<PathBuf>,
     launcher: Arc<dyn Launch>,
     tracker: Option<TrackerKey>,
     notify: Notify,
@@ -1117,6 +1163,8 @@ pub struct DownloadService {
     interval: Duration,
     inner: Mutex<Inner>,
     links_changed: LinksChanged,
+    /// [`DownloadService::pumps`].
+    pumped: Mutex<u64>,
     me: Weak<Self>,
 }
 
@@ -1128,6 +1176,8 @@ impl DownloadService {
         Arc::new_cyclic(|me| Self {
             store: setup.store,
             engine_root: RwLock::new(setup.engine_root),
+            anime_engine_root: setup.anime_engine_root,
+            cache_root: setup.cache_root,
             launcher: setup.launcher,
             tracker: setup.tracker,
             notify: setup.notify,
@@ -1141,8 +1191,10 @@ impl DownloadService {
                     rate_limits: setup.network.rate_limits.raised(),
                     ..setup.network
                 },
+                cache_cap: setup.cache_cap,
                 ..Inner::default()
             }),
+            pumped: Mutex::new(0),
             me: me.clone(),
         })
     }
@@ -1166,6 +1218,7 @@ impl DownloadService {
             // Read under the lock, so a start or a removal running at
             // the same time is not undone by an older list.
             let removed = self.load(&mut inner)?;
+            self.park_unfinished_cache(&mut inner);
             self.check_paused_folders(&mut inner);
             self.check_complete_files(&mut inner);
             let wanted =
@@ -1195,6 +1248,9 @@ impl DownloadService {
             );
             after.complete.sort_unstable();
             after.complete.dedup();
+            // The cap may have been lowered, or a run cut short before
+            // eviction: it holds from the start on.
+            after.cache_grew = true;
             self.stop_if_idle(&mut inner);
             after.notify = Some(self.activity_list(&mut inner));
         }
@@ -1233,14 +1289,14 @@ impl DownloadService {
     /// root itself is (a missing root is more likely an unmounted disk
     /// than downloads deleted by hand, and the engine decides on resume).
     fn check_paused_folders(&self, inner: &mut Inner) {
-        if !self.engine_root().is_dir() {
-            return;
-        }
         let missing: Vec<DownloadId> = inner
             .rows
             .iter()
             .filter(|(_, t)| t.state() == DownloadState::Paused)
-            .filter(|(_, t)| !self.engine_root().join(t.hash().to_string()).is_dir())
+            .filter(|(_, t)| {
+                self.root_for(&t.row.download)
+                    .is_some_and(|root| root.is_dir() && !root.join(t.hash().to_string()).is_dir())
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in missing {
@@ -1255,17 +1311,16 @@ impl DownloadService {
     /// is the engine's to report ([`FailureReason::FolderMissing`]); a
     /// missing root, a disk that is away.
     fn check_complete_files(&self, inner: &mut Inner) {
-        if !self.engine_root().is_dir() {
-            return;
-        }
-        let complete: Vec<(DownloadId, InfoHash)> = inner
+        let complete: Vec<(DownloadId, PathBuf)> = inner
             .rows
             .iter()
             .filter(|(_, t)| matches!(t.state(), DownloadState::Placing | DownloadState::Seeding))
-            .map(|(id, t)| (*id, t.hash()))
+            .filter_map(|(id, t)| {
+                let root = self.root_for(&t.row.download)?;
+                Some((*id, root.join(t.hash().to_string())))
+            })
             .collect();
-        for (id, hash) in complete {
-            let folder = self.engine_root().join(hash.to_string());
+        for (id, folder) in complete {
             if !folder.is_dir() {
                 continue;
             }
@@ -1304,6 +1359,8 @@ impl DownloadService {
             work_title,
             feed,
             release_title,
+            purpose,
+            anime,
         } = request;
         if !metainfo.info_hashes.contains(source.info_hash()) {
             return Err(DownloadError::Mismatch);
@@ -1315,10 +1372,18 @@ impl DownloadService {
         }
         let mut files = new_files(&metainfo, &selected)?;
         let kind = work.map_or(MediaKind::Manga, |w| convert::to_local_kind(w.kind));
-        if kind != MediaKind::Manga {
+        if kind == MediaKind::Manga {
+            if purpose == DownloadPurpose::Cache || !anime.is_empty() {
+                // The cache holds episodes only (ADR 0026).
+                return Err(DownloadError::InvalidSelection);
+            }
+        } else {
             // Volumes are a manga reading of a name (schema V9).
             for file in &mut files {
                 file.volumes = None;
+                file.anime = usize::try_from(file.index)
+                    .ok()
+                    .and_then(|i| anime.get(&i).copied());
             }
         }
         let hash = metainfo.info_hashes.primary();
@@ -1345,7 +1410,7 @@ impl DownloadService {
                 .map(|t| domain::text::single_line(&t))
                 .filter(|t| !domain::text::looks_blank(t)),
             added_at: self.clock.wall(),
-            purpose: DownloadPurpose::Download,
+            purpose,
         };
         let mut after = After::default();
         let result = {
@@ -1375,7 +1440,15 @@ impl DownloadService {
             return Err(DownloadError::AlreadyAdded(id));
         }
         let stored = self.store.downloads()?;
-        self.ready_root(inner, &stored)?;
+        let root = match new.purpose {
+            DownloadPurpose::Cache => RootKind::Cache,
+            DownloadPurpose::Download => RootKind::library(new.kind),
+        };
+        match root {
+            RootKind::Manga => self.ready_root(inner, &stored)?,
+            RootKind::Anime => self.ready_library_root(inner, RootKind::Anime)?,
+            RootKind::Cache => {}
+        }
         // A removed download of the same torrent shares its engine
         // folder: its removal finishes first (ADR 0020).
         let pending: Vec<Download> = stored
@@ -1397,6 +1470,15 @@ impl DownloadService {
                 self.store.download_set_torrent(id, metainfo.to_torrent())?;
             }
             let engine = self.ensure_engine(inner, after)?;
+            let has_root = inner
+                .engine
+                .as_ref()
+                .is_some_and(|r| r.roots.get(root).is_some());
+            if !has_root {
+                // The engine started without it: a cache folder it
+                // refused, or a library disk that is away.
+                return Err(DownloadError::FolderUnavailable);
+            }
             add_fresh(
                 engine.as_ref(),
                 AddRequest {
@@ -1406,6 +1488,7 @@ impl DownloadService {
                     peers: Vec::new(),
                     // The engine's default, whatever it is at the time.
                     seeding: None,
+                    root,
                 },
             )?;
             Ok::<_, DownloadError>(())
@@ -1437,6 +1520,7 @@ impl DownloadService {
             // engine copy: as with none recorded, a new one creates it.
             if stored
                 .iter()
+                .filter(|d| root_kind(d) == RootKind::Manga)
                 .all(|d| matches!(d.state, DownloadState::Done | DownloadState::Removed))
             {
                 self.create_engine_root()?;
@@ -1733,11 +1817,11 @@ impl DownloadService {
         // away: the row stays, recorded as removed, and the next start
         // with the disk back deletes it. Purged now, the copy would be a
         // stray, which is never deleted ([`DownloadService::align`]).
-        if !self.engine_root().is_dir() {
+        if !self.root_for(download).is_some_and(|root| root.is_dir()) {
             return Ok(());
         }
         let engine = self.ensure_engine(inner, after)?;
-        match engine.remove(download.info_hash, RemoveData::Delete) {
+        match engine.remove(download.info_hash, RemoveData::Delete, root_kind(download)) {
             Ok(()) | Err(EngineError::NotFound) => {}
             Err(e) => return Err(e.into()),
         }
@@ -1860,8 +1944,15 @@ impl DownloadService {
         inner: &mut Inner,
         after: &mut After,
     ) -> Result<Arc<dyn Engine>, DownloadError> {
-        if let Some(engine) = inner.engine() {
-            return Ok(engine);
+        if let Some(running) = &inner.engine {
+            // A library root made since the engine started (the first
+            // download of its kind) needs a new start to be seen.
+            let present = self.present_roots();
+            let missing = |kind| present.get(kind).is_some() && running.roots.get(kind).is_none();
+            if !missing(RootKind::Manga) && !missing(RootKind::Anime) {
+                return Ok(Arc::clone(&running.engine));
+            }
+            self.stop(inner);
         }
         if !inner.loaded {
             // Never reached: every caller loads first. Starting now would
@@ -1870,8 +1961,10 @@ impl DownloadService {
         }
         // The engine creates a missing root, and the folders above it,
         // which on an unmounted disk would be a new, empty folder where
-        // the disk should be, and every download lost.
-        if !self.engine_root().is_dir() {
+        // the disk should be, and every download lost: only the library
+        // roots that are there are given. The cache is ours, made at once.
+        let present = self.present_roots();
+        if present.manga.is_none() && present.anime.is_none() && present.cache.is_none() {
             return Err(inner.unavailable());
         }
         if let Some(stopping) = inner.stopping.take()
@@ -1879,7 +1972,35 @@ impl DownloadService {
         {
             tracing::warn!("the download engine failed while stopping");
         }
-        let engine = match self.launcher.launch(&self.engine_root(), &inner.network) {
+        let mut roots = present;
+        let mut launched = self.launcher.launch(&roots, &inner.network);
+        if let Err(e) = &launched
+            && roots.cache.is_some()
+        {
+            // The cache inside a library folder (the library folders are
+            // the user's choice), or a cache folder the engine refuses or
+            // cannot make: without the cache, downloads still work. When
+            // they do not either, the first failure is the one told.
+            let first = e.clone();
+            let without = Roots {
+                cache: None,
+                ..roots.clone()
+            };
+            if without.manga.is_some() || without.anime.is_some() {
+                match self.launcher.launch(&without, &inner.network) {
+                    Ok(engine) => {
+                        tracing::warn!(
+                            "starting the download engine without the stream cache: {}",
+                            engine_log(&first)
+                        );
+                        roots = without;
+                        launched = Ok(engine);
+                    }
+                    Err(_) => launched = Err(first),
+                }
+            }
+        }
+        let engine = match launched {
             Ok(engine) => engine,
             Err(e) => {
                 inner.engine_error = Some(e.clone());
@@ -1899,9 +2020,14 @@ impl DownloadService {
         inner.engine = Some(Running {
             engine: Arc::clone(&engine),
             generation,
+            stats: None,
+            roots,
         });
         self.align(inner, after, engine.as_ref());
-        self.spawn_pump(engine.as_ref(), generation);
+        let stats = self.spawn_pump(engine.as_ref(), generation);
+        if let Some(running) = inner.engine.as_mut() {
+            running.stats = Some(stats);
+        }
         Ok(engine)
     }
 
@@ -1918,7 +2044,28 @@ impl DownloadService {
                 continue;
             };
             let (hash, state) = (tracked.hash(), tracked.state());
+            let cached = tracked.row.download.purpose == DownloadPurpose::Cache;
+            let library = RootKind::library(tracked.row.download.kind);
+            let in_roots = inner
+                .engine
+                .as_ref()
+                .is_some_and(|r| r.roots.get(root_kind(&tracked.row.download)).is_some());
             match reported.get(&hash) {
+                // A cached download moved to the library, its promotion
+                // cut short before the database heard (ADR 0026, "Keep").
+                Some(s) if cached && s.root != RootKind::Cache => {
+                    self.promoted(inner, after, id);
+                }
+                // A download whose files are still in the cache: they
+                // move to the library, the cache never holds a download.
+                Some(s) if !cached && s.root == RootKind::Cache => {
+                    if let Err(e) = engine.move_to(hash, library) {
+                        tracing::warn!("cannot move {id} out of the cache: {}", engine_log(&e));
+                    }
+                    self.apply(inner, after, id, s, engine);
+                }
+                // Done seeding, a cached episode stays to be played again.
+                Some(_) if state == DownloadState::Done && cached => {}
                 Some(s) if state == DownloadState::Done => {
                     // Its removal from the engine was cut short: it is
                     // done, and the engine's copy only waits to go.
@@ -1944,10 +2091,17 @@ impl DownloadService {
                     self.apply(inner, after, id, s, engine);
                 }
                 None => match state {
+                    DownloadState::Done | DownloadState::Failed | DownloadState::Removed => {}
+                    // Its root is on a disk that is away: it waits.
+                    _ if !in_roots => {
+                        inner.folder_unavailable = true;
+                        if let Some(tracked) = inner.rows.get_mut(&id) {
+                            tracked.row.held = Some(FailureReason::FolderUnavailable);
+                        }
+                    }
                     DownloadState::Metadata | DownloadState::Queued => {
                         self.finish_start(inner, id, engine);
                     }
-                    DownloadState::Done | DownloadState::Failed | DownloadState::Removed => {}
                     _ => self.fail(inner, id, &FailureReason::Lost),
                 },
             }
@@ -1971,6 +2125,15 @@ impl DownloadService {
         inner.strays.clear();
         for (hash, s) in &reported {
             if inner.id_of(*hash).is_some() || removing.contains(hash) {
+                continue;
+            }
+            if s.root == RootKind::Cache {
+                // The cache is the engine's alone, never the library: an
+                // episode no download names is deleted (ADR 0026).
+                tracing::info!("deleting a cached torrent no download names");
+                if let Err(e) = engine.remove(*hash, RemoveData::Delete, RootKind::Cache) {
+                    tracing::warn!("cannot delete it: {}", engine_log(&e));
+                }
                 continue;
             }
             tracing::warn!("keeping, paused, a torrent no download names");
@@ -2009,12 +2172,14 @@ impl DownloadService {
                 .filter(|f| f.selected)
                 .map(|f| usize::try_from(f.index).unwrap_or(usize::MAX))
                 .collect();
+            let download = self.store.download(id)?.ok_or(DownloadError::NotFound)?;
             Ok::<_, DownloadError>(AddRequest {
                 metainfo,
                 selected,
                 paused: false,
                 peers: Vec::new(),
                 seeding: None,
+                root: root_kind(&download),
             })
         })();
         let added = request.and_then(|r| match add_fresh(engine, r) {
@@ -2034,23 +2199,48 @@ impl DownloadService {
     }
 
     /// Follows the engine's numbers on a thread of its own, until the
-    /// engine stops.
-    fn spawn_pump(&self, engine: &dyn Engine, generation: u64) {
+    /// engine stops. Returns the stream it reads.
+    ///
+    /// A snapshot received before a [`DownloadService::pump_now`] is older
+    /// than the one that applied: it is dropped, never applied after it,
+    /// where a stale "downloading" would fail a complete download as
+    /// missing its files.
+    fn spawn_pump(
+        &self,
+        engine: &dyn Engine,
+        generation: u64,
+    ) -> async_channel::Receiver<Vec<Stats>> {
         let rx = engine.subscribe();
+        let stream = rx.clone();
         let me = self.me.clone();
         let spawned = std::thread::Builder::new()
             .name("download-stats".into())
             .spawn(move || {
-                while let Ok(stats) = rx.recv_blocking() {
+                // Not held while waiting: the service may go meanwhile.
+                while let Some(seen) = me.upgrade().map(|s| *s.pumps()) {
+                    let Ok(stats) = rx.recv_blocking() else {
+                        break;
+                    };
                     let Some(service) = me.upgrade() else {
                         break;
                     };
-                    service.ingest(generation, &stats);
+                    let pumps = service.pumps();
+                    if *pumps == seen {
+                        service.ingest(generation, &stats);
+                    }
+                    drop(pumps);
                 }
             });
         if let Err(e) = spawned {
             tracing::error!("cannot follow the download engine: {e}");
         }
+        stream
+    }
+
+    /// How many times [`DownloadService::pump_now`] ran, held while a
+    /// snapshot is applied.
+    fn pumps(&self) -> MutexGuard<'_, u64> {
+        self.pumped.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Takes one snapshot of the engine's numbers.
@@ -2119,13 +2309,26 @@ impl DownloadService {
                 self.fail(inner, id, &reason);
                 return true;
             }
+            // A cached episode is never placed: complete, it seeds from
+            // the cache, and stays there once done (ADR 0026).
+            let cached = tracked.row.download.purpose == DownloadPurpose::Cache;
+            let next = match next {
+                DownloadState::Placing if cached => DownloadState::Seeding,
+                other => other,
+            };
+            if next == state {
+                return false;
+            }
             if let Err(e) = self.set_state(inner, id, next, None) {
                 tracing::warn!("cannot record the state of {id}: {e}");
                 return false;
             }
             match next {
+                DownloadState::Seeding if cached => after.cache_grew = true,
                 DownloadState::Placing => after.complete.push(id),
-                DownloadState::Done => remove_engine_copy(inner, engine, id, s.info_hash),
+                DownloadState::Done if !cached => {
+                    remove_engine_copy(inner, engine, id, s.info_hash);
+                }
                 _ => {}
             }
             return true;
@@ -2371,21 +2574,29 @@ impl DownloadService {
     /// first download, and the downloads folder if missing: those two
     /// folders only, the one above must be there.
     fn create_engine_root(&self) -> Result<(), DownloadError> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let create =
-            |path: &Path, mode: u32| match std::fs::DirBuilder::new().mode(mode).create(path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
-                Err(_) => Err(DownloadError::FolderUnavailable),
-            };
-        let root = self.engine_root();
-        if let Some(folder) = root.parent()
-            && !folder.as_os_str().is_empty()
-            && !folder.is_dir()
-        {
-            create(folder, 0o755)?;
+        create_root(&self.engine_root())
+    }
+
+    /// The engine roots there are now: each library root only when it
+    /// exists (a missing one is a disk that is away, which the engine
+    /// must not create again empty), the cache always.
+    fn present_roots(&self) -> Roots {
+        let manga = self.engine_root();
+        Roots {
+            manga: manga.is_dir().then_some(manga),
+            anime: self.anime_engine_root.clone().filter(|root| root.is_dir()),
+            cache: self.cache_root.clone(),
         }
-        create(&root, 0o700)
+    }
+
+    /// Where a download's torrent lives on disk: its kind's engine root,
+    /// or the cache for a cached episode; `None` without such a root.
+    fn root_for(&self, download: &Download) -> Option<PathBuf> {
+        match root_kind(download) {
+            RootKind::Manga => Some(self.engine_root()),
+            RootKind::Anime => self.anime_engine_root.clone(),
+            RootKind::Cache => self.cache_root.clone(),
+        }
     }
 
     /// The engine root in use.
@@ -2438,6 +2649,11 @@ impl DownloadService {
         if let Some(list) = after.notify {
             (self.notify)(list);
         }
+        if after.cache_grew
+            && let Err(e) = self.enforce_cache()
+        {
+            tracing::warn!("cannot keep the stream cache to its size: {}", log_text(&e));
+        }
     }
 
     /// How many times byte counts were written.
@@ -2450,16 +2666,52 @@ impl DownloadService {
     /// test need not wait for it.
     #[cfg(test)]
     pub(crate) fn pump_now(&self) {
+        // Ahead of the stats thread: what it holds or has waiting is
+        // older than this snapshot, and is dropped.
+        let mut pumps = self.pumps();
+        *pumps = pumps.wrapping_add(1);
         let running = {
             let inner = self.lock();
             inner
                 .engine
                 .as_ref()
-                .map(|r| (Arc::clone(&r.engine), r.generation))
+                .map(|r| (Arc::clone(&r.engine), r.generation, r.stats.clone()))
         };
-        if let Some((engine, generation)) = running {
+        if let Some((engine, generation, stream)) = running {
+            if let Some(stream) = stream {
+                while stream.try_recv().is_ok() {}
+            }
             self.ingest(generation, &engine.stats());
         }
+        drop(pumps);
+    }
+}
+
+/// Creates an engine root (0700, as the engine wants it), and the
+/// downloads folder it is in if missing: those two folders only, the one
+/// above must be there.
+fn create_root(root: &Path) -> Result<(), DownloadError> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let create = |path: &Path, mode: u32| match std::fs::DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(_) => Err(DownloadError::FolderUnavailable),
+    };
+    if let Some(folder) = root.parent()
+        && !folder.as_os_str().is_empty()
+        && !folder.is_dir()
+    {
+        create(folder, 0o755)?;
+    }
+    create(root, 0o700)
+}
+
+/// The engine root a download's torrent lives in: the cache for a cached
+/// episode, the library root of its kind otherwise.
+fn root_kind(download: &Download) -> RootKind {
+    match download.purpose {
+        DownloadPurpose::Cache => RootKind::Cache,
+        DownloadPurpose::Download => RootKind::library(download.kind),
     }
 }
 
@@ -2469,7 +2721,10 @@ impl DownloadService {
 fn add_fresh(engine: &dyn Engine, request: AddRequest) -> Result<InfoHash, EngineError> {
     match engine.add(request.clone()) {
         Err(EngineError::FolderExists) => {
-            match engine.remove(request.metainfo.info_hashes.primary(), RemoveData::Delete) {
+            // Only in the root it goes to: another root's folder of
+            // that name is not this add's to delete.
+            let hash = request.metainfo.info_hashes.primary();
+            match engine.remove(hash, RemoveData::Delete, request.root) {
                 Ok(()) | Err(EngineError::NotFound) => {}
                 Err(e) => return Err(e),
             }

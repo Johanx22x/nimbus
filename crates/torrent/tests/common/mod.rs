@@ -244,7 +244,7 @@ pub fn session(root: &Path, network: NetworkSettings) -> Session {
 
 pub fn session_with_clock(root: &Path, network: NetworkSettings, clock: Arc<dyn Clock>) -> Session {
     Session::start(SessionConfig {
-        root: root.to_owned(),
+        roots: torrent::Roots::manga(root.to_owned()),
         network,
         stats_interval: Duration::from_millis(50),
         clock,

@@ -16,6 +16,11 @@
 //! file or in a feed, are kept as they are, so an older or newer build
 //! writing the file loses nothing of the other's.
 //!
+//! Each feed says what it is searched for, `media`: manga, anime or
+//! both. Files from before M3 have no such field; their feeds read as
+//! manga, as they were used, and the field is written on the next save.
+//! A media value this build does not know is kept and written back.
+//!
 //! A file that does not parse, was written by a newer version, or holds
 //! a feed that fails the checks is never overwritten: the feeds that pass
 //! still load, and [`FeedsStore::state`] says what is wrong so the Feeds
@@ -123,14 +128,51 @@ pub enum FeedKind {
     Torznab,
 }
 
-/// What a feed is searched for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// What a feed is searched for. In the file by [`FeedMedia::as_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FeedMedia {
     /// Manga volumes and chapters.
     Manga,
     /// Anime episodes (from M3 on).
     Anime,
+}
+
+impl FeedMedia {
+    /// Both, in the order the editor and the rows show them.
+    pub const ALL: [Self; 2] = [Self::Manga, Self::Anime];
+
+    /// Its name in the file.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manga => "manga",
+            Self::Anime => "anime",
+        }
+    }
+
+    /// The media named `name` in the file, if this build knows it.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == name)
+    }
+
+    /// The feeds a search for a work of `kind` uses.
+    #[must_use]
+    pub const fn of(kind: domain::library::MediaKind) -> Self {
+        match kind {
+            domain::library::MediaKind::Manga => Self::Manga,
+            domain::library::MediaKind::Anime => Self::Anime,
+        }
+    }
+
+    /// The work kind it is searched for, for its badge.
+    #[must_use]
+    pub const fn kind(self) -> domain::library::MediaKind {
+        match self {
+            Self::Manga => domain::library::MediaKind::Manga,
+            Self::Anime => domain::library::MediaKind::Anime,
+        }
+    }
 }
 
 /// A feed as the user edits it, before the checks.
@@ -185,12 +227,11 @@ impl Feed {
         let mut categories = draft.categories;
         categories.sort_unstable();
         categories.dedup();
-        let mut media = Vec::new();
-        for m in draft.media {
-            if !media.contains(&m) {
-                media.push(m);
-            }
-        }
+        // Once each, in the order of `FeedMedia::ALL`.
+        let media: Vec<FeedMedia> = FeedMedia::ALL
+            .into_iter()
+            .filter(|m| draft.media.contains(m))
+            .collect();
         if media.is_empty() {
             return Err(FeedError::NoMedia);
         }
@@ -258,6 +299,13 @@ impl Feed {
     #[must_use]
     pub fn media(&self) -> &[FeedMedia] {
         &self.media
+    }
+
+    /// Whether searches for `media` may use it: it is enabled and
+    /// searched for `media`.
+    #[must_use]
+    pub fn serves(&self, media: FeedMedia) -> bool {
+        self.enabled && self.media.contains(&media)
     }
 
     /// The feed as a draft, to edit.
@@ -371,22 +419,41 @@ struct FeedRepr {
     categories: Vec<u32>,
     #[serde(default = "yes")]
     enabled: bool,
+    /// Names, not [`FeedMedia`], so a value from a newer build fails
+    /// nothing and is written back as it was. Missing in files from
+    /// before M3: those feeds were searched for manga only.
     #[serde(default = "manga")]
-    media: Vec<FeedMedia>,
+    media: Vec<String>,
     #[serde(flatten)]
     extra: toml::Table,
+}
+
+/// What a feed in the file holds that this build does not know: other
+/// fields, and media values of a newer build. Written back on save.
+#[derive(Debug, Clone, Default)]
+struct Unknown {
+    fields: toml::Table,
+    media: Vec<String>,
+}
+
+impl Unknown {
+    fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.media.is_empty()
+    }
 }
 
 fn yes() -> bool {
     true
 }
 
-fn manga() -> Vec<FeedMedia> {
-    vec![FeedMedia::Manga]
+fn manga() -> Vec<String> {
+    vec![FeedMedia::Manga.as_str().to_owned()]
 }
 
 impl FeedRepr {
-    fn new(f: &Feed, extra: toml::Table) -> Self {
+    fn new(f: &Feed, unknown: Unknown) -> Self {
+        let mut media: Vec<String> = f.media.iter().map(|m| m.as_str().to_owned()).collect();
+        media.extend(unknown.media);
         Self {
             id: f.id.0.clone(),
             name: f.name.clone(),
@@ -394,8 +461,8 @@ impl FeedRepr {
             url: f.url.as_str().to_owned(),
             categories: f.categories.clone(),
             enabled: f.enabled,
-            media: f.media.clone(),
-            extra,
+            media,
+            extra: unknown.fields,
         }
     }
 }
@@ -459,8 +526,8 @@ pub struct FeedsStore {
     stamp: Option<Stamp>,
     /// Fields of the file this build does not know.
     extra: toml::Table,
-    /// Fields of each feed this build does not know, by id.
-    feed_extra: HashMap<FeedId, toml::Table>,
+    /// What each feed holds that this build does not know, by id.
+    feed_extra: HashMap<FeedId, Unknown>,
 }
 
 impl FeedsStore {
@@ -645,7 +712,7 @@ struct Parsed {
     feeds: Vec<Feed>,
     state: FileState,
     extra: toml::Table,
-    feed_extra: HashMap<FeedId, toml::Table>,
+    feed_extra: HashMap<FeedId, Unknown>,
 }
 
 impl Parsed {
@@ -684,7 +751,14 @@ fn parse(text: &str) -> Parsed {
     let mut feed_extra = HashMap::new();
     let mut problems = Vec::new();
     for (at, raw) in repr.feeds.into_iter().enumerate() {
-        let extra = raw.extra;
+        let (media, unknown_media): (Vec<String>, Vec<String>) = raw
+            .media
+            .into_iter()
+            .partition(|m| FeedMedia::parse(m).is_some());
+        let unknown = Unknown {
+            fields: raw.extra,
+            media: unknown_media,
+        };
         let checked = FeedId::parse(&raw.id).and_then(|id| {
             if feeds.iter().any(|f| f.id == id) {
                 return Err(FeedError::DuplicateId);
@@ -700,14 +774,14 @@ fn parse(text: &str) -> Parsed {
                     url: raw.url,
                     categories: raw.categories,
                     enabled: raw.enabled,
-                    media: raw.media,
+                    media: media.iter().filter_map(|m| FeedMedia::parse(m)).collect(),
                 },
             )
         });
         match checked {
             Ok(feed) => {
-                if !extra.is_empty() {
-                    feed_extra.insert(feed.id.clone(), extra);
+                if !unknown.is_empty() {
+                    feed_extra.insert(feed.id.clone(), unknown);
                 }
                 feeds.push(feed);
             }
@@ -1184,6 +1258,132 @@ flag = true
         assert!(!fs::read_to_string(&path).unwrap().contains("dropped"));
         // And it still loads.
         assert_eq!(FeedsStore::load(path).feeds().len(), 1);
+    }
+
+    #[test]
+    fn a_file_from_before_media_reads_as_manga_and_is_saved_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feeds.toml");
+        let text = "\
+version = 1
+
+[[feed]]
+id = \"f-old\"
+name = \"Feed A\"
+kind = \"rss\"
+url = \"https://feeds.example/search?q={query}\"
+priority = 3
+";
+        fs::write(&path, text).unwrap();
+        let mut store = FeedsStore::load(path.clone());
+        assert_eq!(store.state(), &FileState::Ok);
+        let old = FeedId::parse("f-old").unwrap();
+        assert_eq!(store.feed(&old).unwrap().media(), [FeedMedia::Manga]);
+        assert!(store.feed(&old).unwrap().serves(FeedMedia::Manga));
+        assert!(!store.feed(&old).unwrap().serves(FeedMedia::Anime));
+        // Loading alone writes nothing.
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+
+        store.save().unwrap();
+        let saved: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let feed = &saved["feed"].as_array().unwrap()[0];
+        assert_eq!(feed["media"], toml::Value::Array(vec!["manga".into()]));
+        assert_eq!(feed["priority"].as_integer(), Some(3), "kept");
+
+        let mut edit = store.feed(&old).unwrap().draft();
+        edit.media = vec![FeedMedia::Anime, FeedMedia::Manga];
+        store.update(&old, edit).unwrap();
+        store.save().unwrap();
+        let back = FeedsStore::load(path.clone());
+        assert_eq!(
+            back.feed(&old).unwrap().media(),
+            [FeedMedia::Manga, FeedMedia::Anime]
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("priority = 3"));
+    }
+
+    #[test]
+    fn media_of_a_newer_build_is_kept_and_none_at_all_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feeds.toml");
+        let text = "\
+version = 1
+
+[[feed]]
+id = \"f-a\"
+name = \"Feed A\"
+kind = \"rss\"
+url = \"https://feeds.example/search?q={query}\"
+media = [\"later-kind\", \"anime\"]
+";
+        fs::write(&path, text).unwrap();
+        let mut store = FeedsStore::load(path.clone());
+        assert_eq!(store.state(), &FileState::Ok);
+        let a = FeedId::parse("f-a").unwrap();
+        assert_eq!(store.feed(&a).unwrap().media(), [FeedMedia::Anime]);
+        let mut edit = store.feed(&a).unwrap().draft();
+        edit.media = vec![FeedMedia::Manga];
+        store.update(&a, edit).unwrap();
+        store.save().unwrap();
+        let saved: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["feed"].as_array().unwrap()[0]["media"],
+            toml::Value::Array(vec!["manga".into(), "later-kind".into()]),
+            "the value this build does not know is written back"
+        );
+
+        // A feed searched for nothing this build knows, or for nothing at
+        // all, is reported, and the file kept.
+        for media in ["[]", "[\"later-kind\"]"] {
+            let text = format!(
+                "version = 1\n\n[[feed]]\nid = \"f-b\"\nname = \"Feed B\"\nkind = \"rss\"\n\
+                 url = \"https://feeds.example/search?q={{query}}\"\nmedia = {media}\n"
+            );
+            fs::write(&path, &text).unwrap();
+            let mut store = FeedsStore::load(path.clone());
+            assert!(
+                matches!(store.state(), FileState::Invalid(p) if p.len() == 1),
+                "{media}: {:?}",
+                store.state()
+            );
+            assert!(store.save().is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn media_is_kept_once_each_in_a_fixed_order() {
+        let id = FeedId::parse("f-1").unwrap();
+        let feed = Feed::new(
+            id.clone(),
+            FeedDraft {
+                media: vec![FeedMedia::Anime, FeedMedia::Manga, FeedMedia::Anime],
+                ..draft("Feed A", "https://feeds.example/search?q={query}")
+            },
+        )
+        .unwrap();
+        assert_eq!(feed.media(), [FeedMedia::Manga, FeedMedia::Anime]);
+        assert!(feed.serves(FeedMedia::Anime));
+        let off = Feed::new(
+            id,
+            FeedDraft {
+                enabled: false,
+                ..feed.draft()
+            },
+        )
+        .unwrap();
+        assert!(!off.serves(FeedMedia::Manga), "an off feed serves nothing");
+        for kind in [
+            domain::library::MediaKind::Manga,
+            domain::library::MediaKind::Anime,
+        ] {
+            assert_eq!(FeedMedia::of(kind).kind(), kind);
+            assert_eq!(
+                FeedMedia::parse(FeedMedia::of(kind).as_str()),
+                Some(FeedMedia::of(kind))
+            );
+        }
+        assert_eq!(FeedMedia::parse("Manga"), None, "names are exact");
     }
 
     #[test]

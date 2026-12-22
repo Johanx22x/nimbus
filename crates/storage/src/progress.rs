@@ -5,7 +5,7 @@
 
 use domain::ids::{ChapterId, WorkId};
 use domain::library::Number;
-use domain::outbox::ProgressUpdate;
+use domain::outbox::{OutboxTarget, ProgressUpdate};
 use domain::progress::{ChapterProgress, WorkProgress};
 use domain::time::Timestamp;
 use domain::tracker::{AccountId, TrackerKey};
@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::codec::{number_from_sql, to_u32};
 use crate::error::{Error, Result};
-use crate::outbox::{Enqueued, enqueue_in, tag_for};
+use crate::outbox::{Enqueued, enqueue_target_in, tag_for};
 use crate::store::Store;
 
 /// A tracker update to queue with a progress write.
@@ -26,6 +26,29 @@ pub struct Queue {
     pub owner: Option<AccountId>,
     /// The update.
     pub update: ProgressUpdate,
+    /// Whom it is for, when not the work of the chapter written: an
+    /// episode that belongs to a sequel's entry updates that entry, by
+    /// the local work linked to it or by the tracker's id.
+    pub target: Option<OutboxTarget>,
+}
+
+/// Queues `queue` with a progress write on a chapter of `work`, at
+/// `at`, for the queue's target or else for `work`.
+pub(crate) fn enqueue_with(
+    tx: &rusqlite::Transaction<'_>,
+    work: WorkId,
+    queue: Queue,
+    at: Timestamp,
+) -> Result<Enqueued> {
+    let Queue {
+        tracker,
+        owner,
+        update,
+        target,
+    } = queue;
+    let owner = tag_for(tx, &tracker, owner)?;
+    let target = target.unwrap_or(OutboxTarget::Work(work));
+    enqueue_target_in(tx, &target, &tracker, owner.as_ref(), update, at)
 }
 
 impl Store {
@@ -86,12 +109,7 @@ impl Store {
             if !set_progress_in(tx, chapter, progress, sticky)? {
                 return Ok((false, None));
             }
-            let Some(Queue {
-                tracker,
-                owner,
-                update,
-            }) = queue
-            else {
+            let Some(queue) = queue else {
                 return Ok((true, None));
             };
             let work: i64 = tx.query_row(
@@ -99,15 +117,7 @@ impl Store {
                 [chapter.raw()],
                 |r| r.get(0),
             )?;
-            let owner = tag_for(tx, &tracker, owner)?;
-            let queued = enqueue_in(
-                tx,
-                WorkId::from_raw(work),
-                &tracker,
-                owner.as_ref(),
-                update,
-                progress.updated_at,
-            )?;
+            let queued = enqueue_with(tx, WorkId::from_raw(work), queue, progress.updated_at)?;
             Ok((true, Some(queued)))
         })
     }

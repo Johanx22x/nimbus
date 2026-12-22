@@ -22,7 +22,8 @@ use torrent::names::NameError;
 use torrent::seeding::ManualClock;
 use torrent::{
     AddRequest, Cancel, Clock, Engine, EngineError, Failure, InspectOptions, Listen,
-    NetworkSettings, RateLimits, Ratio, RemoveData, SeedEnd, SeedLimits, Source, TorrentState,
+    NetworkSettings, RateLimits, Ratio, RemoveData, RootKind, Roots, SeedEnd, SeedLimits, Session,
+    SessionConfig, Source, TorrentState,
 };
 
 use common::{
@@ -144,6 +145,7 @@ fn request(metainfo: torrent::metainfo::Metainfo, selected: &[usize], paused: bo
         paused,
         peers: Vec::new(),
         seeding: None,
+        root: RootKind::Manga,
     }
 }
 
@@ -312,7 +314,9 @@ fn add_select_pause_resume_remove(kind: Kind) {
     engine.pause(hash).expect("pause twice is fine");
 
     // Removing keeps the folder unless asked.
-    engine.remove(hash, RemoveData::Keep).expect("remove");
+    engine
+        .remove(hash, RemoveData::Keep, RootKind::Manga)
+        .expect("remove");
     assert_eq!(engine.stats().len(), 0);
     assert!(folder.is_dir());
     // A leftover folder blocks a new add until it is deleted.
@@ -321,11 +325,11 @@ fn add_select_pause_resume_remove(kind: Kind) {
         Err(EngineError::FolderExists)
     );
     engine
-        .remove(hash, RemoveData::Delete)
+        .remove(hash, RemoveData::Delete, RootKind::Manga)
         .expect("delete the leftover");
     assert!(!folder.exists());
     assert_eq!(
-        engine.remove(hash, RemoveData::Delete),
+        engine.remove(hash, RemoveData::Delete, RootKind::Manga),
         Err(EngineError::NotFound)
     );
     for call in [
@@ -339,7 +343,9 @@ fn add_select_pause_resume_remove(kind: Kind) {
     // Removed with its data in one go.
     engine.add(request(meta, &[0], false)).expect("add again");
     assert!(folder.is_dir());
-    engine.remove(hash, RemoveData::Delete).expect("remove");
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Manga)
+        .expect("remove");
     assert!(!folder.exists());
     assert_eq!(fs::read_dir(root.join(".state")).expect("read").count(), 0);
 }
@@ -448,10 +454,10 @@ fn restart_resumes_and_reports(kind: Kind) {
     engine.pause(broken).expect("pause broken");
     // A failed one can still be removed.
     engine
-        .remove(gone, RemoveData::Delete)
+        .remove(gone, RemoveData::Delete, RootKind::Manga)
         .expect("remove gone");
     engine
-        .remove(broken, RemoveData::Delete)
+        .remove(broken, RemoveData::Delete, RootKind::Manga)
         .expect("remove broken");
     assert_eq!(engine.stats().len(), 1);
 }
@@ -473,7 +479,7 @@ fn symlinked_folder_is_not_followed(kind: Kind) {
         Err(EngineError::FolderExists)
     );
     engine
-        .remove(hash, RemoveData::Delete)
+        .remove(hash, RemoveData::Delete, RootKind::Manga)
         .expect("remove link");
     assert!(!root.join(hash.to_string()).exists());
     assert_eq!(tree(&outside), [outside.join("keep.txt")]);
@@ -693,7 +699,9 @@ fn seeding_ends_by_time_and_survives_restarts(kind: Kind) {
     });
     assert_eq!(stats.have_bytes, stats.selected_bytes);
     assert_eq!(engine.resume(hash), Err(EngineError::Finished));
-    engine.remove(hash, RemoveData::Delete).expect("remove");
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Manga)
+        .expect("remove");
     assert!(!folder.exists());
     assert_eq!(engine.stats().len(), 0);
 }
@@ -805,7 +813,9 @@ fn seeding_overrides_and_stop(kind: Kind) {
     });
     assert!(root2.join(other.to_string()).is_dir(), "files kept");
     for hash in [a, b, c, partial] {
-        engine.remove(hash, RemoveData::Delete).expect("remove");
+        engine
+            .remove(hash, RemoveData::Delete, RootKind::Manga)
+            .expect("remove");
     }
 }
 
@@ -838,7 +848,7 @@ fn private_torrents_have_no_ratio_limit_by_default(kind: Kind) {
         if seeding.is_some() {
             // The same private torrent again, now with its own limits.
             engine
-                .remove(hashes[0], RemoveData::Delete)
+                .remove(hashes[0], RemoveData::Delete, RootKind::Manga)
                 .expect("remove");
         }
         let all: Vec<usize> = (0..meta.files.len()).collect();
@@ -1011,6 +1021,350 @@ fn a_finish_saved_late_is_still_final(kind: Kind) {
     assert_eq!(engine.resume(hash), Err(EngineError::Finished));
 }
 
+/// Every root an app has: manga, anime and the stream cache.
+fn all_roots(base: &Path) -> Roots {
+    Roots {
+        manga: Some(base.join("Manga/.engine")),
+        anime: Some(base.join("Anime/.engine")),
+        cache: Some(base.join("cache/stream")),
+    }
+}
+
+/// An engine on `roots`; the fake moves by copying when `copy` is set.
+fn open_roots(kind: Kind, roots: &Roots, copy: bool) -> Box<dyn Engine> {
+    match kind {
+        Kind::Fake => {
+            let mut fake = FakeEngine::with_roots(roots).expect("fake engine");
+            if copy {
+                fake = fake.copying_moves();
+            }
+            fake.set_network(offline()).expect("settings");
+            Box::new(fake)
+        }
+        Kind::Session => Box::new(
+            Session::start(SessionConfig {
+                network: offline(),
+                stats_interval: Duration::from_millis(50),
+                ..SessionConfig::with_roots(roots.clone())
+            })
+            .expect("engine starts"),
+        ),
+    }
+}
+
+fn root_of(engine: &dyn Engine, hash: domain::download::InfoHash) -> Option<RootKind> {
+    engine
+        .stats()
+        .into_iter()
+        .find(|s| s.info_hash == hash)
+        .map(|s| s.root)
+}
+
+/// Each torrent's folder is made in the root it asks for, and the next
+/// start finds it there; a root the engine lacks is refused, and what is
+/// saved in it waits, unseen, for a start that has it.
+fn each_kind_has_its_root(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let roots = all_roots(temp.path());
+    let mut hashes = Vec::new();
+    {
+        let engine = open_roots(kind, &roots, false);
+        for (seed, root) in [
+            (21, RootKind::Manga),
+            (22, RootKind::Anime),
+            (23, RootKind::Cache),
+        ] {
+            let meta = inspect(&*engine, &fixture(seed).torrent);
+            let hash = engine
+                .add(AddRequest {
+                    root,
+                    ..request(meta, &[0], true)
+                })
+                .expect("add");
+            for (other, path) in roots.iter() {
+                assert_eq!(
+                    path.join(hash.to_string()).is_dir(),
+                    other == root,
+                    "{root} in {other}"
+                );
+            }
+            assert_eq!(root_of(&*engine, hash), Some(root));
+            hashes.push((hash, root));
+        }
+        engine.shutdown();
+    }
+    let engine = open_roots(kind, &roots, false);
+    for &(hash, root) in &hashes {
+        assert_eq!(root_of(&*engine, hash), Some(root));
+    }
+    engine.shutdown();
+    // Only the manga root this time.
+    let engine = open(kind, roots.manga.as_deref().expect("manga"));
+    assert_eq!(engine.stats().len(), 1);
+    assert_eq!(root_of(&*engine, hashes[0].0), Some(RootKind::Manga));
+    let meta = inspect(&*engine, &fixture(24).torrent);
+    assert_eq!(
+        engine.add(AddRequest {
+            root: RootKind::Cache,
+            ..request(meta, &[0], true)
+        }),
+        Err(EngineError::NoRoot(RootKind::Cache))
+    );
+    assert_eq!(
+        engine.move_to(hashes[0].0, RootKind::Anime),
+        Err(EngineError::NoRoot(RootKind::Anime))
+    );
+    engine.shutdown();
+    let engine = open_roots(kind, &roots, false);
+    assert_eq!(engine.stats().len(), 3);
+}
+
+/// "Keep": a complete cached torrent moves to the anime root, renamed or
+/// copied, nothing fetched again (there are no peers), and seeds from
+/// there; the next start finds it there. A paused one stays paused.
+fn a_cached_torrent_moves_to_the_library_and_seeds_there(kind: Kind) {
+    let copies: &[bool] = match kind {
+        Kind::Fake => &[false, true],
+        Kind::Session => &[false],
+    };
+    for &copy in copies {
+        let temp = tempfile::tempdir().expect("temp");
+        let roots = all_roots(temp.path());
+        let fx = fixture(31);
+        let hash;
+        {
+            let engine = open_roots(kind, &roots, copy);
+            let meta = inspect(&*engine, &fx.torrent);
+            let all: Vec<usize> = (0..meta.files.len()).collect();
+            hash = engine
+                .add(AddRequest {
+                    root: RootKind::Cache,
+                    ..request(meta, &all, true)
+                })
+                .expect("add");
+            let folder = roots.cache.as_ref().expect("cache").join(hash.to_string());
+            for (path, bytes) in &fx.files {
+                let file = path.iter().fold(folder.clone(), |p, c| p.join(c));
+                fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+                fs::write(file, bytes).expect("write");
+            }
+            engine.shutdown();
+        }
+        let engine = open_roots(kind, &roots, copy);
+        if let Kind::Fake = kind {
+            // The fake reads only sizes; its check finds them all.
+            wait_for(
+                &*engine,
+                hash,
+                SHORT,
+                "complete",
+                torrent::Stats::is_finished,
+            );
+        }
+        engine.resume(hash).expect("resume");
+        wait_for(&*engine, hash, SHORT, "seeding", |s| {
+            s.state == TorrentState::Seeding
+        });
+        engine.move_to(hash, RootKind::Anime).expect("moved");
+        assert_eq!(root_of(&*engine, hash), Some(RootKind::Anime));
+        let stats = wait_for(&*engine, hash, SHORT, "seeding again", |s| {
+            s.state == TorrentState::Seeding
+        });
+        assert_eq!(stats.root, RootKind::Anime);
+        assert!(stats.is_finished());
+        let moved = roots.anime.as_ref().expect("anime").join(hash.to_string());
+        for (path, bytes) in &fx.files {
+            let file = path.iter().fold(moved.clone(), |p, c| p.join(c));
+            assert_eq!(&fs::read(file).expect("read"), bytes);
+        }
+        let cache = roots.cache.as_ref().expect("cache");
+        assert!(!cache.join(hash.to_string()).exists());
+        assert!(!cache.join(".state").join(format!("{hash}.state")).exists());
+        // Moving it where it is does nothing; a torrent the engine does
+        // not know is not found.
+        engine.move_to(hash, RootKind::Anime).expect("no-op");
+        engine.pause(hash).expect("pause");
+        engine.shutdown();
+        let engine = open_roots(kind, &roots, copy);
+        let stats = wait_for(&*engine, hash, SHORT, "paused in anime", |s| {
+            s.state == TorrentState::Paused
+        });
+        assert_eq!(stats.root, RootKind::Anime);
+        let other = inspect(&*engine, &fixture(32).torrent)
+            .info_hashes
+            .primary();
+        assert_eq!(
+            engine.move_to(other, RootKind::Anime),
+            Err(EngineError::NotFound)
+        );
+    }
+}
+
+/// On start, whatever no saved torrent names goes from the cache root,
+/// and stays in a library root; a move an earlier run journalled and
+/// committed is finished.
+fn the_cache_is_swept_and_moves_are_settled_on_start(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let roots = all_roots(temp.path());
+    let (cached, kept, moving);
+    {
+        let engine = open_roots(kind, &roots, false);
+        let add = |seed, root| {
+            let meta = inspect(&*engine, &fixture(seed).torrent);
+            engine
+                .add(AddRequest {
+                    root,
+                    ..request(meta, &[0], true)
+                })
+                .expect("add")
+        };
+        cached = add(41, RootKind::Cache);
+        kept = add(42, RootKind::Manga);
+        moving = add(43, RootKind::Cache);
+        engine.shutdown();
+    }
+    let (cache, manga, anime) = (
+        roots.cache.clone().expect("cache"),
+        roots.manga.clone().expect("manga"),
+        roots.anime.clone().expect("anime"),
+    );
+    // Left by hand, or by a run cut short: a folder without a state, and
+    // a file of no torrent, in the cache and in the library root.
+    let orphan = inspect(
+        &*open(kind, &temp.path().join("other")),
+        &fixture(44).torrent,
+    )
+    .info_hashes
+    .primary();
+    for root in [&cache, &manga] {
+        fs::create_dir(root.join(orphan.to_string())).expect("mkdir");
+        fs::write(root.join(orphan.to_string()).join("a.cbz"), b"a").expect("write");
+        fs::write(root.join("stray.cbz"), b"s").expect("write");
+    }
+    // A move to the anime root committed (renamed) but not saved there.
+    fs::rename(
+        cache.join(moving.to_string()),
+        anime.join(moving.to_string()),
+    )
+    .expect("rename");
+    fs::write(
+        cache.join(".state").join(format!("{moving}.move")),
+        "teno-engine-move 1\nanime\n",
+    )
+    .expect("journal");
+    let engine = open_roots(kind, &roots, false);
+    assert_eq!(root_of(&*engine, cached), Some(RootKind::Cache));
+    assert_eq!(root_of(&*engine, kept), Some(RootKind::Manga));
+    let stats = wait_for(&*engine, moving, SHORT, "moved", |s| {
+        s.state == TorrentState::Paused
+    });
+    assert_eq!(stats.root, RootKind::Anime);
+    assert!(!cache.join(orphan.to_string()).exists());
+    assert!(!cache.join("stray.cbz").exists());
+    assert!(!cache.join(".state").join(format!("{moving}.move")).exists());
+    assert!(
+        !cache
+            .join(".state")
+            .join(format!("{moving}.state"))
+            .exists()
+    );
+    assert!(
+        anime
+            .join(".state")
+            .join(format!("{moving}.state"))
+            .exists()
+    );
+    // The library root's leftovers are never deleted on their own.
+    assert!(manga.join(orphan.to_string()).join("a.cbz").exists());
+    assert!(manga.join("stray.cbz").exists());
+}
+
+/// A torrent the engine no longer has is looked for only in the root
+/// named: a folder of its name in another root, a library root above
+/// all, is not that root's to lose (ADR 0026).
+fn a_leftover_goes_only_from_the_root_named(kind: Kind) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let temp = tempfile::tempdir().expect("temp");
+    let roots = all_roots(temp.path());
+    let engine = open_roots(kind, &roots, false);
+    let meta = inspect(&*engine, &fixture(41).torrent);
+    let hash = meta.info_hashes.primary();
+    let leftover = |path: &Option<std::path::PathBuf>| {
+        let folder = path.as_ref().expect("root").join(hash.to_string());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&folder)
+            .expect("mkdir");
+        fs::write(folder.join("Example Anime - 01.mkv"), b"fictional").expect("write");
+        folder
+    };
+    let (anime, cache) = (leftover(&roots.anime), leftover(&roots.cache));
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Cache)
+        .expect("the cache's leftover");
+    assert!(!cache.exists());
+    assert_eq!(
+        fs::read(anime.join("Example Anime - 01.mkv")).expect("kept"),
+        b"fictional"
+    );
+    // An add to the cache that finds its folder taken, as an add cut
+    // short leaves it, deletes that one only.
+    let cache = leftover(&roots.cache);
+    assert_eq!(
+        engine.add(AddRequest {
+            root: RootKind::Cache,
+            ..request(meta.clone(), &[0], true)
+        }),
+        Err(EngineError::FolderExists)
+    );
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Cache)
+        .expect("the cache's leftover");
+    assert!(!cache.exists());
+    assert!(anime.is_dir());
+    // Named, the anime root's goes too.
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Anime)
+        .expect("the anime leftover");
+    assert!(!anime.exists());
+    assert_eq!(
+        engine.remove(hash, RemoveData::Delete, RootKind::Manga),
+        Err(EngineError::NotFound)
+    );
+    // A saved state alone, left by another run, goes from the root named
+    // and nowhere else.
+    let state = |root: RootKind| {
+        roots
+            .get(root)
+            .expect("root")
+            .join(".state")
+            .join(format!("{hash}.state"))
+    };
+    for root in [RootKind::Anime, RootKind::Cache] {
+        let saved = FakeEngine::with_roots(&Roots {
+            manga: None,
+            anime: (root == RootKind::Anime).then(|| roots.anime.clone().expect("anime")),
+            cache: (root == RootKind::Cache).then(|| roots.cache.clone().expect("cache")),
+        })
+        .expect("one root");
+        saved
+            .add(AddRequest {
+                root,
+                ..request(meta.clone(), &[0], true)
+            })
+            .expect("saved");
+        saved.shutdown();
+        fs::remove_dir(roots.get(root).expect("root").join(hash.to_string())).expect("rmdir");
+    }
+    assert!(state(RootKind::Anime).exists() && state(RootKind::Cache).exists());
+    engine
+        .remove(hash, RemoveData::Keep, RootKind::Cache)
+        .expect("the cache's state");
+    assert!(!state(RootKind::Cache).exists());
+    assert!(state(RootKind::Anime).exists());
+    engine.shutdown();
+}
+
 macro_rules! contract {
     ($($name:ident),* $(,)?) => {
         mod fake {
@@ -1039,7 +1393,11 @@ contract!(
     rate_limits_are_checked_and_apply_live,
     huge_saved_counts_saturate,
     a_finish_saved_late_is_still_final,
+    each_kind_has_its_root,
+    a_cached_torrent_moves_to_the_library_and_seeds_there,
+    the_cache_is_swept_and_moves_are_settled_on_start,
     private_torrents_have_no_ratio_limit_by_default,
+    a_leftover_goes_only_from_the_root_named,
 );
 
 /// A private torrent seeds past the default ratio and stops at the
