@@ -1975,9 +1975,9 @@ fn watched_update_for(
         })
     };
     let chain = context.chain.filter(|c| !c.cut_before);
-    let seasons: Option<Vec<(RemoteId, Option<u32>)>> = chain
-        .map(|c| c.seasons().collect::<Vec<_>>())
-        .filter(|s| s.iter().any(|(id, _)| *id == linked));
+    // A chain the linked entry is not a season of maps nothing:
+    // `Placement` keeps every episode the linked entry's then.
+    let seasons: Option<Vec<(RemoteId, Option<u32>)>> = chain.map(|c| c.seasons().collect());
     let total_of = |id: RemoteId| {
         listed(id).and_then(|e| e.media.episodes).or_else(|| {
             chain

@@ -438,3 +438,46 @@ fn nobody_signed_in_queues_nothing_but_keeps_the_playback() {
     assert!(!e.record_playback(eps[0], watched(10), None).unwrap());
     assert!(f.store.episode_progress(eps[0]).unwrap().is_some());
 }
+
+#[test]
+fn episodes_watched_before_the_link_catch_up_a_planned_entry_of_unknown_length() {
+    let f = fixture();
+    let mut planned = fake::entry(MediaKind::Anime, SHOW_ID, SHOW, ListStatus::Planning, 0);
+    // A count of 0 is no count: nothing is left out as past it.
+    planned.media.episodes = Some(0);
+    f.fake.put_entry(planned);
+    let eps = scan_show(&f, SHOW, &[3], None);
+    f.store.record_playback(eps[0], watched(5), None).unwrap();
+    let mut e = linked(&f);
+    e.cycle(now());
+    assert_eq!(pushed(&f), [update(SHOW_ID, 3, None)]);
+}
+
+#[test]
+fn the_chain_gives_the_count_the_lists_do_not() {
+    let f = fixture();
+    let mut airing = fake::entry(MediaKind::Anime, SHOW_ID, SHOW, ListStatus::Current, 3);
+    airing.media.episodes = None;
+    f.fake.put_entry(airing);
+    let mut chain = chain();
+    chain.entries[1].work.episodes = Some(10);
+    let eps = scan_show(&f, SHOW, &[12], None);
+    let mut e = linked(&f);
+    assert!(
+        e.record_playback(eps[0], watched(10), Some(&chain))
+            .unwrap()
+    );
+    // What is queued, since the pass lifts a push to this device's own
+    // count anyway.
+    let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
+    assert_eq!(
+        (rows[0].update.chapters, rows[0].update.status),
+        (12, Some(domain::tracker::ListStatus::Completed)),
+        "the linked entry's own count, not its sequel's"
+    );
+    e.cycle(now());
+    assert_eq!(
+        pushed(&f),
+        [update(SHOW_ID, 12, Some(ListStatus::Completed))]
+    );
+}

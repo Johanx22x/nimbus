@@ -49,8 +49,9 @@ pub struct Placement<'a, Id> {
     /// season names, if they agree.
     pub own_season: Option<u32>,
     /// The seasons of the show, first first, with their final counts
-    /// (`SeasonChain::seasons`), when the chain is known, the linked
-    /// entry is one of them and the chain is not cut before its first.
+    /// (`SeasonChain::seasons`), when the chain is known and not cut
+    /// before its first. A chain the linked entry is not a season of
+    /// maps nothing.
     pub seasons: Option<&'a [(Id, Option<u32>)]>,
 }
 
