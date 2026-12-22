@@ -769,6 +769,7 @@ mod tests {
             },
             link: None,
             cover: None,
+            link_cover: None,
             added: None,
         };
         Item {

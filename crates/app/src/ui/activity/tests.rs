@@ -829,7 +829,7 @@ fn download_rows_show_the_cover_of_the_work_they_were_picked_for(cx: &mut TestAp
     services.update(cx, |s, cx| {
         s.apply(Event::Remote(Arc::new(remote)), cx);
         s.apply(Event::Local(Arc::new(local)), cx);
-        s.note_cover(manga(5), Some(read.clone()));
+        s.note_cover(manga(5), Some(read.clone()), cx);
     });
     let work = domain::ids::WorkId::from_raw;
     let picked = |remote, local| services.read_with(cx, |s, _| s.download_cover(remote, local));

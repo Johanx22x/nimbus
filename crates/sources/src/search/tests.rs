@@ -1095,3 +1095,47 @@ fn server_text_in_caps_and_types_is_redacted() {
     assert!(matches!(e, SearchError::ContentType(_)), "{e:?}");
     assert!(!format!("{e} {e:?}").contains("fictional-key0042"), "{e:?}");
 }
+
+/// Waits until `n` threads sleep in `limiter`, without a deadline: the
+/// test fails by its own timeout if they never do.
+fn wait_for_waiters(limiter: &Limiter, n: usize) {
+    while limiter.0.waiting.load(Ordering::SeqCst) < n {
+        std::thread::yield_now();
+    }
+}
+
+/// A stopped waiter woken by a freed slot passes the wakeup on, so the
+/// next waiter takes the slot now, not at its next poll. The poll is an
+/// hour, so only the wakeup can let the second waiter in: no timing.
+#[test]
+fn a_stopped_waiter_passes_a_freed_slot_on() {
+    let limiter = Limiter::with_poll(1, Duration::from_secs(3600));
+    let held = limiter.acquire(&Cancel::default()).unwrap();
+    let stopped = Cancel::default();
+    std::thread::scope(|s| {
+        // The stopped one waits first, so it is the one a single wakeup
+        // reaches (waiters on a condition variable wake in order on Linux).
+        let first = s.spawn(|| limiter.acquire(&stopped).is_some());
+        wait_for_waiters(&limiter, 1);
+        stopped.cancel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = &limiter;
+        let second = s.spawn(move || {
+            let got = shared.acquire(&Cancel::default()).is_some();
+            tx.send(got).unwrap();
+        });
+        wait_for_waiters(&limiter, 2);
+        // Counted just before it sleeps: a waiter not yet asleep when the
+        // slot is freed wakes by itself, and the test would pass without
+        // the hand-off. The pause only makes it test something; with the
+        // hand-off it passes either way.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        assert!(!first.join().unwrap(), "the stopped waiter took no slot");
+        let got = rx.recv_timeout(Duration::from_secs(20));
+        // On failure, wake it so the test ends instead of waiting an hour.
+        limiter.0.freed.notify_all();
+        second.join().unwrap();
+        assert_eq!(got, Ok(true), "the second waiter got the slot");
+    });
+}

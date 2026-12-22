@@ -53,6 +53,7 @@ fn migrates_an_empty_database_to_the_latest_schema() {
     assert_eq!(
         tables,
         [
+            "auto_link_off",
             "chapter_progress",
             "chapters",
             "download_files",

@@ -70,6 +70,13 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
+    /// The limits it follows: its own, or `default` as it applies to it
+    /// ([`SeedLimits::default_for`]).
+    pub fn limits_or(&self, default: SeedLimits) -> SeedLimits {
+        self.limits
+            .unwrap_or_else(|| default.default_for(self.metainfo.private))
+    }
+
     /// A torrent just added: nothing uploaded or seeded yet.
     pub fn new(
         metainfo: Metainfo,
