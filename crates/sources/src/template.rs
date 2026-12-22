@@ -24,6 +24,8 @@
 //! [`ExpandedUrl`] shows its path only when no value went into it, and
 //! never its query; [`ApiKey`] never shows its value. As `{apikey}` is
 //! accepted only in the query, logging any of them cannot leak a key.
+//! [`redact`] takes a key out of any other text (a link in an item, a
+//! server's message) in every form a URL gives it.
 //!
 //! # Wiping the key
 //!
@@ -327,6 +329,62 @@ impl fmt::Debug for ApiKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ApiKey(<redacted>)")
     }
+}
+
+/// What a key, or text it was in, prints as once redacted.
+pub const REDACTED: &str = "<redacted>";
+
+/// `text` with every copy of `key` replaced by [`REDACTED`], in any of
+/// the forms it takes in a URL: as it is, percent-encoded with upper- or
+/// lowercase hex digits, form-encoded (a space as `+`), or any mix of
+/// these within one copy, as a client that encodes only some characters
+/// produces.
+#[must_use]
+pub fn redact(text: &str, key: &ApiKey) -> String {
+    let key = key.expose().as_bytes();
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(end) = match_key(bytes, at, key) {
+            out.extend_from_slice(REDACTED.as_bytes());
+            at = end;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    // A match starts at a key's first byte or at '%', and covers whole
+    // characters, so the bytes left are still UTF-8.
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Where a copy of `key` that starts at `at` in `text` ends, if one does.
+/// Each byte of the key may appear as itself or as `%XX` (either case);
+/// a space also as `+`.
+fn match_key(text: &[u8], at: usize, key: &[u8]) -> Option<usize> {
+    if key.is_empty() {
+        return None;
+    }
+    let mut i = at;
+    for &k in key {
+        match text.get(i)? {
+            &b if b == k => i += 1,
+            b'+' if k == b' ' => i += 1,
+            b'%' => {
+                let hex = text.get(i + 1..i + 3)?;
+                let value = std::str::from_utf8(hex)
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())?;
+                if value != k {
+                    return None;
+                }
+                i += 3;
+            }
+            _ => return None,
+        }
+    }
+    Some(i)
 }
 
 /// A template with its values filled in, ready to request. `Debug` shows
@@ -747,5 +805,39 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    const KEY: &str = "FICTIONAL-feed-key/0001+x";
+
+    #[test]
+    fn redaction_covers_mixed_and_form_encodings() {
+        let k = ApiKey::new(KEY).unwrap();
+        for url in [
+            // Only some characters encoded, in either case.
+            "https://indexer.example/api?apikey=FICTIONAL-feed-key/0001%2Bx&q=a",
+            "https://indexer.example/api?apikey=FICTIONAL-feed-key%2F0001+x&q=a",
+            "https://indexer.example/api?apikey=FICTIONAL-feed-key%2f0001%2Bx&q=a",
+            // Unreserved characters needlessly encoded.
+            "https://indexer.example/api?apikey=%46ICTIONAL-feed-key%2f0001%2bx&q=a",
+            "https://indexer.example/api?apikey=%46%49CTIONAL%2Dfeed-key/0001+x&q=a",
+        ] {
+            assert_eq!(
+                redact(url, &k),
+                "https://indexer.example/api?apikey=<redacted>&q=a",
+                "{url}"
+            );
+        }
+        // Twice in one address, and next to text that only looks like it.
+        let twice = format!("a={KEY}&b=FICTIONAL-feed-key%2F0001%2Bx&c=FICTIONAL-feed");
+        assert_eq!(
+            redact(&twice, &k),
+            "a=<redacted>&b=<redacted>&c=FICTIONAL-feed"
+        );
+        // A '+' in the key stands for itself, not a space; a space in a
+        // key (none are accepted, but the matcher allows it) as '+'.
+        let spaced = ApiKey::new("FICTIONAL").unwrap();
+        assert_eq!(redact("x=FICTIONAL%20", &spaced), "x=<redacted>%20");
+        // Text that is not a URL, with other characters around it.
+        assert_eq!(redact("é FICTIONAL é", &spaced), "é <redacted> é");
     }
 }
