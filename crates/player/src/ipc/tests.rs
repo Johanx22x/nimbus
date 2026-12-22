@@ -581,6 +581,27 @@ fn a_torn_write_does_not_spoil_the_next_request() {
     assert_eq!(request["command"], json!(["get_property", "pause"]));
 }
 
+/// mpv reads an empty `force-media-title` as unset and falls back to
+/// the file name, which for a stream is the last segment of its URL
+/// (checked against mpv 0.42). A title that cleans to nothing is
+/// refused, so the URL never becomes the window title by accident.
+#[test]
+fn a_title_that_cleans_to_nothing_is_refused() {
+    let sent = Sent::default();
+    let (client, _loop) = connect(io::empty(), sent.clone());
+    for title in ["", " ", "\u{200b}\u{202e}", "\n\t"] {
+        let command = Command::Set(Setting::ForceMediaTitle(title.into()));
+        assert!(
+            matches!(
+                client.send(&command),
+                Err(Error::Encode(EncodeError::Empty("media title")))
+            ),
+            "{title:?}"
+        );
+    }
+    assert_eq!(sent.requests(), Vec::<Value>::new());
+}
+
 // Events and observers.
 
 #[test]

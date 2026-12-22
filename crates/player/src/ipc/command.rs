@@ -201,7 +201,10 @@ pub enum Setting {
     Aid(TrackSelection),
     /// `vid`.
     Vid(TrackSelection),
-    /// `force-media-title`, cleaned and capped like text from mpv.
+    /// `force-media-title`, cleaned and capped like text from mpv. A
+    /// title with nothing visible left is refused: mpv would read an
+    /// empty one as unset and show the file name, which for a stream is
+    /// taken from its URL.
     ForceMediaTitle(String),
     /// `hr-seek`.
     HrSeek(HrSeek),
@@ -312,6 +315,9 @@ pub enum EncodeError {
     /// A number is not finite or out of the command's range.
     #[error("{0} is out of range")]
     OutOfRange(&'static str),
+    /// A text argument has nothing visible left after cleaning.
+    #[error("{0} is empty")]
+    Empty(&'static str),
 }
 
 impl Command {
@@ -455,7 +461,7 @@ impl Setting {
             Self::Vid(t) => ("vid", selection(*t)),
             Self::ForceMediaTitle(t) => (
                 "force-media-title",
-                json!(clean(t, MAX_TEXT_BYTES).unwrap_or_default()),
+                json!(clean(t, MAX_TEXT_BYTES).ok_or(EncodeError::Empty("media title"))?),
             ),
             Self::HrSeek(h) => (
                 "hr-seek",
