@@ -2255,3 +2255,121 @@ fn a_long_book_has_one_thumb_where_a_spread_crosses_segments(cx: &mut TestAppCon
     let expected = current.len() as f32 / segments.len() as f32;
     assert!((width - expected).abs() < 0.005, "{width} vs {expected}");
 }
+
+#[gpui::test]
+fn a_left_to_right_page_pans_right_to_its_edge_then_turns(cx: &mut TestAppContext) {
+    let mut source = zoomable(4);
+    source.direction = Some(Direction::LeftToRight);
+    let mut rig = open(cx, source, 0, Mode::Single);
+    rig.cx.simulate_resize(gpui::size(px(1000.0), px(800.0)));
+    rig.draw();
+    for _ in 0..8 {
+        rig.keys("ctrl-=");
+    }
+    let mut presses = 0;
+    while rig.page() == 0 && presses < 100 {
+        rig.keys("right");
+        presses += 1;
+    }
+    assert!(presses > 1, "the first press turned the page");
+    assert_eq!(rig.page(), 1, "the right edge never turned the page");
+}
+
+#[gpui::test]
+fn a_touchpad_with_ctrl_zooms_the_way_it_scrolls(cx: &mut TestAppContext) {
+    let mut rig = open(cx, zoomable(4), 0, Mode::Single);
+    let (w, h) = rig.viewport();
+    let scroll = |rig: &mut Rig<'_>, dy: f32| {
+        rig.cx.simulate_event(ScrollEvent {
+            position: point(px(w / 2.0), px(h / 2.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            ..Default::default()
+        });
+        rig.draw();
+        zoom(rig)
+    };
+    // GPUI's sign: positive is up, zooming in.
+    assert!(scroll(&mut rig, 60.0) > 1.0);
+    rig.keys("ctrl-0");
+    assert!(scroll(&mut rig, -60.0) < 1.0);
+}
+
+#[gpui::test]
+fn a_page_under_its_fit_zooms_around_the_pointer(cx: &mut TestAppContext) {
+    let mut rig = open(cx, zoomable(4), 0, Mode::Single);
+    rig.cx.simulate_resize(gpui::size(px(1000.0), px(800.0)));
+    rig.draw();
+    // Smaller than the stage both ways: centred.
+    rig.keys("ctrl--");
+    let (_, (wide, tall)) = pan_state(&mut rig);
+    assert!(wide == 0.0 && tall == 0.0);
+    let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+    let page = page_bounds(&mut rig, 0).expect("the page");
+    let (x, y) = (
+        page.left().as_f32() + page.size.width.as_f32() / 3.0,
+        page.top().as_f32() + page.size.height.as_f32() / 3.0,
+    );
+    assert!(stage.contains(&point(px(x), px(y))));
+    hover(&mut rig, x, y);
+    rig.cx.simulate_event(gpui::PinchEvent {
+        position: point(px(x), px(y)),
+        delta: 3.0,
+        ..Default::default()
+    });
+    rig.draw();
+    let (_, (wide, tall)) = pan_state(&mut rig);
+    assert!(wide > 0.0 && tall > 0.0, "not past the stage both ways");
+    let after = page_bounds(&mut rig, 0).expect("the page");
+    let at = (
+        after.left().as_f32() + after.size.width.as_f32() / 3.0,
+        after.top().as_f32() + after.size.height.as_f32() / 3.0,
+    );
+    assert!(
+        (at.0 - x).abs() < 1.0 && (at.1 - y).abs() < 1.0,
+        "{at:?} vs {:?}",
+        (x, y)
+    );
+}
+
+#[gpui::test]
+fn zooming_out_at_the_end_of_the_strip_leaves_no_gap_under_it(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, zoomable(20), 19, Mode::Webtoon);
+    // Scrolled to the very end of the strip.
+    rig.wheel(ScrollDelta::Pixels(point(px(0.0), px(-1_000_000.0))));
+    let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+    let (x, y) = (stage.center().x.as_f32(), stage.top().as_f32() + 10.0);
+    hover(&mut rig, x, y);
+    rig.cx.simulate_event(gpui::PinchEvent {
+        position: point(px(x), px(y)),
+        delta: -0.5,
+        ..Default::default()
+    });
+    rig.draw();
+    assert!(zoom(&mut rig) < 1.0);
+    let last = page_bounds(&mut rig, 19).expect("the last page");
+    assert!(
+        last.bottom() >= stage.bottom() - px(1.0),
+        "{last:?} in {stage:?}"
+    );
+}
+
+#[gpui::test]
+fn a_shown_bar_goes_a_moment_after_the_pointer_left_it(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    let (w, h) = rig.viewport();
+    rig.update(|r, cx| r.set_immersive(true, cx));
+    hover(&mut rig, w / 2.0, 4.0);
+    hover(&mut rig, w / 2.0, h / 2.0);
+    // Moving on over the page does not hold it.
+    wait(&mut rig, REVEAL_LINGER * 3 / 4);
+    hover(&mut rig, w / 2.0 + 10.0, h / 2.0);
+    wait(&mut rig, REVEAL_LINGER * 3 / 4);
+    // Gone by now: the linger counts from when the pointer left the bar.
+    wait(&mut rig, BARS_FADE + Duration::from_millis(20));
+    assert!(rig.cx.debug_bounds("reader-top").is_none());
+}
