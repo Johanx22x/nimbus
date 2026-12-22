@@ -15,6 +15,7 @@ pub mod downloads;
 pub mod entry;
 pub mod episode_list;
 pub mod feeds;
+pub mod file_selection;
 pub mod find_volumes;
 pub mod first_run;
 pub mod folders;
