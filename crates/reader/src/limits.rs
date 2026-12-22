@@ -55,9 +55,10 @@ pub struct PdfLimits {
     pub max_file_size: u64,
     /// Most pages the file may have.
     pub max_pages: usize,
-    /// Most bytes one stream may decompress to.
+    /// Most bytes any filter of one stream may produce.
     pub max_stream_size: u64,
-    /// Most bytes all streams of the file may decompress to together.
+    /// Most bytes every filter of every stream of the file may produce
+    /// together.
     pub max_total_streams: u64,
     /// Most streams the file may hold.
     pub max_streams: usize,

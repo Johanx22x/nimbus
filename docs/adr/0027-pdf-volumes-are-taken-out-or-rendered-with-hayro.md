@@ -89,19 +89,30 @@ decided, combining extraction and rendering:
 - **Our bounds around the library**, which has none for decompression
   (`PdfLimits`, defaults): the file at most 1 GiB, read whole into
   memory; at most 5000 pages. Before the library parses anything, every
-  `stream` after a dictionary in the raw bytes is decompressed here
+  stream it could read is found as it would find it, with its own
+  reader: the dictionary after every `obj` keyword in the raw bytes
+  (inside strings and stream data too), the data where the library
+  starts and ends it, and the filters it would apply (`/F` before
+  `/Filter`, escaped names, comments). That data is decompressed here
   through its filters (Flate exactly as the library reads it, with its
   zeroed-window retry; LZW with its 4096 entries; RunLength; the ASCII
   filters), counting and keeping nothing the last filter makes; a
-  stream whose filters cannot be read, or do not start with Flate, is
-  also inflated as Flate and the larger size counts. At most 256 MiB per
-  stream and 4 GiB for the file, at most a million streams, in one pass
-  linear in the file.
+  stream whose filters do not start with Flate is also inflated as
+  Flate and the larger size counts. A stream whose `/Length` is a
+  reference is decoded up to the last `endstream`, as the library may
+  take any. At most 256 MiB from any filter of a stream and 4 GiB from
+  all filters of the file, at most a million streams; the bytes read
+  while checking count against four times the file, so the check stays
+  linear. A file is refused when a `stream` keyword follows a
+  dictionary that no object explains (the library's repair could read
+  it unchecked), or when a stream's filters are a reference, which
+  cannot be followed before the file is parsed.
   Before a page renders, every image it can reach (through forms,
   patterns, soft masks, Type 3 glyphs) is held to `ImageLimits` by its
   declared size, and inline images also by their decompressed size,
   looking at no more than 10,000 objects. A render is at most 32 Mpx.
-- **Encryption refused.** Any file with an `/Encrypt` key fails as
+- **Encryption refused.** Any file with an `/Encrypt` key, spelled
+  plainly or with `#` escapes as the library reads names, fails as
   `ReaderError::Protected`, even one with an empty user password that
   the library would open: the guard could not see its streams. There is
   no password prompt.

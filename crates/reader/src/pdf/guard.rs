@@ -5,12 +5,26 @@
 //!
 //! The library decompresses streams without a limit of its own: a few
 //! kilobytes of Flate data can ask for gigabytes, and the cross-reference
-//! and object streams are decompressed while the file opens. So the raw
-//! bytes are scanned first for every `stream` keyword after a dictionary,
-//! and each stream's filters are run here with a cap, counting what they
-//! produce and keeping nothing but what a later filter needs. A file with
-//! a stream past [`PdfLimits::max_stream_size`], or streams adding up to
-//! more than [`PdfLimits::max_total_streams`], is refused.
+//! and object streams are decompressed while the file opens. So every
+//! stream the library could read is found first and its filters are run
+//! here with a cap, counting what they produce and keeping nothing but
+//! what a later filter needs. A file with a stream past
+//! [`PdfLimits::max_stream_size`] at any filter, or with filters producing
+//! more than [`PdfLimits::max_total_streams`] together, is refused.
+//!
+//! The streams are found as the library finds them, with its own parser:
+//! the library reads a stream only as the value of an object, the
+//! dictionary after an `obj` keyword followed by `stream`. So the
+//! dictionary after every `obj` in the raw bytes is read with the
+//! library's reader, and the stream after it with the library's rules for
+//! where its data starts and ends and which filters apply (`/F` before
+//! `/Filter`, escaped names, comments). A `stream` keyword after a
+//! dictionary that no object explains is refused, as is a stream whose
+//! filters are a reference, which cannot be followed before the file is
+//! parsed. A stream whose `/Length` is a reference may end at any later
+//! `endstream`, so its filters are run up to the last one: they stop on
+//! their own where the data ends, and what they read counts against a
+//! budget of a few times the file, which bounds the time the check takes.
 //!
 //! The decoders here follow the library's own (hayro-syntax 0.10): Flate is
 //! raw deflate after a valid zlib header is skipped, retried with a zeroed
@@ -25,6 +39,8 @@ use std::borrow::Cow;
 
 use flate2::{Decompress, FlushDecompress, Status};
 use hayro::hayro_syntax::Filter;
+use hayro::hayro_syntax::object::{Dict, MaybeRef, Name, Object};
+use hayro::hayro_syntax::reader::{Reader, ReaderContext, ReaderExt};
 use memchr::memmem;
 
 use crate::ReaderError;
@@ -34,60 +50,59 @@ use crate::limits::PdfLimits;
 /// data read zeros, as in the library.
 static ZERO_WINDOW: [u8; 32 * 1024] = [0; 32 * 1024];
 
-/// How far back from `stream` a dictionary may start.
-const DICT_SEARCH: usize = 64 * 1024;
+/// The longest stream dictionary read. One longer is not read here, so
+/// the stream after it is refused as one no object explains.
+const MAX_DICT: usize = 1024 * 1024;
 
-/// Refuses a file whose streams decompress past `limits`.
-///
-/// Linear in the file: each `endstream` is searched for once, and a
-/// dictionary is looked for no further back than the previous stream.
-/// When its filters cannot be read, or name something other than Flate
-/// first, the data is also inflated as Flate, the usual bomb, and the
-/// larger size counts.
+/// Bytes the check may read for each byte of the file, beyond
+/// [`SCAN_SLACK`]: dictionaries are read and stream data decoded about
+/// once each in a well-formed file.
+const SCAN_FACTOR: u64 = 4;
+const SCAN_SLACK: u64 = 16 * 1024 * 1024;
+
+/// A stream an object's dictionary leads to: where that dictionary starts,
+/// and where the `stream` keyword after it is.
+struct Candidate {
+    dict: usize,
+    keyword: usize,
+}
+
+/// What the check has read so far, against its budget.
+struct Budget {
+    left: u64,
+}
+
+impl Budget {
+    fn spend(&mut self, bytes: usize) -> Result<(), ReaderError> {
+        self.left = self
+            .left
+            .checked_sub(bytes as u64)
+            .ok_or_else(|| ReaderError::MalformedPdf("the file takes too long to check".into()))?;
+        Ok(())
+    }
+}
+
+/// Refuses a file whose streams decompress past `limits`, that holds a
+/// stream no object explains, or whose stream filters are references.
 pub(crate) fn check_streams(data: &[u8], limits: &PdfLimits) -> Result<(), ReaderError> {
+    let mut budget = Budget {
+        left: (data.len() as u64)
+            .saturating_mul(SCAN_FACTOR)
+            .saturating_add(SCAN_SLACK),
+    };
+    let mut found = candidates(data, limits, &mut budget)?;
+    found.sort_unstable_by_key(|c| c.keyword);
+    explained(data, &found)?;
+    // A stream's data ends before an `endstream`; without one after it,
+    // the library cannot read the stream at all.
+    let last_end = memmem::rfind(data, b"endstream");
     let mut total: u64 = 0;
-    let mut count: usize = 0;
-    let keyword = memmem::Finder::new(b"stream");
-    let end_keyword = memmem::Finder::new(b"endstream");
-    // The first `endstream` at or after a position, found once.
-    let mut next_end: Option<usize> = None;
-    let mut floor = 0;
-    let mut from = 0;
-    while let Some(found) = keyword.find(&data[from..]) {
-        let at = from + found;
-        from = at + 6;
-        let Some(dict_end) = dict_before(data, at) else {
+    for candidate in &found {
+        if last_end.is_none_or(|end| end < candidate.keyword) {
             continue;
-        };
-        count += 1;
-        if count > limits.max_streams {
-            return Err(ReaderError::MalformedPdf(format!(
-                "more than {} streams",
-                limits.max_streams
-            )));
         }
-        let start = skip_eol(data, at + 6);
-        let end = match next_end {
-            Some(end) if end >= start => end,
-            _ => {
-                let end = end_keyword
-                    .find(&data[start..])
-                    .map_or(data.len(), |e| start + e);
-                next_end = Some(end);
-                end
-            }
-        };
-        let filters = dict_start(data, dict_end, floor).map_or_else(Vec::new, |dict_start| {
-            filters_in(&data[dict_start..dict_end])
-        });
-        floor = at;
-        let body = &data[start..end];
-        let cap = limits.max_stream_size;
-        let mut size = decoded_len(body, &filters, cap)?;
-        if filters.first() != Some(&Filter::FlateDecode) {
-            size = size.max(decoded_len(body, &[Filter::FlateDecode], cap)?);
-        }
-        total = total.saturating_add(size);
+        let produced = check_stream(data, candidate, last_end.unwrap_or(0), limits, &mut budget)?;
+        total = total.saturating_add(produced);
         if total > limits.max_total_streams {
             return Err(ReaderError::DecompressionBomb {
                 limit: limits.max_total_streams,
@@ -97,35 +112,200 @@ pub(crate) fn check_streams(data: &[u8], limits: &PdfLimits) -> Result<(), Reade
     Ok(())
 }
 
+/// Every dictionary after an `obj` keyword that a `stream` keyword
+/// follows, read with the library's reader. Reading starts after every
+/// `obj` in the file, inside strings and stream data too: the library
+/// reads an object wherever the cross-reference table points.
+fn candidates(
+    data: &[u8],
+    limits: &PdfLimits,
+    budget: &mut Budget,
+) -> Result<Vec<Candidate>, ReaderError> {
+    let mut found = Vec::new();
+    for at in memmem::find_iter(data, b"obj") {
+        let after = at + 3;
+        let window = &data[..data.len().min(after.saturating_add(MAX_DICT))];
+        let mut r = Reader::new(window);
+        r.jump(after);
+        r.skip_white_spaces_and_comments();
+        let dict = r.offset();
+        if r.peek_tag(b"<<").is_none() {
+            continue;
+        }
+        if r.read_without_context::<Dict<'_>>().is_none() {
+            // The reader gives no position after a failure: count it all.
+            budget.spend(window.len() - dict)?;
+            continue;
+        }
+        r.skip_white_spaces_and_comments();
+        budget.spend(r.offset() - at)?;
+        if r.peek_tag(b"stream").is_some() {
+            found.push(Candidate {
+                dict,
+                keyword: r.offset(),
+            });
+            if found.len() > limits.max_streams {
+                return Err(ReaderError::MalformedPdf(format!(
+                    "more than {} streams",
+                    limits.max_streams
+                )));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Refuses a `stream` keyword that follows what may be a dictionary (a
+/// `>>`, or a comment line) when no candidate explains it: the library's
+/// repair could still read it, unchecked. `found` is sorted by keyword.
+fn explained(data: &[u8], found: &[Candidate]) -> Result<(), ReaderError> {
+    for at in memmem::find_iter(data, b"stream") {
+        if data[..at].ends_with(b"end") {
+            continue;
+        }
+        if found.binary_search_by_key(&at, |c| c.keyword).is_ok() {
+            continue;
+        }
+        if after_dictionary(data, at) {
+            return Err(ReaderError::MalformedPdf(
+                "a stream outside an object".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the bytes before `at` may end a dictionary followed by white
+/// space and comments: the last other byte is a `>`, or its line holds a
+/// `%`.
+fn after_dictionary(data: &[u8], at: usize) -> bool {
+    let before = &data[..at];
+    let Some(last) = before.iter().rposition(|&b| !is_white(b)) else {
+        return false;
+    };
+    if before[last] == b'>' {
+        return true;
+    }
+    let line = before[..=last]
+        .iter()
+        .rposition(|&b| b == b'\n' || b == b'\r')
+        .map_or(0, |eol| eol + 1);
+    before[line..=last].contains(&b'%')
+}
+
+/// Decodes the stream of `candidate` as the library would, returning the
+/// bytes its filters produce. `last_end` is the last `endstream` in the
+/// file.
+fn check_stream(
+    data: &[u8],
+    candidate: &Candidate,
+    last_end: usize,
+    limits: &PdfLimits,
+    budget: &mut Budget,
+) -> Result<u64, ReaderError> {
+    let mut r = Reader::new(data);
+    r.jump(candidate.dict);
+    let Some(Object::Stream(stream)) = r.read_indirect::<Object<'_>>(&ReaderContext::dummy())
+    else {
+        return Ok(0);
+    };
+    let dict = stream.dict();
+    if filters_by_reference(dict) {
+        return Err(ReaderError::MalformedPdf(
+            "a stream names its filters by reference".into(),
+        ));
+    }
+    let raw = stream.raw_data();
+    // Finding the end of the data reads it once.
+    budget.spend(raw.len())?;
+    // The data is a slice of `data`, so its start is an offset in it.
+    let start = (raw.as_ptr() as usize).wrapping_sub(data.as_ptr() as usize);
+    let input = if matches!(
+        dict.get_raw::<Object<'_>>(b"Length"),
+        Some(MaybeRef::Ref(_))
+    ) {
+        // The library follows the reference; the data may run to any
+        // later `endstream`.
+        data.get(start..last_end.max(start)).unwrap_or(&raw)
+    } else {
+        &raw
+    };
+    let filters = stream.filters();
+    let cap = limits.max_stream_size;
+    let decoded = decode(input, &filters, cap)?;
+    budget.spend(decoded.consumed)?;
+    let mut produced = decoded.produced;
+    // Data the dictionary does not call Flate is inflated too, in case
+    // the dictionary is read differently somewhere: the usual bomb.
+    if filters.first() != Some(&Filter::FlateDecode) {
+        let flate = decode(input, &[Filter::FlateDecode], cap)?;
+        budget.spend(flate.consumed)?;
+        produced = produced.saturating_add(flate.produced);
+    }
+    Ok(produced)
+}
+
+/// Whether the dictionary's filters, under `/F` or `/Filter`, are a
+/// reference or an array holding one.
+fn filters_by_reference(dict: &Dict<'_>) -> bool {
+    [b"F".as_slice(), b"Filter"]
+        .iter()
+        .any(|key| match dict.get_raw::<Object<'_>>(key) {
+            Some(MaybeRef::Ref(_)) => true,
+            Some(MaybeRef::NotRef(Object::Array(array))) => array
+                .raw_iter()
+                .any(|item| matches!(item, MaybeRef::Ref(_))),
+            _ => false,
+        })
+}
+
 /// Whether the file declares encryption: an `/Encrypt` key, which only a
-/// trailer or a cross-reference stream holds. The library opens files
+/// trailer or a cross-reference stream holds, spelled plainly or with
+/// `#` escapes, as the library reads names. The library opens files
 /// encrypted with an empty user password without asking, and their
 /// streams cannot be checked from the raw bytes, so every encrypted file
 /// is refused as protected.
 pub(crate) fn is_encrypted(data: &[u8]) -> bool {
-    let finder = memmem::Finder::new(b"/Encrypt");
-    let mut from = 0;
-    while let Some(found) = finder.find(&data[from..]) {
-        let after = from + found + 8;
-        // `/EncryptMetadata` and other longer names are not the key.
-        if data.get(after).is_none_or(|&b| is_delimiter(b)) {
-            return true;
-        }
-        from = after;
-    }
-    false
+    memchr::memchr_iter(b'/', data).any(|slash| {
+        let body = &data[slash + 1..];
+        let len = body
+            .iter()
+            .position(|&b| is_delimiter(b))
+            .unwrap_or(body.len());
+        let name = &body[..len];
+        // `Encrypt` is 7 bytes; each escape spells one in 3.
+        (7..=21).contains(&len)
+            && (name == b"Encrypt"
+                || (name.contains(&b'#') && Name::new(name).is_some_and(|n| &*n == b"Encrypt")))
+    })
 }
 
 /// What `data` decodes to through `filters`, in bytes, refusing more than
 /// `cap` at any step. Stops at the first image filter.
 pub(crate) fn decoded_len(data: &[u8], filters: &[Filter], cap: u64) -> Result<u64, ReaderError> {
+    decode(data, filters, cap).map(|d| d.len)
+}
+
+/// What decoding a stream took and gave.
+struct Decoded {
+    /// The size of the result.
+    len: u64,
+    /// Bytes every filter produced, added up.
+    produced: u64,
+    /// Bytes of the input the first filter read.
+    consumed: usize,
+}
+
+fn decode(data: &[u8], filters: &[Filter], cap: u64) -> Result<Decoded, ReaderError> {
     let mut current: Cow<'_, [u8]> = Cow::Borrowed(data);
+    let mut produced: u64 = 0;
+    let mut consumed = None;
     for (i, filter) in filters.iter().enumerate() {
         // Only the last expanding filter can count without keeping.
         let keep = filters[i + 1..].iter().any(|f| !is_image_filter(*f));
-        let out = match filter {
-            Filter::AsciiHexDecode => Output::Kept(ascii_hex(&current)),
-            Filter::Ascii85Decode => Output::Kept(ascii_85(&current, cap)?),
+        let step = match filter {
+            Filter::AsciiHexDecode => ascii_hex(&current),
+            Filter::Ascii85Decode => ascii_85(&current, cap)?,
             Filter::FlateDecode => flate(&current, cap, keep)?,
             Filter::LzwDecode => lzw(&current, cap, keep)?,
             Filter::RunLengthDecode => run_length(&current, cap, keep)?,
@@ -135,12 +315,24 @@ pub(crate) fn decoded_len(data: &[u8], filters: &[Filter], cap: u64) -> Result<u
             | Filter::DctDecode
             | Filter::JpxDecode => break,
         };
-        match out {
+        consumed.get_or_insert(step.consumed);
+        produced = produced.saturating_add(step.out.len());
+        match step.out {
             Output::Kept(bytes) => current = Cow::Owned(bytes),
-            Output::Counted(len) => return Ok(len),
+            Output::Counted(len) => {
+                return Ok(Decoded {
+                    len,
+                    produced,
+                    consumed: consumed.unwrap_or(0),
+                });
+            }
         }
     }
-    Ok(current.len() as u64)
+    Ok(Decoded {
+        len: current.len() as u64,
+        produced,
+        consumed: consumed.unwrap_or(0),
+    })
 }
 
 fn is_image_filter(filter: Filter) -> bool {
@@ -162,118 +354,24 @@ impl Output {
             Self::Counted(len) => *len,
         }
     }
+
+    fn of(keep: bool, kept: Vec<u8>, produced: u64) -> Self {
+        if keep {
+            Self::Kept(kept)
+        } else {
+            Self::Counted(produced)
+        }
+    }
+}
+
+/// One filter's work: what it gave, and how much of its input it read.
+struct Step {
+    out: Output,
+    consumed: usize,
 }
 
 fn bomb(cap: u64) -> ReaderError {
     ReaderError::DecompressionBomb { limit: cap }
-}
-
-/// The end of the dictionary right before the `stream` keyword at `at`,
-/// past its `>>`, if there is one: `endstream` and the word in text or
-/// binary data have none.
-fn dict_before(data: &[u8], at: usize) -> Option<usize> {
-    let mut i = at;
-    while i > 0 && is_white(data[i - 1]) {
-        i -= 1;
-    }
-    (i >= 2 && &data[i - 2..i] == b">>").then_some(i)
-}
-
-/// The start of the dictionary that ends at `end` (just past its `>>`),
-/// matching nested `<<` and `>>`, found no further back than `floor`.
-fn dict_start(data: &[u8], end: usize, floor: usize) -> Option<usize> {
-    let floor = end.saturating_sub(DICT_SEARCH).max(floor);
-    let mut depth = 0usize;
-    let mut i = end;
-    while i >= floor + 2 {
-        match &data[i - 2..i] {
-            b">>" => {
-                depth += 1;
-                i -= 2;
-            }
-            b"<<" => {
-                depth = depth.checked_sub(1)?;
-                i -= 2;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => i -= 1,
-        }
-    }
-    None
-}
-
-/// The filters a stream dictionary names under `/Filter`. A filter given
-/// as an indirect reference is not followed: it is taken as Flate.
-fn filters_in(dict: &[u8]) -> Vec<Filter> {
-    let Some(at) = memmem::find(dict, b"/Filter") else {
-        return Vec::new();
-    };
-    let mut rest = &dict[at + 7..];
-    if rest.first().is_some_and(|&b| !is_delimiter(b)) {
-        return Vec::new();
-    }
-    rest = trim_start(rest);
-    match rest.first() {
-        Some(b'/') => name_at(rest).and_then(filter_named).into_iter().collect(),
-        Some(b'[') => {
-            let mut out = Vec::new();
-            let mut list = trim_start(&rest[1..]);
-            while let Some(b'/') = list.first() {
-                let Some(name) = name_at(list) else { break };
-                if let Some(filter) = filter_named(name) {
-                    out.push(filter);
-                }
-                list = trim_start(&list[1 + name.len()..]);
-            }
-            out
-        }
-        // An indirect reference: count it as the worst case.
-        _ => vec![Filter::FlateDecode],
-    }
-}
-
-/// The name (without its slash) that starts `bytes` at a `/`.
-fn name_at(bytes: &[u8]) -> Option<&[u8]> {
-    let body = bytes.get(1..)?;
-    let len = body
-        .iter()
-        .position(|&b| is_delimiter(b))
-        .unwrap_or(body.len());
-    Some(&body[..len])
-}
-
-fn filter_named(name: &[u8]) -> Option<Filter> {
-    Some(match name {
-        b"ASCIIHexDecode" | b"AHx" => Filter::AsciiHexDecode,
-        b"ASCII85Decode" | b"A85" => Filter::Ascii85Decode,
-        b"LZWDecode" | b"LZW" => Filter::LzwDecode,
-        b"FlateDecode" | b"Fl" => Filter::FlateDecode,
-        b"RunLengthDecode" | b"RL" => Filter::RunLengthDecode,
-        b"CCITTFaxDecode" | b"CCF" => Filter::CcittFaxDecode,
-        b"JBIG2Decode" => Filter::Jbig2Decode,
-        b"DCTDecode" | b"DCT" => Filter::DctDecode,
-        b"JPXDecode" => Filter::JpxDecode,
-        b"Crypt" => Filter::Crypt,
-        _ => return None,
-    })
-}
-
-fn skip_eol(data: &[u8], at: usize) -> usize {
-    match data.get(at..at + 2) {
-        Some(b"\r\n") => at + 2,
-        _ if matches!(data.get(at), Some(b'\n' | b'\r')) => at + 1,
-        _ => at.min(data.len()),
-    }
-}
-
-fn trim_start(bytes: &[u8]) -> &[u8] {
-    let skip = bytes
-        .iter()
-        .position(|&b| !is_white(b))
-        .unwrap_or(bytes.len());
-    &bytes[skip..]
 }
 
 /// PDF white-space characters (ISO 32000-1, 7.2.2).
@@ -291,49 +389,54 @@ fn is_delimiter(b: u8) -> bool {
 }
 
 /// Flate as the library reads it: raw deflate after a valid zlib header,
-/// and once more from a zeroed window if the first pass fails.
-fn flate(data: &[u8], cap: u64, keep: bool) -> Result<Output, ReaderError> {
-    let body = match data {
+/// and once more from a zeroed window if the first pass fails. When both
+/// fail, the library keeps what the second pass gave.
+fn flate(data: &[u8], cap: u64, keep: bool) -> Result<Step, ReaderError> {
+    let (header, body) = match data {
         [cmf, flg, body @ ..]
             if cmf & 0x0f == 0x08
                 && (u16::from(*cmf) << 8 | u16::from(*flg)).is_multiple_of(31)
                 && flg & 0x20 == 0 =>
         {
-            body
+            (2, body)
         }
-        _ => data,
+        _ => (0, data),
     };
-    match inflate(body, cap, keep, false)? {
-        Ok(out) => Ok(out),
-        Err(partial) => {
-            let retry = inflate(body, cap, keep, true)?;
-            // The library keeps the partial output when both passes fail.
-            Ok(retry.unwrap_or(partial))
-        }
-    }
+    let (first, read) = inflate(body, cap, keep, false)?;
+    let (out, read) = if let Ok(out) = first {
+        (out, read)
+    } else {
+        let (retry, again) = inflate(body, cap, keep, true)?;
+        (retry.unwrap_or_else(|partial| partial), read.max(again))
+    };
+    Ok(Step {
+        out,
+        consumed: header + read,
+    })
 }
 
-/// One inflate pass. `Ok(Err(..))` is a corrupt stream, with what it gave
-/// before failing.
+/// One inflate pass, and how much of `data` it read. `Err(..)` inside is
+/// a corrupt stream, with what it gave before failing.
 fn inflate(
-    mut data: &[u8],
+    data: &[u8],
     cap: u64,
     keep: bool,
     zero_window: bool,
-) -> Result<Result<Output, Output>, ReaderError> {
+) -> Result<(Result<Output, Output>, usize), ReaderError> {
     let mut inflater = Decompress::new(false);
     if zero_window && inflater.set_dictionary(&ZERO_WINDOW).is_err() {
-        return Ok(Err(Output::Counted(0)));
+        return Ok((Err(Output::Counted(0)), 0));
     }
+    let mut rest = data;
     let mut buffer = vec![0u8; 16 * 1024];
     let mut kept = Vec::new();
     let mut produced: u64 = 0;
     loop {
         let (before_in, before_out) = (inflater.total_in(), inflater.total_out());
-        let result = inflater.decompress(data, &mut buffer, FlushDecompress::Finish);
-        let consumed = usize::try_from(inflater.total_in() - before_in).unwrap_or(data.len());
+        let result = inflater.decompress(rest, &mut buffer, FlushDecompress::Finish);
+        let consumed = usize::try_from(inflater.total_in() - before_in).unwrap_or(rest.len());
         let made = usize::try_from(inflater.total_out() - before_out).unwrap_or(0);
-        data = data.get(consumed..).unwrap_or_default();
+        rest = rest.get(consumed..).unwrap_or_default();
         produced += made as u64;
         if produced > cap {
             return Err(bomb(cap));
@@ -341,17 +444,11 @@ fn inflate(
         if keep {
             kept.extend_from_slice(&buffer[..made]);
         }
-        let mut out = || {
-            if keep {
-                Output::Kept(std::mem::take(&mut kept))
-            } else {
-                Output::Counted(produced)
-            }
-        };
+        let read = data.len() - rest.len();
         match result {
             Ok(Status::Ok | Status::BufError) if consumed != 0 || made != 0 => {}
-            Ok(_) => return Ok(Ok(out())),
-            Err(_) => return Ok(Err(out())),
+            Ok(_) => return Ok((Ok(Output::of(keep, kept, produced)), read)),
+            Err(_) => return Ok((Err(Output::of(keep, kept, produced)), read)),
         }
     }
 }
@@ -360,17 +457,19 @@ fn inflate(
 /// early change unless the parameters say otherwise. Both settings are
 /// tried, as the parameters are not read here, and the larger result
 /// counts.
-fn lzw(data: &[u8], cap: u64, keep: bool) -> Result<Output, ReaderError> {
+fn lzw(data: &[u8], cap: u64, keep: bool) -> Result<Step, ReaderError> {
     let early = lzw_pass(data, cap, keep, true)?;
     let late = lzw_pass(data, cap, keep, false)?;
-    Ok(if late.len() > early.len() {
-        late
+    let consumed = early.consumed.max(late.consumed);
+    let out = if late.out.len() > early.out.len() {
+        late.out
     } else {
-        early
-    })
+        early.out
+    };
+    Ok(Step { out, consumed })
 }
 
-fn lzw_pass(data: &[u8], cap: u64, keep: bool, early_change: bool) -> Result<Output, ReaderError> {
+fn lzw_pass(data: &[u8], cap: u64, keep: bool, early_change: bool) -> Result<Step, ReaderError> {
     const CLEAR: usize = 256;
     const EOD: usize = 257;
     const MAX_ENTRIES: usize = 4096;
@@ -439,10 +538,9 @@ fn lzw_pass(data: &[u8], cap: u64, keep: bool, early_change: bool) -> Result<Out
             _ => break,
         }
     }
-    Ok(if keep {
-        Output::Kept(out)
-    } else {
-        Output::Counted(produced)
+    Ok(Step {
+        out: Output::of(keep, out, produced),
+        consumed: bits.bit.div_ceil(8),
     })
 }
 
@@ -471,7 +569,7 @@ impl<'a> BitReader<'a> {
 
 /// Run-length decoding (ISO 32000-1, 7.4.5), ending at the end code or at
 /// a run cut short, as the library does.
-fn run_length(data: &[u8], cap: u64, keep: bool) -> Result<Output, ReaderError> {
+fn run_length(data: &[u8], cap: u64, keep: bool) -> Result<Step, ReaderError> {
     let mut out = Vec::new();
     let mut produced: u64 = 0;
     let mut i = 0;
@@ -505,19 +603,20 @@ fn run_length(data: &[u8], cap: u64, keep: bool) -> Result<Output, ReaderError> 
             return Err(bomb(cap));
         }
     }
-    Ok(if keep {
-        Output::Kept(out)
-    } else {
-        Output::Counted(produced)
+    Ok(Step {
+        out: Output::of(keep, out, produced),
+        consumed: i,
     })
 }
 
 /// `ASCIIHex` decoding: never longer than its input.
-fn ascii_hex(data: &[u8]) -> Vec<u8> {
+fn ascii_hex(data: &[u8]) -> Step {
     let mut out = Vec::with_capacity(data.len() / 2);
     let mut high: Option<u8> = None;
-    for &b in data {
+    let mut consumed = data.len();
+    for (i, &b) in data.iter().enumerate() {
         if b == b'>' {
+            consumed = i + 1;
             break;
         }
         let Some(v) = (b as char).to_digit(16) else {
@@ -534,15 +633,19 @@ fn ascii_hex(data: &[u8]) -> Vec<u8> {
     if let Some(h) = high {
         out.push(h << 4);
     }
-    out
+    Step {
+        out: Output::Kept(out),
+        consumed,
+    }
 }
 
 /// ASCII85 decoding: `z` stands for four zero bytes, so the output can be
 /// four times the input, and is capped.
-fn ascii_85(data: &[u8], cap: u64) -> Result<Vec<u8>, ReaderError> {
+fn ascii_85(data: &[u8], cap: u64) -> Result<Step, ReaderError> {
     let mut out = Vec::new();
     let mut group = [0u8; 5];
     let mut n = 0;
+    let mut consumed = data.len();
     let push = |out: &mut Vec<u8>, bytes: &[u8]| -> Result<(), ReaderError> {
         out.extend_from_slice(bytes);
         if out.len() as u64 > cap {
@@ -551,9 +654,12 @@ fn ascii_85(data: &[u8], cap: u64) -> Result<Vec<u8>, ReaderError> {
             Ok(())
         }
     };
-    for &b in data {
+    for (i, &b) in data.iter().enumerate() {
         match b {
-            b'~' => break,
+            b'~' => {
+                consumed = i + 1;
+                break;
+            }
             b'z' if n == 0 => push(&mut out, &[0; 4])?,
             b'!'..=b'u' => {
                 group[n] = b - b'!';
@@ -570,7 +676,10 @@ fn ascii_85(data: &[u8], cap: u64) -> Result<Vec<u8>, ReaderError> {
         group[n..].fill(84);
         push(&mut out, &base85(group).to_be_bytes()[..n - 1])?;
     }
-    Ok(out)
+    Ok(Step {
+        out: Output::Kept(out),
+        consumed,
+    })
 }
 
 fn base85(group: [u8; 5]) -> u32 {
@@ -590,6 +699,13 @@ mod tests {
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
         encoder.write_all(bytes).unwrap();
         encoder.finish().unwrap()
+    }
+
+    fn kept(step: Step) -> Vec<u8> {
+        match step.out {
+            Output::Kept(bytes) => bytes,
+            Output::Counted(_) => panic!("not kept"),
+        }
     }
 
     fn small() -> PdfLimits {
@@ -667,9 +783,9 @@ mod tests {
 
     #[test]
     fn ascii_decoders_match_the_standard() {
-        assert_eq!(ascii_hex(b"48 65 6c6C6f7>"), b"Hellop");
-        assert_eq!(ascii_85(b"87cURDZ~>", 100).unwrap(), b"Hello");
-        assert_eq!(ascii_85(b"z~>", 100).unwrap(), [0; 4]);
+        assert_eq!(kept(ascii_hex(b"48 65 6c6C6f7>")), b"Hellop");
+        assert_eq!(kept(ascii_85(b"87cURDZ~>", 100).unwrap()), b"Hello");
+        assert_eq!(kept(ascii_85(b"z~>", 100).unwrap()), [0; 4]);
     }
 
     #[test]
@@ -682,24 +798,212 @@ mod tests {
 
     #[test]
     fn many_streams_without_an_end_are_checked_in_linear_time() {
-        let mut data = b">>stream\n".repeat(200_000);
-        data.extend(std::iter::repeat_n(b'x', 1 << 20));
-        let started = std::time::Instant::now();
-        // Each stream runs to the end of the file, so together they count
-        // as a bomb; what matters is that the answer comes quickly.
-        let checked = check_streams(&data, &PdfLimits::default());
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        let quick = |data: &[u8]| {
+            let started = std::time::Instant::now();
+            let checked = check_streams(data, &PdfLimits::default());
+            assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+            checked
+        };
+        // Outside objects, no stream is read: each is refused at once.
+        let mut bare = b">>stream\n".repeat(200_000);
+        bare.extend(std::iter::repeat_n(b'x', 1 << 20));
+        assert!(matches!(quick(&bare), Err(ReaderError::MalformedPdf(_))));
+        // Streams with nothing to end them: the library cannot read them.
+        let mut open = b"1 0 obj << /Length 5 >>stream\n".repeat(200_000);
+        open.extend(std::iter::repeat_n(b'x', 1 << 20));
+        assert!(quick(&open).is_ok());
+        // Streams whose lengths are references and whose data all runs
+        // to one distant end: each is read to it, and the budget ends the
+        // check long before that adds up.
+        let mut far = b"1 0 obj << /Length 5 0 R >>stream\n".repeat(200_000);
+        far.extend(std::iter::repeat_n(b'x', 1 << 20));
+        far.extend_from_slice(b"\nendstream");
+        assert!(matches!(quick(&far), Err(ReaderError::MalformedPdf(_))));
+    }
+
+    /// A Flate bomb `data` inflates to past [`small`]'s stream cap, written
+    /// in hex for chains that start with `/AHx`.
+    fn bomb_data() -> (Vec<u8>, Vec<u8>) {
+        let flate = zlib(&vec![0; 2 << 20]);
+        let hex = flate.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        (flate, hex.into_bytes())
+    }
+
+    fn object(dict: &str, between: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = format!("1 0 obj\n<< {dict} /Length {} >>", data.len()).into_bytes();
+        out.extend_from_slice(between);
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        out
+    }
+
+    fn refused(data: &[u8]) -> bool {
+        check_streams(data, &small()).is_err()
+    }
+
+    #[test]
+    fn a_stream_is_found_where_the_library_finds_it() {
+        let (flate, _) = bomb_data();
+        // Blanks after the keyword, before its end of line.
+        assert!(refused(&object(
+            "/Filter /FlateDecode",
+            b"\nstream  \n",
+            &flate
+        )));
+        assert!(refused(&object(
+            "/Filter /FlateDecode",
+            b"\nstream\t\r\n",
+            &flate
+        )));
+        // A comment between the dictionary and the keyword.
+        assert!(refused(&object(
+            "/Filter /FlateDecode",
+            b" % note\nstream\n",
+            &flate
+        )));
+    }
+
+    #[test]
+    fn filters_are_read_as_the_library_reads_them() {
+        let (_, hex) = bomb_data();
+        let between = b"\nstream\n";
+        // `/F` names the filters too, and comes first.
+        assert!(refused(&object("/F [/AHx /Fl]", between, &hex)));
+        // Escaped names.
+        assert!(refused(&object("/Fil#74er [/AHx /Fl]", between, &hex)));
+        assert!(refused(&object(
+            "/Filter [/AHx /Fl#61teDecode]",
+            between,
+            &hex
+        )));
+        // A `/Filter` in a nested dictionary or a string before the real one.
+        assert!(refused(&object(
+            "/DecodeParms << /Filter /Fl >> /Filter [/AHx /Fl]",
+            between,
+            &hex
+        )));
+        assert!(refused(&object(
+            "/S (/Filter /Fl) /Filter [/AHx /Fl]",
+            between,
+            &hex
+        )));
+        // Brackets inside a string after the filters.
+        assert!(refused(&object(
+            "/Filter [/AHx /Fl] /X (<<)",
+            between,
+            &hex
+        )));
+        // A comment inside the filter list.
+        assert!(refused(&object(
+            "/Filter [/AHx % hex\n /Fl]",
+            between,
+            &hex
+        )));
+        // Filters behind a reference cannot be checked.
+        assert!(refused(&object("/Filter 5 0 R", between, b"plain")));
+        assert!(refused(&object("/Filter [/AHx 5 0 R]", between, b"plain")));
+        // A well-formed stream with the same filters and a small result passes.
+        let small_hex = zlib(&[0; 100]).iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        assert!(!refused(&object(
+            "/Filter [/AHx /Fl]",
+            between,
+            small_hex.as_bytes()
+        )));
+    }
+
+    #[test]
+    fn data_runs_to_the_length_past_a_word_endstream_inside_it() {
+        // A stored block holding the word, then the bomb, in one deflate
+        // stream: the library takes `/Length` bytes, not the first word.
+        let word = b"\nendstream\n";
+        let mut data = vec![0x78, 0x01, 0x00];
+        let len = u16::try_from(word.len()).unwrap();
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(&(!len).to_le_bytes());
+        data.extend_from_slice(word);
+        let mut raw = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        raw.write_all(&vec![0; 2 << 20]).unwrap();
+        data.extend_from_slice(&raw.finish().unwrap());
+        assert!(refused(&object(
+            "/Filter /FlateDecode",
+            b"\nstream\n",
+            &data
+        )));
+        // With the length a reference, the data may run to any later end.
+        let mut by_reference =
+            b"1 0 obj\n<< /Filter /FlateDecode /Length 2 0 R >>\nstream\n".to_vec();
+        by_reference.extend_from_slice(&data);
+        by_reference.extend_from_slice(b"\nendstream\nendobj\n2 0 obj\n9\nendobj\n");
+        assert!(refused(&by_reference));
+    }
+
+    #[test]
+    fn a_stream_outside_an_object_is_refused() {
+        let (flate, _) = bomb_data();
+        // The library's repair reads object streams at any dictionary.
+        let mut data = b"<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode >>\nstream\n".to_vec();
+        data.extend_from_slice(&zlib(b"1 0 << >>"));
+        data.extend_from_slice(b"\nendstream\n");
         assert!(matches!(
-            checked,
-            Err(ReaderError::DecompressionBomb { .. })
+            check_streams(&data, &small()),
+            Err(ReaderError::MalformedPdf(_))
         ));
+        // Nor does a comment hide one, whatever explains it.
+        let mut commented = b"junk << /Filter /FlateDecode >> % then\nstream\n".to_vec();
+        commented.extend_from_slice(&flate);
+        commented.extend_from_slice(b"\nendstream\n");
+        assert!(refused(&commented));
+    }
+
+    #[test]
+    fn every_filter_counts_towards_the_total() {
+        // A stream inflating to deflate data that inflates to nothing:
+        // empty stored blocks. The first step is the work.
+        let empty_blocks = [0x00u8, 0x00, 0x00, 0xff, 0xff].repeat(200_000);
+        let twice = zlib(&empty_blocks);
+        let one = object("/Filter [/FlateDecode /FlateDecode]", b"\nstream\n", &twice);
         let limits = PdfLimits {
-            max_total_streams: u64::MAX,
+            max_total_streams: 3 << 20,
             ..PdfLimits::default()
         };
-        let started = std::time::Instant::now();
-        assert!(check_streams(&data, &limits).is_ok());
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        assert!(check_streams(&one, &limits).is_ok());
+        assert!(matches!(
+            check_streams(&one.repeat(4), &limits),
+            Err(ReaderError::DecompressionBomb { .. })
+        ));
+    }
+
+    #[test]
+    fn a_flate_stream_that_fails_twice_counts_the_second_pass() {
+        // A fixed-Huffman block copying 3 bytes from 1 back, which fails
+        // the first pass at once, and an empty stored block to end on a
+        // byte; then 2 MiB in blocks that are not final, and a block of
+        // the reserved type, so the second pass fails too, after them.
+        let mut data = vec![0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff];
+        let mut deflate = flate2::Compress::new(flate2::Compression::best(), false);
+        let mut body = Vec::with_capacity(64 << 10);
+        deflate
+            .compress_vec(&vec![0; 2 << 20], &mut body, flate2::FlushCompress::Sync)
+            .unwrap();
+        data.extend_from_slice(&body);
+        data.push(0x07);
+        let one = object("/Filter /FlateDecode", b"\nstream\n", &data);
+        let limits = PdfLimits {
+            max_stream_size: 4 << 20,
+            max_total_streams: 3 << 20,
+            ..PdfLimits::default()
+        };
+        assert!(check_streams(&one, &limits).is_ok());
+        assert!(matches!(
+            check_streams(&one.repeat(2), &limits),
+            Err(ReaderError::DecompressionBomb { .. })
+        ));
     }
 
     #[test]
@@ -714,6 +1018,10 @@ mod tests {
         assert!(is_encrypted(b"trailer << /Root 1 0 R /Encrypt 5 0 R >>"));
         assert!(is_encrypted(b"<</Encrypt<</V 4>>>>"));
         assert!(!is_encrypted(b"<< /EncryptMetadata false >>"));
+        // The library reads names with `#` escapes.
+        assert!(is_encrypted(b"trailer << /Root 1 0 R /Encr#79pt 5 0 R >>"));
+        assert!(is_encrypted(b"<</#45#6e#63#72#79#70#74<</V 4>>>>"));
+        assert!(!is_encrypted(b"<< /Encr#79ptMetadata false >>"));
         assert!(!is_encrypted(b"trailer << /Root 1 0 R >>"));
     }
 }
