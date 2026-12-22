@@ -465,6 +465,11 @@ fn link_from(work: WorkId, key: &TrackerKey, entry: &ListEntry, now: SystemTime)
     }
 }
 
+/// Whether `link` mirrors anything of its entry: a sync saw it.
+fn mirrors_something(link: &TrackerLink) -> bool {
+    link.status.is_some() || link.remote_progress.is_some()
+}
+
 /// Whether two links say the same, ignoring when they were synced.
 fn same_state(a: &TrackerLink, b: &TrackerLink) -> bool {
     (&a.remote_id, a.status, a.score, a.remote_progress)
@@ -1136,13 +1141,60 @@ impl Engine {
             links.insert(work, link);
             links_changed = true;
         }
+        // A link that mirrors nothing yet (moved to another entry by the
+        // user, which dropped what was queued for the old one, or made by
+        // placing a download) is a work linked just now: once its entry is
+        // in the lists, it catches up or is asked about exactly as one
+        // linked by its title. A change queued for it since decides by
+        // itself, against no base (below).
+        let queued: BTreeSet<WorkId> = store
+            .outbox_dequeue(key, usize::MAX >> 1)?
+            .into_iter()
+            .filter_map(|o| o.work())
+            .collect();
+        let asked: BTreeSet<WorkId> = store.sync_conflicts(key)?.iter().map(|c| c.work).collect();
+        for (work, link) in &mut links {
+            if mirrors_something(link) || queued.contains(work) || asked.contains(work) {
+                continue;
+            }
+            let Some(entry) = work_key(work, link).and_then(|wk| {
+                remote
+                    .entries
+                    .iter()
+                    .find(|e| e.media.kind == wk.kind && e.media.id == wk.id)
+            }) else {
+                continue;
+            };
+            let read = counted_read(store, *work, owner.as_ref(), None)?;
+            let untouched =
+                entry.progress.count == 0 && entry.status == tracker::ListStatus::Planning;
+            if untouched && read > entry.progress.count {
+                let update = ProgressUpdate {
+                    chapters: read,
+                    volumes: None,
+                    status: None,
+                };
+                store.outbox_enqueue_for(
+                    *work,
+                    key,
+                    Some(&account),
+                    update,
+                    Timestamp::from_system_time(now),
+                )?;
+            }
+            *link = link_from(*work, key, entry, now);
+            store.set_link(link.clone())?;
+            links_changed = true;
+        }
         let by_work: BTreeMap<WorkId, WorkKey> = links
             .iter()
             .filter_map(|(w, l)| Some((*w, work_key(w, l)?)))
             .collect();
         // What the last sync saw, field by field (ADR 0016): a work waiting
         // for the user keeps the base its conflict was found against; else
-        // the lists the last pass kept; else what the link mirrors.
+        // the lists the last pass kept; else what the link mirrors. A link
+        // that mirrors nothing has no base: whatever the lists held for its
+        // entry, nothing is known of this device's side of it.
         let waiting: BTreeMap<WorkId, SyncConflict> = store
             .sync_conflicts(key)?
             .into_iter()
@@ -1190,10 +1242,13 @@ impl Engine {
                     device: c.base.device,
                 })
                 .or_else(|| {
-                    seen.get(wk).or(mirrored.as_ref()).map(|b| Base {
-                        device: device_bases.get(work).copied(),
-                        ..*b
-                    })
+                    mirrors_something(link)
+                        .then(|| seen.get(wk).or(mirrored.as_ref()))
+                        .flatten()
+                        .map(|b| Base {
+                            device: device_bases.get(work).copied(),
+                            ..*b
+                        })
                 });
             // This device's own reading: what it would send, and what can
             // or cannot follow the tracker down.

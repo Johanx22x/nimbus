@@ -291,7 +291,9 @@ impl Store {
     /// Creates or replaces the link between `link.work` and `link.tracker`.
     /// A work has at most one link per tracker. Moved to another entry,
     /// the link keeps nothing of the old one: no cover, device base,
-    /// rewatch or held sync conflict, which were all about that entry. A user's earlier
+    /// rewatch, held sync conflict or queued tracker change of the work
+    /// (any account's), which were all about that entry; the next sync
+    /// treats the work as linked just now (ADR 0016). A user's earlier
     /// unlink ([`Store::unlink_by_user`]) no longer holds once the work is
     /// linked again.
     ///
@@ -301,17 +303,22 @@ impl Store {
     pub fn set_link(&self, link: TrackerLink) -> Result<()> {
         self.write(move |tx| {
             require_work(tx, link.work)?;
-            // A conflict held for the old entry does not apply to the new.
-            tx.execute(
-                "DELETE FROM sync_conflicts WHERE tracker = ?2 AND work_id = ?1
-                   AND EXISTS (SELECT 1 FROM tracker_links
-                               WHERE work_id = ?1 AND tracker = ?2 AND remote_id != ?3)",
-                params![
-                    link.work.raw(),
-                    link.tracker.as_str(),
-                    link.remote_id.as_str()
-                ],
-            )?;
+            // A conflict held for the old entry does not apply to the new,
+            // and neither do the changes queued for it.
+            for table in ["sync_conflicts", "outbox"] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE tracker = ?2 AND work_id = ?1
+                           AND EXISTS (SELECT 1 FROM tracker_links
+                                       WHERE work_id = ?1 AND tracker = ?2 AND remote_id != ?3)"
+                    ),
+                    params![
+                        link.work.raw(),
+                        link.tracker.as_str(),
+                        link.remote_id.as_str()
+                    ],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO tracker_links
                      (work_id, tracker, remote_id, status, score, remote_progress, synced_at)

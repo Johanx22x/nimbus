@@ -81,7 +81,12 @@ some progress is asked, never taken as the higher.
 **Linking.** A work linked as it is first seen on the tracker catches up
 by itself only over an entry with no progress that is still planned.
 At or below the tracker it is only linked; above any other tracker value
-it is asked about, since the tracker may have been reset on purpose.
+it is asked about, since the tracker may have been reset on purpose. A
+link the user moves to another entry, or one placing a download makes,
+goes the same way: moving drops what was queued for the old entry, and
+the first pass that finds the new entry treats the work as linked just
+then. A change queued after the link moved and before that pass is
+weighed against no base, never against the lists last seen.
 
 **Asking.** A work the rules cannot settle is a conflict, stored per
 work and account (`sync_conflicts`, schema version 5) with the base,

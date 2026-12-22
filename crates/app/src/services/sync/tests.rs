@@ -2469,3 +2469,111 @@ fn a_work_the_user_unlinked_is_not_linked_again_by_title() {
         "title matching links it again"
     );
 }
+
+/// The progress counts written to the tracker's entry `id`.
+fn counts_sent_to(f: &Fixture, id: u64) -> Vec<u32> {
+    f.fake
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            FakeWrite::UpdateEntry(u) if u.media == RemoteId(id) => u.progress.map(|p| p.count),
+            _ => None,
+        })
+        .collect()
+}
+
+/// "Lantern Atlas" linked to entry 10 and read to 3 here, with the
+/// update still queued; then the user moves its link to entry 20, which
+/// the tracker has as `status` at `count`, as settling a download's link
+/// conflict does (`LinkChoice::Picked`).
+fn relinked_with_reading_queued(f: &Fixture, e: &mut Engine, status: ListStatus, count: u32) {
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        20,
+        "Lantern Atlas Side Story",
+        status,
+        count,
+    ));
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    assert_eq!(f.store.outbox_dequeue(e.key(), 10).unwrap().len(), 1);
+    f.store
+        .set_link(TrackerLink {
+            work: atlas(f),
+            tracker: e.key().clone(),
+            remote_id: convert::to_domain_remote(RemoteId(20)),
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+        })
+        .unwrap();
+}
+
+/// A change queued for the entry a work was linked to never goes to the
+/// entry the user moved the link to (ADR 0016, linking): over an entry
+/// with some progress, reading above it is asked about.
+#[test]
+fn a_relinked_work_asks_before_its_reading_goes_to_the_new_entry() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Current, 1);
+    let report = e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), Vec::<u32>::new(), "nothing sent");
+    assert_eq!(counts_sent_to(&f, 10), Vec::<u32>::new());
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (3, 1));
+    // Keeping this device sends the 3, to the new entry.
+    assert!(e.resolve_conflict(atlas(&f), Keep::Device, now()).unwrap());
+    e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), [3]);
+}
+
+/// Over an entry that is planned with no progress, the relinked work
+/// catches up by itself, as a work linked by its title does.
+#[test]
+fn a_relinked_work_catches_up_an_untouched_planned_entry() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Planning, 0);
+    let report = e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), [3]);
+    assert_eq!(counts_sent_to(&f, 10), Vec::<u32>::new());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+}
+
+/// At or below the new entry's progress the work is only linked.
+#[test]
+fn a_relinked_work_at_or_below_the_new_entry_is_only_linked() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Current, 3);
+    let report = e.cycle(now());
+    assert_eq!(update_counts(&f), Vec::<u32>::new());
+    assert_eq!(report.status.conflicts, []);
+    assert_eq!(report.status.pending, 0);
+    let link = f.store.link(atlas(&f), e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_progress, Some(3), "mirrors the new entry");
+}
+
+/// Reading between the relink and the next pass is queued for the new
+/// link, which mirrors nothing yet: it is asked about all the same, never
+/// sent because the lists last seen held the new entry.
+#[test]
+fn reading_right_after_a_relink_is_asked_about_too() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    relinked_with_reading_queued(&f, &mut e, ListStatus::Current, 1);
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    assert!(e.record_progress(chapters[3], read(40)).unwrap(), "queued");
+    let report = e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 20), Vec::<u32>::new(), "nothing sent");
+    let c = &report.status.conflicts;
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!((c[0].device.progress, c[0].tracker.progress), (4, 1));
+}

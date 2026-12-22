@@ -1620,7 +1620,10 @@ impl DownloadService {
     /// which sync then does not undo by matching titles
     /// ([`storage::Store::unlink_by_user`]). Then the conflict is no longer shown, and the library is read
     /// again when the link changed. A new link starts with no tracker
-    /// state: the next sync mirrors the entry into it.
+    /// state, and what was queued for the old entry is dropped: the next
+    /// sync treats the work as linked just now (ADR 0016), so its reading
+    /// catches up an untouched planned entry by itself and is asked about
+    /// over any other.
     ///
     /// # Errors
     ///
