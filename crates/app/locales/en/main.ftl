@@ -1071,6 +1071,7 @@ download-failed-no-space = There was not enough free space on the disk.
 download-failed-engine = The download engine stopped it.
 download-error-no-space = Not enough free space: it needs { $needed } and { $available } is free, and { $margin } must stay free.
 download-error-already-added = This torrent is already in your downloads.
+download-error-in-library = This torrent is done and in your library: play it from there.
 download-error-not-found = That download is gone.
 download-error-feed-gone = The feed this came from was deleted or turned off, so the torrent cannot be fetched.
 download-error-not-now = That cannot be done with the download as it is now.

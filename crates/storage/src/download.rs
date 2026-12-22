@@ -592,13 +592,38 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] if the download was removed;
-    /// [`Error::NotFound`] if it or one of the files does not exist.
+    /// As [`Store::download_select_anime_files`].
     pub fn download_select_files(&self, id: DownloadId, indices: &[u32]) -> Result<()> {
-        let indices = indices.to_vec();
+        let files: Vec<(u32, Option<AnimeFile>)> = indices.iter().map(|&i| (i, None)).collect();
+        self.download_select_anime_files(id, &files)
+    }
+
+    /// Selects more files of a download, as [`Store::download_select_files`],
+    /// recording what each is in an anime torrent where it was not
+    /// recorded yet: a file added to a download after it started has no
+    /// role until then. A file that has one keeps it. Videos are recorded
+    /// before the companions that name them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the download was removed, a record is for a
+    /// download that is not anime, or a companion names a file that is
+    /// not one of its videos; [`Error::NotFound`] if the download or one
+    /// of the files does not exist.
+    pub fn download_select_anime_files(
+        &self,
+        id: DownloadId,
+        files: &[(u32, Option<AnimeFile>)],
+    ) -> Result<()> {
+        let mut files = files.to_vec();
+        // Videos before their companions, which name them.
+        files.sort_by_key(|(_, a)| a.and_then(|a| a.companion_of).is_some());
         self.write(move |tx| {
             live_state(tx, id)?;
-            for index in indices {
+            if files.iter().any(|(_, a)| a.is_some()) && kind_in(tx, id)? != MediaKind::Anime {
+                return Err(Error::Invalid("only an anime file has a role".into()));
+            }
+            for (index, anime) in files {
                 let size: Option<(i64, bool)> = tx
                     .query_row(
                         "SELECT size, selected FROM download_files
@@ -613,6 +638,9 @@ impl Store {
                         id: i64::from(index),
                     });
                 };
+                if let Some(a) = anime {
+                    record_anime(tx, id, index, a)?;
+                }
                 if selected {
                     continue;
                 }
@@ -1059,6 +1087,49 @@ fn kind_in(tx: &Transaction<'_>, id: DownloadId) -> Result<MediaKind> {
     )?;
     kind.parse()
         .map_err(|e: domain::ParseError| Error::Invalid(e.to_string()))
+}
+
+/// Records what file `index` of download `id` is, unless it has a role.
+fn record_anime(tx: &Transaction<'_>, id: DownloadId, index: u32, a: AnimeFile) -> Result<()> {
+    if a.companion_of.is_some() && !a.role.is_companion() {
+        return Err(Error::Invalid(format!(
+            "file {index} goes with a video, but is not a subtitle, audio or font file"
+        )));
+    }
+    if let Some(of) = a.companion_of {
+        let video: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM download_files
+                            WHERE download_id = ?1 AND file_index = ?2 AND role = 'video')",
+            params![id.raw(), of],
+            |r| r.get(0),
+        )?;
+        if !video {
+            return Err(Error::Invalid(format!(
+                "file {index} goes with file {of}, which is not a video of the torrent"
+            )));
+        }
+    }
+    let episodes = a.episodes.map(|e| {
+        (
+            i64::from(e.start().number().thousandths()),
+            i64::from(e.end().number().thousandths()),
+        )
+    });
+    tx.execute(
+        "UPDATE download_files
+            SET role = ?3, companion_of = ?4, season = ?5, episode_from = ?6, episode_to = ?7
+          WHERE download_id = ?1 AND file_index = ?2 AND role IS NULL",
+        params![
+            id.raw(),
+            index,
+            a.role.as_str(),
+            a.companion_of,
+            a.season.map(Season::get),
+            episodes.map(|e| e.0),
+            episodes.map(|e| e.1),
+        ],
+    )?;
+    Ok(())
 }
 
 fn insert_files(tx: &Transaction<'_>, id: DownloadId, files: &[FileRow]) -> Result<()> {

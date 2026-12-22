@@ -128,51 +128,16 @@ impl DownloadService {
     pub fn play_more(&self, id: DownloadId, files: &[usize]) -> Result<(), DownloadError> {
         self.act(|this, inner, after| {
             let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
-            let download = tracked.row.download.clone();
-            if download.purpose != DownloadPurpose::Cache {
+            if tracked.row.download.purpose != DownloadPurpose::Cache {
                 return Err(DownloadError::InvalidSelection);
             }
-            let state = tracked.state();
-            // Done seeding, it keeps its files, and the engine reopens it
-            // for the new ones.
-            if !matches!(
-                state,
-                DownloadState::Downloading
-                    | DownloadState::Paused
-                    | DownloadState::Seeding
-                    | DownloadState::Done
-            ) {
-                return Err(DownloadError::NotResumable);
-            }
-            let indices: Vec<u32> = files
+            let files: Vec<(u32, Option<domain::download::AnimeFile>)> = files
                 .iter()
-                .map(|&i| u32::try_from(i).map_err(|_| DownloadError::InvalidSelection))
-                .collect::<Result<_, _>>()?;
+                .map(|&i| u32::try_from(i).map(|i| (i, None)))
+                .collect::<Result<_, _>>()
+                .map_err(|_| DownloadError::InvalidSelection)?;
             // A file the torrent does not have: the engine refuses it.
-            let stored = this.store.download_files(id)?;
-            if indices
-                .iter()
-                .all(|i| stored.iter().any(|f| f.index == *i && f.selected))
-            {
-                return Ok(());
-            }
-            let engine = this.ensure_engine(inner, after)?;
-            let mut selected: Vec<usize> = stored
-                .iter()
-                .filter(|f| f.selected)
-                .filter_map(|f| usize::try_from(f.index).ok())
-                .chain(files.iter().copied())
-                .collect();
-            selected.sort_unstable();
-            selected.dedup();
-            // The engine first: refused there, nothing is recorded.
-            engine.select(download.info_hash, &selected)?;
-            this.store.download_select_files(id, &indices)?;
-            if state == DownloadState::Paused {
-                engine.resume(download.info_hash)?;
-            }
-            // Coming again: not complete until the new files are in.
-            this.set_state(inner, id, DownloadState::Downloading, None)
+            this.add_files_locked(inner, after, id, &files)
         })
     }
 

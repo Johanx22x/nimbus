@@ -1189,3 +1189,249 @@ fn a_keep_failed_before_its_move_stays_cached_and_after_it_is_kept() {
     assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
     assert!(state.join(format!("{}.state", fx.hash(id))).is_file());
 }
+
+/// [`anime_request`] asking for `selected`, with only their roles, as
+/// the file selection records them.
+fn pick(seed: u8, purpose: DownloadPurpose, selected: &[usize]) -> StartRequest {
+    let mut r = anime_request(seed, purpose);
+    r.selected = selected.to_vec();
+    r.anime.retain(|i, _| selected.contains(i));
+    r
+}
+
+/// The bytes the engine fetches of `id`.
+fn engine_selected(fx: &Fixture, id: DownloadId) -> Option<u64> {
+    let hash = fx.hash(id);
+    fx.launcher
+        .engine()
+        .stats()
+        .into_iter()
+        .find(|s| s.info_hash == hash)
+        .map(|s| s.selected_bytes)
+}
+
+/// Play on episode 2 of a batch cached for episode 1 joins its
+/// download: one download, the new video and its role recorded, fetched
+/// from where it is.
+#[test]
+fn play_on_another_episode_of_a_cached_batch_starts_nothing_new() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx
+        .service
+        .start(pick(30, DownloadPurpose::Cache, &[0, 1]))
+        .unwrap();
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+    assert_eq!(fx.store.download_files(id).unwrap()[2].anime, None);
+    let joined = fx
+        .service
+        .start(pick(30, DownloadPurpose::Cache, &[2]))
+        .unwrap();
+    assert_eq!(joined, id, "the same download");
+    assert_eq!(fx.store.downloads().unwrap().len(), 1);
+    let d = fx.stored(id);
+    assert_eq!(d.purpose, DownloadPurpose::Cache);
+    assert_eq!(d.state, DownloadState::Downloading);
+    assert_eq!(d.selected_bytes, 8 * PIECE as u64 + 100);
+    assert_eq!(engine_selected(&fx, id), Some(8 * PIECE as u64 + 100));
+    let files = fx.store.download_files(id).unwrap();
+    assert!(files.iter().all(|f| f.selected), "{files:?}");
+    let two = files[2].anime.expect("its role recorded");
+    assert_eq!(two.role, FileRole::Video);
+    assert_eq!(
+        two.episodes,
+        domain::episode::EpisodeNumber::whole(2).map(domain::episode::EpisodeRange::single)
+    );
+    // The roles recorded at the start stay as they were.
+    assert_eq!(
+        files[1].anime.map(|a| (a.role, a.companion_of)),
+        Some((FileRole::Subtitle, Some(0)))
+    );
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+}
+
+/// Play on a cached episode again plays what is there: nothing is
+/// selected, fetched or started again, and a paused one comes again.
+#[test]
+fn play_on_a_cached_episode_again_reuses_it() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx
+        .service
+        .start(pick(31, DownloadPurpose::Cache, &[0, 1]))
+        .unwrap();
+    fx.complete(id);
+    let before = fx.stored(id);
+    let again = fx
+        .service
+        .start(pick(31, DownloadPurpose::Cache, &[0, 1]))
+        .unwrap();
+    assert_eq!(again, id);
+    let after = fx.stored(id);
+    assert_eq!(after.state, DownloadState::Seeding);
+    assert_eq!(after.selected_bytes, before.selected_bytes);
+    assert_eq!(fx.store.downloads().unwrap().len(), 1);
+    // Done seeding, it is played from its files as they are.
+    fx.launcher.engine().stop_seeding(fx.hash(id)).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    assert_eq!(
+        fx.service
+            .start(pick(31, DownloadPurpose::Cache, &[0]))
+            .unwrap(),
+        id
+    );
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    // Left unfinished and paused at a restart: played again, it comes.
+    let other = fx
+        .service
+        .start(pick(32, DownloadPurpose::Cache, &[0, 1]))
+        .unwrap();
+    let fx = fx.restart();
+    assert_eq!(fx.stored(other).state, DownloadState::Paused);
+    assert_eq!(
+        fx.service
+            .start(pick(32, DownloadPurpose::Cache, &[0, 1]))
+            .unwrap(),
+        other
+    );
+    assert_eq!(fx.stored(other).state, DownloadState::Downloading);
+}
+
+/// Download on a cached torrent keeps it: the files chosen are added,
+/// and the download moves to the library, nothing fetched again.
+#[test]
+fn download_of_a_cached_torrent_keeps_it_with_the_files_chosen() {
+    let fx = Fixture::with_cache(ROOMY);
+    fx.service.reconcile().unwrap();
+    let id = fx
+        .service
+        .start(pick(33, DownloadPurpose::Cache, &[0, 1]))
+        .unwrap();
+    fx.complete(id);
+    let kept = fx
+        .service
+        .start(pick(33, DownloadPurpose::Download, &[2]))
+        .unwrap();
+    assert_eq!(kept, id);
+    assert_eq!(fx.store.downloads().unwrap().len(), 1);
+    let d = fx.stored(id);
+    assert_eq!(d.purpose, DownloadPurpose::Download);
+    assert_eq!(
+        d.state,
+        DownloadState::Downloading,
+        "episode 2 still to come"
+    );
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+    let files = fx.store.download_files(id).unwrap();
+    assert!(files.iter().all(|f| f.selected), "{files:?}");
+    assert_eq!(files[2].anime.map(|a| a.role), Some(FileRole::Video));
+    // Nothing new to choose: kept as it is.
+    let fx2 = Fixture::with_cache(ROOMY);
+    fx2.service.reconcile().unwrap();
+    let id = fx2
+        .service
+        .start(pick(34, DownloadPurpose::Cache, &[0, 1]))
+        .unwrap();
+    fx2.complete(id);
+    assert_eq!(
+        fx2.service
+            .start(pick(34, DownloadPurpose::Download, &[0, 1]))
+            .unwrap(),
+        id
+    );
+    let d = fx2.stored(id);
+    assert_eq!(d.purpose, DownloadPurpose::Download);
+    assert_eq!(d.state, DownloadState::Placing);
+}
+
+/// Play on an episode of a library download joins it, which places it
+/// as before; one the user paused stays paused for a Download, and
+/// comes again for a Play.
+#[test]
+fn play_on_a_library_download_joins_it() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx
+        .service
+        .start(pick(35, DownloadPurpose::Download, &[0, 1]))
+        .unwrap();
+    fx.service.pause(id).unwrap();
+    assert_eq!(
+        fx.service
+            .start(pick(35, DownloadPurpose::Download, &[0]))
+            .unwrap(),
+        id
+    );
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+    assert_eq!(
+        fx.service
+            .start(pick(35, DownloadPurpose::Cache, &[0, 1]))
+            .unwrap(),
+        id
+    );
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    fx.service.pause(id).unwrap();
+    assert_eq!(
+        fx.service
+            .start(pick(35, DownloadPurpose::Download, &[2]))
+            .unwrap(),
+        id
+    );
+    let d = fx.stored(id);
+    assert_eq!(d.purpose, DownloadPurpose::Download, "never cached");
+    assert_eq!(d.state, DownloadState::Downloading);
+    assert_eq!(engine_selected(&fx, id), Some(8 * PIECE as u64 + 100));
+}
+
+/// A download done is in the library only: Play and more files say so,
+/// and a failed one takes nothing; neither is started again.
+#[test]
+fn a_done_or_failed_download_is_not_joined() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx
+        .service
+        .start(pick(36, DownloadPurpose::Download, &[0, 1]))
+        .unwrap();
+    fx.store
+        .download_set_state(id, DownloadState::Done, None, fx.clock.wall())
+        .unwrap();
+    let fx = fx.restart();
+    assert!(matches!(
+        fx.service.start(pick(36, DownloadPurpose::Cache, &[0])),
+        Err(DownloadError::InLibrary(found)) if found == id
+    ));
+    assert!(matches!(
+        fx.service.start(pick(36, DownloadPurpose::Download, &[2])),
+        Err(DownloadError::InLibrary(_))
+    ));
+    // Nothing new to download: it is there.
+    assert_eq!(
+        fx.service
+            .start(pick(36, DownloadPurpose::Download, &[0]))
+            .unwrap(),
+        id
+    );
+    assert_eq!(fx.store.downloads().unwrap().len(), 1);
+    let cached = fx
+        .service
+        .start(pick(37, DownloadPurpose::Cache, &[0, 1]))
+        .unwrap();
+    fx.launcher
+        .engine()
+        .fail(fx.hash(cached), torrent::Failure::FolderMissing)
+        .unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(cached).state, DownloadState::Failed);
+    for files in [&[0][..], &[2]] {
+        assert!(matches!(
+            fx.service.start(pick(37, DownloadPurpose::Cache, files)),
+            Err(DownloadError::NotResumable)
+        ));
+    }
+    assert_eq!(fx.store.downloads().unwrap().len(), 2);
+    let english = I18n::new("en");
+    assert_eq!(
+        DownloadError::InLibrary(id).message(&english),
+        "This torrent is done and in your library: play it from there."
+    );
+}

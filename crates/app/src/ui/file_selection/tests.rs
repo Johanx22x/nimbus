@@ -1495,4 +1495,113 @@ mod anime {
         let at = d.cx.update(|window, cx| d.view.read(cx).focused(window));
         assert_eq!(at, Some(1));
     }
+
+    /// The first event of a dialog for `mode` on `m`, `wanted` chosen,
+    /// once it started.
+    fn start_once(
+        cx: &mut TestAppContext,
+        feeds: &Feeds,
+        feed: &crate::feeds::FeedId,
+        downloads: &Downloads,
+        m: &Metainfo,
+        mode: Mode,
+        wanted: Option<EpisodeNumber>,
+    ) -> FilesEvent {
+        let mut d = open(
+            request(feed, m, mode, wanted),
+            backend(feeds, downloads, roomy),
+            cx,
+        );
+        d.choosing();
+        d.click("files-download");
+        d.settle("started", |v| v.started || v.error.is_some());
+        let error = d.view.read_with(d.cx, |v, _| v.error.clone());
+        assert_eq!(error, None, "no error");
+        let events = d.events.borrow().clone();
+        let [event] = events.as_slice() else {
+            panic!("one event: {events:?}");
+        };
+        event.clone()
+    }
+
+    fn selected(downloads: &Downloads, id: DownloadId) -> Vec<u32> {
+        downloads
+            .store
+            .download_files(id)
+            .unwrap()
+            .iter()
+            .filter(|f| f.selected)
+            .map(|f| f.index)
+            .collect()
+    }
+
+    #[gpui::test]
+    fn play_on_another_episode_of_a_cached_batch_joins_its_download(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(10);
+        downloads.publish(&m);
+        let FilesEvent::Play(first) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Play, Some(ep(5)))
+        else {
+            panic!("a play");
+        };
+        assert_eq!(selected(&downloads, first.download), [1, 2, 3, 5, 6]);
+        let FilesEvent::Play(next) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Play, Some(ep(6)))
+        else {
+            panic!("a play");
+        };
+        assert_eq!(next.download, first.download, "the same download");
+        assert_eq!(next.files.video, 4);
+        assert_eq!(selected(&downloads, next.download), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(downloads.store.downloads().unwrap().len(), 1);
+        let files = downloads.store.download_files(next.download).unwrap();
+        let six = files[4].anime.expect("its role recorded");
+        assert_eq!(six.role, FileRole::Video);
+        assert_eq!(
+            six.episodes,
+            Some(domain::episode::EpisodeRange::single(ep(6)))
+        );
+        // The same episode again: played from what is there.
+        let FilesEvent::Play(again) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Play, Some(ep(5)))
+        else {
+            panic!("a play");
+        };
+        assert_eq!(again.download, first.download);
+        assert_eq!(again.files.video, 1);
+        assert_eq!(selected(&downloads, again.download), [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[gpui::test]
+    fn download_of_a_cached_batch_keeps_it(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(11);
+        downloads.publish(&m);
+        // The anime folder there from the start: the engine here keeps
+        // nothing over a restart, which a root made later would cause.
+        std::fs::create_dir_all(downloads.dir.path().join("Anime").join(".engine")).unwrap();
+        let FilesEvent::Play(played) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Play, Some(ep(5)))
+        else {
+            panic!("a play");
+        };
+        // Episodes 5 and 6 chosen, 3 on disk.
+        let FilesEvent::Started(id) =
+            start_once(cx, &feeds, &feed, &downloads, &m, Mode::Download, None)
+        else {
+            panic!("a start");
+        };
+        assert_eq!(id, played.download, "the same download");
+        let stored = downloads.store.download(id).unwrap().unwrap();
+        assert_eq!(stored.purpose, DownloadPurpose::Download, "kept");
+        assert_eq!(selected(&downloads, id), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(downloads.store.downloads().unwrap().len(), 1);
+    }
 }
