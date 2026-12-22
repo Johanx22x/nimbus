@@ -9,6 +9,7 @@
 //! feed here is one the user typed in.
 
 pub mod config;
+pub mod find;
 pub mod keys;
 pub mod service;
 pub mod template;

@@ -845,6 +845,13 @@ impl Services {
         self.store.as_ref()
     }
 
+    /// The key the tracker's links are stored under, when there is a
+    /// tracker.
+    #[must_use]
+    pub fn tracker_key(&self) -> Option<&TrackerKey> {
+        self.tracker_key.as_ref()
+    }
+
     fn send(&self, command: Command) -> bool {
         self.sync.as_ref().is_some_and(|s| s.send(command).is_ok())
     }

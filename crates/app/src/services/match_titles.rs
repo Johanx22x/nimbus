@@ -72,6 +72,24 @@ impl MatchTitles {
         }
     }
 
+    /// The one title of a work only on disk, as the scanner named it,
+    /// cleaned and cut as [`MatchTitles::of`] does. Empty when it has no
+    /// letter or digit.
+    #[must_use]
+    pub fn local(title: &str) -> Self {
+        let title = bounded(title);
+        Self {
+            romaji: (!normalise(&title).is_empty()).then_some(title),
+            ..Self::default()
+        }
+    }
+
+    /// The first title: what a search for the work types by default.
+    #[must_use]
+    pub fn main(&self) -> Option<&str> {
+        self.iter().next()
+    }
+
     /// Every title, in the order of [`MatchTitles::of`].
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         [&self.romaji, &self.english, &self.native]

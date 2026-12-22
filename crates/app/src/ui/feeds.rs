@@ -23,6 +23,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative,
 };
 use sources::{SearchError, feed::FeedError as ParseError, search::TestReport};
+use tracker::secret::{StoreStatus, Unavailable};
 
 use super::{
     ButtonKind, action_button, button,
@@ -232,6 +233,9 @@ pub struct FeedsView {
     /// The list's own focus, for when the opener is gone.
     focus: FocusHandle,
     tests: HashMap<FeedId, RowTest>,
+    /// Where keys go, once the keyring was opened: a save that fell back
+    /// to memory is said above the list.
+    keys: Option<StoreStatus>,
     /// Running tests: dropping one forgets its answer.
     running: HashMap<FeedId, Task<()>>,
     load: Option<Task<()>>,
@@ -250,6 +254,7 @@ impl FeedsView {
             opener: None,
             focus: cx.focus_handle(),
             tests: HashMap::new(),
+            keys: None,
             running: HashMap::new(),
             load: None,
             #[cfg(test)]
@@ -262,10 +267,12 @@ impl FeedsView {
     /// Reads the feeds again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let service = self.service.clone();
-        let read = cx.background_spawn(async move { service.snapshot() });
+        let read =
+            cx.background_spawn(async move { (service.snapshot(), service.key_status_if_open()) });
         self.load = Some(cx.spawn(async move |this, cx| {
-            let snapshot = read.await;
+            let (snapshot, keys) = read.await;
             let _ = this.update(cx, |this, cx| {
+                this.keys = keys;
                 this.tests
                     .retain(|id, _| snapshot.feeds.iter().any(|f| f.id() == id));
                 this.snapshot = Some(snapshot);
@@ -375,6 +382,29 @@ impl FeedsView {
         });
         self.running.insert(id.clone(), task);
         cx.notify();
+    }
+
+    /// Keys kept in memory are lost on quit: said once above the list,
+    /// after a save fell back to memory.
+    fn memory_line(&self, cx: &gpui::App) -> Option<gpui::Div> {
+        let text = match &self.keys {
+            Some(StoreStatus::MemoryOnly(Unavailable::NoService)) => cx.t("feeds-key-memory-only"),
+            Some(StoreStatus::MemoryOnly(_)) => cx.t("feeds-key-memory-locked"),
+            _ => return None,
+        };
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        Some(
+            div()
+                .debug_selector(|| "feeds-keys-in-memory".into())
+                .flex()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .text_size(theme.text.caption)
+                .text_color(c.accent)
+                .child(icon(Icon::Alert, 16.0, c.accent))
+                .child(text),
+        )
     }
 
     /// The file's problem, said once above the list.
@@ -551,6 +581,7 @@ impl Render for FeedsView {
         };
         let writable = snapshot.state.writable();
         let problem = Self::file_problem(&snapshot.state, cx);
+        let memory = self.memory_line(cx);
         let add = cx.entity().downgrade();
         let add_button = action_button("feeds-add", cx.t("feeds-add"), ButtonKind::Primary, cx)
             .debug_selector(|| "feeds-add".into())
@@ -605,6 +636,7 @@ impl Render for FeedsView {
             .flex()
             .flex_col()
             .gap(theme.spacing.md)
+            .children(memory)
             .when_some(problem, |d, text| {
                 d.child(
                     div()
