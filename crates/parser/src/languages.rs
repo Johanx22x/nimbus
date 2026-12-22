@@ -29,8 +29,11 @@
 //!   counts only next to a role marker.
 //!
 //! Untrusted input, as for [`crate::anime`]: the name is cut to
-//! [`MAX_INPUT`] bytes, cleaned the same way, and read in linear time.
-//! Data only: shown to the user, never used to pick a release.
+//! [`MAX_INPUT`] bytes and cleaned the same way. Each language looks
+//! along its own segment for a role, so the read is quadratic in the
+//! words of one segment at worst, a bound the cut keeps small.
+//! Shown to the user, and read by one-click Play (ADR 0030) to match
+//! the user's subtitle languages.
 
 use crate::anime;
 use crate::release::{self, Language, MAX_INPUT};
@@ -605,6 +608,24 @@ mod tests {
                 prop_assert!(!l.audio.iter().chain(&l.subtitles).any(|a| a.language == u.language));
             }
             prop_assert_eq!(read(&name), l.clone());
+        }
+
+        /// Names well past the cap, made of the words the reader looks
+        /// for: it ends, and what lies past the cap changes nothing.
+        #[test]
+        fn long_names_of_language_words_end_and_are_cut(
+            parts in proptest::collection::vec(
+                prop_oneof![
+                    Just("sub"), Just("audio"), Just("en"), Just("es-419"), Just("Latino"),
+                    Just("-"), Just("["), Just("]"), Just(" "), Just("05"), Just("İ"),
+                    Just("ﬀ"), Just("\u{202e}"), Just("--"), Just("pt-br-"),
+                ],
+                0..1500,
+            ),
+        ) {
+            let name: String = parts.concat();
+            let l = read(&name);
+            prop_assert_eq!(read(release::cut(&name, MAX_INPUT)), l);
         }
 
         #[test]
