@@ -779,3 +779,59 @@ fn play_hooks_leave_a_download_as_it_is() {
         Err(DownloadError::NotFound)
     ));
 }
+
+/// Play on another episode of a cached batch adds its files to the
+/// same cached download, which fetches them and then seeds again, never
+/// failing as files missing.
+#[test]
+fn another_episode_of_a_cached_batch_joins_the_same_download() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.cache(10);
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+    let before = fx.stored(id).selected_bytes;
+    fx.service.play_more(id, &[2]).unwrap();
+    let d = fx.stored(id);
+    assert_eq!(d.state, DownloadState::Downloading);
+    assert_eq!(d.selected_bytes, before + 4 * PIECE as u64);
+    let files = fx.store.download_files(id).unwrap();
+    assert!(files.iter().all(|f| f.selected), "{files:?}");
+    fx.service.pump_now();
+    assert_eq!(
+        fx.stored(id).state,
+        DownloadState::Downloading,
+        "the engine fetching again is not files missing"
+    );
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+    assert_eq!(fx.store.downloads().unwrap().len(), 1, "one download");
+    // Asking again for files it has changes nothing.
+    fx.service.play_more(id, &[0, 2]).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+}
+
+/// Only a cached download takes more files, and only ones it has.
+#[test]
+fn play_more_takes_only_a_cached_download_and_its_own_files() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.cache(11);
+    assert!(matches!(
+        fx.service.play_more(id, &[9]),
+        Err(DownloadError::InvalidSelection)
+    ));
+    assert_eq!(fx.stored(id).selected_bytes, 4 * PIECE as u64 + 100);
+    let download = fx.start_anime(12, DownloadPurpose::Download);
+    assert!(matches!(
+        fx.service.play_more(download, &[2]),
+        Err(DownloadError::InvalidSelection)
+    ));
+    // Done seeding, the engine cannot take files into it yet.
+    fx.complete(id);
+    fx.launcher.engine().stop_seeding(fx.hash(id)).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    assert!(matches!(
+        fx.service.play_more(id, &[2]),
+        Err(DownloadError::NotResumable)
+    ));
+}
