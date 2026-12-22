@@ -20,9 +20,15 @@
 //! - Torrent names never reach a path we build or a log line. Our own
 //!   errors name the step that failed, not the file; the engine's own
 //!   words ([`EngineError::Engine`], [`Failure::Engine`]) are cleaned to
-//!   one line and meant for the UI only. librqbit logs torrent names
-//!   through `tracing` at `info` level and below: the app's subscriber
-//!   must keep the `librqbit` targets at `warn` or quieter.
+//!   one line and meant for the UI only. librqbit 9.1.0 logs torrent
+//!   file names through `tracing` at every level up to `error`
+//!   (`librqbit::session` at `info`, `librqbit::torrent_state::initializing`
+//!   at `warn`, `librqbit::torrent_state::live` at `error` when a write
+//!   fails), and tracker URLs, which can hold a personal key, at `debug`
+//!   (`librqbit_tracker_comms`, through reqwest's errors). The app's
+//!   subscriber must drop every `librqbit` and `librqbit_*` target
+//!   whatever `RUST_LOG` says; the engine reports through [`Stats`] and
+//!   [`Failure`] instead.
 //!
 //! The methods block. Call them off the UI thread; each returns once the
 //! engine has done what was asked (or failed), except
@@ -76,8 +82,10 @@ impl Source {
 pub struct InspectOptions {
     /// How long to wait for a magnet link's metadata.
     pub timeout: Duration,
-    /// Peers to ask first, besides trackers and DHT (a magnet link's
-    /// `x.pe`, or the local swarm in tests).
+    /// Peers to ask first, besides trackers and DHT: chosen by the app,
+    /// as the local swarm in tests. Never a magnet link's `x.pe`, which
+    /// [`Magnet`] drops. Peers on local networks are still refused unless
+    /// [`NetworkSettings::allow_lan`].
     pub peers: Vec<SocketAddr>,
     /// Stops the wait early with [`EngineError::Cancelled`].
     pub cancel: Cancel,
