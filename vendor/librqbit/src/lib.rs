@@ -1,3 +1,4 @@
+// Modified by the Teno contributors: the teno_bitfields module (TENO-PATCH.md).
 //!
 //! This crate provides everything necessary to download [torrents](https://en.wikipedia.org/wiki/BitTorrent).
 //!
@@ -72,6 +73,8 @@ pub mod spawn_utils;
 
 pub mod storage;
 mod stream_connect;
+// Added by the Teno contributors (TENO-PATCH.md).
+mod teno_bitfields;
 mod torrent_state;
 #[cfg(feature = "tracing-subscriber-utils")]
 pub mod tracing_subscriber_config_utils;
@@ -100,6 +103,7 @@ pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,
     TorrentStatsState,
 };
+pub use teno_bitfields::VerifiedBitfields;
 pub use type_aliases::FileInfos;
 
 pub use buffers::*;

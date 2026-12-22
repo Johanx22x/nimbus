@@ -1,3 +1,4 @@
+// Modified by the Teno contributors: the verified_bitfields option (TENO-PATCH.md).
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -486,6 +487,11 @@ pub struct SessionOptions {
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
+
+    /// Added by the Teno contributors (TENO-PATCH.md): where the initial
+    /// check gets a fast-resume bitfield, instead of a persistence store.
+    /// Cannot be combined with `fastresume`.
+    pub verified_bitfields: Option<Arc<dyn crate::VerifiedBitfields>>,
 }
 
 impl Default for SessionOptions {
@@ -514,6 +520,7 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
+            verified_bitfields: None,
         }
     }
 }
@@ -696,6 +703,16 @@ impl Session {
             let (persistence, bitv_factory) = persistence_factory(&opts, spawner.clone())
                 .await
                 .context("error initializing session persistence store")?;
+            // Added by the Teno contributors (TENO-PATCH.md).
+            let bitv_factory: Arc<dyn BitVFactory> = match &opts.verified_bitfields {
+                Some(_) if opts.fastresume => {
+                    bail!("verified_bitfields and fastresume cannot be combined")
+                }
+                Some(source) => Arc::new(crate::teno_bitfields::VerifiedBitVFactory(
+                    source.clone(),
+                )),
+                None => bitv_factory,
+            };
 
             let proxy_url = opts.connect.as_ref().and_then(|s| s.proxy_url.as_ref());
             let proxy_config = match proxy_url {

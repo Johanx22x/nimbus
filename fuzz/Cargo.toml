@@ -44,6 +44,7 @@ ignored = ["gpui"]
 # its own does not inherit them, and the crates fuzzed are built against
 # the patched code.
 [patch.crates-io]
+librqbit = { path = "../vendor/librqbit" }
 librqbit-tracker-comms = { path = "../vendor/librqbit-tracker-comms" }
 hayro-syntax = { path = "../vendor/hayro-syntax" }
 
