@@ -349,6 +349,82 @@ fn keep_moves_a_cached_episode_to_the_library_without_fetching_it() {
     }
 }
 
+/// Keep hands the cached episode to placement, which puts it in the
+/// anime folder as any download, its subtitles beside it, and moves its
+/// playback to the chapter the scan made.
+#[test]
+fn a_kept_episode_is_placed_with_its_playback() {
+    use crate::services::placement::{AnimeFolders, Placement, PlacementSetup};
+    let fx = Fixture::with_cache(ROOMY);
+    fx.service.reconcile().unwrap();
+    let id = fx.cache(8);
+    fx.complete(id);
+    fx.played(id, 100, true);
+    fx.service.promote(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Placing);
+    // What the engine received, with headers placement recognises.
+    let folder = fx.anime_root().join(fx.hash(id).to_string());
+    let write = |name: &str, head: &[u8]| {
+        let path = folder.join(name);
+        let len = fs::metadata(&path).unwrap().len();
+        fs::write(&path, head).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    };
+    write(
+        "Example Anime - 01.mkv",
+        &crate::services::scan::video::tests::mkv(),
+    );
+    let mut ass = b"[Script Info]\nTitle: Example Anime\n".to_vec();
+    ass.resize(100, b' ');
+    write("Example Anime - 01.ass", &ass);
+    let anime = fx.dir.path().join("Anime");
+    let placement = Placement::new(PlacementSetup {
+        store: fx.store.clone(),
+        downloads_folder: fx.manga(),
+        engine_root: fx.root(),
+        anime: Some(AnimeFolders {
+            downloads: anime.clone(),
+            engine_root: fx.anime_root(),
+        }),
+        disk: Arc::new(Roomy),
+        scanned: Arc::new(|| {}),
+        repackers: Arc::new(|| None),
+    });
+    placement.attach(&fx.service);
+    // What the hook's thread runs, here on the test's own.
+    let placed = placement.place(id).unwrap();
+    assert_eq!(placed.placed, 2);
+    let files = fx.store.download_files(id).unwrap();
+    let video = &files[0].placed.as_ref().unwrap().path;
+    assert_eq!(file_name_of(video), "Download 1 - E01.mkv");
+    assert_eq!(
+        file_name_of(&files[1].placed.as_ref().unwrap().path),
+        "Download 1 - E01.ass"
+    );
+    assert!(anime.join(video).is_file());
+    let chapter = fx
+        .store
+        .chapters(placed.work.unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|c| &c.file.path == video)
+        .unwrap();
+    let progress = fx.store.episode_progress(chapter.id).unwrap().unwrap();
+    assert!(progress.watched.is_some(), "watched while it was cached");
+    assert!(files[0].playback.is_none(), "moved to the chapter");
+    placement.run(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name().unwrap().to_string_lossy().into_owned()
+}
+
 /// A Keep cut short after the engine moved the torrent, before the
 /// database heard: the next start finishes it, and eviction never
 /// deletes a torrent the engine has in a library root.

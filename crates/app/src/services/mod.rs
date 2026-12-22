@@ -139,6 +139,8 @@ pub struct DownloadFolders {
     pub downloads_folder: PathBuf,
     /// The engine's manga root, `.engine` inside it.
     pub engine_root: PathBuf,
+    /// The managed anime downloads folder (ADR 0020).
+    pub anime_downloads_folder: Option<PathBuf>,
     /// The engine's anime root, `.engine` inside the anime downloads
     /// folder.
     pub anime_engine_root: Option<PathBuf>,
@@ -793,6 +795,7 @@ impl Services {
         let DownloadFolders {
             downloads_folder,
             engine_root,
+            anime_downloads_folder,
             anime_engine_root,
             cache_root,
             cache_cap,
@@ -802,6 +805,12 @@ impl Services {
             store: store.clone(),
             downloads_folder,
             engine_root: engine_root.clone(),
+            anime: anime_downloads_folder.zip(anime_engine_root.clone()).map(
+                |(downloads, engine_root)| placement::AnimeFolders {
+                    downloads,
+                    engine_root,
+                },
+            ),
             disk: Arc::new(placement::SystemDisk),
             scanned,
             repackers: Arc::new(repack::Repacker::system),

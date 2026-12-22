@@ -40,6 +40,13 @@ ignored = ["gpui"]
 # Its own workspace, so it is not a member of the one above.
 [workspace]
 
+# The main workspace's patches (its Cargo.toml says why): a workspace of
+# its own does not inherit them, and the crates fuzzed are built against
+# the patched code.
+[patch.crates-io]
+librqbit-tracker-comms = { path = "../vendor/librqbit-tracker-comms" }
+hayro-syntax = { path = "../vendor/hayro-syntax" }
+
 [profile.release]
 debug = 1
 
