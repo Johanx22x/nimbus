@@ -186,7 +186,10 @@ fn a_cached_episode_seeds_from_the_cache_and_is_never_placed() {
     let d = fx.stored(id);
     assert_eq!(d.state, DownloadState::Seeding);
     assert_eq!(d.downloaded, d.selected_bytes);
-    assert_eq!(*fx.recorder.complete.lock().unwrap(), Vec::<DownloadId>::new());
+    assert_eq!(
+        *fx.recorder.complete.lock().unwrap(),
+        Vec::<DownloadId>::new()
+    );
     // Done seeding, the episode stays to be played again.
     fx.launcher.engine().stop_seeding(fx.hash(id)).unwrap();
     fx.service.pump_now();
