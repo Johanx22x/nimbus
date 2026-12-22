@@ -387,3 +387,14 @@ features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
 ]
+
+[package.metadata.cargo-machete]
+ignored = [
+    "async-stream",
+    "byteorder",
+    "hex",
+    "home",
+    "serde_derive",
+    "socket2",
+    "uuid",
+]

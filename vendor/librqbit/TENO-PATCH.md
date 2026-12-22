@@ -44,9 +44,13 @@ trait is private.
    a bitfield of the wrong length is ignored, and a sample of the pieces
    it claims, at least one per file, is read back and hashed; if one
    fails, every piece is checked.
-5. A note at the top of each changed file says it was modified, as
-   Apache-2.0 section 4(b) asks.
-6. **Left out of, or changed in, the copy** (the first vendoring commit):
+5. A note at the top of each changed source file says it was modified,
+   as Apache-2.0 section 4(b) asks.
+6. **`Cargo.toml`**: a `[package.metadata.cargo-machete]` table ignoring
+   the dependencies upstream lists and cargo-machete finds no use of in
+   the features Teno builds (`async-stream`, `byteorder`, `hex`, `home`,
+   `serde_derive`, `socket2`, `uuid`). No dependency changed.
+7. **Left out of, or changed in, the copy** (the first vendoring commit):
    the registry's `Cargo.lock` and `.cargo-ok`; `webui/` (the web UI,
    behind the `webui` and `http-api` features, which stay off); and
    `resources/` (upstream's own test torrents, binary files our content
@@ -65,10 +69,10 @@ trait is private.
    that and delete this folder and its `[patch.crates-io]` entries and
    REUSE.toml annotation.
 2. Otherwise copy `~/.cargo/registry/src/*/librqbit-<version>/` over this
-   folder, minus what change 6 lists, in a commit of its own, as the
+   folder, minus what change 7 lists, in a commit of its own, as the
    first vendoring commit did; check the copy against the content
    denylist before committing.
-3. Re-apply changes 1 to 5 in a second commit, and update the version and
+3. Re-apply changes 1 to 6 in a second commit, and update the version and
    commit above. Keep the diff to those changes.
 4. Read `torrent_state/initializing.rs` again: Teno relies on the
    bitfield being asked for once per initial check, by info hash, before
