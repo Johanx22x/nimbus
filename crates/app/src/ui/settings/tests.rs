@@ -37,7 +37,8 @@ fn open<'a>(
         let account = cx.new(|cx| Account::new(services.clone(), &inbox, cx));
         let login = cx.new(|cx| LoginView::new(account, services.clone(), cx));
         let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
-        SettingsView::new(services, login, folders, cx)
+        let feeds = cx.new(|cx| FeedsView::new(crate::feeds::FeedsService::detached(), cx));
+        SettingsView::new(services, login, folders, feeds, cx)
     })
 }
 
@@ -282,7 +283,8 @@ fn at_the_smallest_window_settings_fit_beside_the_sidebar(cx: &mut TestAppContex
         let account = cx.new(|cx| Account::new(s.clone(), &inbox, cx));
         let login = cx.new(|cx| LoginView::new(account, s.clone(), cx));
         let folders = cx.new(|cx| FoldersView::new(s.clone(), cx));
-        SettingsView::new(s, login, folders, cx)
+        let feeds = cx.new(|cx| FeedsView::new(crate::feeds::FeedsService::detached(), cx));
+        SettingsView::new(s, login, folders, feeds, cx)
     });
     let screen = settings.clone();
     let (_, cx) = cx.add_window_view(move |_, _| crate::ui::layout::testing::Beside {

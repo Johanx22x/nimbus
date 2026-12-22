@@ -164,6 +164,15 @@ impl FeedKeys {
         )
     }
 
+    /// Keys in memory only, with no secret store: for sessions that must
+    /// not reach the system's (tests, a store that failed to start).
+    #[must_use]
+    pub fn memory_only() -> Self {
+        Self::with_backend(domain::product::APP_ID, Err(Unavailable::NoService), || {
+            Err(Unavailable::NoService)
+        })
+    }
+
     fn with_backend(
         app: &'static str,
         backend: Result<Box<dyn Backend>, Unavailable>,

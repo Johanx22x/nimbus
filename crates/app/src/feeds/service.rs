@@ -165,6 +165,9 @@ struct Inner {
     opener: Box<dyn FeedOpener>,
 }
 
+/// The app's feeds, shared by the screens that use them.
+impl gpui::Global for FeedsService {}
+
 impl std::fmt::Debug for FeedsService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FeedsService").finish_non_exhaustive()
@@ -187,6 +190,17 @@ impl FeedsService {
         Self::new(
             || FeedsStore::default_path().map_or_else(FeedsStore::memory, FeedsStore::load),
             FeedKeys::open,
+            HttpOpener::default(),
+        )
+    }
+
+    /// No file, keys in memory, feeds over HTTP: for a session with no
+    /// configuration, and screens built in tests.
+    #[must_use]
+    pub fn detached() -> Self {
+        Self::new(
+            FeedsStore::memory,
+            FeedKeys::memory_only,
             HttpOpener::default(),
         )
     }

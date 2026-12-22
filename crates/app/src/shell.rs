@@ -145,6 +145,9 @@ pub fn run() -> ExitCode {
         // The handoff must outlive the window: it owns the bus name.
         cx.set_global(InstanceGuard(primary, writer));
         cx.set_global(Prefs::new(store));
+        // Opened on first use: the file and the keyring are read off the
+        // UI thread by the screens that need them.
+        cx.set_global(crate::feeds::FeedsService::open());
         prefs::apply(cx);
         install_theme(cx);
         cx.bind_keys(key_bindings());

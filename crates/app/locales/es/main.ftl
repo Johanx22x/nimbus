@@ -456,7 +456,6 @@ settings-cache-clear = Vaciar caché
 settings-language-hint = «Predeterminado del sistema» sigue el idioma de tu ordenador.
 settings-later-title = Llega en una versión posterior
 settings-player-note = Aún no hay nada que ajustar. La reproducción llega en una versión posterior.
-settings-feeds-note = Las fuentes que añadas tú llegan en una versión posterior.
 reader-settings-note = Lo predeterminado para los libros que abras. Cada libro puede cambiarlo.
 reader-mode = Disposición
 settings-mode-single = Una página
@@ -942,3 +941,104 @@ entry-progress-changed = El progreso cambió a { $tracker } en el tracker desde 
 entry-use-tracker = Usar { $count }
 entry-keep-mine = Mantener { $count }
 entry-favourite = Favorito
+
+## Ajustes → Fuentes
+
+feeds-empty = Todavía no hay fuentes
+feeds-add = Añadir fuente
+feeds-test = Probar
+feeds-edit = Editar
+feeds-testing = Probando…
+feeds-tag-local-http = http · red local
+feeds-tag-off = Desactivada
+feeds-kind-rss = RSS
+feeds-kind-atom = Atom
+feeds-kind-torznab = Torznab
+feeds-file-unreadable = El archivo de fuentes no se puede leer. Se deja como está hasta que lo arregles a mano.
+feeds-file-too-new = El archivo de fuentes es de una versión más nueva. Se deja como está.
+feeds-file-invalid = { $count ->
+    [one] 1 fuente del archivo tiene problemas. El archivo se deja como está hasta que lo arregles a mano.
+   *[other] { $count } fuentes del archivo tienen problemas. El archivo se deja como está hasta que lo arregles a mano.
+}
+feeds-add-title = Añadir fuente
+feeds-edit-title = Editar fuente
+feeds-name = Nombre
+feeds-name-placeholder = Mi fuente
+feeds-kind = Tipo
+feeds-url = Dirección
+feeds-url-placeholder = https://feed.example.test/rss?q={"{"}query{"}"}
+feeds-url-plain-http = http sin cifrar: cualquiera en tu red puede leer estas peticiones, clave incluida.
+feeds-key = Clave de API
+feeds-key-placeholder = Pega la clave
+feeds-key-saved = Clave guardada
+feeds-key-replace = Cambiar
+feeds-key-remove = Quitar
+feeds-key-keep = Conservar la clave guardada
+feeds-key-memory-only = No hay llavero: la clave se guarda hasta que cierres { -app-name }.
+feeds-key-memory-locked = El llavero siguió bloqueado: la clave se guarda hasta que cierres { -app-name }.
+feeds-categories = Categorías
+feeds-enabled = Usar en las búsquedas
+feeds-query-placeholder = Texto de búsqueda
+feeds-save = Guardar
+feeds-remove = Quitar fuente
+feeds-remove-confirm = Quitar fuente y clave
+feeds-kept = { $count ->
+    [one] 1 elemento
+   *[other] { $count } elementos
+}
+feeds-dropped = { $count } descartados
+feeds-skipped = { $count } ilegibles
+feeds-truncated = Límite de elementos alcanzado
+feeds-incomplete = Terminó antes de tiempo
+feeds-categories-count = { $count ->
+    [one] 1 categoría
+   *[other] { $count } categorías
+}
+feeds-mode-search = Búsqueda
+feeds-mode-book = Búsqueda de libros
+feeds-mode-tv = Búsqueda de series
+feeds-mode-movie = Búsqueda de películas
+feeds-mode-music = Búsqueda de música
+feeds-caps-error = Categorías no leídas:
+feeds-name-error-empty = La fuente necesita un nombre.
+feeds-url-error-empty = La fuente necesita una dirección.
+feeds-url-error-too-long = La dirección es demasiado larga.
+feeds-url-error-character = La dirección tiene espacios o caracteres de control.
+feeds-url-error-scheme = La dirección debe empezar por https://
+feeds-url-error-placeholder-host = Los marcadores van en la ruta o la consulta, no en el host.
+feeds-url-error-credentials = El usuario o la contraseña no van en la dirección. Pon la clave en su campo y escribe {"{"}apikey{"}"}.
+feeds-url-error-host = El host o el puerto no son válidos.
+feeds-url-error-plain-http = http:// sin cifrar solo sirve para este ordenador o tu red local. Usa https://
+feeds-url-error-placeholder = Marcador desconocido. Usa {"{"}query{"}"}, {"{"}season{"}"}, {"{"}episode{"}"}, {"{"}category{"}"} o {"{"}apikey{"}"}.
+feeds-url-error-brace = Una llave no tiene pareja.
+feeds-url-error-key = La dirección lleva una clave. Ponla en su campo y escribe {"{"}apikey{"}"} en su lugar.
+feeds-url-error-category = {"{"}category{"}"} es solo para fuentes Torznab.
+feeds-url-error-unsupported = Esta dirección no sirve para una fuente.
+feeds-key-error-invalid = Una clave tiene hasta 256 caracteres, sin espacios.
+feeds-key-error-corrupt = La clave guardada no es válida. Cámbiala.
+feeds-key-error-unavailable = No se puede acceder al llavero.
+feeds-key-error-needed = Esta dirección necesita una clave de API.
+feeds-error-categories = Demasiadas categorías.
+feeds-error-too-many = Hay demasiadas fuentes.
+feeds-error-read-only = El archivo de fuentes tiene problemas. Arréglalo a mano primero.
+feeds-error-not-found = Esta fuente ya no existe.
+feeds-error-failed = Algo falló. Vuelve a intentarlo.
+feeds-error-changed = El archivo de fuentes no deja de cambiar. Vuelve a intentarlo.
+feeds-error-save = No se pudo escribir el archivo de fuentes.
+feeds-error-delete-key = No se puede acceder al llavero, así que se conservaron la fuente y su clave.
+feeds-test-error-key = Esta fuente necesita su clave de API.
+feeds-test-error-address = No se pudo formar la dirección de la fuente.
+feeds-test-error-local = La dirección está en este ordenador o en tu red local.
+feeds-test-error-not-local = La dirección no está en este ordenador ni en tu red local.
+feeds-test-error-redirect = La fuente redirigió a un sitio al que no puede ir.
+feeds-test-error-refused = La fuente denegó el acceso (HTTP { $status }). Revisa su clave.
+feeds-test-error-rate-limited = La fuente pide ir más despacio. Vuelve a intentarlo más tarde.
+feeds-test-error-status = La fuente respondió con HTTP { $status }.
+feeds-test-error-too-large = La respuesta de la fuente es demasiado grande.
+feeds-test-error-indexer = El indexador respondió con un error.
+feeds-test-error-not-a-feed = La respuesta no es una fuente.
+feeds-test-error-timeout = La fuente no respondió a tiempo.
+feeds-test-error-unreachable = No se pudo llegar a la fuente.
+feeds-test-error-tls = Falló la conexión segura con la fuente.
+feeds-test-error-connection = Falló la conexión con la fuente.
+feeds-test-error-failed = La fuente falló de forma inesperada.

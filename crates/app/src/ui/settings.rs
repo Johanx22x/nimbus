@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use super::{
+    feeds::FeedsView,
     focusable,
     folders::FoldersView,
     ghost_button, headline, hint,
@@ -82,25 +83,37 @@ pub struct SettingsView {
     services: Entity<Services>,
     login: Entity<LoginView>,
     folders: Entity<FoldersView>,
+    feeds: Entity<FeedsView>,
     scroll: SmoothScrollHandle,
 }
 
 impl SettingsView {
-    /// The screen, showing the shared account panel and folder editor.
+    /// The screen, showing the shared account panel, folder editor and
+    /// feeds.
     pub fn new(
         services: Entity<Services>,
         login: Entity<LoginView>,
         folders: Entity<FoldersView>,
+        feeds: Entity<FeedsView>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
+        // The feed editor opens over the whole screen.
+        cx.observe(&feeds, |_, _, cx| cx.notify()).detach();
         Self {
             section: Section::default(),
             services,
             login,
             folders,
+            feeds,
             scroll: SmoothScrollHandle::new(),
         }
+    }
+
+    /// The feeds, for tests.
+    #[cfg(test)]
+    pub(crate) fn feeds(&self) -> &Entity<FeedsView> {
+        &self.feeds
     }
 
     /// The section on screen.
@@ -530,7 +543,13 @@ impl SettingsView {
                 .into_any_element(),
             Section::Reader => Self::reader(cx),
             Section::Player => Self::later("settings-player", "settings-player-note", cx),
-            Section::Feeds => Self::later("settings-feeds", "settings-feeds-note", cx),
+            Section::Feeds => div()
+                .flex()
+                .flex_col()
+                .gap(theme.spacing.md)
+                .child(Self::title(cx.t("settings-feeds"), cx))
+                .child(self.feeds.clone())
+                .into_any_element(),
             Section::Appearance => Self::appearance(cx),
             Section::About => Self::about(cx),
         };
@@ -672,10 +691,33 @@ fn row(
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
-        layout::measured(move |size, window, cx| {
-            view.update(cx, |this, cx| this.page(size.width, window, cx))
-        })
-        .size_full()
+        let theme = Theme::get(cx).clone();
+        let editor = self.feeds.read(cx).editor().cloned();
+        div()
+            .relative()
+            .size_full()
+            .child(
+                layout::measured(move |size, window, cx| {
+                    view.update(cx, |this, cx| this.page(size.width, window, cx))
+                })
+                .size_full(),
+            )
+            .when_some(editor, |d, editor| {
+                d.child(
+                    div()
+                        .id("feed-editor-backdrop")
+                        .debug_selector(|| "feed-editor-backdrop".into())
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(theme.layout.page_pad.0)
+                        .bg(theme.colors.backdrop)
+                        .occlude()
+                        .child(editor),
+                )
+            })
     }
 }
 

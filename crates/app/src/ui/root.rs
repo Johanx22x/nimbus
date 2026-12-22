@@ -24,6 +24,7 @@ use super::{
         model as entry_model,
         undo::{UndoBar, UndoEvent},
     },
+    feeds::FeedsView,
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
     home::{HomeView, OpenTrending},
@@ -44,6 +45,7 @@ use crate::{
         instance::InstanceEvent,
         uri::{AppUri, UriError, UriTarget},
     },
+    feeds::FeedsService,
     i18n::Translate,
     images::ImageCache,
     links::{LinkEvent, LinkInbox},
@@ -206,8 +208,14 @@ impl AppRoot {
             LoginView::new(account.clone(), services.clone(), cx).with_images(images.clone(), cx)
         });
         let folders = cx.new(|cx| FoldersView::new(services.clone(), cx));
-        let settings =
-            cx.new(|cx| SettingsView::new(services.clone(), login.clone(), folders.clone(), cx));
+        let feed_service = cx
+            .try_global::<FeedsService>()
+            .cloned()
+            .unwrap_or_else(FeedsService::detached);
+        let feeds = cx.new(|cx| FeedsView::new(feed_service, cx));
+        let settings = cx.new(|cx| {
+            SettingsView::new(services.clone(), login.clone(), folders.clone(), feeds, cx)
+        });
         let first_run = cx.new(|cx| {
             FirstRunView::new(
                 services.clone(),
