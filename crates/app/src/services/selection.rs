@@ -14,11 +14,12 @@
 //!
 //! Each entry's name is read as a release name ([`parser::release`]) and
 //! compared with what the library has ([`Holdings`]); the readable ones
-//! the library lacks start selected. Building the list and every
-//! selection change are linear in the number of files, and a toggle is
-//! constant, so a torrent of thousands of files stays quick.
+//! the library lacks start selected, one per volume or chapter range: a
+//! second copy of the same numbers starts left out. Building the list
+//! and every selection change are linear in the number of files, and a
+//! toggle is constant, so a torrent of thousands of files stays quick.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use parser::{
     matching::{Comparison, Coverage, Holdings, Ownership},
@@ -83,8 +84,9 @@ pub struct Choice {
 impl Choice {
     /// The entries of `metainfo`, padding left out, in the torrent's
     /// order, with the readable ones the library lacks (by `have`)
-    /// chosen. An entry with no number cannot be compared, and is chosen
-    /// when readable: the user asked for this torrent.
+    /// chosen, the first only of entries with the same numbers. An entry
+    /// with no number cannot be compared, and is chosen when readable:
+    /// the user asked for this torrent.
     #[must_use]
     pub fn new(metainfo: &Metainfo, have: &Holdings) -> Self {
         let mut entries: Vec<Entry> = Vec::new();
@@ -133,7 +135,17 @@ impl Choice {
                 ));
             }
         }
-        let chosen: Vec<bool> = entries.iter().map(|e| e.readable() && !e.owned()).collect();
+        // A second entry with the same numbers is another copy of what
+        // the first brings (a .cbz and an .epub of one volume): only the
+        // first starts chosen. Entries with no number cannot be told
+        // apart, and each is taken.
+        let mut taken: HashSet<Coverage> = HashSet::new();
+        let chosen: Vec<bool> = entries
+            .iter()
+            .map(|e| {
+                e.readable() && !e.owned() && (e.coverage.is_unknown() || taken.insert(e.coverage))
+            })
+            .collect();
         let mut choice = Self {
             entries,
             chosen,
@@ -372,6 +384,27 @@ mod tests {
         assert!(c.entries()[2].owned());
         assert!(!c.entries()[3].readable() && !c.entries()[4].readable());
         assert_eq!(c.files(), [0, 1]);
+    }
+
+    #[test]
+    fn a_second_copy_of_the_same_numbers_starts_left_out() {
+        let m = metainfo(&[
+            ("Example Manga v01.cbz", 10),
+            ("Example Manga v01.epub", 10),
+            ("Example Manga v01 (alt)/001.jpg", 10),
+            ("Example Manga v02.cbz", 10),
+            ("Extras/cover.cbz", 10),
+            ("Extras/poster.cbz", 10),
+            ("Example Manga v01 Extra.cbz", 10),
+        ]);
+        let c = Choice::new(&m, &Holdings::default());
+        let chosen: Vec<bool> = (0..c.entries().len()).map(|i| c.is_chosen(i)).collect();
+        // The first v01 is taken, the other two are the same volume
+        // again; files with no number cannot be told apart, so each is
+        // taken; an extra is not the volume itself.
+        assert_eq!(chosen, [true, false, false, true, true, true, true]);
+        assert_eq!(c.count(), 5);
+        assert_eq!(c.bytes(), 50);
     }
 
     #[test]
