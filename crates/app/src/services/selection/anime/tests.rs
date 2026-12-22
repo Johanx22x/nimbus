@@ -226,6 +226,25 @@ fn play_without_progress_starts_at_the_first_not_had() {
 }
 
 #[test]
+fn play_takes_the_highest_version_of_the_episode() {
+    let m = metainfo(
+        "Example Anime",
+        &[
+            ("Example Anime - 01.mkv", 10),
+            ("Example Anime - 02.mkv", 10),
+            ("Example Anime - 02v3.mkv", 10),
+            ("Example Anime - 02v2.mkv", 10),
+        ],
+    );
+    let (episodes, have) = (on(SEASON_1), have(&[], 1));
+    let wanted = AnimeChoice::play(&m, context(&episodes, &have), Some(ep(2)));
+    assert_eq!(chosen(&wanted), [false, false, true, false]);
+    // The next one to watch, too.
+    let next = AnimeChoice::play(&m, context(&episodes, &have), None);
+    assert_eq!(chosen(&next), [false, false, true, false]);
+}
+
+#[test]
 fn one_copy_per_episode_the_highest_version_and_no_openings() {
     let m = metainfo(
         "Example Anime",

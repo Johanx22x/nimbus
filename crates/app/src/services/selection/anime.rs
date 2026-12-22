@@ -264,14 +264,25 @@ impl AnimeChoice {
     /// The files of `metainfo` to play one video: `wanted`, an episode
     /// of the page's entry, starts chosen when the torrent has it; else
     /// the next one to watch; else the first not on disk nor watched;
-    /// else the first video.
+    /// else the first video. Of several copies of the wanted or the next
+    /// episode, the highest version.
     #[must_use]
     pub fn play(metainfo: &Metainfo, context: Context<'_>, wanted: Option<EpisodeNumber>) -> Self {
         let mut c = Self::build(metainfo, context, Mode::Play);
         let entry = context.episodes.target.id;
+        // Of the copies of one episode, the highest version, the first
+        // on a tie.
+        let highest = |keep: &dyn Fn(&Video) -> bool| {
+            c.videos
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| keep(v))
+                .min_by_key(|(i, v)| (std::cmp::Reverse(v.version), *i))
+                .map(|(i, _)| i)
+        };
         let pick = wanted
-            .and_then(|w| c.videos.iter().position(|v| v.episode_of(entry) == Some(w)))
-            .or_else(|| c.videos.iter().position(|v| v.next))
+            .and_then(|w| highest(&|v| v.episode_of(entry) == Some(w)))
+            .or_else(|| highest(&|v| v.next))
             .or_else(|| {
                 c.videos
                     .iter()
