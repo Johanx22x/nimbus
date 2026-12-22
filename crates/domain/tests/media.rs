@@ -26,6 +26,10 @@ fn element(id: &[u8], len: u32, body: &[u8]) -> Vec<u8> {
 const EBML: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 const DOC_TYPE: [u8; 2] = [0x42, 0x82];
 const VERSION: [u8; 2] = [0x42, 0x86];
+const READ_VERSION: [u8; 2] = [0x42, 0xF7];
+const MAX_ID_LENGTH: [u8; 2] = [0x42, 0xF2];
+const MAX_SIZE_LENGTH: [u8; 2] = [0x42, 0xF3];
+const DOC_TYPE_READ_VERSION: [u8; 2] = [0x42, 0x85];
 const SEGMENT: [u8; 4] = [0x18, 0x53, 0x80, 0x67];
 const VOID: [u8; 1] = [0xEC];
 const UNKNOWN_SIZE: [u8; 1] = [0xFF];
@@ -46,6 +50,27 @@ fn doc(name: &[u8]) -> Vec<u8> {
 
 fn version() -> Vec<u8> {
     element(&VERSION, 1, &[1])
+}
+
+/// The header fields every muxer writes, at their usual values.
+fn fields() -> Vec<u8> {
+    [
+        element(&READ_VERSION, 1, &[1]),
+        element(&MAX_ID_LENGTH, 1, &[4]),
+        element(&MAX_SIZE_LENGTH, 1, &[8]),
+        element(&DOC_TYPE_READ_VERSION, 1, &[2]),
+    ]
+    .concat()
+}
+
+/// A Matroska header with one field set to `value`.
+fn with_field(id: [u8; 2], value: &[u8]) -> Vec<u8> {
+    ebml(&[element(&id, 1, value), doc(b"matroska")])
+}
+
+/// An `ftyp` box of `brands` compatible brands, all `isom`.
+fn ftyp_of(brands: usize) -> Vec<u8> {
+    ftyp(*b"isom", &vec![b"isom"; brands])
 }
 
 fn ftyp(major: [u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
@@ -69,13 +94,10 @@ fn recognised_containers() {
     padded.splice(0..0, version());
     let mut long_header = element(&EBML, 8, &[version(), doc(b"webm")].concat());
     long_header.extend(element(&SEGMENT, 8, &[0; 4]));
-    let mut voids = element(&EBML, 2, &doc(b"matroska"));
-    voids.extend(element(&VOID, 1, &[0; 3]));
-    voids.extend(element(&VOID, 4, &[]));
-    voids.extend(SEGMENT);
-    voids.extend(size(1000, 3));
+    let mut playlist_after = ebml(&[doc(b"matroska")]);
+    playlist_after.extend(b"\n#EXTM3U\nhttp://feed.example.test/a.mkv\n");
 
-    let cases: [(&str, Vec<u8>, Container); 13] = [
+    let cases: [(&str, Vec<u8>, Container); 17] = [
         (
             "matroska",
             ebml(&[version(), doc(b"matroska")]),
@@ -84,7 +106,29 @@ fn recognised_containers() {
         ("webm", ebml(&[doc(b"webm"), version()]), Container::WebM),
         ("zero padded doc type", ebml(&[padded]), Container::Matroska),
         ("long sizes, sized segment", long_header, Container::WebM),
-        ("void before segment", voids, Container::Matroska),
+        (
+            "usual header fields",
+            ebml(&[fields(), doc(b"matroska")]),
+            Container::Matroska,
+        ),
+        (
+            "eight-byte read version",
+            with_field(READ_VERSION, &[0, 0, 0, 0, 0, 0, 0, 1]),
+            Container::Matroska,
+        ),
+        (
+            "void in the header",
+            ebml(&[element(&VOID, 1, &[0; 3]), doc(b"webm")]),
+            Container::WebM,
+        ),
+        // The header is all the check reads; what follows is the
+        // player's flags' job.
+        (
+            "playlist after the header",
+            playlist_after,
+            Container::Matroska,
+        ),
+        ("ftyp of 1 KiB", ftyp_of(252), Container::Mp4),
         (
             "crc child",
             ebml(&[element(&[0xBF], 1, &[0; 4]), doc(b"webm")]),
@@ -141,8 +185,16 @@ fn refused_inputs() {
     segment_cut.extend(SEGMENT);
     let mut size_too_long = EBML.to_vec();
     size_too_long.extend([0x00, 0x81]);
-    let mut big_ftyp = ftyp(*b"isom", &[b"isom"; 300]);
+    let mut big_ftyp = ftyp_of(300);
     big_ftyp.truncate(16 + 4 * 300);
+    let mut ftyp_over_limit = ftyp_of(253);
+    ftyp_over_limit.truncate(16 + 4 * 253);
+    let mut minor_is_not_a_brand = ftyp(*b"zzzz", &[b"abcd"]);
+    minor_is_not_a_brand[12..16].copy_from_slice(b"isom");
+    let mut void_before_segment = element(&EBML, 2, &doc(b"matroska"));
+    void_before_segment.extend(element(&VOID, 1, &[0; 3]));
+    void_before_segment.extend(SEGMENT);
+    void_before_segment.extend(UNKNOWN_SIZE);
     let mut ftyp_cut = ftyp(*b"isom", &[b"isom", b"mp42"]);
     ftyp_cut.truncate(20);
     let mut ftyp_odd = ftyp(*b"isom", &[b"isom"]);
@@ -152,7 +204,7 @@ fn refused_inputs() {
     let mut ftyp_to_end = ftyp(*b"isom", &[b"isom"]);
     ftyp_to_end[..4].copy_from_slice(&[0, 0, 0, 0]);
 
-    let cases: [(&str, Vec<u8>); 28] = [
+    let cases: [(&str, Vec<u8>); 34] = [
         ("empty", Vec::new()),
         ("one byte", vec![0x1A]),
         ("magic only", EBML.to_vec()),
@@ -179,6 +231,12 @@ fn refused_inputs() {
         ("no segment", no_segment),
         ("segment size cut", segment_cut),
         ("size of nine bytes", size_too_long),
+        ("void before segment", void_before_segment),
+        ("minor version is not a brand", minor_is_not_a_brand),
+        ("jpeg 2000", ftyp(*b"jp2 ", &[b"jp2 ", b"isom"])),
+        ("jpeg 2000 extended", ftyp(*b"jpx ", &[b"isom"])),
+        ("jpeg xl", ftyp(*b"jxl ", &[b"isom"])),
+        ("ftyp over 1 KiB", ftyp_over_limit),
         (
             "audio only m4a",
             ftyp(*b"M4A ", &[b"M4A ", b"mp42", b"isom"]),
@@ -187,7 +245,7 @@ fn refused_inputs() {
         ("image", ftyp(*b"heic", &[b"mif1", b"heic", b"isom"])),
         ("quicktime", ftyp(*b"qt  ", &[b"qt  "])),
         ("no video brand", ftyp(*b"abcd", &[b"efgh"])),
-        ("ftyp too big", big_ftyp),
+        ("ftyp far too big", big_ftyp),
         ("ftyp cut", ftyp_cut),
         ("ftyp not whole brands", ftyp_odd),
     ];
@@ -203,19 +261,81 @@ fn refused_inputs() {
 }
 
 #[test]
-fn only_the_prefix_is_read() {
-    // A header that needs more than the prefix is refused even when the
-    // bytes are there: the Segment starts past `SNIFF_LEN`.
-    let filler = element(&[0x42, 0xF7], 2, &vec![0; SNIFF_LEN]);
-    let bytes = ebml(&[filler, doc(b"matroska")]);
-    assert!(bytes.len() > SNIFF_LEN);
-    assert_eq!(sniff(&bytes), None);
-    // Just inside it is fine.
-    let filler = element(&[0x42, 0xF7], 2, &vec![0; SNIFF_LEN - 64]);
-    assert_eq!(
-        sniff(&ebml(&[filler, doc(b"matroska")])),
-        Some(Container::Matroska)
-    );
+fn header_fields_the_player_refuses() {
+    // mpv's own Matroska reader refuses these; mpv would then try readers
+    // that probe by content.
+    let cases: [(&str, Vec<u8>); 11] = [
+        ("read version 2", with_field(READ_VERSION, &[2])),
+        ("read version 0", with_field(READ_VERSION, &[0])),
+        ("empty read version", with_field(READ_VERSION, &[])),
+        (
+            "read version of nine bytes",
+            with_field(READ_VERSION, &[0; 9]),
+        ),
+        ("max id length 5", with_field(MAX_ID_LENGTH, &[5])),
+        ("max id length 3", with_field(MAX_ID_LENGTH, &[3])),
+        ("max size length 9", with_field(MAX_SIZE_LENGTH, &[9])),
+        ("max size length 0", with_field(MAX_SIZE_LENGTH, &[0])),
+        (
+            "doc type read version 3",
+            with_field(DOC_TYPE_READ_VERSION, &[3]),
+        ),
+        (
+            "doc type read version 0",
+            with_field(DOC_TYPE_READ_VERSION, &[0]),
+        ),
+        (
+            "two read versions",
+            ebml(&[fields(), element(&READ_VERSION, 1, &[1]), doc(b"webm")]),
+        ),
+    ];
+    for (name, bytes) in cases {
+        assert_eq!(sniff(&bytes), None, "{name}");
+    }
+}
+
+#[test]
+fn headers_are_short() {
+    // A long header could hold text another format's probe matches before
+    // the player's probe has seen the DocType. 1 KiB at most, magic
+    // included: 6 bytes of magic and size, 3 + `n` of Void, 11 of DocType.
+    let header = |n| ebml(&[element(&VOID, 2, &vec![b'\n'; n]), doc(b"matroska")]);
+    assert_eq!(sniff(&header(1004)), Some(Container::Matroska));
+    assert_eq!(sniff(&header(1005)), None);
+    // Long ones are refused even with all their bytes there, so nothing
+    // past the prefix is ever needed.
+    let long = header(SNIFF_LEN);
+    assert!(long.len() > SNIFF_LEN);
+    assert_eq!(sniff(&long), None);
+}
+
+#[test]
+fn every_listed_brand() {
+    let video = [
+        b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"dash",
+        b"M4V ",
+    ];
+    for brand in video {
+        let name = String::from_utf8_lossy(brand);
+        assert_eq!(
+            sniff(&ftyp(*brand, &[])),
+            Some(Container::Mp4),
+            "{name} major"
+        );
+        assert_eq!(
+            sniff(&ftyp(*b"zzzz", &[brand])),
+            Some(Container::Mp4),
+            "{name} compatible"
+        );
+    }
+    let refused = [
+        b"M4A ", b"M4B ", b"M4P ", b"F4A ", b"F4B ", b"heic", b"heix", b"heim", b"heis", b"hevc",
+        b"hevx", b"mif1", b"msf1", b"avif", b"avis", b"qt  ", b"jp2 ", b"jpx ", b"jxl ",
+    ];
+    for brand in refused {
+        let name = String::from_utf8_lossy(brand);
+        assert_eq!(sniff(&ftyp(*brand, &[b"isom", b"mp42"])), None, "{name}");
+    }
 }
 
 #[test]
