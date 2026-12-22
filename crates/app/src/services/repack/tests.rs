@@ -955,3 +955,132 @@ fn what_follows_the_end_may_only_be_a_little_padding() {
     assert!(drained(near_end(io::ErrorKind::Interrupted)));
     assert!(!drained(near_end(io::ErrorKind::Other)));
 }
+
+/// A writer whose disk is always full.
+struct Full;
+
+impl Write for Full {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::StorageFull.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_write_that_fails_says_why() {
+    let Some(tool) = bsdtar() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_fixture(dir.path(), "a.cbr", &rar5(&[("1.png", &page(1))]));
+    let repacker = Repacker::new(tool, Limits::default());
+    assert_eq!(
+        repacker.repack(&path, Full, &never).map(|_| ()),
+        Err(RepackError::Write(io::ErrorKind::StorageFull))
+    );
+}
+
+/// `header`, with `bytes` written at `at` and its checksum made again.
+fn patched(mut h: [u8; 512], at: usize, bytes: &[u8]) -> [u8; 512] {
+    h[at..at + bytes.len()].copy_from_slice(bytes);
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    h
+}
+
+/// The entries of a stream of one header `h` and `size` bytes of data.
+fn entries_of(h: &[u8; 512], size: usize) -> Result<Vec<(Vec<u8>, u64, bool)>, RepackError> {
+    let mut bytes = h.to_vec();
+    bytes.resize(512 + size.div_ceil(512) * 512, 7);
+    bytes.extend_from_slice(&[0; 1024]);
+    entries(&bytes, &Limits::default())
+}
+
+#[test]
+fn sizes_are_read_in_octal_or_base_256() {
+    let base = header(b"a.png", 0, b'0');
+    let size = |field: &[u8; 12]| entries_of(&patched(base, 124, field), 10);
+    // Leading spaces, then digits up to a space or a zero byte.
+    assert_eq!(size(b"  12 3456789").unwrap()[0].1, 10);
+    assert_eq!(size(b"00000000012\0").unwrap()[0].1, 10);
+    // Base 256: a first byte of 0x80, then the number.
+    let mut big = [0u8; 12];
+    big[0] = 0x80;
+    big[11] = 10;
+    assert_eq!(size(&big).unwrap()[0].1, 10);
+    // Negative.
+    big[0] = 0xff;
+    assert_eq!(size(&big), Err(RepackError::Malformed));
+    assert_eq!(size(b"00000000x12\0"), Err(RepackError::Malformed));
+}
+
+#[test]
+fn a_ustar_prefix_is_part_of_the_name_only_in_a_ustar_header() {
+    let with_prefix = patched(header(b"a.png", 0, b'0'), 345, b"Example");
+    assert_eq!(entries_of(&with_prefix, 0).unwrap()[0].0, b"Example/a.png");
+    let old = patched(with_prefix, 257, b"\0\0\0\0\0\0");
+    assert_eq!(entries_of(&old, 0).unwrap()[0].0, b"a.png");
+}
+
+#[test]
+fn a_pax_size_overrides_the_header_size() {
+    let pax = pax_record("size", b"5");
+    let mut bytes = header(b"PaxHeader", pax.len() as u64, b'x').to_vec();
+    bytes.extend_from_slice(&pax);
+    bytes.resize(bytes.len().div_ceil(512) * 512, 0);
+    bytes.extend_from_slice(&header(b"a.png", 0, b'0'));
+    bytes.extend_from_slice(b"12345");
+    bytes.resize(bytes.len().div_ceil(512) * 512, 0);
+    bytes.extend_from_slice(&[0; 1024]);
+    assert_eq!(
+        entries(&bytes, &Limits::default()),
+        Ok(vec![(b"a.png".to_vec(), 5, true)])
+    );
+}
+
+#[test]
+fn the_sandbox_is_used_where_bubblewrap_works() {
+    let Some(tool) = bsdtar() else { return };
+    assert!(!tool.is_sandboxed());
+    // Bubblewrap itself, without Teno: if this runs, so must the check.
+    let works = Command::new("/usr/bin/bwrap")
+        .args(["--unshare-all", "--ro-bind", "/", "/", "/usr/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !works {
+        eprintln!("skipped: bubblewrap does not run here");
+        return;
+    }
+    let sandboxed = Tool::sandboxed(&tool.program, Path::new("/usr/bin/bwrap")).unwrap();
+    assert!(sandboxed.is_sandboxed());
+}
+
+#[test]
+fn tool_errors_say_what_is_wrong() {
+    assert_eq!(ToolError::Missing.to_string(), "bsdtar is not installed");
+    assert_eq!(
+        ToolError::SandboxFailed.to_string(),
+        "bubblewrap could not run bsdtar"
+    );
+}
+
+#[test]
+fn a_system_program_passes_the_checks_and_other_things_do_not() {
+    // Root's own, in root's folders: as `bsdtar` is.
+    let sh = Tool::unsandboxed(Path::new("/usr/bin/sh")).unwrap();
+    assert!(!sh.is_sandboxed());
+    assert_eq!(
+        Tool::unsandboxed(Path::new("/usr/bin")),
+        Err(ToolError::NotExecutable)
+    );
+    // A path through a file: not missing, but not something to run.
+    assert_eq!(
+        Tool::unsandboxed(Path::new("/usr/bin/sh/bsdtar")),
+        Err(ToolError::Unsafe)
+    );
+}
