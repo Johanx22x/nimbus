@@ -118,6 +118,10 @@ impl Http {
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
             .https_only(settings.https_only)
+            // ureq reads a proxy from the environment by default
+            // (`HTTPS_PROXY`, `ALL_PROXY`, ...): the token would then go
+            // through a host the user's shell chose, not the tracker's.
+            .proxy(None)
             .http_status_as_error(false)
             // The bearer token must never follow a redirect anywhere. With
             // 0, ureq returns the 3xx response as is.
