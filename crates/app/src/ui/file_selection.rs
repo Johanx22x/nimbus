@@ -23,7 +23,9 @@
 //!
 //! "Download" starts it ([`DownloadService::start`]); the dialog then
 //! closes ([`FilesEvent::Started`]), and the download shows in the
-//! activity indicator. The first time, a notice comes first: the facts
+//! activity indicator. An anime torrent that is a download already, as
+//! a batch with an episode played from it, is joined rather than started
+//! again: Play streams from that download, and Download keeps it. The first time, a notice comes first: the facts
 //! that matter, one line each, with the network settings one click away.
 
 mod anime;

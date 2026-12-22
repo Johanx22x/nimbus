@@ -1067,6 +1067,7 @@ download-failed-no-space = No había espacio libre suficiente en el disco.
 download-failed-engine = El motor de descargas la detuvo.
 download-error-no-space = No hay espacio libre suficiente: necesita { $needed } y hay { $available } libres, y deben quedar { $margin } libres.
 download-error-already-added = Este torrent ya está en tus descargas.
+download-error-in-library = Este torrent ya terminó y está en tu biblioteca: reprodúcelo desde allí.
 download-error-not-found = Esa descarga ya no existe.
 download-error-feed-gone = La fuente de la que venía se borró o se desactivó, así que no se puede obtener el torrent.
 download-error-not-now = Eso no se puede hacer con la descarga tal como está ahora.
