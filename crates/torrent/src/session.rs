@@ -78,7 +78,7 @@ use crate::engine::{
     Source, Stats, TorrentState, added_bytes, check_selection, engine_message, has_peer_source,
     revalidate, selected_bytes,
 };
-use crate::metainfo::Metainfo;
+use crate::metainfo::{Limits, Metainfo};
 use crate::root::{Root, Saved};
 use crate::seeding::{Clock, Meter, SeedEnd, SeedLimits, SystemClock, seeding_done};
 use crate::subscribers::Subscribers;
@@ -1047,8 +1047,11 @@ async fn inspect(
         Source::Torrent(metainfo) => metainfo,
         Source::Magnet(magnet) => {
             // Fetched metadata is as untrusted as a file: validated by our
-            // own pass, then held to the magnet's hashes.
-            let mut metainfo = Metainfo::from_torrent(&list.torrent_bytes[..])?;
+            // own pass, then held to the magnet's hashes. It is an info
+            // dictionary (BEP 9) librqbit wrapped with the magnet's
+            // trackers, so it never has `piece layers`.
+            let mut metainfo =
+                Metainfo::from_saved_with(&list.torrent_bytes[..], &Limits::DEFAULT)?;
             metainfo.trackers = magnet.trackers().to_vec();
             metainfo
         }

@@ -26,6 +26,7 @@ parser = { path = "../crates/parser" }
 reader = { path = "../crates/reader" }
 sources = { path = "../crates/sources" }
 tracker = { path = "../crates/tracker" }
+torrent = { path = "../crates/torrent" }
 # Not used directly. The fuzz build turns debug assertions on for the
 # crates but not for proc macros, and GPUI's macros only define the
 # inspector macro its own code calls under debug assertions or this
@@ -114,6 +115,34 @@ bench = false
 [[bin]]
 name = "url_template"
 path = "fuzz_targets/url_template.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metainfo"
+path = "fuzz_targets/metainfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "magnet"
+path = "fuzz_targets/magnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_state"
+path = "fuzz_targets/engine_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "placement_name"
+path = "fuzz_targets/placement_name.rs"
 test = false
 doc = false
 bench = false

@@ -648,9 +648,11 @@ pub(crate) fn has_peer_source(
 /// [`Metainfo::to_torrent`] hands every one of them to the engine, so a
 /// tracker added by hand would skip the rules of
 /// [`domain::magnet::check_tracker`] (no LAN addresses among them). Runs
-/// before anything touches the disk.
+/// before anything touches the disk. Read back as the engine's saved copy
+/// is, since [`Metainfo::to_torrent`] does not keep `piece layers`: a
+/// hybrid torrent with a file larger than a piece would fail otherwise.
 pub(crate) fn revalidate(metainfo: &Metainfo) -> Result<(), EngineError> {
-    let fresh = Metainfo::from_torrent(&metainfo.to_torrent())?;
+    let fresh = Metainfo::from_saved(&metainfo.to_torrent())?;
     if fresh.info_hashes != metainfo.info_hashes
         || fresh.files != metainfo.files
         || fresh.name != metainfo.name

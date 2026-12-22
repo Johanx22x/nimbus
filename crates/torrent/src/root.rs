@@ -37,7 +37,7 @@ use domain::download::InfoHash;
 use std::time::Duration;
 
 use crate::engine::{EngineError, FREE_SPACE_MARGIN};
-use crate::metainfo::{Limits, Metainfo};
+use crate::metainfo::Metainfo;
 use crate::seeding::{Ratio, SeedEnd, SeedLimits};
 
 /// The hidden folder holding the saved state. Hex names never start with
@@ -249,24 +249,7 @@ impl Root {
         if !torrent.exists() {
             write_atomic(&dir, &torrent, &saved.metainfo.to_torrent())?;
         }
-        let mut text = String::new();
-        text.push_str(STATE_HEADER);
-        text.push('\n');
-        text.push_str("selected");
-        for i in &saved.selected {
-            text.push(' ');
-            text.push_str(&i.to_string());
-        }
-        text.push('\n');
-        text.push_str(if saved.paused {
-            "paused 1\n"
-        } else {
-            "paused 0\n"
-        });
-        let _ = writeln!(text, "uploaded {}", saved.uploaded);
-        let _ = writeln!(text, "seeding {}", saved.seeding.as_secs());
-        let _ = writeln!(text, "limits {}", limits_text(saved.limits));
-        let _ = writeln!(text, "finished {}", finished_text(saved.finished));
+        let text = state_text(saved);
         write_atomic(&dir, &dir.join(format!("{hash}.state")), text.as_bytes())
     }
 
@@ -320,67 +303,95 @@ impl Root {
     fn read_saved(&self, hash: InfoHash) -> Option<Saved> {
         let dir = self.state_dir();
         let text = read_capped(&dir.join(format!("{hash}.state")), MAX_STATE_BYTES)?;
-        let text = String::from_utf8(text).ok()?;
         let bytes = read_capped(
             &dir.join(format!("{hash}.torrent")),
-            u64::try_from(Limits::DEFAULT.max_bytes).ok()? + 64 * 1024,
+            u64::try_from(Metainfo::SAVED_LIMITS.max_bytes).ok()?,
         )?;
-        // Read back as untrusted as the first time.
-        let metainfo = Metainfo::from_torrent_with(
-            &bytes,
-            &Limits {
-                max_bytes: Limits::DEFAULT.max_bytes + 64 * 1024,
-                ..Limits::DEFAULT
-            },
-        )
-        .ok()?;
+        let metainfo = read_torrent(&bytes)?;
         if metainfo.info_hashes.primary() != hash {
             return None;
         }
-        let mut lines = text.lines();
-        let v1 = match lines.next()? {
-            STATE_HEADER => false,
-            STATE_HEADER_V1 => true,
-            _ => return None,
-        };
-        let selected: Vec<usize> = lines
-            .next()?
-            .strip_prefix("selected")?
-            .split_ascii_whitespace()
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .ok()?;
-        let paused = match lines.next()? {
-            "paused 0" => false,
-            "paused 1" => true,
-            _ => return None,
-        };
-        let (uploaded, seeding, limits, finished) = if v1 {
-            (0, Duration::ZERO, None, None)
-        } else {
-            let uploaded = lines.next()?.strip_prefix("uploaded ")?.parse().ok()?;
-            let seeding = lines.next()?.strip_prefix("seeding ")?.parse().ok()?;
-            let limits = parse_limits(lines.next()?.strip_prefix("limits ")?).ok()?;
-            let finished = parse_finished(lines.next()?.strip_prefix("finished ")?).ok()?;
-            (uploaded, Duration::from_secs(seeding), limits, finished)
-        };
-        if lines.next().is_some() {
-            return None;
-        }
-        let checked = crate::engine::check_selection(&metainfo, &selected).ok()?;
-        if checked != selected {
-            return None;
-        }
-        Some(Saved {
-            metainfo,
-            selected,
-            paused,
-            uploaded,
-            seeding,
-            limits,
-            finished,
-        })
+        parse_state(&text, metainfo)
     }
+}
+
+/// A saved .torrent, read back as untrusted as the first time, but
+/// without the `piece layers` [`Metainfo::to_torrent`] does not keep.
+pub(crate) fn read_torrent(bytes: &[u8]) -> Option<Metainfo> {
+    Metainfo::from_saved(bytes).ok()
+}
+
+/// The state file [`Root::save`] writes for `saved`.
+pub(crate) fn state_text(saved: &Saved) -> String {
+    let mut text = String::new();
+    text.push_str(STATE_HEADER);
+    text.push('\n');
+    text.push_str("selected");
+    for i in &saved.selected {
+        text.push(' ');
+        text.push_str(&i.to_string());
+    }
+    text.push('\n');
+    text.push_str(if saved.paused {
+        "paused 1\n"
+    } else {
+        "paused 0\n"
+    });
+    let _ = writeln!(text, "uploaded {}", saved.uploaded);
+    let _ = writeln!(text, "seeding {}", saved.seeding.as_secs());
+    let _ = writeln!(text, "limits {}", limits_text(saved.limits));
+    let _ = writeln!(text, "finished {}", finished_text(saved.finished));
+    text
+}
+
+/// A state file read back for `metainfo`, in format 1 or 2; `None` when
+/// anything in it is odd, since it is not guessed at. The selection must
+/// be one [`crate::engine::check_selection`] accepts as it stands.
+pub(crate) fn parse_state(text: &[u8], metainfo: Metainfo) -> Option<Saved> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut lines = text.lines();
+    let v1 = match lines.next()? {
+        STATE_HEADER => false,
+        STATE_HEADER_V1 => true,
+        _ => return None,
+    };
+    let selected: Vec<usize> = lines
+        .next()?
+        .strip_prefix("selected")?
+        .split_ascii_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let paused = match lines.next()? {
+        "paused 0" => false,
+        "paused 1" => true,
+        _ => return None,
+    };
+    let (uploaded, seeding, limits, finished) = if v1 {
+        (0, Duration::ZERO, None, None)
+    } else {
+        let uploaded = lines.next()?.strip_prefix("uploaded ")?.parse().ok()?;
+        let seeding = lines.next()?.strip_prefix("seeding ")?.parse().ok()?;
+        let limits = parse_limits(lines.next()?.strip_prefix("limits ")?).ok()?;
+        let finished = parse_finished(lines.next()?.strip_prefix("finished ")?).ok()?;
+        (uploaded, Duration::from_secs(seeding), limits, finished)
+    };
+    if lines.next().is_some() {
+        return None;
+    }
+    let checked = crate::engine::check_selection(&metainfo, &selected).ok()?;
+    if checked != selected {
+        return None;
+    }
+    Some(Saved {
+        metainfo,
+        selected,
+        paused,
+        uploaded,
+        seeding,
+        limits,
+        finished,
+    })
 }
 
 /// `default`, or `<ratio in hundredths or -> <seconds or ->`.
@@ -564,6 +575,46 @@ mod tests {
             assert_eq!(loaded.len(), 1);
             assert_eq!(loaded[0].saved.as_ref(), Some(&saved));
         }
+    }
+
+    /// A hybrid torrent with a file larger than a piece: its `piece
+    /// layers` are not part of what [`Metainfo::to_torrent`] saves.
+    fn hybrid_metainfo() -> Metainfo {
+        let leaf = |len: &str, root: u8| {
+            let mut out = format!("d0:d6:lengthi{len}e11:pieces root32:").into_bytes();
+            out.extend_from_slice(&[root; 32]);
+            out.extend_from_slice(b"ee");
+            out
+        };
+        let mut info = b"d9:file treed5:a.cbz".to_vec();
+        info.extend(leaf("49152", 1));
+        info.extend_from_slice(b"5:b.cbz");
+        info.extend(leaf("20", 2));
+        info.extend_from_slice(
+            b"e5:filesld6:lengthi49152e4:pathl5:a.cbzeed6:lengthi20e4:pathl5:b.cbzeee\
+12:meta versioni2e4:name13:Example Manga12:piece lengthi16384e6:pieces80:",
+        );
+        info.extend_from_slice(&[7; 80]);
+        info.push(b'e');
+        let mut bytes = b"d4:info".to_vec();
+        bytes.extend(info);
+        bytes.extend_from_slice(b"12:piece layersd32:");
+        bytes.extend_from_slice(&[1; 32]);
+        bytes.extend_from_slice(b"96:");
+        bytes.extend_from_slice(&[0; 96]);
+        bytes.extend_from_slice(b"ee");
+        Metainfo::from_torrent(&bytes).expect("valid")
+    }
+
+    #[test]
+    fn a_torrent_saved_without_its_piece_layers_reads_back() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = Root::open(&temp.path().join("engine")).expect("root");
+        let saved = Saved::new(hybrid_metainfo(), vec![0, 1], false, None);
+        root.create_folder(saved.metainfo.info_hashes.primary())
+            .expect("folder");
+        root.save(&saved).expect("save");
+        assert_eq!(root.load().expect("load")[0].saved.as_ref(), Some(&saved));
     }
 
     #[test]
