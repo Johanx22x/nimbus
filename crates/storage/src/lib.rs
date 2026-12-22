@@ -25,6 +25,8 @@
 //!    resolved: storage never reads the file system.
 //! 2. **Work, by content.** A file is *distinctive* when it is not empty,
 //!    exactly one record has its hash, and exactly one scanned file does.
+//!    Hashes are compared under their scheme (ADR 0025): an episode's
+//!    partial hash never names a whole-file one.
 //!    A scanned work that holds more than half of an old work's files (its
 //!    present files, or all of them if it was already missing), counted by
 //!    distinctive files, is that old work, whatever its path. This is how
