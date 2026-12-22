@@ -948,6 +948,33 @@ impl WorkView {
         .into_any_element()
     }
 
+    /// The banner's wash and the cover of `item`. The page draws its own
+    /// cover beside the banner: the wash alone. A linked work whose list
+    /// entry is not held still gets the tracker's cover, from the page
+    /// read for it.
+    fn art(&self, item: &Item, theme: &Theme, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let page_cover = self
+            .tracked
+            .details()
+            .and_then(|d| crate::services::covers::best(&d.card.cover));
+        let banner = cover::item_banner_wash_or(
+            item,
+            page_cover.as_ref(),
+            &self.images,
+            work_header::banner_corners(),
+            cx,
+        );
+        let cover = cover::item_cover_or(
+            item,
+            page_cover.as_ref(),
+            &self.images,
+            true,
+            theme.radii.md,
+            cx,
+        );
+        [banner, cover]
+    }
+
     /// The page laid out in `area`, the width the screen really has.
     fn page(&mut self, area: Pixels, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
@@ -994,28 +1021,7 @@ impl WorkView {
                 )
                 .into_any_element();
         };
-        // The page draws its own cover beside the banner: the wash alone.
-        // A linked work whose list entry is not held still gets the
-        // tracker's cover, from the page read for it.
-        let page_cover = self
-            .tracked
-            .details()
-            .and_then(|d| crate::services::covers::best(&d.card.cover));
-        let banner_art = cover::item_banner_wash_or(
-            &item,
-            page_cover.as_ref(),
-            &self.images,
-            work_header::banner_corners(),
-            cx,
-        );
-        let cover_art = cover::item_cover_or(
-            &item,
-            page_cover.as_ref(),
-            &self.images,
-            true,
-            theme.radii.md,
-            cx,
-        );
+        let [banner_art, cover_art] = self.art(&item, &theme, cx);
 
         let tabbed = self.tabbed();
         let tab = self.tracked.tab();
