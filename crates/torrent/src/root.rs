@@ -528,6 +528,7 @@ impl RootSet {
     }
 
     /// Each folder once.
+    #[cfg(test)]
     pub fn each(&self) -> Vec<Root> {
         self.distinct().map(|(_, root)| root.clone()).collect()
     }
