@@ -1157,6 +1157,13 @@ fn read_live(raw: &TorrentStats, saved: &Saved) -> (TorrentState, u64) {
         // While checking, librqbit counts the bytes checked so far, of
         // every file: not progress.
         0
+    } else if raw.finished {
+        // Every selected piece is here, and so every selected byte. The
+        // per-file counts may still fall short: librqbit 9.1.0 credits a
+        // finished piece only to the files up to the first that does not
+        // touch it, so a file after an empty one inside the same piece
+        // never gets that piece's share while the torrent runs.
+        selected
     } else {
         saved
             .selected

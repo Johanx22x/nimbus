@@ -468,6 +468,8 @@ fn downloads_has_an_entry_with_a_badge_for_those_on_their_way(cx: &mut TestAppCo
         peers: 4,
         paused,
         eta: None,
+        remote: None,
+        work: None,
     };
     let list = vec![download(1, false), download(2, false), download(3, true)];
     services.update(cx, |s, cx| s.apply(Event::Downloads(list), cx));
