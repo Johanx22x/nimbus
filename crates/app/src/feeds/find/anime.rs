@@ -184,12 +184,11 @@ impl AnimeFound {
     }
 
     /// Whether the name says it is a batch: a `Batch` or `Complete`
-    /// marker, or more than one episode.
+    /// marker. A group of more than one episode is a batch anyway
+    /// ([`EpisodeGroup::batch`]).
     #[must_use]
     pub fn batch(&self) -> bool {
-        self.name.batch
-            || self.name.complete
-            || self.name.episodes.is_some_and(|p| p.range.is_range())
+        self.name.batch || self.name.complete
     }
 }
 
@@ -224,9 +223,11 @@ pub fn score(feed: &FeedId, release: Release, work: &AnimeWork) -> AnimeFound {
 /// The episode match of `name`, with the season its title's words say
 /// when its name says none.
 fn place(name: &AnimeRelease, title: &AnimeMatch, on: &Episodes) -> EpisodeMatch<RemoteId> {
+    // A hint read from the name is already its season: only one from the
+    // title's words is new.
     let hint = title
         .season_hint()
-        .filter(|h| h.source == HintSource::Title && name.season.is_none());
+        .filter(|h| h.source == HintSource::Title);
     let Some(hint) = hint else {
         return match_release(name, &on.target, &on.chain);
     };

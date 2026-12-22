@@ -400,6 +400,54 @@ fn thousands_of_files_are_chosen_quickly() {
     );
 }
 
+#[test]
+fn copies_ranges_fonts_and_caps_at_their_edges() {
+    let files = [
+        ("Example Anime - 03.mkv", 10),
+        ("Copy/Example Anime - 03.mkv", 10),
+        ("Example Anime - 04-05.mkv", 10),
+        ("cover.jpg", 10),
+        (
+            "Example Anime - 03.full.ass",
+            usize::try_from(MAX_SUBTITLE_BYTES).unwrap(),
+        ),
+        (
+            "Example Anime - 03.over.ass",
+            usize::try_from(MAX_SUBTITLE_BYTES).unwrap() + 1,
+        ),
+    ];
+    let m = metainfo("Example Anime", &files);
+    let (episodes, have) = (on(SEASON_1), have(&[], 0));
+    let c = AnimeChoice::download(&m, context(&episodes, &have));
+    // Two copies of one version: the first.
+    assert_eq!(chosen(&c), [true, false, true]);
+    // A range file is no one episode.
+    assert_eq!(c.videos()[2].episode(), None);
+    assert_eq!(c.videos()[2].episode_of(SEASON_1), None);
+    assert_eq!(c.videos()[0].episode_of(SEASON_2), None, "another entry");
+    // Artwork is no font.
+    assert!(c.fonts().is_none());
+    // A subtitle at the cap is kept; one byte more is not.
+    let names: Vec<&str> = c.videos()[0]
+        .companions
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["Example Anime - 03.full.ass"]);
+    let why: Vec<(&str, Why)> = c
+        .unplayable()
+        .iter()
+        .map(|u| (u.name.as_str(), u.why))
+        .collect();
+    assert_eq!(
+        why,
+        [
+            ("cover.jpg", Why::Other),
+            ("Example Anime - 03.over.ass", Why::Skipped)
+        ]
+    );
+}
+
 /// A file name of one of the kinds a torrent holds.
 fn file_name() -> impl Strategy<Value = String> {
     (

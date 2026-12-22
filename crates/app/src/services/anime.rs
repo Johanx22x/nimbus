@@ -223,13 +223,12 @@ pub fn holdings(
         let h = have.entry_mut(entry);
         h.watched = h.watched.max(watched);
     }
-    // Each work with the entry it is linked to.
+    // Each work with the entry it is linked to: a work has one link on a
+    // tracker, so no work comes twice.
     let mut works: Vec<(WorkId, RemoteId)> = Vec::new();
     for entry in episodes.entries() {
         for work in store.works_linked_to(tracker, &to_domain_remote(entry))? {
-            if !works.iter().any(|(w, _)| *w == work) {
-                works.push((work, entry));
-            }
+            works.push((work, entry));
         }
     }
     if let Some(work) = local
@@ -540,6 +539,15 @@ pub(crate) mod tests {
         let on_two = Episodes::new(RemoteId(2), None, None, Some(&sc));
         let again = holdings(&store, &tracker, Some(work), &on_two, &[]).unwrap();
         assert_eq!(again.of(RemoteId(1)).unwrap().owned.len(), 3);
+        // A page's own format wins: a film is no season, even on the path.
+        let odd = Episodes::new(RemoteId(2), Some(MediaFormat::Movie), None, Some(&sc));
+        assert_eq!(odd.target_season(), None);
+        // A target off the chain has its linked works read too.
+        let alone = anime_work(&store, &dir.path().join("alone"), &[(None, 4)]);
+        crate::feeds::find::tests::link(&store, alone, "5");
+        let off = Episodes::new(RemoteId(5), None, None, Some(&sc));
+        let h = holdings(&store, &tracker, None, &off, &[]).unwrap();
+        assert!(h.owns(RemoteId(5), ep(4)));
         // A local work with no link counts for the target.
         let other = anime_work(&store, &dir.path().join("other"), &[(None, 7)]);
         let local = holdings(&store, &tracker, Some(other), &on_two, &[]).unwrap();

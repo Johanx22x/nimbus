@@ -410,3 +410,156 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn two_languages_said_replace_the_dual_and_multi_chips() {
+    let f = found(
+        "[Example Subs] Example Anime - 03 [Dual Audio JP EN][Multi-Subs EN ES]",
+        SEASON_1,
+    );
+    let (jp, en, es) = (
+        Lang::plain(Language::Japanese),
+        Lang::plain(Language::English),
+        Lang::plain(Language::Spanish),
+    );
+    assert_eq!(
+        f.tags,
+        [
+            Tag::Audio(jp),
+            Tag::Audio(en),
+            Tag::Subtitles(en),
+            Tag::Subtitles(es)
+        ]
+    );
+}
+
+/// The results of `items` as found on `target`'s page, every reading the
+/// first.
+fn found_all(target: RemoteId, items: &[&str]) -> AnimeResults {
+    let mut r = AnimeResults::default();
+    for title in items {
+        r.found.push(found(title, target));
+        r.chosen.push(0);
+    }
+    r
+}
+
+#[test]
+fn a_group_is_a_batch_by_its_markers_or_its_episodes() {
+    assert!(!found("Example Anime - 03", SEASON_1).batch());
+    assert!(found("Example Anime - 03 [Batch]", SEASON_1).batch());
+    assert!(found("Example Anime - 03 Complete", SEASON_1).batch());
+    assert!(
+        !found("Example Anime (01-12)", SEASON_1).batch(),
+        "no marker"
+    );
+    let on = on(SEASON_1);
+    let have = AnimeHoldings::default();
+    let batch = |items: &[&str]| -> Vec<bool> {
+        found_all(SEASON_1, items)
+            .groups(true, &have, &on)
+            .iter()
+            .map(|g| g.batch)
+            .collect()
+    };
+    // A range, or a span over two seasons of one episode each.
+    assert_eq!(batch(&["Example Anime (01-12)"]), [true]);
+    assert_eq!(batch(&["Example Anime (12-13)"]), [true]);
+    assert_eq!(batch(&["Example Anime - 03"]), [false]);
+    // A marker on any release of the group makes it one.
+    assert_eq!(
+        batch(&["Example Anime - 03", "Example Anime - 03 [Batch]"]),
+        [true]
+    );
+    // Raw numbers: a range is a batch.
+    let chain = fake_chain(&[(1, Some(12), true)]);
+    let one = Episodes::new(SEASON_1, None, None, Some(&chain));
+    let w = AnimeWork::new(&titles("Example Anime"), one.clone());
+    let mut r = AnimeResults::default();
+    for t in ["Example Anime - 30-31", "Example Anime - 40"] {
+        r.found.push(score(
+            &FeedId::parse("feed").unwrap(),
+            release("x", t, 1),
+            &w,
+        ));
+        r.chosen.push(0);
+    }
+    let raw: Vec<bool> = r
+        .groups(true, &have, &one)
+        .iter()
+        .map(|g| g.batch)
+        .collect();
+    assert_eq!(raw, [true, false]);
+}
+
+#[test]
+fn groups_follow_the_chain_and_name_their_best() {
+    let mut r = found_all(
+        SEASON_2,
+        &[
+            "[A] Example Anime S2 - 01 [1080p]",
+            "[B] Example Anime - 03 [1080p]",
+        ],
+    );
+    // The second is ambiguous; read as the first season's episode 3, it
+    // sorts before the second season's episode 1.
+    assert!(r.choose(1, 1));
+    let on = on(SEASON_2);
+    let groups = r.groups(false, &AnimeHoldings::default(), &on);
+    assert_eq!(groups[0].covers, placed(vec![span(SEASON_1, 1, 3, 3)]));
+    assert_eq!(groups[0].best(), 1);
+    assert_eq!(groups[1].best(), 0);
+}
+
+#[test]
+fn a_title_naming_another_season_than_the_works_is_placed_there() {
+    // The work has only a season title; the release names season 3,
+    // which the chain does not have.
+    let mut t = titles("Example Anime 2nd Season");
+    t.synonyms.clear();
+    let w = AnimeWork::new(&t, on(SEASON_2));
+    let f = score(
+        &FeedId::parse("feed").unwrap(),
+        release("x", "Example Anime III - 04", 1),
+        &w,
+    );
+    assert_eq!(f.episodes.best(), None);
+    // The same season as the work's title: the page's entry.
+    let f = score(
+        &FeedId::parse("feed").unwrap(),
+        release("x", "Example Anime II - 04", 1),
+        &w,
+    );
+    assert_eq!(
+        f.episodes.best(),
+        Some(&Coverage::Episodes(vec![span(SEASON_2, 2, 4, 4)]))
+    );
+}
+
+#[test]
+fn a_search_runs_until_every_feed_answered() {
+    let mut r = AnimeResults::default();
+    assert!(r.running(), "the feeds are not listed yet");
+    r.apply(Update::Feeds {
+        rows: vec![FeedRow {
+            id: FeedId::parse("feed").unwrap(),
+            name: "Anime Feed".into(),
+            state: FeedState::Searching,
+        }],
+        total: 1,
+    });
+    assert!(r.running());
+    r.apply(Update::Answer {
+        index: 0,
+        result: Ok(vec![found("Example Anime - 03", SEASON_1)]),
+    });
+    assert!(!r.running());
+    assert_eq!(r.found.len(), 1);
+    assert_eq!(r.reading(0), 0);
+    // An answer for no row is ignored.
+    r.apply(Update::Answer {
+        index: 4,
+        result: Ok(vec![found("Example Anime - 04", SEASON_1)]),
+    });
+    assert_eq!(r.found.len(), 1);
+}

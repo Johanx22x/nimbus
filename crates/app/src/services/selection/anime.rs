@@ -59,6 +59,7 @@ use parser::{
 use torrent::metainfo::Metainfo;
 use tracker::RemoteId;
 
+use super::{extension, hidden};
 use crate::services::{
     anime::{AnimeHoldings, Episodes},
     scan::video::{
@@ -645,7 +646,7 @@ fn inside(reading: &Coverage<RemoteId>, release: &Coverage<RemoteId>) -> bool {
                     && s.episodes.end() <= o.episodes.end()
             })
         }),
-        (Coverage::Extra(a), Coverage::Extra(b)) => a.entry == b.entry && a.kind == b.kind,
+        // An extra has one reading, and no season to read it again in.
         _ => false,
     }
 }
@@ -708,17 +709,6 @@ fn key(coverage: &Coverage<RemoteId>) -> Vec<Key> {
             vec![(e.entry.0, kind, lo, hi)]
         }
     }
-}
-
-/// The lowercase extension of a file name, if it has one.
-fn extension(name: &str) -> Option<String> {
-    let (stem, ext) = name.rsplit_once('.')?;
-    (!stem.is_empty() && !ext.is_empty()).then(|| ext.to_ascii_lowercase())
-}
-
-/// A name the library scanner skips.
-fn hidden(name: &str) -> bool {
-    name.starts_with('.') || name == "__MACOSX"
 }
 
 #[cfg(test)]
