@@ -704,6 +704,7 @@ fn folders_the_system_empties_are_refused() {
     let broken = Volatile::from_mountinfo("1 2 3\n4 5 6 / /x rw tmpfs\n", Vec::new());
     assert!(!broken.contains(Path::new("/x")));
     assert_eq!(unescape(r"a\040b\134c\0"), "a b\\c\\0");
+    assert_eq!(unescape("x101"), "x101", "digits alone are not an escape");
 
     // As the check sees them: links resolved first.
     let dir = tempfile::tempdir().unwrap();
