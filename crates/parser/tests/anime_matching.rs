@@ -449,6 +449,10 @@ fn short_titles_keep_their_words() {
     assert_eq!(title_hints("Example 2").0, "example 2");
     assert_eq!(title_hints("Example Anime 2").0, "example anime");
     assert_eq!(title_hints("Example Squad 13").0, "example squad 13");
+    // Only `the movie` takes the article with it.
+    assert_eq!(title_hints("Example Anime the Film").0, "example anime the");
+    assert_eq!(title_hints("Gekijouban").0, "gekijouban");
+    assert_eq!(title_hints("劇場版").0, "劇 場 版");
     // A title of only markers keeps them.
     assert_eq!(title_hints("The Movie").0, "the movie");
     assert_eq!(title_hints("Season 2").0, "season 2");
@@ -477,6 +481,55 @@ fn particles_and_long_vowels() {
     assert_eq!(romanise("Kuuki Aaru Eeto Oniisan"), "kuki aru eto onisan");
     // A roman numeral left by folding reads as the normaliser reads it.
     assert_eq!(romanise("iiv"), "4");
+}
+
+#[test]
+fn a_release_with_a_sequel_subtitle() {
+    // The release's part before its subtitle names the work's season.
+    let m = second().score_anime(&titled("Example Anime 2nd Season: The Second Arc"));
+    assert_eq!(m.title.kind, TitleMatchKind::BeforeSubtitle, "{m:?}");
+    assert_eq!(m.strength, Strength::Strong, "{m:?}");
+    // Before a subtitle, another season is still only weak; the cap does
+    // not relabel a score already at it.
+    let m = arc().score_anime(&parse("Example Anime S3 - 05"));
+    assert_eq!(m.title.kind, TitleMatchKind::BeforeSubtitle, "{m:?}");
+    assert_eq!(m.strength, Strength::Weak, "{m:?}");
+}
+
+#[test]
+fn respelling_counts_for_partial_matches() {
+    // Only the work's title is respelled (`kouro`); the release's longer
+    // title then shares two of its three words with it.
+    let m = first().score_anime(&titled("Shinsekai Koro Gaiden"));
+    assert_eq!(m.title.kind, TitleMatchKind::Partial, "{m:?}");
+    assert_eq!(m.strength, Strength::Weak, "{m:?}");
+    // A short side is never respelled, even against a long one.
+    let w = work(Some("Kou Example"), None, &[]);
+    let m = w.score_anime(&titled("Ko"));
+    assert_eq!(m.title.kind, TitleMatchKind::Unrelated, "{m:?}");
+    assert_eq!(m.score, 0.0);
+    // Words of other scripts are kept as they are.
+    assert_eq!(romanise("漫画 Kouro"), "漫 画 koro");
+    assert_eq!(romanise("Kohж Kouro"), "kohж koro");
+}
+
+#[test]
+fn season_numbers_have_at_most_three_digits() {
+    assert_eq!(
+        title_hints("Example Anime Season 100")
+            .1
+            .season
+            .map(|s| s.start),
+        Some(100)
+    );
+    assert_eq!(
+        title_hints("Example Anime Season 1234").0,
+        "example anime season 1234"
+    );
+    assert_eq!(
+        title_hints("Example Anime Season 0").0,
+        "example anime season 0"
+    );
 }
 
 #[test]

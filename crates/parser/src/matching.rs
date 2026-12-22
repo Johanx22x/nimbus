@@ -322,9 +322,7 @@ impl Work {
             if words.is_empty() {
                 continue;
             }
-            let head = subtitle_head(title)
-                .map(tokens)
-                .filter(|h| !h.is_empty() && h.len() < words.len());
+            let head = head_tokens(title, &words);
             let anime =
                 (kind == MediaKind::Anime).then(|| anime::Form::new(&words, head.as_deref()));
             prepared.push(Prepared {
@@ -369,9 +367,7 @@ impl Work {
         if words.is_empty() || self.titles.is_empty() {
             return (0.0, none(TitleMatchKind::NoTitle));
         }
-        let head = subtitle_head(release)
-            .map(tokens)
-            .filter(|h| !h.is_empty() && h.len() < words.len());
+        let head = head_tokens(release, &words);
         let bare = self.without_kind_words(&words);
         let mut best = (0.0, none(TitleMatchKind::Unrelated));
         for title in &self.titles {
@@ -500,6 +496,14 @@ fn jaccard(a: &[String], b: &[String]) -> f32 {
 #[must_use]
 pub fn normalise(title: &str) -> String {
     tokens(cut(title, MAX_INPUT)).join(" ")
+}
+
+/// The tokens of `title` before its subtitle, when it has one and they
+/// are fewer than its tokens `words`.
+fn head_tokens(title: &str, words: &[String]) -> Option<Vec<String>> {
+    subtitle_head(title)
+        .map(tokens)
+        .filter(|h| !h.is_empty() && h.len() < words.len())
 }
 
 /// The part of `title` before its first subtitle separator (`:`, ` - `,

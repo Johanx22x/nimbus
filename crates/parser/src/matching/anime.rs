@@ -39,7 +39,7 @@
 //! - `0.85` when one base equals the other title's base before its
 //!   subtitle and both name the same season (`Example Anime S2` against
 //!   `Example Anime 2nd Season: The Second Arc`,
-//!   [`TitleMatchKind::BeforeSubtitle`]); `0.75` when they name none.
+//!   [`TitleMatchKind::BeforeSubtitle`]); else `0.75`, as in [`super`].
 //!
 //! Then a cap: when the two sides name another entry, the score is at
 //! most `0.75`, a weak match ([`TitleMatchKind::OtherEntry`]). They do
@@ -56,7 +56,7 @@ use domain::library::MediaKind;
 
 use super::{
     BEFORE_SUBTITLE, Prepared, Strength, TitleMatch, TitleMatchKind, WITHOUT_ARTICLE, Work,
-    compare_tokens, cut, subtitle_head, tokens, without_article,
+    compare_tokens, cut, head_tokens, tokens, without_article,
 };
 use crate::anime::{AnimeRelease, Kind};
 use crate::release::MAX_INPUT;
@@ -291,9 +291,7 @@ impl Work {
             .as_deref()
             .map_or_default(|r| cut(r, MAX_INPUT));
         let words = tokens(title);
-        let head = subtitle_head(title)
-            .map(tokens)
-            .filter(|h| !h.is_empty() && h.len() < words.len());
+        let head = head_tokens(title, &words);
         let mut form = Form::new(&words, head.as_deref());
         form.hints = parsed.or(form.hints);
         let result = |score: f32, title, work| AnimeMatch {
@@ -431,18 +429,16 @@ pub fn romanise(title: &str) -> String {
 pub fn title_hints(title: &str) -> (String, TitleHints) {
     let title = cut(title, MAX_INPUT);
     let words = tokens(title);
-    let head = subtitle_head(title)
-        .map(tokens)
-        .filter(|h| !h.is_empty() && h.len() < words.len());
+    let head = head_tokens(title, &words);
     let form = Form::new(&words, head.as_deref());
     (form.base.join(" "), form.hints)
 }
 
 /// One normalised word respelled: long vowels as one vowel, `oh` before
 /// a consonant or at the end as `o`, and the word `wo` as `o`. Words
-/// with anything but ASCII letters are kept.
+/// with a character outside ASCII are kept; digits are never folded.
 fn respell(word: &str) -> String {
-    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+    if !word.is_ascii() {
         return word.to_owned();
     }
     if word == "wo" {
@@ -566,7 +562,7 @@ fn step_at_end(t: &[String], bare: bool) -> Option<(Step, usize)> {
         return Some((Step::Year(y), 1));
     }
     if let Some(m) = marker(last) {
-        let used = if m == Marker::Movie && last == "movie" && before == Some("the") {
+        let used = if last == "movie" && before == Some("the") {
             2
         } else {
             1
@@ -586,10 +582,14 @@ fn strip(words: &[String]) -> (Vec<String>, TitleHints) {
     let mut hints = TitleHints::default();
     let mut start = 0;
     let mut end = words.len();
-    if words.len() > 1 && matches!(words[0].as_str(), "gekijouban" | "gekijoban") {
+    // A title of nothing else keeps it: its base is empty, so unusable.
+    if words
+        .first()
+        .is_some_and(|w| matches!(w.as_str(), "gekijouban" | "gekijoban"))
+    {
         hints.marker = Some(Marker::Movie);
         start = 1;
-    } else if words.len() > 3 && words[..3] == ["劇", "場", "版"] {
+    } else if words.get(..3).is_some_and(|w| w == ["劇", "場", "版"]) {
         hints.marker = Some(Marker::Movie);
         start = 3;
     }
@@ -623,7 +623,8 @@ fn strip(words: &[String]) -> (Vec<String>, TitleHints) {
     }
     let base = &words[start..end];
     let usable = base.len() >= 2 || base.first().is_some_and(|w| w.chars().count() >= MIN_SHORT);
-    if usable && base.len() < words.len() {
+    // A base that is the whole title has no hints: the same either way.
+    if usable {
         (base.to_vec(), hints)
     } else {
         (words.to_vec(), TitleHints::default())
