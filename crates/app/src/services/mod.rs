@@ -1170,6 +1170,47 @@ impl Services {
         });
     }
 
+    /// Plays the episode of the library after the one playing, on a
+    /// background thread.
+    pub fn play_next(&mut self, cx: &App) {
+        self.play(cx, |p| p.play_next().map(drop));
+    }
+
+    /// Moves the cached episode playing to the library, on a background
+    /// thread: Keep.
+    pub fn keep_playing(&self, cx: &App) {
+        let (Some(playback), Some(downloads)) =
+            (self.playback.clone(), self.download_service().cloned())
+        else {
+            return;
+        };
+        let Some(playback::Episode::Streamed { download, .. }) = playback.playing() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                match downloads.promote(download) {
+                    Ok(()) => playback.kept(download),
+                    Err(e) => tracing::warn!("cannot keep {download}: {e}"),
+                }
+            })
+            .detach();
+    }
+
+    /// Sends `control` to the player.
+    pub fn player_control(&self, control: player::Control) {
+        if let Some(playback) = &self.playback {
+            playback.send(control);
+        }
+    }
+
+    /// Gives up a stream still on its way to the player.
+    pub fn cancel_loading(&self) {
+        if let Some(playback) = &self.playback {
+            playback.cancel_loading();
+        }
+    }
+
     /// Stops what plays.
     pub fn stop_playing(&self) {
         if let Some(playback) = &self.playback {
@@ -2625,7 +2666,13 @@ mod playback_tests {
             s.apply(
                 Event::NowPlaying(Arc::new(playback::NowPlaying {
                     episode: Some(playback::Episode::Chapter(ChapterId::from_raw(3))),
+                    next: None,
+                    next_number: None,
+                    resumed: false,
+                    cached: false,
                     snapshot: player::Snapshot::default(),
+                    loading: None,
+                    stream: None,
                 })),
                 cx,
             );

@@ -1269,3 +1269,29 @@ notice-download-seed-none = Las descargas no se comparten una vez completas.
 notice-download-folder = Los archivos van a { $folder }.
 notice-download-network = Ajustes de red
 notice-download-continue = Continuar
+
+## Now playing bar
+
+now-playing-play = Reproducir
+now-playing-pause = Pausa
+now-playing-next = Siguiente episodio
+now-playing-stop = Detener
+now-playing-small-window = Ventana pequeña
+now-playing-audio = Audio
+now-playing-subtitles = Subtítulos
+now-playing-subtitles-off = Desactivados
+now-playing-track = Pista { $number }
+now-playing-cancel = Cancelar
+now-playing-phase-starting = Iniciando
+now-playing-phase-metadata = Obteniendo metadatos
+now-playing-phase-checking = Comprobando las piezas del disco
+now-playing-phase-paused = En pausa
+now-playing-phase-connecting = Conectando con pares
+now-playing-phase-buffering = Cargando { $buffered } de { $needed } MiB · { $peers ->
+    [one] 1 par
+   *[other] { $peers } pares
+}
+now-playing-start-over = Empezar de nuevo · { $seconds }
+now-playing-keep = Conservar
+now-playing-next-episode = Siguiente: episodio { $number }
+now-playing-play-now = Reproducir ya

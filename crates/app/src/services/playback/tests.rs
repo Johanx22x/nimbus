@@ -207,7 +207,9 @@ fn the_next_play_resumes_where_it_stopped() {
         let Call::Open { start, .. } = fx.last_open() else {
             unreachable!()
         };
-        start.map(MediaTime::as_secs)
+        let start = start.map(MediaTime::as_secs);
+        assert_eq!(fx.playback.current().resumed, start.is_some(), "{position}");
+        start
     };
     assert_eq!(resume(600_000), Some(600.0));
     assert_eq!(resume(1_430_000), None, "in the credits");
@@ -663,6 +665,7 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     let wait = Duration::from_secs(5);
     let playing = rx.recv_timeout(wait).unwrap();
     assert_eq!(playing.episode, Some(Episode::Chapter(one)));
+    assert_eq!(playing.next, Some(fx.episodes()[1]));
     playback.stop();
     let ended = std::iter::from_fn(|| rx.recv_timeout(wait).ok())
         .find(|n| n.episode.is_none())
@@ -671,4 +674,43 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     assert!(fx.saved(one).is_some());
     playback.quit();
     thread.join().unwrap();
+}
+
+/// Next plays the following episode, titled with its work and number,
+/// and nothing after the last.
+#[test]
+fn next_plays_the_following_episode() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    assert_eq!(fx.playback.play_next().unwrap(), None, "nothing plays");
+    fx.play(one);
+    fx.player.script(FakeMedia::lasting(1440.0));
+    assert!(fx.playback.play_next().unwrap().is_some());
+    assert_eq!(fx.playback.playing(), Some(Episode::Chapter(two)));
+    let Call::Open { title, .. } = fx.last_open() else {
+        unreachable!()
+    };
+    assert_eq!(title, "Example Anime – 2");
+    assert_eq!(fx.playback.play_next().unwrap(), None, "the last one");
+}
+
+/// What plays names the next episode's number; a first play resumed
+/// nothing.
+#[test]
+fn what_plays_names_the_next_number() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    fx.play(one);
+    let now = fx.playback.current();
+    assert_eq!(now.next, Some(two));
+    assert_eq!(now.next_number.map(|n| n.to_string()), Some("2".into()));
+    assert!(!now.resumed);
+    assert!(!now.cached, "a library file");
+    fx.play(two);
+    let now = fx.playback.current();
+    assert_eq!((now.next, now.next_number), (None, None));
 }

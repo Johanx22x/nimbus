@@ -1261,3 +1261,29 @@ notice-download-seed-none = Downloads are not shared once they are complete.
 notice-download-folder = Files go to { $folder }.
 notice-download-network = Network settings
 notice-download-continue = Continue
+
+## Now playing bar
+
+now-playing-play = Play
+now-playing-pause = Pause
+now-playing-next = Next episode
+now-playing-stop = Stop
+now-playing-small-window = Small window
+now-playing-audio = Audio
+now-playing-subtitles = Subtitles
+now-playing-subtitles-off = Off
+now-playing-track = Track { $number }
+now-playing-cancel = Cancel
+now-playing-phase-starting = Starting
+now-playing-phase-metadata = Fetching metadata
+now-playing-phase-checking = Checking pieces on disk
+now-playing-phase-paused = Paused
+now-playing-phase-connecting = Connecting to peers
+now-playing-phase-buffering = Buffering { $buffered } of { $needed } MiB · { $peers ->
+    [one] 1 peer
+   *[other] { $peers } peers
+}
+now-playing-start-over = Start over · { $seconds }
+now-playing-keep = Keep
+now-playing-next-episode = Next: Episode { $number }
+now-playing-play-now = Play now
