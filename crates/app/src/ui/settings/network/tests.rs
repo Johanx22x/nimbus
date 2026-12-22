@@ -123,7 +123,11 @@ fn open(cx: &mut TestAppContext) -> Screen<'_> {
     settings.update(cx, |s, cx| s.show(Section::Network, cx));
     let network = settings.read_with(cx, |s, _| s.network().clone());
     let fake = Arc::clone(&control);
-    network.update(cx, |n, _| n.set_control(fake));
+    network.update(cx, |n, _| {
+        n.set_control(fake);
+        // The test's folders live in the system's temporary folder.
+        n.set_volatile(Volatile::none());
+    });
     cx.run_until_parked();
     Screen {
         network,
@@ -327,6 +331,96 @@ fn typed_numbers_apply_once_typing_pauses(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_typed_number_applies_when_its_field_loses_focus(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    // Focus events only reach an active window.
+    s.cx.update(|window, _| window.activate_window());
+    let elsewhere = s.cx.update(|_, cx| cx.focus_handle());
+    assert!(s.drawn("network-upload").is_some());
+    let field = s
+        .network
+        .read_with(s.cx, |n, _| n.field(Number::Upload).clone());
+    s.cx.update(|window, cx| window.focus(&field.focus_handle(cx), cx));
+    // Focus changes reach their watchers as the window draws.
+    let _ = s.drawn("network-upload");
+    s.type_in(Number::Upload, "64", Duration::ZERO);
+    assert_eq!(s.calls(), 0, "still typing");
+    s.cx.update(|window, cx| window.focus(&elsewhere, cx));
+    let _ = s.drawn("network-upload");
+    assert_eq!(s.calls(), 1, "at once, not after the pause");
+    assert_eq!(s.saved().network.upload_kib, 64);
+    s.settle();
+    assert_eq!(s.calls(), 1, "and only once");
+
+    // Focus leaving with nothing typed applies nothing.
+    s.cx.update(|window, cx| window.focus(&field.focus_handle(cx), cx));
+    // Focus changes reach their watchers as the window draws.
+    let _ = s.drawn("network-upload");
+    s.cx.update(|window, cx| window.focus(&elsewhere, cx));
+    let _ = s.drawn("network-upload");
+    assert_eq!(s.calls(), 1);
+}
+
+#[gpui::test]
+fn a_number_still_waiting_is_kept_when_the_section_goes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    cx.update(|cx| {
+        cx.set_global(Prefs::new(SettingsStore::load(path.clone())));
+        cx.set_global(I18n::new("en"));
+        cx.set_global(Theme::shelf_dark("sans-serif".into()));
+    });
+    let control = Arc::new(FakeControl {
+        engine: FakeEngine::new(),
+        calls: Mutex::new(Vec::new()),
+        root: Mutex::new(dir.path().join(".engine")),
+        in_use: Mutex::new(false),
+        refuse: Mutex::new(false),
+    });
+    let services = cx.new(|_| Services::detached());
+    let fake = Arc::clone(&control);
+    let view = cx.new(|cx| {
+        let mut n = NetworkView::new(services, cx);
+        n.set_control(fake);
+        n
+    });
+    let field = view.read_with(cx, |n, _| n.field(Number::Download).clone());
+    field.update(cx, |f, cx| f.insert("512", cx));
+    cx.run_until_parked();
+    assert!(control.calls.lock().unwrap().is_empty(), "still typing");
+    drop(view);
+    // Dropped entities are released when effects next flush.
+    cx.update(|_| {});
+    cx.run_until_parked();
+    assert_eq!(control.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        control.engine.network().rate_limits.download,
+        std::num::NonZeroU32::new(512 * 1024)
+    );
+    assert_eq!(SettingsStore::load(path).get().network.download_kib, 512);
+
+    // A wrong number is not saved on the way out.
+    let services = cx.new(|_| Services::detached());
+    let fake = Arc::clone(&control);
+    let view = cx.new(|cx| {
+        let mut n = NetworkView::new(services, cx);
+        n.set_control(fake);
+        n
+    });
+    let field = view.read_with(cx, |n, _| n.field(Number::Download).clone());
+    field.update(cx, |f, cx| f.insert("x", cx));
+    drop(view);
+    // Dropped entities are released when effects next flush.
+    cx.update(|_| {});
+    cx.run_until_parked();
+    assert_eq!(control.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        cx.update(|cx| Prefs::settings(cx).network.download_kib),
+        512
+    );
+}
+
+#[gpui::test]
 fn a_cap_the_engine_raises_is_shown_and_saved_raised(cx: &mut TestAppContext) {
     let mut s = open(cx);
     s.type_in(Number::Upload, "4", Duration::ZERO);
@@ -498,6 +592,19 @@ fn a_new_folder_takes_new_downloads_and_waits_for_old_ones(cx: &mut TestAppConte
         );
     }
     assert_eq!(s.control.engine_root(), books.join(".engine"));
+
+    // A folder the system empties is said as such.
+    let gone = Volatile::from_mountinfo("", vec![books.clone()]);
+    s.network.update(s.cx, |n, cx| {
+        n.set_volatile(gone);
+        n.use_folder(&books, cx);
+    });
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.network.read_with(s.cx, |n, _| n.folder_error()),
+        Some(FolderProblem::Volatile)
+    );
+    assert!(s.drawn("network-folder-error").is_some());
 }
 
 #[gpui::test]
@@ -530,7 +637,7 @@ fn folders_are_checked_before_use() {
     let engine = home.join("Manga").join(".engine");
     std::fs::create_dir_all(engine.join("abc")).unwrap();
     std::fs::create_dir_all(home.join("Books")).unwrap();
-    let check = |p: &Path| check_folder(p, Some(&engine), Some(&home));
+    let check = |p: &Path| check_folder(p, Some(&engine), Some(&home), &Volatile::none());
     assert!(check(&home.join("Books")).is_ok());
     assert!(check(&home.join("Manga")).is_ok(), "the folder above it");
     assert_eq!(check(&engine), Err(FolderProblem::InsideEngine));
@@ -546,7 +653,12 @@ fn folders_are_checked_before_use() {
     let root = home.join("Store");
     std::fs::create_dir_all(root.join("abc")).unwrap();
     assert_eq!(
-        check_folder(&root.join("abc"), Some(&root), Some(&home)),
+        check_folder(
+            &root.join("abc"),
+            Some(&root),
+            Some(&home),
+            &Volatile::none()
+        ),
         Err(FolderProblem::InsideEngine)
     );
     for (path, system) in [
@@ -558,6 +670,83 @@ fn folders_are_checked_before_use() {
     ] {
         assert_eq!(is_system(Path::new(path)), system, "{path}");
     }
+}
+
+#[test]
+fn folders_the_system_empties_are_refused() {
+    let table = "\
+22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/sda2 rw
+30 22 0:25 / /tmp rw,nosuid shared:5 - tmpfs tmpfs rw
+31 22 0:26 / /mnt/fast\\040disk rw shared:6 - ramfs none rw
+32 31 8:17 / /mnt/fast\\040disk/inner rw shared:7 - ext4 /dev/sdb1 rw
+33 22 0:27 / /mnt/scratch rw shared:8 - ext4 /dev/sdc1 rw
+34 33 0:28 / /mnt/scratch rw shared:9 - tmpfs tmpfs rw
+35 22 0:29 / /home/someone/mem rw - tmpfs tmpfs rw
+";
+    let volatile = Volatile::from_mountinfo(table, vec!["/var/tmp".into()]);
+    for (path, gone) in [
+        ("/home/someone/Books", false),
+        ("/tmp/x", true),
+        ("/tmpfiles", false),
+        ("/mnt/fast disk/x", true),
+        ("/mnt/fast disk/inner/x", false),
+        ("/mnt/scratch/x", true),
+        ("/home/someone/mem", true),
+        ("/home/someone/memory", false),
+        ("/var/tmp", true),
+        ("/var/tmp/teno", true),
+        ("/var/tmpx", false),
+    ] {
+        assert_eq!(volatile.contains(Path::new(path)), gone, "{path}");
+    }
+    assert!(!Volatile::none().contains(Path::new("/tmp")));
+    // A broken line is skipped, not taken as a mount.
+    let broken = Volatile::from_mountinfo("1 2 3\n4 5 6 / /x rw tmpfs\n", Vec::new());
+    assert!(!broken.contains(Path::new("/x")));
+    assert_eq!(unescape(r"a\040b\134c\0"), "a b\\c\\0");
+    assert_eq!(unescape("x101"), "x101", "digits alone are not an escape");
+
+    // As the check sees them: links resolved first.
+    let dir = tempfile::tempdir().unwrap();
+    let books = dir.path().join("Books");
+    std::fs::create_dir(&books).unwrap();
+    let real = books.canonicalize().unwrap();
+    let here = Volatile::from_mountinfo("", vec![real.clone()]);
+    assert_eq!(
+        check_folder(&books, None, None, &here),
+        Err(FolderProblem::Volatile)
+    );
+    assert_eq!(
+        check_folder(&books, None, None, &Volatile::none()),
+        Ok(real)
+    );
+    // This system's own table reads, and its /tmp is never a choice.
+    let system = Volatile::system();
+    assert!(system.contains(Path::new("/tmp/x")));
+    assert!(
+        system
+            .mounts
+            .iter()
+            .any(|(point, _)| point == Path::new("/")),
+        "the mount table was read: {:?}",
+        system.mounts
+    );
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_to_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("Locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let check = check_folder(&locked, None, None, &Volatile::none());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Permissions do not bind the superuser.
+    if !rustix::process::geteuid().is_root() {
+        assert_eq!(check, Err(FolderProblem::NotWritable));
+    }
+    assert!(check_folder(&locked, None, None, &Volatile::none()).is_ok());
 }
 
 #[gpui::test]
@@ -589,7 +778,7 @@ fn a_link_is_checked_as_the_folder_it_leads_to() {
     let engine = home.join("Manga").join(".engine");
     std::fs::create_dir_all(engine.join("abc")).unwrap();
     std::fs::create_dir_all(home.join("Books")).unwrap();
-    let check = |p: &Path| check_folder(p, Some(&engine), Some(&home));
+    let check = |p: &Path| check_folder(p, Some(&engine), Some(&home), &Volatile::none());
     let link = |name: &str, to: &Path| {
         let at = home.join(name);
         symlink(to, &at).unwrap();

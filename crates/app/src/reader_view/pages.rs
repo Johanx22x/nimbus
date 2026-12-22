@@ -37,11 +37,16 @@ impl From<&ReaderError> for PageError {
             | ReaderError::DirectoryTooLarge { .. }
             | ReaderError::TotalSizeTooLarge { .. }
             | ReaderError::EntryTooLarge { .. }
-            | ReaderError::CompressionRatio { .. } => Self::TooLarge,
+            | ReaderError::CompressionRatio { .. }
+            | ReaderError::FileTooLarge { .. }
+            | ReaderError::TooManyPages { .. }
+            | ReaderError::DecompressionBomb { .. }
+            | ReaderError::RenderTimeout { .. } => Self::TooLarge,
             ReaderError::UnsupportedCompression { .. }
             | ReaderError::Encrypted { .. }
             | ReaderError::UnsupportedEpub(_)
-            | ReaderError::ReflowableEpub => Self::Unsupported,
+            | ReaderError::ReflowableEpub
+            | ReaderError::Protected => Self::Unsupported,
             _ => Self::Damaged,
         }
     }
@@ -185,6 +190,17 @@ mod tests {
         assert_eq!(PageError::from(&bomb), PageError::TooLarge);
         let broken = ReaderError::MalformedArchive("x".into());
         assert_eq!(PageError::from(&broken), PageError::Damaged);
+        let pdf_bomb = ReaderError::DecompressionBomb { limit: 1 };
+        assert_eq!(PageError::from(&pdf_bomb), PageError::TooLarge);
+        let slow = ReaderError::RenderTimeout {
+            index: 0,
+            limit_ms: 1,
+        };
+        assert_eq!(PageError::from(&slow), PageError::TooLarge);
+        assert_eq!(
+            PageError::from(&ReaderError::Protected),
+            PageError::Unsupported
+        );
         assert_eq!(
             PageError::from(&DecodeError::UnknownFormat),
             PageError::Unsupported

@@ -2,23 +2,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A local swarm: librqbit sessions on 127.0.0.1 passing a generated,
-//! fictional CBZ to each other. No DHT, no trackers, no other peer. The
+//! fictional CBZ to each other. No DHT, no other peer, and no tracker
+//! but a fake one on this machine. The
 //! tests are named `slow_` and must each finish within 30 s
 //! (.config/nextest.toml enforces it).
 
 mod common;
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use domain::magnet::Magnet;
 use torrent::metainfo::MetainfoError;
 use torrent::names::NameError;
 use torrent::{
-    AddRequest, Engine, EngineError, InspectOptions, NetworkSettings, RateLimits, Ratio, SeedEnd,
-    SeedLimits, Session, Source, TorrentState,
+    AddRequest, Engine, EngineError, InspectOptions, NetworkSettings, RateLimits, Ratio, RootKind,
+    SeedEnd, SeedLimits, Session, Source, TorrentState,
 };
 
 use common::{fixture, session, tree, wait_for};
@@ -55,9 +58,13 @@ fn seeder_with(
                 paused: true,
                 peers: Vec::new(),
                 seeding: None,
+                root: RootKind::Manga,
             })
             .expect("add");
-        let folder = engine.root().join(hash.to_string());
+        let folder = engine
+            .root(RootKind::Manga)
+            .expect("root")
+            .join(hash.to_string());
         for (path, bytes) in files {
             let file = path.iter().fold(folder.clone(), |p, c| p.join(c));
             fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
@@ -109,6 +116,7 @@ fn slow_a_magnet_link_downloads_the_selected_volume_and_resumes() {
                 paused: false,
                 peers: vec![seed_addr],
                 seeding: None,
+                root: RootKind::Manga,
             })
             .expect("add");
         let done = wait_for(&leech, hash, WAIT, "download", |s| {
@@ -146,6 +154,127 @@ fn slow_a_magnet_link_downloads_the_selected_volume_and_resumes() {
         s.state == TorrentState::Seeding
     });
     assert_eq!(resumed.have_bytes, fx.files[1].1.len() as u64);
+}
+
+/// A fake HTTP tracker on 127.0.0.1 that answers every announce with
+/// `peer`, sending each request's first line to `seen`.
+fn http_tracker(peer: SocketAddr, seen: mpsc::Sender<String>) -> SocketAddr {
+    let SocketAddr::V4(v4) = peer else {
+        panic!("an IPv4 seeder")
+    };
+    let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+    body.extend_from_slice(&v4.ip().octets());
+    body.extend_from_slice(&v4.port().to_be_bytes());
+    body.push(b'e');
+    http_tracker_answering(body, seen)
+}
+
+/// A fake HTTP tracker on 127.0.0.1 that answers every announce with
+/// `body`, sending each request's first line to `seen`.
+fn http_tracker_answering(body: Vec<u8>, seen: mpsc::Sender<String>) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _ = seen.send(first);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    addr
+}
+
+/// A magnet link whose only peer source is an HTTP tracker: the announce
+/// goes through our own client (`torrent::trackers`), by a tracker name
+/// that resolves to this machine, and the peer it returns serves the
+/// metadata. With LAN peers allowed, as a tracker on this machine needs.
+#[test]
+fn slow_a_magnet_link_finds_its_seeder_through_an_http_tracker() {
+    let temp = tempfile::tempdir().expect("temp");
+    let fx = fixture(4);
+    let seed = seeder(&temp.path().join("seeder"), &fx.torrent, &fx.files);
+    let seed_addr = seed.listen_addr().expect("seeder listens");
+    let (tx, announces) = mpsc::channel();
+    let tracker = http_tracker(seed_addr, tx);
+    torrent::trackers::resolve_tracker_name_for_tests(
+        "tracker.example.test",
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+
+    let hash = Source::from_torrent(&fx.torrent)
+        .expect("valid")
+        .info_hash();
+    let magnet = Magnet::parse(&format!(
+        "magnet:?xt=urn:btih:{hash}&tr=http%3A%2F%2Ftracker.example.test%3A{}%2Fannounce",
+        tracker.port()
+    ))
+    .expect("magnet");
+    assert_eq!(magnet.trackers().len(), 1);
+    let leech = session(
+        &temp.path().join("leecher"),
+        NetworkSettings {
+            trackers: true,
+            ..NetworkSettings::local_only()
+        },
+    );
+    let meta = leech
+        .inspect(Source::Magnet(magnet), &InspectOptions::default())
+        .expect("metadata through the tracker's peer");
+    assert_eq!(meta.info_hashes.primary(), hash);
+    let first = announces.recv_timeout(WAIT).expect("an announce");
+    assert!(first.starts_with("GET /announce?info_hash="), "{first}");
+    assert!(first.contains("&peer_id=-rQ9100-"), "{first}");
+    leech.shutdown();
+    seed.shutdown();
+}
+
+/// A tracker answering an interval of 0 is announced to again only a
+/// minute later: the patched tracker crate's floor (ADR 0029), without
+/// which the engine would announce in a loop.
+#[test]
+fn slow_a_tracker_asking_for_no_interval_is_not_announced_to_in_a_loop() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (tx, announces) = mpsc::channel();
+    let tracker = http_tracker_answering(b"d8:intervali0e5:peers0:e".to_vec(), tx);
+    torrent::trackers::resolve_tracker_name_for_tests(
+        "eager-tracker.example.test",
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let magnet = Magnet::parse(&format!(
+        "magnet:?xt=urn:btih:{}&tr=http%3A%2F%2Feager-tracker.example.test%3A{}%2Fannounce",
+        "ab".repeat(20),
+        tracker.port()
+    ))
+    .expect("magnet");
+    let leech = session(
+        &temp.path().join("leecher"),
+        NetworkSettings {
+            trackers: true,
+            ..NetworkSettings::local_only()
+        },
+    );
+    let options = InspectOptions {
+        timeout: Duration::from_secs(4),
+        ..InspectOptions::default()
+    };
+    assert!(leech.inspect(Source::Magnet(magnet), &options).is_err());
+    leech.shutdown();
+    let first = announces.recv_timeout(WAIT).expect("an announce");
+    assert!(first.starts_with("GET /announce?info_hash="), "{first}");
+    let again = announces.try_iter().count();
+    assert_eq!(again, 0, "announced {again} more times in 4 s");
 }
 
 /// A download whose last selected file shares a piece with an empty file
@@ -189,12 +318,16 @@ fn slow_a_volume_after_an_empty_file_counts_in_full() {
             paused: false,
             peers: vec![seed_addr],
             seeding: None,
+            root: RootKind::Manga,
         })
         .expect("add");
     let done = wait_for(&leech, hash, WAIT, "download", |s| {
         s.state == TorrentState::Seeding
     });
-    let folder = leech.root().join(hash.to_string());
+    let folder = leech
+        .root(RootKind::Manga)
+        .expect("root")
+        .join(hash.to_string());
     assert_eq!(
         fs::read(folder.join("Example Manga v02.cbz")).expect("volume"),
         second
@@ -310,17 +443,24 @@ fn download(root: &Path, seed: &Session, network: NetworkSettings, torrent: &[u8
         )
         .expect("inspect");
     let hash = meta.info_hashes.primary();
+    let peers = vec![seed.listen_addr().expect("seeder listens")];
+    // Taken before the add, not after: nothing moves before it, but a
+    // loaded machine may run the transfer for a while before this
+    // thread sees the add return, which would shorten the time measured
+    // and fail the caps' lower bounds.
     let started = Instant::now();
     leech
         .add(AddRequest {
             metainfo: meta,
             selected: vec![0],
             paused: false,
-            peers: vec![seed.listen_addr().expect("seeder listens")],
+            peers,
             seeding: Some(SeedLimits::UNLIMITED),
+            root: RootKind::Manga,
         })
         .expect("add");
-    wait_for(&leech, hash, WAIT, "download", |s| {
+    // A capped transfer takes its time on top of the usual wait.
+    wait_for(&leech, hash, WAIT * 2, "download", |s| {
         s.state == TorrentState::Seeding
     });
     let took = started.elapsed();
@@ -375,6 +515,7 @@ fn slow_a_hybrid_torrent_seeds_restarts_and_downloads_by_magnet() {
             paused: false,
             peers: vec![seed_addr],
             seeding: None,
+            root: RootKind::Manga,
         })
         .expect("add");
     wait_for(&leech, hash, WAIT, "download", |s| {
@@ -434,7 +575,8 @@ fn slow_an_upload_cap_applies_live_and_a_ratio_ends_seeding() {
     });
     assert_eq!(done.peers, 0);
     let file = seed
-        .root()
+        .root(RootKind::Manga)
+        .expect("root")
         .join(hash.to_string())
         .join("Example Manga v10.cbz");
     assert_eq!(fs::read(file).expect("kept"), files[0].1);
@@ -476,7 +618,7 @@ fn slow_uploads_count_across_a_quick_pause() {
     seeder_with(&seed_root, &torrent, &files, &unlimited).shutdown();
     // Ticks only when asked: none runs on its own during the test.
     let seed = Session::start(torrent::SessionConfig {
-        root: seed_root,
+        roots: torrent::Roots::manga(seed_root),
         network: unlimited.clone(),
         stats_interval: Duration::from_secs(3600),
         clock: Arc::new(torrent::SystemClock::new()),

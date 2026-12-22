@@ -18,6 +18,8 @@ use tracker::{MediaKind as RemoteKind, RemoteId};
 
 use super::*;
 
+mod cache;
+
 const PIECE: usize = 16 * 1024;
 
 fn bencode_str(out: &mut Vec<u8>, s: &[u8]) {
@@ -107,6 +109,8 @@ pub(crate) struct FakeLauncher {
     fail_next_call: Mutex<Option<EngineError>>,
     /// Metadata each engine can fetch by magnet link.
     swarm: Mutex<Vec<Metainfo>>,
+    /// Each engine moves between roots by copying, as across disks.
+    copy_moves: std::sync::atomic::AtomicBool,
 }
 
 impl FakeLauncher {
@@ -118,14 +122,18 @@ impl FakeLauncher {
 impl Launch for FakeLauncher {
     fn launch(
         &self,
-        root: &Path,
+        roots: &torrent::Roots,
         network: &NetworkSettings,
     ) -> Result<Arc<dyn Engine>, EngineError> {
         if let Some(e) = self.fail_launch.lock().unwrap().take() {
             return Err(e);
         }
         self.launches.fetch_add(1, Ordering::SeqCst);
-        let engine = Arc::new(FakeEngine::with_root(root)?);
+        let mut engine = FakeEngine::with_roots(roots)?;
+        if self.copy_moves.load(Ordering::SeqCst) {
+            engine = engine.copying_moves();
+        }
+        let engine = Arc::new(engine);
         engine.set_network(network.clone())?;
         for m in self.swarm.lock().unwrap().iter() {
             engine.publish(m.clone());
@@ -143,6 +151,8 @@ struct Recorder {
     complete: Mutex<Vec<DownloadId>>,
     lists: Mutex<Vec<Vec<activity::Download>>>,
     moved: Mutex<Vec<PathBuf>>,
+    /// Calls of the service's `links_changed`.
+    links: AtomicUsize,
 }
 
 impl Hooks for Recorder {
@@ -162,6 +172,9 @@ pub(crate) struct Fixture {
     pub(crate) clock: Arc<ManualClock>,
     recorder: Arc<Recorder>,
     pub(crate) service: Arc<DownloadService>,
+    /// With anime and cache roots: the cache cap, and the cache root
+    /// within the temporary folder.
+    cache: Option<(u64, &'static str)>,
 }
 
 impl Fixture {
@@ -177,6 +190,15 @@ impl Fixture {
 
     /// With `library` deleting library copies.
     fn on_with(dir: tempfile::TempDir, store: Store, library: Arc<dyn LibraryCopy>) -> Self {
+        Self::build(dir, store, library, None)
+    }
+
+    fn build(
+        dir: tempfile::TempDir,
+        store: Store,
+        library: Arc<dyn LibraryCopy>,
+        cache: Option<(u64, &'static str)>,
+    ) -> Self {
         let root = dir.path().join("Manga").join(".engine");
         let launcher = Arc::new(FakeLauncher {
             launches: AtomicUsize::new(0),
@@ -184,6 +206,7 @@ impl Fixture {
             fail_launch: Mutex::new(None),
             fail_next_call: Mutex::new(None),
             swarm: Mutex::new(Vec::new()),
+            copy_moves: std::sync::atomic::AtomicBool::new(false),
         });
         let clock = ManualClock::new();
         let recorder = Arc::new(Recorder::default());
@@ -195,6 +218,15 @@ impl Fixture {
         setup.library = library;
         setup.clock = Arc::clone(&clock) as Arc<dyn Clock>;
         setup.tracker = Some(TrackerKey::new("example-tracker").unwrap());
+        if let Some((cap, at)) = cache {
+            setup.anime_engine_root = Some(dir.path().join("Anime").join(".engine"));
+            setup.cache_root = Some(dir.path().join(at));
+            setup.cache_cap = cap;
+        }
+        let links = Arc::clone(&recorder);
+        setup.links_changed = Arc::new(move || {
+            links.links.fetch_add(1, Ordering::SeqCst);
+        });
         let service = DownloadService::new(setup);
         Self {
             dir,
@@ -203,6 +235,7 @@ impl Fixture {
             clock,
             recorder,
             service,
+            cache,
         }
     }
 
@@ -210,8 +243,16 @@ impl Fixture {
     /// a new one on the same database and engine root.
     pub(crate) fn restart(self) -> Self {
         self.service.shutdown();
-        let Self { dir, store, .. } = self;
-        let next = Self::on(dir, store);
+        let Self {
+            dir,
+            store,
+            cache,
+            launcher,
+            ..
+        } = self;
+        let next = Self::build(dir, store, Arc::new(NoLibrary), cache);
+        let copy = launcher.copy_moves.load(Ordering::SeqCst);
+        next.launcher.copy_moves.store(copy, Ordering::SeqCst);
         next.service.reconcile().unwrap();
         next
     }
@@ -1095,6 +1136,109 @@ fn a_link_conflict_shows_until_the_user_keeps_the_link() {
     ));
 }
 
+/// A conflicted download whose files went into a work linked to the
+/// tracker's entry 9, while it was picked for entry 4242.
+fn conflicted(seed: u8) -> (Fixture, DownloadId, WorkId, TrackerKey) {
+    use domain::library::{ChapterFile, ContentHash, ScannedChapter, ScannedLibrary, ScannedWork};
+    let (fx, id) = seeding_download(Fixture::new(), seed);
+    fx.store
+        .upsert_library(
+            ScannedLibrary {
+                folder: fx.manga(),
+                works: vec![ScannedWork {
+                    path: PathBuf::from("Example Manga"),
+                    title: "Example Manga".into(),
+                    kind: MediaKind::Manga,
+                    chapters: vec![ScannedChapter {
+                        volume: Number::whole(1),
+                        number: Number::whole(1),
+                        title: None,
+                        file: ChapterFile {
+                            path: PathBuf::from("Example Manga/Example Manga v01.cbz"),
+                            size: 10,
+                            modified: Timestamp::from_millis(1),
+                            hash: ContentHash::from_bytes([seed; 32]),
+                        },
+                        video: None,
+                    }],
+                }],
+            },
+            Timestamp::from_millis(3),
+        )
+        .unwrap();
+    let work = fx.store.works(None).unwrap()[0].id;
+    fx.store.download_set_work(id, work).unwrap();
+    let tracker = TrackerKey::new("example-tracker").unwrap();
+    fx.store
+        .set_link(domain::tracker::TrackerLink {
+            work,
+            tracker: tracker.clone(),
+            remote_id: convert::to_domain_remote(RemoteId(9)),
+            status: Some(domain::tracker::ListStatus::Current),
+            score: None,
+            remote_progress: Some(3),
+            synced_at: None,
+        })
+        .unwrap();
+    fx.service.note_conflict(id);
+    (fx, id, work, tracker)
+}
+
+#[test]
+fn a_link_conflict_can_link_the_work_to_the_picked_entry() {
+    let (fx, id, work, tracker) = conflicted(78);
+    // Through the trait the Downloads screen calls.
+    let control: &dyn DownloadControl = &*fx.service;
+    control.settle_link(id, LinkChoice::Picked).unwrap();
+    let link = fx.store.link(work, &tracker).unwrap().expect("linked");
+    assert_eq!(link.remote_id, convert::to_domain_remote(RemoteId(4242)));
+    assert_eq!(
+        (link.status, link.remote_progress),
+        (None, None),
+        "the old entry's state does not carry over"
+    );
+    assert!(!fx.stored(id).link_conflict);
+    assert_eq!(
+        fx.recorder.links.load(Ordering::SeqCst),
+        1,
+        "library read again"
+    );
+}
+
+#[test]
+fn a_link_conflict_can_unlink_the_work_or_keep_it() {
+    let (fx, id, work, tracker) = conflicted(79);
+    fx.service.settle_link(id, LinkChoice::Keep).unwrap();
+    assert_eq!(
+        fx.store.link(work, &tracker).unwrap().map(|l| l.remote_id),
+        Some(convert::to_domain_remote(RemoteId(9))),
+        "kept"
+    );
+    assert!(!fx.stored(id).link_conflict);
+    assert_eq!(
+        fx.recorder.links.load(Ordering::SeqCst),
+        0,
+        "nothing changed"
+    );
+    fx.service.note_conflict(id);
+    fx.service.settle_link(id, LinkChoice::Unlink).unwrap();
+    assert_eq!(fx.store.link(work, &tracker).unwrap(), None);
+    assert!(
+        fx.store.auto_link_off(&tracker).unwrap().contains(&work),
+        "sync does not link it again by title"
+    );
+    assert!(!fx.stored(id).link_conflict);
+    assert_eq!(fx.recorder.links.load(Ordering::SeqCst), 1);
+    // Without a work there is nothing to link.
+    let (fx, other) = seeding_download(Fixture::new(), 80);
+    fx.service.note_conflict(other);
+    assert!(matches!(
+        fx.service.settle_link(other, LinkChoice::Picked),
+        Err(DownloadError::NotFound)
+    ));
+    assert!(fx.stored(other).link_conflict, "still shown");
+}
+
 /// Placement does not run again for a placed download, so the conflict
 /// it found is kept with the download, and so is the user's answer.
 #[test]
@@ -1644,8 +1788,16 @@ impl Engine for SlowStop {
     fn stop_seeding(&self, torrent: InfoHash) -> Result<(), EngineError> {
         self.engine.stop_seeding(torrent)
     }
-    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
-        self.engine.remove(torrent, data)
+    fn remove(
+        &self,
+        torrent: InfoHash,
+        data: RemoveData,
+        root: torrent::RootKind,
+    ) -> Result<(), EngineError> {
+        self.engine.remove(torrent, data, root)
+    }
+    fn move_to(&self, torrent: InfoHash, to: torrent::RootKind) -> Result<(), EngineError> {
+        self.engine.move_to(torrent, to)
     }
     fn stats(&self) -> Vec<Stats> {
         self.engine.stats()
@@ -1679,7 +1831,11 @@ struct SlowLauncher {
 }
 
 impl Launch for SlowLauncher {
-    fn launch(&self, _: &Path, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(
+        &self,
+        _: &torrent::Roots,
+        _: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError> {
         let mut last = self.last_stopped.lock().unwrap();
         let before = last.as_ref().is_none_or(|s| s.load(Ordering::SeqCst));
         self.before.lock().unwrap().push(before);
@@ -1898,6 +2054,7 @@ fn a_download_goes_from_the_engine_into_the_library_and_out_again() {
         engine_root: dir.path().join("Manga/.engine"),
         disk: Arc::new(Roomy),
         scanned: Arc::new(|| {}),
+        repackers: Arc::new(|| None),
     });
     let fx = Fixture::on_with(dir, store, Arc::clone(&placement) as Arc<dyn LibraryCopy>);
     placement.attach(&fx.service);

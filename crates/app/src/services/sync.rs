@@ -10,7 +10,8 @@
 //!    from the tracker. Without one, changes stay in the outbox.
 //! 2. Reads both lists (one request each) and the custom list names.
 //! 3. Links local works to entries whose title matches exactly one entry
-//!    of the same kind ([`auto_link`]); no catalogue search.
+//!    of the same kind ([`auto_link`]); no catalogue search, and never a
+//!    work the user unlinked ([`storage::Store::unlink_by_user`]).
 //! 4. Plans with [`tracker::sync::plan`] and pushes with
 //!    [`tracker::sync::push`]: the tracker crate owns the rules, and its
 //!    HTTP client owns the rate limiter.
@@ -1136,12 +1137,15 @@ impl Engine {
         let mut links: BTreeMap<WorkId, TrackerLink> = BTreeMap::new();
         let mut kinds: BTreeMap<WorkId, library::MediaKind> = BTreeMap::new();
         let mut unlinked = Vec::new();
+        // Works the user unlinked are not matched by title again.
+        let refused = store.auto_link_off(key)?;
         for work in store.works(None)? {
             kinds.insert(work.id, work.kind);
             match store.link(work.id, key)? {
                 Some(l) => {
                     links.insert(work.id, l);
                 }
+                None if refused.contains(&work.id) => {}
                 None => unlinked.push((work.id, work.kind, work.title)),
             }
         }
@@ -1491,6 +1495,22 @@ impl Engine {
             }
         }
         store.set_device_bases(key, device_now)?;
+        // The tracker's cover of each linked entry, kept with the link so
+        // the work keeps it once the entry leaves the lists.
+        let covers = by_work
+            .iter()
+            .filter_map(|(work, wk)| {
+                let entry = entries.get(wk)?;
+                Some((
+                    *work,
+                    convert::to_domain_remote(entry.media.id),
+                    entry.cover.as_ref().map(|u| u.as_str().to_owned()),
+                ))
+            })
+            .collect();
+        if store.set_link_covers(key, covers)? > 0 {
+            links_changed = true;
+        }
         // A rewatch ends once the tracker is back where this device was.
         let caught_up: Vec<WorkId> = rewatches
             .iter()

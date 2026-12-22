@@ -36,6 +36,8 @@ with BitTorrent support and progress synced to your tracker account.
   manga's page; picked torrents download into your library and seed for
   a while. Teno ships no feeds. See
   [docs/user/feeds-and-downloads.md](docs/user/feeds-and-downloads.md).
+- **PDF volumes** in the library and the reader. See
+  [docs/user/pdf-volumes.md](docs/user/pdf-volumes.md).
 
 ## Planned
 

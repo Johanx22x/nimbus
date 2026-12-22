@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Settings → Feeds: the feeds the user added (ADR 0018), each with its
-//! type, its address, whether searches use it, and Test and Edit; the
+//! type, what it is searched for (manga, anime or both), its address, whether searches use it, and Test and Edit; the
 //! editor ([`editor::FeedEditor`]) adds, changes and removes them.
 //!
 //! The screen ships no feed and suggests none (ADR 0004): with no feed
@@ -32,7 +32,8 @@ use super::{
 };
 use crate::{
     feeds::{
-        DeleteError, FeedError, FeedId, FeedKind, FileState, KeyEdit, KeyError, TemplateError,
+        DeleteError, FeedError, FeedId, FeedKind, FeedMedia, FileState, KeyEdit, KeyError,
+        TemplateError,
         service::{EditError, FeedsService, Snapshot, TestError},
     },
     i18n::Translate,
@@ -138,6 +139,7 @@ pub fn search_problem(e: &SearchError) -> Problem {
         SearchError::Tls => Problem::of("feeds-test-error-tls"),
         SearchError::Connection => Problem::of("feeds-test-error-connection"),
         SearchError::Failed => Problem::of("feeds-test-error-failed"),
+        SearchError::Cancelled => Problem::of("feeds-test-error-cancelled"),
     }
 }
 
@@ -192,6 +194,15 @@ pub fn kind_label(kind: FeedKind) -> &'static str {
         FeedKind::Rss => "feeds-kind-rss",
         FeedKind::Atom => "feeds-kind-atom",
         FeedKind::Torznab => "feeds-kind-torznab",
+    }
+}
+
+/// The label of a media.
+#[must_use]
+pub fn media_label(media: FeedMedia) -> &'static str {
+    match media {
+        FeedMedia::Manga => "media-manga",
+        FeedMedia::Anime => "media-anime",
     }
 }
 
@@ -435,12 +446,26 @@ impl FeedsView {
         let (test_id, edit_id) = (id.clone(), id.clone());
         let me = cx.entity().downgrade();
         let me_edit = me.clone();
-        let mut tags = vec![tag(cx.t(kind_label(feed.kind())), c.text_sub, cx)];
+        let mut tags = vec![tag(cx.t(kind_label(feed.kind())), c.text_sub, cx).into_any_element()];
+        // What the feed is searched for, next to its type.
+        tags.extend(feed.media().iter().map(|&m| {
+            let name = m.as_str();
+            div()
+                .debug_selector(move || format!("feed-media-{i}-{name}"))
+                .child(super::kind_badge(
+                    match m {
+                        FeedMedia::Manga => crate::nav::MediaKind::Manga,
+                        FeedMedia::Anime => crate::nav::MediaKind::Anime,
+                    },
+                    cx,
+                ))
+                .into_any_element()
+        }));
         if feed.plain_http() {
-            tags.push(tag(cx.t("feeds-tag-local-http"), c.accent, cx));
+            tags.push(tag(cx.t("feeds-tag-local-http"), c.accent, cx).into_any_element());
         }
         if !feed.enabled() {
-            tags.push(tag(cx.t("feeds-tag-off"), c.text_muted, cx));
+            tags.push(tag(cx.t("feeds-tag-off"), c.text_muted, cx).into_any_element());
         }
         let outcome = self.tests.get(&id).map(|t| Self::outcome(i, t, cx));
         div()

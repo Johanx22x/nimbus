@@ -12,16 +12,24 @@
 //!
 //! The engine itself sits behind the [`Engine`] trait: [`Session`] on
 //! librqbit, and, with the `test-support` feature, `fake::FakeEngine`
-//! in memory. Both keep each torrent in its own folder under one root
-//! (ADR 0020), as below. [`seeding`] decides when a finished download
-//! stops seeding (ADR 0019). [`stream`] is the loopback HTTP server mpv
-//! reads streams from.
+//! in memory. Both keep each torrent in its own folder under one of their
+//! roots (ADR 0020), as below. [`seeding`] decides when a finished
+//! download stops seeding (ADR 0019). [`stream`] is the loopback HTTP
+//! server mpv reads streams from.
 //!
-//! # The engine root
+//! # The engine roots
 //!
-//! `<root>/<info hash>/` holds one torrent's files; `<root>/.state/`
-//! holds what the next start needs to resume them. The root and the
-//! state folder are 0700, ours, and checked when they already exist.
+//! An engine has a root per kind of download ([`RootKind`]): manga and
+//! anime, each `<downloads folder>/.engine` (ADR 0020), and the stream
+//! cache, `$XDG_CACHE_HOME/<product>/stream` in the app, which is never
+//! inside a library folder (ADR 0026). `<root>/<info hash>/` holds one
+//! torrent's files; `<root>/.state/` holds what the next start needs to
+//! resume the torrents of that root. Every root and its state folder are
+//! 0700, ours, and checked when they already exist. A torrent moves
+//! between roots with [`Engine::move_to`], journalled, so a crash halfway
+//! is settled on the next start. On start, the cache root is swept of
+//! whatever no saved torrent of it names; a library root's leftovers are
+//! never deleted.
 
 mod bencode;
 pub mod engine;
@@ -35,11 +43,13 @@ pub mod seeding;
 pub mod session;
 pub mod stream;
 mod subscribers;
+pub mod trackers;
 
 pub use bencode::DecodeError;
 pub use engine::{
     AddRequest, Cancel, Engine, EngineError, FREE_SPACE_MARGIN, Failure, InspectOptions, Listen,
-    MIN_RATE_LIMIT, NetworkSettings, RateLimits, RemoveData, Source, Stats, TorrentState,
+    MIN_RATE_LIMIT, NetworkSettings, RateLimits, RemoveData, RootKind, Roots, Source, Stats,
+    TorrentState,
 };
 pub use seeding::{Clock, Ratio, SeedEnd, SeedLimits, SystemClock, seeding_done};
 pub use session::{Session, SessionConfig};

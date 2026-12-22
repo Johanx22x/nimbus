@@ -14,13 +14,17 @@
 //! request at a time, starting at least [`FetchLimits::min_interval`]
 //! after the last, and all feeds share a [`Limiter`] that bounds how
 //! many requests are in flight at once, so a search across many feeds
-//! stays polite to each server and to the user's connection.
+//! stays polite to each server and to the user's connection. A search
+//! given a [`Cancel`] stops waiting for its turn or its place in the
+//! limiter once it is set, and sends nothing more; a request already
+//! sent runs to its answer or its timeout.
 //!
 //! The key never leaves [`ApiKey`] and the expanded URL: errors carry no
 //! URL, server text is redacted ([`crate::template::redact`]) before it
 //! is kept, and no type here prints a URL with its query.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -79,6 +83,44 @@ impl Default for FetchLimits {
             parse: Limits::DEFAULT,
             max_torrent_bytes: DEFAULT_MAX_TORRENT_BYTES,
             min_interval: DEFAULT_MIN_INTERVAL,
+        }
+    }
+}
+
+/// How often a stopped search notices, at most, while it waits.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+/// Stops a search: once set, it waits no longer for its turn and sends
+/// no more requests. Clones share the flag.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    /// Stops every search given this token, or a clone of it.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Cancel::cancel`] was called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Sleeps for `wait`, or less if it is set meanwhile. Returns
+    /// whether it is set.
+    #[must_use]
+    pub fn sleep(&self, wait: Duration) -> bool {
+        let end = Instant::now() + wait;
+        loop {
+            if self.is_cancelled() {
+                return true;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(left.min(CANCEL_POLL));
         }
     }
 }
@@ -263,6 +305,9 @@ pub enum SearchError {
     /// The feed's code failed unexpectedly; other feeds are unaffected.
     #[error("the feed failed unexpectedly")]
     Failed,
+    /// The search was stopped ([`Cancel`]) before it sent its request.
+    #[error("the search was stopped")]
+    Cancelled,
 }
 
 /// A feed that can be searched.
@@ -279,6 +324,18 @@ pub trait Feed: Send + Sync {
     ///
     /// A [`SearchError`]; it concerns this feed only.
     fn search(&self, query: &Query) -> Result<SearchResults, SearchError>;
+    /// Runs one query unless `cancel` is set first. A feed that waits
+    /// before it sends its request stops waiting once it is set.
+    ///
+    /// # Errors
+    ///
+    /// As [`Feed::search`]; [`SearchError::Cancelled`] once stopped.
+    fn search_until(&self, query: &Query, cancel: &Cancel) -> Result<SearchResults, SearchError> {
+        if cancel.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
+        self.search(query)
+    }
     /// For a Torznab feed, its capabilities (`t=caps`): search modes and
     /// categories, so the editor offers the indexer's own. `None` for
     /// other feeds.
@@ -333,6 +390,11 @@ struct LimiterInner {
     max: usize,
     busy: Mutex<usize>,
     freed: Condvar,
+    /// How often a waiter looks at its [`Cancel`] while it waits.
+    poll: Duration,
+    /// Waiters asleep on `freed`, for tests that need one waiting.
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 impl fmt::Debug for Limiter {
@@ -351,25 +413,48 @@ impl Limiter {
     /// A limiter of `max` requests at once (at least one).
     #[must_use]
     pub fn new(max: usize) -> Self {
+        Self::with_poll(max, CANCEL_POLL)
+    }
+
+    fn with_poll(max: usize, poll: Duration) -> Self {
         Self(Arc::new(LimiterInner {
             max: max.max(1),
             busy: Mutex::new(0),
             freed: Condvar::new(),
+            poll,
+            #[cfg(test)]
+            waiting: std::sync::atomic::AtomicUsize::new(0),
         }))
     }
 
-    /// Waits for a free slot; the slot is given back when the guard drops.
-    fn acquire(&self) -> Slot<'_> {
+    /// Waits for a free slot, or for `cancel` to be set (`None`); the
+    /// slot is given back when the guard drops.
+    fn acquire(&self, cancel: &Cancel) -> Option<Slot<'_>> {
         let mut busy = self.0.busy.lock().unwrap_or_else(PoisonError::into_inner);
         while *busy >= self.0.max {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            #[cfg(test)]
+            self.0.waiting.fetch_add(1, Ordering::SeqCst);
             busy = self
                 .0
                 .freed
-                .wait(busy)
-                .unwrap_or_else(PoisonError::into_inner);
+                .wait_timeout(busy, self.0.poll)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            #[cfg(test)]
+            self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        if cancel.is_cancelled() {
+            // A slot is free and this waiter does not take it: the wakeup
+            // it may have taken from a freed slot goes to the next one,
+            // which would otherwise sleep until its next poll.
+            self.0.freed.notify_one();
+            return None;
         }
         *busy += 1;
-        Slot(&self.0)
+        Some(Slot(&self.0))
     }
 }
 
@@ -508,18 +593,26 @@ impl HttpFeed {
     /// Runs one request in this feed's turn: after the previous one is
     /// done and at least [`FetchLimits::min_interval`] after it started,
     /// and within the shared [`Limiter`], which is not held while
-    /// waiting out the interval.
-    fn in_turn<T>(&self, request: impl FnOnce() -> T) -> T {
+    /// waiting out the interval. Once `cancel` is set it stops waiting
+    /// and sends nothing ([`SearchError::Cancelled`]); a request it
+    /// waits behind on this feed still runs to its end first.
+    fn in_turn<T>(
+        &self,
+        cancel: &Cancel,
+        request: impl FnOnce() -> Result<T, SearchError>,
+    ) -> Result<T, SearchError> {
         let mut last = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(wait) = last.and_then(|t| self.min_interval.checked_sub(t.elapsed())) {
-            std::thread::sleep(wait);
+        if let Some(wait) = last.and_then(|t| self.min_interval.checked_sub(t.elapsed()))
+            && cancel.sleep(wait)
+        {
+            return Err(SearchError::Cancelled);
         }
-        let _slot = self.limiter.acquire();
+        let _slot = self.limiter.acquire(cancel).ok_or(SearchError::Cancelled)?;
         *last = Some(Instant::now());
         request()
     }
 
-    fn run(&self, query: &Query) -> Result<SearchResults, SearchError> {
+    fn run(&self, query: &Query, cancel: &Cancel) -> Result<SearchResults, SearchError> {
         let config = &self.config;
         let key = config.api_key.as_ref();
         let categories = config
@@ -541,7 +634,7 @@ impl HttpFeed {
             .expand(&values)
             .map_err(SearchError::Template)?;
         let url = Url::parse(expanded.expose()).map_err(|_| SearchError::BadUrl)?;
-        let fetched = self.in_turn(|| self.client.get(&url, Expect::Feed));
+        let fetched = self.in_turn(cancel, || self.client.get(&url, Expect::Feed));
         let body = match fetched.map_err(|e| self.scrub_error(e))? {
             Fetched::Body(body) => body,
             Fetched::Magnet(_) => return Err(SearchError::Connection),
@@ -587,7 +680,7 @@ impl HttpFeed {
     fn fetch_caps(&self) -> Result<Caps, SearchError> {
         let url = self.caps_url()?;
         let key = self.config.api_key.as_ref();
-        let fetched = self.in_turn(|| self.client.get(&url, Expect::Feed));
+        let fetched = self.in_turn(&Cancel::default(), || self.client.get(&url, Expect::Feed));
         let body = match fetched.map_err(|e| self.scrub_error(e))? {
             Fetched::Body(body) => body,
             Fetched::Magnet(_) => return Err(SearchError::Connection),
@@ -677,7 +770,11 @@ impl Feed for HttpFeed {
     }
 
     fn search(&self, query: &Query) -> Result<SearchResults, SearchError> {
-        self.run(query)
+        self.run(query, &Cancel::default())
+    }
+
+    fn search_until(&self, query: &Query, cancel: &Cancel) -> Result<SearchResults, SearchError> {
+        self.run(query, cancel)
     }
 
     fn torrent(&self, url: &TorrentUrl) -> Result<TorrentFile, SearchError> {
@@ -687,7 +784,7 @@ impl Feed for HttpFeed {
         // A redirect off the feed's own origin is a link from elsewhere
         // too: it goes out under the public rules as well.
         let own = url.origin().ascii_serialization() == self.config.template.origin();
-        let fetched = self.in_turn(|| match &self.public {
+        let fetched = self.in_turn(&Cancel::default(), || match &self.public {
             Some(public) if !own => public.get(&url, Expect::Torrent),
             public => self
                 .client
@@ -789,7 +886,20 @@ pub struct FeedOutcome {
 /// panicking, never affects another. Returns once every feed is done.
 /// Requests still go through each feed's own turn and the shared
 /// [`Limiter`].
-pub fn search_all(feeds: &[&dyn Feed], query: &Query, mut each: impl FnMut(FeedOutcome)) {
+pub fn search_all(feeds: &[&dyn Feed], query: &Query, each: impl FnMut(FeedOutcome)) {
+    search_all_until(feeds, query, &Cancel::default(), each);
+}
+
+/// [`search_all`], each feed searched with [`Feed::search_until`]: once
+/// `cancel` is set, the feeds still waiting for their turn or their
+/// place in the [`Limiter`] answer [`SearchError::Cancelled`] at once
+/// and send nothing, so their places go to other searches.
+pub fn search_all_until(
+    feeds: &[&dyn Feed],
+    query: &Query,
+    cancel: &Cancel,
+    mut each: impl FnMut(FeedOutcome),
+) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         for (index, feed) in feeds.iter().enumerate() {
@@ -798,9 +908,10 @@ pub fn search_all(feeds: &[&dyn Feed], query: &Query, mut each: impl FnMut(FeedO
             }
             let tx = tx.clone();
             scope.spawn(move || {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| feed.search(query)))
-                        .unwrap_or(Err(SearchError::Failed));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    feed.search_until(query, cancel)
+                }))
+                .unwrap_or(Err(SearchError::Failed));
                 let _ = tx.send(FeedOutcome {
                     index,
                     id: feed.id().to_owned(),

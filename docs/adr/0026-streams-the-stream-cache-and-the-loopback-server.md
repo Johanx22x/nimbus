@@ -7,9 +7,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 - **Status:** Accepted. Q2 by the owner (design approved on
   2026-12-22); Q12 and Q14 decided by the maintainer's delegation,
-  2026-12-22. The server is built (`crates/torrent/src/stream/`), and
-  the cache's records (schema V9, `crates/storage/src/cache.rs`); the
-  cache service and its settings are not built yet
+  2026-12-22. The server is built (`crates/torrent/src/stream/`), the
+  cache's records (schema V9, `crates/storage/src/cache.rs`), and the
+  engine's cache root, Keep and eviction (see the implementation
+  notes); the screens that use them are not built yet
 - **Date:** 2026-12-22
 - **Type:** Two-way door: the cache is a setting and a folder of the
   engine; a cached episode can always be promoted to the library or
@@ -55,7 +56,7 @@ and downloading to watch later should go straight to the library.
 - **Setting "When I play an episode that isn't downloaded":** keep it in
   the cache (default), always save it to the library, or ask at the
   end.
-- **The cache** lives in the engine's anime folder. Its size cap is a
+- **The cache** lives in a folder of the engine's own, never in a library folder (implementation notes). Its size cap is a
   setting, 20 GB by default. Over the cap, watched episodes go first,
   then the oldest; the one playing is never evicted. Settings
   show its size and a "Clear cache" action.
@@ -119,3 +120,33 @@ and downloading to watch later should go straight to the library.
   when played again".
 - Users asking for a separate anime seeding default, or for containers
   beyond Matroska/WebM and MP4.
+
+## Implementation notes
+
+- 2026-12-22, engine roots (M3 PR 10): the cache is not in the anime
+  folder but a root of its own, `$XDG_CACHE_HOME/<product>/stream`
+  (`settings::stream_cache_root`), 0700 like every engine root, and the
+  engine refuses to start with it inside a library folder or holding one
+  (`torrent::Roots`): a library folder is scanned and is the user's,
+  the cache is engine state ("Consequences"). Each root keeps its own
+  torrents' state. Keep moves a torrent into the anime root
+  (`Engine::move_to`): renamed on one file system, otherwise copied,
+  each file read back and compared by SHA-256, then the original
+  deleted; on a home where `~/.cache` and `~/Anime` share a file system
+  it is a rename. The move is journalled in the root it leaves and the
+  next start finishes or undoes it. librqbit then checks the pieces in
+  the new folder and seeds from there.
+- The cap is `[stream_cache] cap_gib`, 20 GiB by default, held to
+  1–4096; the setting "When I play an episode that isn't downloaded" is
+  `[stream_cache] play` (`cache`, `library`, `ask`). Eviction runs after
+  a cached download completes and on every start
+  (`DownloadService::enforce_cache`, `crates/app/src/services/downloads/cache.rs`);
+  "Clear cache" is `DownloadService::clear_cache`. What is playing is
+  marked with `DownloadService::set_playing` and never evicted. A
+  cached download done seeding keeps its files, to be played again.
+- The engine deletes nothing in a library root on its own. On start
+  the cache root alone is swept of what no saved torrent names, and the
+  download service deletes a cached torrent no download names; a
+  torrent in a library root that no download names stays a stray,
+  paused and shown (ADR 0020). Eviction deletes a torrent only while the
+  engine has it in the cache root.

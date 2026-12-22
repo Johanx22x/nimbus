@@ -102,3 +102,19 @@ relations, so `Title - 27` may be episode 3 of the second season's entry.
 - 2026-12-22: `parser::anime` and the season chain are merged on the M3
   integration branch; the episode coverage against the library and the
   tracker (M3 plan, PR 8) is not built yet.
+- 2026-12-22: episode matching is `parser::episode_match` (PR 8). It
+  places a release on the target entry or another season of its chain
+  with a confidence (exact, likely, ambiguous, no match) and its
+  reasons. A season-less number on a later season's page gives both
+  the season's own reading and the absolute one, as an ambiguous match.
+  Nothing is matched past a known count, and a season still airing is
+  bounded by its planned count, if any, although it absorbs absolute
+  numbers. Specials, OVAs, films and recaps match only an entry of
+  their kind; decimals and episode 0 are extras beside the regular
+  episodes. `parser::episodes` is the one conversion from the parser's
+  numbers to `domain::episode`.
+- 2026-12-22: a season number past its entry's count, or a part above
+  1, is read both as the season's own entry and as running on into the
+  next entries (a season the tracker keeps as two cours), as an
+  ambiguous match when both fit and no match when neither does; the
+  user picks ([ADR 0021](0021-release-names-and-matching.md)).

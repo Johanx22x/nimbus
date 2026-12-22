@@ -393,6 +393,7 @@ reader-open-failed = No se puede abrir este capítulo. Puede que el archivo se h
 
 reader-close = Cerrar
 reader-dock = Acoplar junto a la app
+reader-dock-resize = Ancho del panel
 reader-mini = Encoger a una esquina
 reader-next = Siguiente
 reader-previous = Anterior
@@ -977,7 +978,7 @@ feeds-name = Nombre
 feeds-name-placeholder = Mi fuente
 feeds-kind = Tipo
 feeds-url = Dirección
-feeds-url-placeholder = https://feed.example.test/rss?q={"{"}query{"}"}
+feeds-url-placeholder = https://feeds.example/search?q={"{"}query{"}"}
 feeds-url-plain-http = http sin cifrar: cualquiera en tu red puede leer estas peticiones, clave incluida.
 feeds-key = Clave de API
 feeds-key-placeholder = Pega la clave
@@ -988,6 +989,7 @@ feeds-key-keep = Conservar la clave guardada
 feeds-key-memory-only = No hay llavero: la clave se guarda hasta que cierres { -app-name }.
 feeds-key-memory-locked = El llavero siguió bloqueado: la clave se guarda hasta que cierres { -app-name }.
 feeds-categories = Categorías
+feeds-media = Contenido
 feeds-enabled = Usar en las búsquedas
 feeds-query-placeholder = Texto de búsqueda
 feeds-save = Guardar
@@ -1011,6 +1013,8 @@ feeds-mode-tv = Búsqueda de series
 feeds-mode-movie = Búsqueda de películas
 feeds-mode-music = Búsqueda de música
 feeds-caps-error = Categorías no leídas:
+feeds-kind-mismatch = La fuente responde como { $kind }, no como { $chosen }.
+feeds-kind-switch = Usar { $kind }
 feeds-name-error-empty = La fuente necesita un nombre.
 feeds-url-error-empty = La fuente necesita una dirección.
 feeds-url-error-too-long = La dirección es demasiado larga.
@@ -1053,6 +1057,7 @@ feeds-test-error-unreachable = No se pudo llegar a la fuente.
 feeds-test-error-tls = Falló la conexión segura con la fuente.
 feeds-test-error-connection = Falló la conexión con la fuente.
 feeds-test-error-failed = La fuente falló de forma inesperada.
+feeds-test-error-cancelled = La búsqueda se detuvo.
 
 ## Descargas: por qué falló una y por qué no se hizo una acción.
 download-failed-folder-missing = Se borró su carpeta, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.
@@ -1079,6 +1084,7 @@ download-error-engine = El motor de descargas falló. Vuelve a intentarlo.
 download-held-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Seguirá cuando vuelva la carpeta.
 download-held-no-space = No hay espacio libre suficiente para añadir sus archivos a la biblioteca: deben quedar { $margin } libres. Libera espacio; se vuelve a intentar al iniciar de nuevo o cuando lo reintentes.
 download-held-not-placed = Todavía no se pudieron añadir sus archivos a la biblioteca. Se vuelve a intentar al iniciar de nuevo o cuando lo reintentes.
+download-held-needs-bsdtar = Algunos de sus archivos son RAR, 7z o tar, y hace falta bsdtar para añadirlos a la biblioteca. Instala bsdtar y vuelve a intentarlo.
 download-error-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Conéctalo y vuelve a intentarlo.
 download-failed-files-missing = Se borraron o cambiaron algunos de sus archivos, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.
 
@@ -1166,6 +1172,8 @@ network-folder-use = Usar
 network-folder-picker-accept = Elegir
 network-folder-error-engine = Esa carpeta está dentro de la carpeta propia del motor de descargas.
 network-folder-error-system = Es una carpeta del sistema. Elige una carpeta tuya.
+network-folder-error-volatile = El sistema vacía esa carpeta por su cuenta. Elige otra.
+network-folder-error-not-writable = No se puede escribir en esa carpeta. Elige otra o revisa sus permisos.
 network-folder-error-in-use = Hay descargas que aún usan la carpeta actual. Termínalas o quítalas antes.
 network-folder-error-failed = No se pudo cambiar la carpeta.
 network-seeding = Compartir
@@ -1226,9 +1234,11 @@ downloads-eta-minutes = quedan { $minutes } min
 downloads-eta-hours = quedan { $hours } h
 downloads-ratio = Ratio { $ratio }
 downloads-ratio-limit = Ratio { $ratio } de { $limit }
+downloads-ratio-private = Ratio { $ratio }, sin límite: torrent privado
 downloads-seeding-time = { $hours } h compartida
 downloads-seeding-time-limit = { $hours } h de { $limit } h
 downloads-conflict = Su obra está vinculada a otra entrada del tracker, y el vínculo se dejó como estaba.
+downloads-conflict-titles = Su obra está vinculada a { $current } en el tracker, no a { $picked }.
 downloads-pause = Pausar
 downloads-resume = Reanudar
 downloads-stop-seeding = Dejar de compartir
@@ -1236,6 +1246,8 @@ downloads-retry = Reintentar
 downloads-open-folder = Abrir carpeta
 downloads-open-work = Abrir obra
 downloads-keep-link = Mantener el vínculo
+downloads-link-picked = Vincular a la entrada de esta descarga
+downloads-unlink = Desvincular
 downloads-remove = Quitar
 downloads-remove-title = ¿Quitar esta descarga?
 downloads-remove-library = Borrar también la copia de la biblioteca
@@ -1262,9 +1274,14 @@ files-back = Volver
 files-all = Elegir todos
 files-none = No elegir ninguno
 files-not-readable = No se puede leer
+files-needs-bsdtar = Necesita bsdtar
 files-selected = { $count ->
     [one] 1 archivo, { $size }
    *[other] { $count } archivos, { $size }
+}
+files-ignored = { $count ->
+    [one] Se ignoró 1 parte de este enlace
+   *[other] Se ignoraron { $count } partes de este enlace
 }
 files-free = { $size } libres
 files-download = Descargar

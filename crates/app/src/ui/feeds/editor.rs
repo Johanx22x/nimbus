@@ -25,8 +25,8 @@ use sources::{
 use tracker::secret::{StoreStatus, Unavailable};
 
 use super::{
-    Problem, delete_problem, edit_problem, feed_problem, kind_label, tag, template_problem,
-    test_problem,
+    Problem, delete_problem, edit_problem, feed_problem, kind_label, media_label, tag,
+    template_problem, test_problem,
 };
 use crate::{
     feeds::{
@@ -367,6 +367,12 @@ impl FeedEditor {
         &self.categories
     }
 
+    /// The kind picked.
+    #[must_use]
+    pub fn kind(&self) -> FeedKind {
+        self.kind
+    }
+
     fn changed(&mut self, which: Field, cx: &mut Context<Self>) {
         match which {
             Field::Name => self.name_error = None,
@@ -393,6 +399,27 @@ impl FeedEditor {
         self.kind = kind;
         self.check_url(cx);
         cx.notify();
+    }
+
+    /// Turns `media` on or off for the feed. The last one on stays on: a
+    /// feed is searched for something, and "Use in searches" is the
+    /// switch that turns it off.
+    pub fn toggle_media(&mut self, media: FeedMedia, cx: &mut Context<Self>) {
+        if let Some(at) = self.media.iter().position(|m| *m == media) {
+            if self.media.len() > 1 {
+                self.media.remove(at);
+            }
+        } else {
+            self.media.push(media);
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    /// What the feed is searched for.
+    #[must_use]
+    pub fn media(&self) -> &[FeedMedia] {
+        &self.media
     }
 
     /// Turns the feed on or off for searches.
@@ -614,6 +641,29 @@ impl FeedEditor {
     fn insert_token(&mut self, token: &str, cx: &mut Context<Self>) {
         self.url.update(cx, |f, cx| f.insert(token, cx));
     }
+}
+
+/// The kind a test's answer `r` reads as, when it is not `chosen`.
+///
+/// Torznab is told apart from RSS by its item attributes, so an answer
+/// with no item reads as RSS whatever the feed is: for a feed picked as
+/// Torznab that is not taken as a disagreement, and neither is an
+/// answer whose capabilities request worked.
+#[must_use]
+pub fn read_as(chosen: FeedKind, r: &TestReport) -> Option<FeedKind> {
+    let read = match r.kind {
+        Format::Rss => FeedKind::Rss,
+        Format::Atom => FeedKind::Atom,
+        Format::Torznab => FeedKind::Torznab,
+    };
+    if read == chosen {
+        return None;
+    }
+    let items = r.kept + r.dropped.total() + r.skipped;
+    let unsure = chosen == FeedKind::Torznab
+        && read == FeedKind::Rss
+        && (items == 0 || matches!(r.caps, Some(Ok(_))));
+    (!unsure).then_some(read)
 }
 
 /// The categories of `caps`, flattened in the indexer's order.
@@ -853,6 +903,57 @@ impl FeedEditor {
         )
     }
 
+    /// The media chips: Manga and Anime, either or both.
+    fn media_block(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let chips = FeedMedia::ALL.iter().map(|&media| {
+            let on = self.media.contains(&media);
+            // The last chip on cannot be turned off.
+            let locked = on && self.media.len() == 1;
+            let me = cx.entity().downgrade();
+            let name = media.as_str();
+            let el = div()
+                .id(("feed-media", media as usize))
+                .debug_selector(move || format!("feed-media-{name}:{on}"))
+                .h(theme.layout.chip)
+                .px(theme.spacing.md)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(theme.spacing.sm)
+                .rounded(theme.radii.chip)
+                .border_1()
+                .border_color(c.border_strong)
+                .text_size(theme.text.caption)
+                .whitespace_nowrap()
+                .when(on, |d| d.bg(c.border_strong).text_color(c.text))
+                .when(!on, |d| d.text_color(c.text_sub))
+                .when(!locked, move |d| {
+                    d.cursor_pointer()
+                        .hover(move |s| s.bg(c.surface_raised))
+                        .on_click(move |_, _, cx| {
+                            let _ = me.update(cx, |this, cx| this.toggle_media(media, cx));
+                        })
+                })
+                .child(check_box(on, cx))
+                .child(cx.t(media_label(media)));
+            crate::ui::focusable(el, &theme).into_any_element()
+        });
+        field(
+            cx.t("feeds-media"),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(theme.spacing.sm)
+                .children(chips),
+            None,
+            None,
+            "feed-media",
+            cx,
+        )
+    }
+
     fn categories_block(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if self.kind != FeedKind::Torznab || (self.offered.is_empty() && self.categories.is_empty())
         {
@@ -911,6 +1012,47 @@ impl FeedEditor {
         ))
     }
 
+    /// The answer reads as `read`, not the kind picked: says so, with
+    /// the switch to it.
+    fn mismatch_notice(&self, read: FeedKind, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let me = cx.entity().downgrade();
+        let mut args = FluentArgs::new();
+        args.set("kind", cx.t(kind_label(read)).to_string());
+        args.set("chosen", cx.t(kind_label(self.kind)).to_string());
+        let text = cx.t_args("feeds-kind-mismatch", &args);
+        let mut args = FluentArgs::new();
+        args.set("kind", cx.t(kind_label(read)).to_string());
+        let switch = cx.t_args("feeds-kind-switch", &args);
+        div()
+            .debug_selector(|| "feed-kind-mismatch".into())
+            .flex()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(theme.text.small)
+                    .text_color(c.accent)
+                    .child(icon(Icon::Alert, 14.0, c.accent))
+                    .child(text),
+            )
+            .child(ghost_button(
+                "feed-kind-switch",
+                switch,
+                cx,
+                move |_, _, cx| {
+                    let _ = me.update(cx, |this, cx| this.set_kind(read, cx));
+                },
+            ))
+            .into_any_element()
+    }
+
     fn test_block(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
@@ -937,10 +1079,14 @@ impl FeedEditor {
                     .into_any_element(),
             ),
             TestState::Done(r) => {
+                let mismatch = read_as(self.kind, r);
                 let caps_error = match &r.caps {
-                    Some(Err(e)) => Some(super::search_problem(e).text(cx)),
+                    Some(Err(e)) if mismatch.is_none() && self.kind == FeedKind::Torznab => {
+                        Some(super::search_problem(e).text(cx))
+                    }
                     _ => None,
                 };
+                let notice = mismatch.map(|read| self.mismatch_notice(read, cx));
                 Some(
                     div()
                         .debug_selector(|| "feed-test-report".into())
@@ -965,6 +1111,7 @@ impl FeedEditor {
                                 .text_color(c.text_sub)
                                 .child(SharedString::from(title.clone()))
                         }))
+                        .children(notice)
                         .when_some(caps_error, |d, e| {
                             d.child(
                                 div()
@@ -1113,6 +1260,7 @@ impl FeedEditor {
                 cx,
             ))
             .child(self.url_block(cx))
+            .child(self.media_block(cx))
             .child(self.key_block(cx))
             .children(self.categories_block(cx))
             .child(switch_row(

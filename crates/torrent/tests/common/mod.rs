@@ -105,6 +105,11 @@ pub fn cbz(seed: u64, pages: usize) -> Vec<u8> {
 
 /// A v1 multi-file torrent of `files`, with real piece hashes.
 pub fn v1_multi(name: &str, files: &[(&[&str], &[u8])]) -> Vec<u8> {
+    v1_multi_with(name, files, false)
+}
+
+/// As [`v1_multi`], with `private` (BEP 27) set to 1 when asked.
+pub fn v1_multi_with(name: &str, files: &[(&[&str], &[u8])], private: bool) -> Vec<u8> {
     let mut all = Vec::new();
     let mut list = Vec::new();
     for (path, data) in files {
@@ -116,12 +121,15 @@ pub fn v1_multi(name: &str, files: &[(&[&str], &[u8])]) -> Vec<u8> {
     }
     enc(&d(vec![(
         "info",
-        d(vec![
+        d([
             ("files", B::L(list)),
             ("name", s(name)),
             ("piece length", len(PIECE)),
             ("pieces", B::S(pieces(&all))),
-        ]),
+        ]
+        .into_iter()
+        .chain(private.then_some(("private", B::I(1))))
+        .collect()),
     )]))
 }
 
@@ -202,6 +210,11 @@ pub struct Fixture {
 }
 
 pub fn fixture(seed: u64) -> Fixture {
+    fixture_with(seed, false)
+}
+
+/// As [`fixture`], private (BEP 27) when asked.
+pub fn fixture_with(seed: u64, private: bool) -> Fixture {
     let files: Vec<(Vec<&'static str>, Vec<u8>)> = vec![
         (vec!["Example Manga v01.cbz"], cbz(seed, 4)),
         (vec!["Example Manga v02.cbz"], cbz(seed + 1, 3)),
@@ -212,7 +225,7 @@ pub fn fixture(seed: u64) -> Fixture {
         .map(|(p, b)| (p.as_slice(), b.as_slice()))
         .collect();
     Fixture {
-        torrent: v1_multi("Example Manga", &refs),
+        torrent: v1_multi_with("Example Manga", &refs, private),
         files,
     }
 }
@@ -231,7 +244,7 @@ pub fn session(root: &Path, network: NetworkSettings) -> Session {
 
 pub fn session_with_clock(root: &Path, network: NetworkSettings, clock: Arc<dyn Clock>) -> Session {
     Session::start(SessionConfig {
-        root: root.to_owned(),
+        roots: torrent::Roots::manga(root.to_owned()),
         network,
         stats_interval: Duration::from_millis(50),
         clock,

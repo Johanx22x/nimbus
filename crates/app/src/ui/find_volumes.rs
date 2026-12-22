@@ -15,8 +15,10 @@
 //! ([`super::file_selection`]).
 //!
 //! Every feed call runs off the UI thread ([`crate::feeds::find::run`]);
-//! the panel is redrawn only when something arrives. Closing it, or
-//! leaving the page, drops the search: what it still finds is not used.
+//! the panel is redrawn only when something arrives. Closing it, leaving
+//! the page or searching again stops the search: the feeds still waiting
+//! for their turn send nothing, so their places go to the next search,
+//! and what the others still find is not used.
 //!
 //! The groups are a virtual list: only the rows in view are drawn, so a
 //! search of thousands of releases scrolls as one of ten. Each control
@@ -30,10 +32,6 @@ mod tests;
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::SystemTime,
 };
 
@@ -67,7 +65,7 @@ use super::{
 };
 use crate::{
     feeds::{
-        KeyError,
+        FeedMedia, KeyError,
         find::{self, FeedFailure, FeedState, Found, Group, Picked, Results},
         service::{FeedsService, OpenError},
     },
@@ -102,6 +100,10 @@ const ITEM_INSET: f32 = 16.0;
 
 /// Room on each side of the panel's content.
 const SIDE: f32 = 22.0;
+
+/// The tallest the feeds above the list get, about five of them: more
+/// scroll, and the list keeps its room.
+pub const FEEDS_MAX: f32 = 128.0;
 
 /// What a work page asks for when "Find volumes" is pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +161,7 @@ enum Control {
 
 /// A search under way. Dropping it stops what it would still report.
 struct Running {
-    cancel: Arc<AtomicBool>,
+    cancel: sources::Cancel,
     /// What it searches for.
     query: String,
     _search: Task<()>,
@@ -168,7 +170,7 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 }
 
@@ -189,6 +191,8 @@ pub struct FindVolumes {
     rows: Option<Rc<Vec<Row>>>,
     running: Option<Running>,
     holdings_task: Option<Task<()>>,
+    /// The feeds above the list, scrolled when there are many.
+    feeds_scroll: SmoothScrollHandle,
     list: UniformListScrollHandle,
     smooth: SmoothScrollHandle,
     /// The focus handles of the list's controls, made when one is first
@@ -277,6 +281,7 @@ impl FindVolumes {
             rows: None,
             running: None,
             holdings_task: None,
+            feeds_scroll: SmoothScrollHandle::new(),
             list,
             smooth,
             focus: HashMap::new(),
@@ -350,14 +355,14 @@ impl FindVolumes {
         {
             self.started += 1;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = sources::Cancel::default();
         let (tx, rx) = async_channel::unbounded();
         let service = self.service.clone();
         let titles = self.request.titles.clone();
         let stop = cancel.clone();
         let search = cx.background_spawn(async move {
             let work = find::work(&titles);
-            find::run(&service, &query, &work, &stop, |update| {
+            find::run(&service, FeedMedia::Manga, &query, &work, &stop, |update| {
                 let _ = tx.send_blocking(update);
             });
         });
@@ -912,13 +917,21 @@ impl FindVolumes {
             );
             return vec![panel.into_any_element()];
         }
-        let mut out: Vec<AnyElement> = vec![
+        let feeds = smooth_scroll(
+            &self.feeds_scroll,
             div()
+                .id("find-feeds")
                 .debug_selector(|| "find-feeds".into())
+                .max_h(px(FEEDS_MAX))
+                .overflow_y_scroll()
+                .track_scroll(self.feeds_scroll.handle())
                 .flex()
                 .flex_col()
                 .gap(theme.spacing.xs)
-                .children(self.feed_rows(cx))
+                .children(self.feed_rows(cx)),
+        );
+        let mut out: Vec<AnyElement> = vec![
+            scrollbar::scrollbar("find-feeds", self.feeds_scroll.handle(), feeds)
                 .into_any_element(),
         ];
         out.extend(self.weak_toggle(cx));

@@ -8,9 +8,11 @@
 //! It keeps the real engine's rules where they are visible from outside:
 //! validated metainfo only, v2-only torrents refused (librqbit 9.1.0
 //! handles v1 and hybrids), selections checked, one folder per torrent
-//! under the root when it has one, state saved there so a new
-//! [`FakeEngine::with_root`] on the same root resumes. Without a root
-//! ([`FakeEngine::new`]) nothing is written anywhere.
+//! under its root when it has roots, state saved there so a new
+//! [`FakeEngine::with_roots`] on the same roots resumes, moves between
+//! roots journalled and settled as the real engine does them, the
+//! stream cache swept on start. Without roots ([`FakeEngine::new`])
+//! nothing is written anywhere, and every kind of root is there.
 //!
 //! The swarm is scripted: [`FakeEngine::publish`] makes a torrent's
 //! metadata reachable by magnet link, [`FakeEngine::set_have`] and
@@ -32,11 +34,12 @@ use std::time::{Duration, Instant};
 use domain::download::InfoHash;
 
 use crate::engine::{
-    AddRequest, Engine, EngineError, Failure, InspectOptions, NetworkSettings, RemoveData, Source,
-    Stats, TorrentState, added_bytes, check_selection, has_peer_source, revalidate, selected_bytes,
+    AddRequest, Engine, EngineError, Failure, InspectOptions, NetworkSettings, RemoveData,
+    RootKind, Roots, Source, Stats, TorrentState, added_bytes, check_selection, has_peer_source,
+    revalidate, selected_bytes,
 };
 use crate::metainfo::Metainfo;
-use crate::root::{Root, Saved};
+use crate::root::{Root, RootSet, Saved, Transfer, relocate, settle_now};
 use crate::seeding::{Clock, Meter, SeedEnd, SeedLimits, SystemClock, seeding_done};
 use crate::subscribers::Subscribers;
 
@@ -47,7 +50,8 @@ pub struct FakeEngine {
 }
 
 struct Inner {
-    root: Option<Root>,
+    roots: Option<RootSet>,
+    transfer: Transfer,
     swarm: Vec<Metainfo>,
     torrents: BTreeMap<InfoHash, Torrent>,
     network: NetworkSettings,
@@ -58,6 +62,9 @@ struct Inner {
 
 #[derive(Default)]
 struct Torrent {
+    /// The root it is in; `None` only without roots.
+    root: Option<Root>,
+    kind: RootKind,
     saved: Option<Saved>,
     have: u64,
     /// The scripted upload counter, as the real engine's per-run one.
@@ -81,19 +88,40 @@ impl FakeEngine {
         Self::build(None)
     }
 
-    /// An engine on a root, as [`crate::session::Session::start`] opens
-    /// it, resuming what a previous engine on it saved.
+    /// An engine on a manga root only, as [`FakeEngine::with_roots`].
     ///
     /// # Errors
     ///
     /// As [`crate::session::Session::start`] for the root.
     pub fn with_root(root: &Path) -> Result<Self, EngineError> {
-        let root = Root::open(root)?;
-        let loaded = root.load()?;
-        let engine = Self::build(Some(root));
+        Self::with_roots(&Roots::manga(root.to_owned()))
+    }
+
+    /// An engine on `roots`, as [`crate::session::Session::start`] opens
+    /// them: moves cut short settled, the stream cache swept, and what a
+    /// previous engine on them saved resumed.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::session::Session::start`] for the roots.
+    pub fn with_roots(roots: &Roots) -> Result<Self, EngineError> {
+        let roots = RootSet::open(roots)?;
+        roots.recover();
+        let loaded = roots.load()?;
+        if let Ok(cache) = roots.get(RootKind::Cache) {
+            cache.sweep(
+                &loaded
+                    .iter()
+                    .filter(|(kind, _)| roots.same(*kind, RootKind::Cache))
+                    .map(|(_, l)| l.info_hash)
+                    .collect(),
+            );
+        }
+        let engine = Self::build(Some(roots));
         {
             let mut inner = engine.lock();
-            for entry in loaded {
+            for (kind, entry) in loaded {
+                let root = inner.roots.as_ref().and_then(|r| r.get(kind).ok()).cloned();
                 let failure = match (&entry.saved, entry.folder_ok) {
                     (None, _) => Some(Failure::BadState),
                     (Some(_), false) => Some(Failure::FolderMissing),
@@ -101,7 +129,7 @@ impl FakeEngine {
                 };
                 // A finished torrent had all of its files; any other has
                 // what its check finds on disk.
-                let have = match (&entry.saved, &inner.root) {
+                let have = match (&entry.saved, &root) {
                     (Some(saved), _) if saved.finished.is_some() => {
                         selected_bytes(&saved.metainfo, &saved.selected)
                     }
@@ -113,6 +141,8 @@ impl FakeEngine {
                 inner.torrents.insert(
                     entry.info_hash,
                     Torrent {
+                        root,
+                        kind,
                         saved: entry.saved,
                         have,
                         failure,
@@ -124,10 +154,11 @@ impl FakeEngine {
         Ok(engine)
     }
 
-    fn build(root: Option<Root>) -> Self {
+    fn build(roots: Option<RootSet>) -> Self {
         Self {
             inner: Mutex::new(Inner {
-                root,
+                roots,
+                transfer: Transfer::Auto,
                 swarm: Vec::new(),
                 torrents: BTreeMap::new(),
                 network: NetworkSettings::default(),
@@ -137,6 +168,14 @@ impl FakeEngine {
             }),
             subscribers: Mutex::new(Subscribers::default()),
         }
+    }
+
+    /// Moves between roots by the verified copy, as between two file
+    /// systems, even on one.
+    #[must_use]
+    pub fn copying_moves(self) -> Self {
+        self.lock().transfer = Transfer::Copy;
+        self
     }
 
     /// Counts seeding time by `clock` from now on.
@@ -252,13 +291,6 @@ impl FakeEngine {
             .unwrap_or_else(PoisonError::into_inner)
             .publish(&stats);
     }
-
-    fn save(inner: &Inner, saved: &Saved) -> Result<(), EngineError> {
-        match &inner.root {
-            Some(root) => root.save(saved),
-            None => Ok(()),
-        }
-    }
 }
 
 /// The selected bytes a restart's check finds on disk: the selected
@@ -280,6 +312,10 @@ fn on_disk(root: &Root, hash: InfoHash, saved: &Saved) -> u64 {
 }
 
 impl Torrent {
+    fn save(&self, saved: &Saved) -> Result<(), EngineError> {
+        self.root.as_ref().map_or(Ok(()), |root| root.save(saved))
+    }
+
     fn selected_bytes(&self) -> u64 {
         self.saved
             .as_ref()
@@ -313,7 +349,6 @@ impl Inner {
     fn tick(&mut self) {
         let now = self.clock.now();
         let default = self.network.seeding;
-        let root = self.root.clone();
         for t in self.torrents.values_mut() {
             if t.failure.is_some() || t.is_finished() {
                 continue;
@@ -330,7 +365,7 @@ impl Inner {
                 .seeding
                 .saturating_add(t.meter.seeded(state == TorrentState::Seeding, now));
             let size = selected_bytes(&saved.metainfo, &saved.selected);
-            let limits = saved.limits.unwrap_or(default);
+            let limits = saved.limits_or(default);
             let end = complete
                 .then(|| seeding_done(&limits, saved.uploaded, size, saved.seeding))
                 .flatten();
@@ -341,7 +376,7 @@ impl Inner {
                 continue;
             }
             // A failed save keeps the counts in memory, for the next one.
-            if let Some(root) = &root {
+            if let Some(root) = &t.root {
                 let _ = root.save(saved);
             }
         }
@@ -350,8 +385,7 @@ impl Inner {
     fn limits_of(&self, t: &Torrent) -> SeedLimits {
         t.saved
             .as_ref()
-            .and_then(|s| s.limits)
-            .unwrap_or(self.network.seeding)
+            .map_or(self.network.seeding, |s| s.limits_or(self.network.seeding))
     }
 }
 
@@ -417,7 +451,11 @@ impl Engine for FakeEngine {
             }
             let selected = check_selection(&metainfo, &request.selected)?;
             let saved = Saved::new(metainfo, selected, request.paused, request.seeding);
-            if let Some(root) = &inner.root {
+            let root = match &inner.roots {
+                Some(roots) => Some(roots.get(request.root)?.clone()),
+                None => None,
+            };
+            if let Some(root) = &root {
                 root.check_space(selected_bytes(&saved.metainfo, &saved.selected))?;
                 root.create_folder(hash)?;
                 if let Err(e) = root.save(&saved) {
@@ -429,6 +467,8 @@ impl Engine for FakeEngine {
             inner.torrents.insert(
                 hash,
                 Torrent {
+                    root,
+                    kind: request.root,
                     saved: Some(saved),
                     ..Torrent::default()
                 },
@@ -441,7 +481,6 @@ impl Engine for FakeEngine {
     fn select(&self, torrent: InfoHash, files: &[usize]) -> Result<(), EngineError> {
         {
             let mut inner = self.begin()?;
-            let root = inner.root.clone();
             let t = inner
                 .torrents
                 .get_mut(&torrent)
@@ -451,14 +490,14 @@ impl Engine for FakeEngine {
                 return Err(EngineError::Finished);
             }
             let selected = check_selection(&saved.metainfo, files)?;
-            if let Some(root) = &root {
+            if let Some(root) = &t.root {
                 root.check_space(added_bytes(&saved.metainfo, &saved.selected, &selected))?;
             }
             saved.selected = selected;
             let saved = saved.clone();
             let selected = t.selected_bytes();
             t.have = t.have.min(selected);
-            Self::save(&inner, &saved)?;
+            t.save(&saved)?;
         }
         self.notify();
         Ok(())
@@ -479,7 +518,6 @@ impl Engine for FakeEngine {
     ) -> Result<(), EngineError> {
         {
             let mut inner = self.begin()?;
-            let root = inner.root.clone();
             let t = inner
                 .torrents
                 .get_mut(&torrent)
@@ -489,7 +527,7 @@ impl Engine for FakeEngine {
                 return Err(EngineError::Finished);
             }
             saved.limits = limits;
-            if let Some(root) = &root {
+            if let Some(root) = &t.root {
                 root.save(saved)?;
             }
         }
@@ -502,7 +540,6 @@ impl Engine for FakeEngine {
             let mut inner = self.begin()?;
             inner.tick();
             let now = inner.clock.now();
-            let root = inner.root.clone();
             let t = inner
                 .torrents
                 .get_mut(&torrent)
@@ -516,7 +553,7 @@ impl Engine for FakeEngine {
             let saved = t.saved.as_mut().ok_or(EngineError::NotComplete)?;
             saved.finished = Some(SeedEnd::Stopped);
             t.meter.saved(now);
-            if let Some(root) = &root {
+            if let Some(root) = &t.root {
                 root.save(saved)?;
             }
         }
@@ -524,12 +561,26 @@ impl Engine for FakeEngine {
         Ok(())
     }
 
-    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
+    fn remove(
+        &self,
+        torrent: InfoHash,
+        data: RemoveData,
+        root: RootKind,
+    ) -> Result<(), EngineError> {
         {
             let mut inner = self.begin()?;
-            let mut removed = inner.torrents.remove(&torrent).is_some();
-            if let Some(root) = &inner.root {
+            let gone = inner.torrents.remove(&torrent);
+            let mut removed = gone.is_some();
+            // Its own root; one the engine no longer knows, only the root
+            // the caller names, and nothing when the engine lacks it.
+            let roots: Vec<Root> = match (gone.and_then(|t| t.root), &inner.roots) {
+                (Some(own), _) => vec![own],
+                (None, Some(roots)) => roots.get(root).ok().cloned().into_iter().collect(),
+                (None, None) => Vec::new(),
+            };
+            for root in &roots {
                 removed |= root.forget(torrent)?;
+                root.clear_move(torrent)?;
                 if data == RemoveData::Delete {
                     removed |= root.remove_folder(torrent)?;
                 }
@@ -540,6 +591,52 @@ impl Engine for FakeEngine {
         }
         self.notify();
         Ok(())
+    }
+
+    fn move_to(&self, torrent: InfoHash, to: RootKind) -> Result<(), EngineError> {
+        {
+            let mut inner = self.begin()?;
+            inner.tick();
+            let dest = match &inner.roots {
+                Some(roots) => Some(roots.get(to)?.clone()),
+                None => None,
+            };
+            let transfer = inner.transfer;
+            let t = inner
+                .torrents
+                .get_mut(&torrent)
+                .ok_or(EngineError::NotFound)?;
+            let (Some(from), Some(dest)) = (t.root.clone(), dest) else {
+                // Without roots there is nothing on disk to move.
+                t.kind = to;
+                drop(inner);
+                self.notify();
+                return Ok(());
+            };
+            if from.path() == dest.path() {
+                t.kind = to;
+                return Ok(());
+            }
+            if t.failure.is_some() {
+                return Err(EngineError::Engine(
+                    "a failed download cannot be moved".to_owned(),
+                ));
+            }
+            let saved = t.saved.clone().ok_or(EngineError::NotFound)?;
+            let result = match relocate(&from, &dest, to, &saved, transfer) {
+                Ok(()) => Ok(()),
+                Err(m) if m.committed => {
+                    let _ = settle_now(&from, &dest, torrent);
+                    Err(m.error)
+                }
+                Err(m) => return Err(m.error),
+            };
+            t.kind = to;
+            t.root = Some(dest);
+            drop(inner);
+            self.notify();
+            result
+        }
     }
 
     fn stats(&self) -> Vec<Stats> {
@@ -564,6 +661,7 @@ impl Engine for FakeEngine {
                 };
                 Stats {
                     info_hash: *hash,
+                    root: t.kind,
                     state,
                     selected_bytes: t.selected_bytes(),
                     have_bytes: t.have,
@@ -574,6 +672,7 @@ impl Engine for FakeEngine {
                     seeders: 0,
                     seeding_time: t.saved.as_ref().map_or(Duration::ZERO, |s| s.seeding),
                     seed_limits: inner.limits_of(t),
+                    private: t.saved.as_ref().is_some_and(|s| s.metainfo.private),
                 }
             })
             .collect()
@@ -610,9 +709,9 @@ impl Engine for FakeEngine {
             if !inner.stopped {
                 // The counts as they are now, as the real engine saves them.
                 inner.tick();
-                if let Some(root) = &inner.root {
-                    for saved in inner.torrents.values().filter_map(|t| t.saved.as_ref()) {
-                        let _ = root.save(saved);
+                for t in inner.torrents.values() {
+                    if let Some(saved) = &t.saved {
+                        let _ = t.save(saved);
                     }
                 }
             }
@@ -652,7 +751,7 @@ impl FakeEngine {
             if let Some(saved) = t.saved.as_mut() {
                 saved.paused = paused;
                 let saved = saved.clone();
-                Self::save(&inner, &saved)?;
+                t.save(&saved)?;
             }
         }
         self.notify();

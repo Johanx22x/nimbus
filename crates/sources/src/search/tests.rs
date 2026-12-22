@@ -662,6 +662,96 @@ fn the_limiter_bounds_requests_across_feeds() {
     assert_eq!(server.peak(), 2);
 }
 
+/// Sets `cancel` after `after`, on its own thread.
+fn cancel_after(cancel: &Cancel, after: Duration) -> std::thread::JoinHandle<()> {
+    let cancel = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        cancel.cancel();
+    })
+}
+
+#[test]
+fn a_stopped_search_gives_its_place_in_the_limiter_back() {
+    let server = Server::start(|_| Reply::ok(RSS, rss(&[])).delay(Duration::from_millis(600)));
+    let limiter = Limiter::new(1);
+    let feed = |i: usize| {
+        let mut cfg = config(&format!("{}/rss/{i}", server.base()), LOCAL);
+        cfg.id = format!("f-{i}");
+        HttpFeed::new(cfg, limiter.clone(), limits()).unwrap()
+    };
+    let (busy, waiting) = (feed(0), feed(1));
+    std::thread::scope(|s| {
+        let first = s.spawn(|| busy.search(&q()));
+        // The first request holds the only place.
+        while server.hits() == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cancel = Cancel::default();
+        let stopper = cancel_after(&cancel, Duration::from_millis(50));
+        let started = Instant::now();
+        assert_eq!(
+            waiting.search_until(&q(), &cancel).unwrap_err(),
+            SearchError::Cancelled
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "not after the first"
+        );
+        stopper.join().unwrap();
+        assert!(first.join().unwrap().is_ok());
+    });
+    assert_eq!(server.hits(), 1, "the stopped search sent nothing");
+}
+
+#[test]
+fn a_stopped_search_does_not_wait_out_its_feeds_interval() {
+    let server = Server::start(|_| Reply::ok(RSS, rss(&[])));
+    let template = format!("{}/rss", server.base());
+    let slow = FetchLimits {
+        min_interval: Duration::from_secs(20),
+        ..limits()
+    };
+    let feed = HttpFeed::new(config(&template, LOCAL), Limiter::default(), slow).unwrap();
+    assert!(feed.search(&q()).is_ok());
+    let cancel = Cancel::default();
+    let stopper = cancel_after(&cancel, Duration::from_millis(50));
+    let started = Instant::now();
+    assert_eq!(
+        feed.search_until(&q(), &cancel).unwrap_err(),
+        SearchError::Cancelled
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    stopper.join().unwrap();
+    assert_eq!(server.hits(), 1);
+}
+
+#[test]
+fn search_all_until_asks_nothing_once_stopped() {
+    let server = Server::start(|_| Reply::ok(RSS, rss(&[])));
+    let real = local_feed(&server, "/rss");
+    let fake = FakeFeed::new("f-fake", "Fake");
+    fake.put([release("f-fake", "Example Manga v01", 1)]);
+    let feeds: [&dyn Feed; 2] = [&real, &fake];
+    let cancel = Cancel::default();
+    cancel.cancel();
+    assert!(cancel.is_cancelled());
+    let mut n = 0;
+    search_all_until(&feeds, &q(), &cancel, |o| {
+        assert_eq!(o.result.unwrap_err(), SearchError::Cancelled);
+        n += 1;
+    });
+    assert_eq!(n, 2);
+    assert_eq!(server.hits(), 0);
+    assert_eq!(fake.queries(), [], "the fake is not asked either");
+    // A token that is never set changes nothing.
+    let mut kept = 0;
+    search_all_until(&feeds, &q(), &Cancel::default(), |o| {
+        kept += o.result.unwrap().releases.len();
+    });
+    assert_eq!(kept, 1);
+}
+
 struct Panics;
 
 impl Feed for Panics {
@@ -1004,4 +1094,48 @@ fn server_text_in_caps_and_types_is_redacted() {
     let e = feed.search(&q()).unwrap_err();
     assert!(matches!(e, SearchError::ContentType(_)), "{e:?}");
     assert!(!format!("{e} {e:?}").contains("fictional-key0042"), "{e:?}");
+}
+
+/// Waits until `n` threads sleep in `limiter`, without a deadline: the
+/// test fails by its own timeout if they never do.
+fn wait_for_waiters(limiter: &Limiter, n: usize) {
+    while limiter.0.waiting.load(Ordering::SeqCst) < n {
+        std::thread::yield_now();
+    }
+}
+
+/// A stopped waiter woken by a freed slot passes the wakeup on, so the
+/// next waiter takes the slot now, not at its next poll. The poll is an
+/// hour, so only the wakeup can let the second waiter in: no timing.
+#[test]
+fn a_stopped_waiter_passes_a_freed_slot_on() {
+    let limiter = Limiter::with_poll(1, Duration::from_secs(3600));
+    let held = limiter.acquire(&Cancel::default()).unwrap();
+    let stopped = Cancel::default();
+    std::thread::scope(|s| {
+        // The stopped one waits first, so it is the one a single wakeup
+        // reaches (waiters on a condition variable wake in order on Linux).
+        let first = s.spawn(|| limiter.acquire(&stopped).is_some());
+        wait_for_waiters(&limiter, 1);
+        stopped.cancel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = &limiter;
+        let second = s.spawn(move || {
+            let got = shared.acquire(&Cancel::default()).is_some();
+            tx.send(got).unwrap();
+        });
+        wait_for_waiters(&limiter, 2);
+        // Counted just before it sleeps: a waiter not yet asleep when the
+        // slot is freed wakes by itself, and the test would pass without
+        // the hand-off. The pause only makes it test something; with the
+        // hand-off it passes either way.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        assert!(!first.join().unwrap(), "the stopped waiter took no slot");
+        let got = rx.recv_timeout(Duration::from_secs(20));
+        // On failure, wake it so the test ends instead of waiting an hour.
+        limiter.0.freed.notify_all();
+        second.join().unwrap();
+        assert_eq!(got, Ok(true), "the second waiter got the slot");
+    });
 }
