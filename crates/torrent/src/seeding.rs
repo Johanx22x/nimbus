@@ -229,9 +229,11 @@ pub(crate) struct Meter {
 impl Meter {
     /// The bytes uploaded since the last look, given the engine's counter
     /// now. librqbit restarts its counter from zero each time a torrent
-    /// starts again, so a counter lower than last time counts whole.
-    pub fn uploaded(&mut self, raw: u64) -> u64 {
-        let added = if raw >= self.last_raw {
+    /// starts again, so the counter of a new run (`new_run`), or one lower
+    /// than last time, counts whole: a torrent paused and started again
+    /// between two looks may have counted past the old run already.
+    pub fn uploaded(&mut self, raw: u64, new_run: bool) -> u64 {
+        let added = if !new_run && raw >= self.last_raw {
             raw - self.last_raw
         } else {
             raw
@@ -332,11 +334,14 @@ mod tests {
     #[test]
     fn the_meter_survives_counter_restarts() {
         let mut m = Meter::default();
-        assert_eq!(m.uploaded(100), 100);
-        assert_eq!(m.uploaded(150), 50);
+        assert_eq!(m.uploaded(100, false), 100);
+        assert_eq!(m.uploaded(150, false), 50);
         // The engine started the torrent again: its counter is back at 0.
-        assert_eq!(m.uploaded(30), 30);
-        assert_eq!(m.uploaded(30), 0);
+        assert_eq!(m.uploaded(30, false), 30);
+        assert_eq!(m.uploaded(30, false), 0);
+        // Started again between two looks, and past the old counter.
+        assert_eq!(m.uploaded(80, true), 80);
+        assert_eq!(m.uploaded(90, false), 10);
     }
 
     #[test]
@@ -365,7 +370,7 @@ mod tests {
         m.seeded(true, t(60));
         assert!(m.save_due(t(60)));
         assert!(!m.save_due(t(200)), "nothing new");
-        m.uploaded(1);
+        m.uploaded(1, false);
         assert!(m.save_due(t(200)));
     }
 

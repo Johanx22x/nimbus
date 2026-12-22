@@ -298,7 +298,8 @@ impl Inner {
             let Some(saved) = t.saved.as_mut() else {
                 continue;
             };
-            saved.uploaded = saved.uploaded.saturating_add(t.meter.uploaded(raw));
+            // One run for the whole life of the fake: its counter never restarts.
+            saved.uploaded = saved.uploaded.saturating_add(t.meter.uploaded(raw, false));
             saved.seeding = saved
                 .seeding
                 .saturating_add(t.meter.seeded(state == TorrentState::Seeding, now));

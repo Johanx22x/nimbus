@@ -344,3 +344,50 @@ fn slow_a_download_cap_holds() {
     assert!(took >= least_time(size), "{took:?} for {size} bytes");
     seed.shutdown();
 }
+
+/// Uploads before and after a pause both count, even when the torrent
+/// was paused and started again between two policy ticks and its new
+/// run uploaded more than the old one before the next tick.
+#[test]
+fn slow_uploads_count_across_a_quick_pause() {
+    let temp = tempfile::tempdir().expect("temp");
+    let common::Fixture { torrent, files } = big_volume();
+    let unlimited = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..NetworkSettings::local_only()
+    };
+    let seed_root = temp.path().join("seeder");
+    seeder_with(&seed_root, &torrent, &files, &unlimited).shutdown();
+    // Ticks only when asked: none runs on its own during the test.
+    let seed = Session::start(torrent::SessionConfig {
+        root: seed_root,
+        network: unlimited.clone(),
+        stats_interval: Duration::from_secs(3600),
+        clock: Arc::new(torrent::SystemClock::new()),
+    })
+    .expect("seeder starts");
+    let hash = Source::from_torrent(&torrent).expect("valid").info_hash();
+    wait_for(&seed, hash, WAIT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    let size = files[0].1.len() as u64;
+    download(&temp.path().join("one"), &seed, unlimited.clone(), &torrent);
+    let first = wait_for(&seed, hash, WAIT, "first upload", |s| {
+        s.uploaded_bytes >= size
+    })
+    .uploaded_bytes;
+    seed.pause(hash).expect("pause");
+    seed.resume(hash).expect("resume");
+    download(&temp.path().join("two"), &seed, unlimited, &torrent);
+    let stats = seed
+        .stats()
+        .into_iter()
+        .find(|s| s.info_hash == hash)
+        .expect("listed");
+    assert!(
+        stats.uploaded_bytes >= first + size,
+        "{} after {first} and another {size}",
+        stats.uploaded_bytes
+    );
+    seed.shutdown();
+}

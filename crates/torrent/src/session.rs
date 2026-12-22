@@ -53,11 +53,12 @@
 //! so no later start adds it again. The loop behind those ticks starts
 //! again after a panic.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use librqbit::api::TorrentIdOrHash;
@@ -141,6 +142,31 @@ struct Entry {
     handle: Option<Arc<ManagedTorrent>>,
     failure: Option<Failure>,
     meter: Meter,
+    run: Run,
+}
+
+/// Which librqbit run of a torrent was seen last: librqbit makes a new
+/// live state each time it starts a torrent. Held weakly, so the old one
+/// is freed, but its address not reused while held.
+#[derive(Default)]
+struct Run(Option<Weak<dyn Any + Send + Sync>>);
+
+impl Run {
+    /// Whether `live` is another run than last time (stopped counts as
+    /// one), and remembers it.
+    fn changed<T: Any + Send + Sync>(&mut self, live: Option<&Arc<T>>) -> bool {
+        let now = live.map(|l| {
+            let any: Arc<dyn Any + Send + Sync> = l.clone();
+            Arc::downgrade(&any)
+        });
+        let changed = match (&self.0, &now) {
+            (Some(then), Some(now)) => !Weak::ptr_eq(then, now),
+            (None, None) => false,
+            _ => true,
+        };
+        self.0 = now;
+        changed
+    }
 }
 
 impl Session {
@@ -272,6 +298,7 @@ impl Entry {
             handle: None,
             failure: Some(failure),
             meter: Meter::default(),
+            run: Run::default(),
         }
     }
 
@@ -281,6 +308,7 @@ impl Entry {
             handle: None,
             failure: None,
             meter: Meter::default(),
+            run: Run::default(),
         }
     }
 
@@ -345,6 +373,7 @@ impl Engine for Session {
                             handle: Some(handle),
                             failure: None,
                             meter: Meter::default(),
+                            run: Run::default(),
                         },
                     );
                     Ok(hash)
@@ -761,6 +790,7 @@ async fn resume_saved(
             handle: Some(handle),
             failure: None,
             meter: Meter::default(),
+            run: Run::default(),
         },
         Err(e) => {
             let failure = match e {
@@ -1152,10 +1182,15 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
         if saved.finished.is_some() {
             continue;
         }
-        let raw = handle.stats();
+        // The upload counter of the run it is from: librqbit starts a new
+        // one, from zero, each time the torrent starts.
+        let live = handle.live();
+        let new_run = entry.run.changed(live.as_ref());
+        let uploaded = live.as_ref().map_or(0, |l| l.get_uploaded_bytes());
         saved.uploaded = saved
             .uploaded
-            .saturating_add(entry.meter.uploaded(raw.uploaded_bytes));
+            .saturating_add(entry.meter.uploaded(uploaded, new_run));
+        let raw = handle.stats();
         let (state, have) = read_live(&raw, saved);
         saved.seeding = saved
             .seeding
