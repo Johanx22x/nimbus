@@ -297,6 +297,8 @@ pub enum PropertyValue {
     Metadata(Metadata),
     /// An option's value.
     Scalar(Scalar),
+    /// The playlist entry `loadfile` created.
+    Entry(super::message::PlaylistEntryId),
 }
 
 impl std::fmt::Debug for PropertyValue {
@@ -313,6 +315,7 @@ impl std::fmt::Debug for PropertyValue {
             Self::Text(t) => f.debug_tuple("Text").field(&hidden(t.as_ref())).finish(),
             Self::Metadata(m) => f.debug_tuple("Metadata").field(m).finish(),
             Self::Scalar(s) => f.debug_tuple("Scalar").field(s).finish(),
+            Self::Entry(e) => f.debug_tuple("Entry").field(e).finish(),
         }
     }
 }
