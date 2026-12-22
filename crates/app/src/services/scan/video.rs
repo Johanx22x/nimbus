@@ -230,7 +230,7 @@ pub(crate) fn walk_into(
 }
 
 /// The name without its last extension.
-fn stem(name: &str) -> &str {
+pub(crate) fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
@@ -256,6 +256,20 @@ fn folder_season(name: &str) -> Option<Season> {
         .season
         .filter(|s| !s.is_range())
         .map(|s| Season::new(s.start))
+}
+
+/// The episode and season of a video whose name without its extension
+/// is `stem`, in the folder `dir`: what its name gives, the season else
+/// from the nearest folder that gives one. The file selection of a
+/// torrent numbers its videos the same way.
+pub(crate) fn video_numbers(stem: &str, dir: &Path) -> (Option<Number>, Option<Season>) {
+    let (number, own_season) = numbers(stem);
+    let season = own_season.or_else(|| {
+        dir.ancestors()
+            .take_while(|d| !d.as_os_str().is_empty())
+            .find_map(|d| d.file_name()?.to_str().and_then(folder_season))
+    });
+    (number, season)
 }
 
 /// A video with what its name says.
@@ -656,12 +670,7 @@ pub(crate) fn episodes(
         *budget -= 1;
         let dir = found.rel.parent().unwrap_or(Path::new("")).to_owned();
         let stem = stem(&found.name).to_owned();
-        let (number, own_season) = numbers(&stem);
-        let season = own_season.or_else(|| {
-            dir.ancestors()
-                .take_while(|d| !d.as_os_str().is_empty())
-                .find_map(|d| d.file_name()?.to_str().and_then(folder_season))
-        });
+        let (number, season) = video_numbers(&stem, &dir);
         titles.push(anime::parse(&stem).title.filter(|t| !t.is_empty()));
         list.push(Episode {
             found,
