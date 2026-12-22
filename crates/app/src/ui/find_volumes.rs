@@ -16,12 +16,18 @@
 //! Every feed call runs off the UI thread ([`crate::feeds::find::run`]);
 //! the panel is redrawn only when something arrives. Closing it, or
 //! leaving the page, drops the search: what it still finds is not used.
+//!
+//! The groups are a virtual list: only the rows in view are drawn, so a
+//! search of thousands of releases scrolls as one of ten. Each control
+//! of the list keeps its focus handle here, by what it acts on, so Tab
+//! walks every group, its releases and their buttons in order, the list
+//! scrolling to each.
 
 #[cfg(test)]
 mod tests;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::{
         Arc,
@@ -30,12 +36,13 @@ use std::{
     time::SystemTime,
 };
 
-use domain::ids::WorkId;
+use domain::{ids::WorkId, tracker::TrackerKey};
 use fluent_bundle::FluentArgs;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Task, Window, div, prelude::FluentBuilder as _, px,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled, Task, UniformListScrollHandle, Window,
+    div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use parser::{
     manga::{Kind, NumberRange},
@@ -45,7 +52,7 @@ use storage::Store;
 use tracker::secret::Unavailable;
 
 use super::{
-    ButtonKind, action_button, button,
+    ButtonKind, FocusNext, FocusPrevious, action_button, button,
     entry::dialog::dialog_width,
     feeds::{key_problem, search_problem, tag},
     icons::{Icon, icon, icon_button},
@@ -72,6 +79,26 @@ pub const PANEL_MAX: f32 = 760.0;
 /// Longest query, in characters.
 pub const MAX_QUERY: usize = 256;
 
+/// A row of the list, its gap below included, when the buttons sit
+/// beside the text.
+pub const ROW_WIDE: f32 = 80.0;
+
+/// A row when the panel is too narrow for that: the buttons go under
+/// the text.
+pub const ROW_NARROW: f32 = 124.0;
+
+/// Below this width of the list, the buttons go under the text.
+const NARROW_BELOW: f32 = 460.0;
+
+/// Room between two rows.
+const ROW_GAP: f32 = 8.0;
+
+/// How far a release of an open group sits in from its group.
+const ITEM_INSET: f32 = 16.0;
+
+/// Room on each side of the panel's content.
+const SIDE: f32 = 22.0;
+
 /// What a work page asks for when "Find volumes" is pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenFindVolumes {
@@ -82,6 +109,11 @@ pub struct OpenFindVolumes {
     /// The work in the library, for what is on disk already; `None` for
     /// a work only on the tracker.
     pub local: Option<WorkId>,
+    /// The work's entry on the tracker: what the local works linked to it
+    /// have is on disk too.
+    pub remote: Option<tracker::sync::WorkKey>,
+    /// The control that asked, to take focus back when the panel closes.
+    pub from: Option<FocusHandle>,
 }
 
 /// What the panel tells its host.
@@ -95,9 +127,37 @@ pub enum FindEvent {
     Pick(Box<Picked>),
 }
 
+/// A row of the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// The group at this index: what it covers and its best release.
+    Group(usize),
+    /// A release of an open group.
+    Item {
+        /// The group's index.
+        group: usize,
+        /// The release's place in the group.
+        item: usize,
+    },
+}
+
+/// A control of the list that takes focus, named by what it acts on, so
+/// that focus stays with it when the groups change order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Control {
+    /// The button that opens or folds the group covering this.
+    Expand(Coverage),
+    /// The button that picks the best release of the group covering this.
+    PickGroup(Coverage),
+    /// The button that picks this release of the results.
+    PickItem(usize),
+}
+
 /// A search under way. Dropping it stops what it would still report.
 struct Running {
     cancel: Arc<AtomicBool>,
+    /// What it searches for.
+    query: String,
     _search: Task<()>,
     _apply: Task<()>,
 }
@@ -121,23 +181,38 @@ pub struct FindVolumes {
     expanded: HashSet<Coverage>,
     /// The groups as drawn; worked out again only when something changed.
     groups: Option<Rc<Vec<Group>>>,
+    /// The list's rows, from the groups and the open ones.
+    rows: Option<Rc<Vec<Row>>>,
     running: Option<Running>,
     holdings_task: Option<Task<()>>,
-    scroll: SmoothScrollHandle,
+    list: UniformListScrollHandle,
+    smooth: SmoothScrollHandle,
+    /// The focus handles of the list's controls, made when one is first
+    /// drawn or reached.
+    focus: HashMap<Control, FocusHandle>,
+    /// The control that had focus when the list was last drawn, and its
+    /// row then.
+    shown: Option<(Control, usize)>,
+    /// Whether the buttons sit under the text, as last drawn.
+    narrow: bool,
     trap: FocusHandle,
     /// Frames drawn, for tests.
     frames: usize,
+    /// Searches started, for tests.
+    #[cfg(test)]
+    started: usize,
 }
 
 impl EventEmitter<FindEvent> for FindVolumes {}
 
 impl FindVolumes {
     /// The panel for `request`, searching at once. `store` gives what the
-    /// library has of the work.
+    /// library has of the work, its links stored under `tracker`.
     pub fn new(
         request: OpenFindVolumes,
         service: FeedsService,
         store: Option<Store>,
+        tracker: Option<TrackerKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -150,10 +225,11 @@ impl FindVolumes {
             f.insert(&main, cx);
             f
         });
-        cx.subscribe(&query, |this, _, event, cx| {
-            if *event == FieldEvent::Submit {
-                this.search(cx);
-            }
+        cx.subscribe(&query, |this, _, event, cx| match event {
+            FieldEvent::Submit => this.search(cx),
+            // The field keeps Escape to itself: it closes the panel too.
+            FieldEvent::Cancel => this.close(cx),
+            FieldEvent::Changed => {}
         })
         .detach();
         let options: Vec<SharedString> = request
@@ -182,6 +258,8 @@ impl FindVolumes {
         super::hold_focus(&trap, cx);
         let focus = gpui::Focusable::focus_handle(query.read(cx), cx);
         window.focus(&focus, cx);
+        let list = UniformListScrollHandle::new();
+        let smooth = SmoothScrollHandle::from_handle(list.0.borrow().base_handle.clone());
         let mut this = Self {
             request,
             service,
@@ -192,23 +270,47 @@ impl FindVolumes {
             with_weak: false,
             expanded: HashSet::new(),
             groups: None,
+            rows: None,
             running: None,
             holdings_task: None,
-            scroll: SmoothScrollHandle::new(),
+            list,
+            smooth,
+            focus: HashMap::new(),
+            shown: None,
+            narrow: false,
             trap,
             frames: 0,
+            #[cfg(test)]
+            started: 0,
         };
-        this.load_holdings(store, cx);
+        this.load_holdings(store, tracker, cx);
         this.search(cx);
         this
     }
 
-    /// Reads what the library has of the work, off the UI thread.
-    fn load_holdings(&mut self, store: Option<Store>, cx: &mut Context<Self>) {
-        let (Some(store), Some(work)) = (store, self.request.local) else {
+    /// Reads what the library has of the work, off the UI thread: of its
+    /// local work, and of the local works linked to its tracker entry.
+    fn load_holdings(
+        &mut self,
+        store: Option<Store>,
+        tracker: Option<TrackerKey>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = store else {
             return;
         };
-        let read = cx.background_spawn(async move { find::holdings(&store, work) });
+        let local = self.request.local;
+        let linked = tracker.zip(
+            self.request
+                .remote
+                .map(|key| crate::services::convert::to_domain_remote(key.id)),
+        );
+        if local.is_none() && linked.is_none() {
+            return;
+        }
+        let read = cx.background_spawn(async move {
+            find::holdings_of(&store, local, linked.as_ref().map(|(t, r)| (t, r)))
+        });
         self.holdings_task = Some(cx.spawn(async move |this, cx| {
             let have = read.await;
             let _ = this.update(cx, |this, cx| {
@@ -216,23 +318,34 @@ impl FindVolumes {
                     Ok(have) => this.have = have,
                     Err(e) => tracing::warn!("cannot read what the library has: {e}"),
                 }
-                this.groups = None;
+                this.regroup();
                 cx.notify();
             });
         }));
     }
 
     /// Searches the feeds for the query as typed, dropping a search
-    /// still under way.
+    /// still under way; the same query still under way goes on.
     pub fn search(&mut self, cx: &mut Context<Self>) {
         let query = self.query.read(cx).text().trim().to_owned();
         if query.is_empty() {
             return;
         }
+        if self.results.running() && self.running.as_ref().is_some_and(|r| r.query == query) {
+            return;
+        }
         self.running = None;
         self.results = Results::default();
         self.expanded.clear();
-        self.groups = None;
+        self.focus.clear();
+        self.shown = None;
+        self.regroup();
+        self.list.scroll_to_item(0, ScrollStrategy::Top);
+        let asked = query.clone();
+        #[cfg(test)]
+        {
+            self.started += 1;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = async_channel::unbounded();
         let service = self.service.clone();
@@ -248,7 +361,7 @@ impl FindVolumes {
             while let Ok(update) = rx.recv().await {
                 let applied = this.update(cx, |this, cx| {
                     this.results.apply(update);
-                    this.groups = None;
+                    this.regroup();
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -258,6 +371,7 @@ impl FindVolumes {
         });
         self.running = Some(Running {
             cancel,
+            query: asked,
             _search: search,
             _apply: apply,
         });
@@ -291,7 +405,7 @@ impl FindVolumes {
     pub fn set_weak(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.with_weak != on {
             self.with_weak = on;
-            self.groups = None;
+            self.regroup();
             cx.notify();
         }
     }
@@ -301,6 +415,7 @@ impl FindVolumes {
         if !self.expanded.remove(&coverage) {
             self.expanded.insert(coverage);
         }
+        self.rows = None;
         cx.notify();
     }
 
@@ -323,6 +438,12 @@ impl FindVolumes {
         }
     }
 
+    /// Forgets the groups and rows, to work them out again.
+    fn regroup(&mut self) {
+        self.groups = None;
+        self.rows = None;
+    }
+
     /// The groups as drawn.
     pub fn groups(&mut self) -> Rc<Vec<Group>> {
         if let Some(g) = &self.groups {
@@ -333,12 +454,109 @@ impl FindVolumes {
         g
     }
 
+    /// The list's rows: each group, then the releases of an open one.
+    fn rows(&mut self) -> Rc<Vec<Row>> {
+        if let Some(r) = &self.rows {
+            return Rc::clone(r);
+        }
+        let groups = self.groups();
+        let mut rows = Vec::with_capacity(groups.len());
+        for (gi, g) in groups.iter().enumerate() {
+            rows.push(Row::Group(gi));
+            if g.items.len() > 1 && self.expanded.contains(&g.coverage) {
+                rows.extend((0..g.items.len()).map(|item| Row::Item { group: gi, item }));
+            }
+        }
+        let rows = Rc::new(rows);
+        self.rows = Some(Rc::clone(&rows));
+        rows
+    }
+
+    /// Every control of the list in Tab order, with its row.
+    fn controls(&mut self) -> Vec<(Control, usize)> {
+        let groups = self.groups();
+        let rows = self.rows();
+        let mut out = Vec::with_capacity(rows.len() * 2);
+        for (ix, row) in rows.iter().enumerate() {
+            match *row {
+                Row::Group(gi) => {
+                    let g = &groups[gi];
+                    if g.items.len() > 1 {
+                        out.push((Control::Expand(g.coverage), ix));
+                    }
+                    out.push((Control::PickGroup(g.coverage), ix));
+                }
+                Row::Item { group, item } => {
+                    out.push((Control::PickItem(groups[group].items[item]), ix));
+                }
+            }
+        }
+        out
+    }
+
+    /// The focus handle of `control`, for its button to track.
+    fn handle(&mut self, control: Control, cx: &mut App) -> FocusHandle {
+        self.focus
+            .entry(control)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// The control of the list that has focus, if one does.
+    fn focused(&self, window: &Window) -> Option<Control> {
+        self.focus
+            .iter()
+            .find(|(_, h)| h.is_focused(window))
+            .map(|(c, _)| *c)
+    }
+
+    /// Tab or Shift+Tab on a control of the list: on to the next or the
+    /// previous control, drawn or not, scrolling it into view. Past the
+    /// list's ends, focus moves on as everywhere else.
+    fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let order = self.controls();
+        let at = self
+            .focused(window)
+            .and_then(|f| order.iter().position(|(c, _)| *c == f));
+        let next = at.and_then(|i| {
+            if forward {
+                order.get(i + 1)
+            } else {
+                i.checked_sub(1).and_then(|j| order.get(j))
+            }
+        });
+        let Some(&(control, row)) = next else {
+            cx.propagate();
+            return;
+        };
+        let handle = self.handle(control, cx);
+        self.list.scroll_to_item(row, ScrollStrategy::Nearest);
+        self.shown = Some((control, row));
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Where the list is drawn: when focus came to a control since the
+    /// last frame (by a click, or by Tab from outside), or its row moved
+    /// (the groups changed order), scrolls its row into view.
+    fn follow(&mut self, window: &Window) {
+        let now = self
+            .focused(window)
+            .and_then(|control| self.controls().into_iter().find(|(c, _)| *c == control));
+        if let Some((_, row)) = now
+            && now != self.shown
+        {
+            self.list.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        self.shown = now;
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         div()
             .flex_none()
-            .px(px(22.0))
+            .px(px(SIDE))
             .flex()
             .items_start()
             .gap(theme.spacing.md)
@@ -375,7 +593,7 @@ impl FindVolumes {
         let theme = Theme::get(cx).clone();
         div()
             .flex_none()
-            .px(px(22.0))
+            .px(px(SIDE))
             .flex()
             .flex_wrap()
             .items_center()
@@ -468,156 +686,159 @@ impl FindVolumes {
         )
     }
 
+    /// The row at `ix` of the list, as tall as every other.
+    fn row(&mut self, ix: usize, now: SystemTime, cx: &mut Context<Self>) -> AnyElement {
+        let groups = self.groups();
+        let rows = self.rows();
+        let theme = Theme::get(cx).clone();
+        let row_h = px(if self.narrow { ROW_NARROW } else { ROW_WIDE });
+        let shell = div().h(row_h).pb(px(ROW_GAP)).flex().flex_col();
+        let (Some(&row), Some(_)) = (rows.get(ix), groups.first()) else {
+            return shell.into_any_element();
+        };
+        let c = theme.colors;
+        let card = match row {
+            Row::Group(gi) => self.group(gi, &groups[gi], now, cx),
+            Row::Item { group, item } => self.item(group, item, groups[group].items[item], now, cx),
+        };
+        let item = matches!(row, Row::Item { .. });
+        shell
+            .when(item, |d| d.pl(px(ITEM_INSET)))
+            .child(
+                card.flex_1()
+                    .min_h_0()
+                    .px(theme.spacing.md)
+                    .py(theme.spacing.sm)
+                    .rounded(theme.radii.lg)
+                    .overflow_hidden()
+                    .when(!item, |d| d.bg(c.surface_raised))
+                    .when(item, |d| d.border_1().border_color(c.border)),
+            )
+            .into_any_element()
+    }
+
+    /// A row's text beside its buttons, or above them when narrow.
+    fn layout(&self, text: gpui::Div, buttons: gpui::Div) -> gpui::Div {
+        let text = text.flex_1().min_w_0().flex().flex_col().gap(px(4.0));
+        if self.narrow {
+            div()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(8.0))
+                .child(text)
+                .child(buttons)
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(text)
+                .child(buttons)
+        }
+    }
+
     fn group(
-        &self,
+        &mut self,
         gi: usize,
         group: &Group,
         now: SystemTime,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui::Div {
         let theme = Theme::get(cx).clone();
-        let c = theme.colors;
         let best = group.best();
         let open = self.expanded.contains(&group.coverage);
         let coverage = group.coverage;
         let head = group_head(gi, group, cx);
-        let found = &self.results.found[best];
         let me = cx.entity().downgrade();
         let more = group.items.len() > 1;
-        let summary = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(theme.spacing.md)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(200.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(head)
-                    .child(facts(found, now, cx)),
+        let expand = more.then(|| {
+            let focus = self.handle(Control::Expand(coverage), cx);
+            let mut a = FluentArgs::new();
+            a.set("count", group.items.len());
+            super::chip_with(
+                ("find-expand", gi),
+                format!("find-expand-{gi}"),
+                cx.t_args("find-releases", &a),
+                open,
+                cx,
             )
+            .track_focus(&focus)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(coverage, cx)))
+        });
+        let pick_focus = self.handle(Control::PickGroup(coverage), cx);
+        let buttons = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .children(expand)
             .child(
                 div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(theme.spacing.sm)
-                    .when(more, |d| {
-                        let mut a = FluentArgs::new();
-                        a.set("count", group.items.len());
-                        d.child(
-                            super::chip_with(
-                                ("find-expand", gi),
-                                format!("find-expand-{gi}"),
-                                cx.t_args("find-releases", &a),
-                                open,
-                                cx,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(coverage, cx))),
-                        )
-                    })
+                    .debug_selector(move || format!("find-pick-{gi}"))
                     .child(
-                        div()
-                            .debug_selector(move || format!("find-pick-{gi}"))
-                            .child(button(
-                                ("find-pick", gi),
-                                cx.t("find-pick"),
-                                false,
-                                cx,
-                                move |_, _, cx| {
-                                    let _ = me.update(cx, |this, cx| this.pick(best, cx));
-                                },
-                            )),
+                        button(
+                            ("find-pick", gi),
+                            cx.t("find-pick"),
+                            false,
+                            cx,
+                            move |_, _, cx| {
+                                let _ = me.update(cx, |this, cx| this.pick(best, cx));
+                            },
+                        )
+                        .track_focus(&pick_focus),
                     ),
             );
-        let items = open.then(|| {
-            group
-                .items
-                .iter()
-                .enumerate()
-                .map(|(ii, &index)| self.item(gi, ii, index, now, cx))
-                .collect::<Vec<_>>()
-        });
-        div()
+        let text = div()
+            .child(head)
+            .child(facts(&self.results.found[best], now, cx));
+        self.layout(text, buttons)
             .debug_selector(move || format!("find-group-{gi}"))
-            .flex()
-            .flex_col()
-            .gap(theme.spacing.sm)
-            .p(theme.spacing.md)
-            .rounded(theme.radii.lg)
-            .bg(c.surface_raised)
-            .child(summary)
-            .when_some(items, |d, items| {
-                d.child(
-                    div()
-                        .debug_selector(move || format!("find-items-{gi}"))
-                        .flex()
-                        .flex_col()
-                        .border_t_1()
-                        .border_color(c.border)
-                        .children(items),
-                )
-            })
-            .into_any_element()
     }
 
     /// One release of an open group: its title as the feed gave it, its
     /// facts and its pick.
     fn item(
-        &self,
+        &mut self,
         gi: usize,
         ii: usize,
         index: usize,
         now: SystemTime,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
-        let found = &self.results.found[index];
         let me = cx.entity().downgrade();
-        div()
-            .debug_selector(move || format!("find-item-{gi}-{ii}"))
-            .pt(theme.spacing.sm)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(theme.spacing.md)
+        let focus = self.handle(Control::PickItem(index), cx);
+        let found = &self.results.found[index];
+        let text = div()
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(200.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(theme.text.caption)
-                            .text_color(c.text)
-                            .truncate()
-                            .child(SharedString::from(found.release.item.title.clone())),
-                    )
-                    .child(facts(found, now, cx)),
+                    .text_size(theme.text.caption)
+                    .text_color(c.text)
+                    .truncate()
+                    .child(SharedString::from(found.release.item.title.clone())),
             )
-            .child(button(
-                ("find-pick-item", gi * 10_000 + ii),
+            .child(facts(found, now, cx));
+        let buttons = div().flex().flex_none().child(
+            button(
+                SharedString::from(format!("find-pick-{gi}-{ii}")),
                 cx.t("find-pick"),
                 false,
                 cx,
                 move |_, _, cx| {
                     let _ = me.update(cx, |this, cx| this.pick(index, cx));
                 },
-            ))
-            .into_any_element()
+            )
+            .track_focus(&focus),
+        );
+        self.layout(text, buttons)
+            .debug_selector(move || format!("find-item-{gi}-{ii}"))
     }
 
-    /// Under the feeds: the groups, or the line that says why there are
-    /// none.
-    fn body(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Above the list: the feeds and the weak matches toggle, or the line
+    /// that says why there is nothing to list.
+    fn status(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
         if let Some(rows) = &self.results.feeds
@@ -659,29 +880,18 @@ impl FindVolumes {
                 .into_any_element(),
         ];
         out.extend(self.weak_toggle(cx));
-        let groups = self.groups();
-        if groups.is_empty() {
-            if !self.results.running() {
-                out.push(
-                    div()
-                        .debug_selector(|| "find-nothing".into())
-                        .py(theme.spacing.lg)
-                        .text_center()
-                        .text_size(theme.text.body)
-                        .text_color(c.text_muted)
-                        .child(cx.t("find-nothing"))
-                        .into_any_element(),
-                );
-            }
-            return out;
+        if self.groups().is_empty() && !self.results.running() {
+            out.push(
+                div()
+                    .debug_selector(|| "find-nothing".into())
+                    .py(theme.spacing.lg)
+                    .text_center()
+                    .text_size(theme.text.body)
+                    .text_color(c.text_muted)
+                    .child(cx.t("find-nothing"))
+                    .into_any_element(),
+            );
         }
-        let now = SystemTime::now();
-        out.extend(
-            groups
-                .iter()
-                .enumerate()
-                .map(|(gi, g)| self.group(gi, g, now, cx)),
-        );
         out
     }
 }
@@ -818,22 +1028,43 @@ impl Render for FindVolumes {
         let pad = theme.layout.page_pad.0;
         let width = dialog_width(viewport.width, pad, PANEL_MAX);
         let tall = (viewport.height - pad * 2.0).max(px(240.0));
-        let body = self.body(cx);
-        let scroller = smooth_scroll(
-            &self.scroll,
-            div()
-                .id("find-body")
-                .debug_selector(|| "find-body".into())
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(self.scroll.handle())
-                .px(px(22.0))
-                .flex()
-                .flex_col()
-                .gap(theme.spacing.md)
-                .children(body),
-        );
+        self.narrow = width - px(SIDE * 2.0) < px(NARROW_BELOW);
+        let status = self.status(cx);
+        self.follow(window);
+        let count = self.rows().len();
+        let now = SystemTime::now();
+        let list = uniform_list(
+            "find-rows",
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range.map(|ix| this.row(ix, now, cx)).collect()
+            }),
+        )
+        .track_scroll(&self.list)
+        .size_full();
+        // As tall as its rows, and less when the window is short: the
+        // panel never stretches past what it holds.
+        let row_h = if self.narrow { ROW_NARROW } else { ROW_WIDE };
+        #[expect(clippy::cast_precision_loss, reason = "a height in pixels")]
+        let full = px(row_h * count as f32);
+        let body = div()
+            .id("find-body")
+            .debug_selector(|| "find-body".into())
+            .flex_shrink_1()
+            .min_h_0()
+            .h(full)
+            .px(px(SIDE))
+            .flex()
+            .flex_col()
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| this.step(true, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FocusPrevious, window, cx| this.step(false, window, cx)),
+            )
+            .child(scrollbar::scrollbar(
+                "find-rows",
+                self.smooth.handle(),
+                smooth_scroll(&self.smooth, list),
+            ));
         super::focus_trap(div().id("find-volumes"), &self.trap)
             .debug_selector(|| "find-volumes".into())
             .key_context("FindVolumes")
@@ -843,7 +1074,7 @@ impl Render for FindVolumes {
             .flex()
             .flex_col()
             .gap(px(18.0))
-            .py(px(22.0))
+            .py(px(SIDE))
             .rounded(theme.radii.xl)
             .bg(c.surface)
             .border_1()
@@ -853,10 +1084,15 @@ impl Render for FindVolumes {
             .occlude()
             .child(self.header(cx))
             .child(self.query_row(cx))
-            .child(scrollbar::scrollbar(
-                "find-body",
-                self.scroll.handle(),
-                scroller,
-            ))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(SIDE))
+                    .flex()
+                    .flex_col()
+                    .gap(theme.spacing.md)
+                    .children(status),
+            )
+            .when(count > 0, |d| d.child(body))
     }
 }

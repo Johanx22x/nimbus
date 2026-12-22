@@ -293,7 +293,7 @@ pub fn button(
     selected: bool,
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let theme = Theme::get(cx);
     let c = theme.colors;
     let el = div()

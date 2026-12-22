@@ -161,19 +161,30 @@ impl AppRoot {
             return;
         }
         let service = self.feed_service.clone();
-        let store = self.services.read(cx).store().cloned();
-        let panel = cx.new(|cx| FindVolumes::new(open, service, store, window, cx));
-        cx.subscribe_in(&panel, window, |this, _, event: &FindEvent, window, cx| {
-            // The file selection that follows takes a pick (M2 PR 15);
-            // until it lands, a pick only closes the panel.
-            if *event == FindEvent::AddFeed {
-                this.settings
-                    .update(cx, |s, cx| s.show(super::settings::Section::Feeds, cx));
-                this.navigate(Route::Settings, cx);
-            }
-            this.close_find(cx);
-            window.focus(&this.focus, cx);
-        })
+        let s = self.services.read(cx);
+        let (store, tracker) = (s.store().cloned(), s.tracker_key().cloned());
+        let from = open.from.clone();
+        let panel = cx.new(|cx| FindVolumes::new(open, service, store, tracker, window, cx));
+        cx.subscribe_in(
+            &panel,
+            window,
+            move |this, _, event: &FindEvent, window, cx| {
+                // The file selection that follows takes a pick (M2 PR 15);
+                // until it lands, a pick only closes the panel.
+                let left = *event == FindEvent::AddFeed;
+                if left {
+                    this.settings
+                        .update(cx, |s, cx| s.show(super::settings::Section::Feeds, cx));
+                    this.navigate(Route::Settings, cx);
+                }
+                this.close_find(cx);
+                // Back on the button that opened it, while its page is shown.
+                match from.as_ref().filter(|_| !left) {
+                    Some(button) => window.focus(button, cx),
+                    None => window.focus(&this.focus, cx),
+                }
+            },
+        )
         .detach();
         self.find = Some((panel, self.history.current()));
         cx.notify();
@@ -1403,6 +1414,8 @@ mod tests {
             title: "Example Manga".into(),
             titles: crate::feeds::find::tests::titles("Example Manga"),
             local: None,
+            remote: None,
+            from: None,
         };
         cx.update(|window, cx| root.update(cx, |r, cx| r.open_find(open, window, cx)));
         (root, cx)
@@ -1422,6 +1435,49 @@ mod tests {
         assert!(root.read_with(cx, |r, _| r.find_volumes().is_none()));
         assert_eq!(a.queries().len(), 0);
         assert!(cx.debug_bounds("find-backdrop").is_none());
+    }
+
+    #[gpui::test]
+    fn closing_find_volumes_gives_focus_back_to_its_button(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use tracker::{ListStatus, fake};
+
+        use crate::services::{model::RemoteSnapshot, worker::Event};
+        init(cx);
+        let feeds = crate::feeds::find::tests::Feeds::new();
+        cx.update(|cx| cx.set_global(feeds.service.clone()));
+        let services = cx.new(|_| Services::detached());
+        let remote = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Manga,
+                6,
+                "Example Manga",
+                ListStatus::Current,
+                1,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(remote)), cx));
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (root, cx) =
+            cx.add_window_view(|window, cx| AppRoot::new(images, services, window, cx));
+        cx.simulate_resize(gpui::size(px(1280.0), px(900.0)));
+        let page = Route::Work(WorkKey::Remote(tracker::sync::WorkKey {
+            kind: RKind::Manga,
+            id: tracker::RemoteId(6),
+        }));
+        root.update(cx, |r, cx| r.navigate(page, cx));
+        cx.run_until_parked();
+        let at = cx.debug_bounds("work-find-volumes").expect("the button");
+        cx.simulate_click(at.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, _| r.find_volumes().is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, _| r.find_volumes().is_none()));
+        let button = root.read_with(cx, |r, cx| r.work_view().read(cx).find_focus().clone());
+        cx.update(|window, _| assert!(button.is_focused(window), "focus is back on the button"));
     }
 
     #[gpui::test]

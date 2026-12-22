@@ -238,6 +238,8 @@ pub struct WorkView {
     tracked: Tracked,
     /// The entry's controls, for a work the tracker knows.
     entry_header: Entity<EntryHeader>,
+    /// "Find volumes", which takes focus back when its panel closes.
+    find_focus: gpui::FocusHandle,
 }
 
 impl TrackedHost for WorkView {
@@ -314,7 +316,14 @@ impl WorkView {
             scroll,
             load: None,
             tracked,
+            find_focus: cx.focus_handle().tab_stop(true),
         }
+    }
+
+    /// The focus handle of "Find volumes", for tests.
+    #[cfg(test)]
+    pub(crate) fn find_focus(&self) -> &gpui::FocusHandle {
+        &self.find_focus
     }
 
     /// Opens `key`. `back_label` names where the back button returns.
@@ -670,6 +679,7 @@ impl WorkView {
                 cx,
             )
             .debug_selector(|| "work-find-volumes".into())
+            .track_focus(&self.find_focus)
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(open.clone())))
         });
         div()
@@ -740,6 +750,8 @@ impl WorkView {
             title: item.title.clone(),
             titles,
             local: item.local.as_ref().map(|w| w.work.id),
+            remote: item.remote,
+            from: Some(self.find_focus.clone()),
         })
     }
 
