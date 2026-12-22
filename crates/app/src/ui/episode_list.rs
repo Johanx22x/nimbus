@@ -683,6 +683,13 @@ fn rows_near(nav: &EpisodeNav, l: &List, next: Option<usize>, len: usize) -> (us
             let shown = top + nav.scroll.offset().y.as_f32();
             let first = ((view.top().as_f32() - shown) / ROW_H).floor() - per_view;
             let last = ((view.bottom().as_f32() - shown) / ROW_H).ceil() + per_view;
+            // The offset may be past where these rows end: it scrolled a
+            // longer list, as the tracker's rows before the chapters on
+            // disk replaced them, and the page clamps it only once laid
+            // out, after this. The page then shows its end, where at most
+            // a viewport's worth of the last rows can be: they are drawn.
+            #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+            let first = first.min(len as f32 - 2.0 * per_view);
             (clamp_ix(first, len), clamp_ix(last, len))
         }
         (None, None) => (0, clamp_ix(3.0 * per_view, len)),

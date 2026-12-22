@@ -2107,3 +2107,269 @@ fn the_mini_card_stays_inside_a_smaller_window(cx: &mut TestAppContext) {
         (rig.reader.read_with(rig.cx, |r, _| r.mini_width()) - MiniSize::Large.width()).abs() < 0.5
     );
 }
+
+#[gpui::test]
+fn h_only_hides_the_bars_of_the_full_reader(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    for presentation in [Presentation::Docked, Presentation::Mini] {
+        rig.update(|r, cx| r.set_presentation(presentation, cx));
+        rig.cx.executor().advance_clock(BARS_FADE * 2);
+        rig.draw();
+        let focus = rig.reader.read_with(rig.cx, |r, _| r.focus.clone());
+        rig.cx.update(|window, cx| window.focus(&focus, cx));
+        rig.keys("h");
+        assert!(
+            !rig.reader.read_with(rig.cx, |r, _| r.immersive()),
+            "{presentation:?}: H hid bars that are not there"
+        );
+        assert_eq!(rig.count(ReaderEvent::LayoutChanged), 0, "{presentation:?}");
+    }
+    rig.update(|r, cx| r.set_presentation(Presentation::Full, cx));
+    rig.keys("h");
+    assert!(rig.reader.read_with(rig.cx, |r, _| r.immersive()));
+}
+
+#[gpui::test]
+fn a_larger_window_keeps_the_zoom_within_its_limit(cx: &mut TestAppContext) {
+    let mut rig = open(cx, zoomable(4), 0, Mode::Single);
+    rig.cx.simulate_resize(gpui::size(px(900.0), px(500.0)));
+    rig.draw();
+    for _ in 0..30 {
+        rig.keys("ctrl-=");
+    }
+    assert!((percent(&mut rig) - MAX_ZOOM * 100.0).abs() < 0.5);
+    // The fit grows with the window; the zoom on top of it may not take
+    // the page past the most it is zoomed to.
+    rig.cx.simulate_resize(gpui::size(px(1800.0), px(1400.0)));
+    rig.draw();
+    assert!(
+        percent(&mut rig) <= MAX_ZOOM * 100.0 + 0.5,
+        "{}",
+        percent(&mut rig)
+    );
+    // And zooming in never zooms out.
+    let before = percent(&mut rig);
+    rig.keys("ctrl-=");
+    assert!(percent(&mut rig) >= before - 0.5, "{}", percent(&mut rig));
+    rig.keys("ctrl-0");
+    let fit = percent(&mut rig);
+    rig.keys("ctrl--");
+    assert!(percent(&mut rig) < fit);
+}
+
+#[gpui::test]
+fn the_strip_zooms_around_the_pointer_from_narrower_than_the_stage(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, zoomable(20), 6, Mode::Webtoon);
+    rig.cx.simulate_resize(gpui::size(px(1000.0), px(800.0)));
+    rig.draw();
+    // Under the fit: the pages are narrower than the stage, centred.
+    rig.keys("ctrl--");
+    assert!(zoom(&mut rig) < 1.0);
+    assert!(rig.reader.read_with(rig.cx, |r, _| r.overflow_x()) < 0.0);
+    let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+    let (x, y) = (
+        stage.left().as_f32() + stage.size.width.as_f32() / 3.0,
+        stage.top().as_f32() + stage.size.height.as_f32() / 2.0,
+    );
+    let page = (0..20)
+        .filter_map(|i| page_bounds(&mut rig, i).map(|b| (i, b)))
+        .find(|(_, b)| b.top().as_f32() <= y && y < b.bottom().as_f32())
+        .expect("a page under the point");
+    let fraction = (x - page.1.left().as_f32()) / page.1.size.width.as_f32();
+    // One pinch from narrower than the stage to wider than it.
+    hover(&mut rig, x, y);
+    rig.cx.simulate_event(gpui::PinchEvent {
+        position: point(px(x), px(y)),
+        delta: 1.0,
+        ..Default::default()
+    });
+    rig.draw();
+    let wide = rig
+        .reader
+        .read_with(rig.cx, |r, _| (r.zoom(), r.overflow_x()));
+    assert!(wide.1 > 0.0, "{wide:?}");
+    let after = page_bounds(&mut rig, page.0).expect("the page");
+    let at = after.left().as_f32() + after.size.width.as_f32() * fraction;
+    assert!((at - x).abs() < 1.0, "{at} vs {x}");
+}
+
+/// Where the scrubber's one thumb is along its track, as shares of the
+/// track's width from the left: its start and its width.
+fn thumb(rig: &mut Rig<'_>) -> (f32, f32) {
+    let track = rig.cx.debug_bounds("reader-scrub").expect("the scrubber");
+    let thumb = rig
+        .cx
+        .debug_bounds("reader-scrub-thumb")
+        .expect("one thumb for the view");
+    let w = track.size.width.as_f32();
+    (
+        (thumb.left() - track.left()).as_f32() / w,
+        thumb.size.width.as_f32() / w,
+    )
+}
+
+#[gpui::test]
+fn a_spread_has_one_thumb_on_the_scrubber(cx: &mut TestAppContext) {
+    for rtl in [true, false] {
+        let mut source = FakeBook::new(9);
+        if !rtl {
+            source.direction = Some(Direction::LeftToRight);
+        }
+        let mut rig = open(cx, source, 1, Mode::Spread);
+        assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.visible()), 1..3);
+        // One shape over both pages, from the side reading starts at.
+        let (start, width) = thumb(&mut rig);
+        let expected = if rtl { 6.0 / 9.0 } else { 1.0 / 9.0 };
+        assert!((start - expected).abs() < 0.01, "rtl {rtl}: {start}");
+        assert!((width - 2.0 / 9.0).abs() < 0.01, "rtl {rtl}: {width}");
+        // The cover and the last page stand alone: a thumb of one page.
+        rig.keys("home");
+        let (start, width) = thumb(&mut rig);
+        let expected = if rtl { 8.0 / 9.0 } else { 0.0 };
+        assert!((start - expected).abs() < 0.01, "rtl {rtl}: {start}");
+        assert!((width - 1.0 / 9.0).abs() < 0.01, "rtl {rtl}: {width}");
+        rig.keys("end");
+        let view = rig.reader.read_with(rig.cx, |r, _| r.visible());
+        let (start, width) = thumb(&mut rig);
+        #[expect(clippy::cast_precision_loss, reason = "a handful of pages")]
+        let (first, len) = (view.start as f32, view.len() as f32);
+        let expected = if rtl { 9.0 - first - len } else { first } / 9.0;
+        assert!((start - expected).abs() < 0.01, "rtl {rtl}: {start}");
+        assert!((width - len / 9.0).abs() < 0.01, "rtl {rtl}: {width}");
+    }
+}
+
+#[gpui::test]
+fn a_long_book_has_one_thumb_where_a_spread_crosses_segments(cx: &mut TestAppContext) {
+    // 188 pages on 120 segments: some stand for one page, some for two.
+    let count = 188;
+    let segments = scrub_segments(count);
+    let mut rig = open(cx, FakeBook::new(count), 19, Mode::Spread);
+    let view = rig.reader.read_with(rig.cx, |r, _| r.visible());
+    let current: Vec<usize> = (0..segments.len())
+        .filter(|&n| segments[n].start < view.end && view.start < segments[n].end)
+        .collect();
+    let (_, width) = thumb(&mut rig);
+    #[expect(clippy::cast_precision_loss, reason = "a handful of segments")]
+    let expected = current.len() as f32 / segments.len() as f32;
+    assert!((width - expected).abs() < 0.005, "{width} vs {expected}");
+}
+
+#[gpui::test]
+fn a_left_to_right_page_pans_right_to_its_edge_then_turns(cx: &mut TestAppContext) {
+    let mut source = zoomable(4);
+    source.direction = Some(Direction::LeftToRight);
+    let mut rig = open(cx, source, 0, Mode::Single);
+    rig.cx.simulate_resize(gpui::size(px(1000.0), px(800.0)));
+    rig.draw();
+    for _ in 0..8 {
+        rig.keys("ctrl-=");
+    }
+    let mut presses = 0;
+    while rig.page() == 0 && presses < 100 {
+        rig.keys("right");
+        presses += 1;
+    }
+    assert!(presses > 1, "the first press turned the page");
+    assert_eq!(rig.page(), 1, "the right edge never turned the page");
+}
+
+#[gpui::test]
+fn a_touchpad_with_ctrl_zooms_the_way_it_scrolls(cx: &mut TestAppContext) {
+    let mut rig = open(cx, zoomable(4), 0, Mode::Single);
+    let (w, h) = rig.viewport();
+    let scroll = |rig: &mut Rig<'_>, dy: f32| {
+        rig.cx.simulate_event(ScrollEvent {
+            position: point(px(w / 2.0), px(h / 2.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            ..Default::default()
+        });
+        rig.draw();
+        zoom(rig)
+    };
+    // GPUI's sign: positive is up, zooming in.
+    assert!(scroll(&mut rig, 60.0) > 1.0);
+    rig.keys("ctrl-0");
+    assert!(scroll(&mut rig, -60.0) < 1.0);
+}
+
+#[gpui::test]
+fn a_page_under_its_fit_zooms_around_the_pointer(cx: &mut TestAppContext) {
+    let mut rig = open(cx, zoomable(4), 0, Mode::Single);
+    rig.cx.simulate_resize(gpui::size(px(1000.0), px(800.0)));
+    rig.draw();
+    // Smaller than the stage both ways: centred.
+    rig.keys("ctrl--");
+    let (_, (wide, tall)) = pan_state(&mut rig);
+    assert!(wide == 0.0 && tall == 0.0);
+    let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+    let page = page_bounds(&mut rig, 0).expect("the page");
+    let (x, y) = (
+        page.left().as_f32() + page.size.width.as_f32() / 3.0,
+        page.top().as_f32() + page.size.height.as_f32() / 3.0,
+    );
+    assert!(stage.contains(&point(px(x), px(y))));
+    hover(&mut rig, x, y);
+    rig.cx.simulate_event(gpui::PinchEvent {
+        position: point(px(x), px(y)),
+        delta: 3.0,
+        ..Default::default()
+    });
+    rig.draw();
+    let (_, (wide, tall)) = pan_state(&mut rig);
+    assert!(wide > 0.0 && tall > 0.0, "not past the stage both ways");
+    let after = page_bounds(&mut rig, 0).expect("the page");
+    let at = (
+        after.left().as_f32() + after.size.width.as_f32() / 3.0,
+        after.top().as_f32() + after.size.height.as_f32() / 3.0,
+    );
+    assert!(
+        (at.0 - x).abs() < 1.0 && (at.1 - y).abs() < 1.0,
+        "{at:?} vs {:?}",
+        (x, y)
+    );
+}
+
+#[gpui::test]
+fn zooming_out_at_the_end_of_the_strip_leaves_no_gap_under_it(cx: &mut TestAppContext) {
+    no_wheel_easing(cx);
+    let mut rig = open(cx, zoomable(20), 19, Mode::Webtoon);
+    // Scrolled to the very end of the strip.
+    rig.wheel(ScrollDelta::Pixels(point(px(0.0), px(-1_000_000.0))));
+    let stage = rig.cx.debug_bounds("reader-stage").expect("the stage");
+    let (x, y) = (stage.center().x.as_f32(), stage.top().as_f32() + 10.0);
+    hover(&mut rig, x, y);
+    rig.cx.simulate_event(gpui::PinchEvent {
+        position: point(px(x), px(y)),
+        delta: -0.5,
+        ..Default::default()
+    });
+    rig.draw();
+    assert!(zoom(&mut rig) < 1.0);
+    let last = page_bounds(&mut rig, 19).expect("the last page");
+    assert!(
+        last.bottom() >= stage.bottom() - px(1.0),
+        "{last:?} in {stage:?}"
+    );
+}
+
+#[gpui::test]
+fn a_shown_bar_goes_a_moment_after_the_pointer_left_it(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    let (w, h) = rig.viewport();
+    rig.update(|r, cx| r.set_immersive(true, cx));
+    hover(&mut rig, w / 2.0, 4.0);
+    hover(&mut rig, w / 2.0, h / 2.0);
+    // Moving on over the page does not hold it.
+    wait(&mut rig, REVEAL_LINGER * 3 / 4);
+    hover(&mut rig, w / 2.0 + 10.0, h / 2.0);
+    wait(&mut rig, REVEAL_LINGER * 3 / 4);
+    // Gone by now: the linger counts from when the pointer left the bar.
+    wait(&mut rig, BARS_FADE + Duration::from_millis(20));
+    assert!(rig.cx.debug_bounds("reader-top").is_none());
+}

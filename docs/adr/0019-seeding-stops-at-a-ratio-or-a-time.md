@@ -5,8 +5,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0019: Seeding stops at a ratio or a time, whichever comes first
 
-- **Status:** Proposed: the mechanism is built (M2 plan, PR 10); the
-  default limits wait for the owner's answer
+- **Status:** Accepted, with the default limits (ratio 1.0 or 72 hours)
+  decided by the maintainer's delegation, 2026-12-22
 - **Date:** 2026-12-21
 - **Type:** Two-way door: the limits are settings, and a torrent's own
   limits override them; only the "finished is final" rule shapes stored
