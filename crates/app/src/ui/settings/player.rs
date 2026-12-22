@@ -50,7 +50,7 @@ use crate::{
     },
     settings::{
         PlayKeeps,
-        player::{LangEdit, MAX_MIN_SEEDERS, QUALITIES, addable, edit_langs},
+        player::{LangEdit, MAX_MIN_SEEDERS, QUALITIES, addable, edit_langs, mpv_takes_folder},
     },
     theme::Theme,
     ui::{
@@ -409,7 +409,15 @@ impl PlayerView {
     pub fn use_screenshots(&mut self, path: &Path, cx: &mut Context<Self>) {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let volatile = self.volatile.clone().unwrap_or_else(Volatile::system);
-        match check_folder(path, None, home.as_deref(), &volatile) {
+        let checked = check_folder(path, None, home.as_deref(), &volatile).and_then(|folder| {
+            // Characters mpv is never started with.
+            if mpv_takes_folder(&folder) {
+                Ok(folder)
+            } else {
+                Err(FolderProblem::NotUtf8)
+            }
+        });
+        match checked {
             Ok(folder) => {
                 Prefs::update(cx, |s| s.player.screenshots = Some(folder));
                 self.folder_error = None;

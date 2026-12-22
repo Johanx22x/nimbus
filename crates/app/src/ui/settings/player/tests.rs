@@ -375,6 +375,19 @@ fn without_a_picker_the_path_is_typed(cx: &mut TestAppContext) {
     assert!(s.drawn("player-typed").is_none());
     assert_eq!(s.player.read_with(s.cx, |p, _| p.typing()), None);
 
+    // A folder mpv cannot be started with is refused, not saved.
+    let odd = s.dir.path().join("Odd\nshots");
+    std::fs::create_dir(&odd).unwrap();
+    s.player.update(s.cx, |p, cx| p.use_screenshots(&odd, cx));
+    assert_eq!(
+        s.player.read_with(s.cx, |p, _| p.folder_error()),
+        Some(FolderProblem::NotUtf8)
+    );
+    assert_eq!(
+        s.saved().player.screenshots,
+        Some(other.canonicalize().unwrap())
+    );
+
     // The mpv picker asks for a file.
     s.click("player-mpv-change");
     s.cx.simulate_path_prompt_response(|o| {

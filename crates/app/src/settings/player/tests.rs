@@ -214,3 +214,30 @@ fn language_lists_are_edited_in_place() {
     assert_eq!(addable(&LANGUAGES), []);
     assert_eq!(addable(&[]), LANGUAGES);
 }
+
+/// mpv is never started with a screenshot folder the launcher refuses
+/// (`player::process`: UTF-8, no control characters, at most 1024
+/// bytes), or every Play would fail: such a folder reads as unset.
+#[test]
+fn a_screenshot_folder_mpv_cannot_take_reads_as_the_default() {
+    let default = PlayerSettings::default().screenshot_folder();
+    for bad in [
+        "/srv/shots\nmore".to_owned(),
+        "/srv/sh\u{7}ots".to_owned(),
+        format!("/srv/{}", "a".repeat(1100)),
+    ] {
+        let s = PlayerSettings {
+            screenshots: Some(PathBuf::from(&bad)),
+            ..PlayerSettings::default()
+        };
+        assert_eq!(s.screenshot_folder(), default, "{bad:?}");
+    }
+    let fine = PlayerSettings {
+        screenshots: Some(PathBuf::from("/srv/shots de días")),
+        ..PlayerSettings::default()
+    };
+    assert_eq!(
+        fine.screenshot_folder(),
+        Some(PathBuf::from("/srv/shots de días"))
+    );
+}

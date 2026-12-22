@@ -140,12 +140,13 @@ impl PlayerSettings {
         self.mpv.as_deref().filter(|p| p.is_absolute())
     }
 
-    /// Where screenshots go: the chosen folder if absolute, else
-    /// `~/Pictures/<product>`, or `None` without a home directory.
+    /// Where screenshots go: the chosen folder if mpv can take it
+    /// ([`mpv_takes_folder`]), else `~/Pictures/<product>`, or `None`
+    /// without a home directory.
     #[must_use]
     pub fn screenshot_folder(&self) -> Option<PathBuf> {
         match &self.screenshots {
-            Some(path) if path.is_absolute() => Some(path.clone()),
+            Some(path) if mpv_takes_folder(path) => Some(path.clone()),
             _ => directories::UserDirs::new().map(|dirs| {
                 dirs.picture_dir()
                     .map_or_else(|| dirs.home_dir().join("Pictures"), Path::to_path_buf)
@@ -182,6 +183,21 @@ impl PlayerSettings {
             always_choose: self.always_choose,
         }
     }
+}
+
+/// The longest folder path mpv is started with (`player::process`).
+const MAX_FOLDER_BYTES: usize = 1024;
+
+/// Whether mpv can be started with `path` as a folder: absolute, UTF-8,
+/// no control characters and at most 1024 bytes, as `player::process`
+/// checks before it starts mpv. A folder it refuses would make every
+/// Play fail.
+#[must_use]
+pub fn mpv_takes_folder(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .to_str()
+            .is_some_and(|s| s.len() <= MAX_FOLDER_BYTES && !s.chars().any(char::is_control))
 }
 
 /// The tag a language is saved as, as release and track names write it
