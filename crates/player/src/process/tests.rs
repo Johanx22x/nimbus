@@ -631,6 +631,23 @@ fn a_flag_that_did_not_take_refuses_the_process() {
 
 // Stub processes.
 
+/// This process's descriptors above 2 without close-on-exec.
+fn inheritable_fds() -> Vec<u32> {
+    // `O_CLOEXEC` as `/proc/<pid>/fdinfo` shows it, in octal.
+    const CLOEXEC: u32 = 0o2_000_000;
+    fs::read_dir("/proc/self/fdinfo")
+        .unwrap()
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let fd: u32 = e.file_name().to_str()?.parse().ok()?;
+            let info = fs::read_to_string(e.path()).ok()?;
+            let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
+            let flags = u32::from_str_radix(flags.trim(), 8).ok()?;
+            (fd > 2 && flags & CLOEXEC == 0).then_some(fd)
+        })
+        .collect()
+}
+
 #[test]
 fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
     let dir = private_dir();
@@ -670,6 +687,7 @@ fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
     let shots = dir.path().join("shots");
     fs::create_dir(&shots).unwrap();
     let options = LaunchOptions::new(runtime.path(), &shots).environment(env);
+    let inherited = inheritable_fds();
     let (process, _notices, _checks) = MpvProcess::start(&bin, &options).unwrap();
     let run_dir = process.run_dir().unwrap().to_path_buf();
 
@@ -711,6 +729,13 @@ fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
     let (fds, rest) = rest.split_once("STDIN-IS-SOCKET").unwrap();
     let fds: Vec<u32> = fds.lines().filter_map(|l| l.parse().ok()).collect();
     assert!(fds.starts_with(&[0, 1, 2]), "{fds:?}");
+    // What the test process itself was handed without close-on-exec
+    // (a jobserver pipe under cargo, a shell's redirections) passes on:
+    // closing it needs `unsafe` code. Nothing it opened does.
+    let fds: Vec<u32> = fds
+        .into_iter()
+        .filter(|fd| *fd <= 2 || !inherited.contains(fd))
+        .collect();
     assert!(fds.len() <= 5, "{fds:?}");
     assert!(
         rest.contains(&format!("CWD {}", run_dir.display())),

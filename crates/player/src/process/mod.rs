@@ -343,8 +343,11 @@ impl MpvProcess {
         let checks = flags::security_flags(&plan);
 
         // Both ends are close-on-exec; mpv's end becomes its standard
-        // input, which `dup2` in the child makes inheritable. No other
-        // descriptor of Teno's reaches mpv.
+        // input, which `dup2` in the child makes inheritable. Nothing
+        // else Teno opens through `std` reaches mpv. A descriptor Teno
+        // itself was started with, or that a C library opened, without
+        // close-on-exec does: closing those in the child needs `unsafe`
+        // code (`pre_exec` with `close_range`), which `player` forbids.
         let (ours, theirs) = UnixStream::pair().map_err(SpawnError::Socket)?;
         ours.set_write_timeout(Some(WRITE_TIMEOUT))
             .map_err(SpawnError::Socket)?;
