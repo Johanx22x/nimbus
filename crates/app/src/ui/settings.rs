@@ -152,6 +152,7 @@ impl SettingsView {
             let unsandboxed = answer.await;
             let _ = this.update(cx, |this, cx| {
                 this.unsandboxed = Some(unsandboxed);
+                this.unsandboxed_task = None;
                 cx.notify();
             });
         }));

@@ -1193,3 +1193,19 @@ fn a_removal_stops_a_repack_at_the_next_entry() {
     );
     assert_eq!(calls.get(), 3, "stopped at the second entry");
 }
+
+#[test]
+fn no_sandbox_is_said_as_the_system_repacker_runs() {
+    // Whatever this machine has: the answer agrees with the tool found.
+    let system = Repacker::system();
+    assert_eq!(
+        Repacker::unsandboxed(),
+        system.as_ref().is_some_and(|r| !r.tool().is_sandboxed())
+    );
+    if let Some(r) = system {
+        eprintln!(
+            "this machine repacks sandboxed: {}",
+            r.tool().is_sandboxed()
+        );
+    }
+}
