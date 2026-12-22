@@ -26,6 +26,7 @@ pub mod model;
 pub mod scan;
 pub mod schedule;
 pub mod search;
+pub mod selection;
 pub mod session;
 pub mod sync;
 pub mod tracker_search;

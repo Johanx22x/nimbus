@@ -24,14 +24,16 @@ fn bencode_str(out: &mut Vec<u8>, s: &[u8]) {
     out.extend(s);
 }
 
-/// A fictional multi-file .torrent: `files` as (name, size), pieces of
-/// 16 KiB with made-up hashes.
-fn torrent_bytes(name: &str, files: &[(&str, usize)], seed: u8) -> Vec<u8> {
+/// A fictional multi-file .torrent: `files` as (path, size), a `/` between
+/// folders, pieces of 16 KiB with made-up hashes.
+pub(crate) fn torrent_bytes(name: &str, files: &[(&str, usize)], seed: u8) -> Vec<u8> {
     let total: usize = files.iter().map(|(_, n)| n).sum();
     let mut info = b"d5:filesl".to_vec();
     for (path, size) in files {
         info.extend(format!("d6:lengthi{size}e4:pathl").bytes());
-        bencode_str(&mut info, path.as_bytes());
+        for part in path.split('/') {
+            bencode_str(&mut info, part.as_bytes());
+        }
         info.extend(b"ee");
     }
     info.push(b'e');
@@ -103,6 +105,8 @@ struct FakeLauncher {
     /// The next launch fails with this; then the scripted engine call.
     fail_launch: Mutex<Option<EngineError>>,
     fail_next_call: Mutex<Option<EngineError>>,
+    /// Metadata each engine can fetch by magnet link.
+    swarm: Mutex<Vec<Metainfo>>,
 }
 
 impl FakeLauncher {
@@ -119,6 +123,9 @@ impl Launch for FakeLauncher {
         self.launches.fetch_add(1, Ordering::SeqCst);
         let engine = Arc::new(FakeEngine::with_root(&self.root)?);
         engine.set_network(network.clone())?;
+        for m in self.swarm.lock().unwrap().iter() {
+            engine.publish(m.clone());
+        }
         if let Some(e) = self.fail_next_call.lock().unwrap().take() {
             engine.fail_next(e);
         }
@@ -163,6 +170,7 @@ impl Fixture {
             current: Mutex::new(None),
             fail_launch: Mutex::new(None),
             fail_next_call: Mutex::new(None),
+            swarm: Mutex::new(Vec::new()),
         });
         let clock = ManualClock::new();
         let recorder = Arc::new(Recorder::default());
@@ -645,7 +653,7 @@ fn bytes_sent_add_up_across_runs() {
 }
 
 #[test]
-fn an_engine_failure_is_kept_in_its_own_words_and_stops_the_engine() {
+fn an_engine_failure_is_kept_but_shown_in_our_words_and_stops_the_engine() {
     let fx = Fixture::new();
     let id = fx.start(18);
     let engine = fx.launcher.engine();
@@ -660,8 +668,9 @@ fn an_engine_failure_is_kept_in_its_own_words_and_stops_the_engine() {
         Some(FailureReason::Engine("write failed".into()))
     );
     assert!(!fx.service.engine_running());
+    // The engine's words stay in the database, never on screen.
     let message = reason(&d).unwrap().message(&english());
-    assert!(message.contains("write failed"), "{message}");
+    assert_eq!(message, "The download engine stopped it.");
 }
 
 #[test]
@@ -1518,4 +1527,202 @@ fn a_start_cut_short_inside_the_engine_finishes() {
     let d = fx.stored(added.id);
     assert_eq!(d.state, DownloadState::Downloading, "{:?}", d.error);
     assert_eq!(fx.launcher.engine().stats().len(), 1);
+}
+
+/// A magnet link for `m`, naming no tracker.
+fn magnet_of(m: &Metainfo) -> domain::magnet::Magnet {
+    domain::magnet::Magnet::parse(&format!("magnet:?xt=urn:btih:{}", m.info_hashes.primary()))
+        .unwrap()
+}
+
+#[test]
+fn a_torrent_file_is_inspected_without_the_engine() {
+    let fx = Fixture::new();
+    let m = metainfo(30);
+    let read = fx
+        .service
+        .inspect(Source::Torrent(m.clone()), &Cancel::new())
+        .unwrap();
+    assert_eq!(read, m);
+    assert_eq!(fx.launches(), 0, "no engine for a file already read");
+    assert!(!fx.root().exists(), "nothing created");
+}
+
+#[test]
+fn a_magnet_link_runs_the_engine_only_while_its_metadata_is_awaited() {
+    let fx = Fixture::new();
+    let m = metainfo(31);
+    fx.launcher.swarm.lock().unwrap().push(m.clone());
+    fx.service
+        .set_network(NetworkSettings {
+            dht: true,
+            ..NetworkSettings::default()
+        })
+        .unwrap();
+    let read = fx
+        .service
+        .inspect(Source::Magnet(magnet_of(&m)), &Cancel::new())
+        .unwrap();
+    assert_eq!(read.info_hashes, m.info_hashes);
+    assert_eq!(read.files, m.files);
+    assert_eq!(fx.launches(), 1);
+    assert!(
+        !fx.service.engine_running(),
+        "stopped once nothing needs it"
+    );
+    assert!(fx.root().is_dir(), "the first download's folders are made");
+
+    // The metadata starts the download as read.
+    let id = fx
+        .service
+        .start(StartRequest {
+            source: Source::Magnet(magnet_of(&m)),
+            metainfo: read,
+            selected: vec![1],
+            work: None,
+            local_work: None,
+            feed: None,
+            release_title: "Example Manga v02".into(),
+        })
+        .unwrap();
+    let files = fx.store.download_files(id).unwrap();
+    assert_eq!(
+        files.iter().map(|f| f.selected).collect::<Vec<_>>(),
+        [false, true, false]
+    );
+}
+
+#[test]
+fn a_metadata_wait_ends_when_cancelled_and_without_a_way_to_peers() {
+    let fx = Fixture::new();
+    let m = metainfo(32);
+    // No tracker, no DHT: nowhere to ask.
+    let err = fx
+        .service
+        .inspect(Source::Magnet(magnet_of(&m)), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(err, DownloadError::Engine(EngineError::NoPeerSource)),
+        "{err:?}"
+    );
+    assert!(err.message(&english()).contains("DHT"));
+    assert!(!fx.service.engine_running());
+
+    fx.service
+        .set_network(NetworkSettings {
+            dht: true,
+            ..NetworkSettings::default()
+        })
+        .unwrap();
+    let cancel = Cancel::new();
+    let service = Arc::clone(&fx.service);
+    let (waiting, stop) = (cancel.clone(), cancel.clone());
+    let wait = std::thread::spawn(move || service.inspect(Source::Magnet(magnet_of(&m)), &waiting));
+    // The engine runs for the wait, and is not stopped under it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fx.service.engine_running() {
+        assert!(Instant::now() < deadline, "the engine never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop.cancel();
+    let err = wait.join().unwrap().unwrap_err();
+    assert!(
+        matches!(err, DownloadError::Engine(EngineError::Cancelled)),
+        "{err:?}"
+    );
+    assert!(!fx.service.engine_running(), "stopped after the wait");
+}
+
+#[test]
+fn a_v2_only_torrent_is_refused_before_the_file_list() {
+    let fx = Fixture::new();
+    let mut m = metainfo(33);
+    // Only a v1 hash makes it one the engine can download.
+    m.info_hashes = domain::download::InfoHashes::from_v2([7; 32]);
+    let err = fx
+        .service
+        .inspect(Source::Torrent(m), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(err, DownloadError::Engine(EngineError::Unsupported(_))),
+        "{err:?}"
+    );
+    assert_eq!(fx.launches(), 0);
+}
+
+#[test]
+fn the_engines_own_words_never_reach_the_user() {
+    let words = "secret-file v01.cbz at tracker.example.test";
+    let engine_errors = [
+        EngineError::Metainfo(torrent::metainfo::MetainfoError::TooLarge),
+        EngineError::Unsupported("v2-only torrents"),
+        EngineError::NoPeerSource,
+        EngineError::MetadataTimeout,
+        EngineError::Cancelled,
+        EngineError::Mismatch("metainfo"),
+        EngineError::AlreadyAdded,
+        EngineError::NotFound,
+        EngineError::InvalidSelection,
+        EngineError::FolderExists,
+        EngineError::Finished,
+        EngineError::NotComplete,
+        EngineError::NoSpace {
+            needed: 2 << 30,
+            available: 1 << 30,
+        },
+        EngineError::UnsafeRoot("not ours"),
+        EngineError::Io("write the state", std::io::ErrorKind::PermissionDenied),
+        EngineError::Settings("listen ports"),
+        EngineError::Engine(words.into()),
+        EngineError::Panicked,
+        EngineError::Stopped,
+    ];
+    for lang in ["en", "es"] {
+        let i18n = I18n::new(lang);
+        let mut errors: Vec<DownloadError> = engine_errors
+            .iter()
+            .cloned()
+            .map(DownloadError::Engine)
+            .collect();
+        errors.extend([
+            DownloadError::Mismatch,
+            DownloadError::InvalidSelection,
+            DownloadError::Feed(SearchError::Status(500)),
+            DownloadError::Store(storage::Error::NotFound {
+                what: "work",
+                id: 1,
+            }),
+        ]);
+        for e in &errors {
+            let text = e.message(&i18n);
+            assert!(
+                !text.starts_with("download-"),
+                "{lang}: {e:?} has no message"
+            );
+            assert!(!text.contains("secret"), "{lang}: {text}");
+            assert!(!text.contains('{'), "{lang}: {text}");
+            if !matches!(e, DownloadError::Engine(EngineError::Engine(_))) {
+                assert!(!text.contains(&e.to_string()), "{lang}: {text}");
+            }
+        }
+        let failed = FailureReason::Engine(words.into()).message(&i18n);
+        assert!(
+            !failed.contains("secret") && !failed.contains('{'),
+            "{lang}: {failed}"
+        );
+        assert!(!failed.starts_with("download-"), "{lang}: {failed}");
+    }
+    // Each error says its own thing.
+    let en = english();
+    let timeout = DownloadError::Engine(EngineError::MetadataTimeout).message(&en);
+    let no_peers = DownloadError::Engine(EngineError::NoPeerSource).message(&en);
+    assert_ne!(timeout, no_peers);
+    assert!(
+        DownloadError::Engine(EngineError::NoSpace {
+            needed: 2 << 30,
+            available: 1 << 30,
+        })
+        .message(&en)
+        .contains("2.0 GiB")
+    );
 }

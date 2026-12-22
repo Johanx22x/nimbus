@@ -38,6 +38,9 @@ pub struct Settings {
     /// The first-run step to show, while the first run is not finished.
     /// `None` once it is, and for files from before it existed.
     pub first_run: Option<FirstRunStep>,
+    /// Whether the notice before the first download was answered (flow
+    /// F5): it is shown once.
+    pub download_notice_seen: bool,
     /// Which Home sections show, in which order.
     pub home: HomeSettings,
     /// What the reader remembers per work.

@@ -1040,13 +1040,23 @@ download-failed-folder-missing = Its folder was deleted, so it was not downloade
 download-failed-bad-state = What was saved about it could not be read back. Remove it, and add it again to start over.
 download-failed-lost = The download engine no longer had it, so it was not downloaded again. Remove it, or add it again to start over.
 download-failed-no-space = There was not enough free space on the disk.
-download-failed-engine = The download engine stopped it: { $reason }
+download-failed-engine = The download engine stopped it.
 download-error-no-space = Not enough free space: it needs { $needed } and { $available } is free, and { $margin } must stay free.
 download-error-already-added = This torrent is already in your downloads.
 download-error-not-found = That download is gone.
 download-error-feed-gone = The feed this came from was deleted or turned off, so the torrent cannot be fetched.
 download-error-not-now = That cannot be done with the download as it is now.
-download-error-other = The download could not go ahead: { $reason }
+download-error-bad-torrent = The torrent is damaged, or not the one that was asked for.
+download-error-invalid-selection = Choose at least one file to download.
+download-error-feed = The feed could not give the torrent file.
+download-error-store = The library database could not save the download.
+download-error-unsupported = This kind of torrent cannot be downloaded.
+download-error-no-peers = There is no one to ask for this torrent: it names no tracker, and finding peers without one (DHT) is off.
+download-error-metadata-timeout = The torrent's details did not arrive within a minute. Try again later.
+download-error-cancelled = Cancelled.
+download-error-folder = The downloads folder could not be used.
+download-error-settings = The network settings are not valid.
+download-error-engine = The download engine failed. Try again.
 download-held-folder-unavailable = The downloads folder is not there, as when its disk is not connected. It goes on once the folder is back.
 download-error-folder-unavailable = The downloads folder is not there, as when its disk is not connected. Connect it and try again.
 download-failed-files-missing = Some of its files were deleted or changed, so it was not downloaded again. Remove it, or add it again to start over.
@@ -1088,3 +1098,31 @@ find-no-number = No volume or chapter
 find-new = New
 find-partly-new = { $owned } of { $total } on disk
 find-owned = On disk
+
+## Choosing a torrent's files (flow F3) and the first download (flow F5)
+
+files-title = Choose files
+files-close = Close
+files-reading = Reading the torrent…
+files-cancel = Cancel
+files-back = Back
+files-all = Select all
+files-none = Select none
+files-not-readable = Not readable
+files-selected = { $count ->
+    [one] 1 file, { $size }
+   *[other] { $count } files, { $size }
+}
+files-free = { $size } free
+files-download = Download
+files-unavailable = Downloads need the library database, which could not be opened.
+notice-download-title = Before your first download
+notice-download-ip = The peers and trackers of every torrent can see your IP address. { -app-name } does not hide it.
+notice-download-seed-both = Each download is shared until a ratio of { $ratio } or { $hours } hours, whichever comes first.
+notice-download-seed-ratio = Each download is shared until a ratio of { $ratio }.
+notice-download-seed-time = Each download is shared for { $hours } hours.
+notice-download-seed-unlimited = Each download is shared until you stop it.
+notice-download-seed-none = Downloads are not shared once they are complete.
+notice-download-folder = Files go to { $folder }.
+notice-download-network = Network settings
+notice-download-continue = Continue

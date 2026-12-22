@@ -471,6 +471,30 @@ impl FeedsService {
         Searchable { feeds, total }
     }
 
+    /// The enabled feed `id`, opened as [`FeedsService::searchable`] opens
+    /// each: to fetch a picked release's .torrent through the feed that
+    /// returned it, and no other. `None` when the file no longer has it
+    /// enabled. Blocks on the keyring.
+    #[must_use]
+    pub fn open_one(&self, id: &FeedId) -> Option<Opened> {
+        let feed = self.with_store(|s| {
+            s.feeds()
+                .iter()
+                .find(|f| f.id() == id && f.enabled())
+                .cloned()
+        })?;
+        let key = if feed.needs_key() {
+            self.with_keys(|k| k.lookup(feed.id(), feed.name()))
+                .map_err(OpenError::Key)
+        } else {
+            Ok(None)
+        };
+        Some(key.and_then(|key| {
+            let config = feed_config(&feed, key).map_err(OpenError::Search)?;
+            self.open_feed(config).map_err(OpenError::Search)
+        }))
+    }
+
     /// Opens a feed through the opener; an opener that panics fails this
     /// feed only.
     fn open_feed(&self, config: FeedConfig) -> Result<Arc<dyn sources::Feed>, SearchError> {

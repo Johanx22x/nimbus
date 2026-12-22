@@ -25,6 +25,7 @@ use super::{
         undo::{UndoBar, UndoEvent},
     },
     feeds::FeedsView,
+    file_selection::{Backend, FileSelection, FilesEvent, OpenFiles},
     find_volumes::{FindEvent, FindVolumes, OpenFindVolumes},
     first_run::{Finished, FirstRunView},
     folders::FoldersView,
@@ -46,7 +47,7 @@ use crate::{
         instance::InstanceEvent,
         uri::{AppUri, UriError, UriTarget},
     },
-    feeds::FeedsService,
+    feeds::{FeedsService, find::Picked},
     i18n::Translate,
     images::ImageCache,
     links::{LinkEvent, LinkInbox},
@@ -89,6 +90,11 @@ pub struct AppRoot {
     entry_dialog: Option<(Entity<EntryDialog>, tracker::sync::WorkKey)>,
     /// "Find volumes", when open, and the screen it was opened on.
     find: Option<(Entity<FindVolumes>, Route)>,
+    /// The control that opened "Find volumes", to take focus back.
+    find_from: Option<FocusHandle>,
+    /// The files of the release picked in "Find volumes", chosen in its
+    /// place, when open.
+    files: Option<Entity<FileSelection>>,
     /// The user's feeds, which "Find volumes" searches.
     feed_service: FeedsService,
     /// The way back from the last removal, while it can be taken back.
@@ -163,26 +169,20 @@ impl AppRoot {
         let service = self.feed_service.clone();
         let s = self.services.read(cx);
         let (store, tracker) = (s.store().cloned(), s.tracker_key().cloned());
-        let from = open.from.clone();
+        self.find_from.clone_from(&open.from);
         let panel = cx.new(|cx| FindVolumes::new(open, service, store, tracker, window, cx));
         cx.subscribe_in(
             &panel,
             window,
-            move |this, _, event: &FindEvent, window, cx| {
-                // The file selection that follows takes a pick (M2 PR 15);
-                // until it lands, a pick only closes the panel.
-                let left = *event == FindEvent::AddFeed;
-                if left {
+            move |this, _, event: &FindEvent, window, cx| match event {
+                FindEvent::Pick(picked) => this.open_files((**picked).clone(), window, cx),
+                FindEvent::AddFeed => {
                     this.settings
                         .update(cx, |s, cx| s.show(super::settings::Section::Feeds, cx));
                     this.navigate(Route::Settings, cx);
+                    this.leave_find(true, window, cx);
                 }
-                this.close_find(cx);
-                // Back on the button that opened it, while its page is shown.
-                match from.as_ref().filter(|_| !left) {
-                    Some(button) => window.focus(button, cx),
-                    None => window.focus(&this.focus, cx),
-                }
+                FindEvent::Close => this.leave_find(false, window, cx),
             },
         )
         .detach();
@@ -190,12 +190,79 @@ impl AppRoot {
         cx.notify();
     }
 
-    /// Closes "Find volumes", stopping its search.
+    /// Ends "Find volumes": focus goes back on the button that opened it
+    /// while its page is shown, or to the root when the user `left` it.
+    fn leave_find(&mut self, left: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.find_from.take();
+        self.close_find(cx);
+        match from.filter(|_| !left) {
+            Some(button) => window.focus(&button, cx),
+            None => window.focus(&self.focus, cx),
+        }
+    }
+
+    /// Opens the file selection of `picked` in place of "Find volumes",
+    /// which comes back when it closes.
+    fn open_files(&mut self, picked: Picked, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((panel, _)) = &self.find else {
+            return;
+        };
+        let (have, request) = {
+            let p = panel.read(cx);
+            (p.holdings().clone(), p.request().clone())
+        };
+        let backend = Backend::new(
+            self.feed_service.clone(),
+            self.services.read(cx).download_service().cloned(),
+            Prefs::settings(cx).library.downloads_folder(),
+        );
+        let open = OpenFiles {
+            picked,
+            have,
+            work: request.remote,
+            local: request.local,
+        };
+        let view = cx.new(|cx| FileSelection::new(open, backend, window, cx));
+        cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &FilesEvent, window, cx| match event {
+                FilesEvent::Close => {
+                    this.files = None;
+                    if let Some((panel, _)) = &this.find {
+                        let focus = panel.read(cx).query_focus(cx);
+                        window.focus(&focus, cx);
+                    }
+                    cx.notify();
+                }
+                FilesEvent::Started(_) => this.leave_find(false, window, cx),
+                // Settings → Network and downloads is not in this branch
+                // yet (M2 PR 17): Settings opens where it was.
+                FilesEvent::NetworkSettings => {
+                    this.navigate(Route::Settings, cx);
+                    this.leave_find(true, window, cx);
+                }
+            },
+        )
+        .detach();
+        self.files = Some(view);
+        cx.notify();
+    }
+
+    /// Closes "Find volumes", stopping its search, and the file selection
+    /// over it.
     fn close_find(&mut self, cx: &mut Context<Self>) {
+        self.files = None;
         if let Some((panel, _)) = self.find.take() {
             panel.update(cx, |p, _| p.stop());
             cx.notify();
         }
+    }
+
+    /// The open file selection, for tests.
+    #[must_use]
+    pub fn file_selection(&self) -> Option<&Entity<FileSelection>> {
+        self.files.as_ref()
     }
 
     /// The open "Find volumes", for tests.
@@ -388,6 +455,8 @@ impl AppRoot {
             conflicts: None,
             entry_dialog: None,
             find: None,
+            find_from: None,
+            files: None,
             feed_service,
             undo: None,
             palette: None,
@@ -1019,21 +1088,24 @@ impl AppRoot {
         d: gpui::Stateful<gpui::Div>,
         theme: &Theme,
     ) -> gpui::Stateful<gpui::Div> {
+        let files = self.files.clone();
         d.when_some(self.find.clone(), |d, (panel, _)| {
-            d.child(
-                div()
-                    .id("find-backdrop")
-                    .debug_selector(|| "find-backdrop".into())
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p(theme.layout.page_pad.0)
-                    .bg(theme.colors.backdrop)
-                    .occlude()
-                    .child(panel),
-            )
+            let backdrop = div()
+                .id("find-backdrop")
+                .debug_selector(|| "find-backdrop".into())
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(theme.layout.page_pad.0)
+                .bg(theme.colors.backdrop)
+                .occlude();
+            // The file selection takes the panel's place.
+            d.child(match files {
+                Some(files) => backdrop.child(files),
+                None => backdrop.child(panel),
+            })
         })
         .when_some(self.entry_dialog.clone(), |d, (dialog, _)| {
             d.child(
@@ -1478,6 +1550,69 @@ mod tests {
         assert!(root.read_with(cx, |r, _| r.find_volumes().is_none()));
         let button = root.read_with(cx, |r, cx| r.work_view().read(cx).find_focus().clone());
         cx.update(|window, _| assert!(button.is_focused(window), "focus is back on the button"));
+    }
+
+    #[gpui::test]
+    fn a_pick_opens_its_files_in_place_of_find_volumes(cx: &mut TestAppContext) {
+        use crate::{
+            feeds::find::tests::{Feeds, PLAIN},
+            ui::file_selection::FilesEvent,
+        };
+        let feeds = Feeds::new();
+        let (_, a) = feeds.add("Feed A", PLAIN);
+        a.put([sources::fake::release("x", "Example Manga v01", 1)]);
+        let (root, cx) = root_with_find(&feeds, cx);
+        cx.run_until_parked();
+        let pick = |cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds("find-pick-0").expect("a release to pick");
+            cx.simulate_click(at.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            root.read_with(cx, |r, _| r.file_selection().cloned())
+                .expect("the file selection opened")
+        };
+        pick(cx);
+        assert!(cx.debug_bounds("file-selection").is_some());
+        assert!(cx.debug_bounds("find-volumes").is_none(), "in its place");
+        // This root has no library database: the dialog says so, and
+        // Back leads to "Find volumes" again, its results kept.
+        let back = cx.debug_bounds("files-back").expect("why it cannot go on");
+        cx.simulate_click(back.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.file_selection().is_none());
+            assert!(r.find_volumes().is_some());
+        });
+        assert!(cx.debug_bounds("find-volumes").is_some());
+
+        // A download that started closes both.
+        let files = pick(cx);
+        files.update(cx, |_, cx| {
+            cx.emit(FilesEvent::Started(domain::ids::DownloadId::from_raw(1)));
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.file_selection().is_none() && r.find_volumes().is_none());
+        });
+
+        // The first download's notice leads to Settings.
+        cx.update(|window, cx| {
+            let open = OpenFindVolumes {
+                title: "Example Manga".into(),
+                titles: crate::feeds::find::tests::titles("Example Manga"),
+                local: None,
+                remote: None,
+                from: None,
+            };
+            root.update(cx, |r, cx| r.open_find(open, window, cx));
+        });
+        cx.run_until_parked();
+        let files = pick(cx);
+        files.update(cx, |_, cx| cx.emit(FilesEvent::NetworkSettings));
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.file_selection().is_none() && r.find_volumes().is_none());
+            assert_eq!(r.history().current(), Route::Settings);
+        });
     }
 
     #[gpui::test]
