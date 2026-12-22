@@ -527,6 +527,16 @@ fn probe_video(
     partial_hash(&mut file, listed.len(), PARTIAL_SPAN).map(Some)
 }
 
+/// Whether one of the videos of `files` sniffs as a container the
+/// player is given. Only heads are read, up to the first that does.
+pub(crate) fn holds_video(files: &Files) -> bool {
+    files.videos.iter().any(|found| {
+        open_listed(&found.path, &found.meta)
+            .and_then(|mut file| head(&mut file, media::SNIFF_LEN))
+            .is_ok_and(|head| media::sniff(&head).is_some())
+    })
+}
+
 /// How many leading bytes of a subtitle file are looked at.
 const SUBTITLE_HEAD: usize = 4096;
 

@@ -390,7 +390,9 @@ pub fn scan_counted(root: &Path, known: &KnownFiles) -> io::Result<(ScannedLibra
         // Videos first: an anime folder often holds its poster too.
         if meta.is_dir() {
             let files = video::walk(root, &path);
-            if !files.videos.is_empty() {
+            // A file only named as a video does not make a manga
+            // series an anime one.
+            if video::holds_video(&files) {
                 anime.insert(name, files);
                 continue;
             }
@@ -1342,5 +1344,22 @@ mod tests {
         store
             .upsert_library(scan, Timestamp::from_millis(1))
             .unwrap();
+    }
+    #[test]
+    fn a_file_only_named_as_a_video_does_not_hide_a_manga_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("Lantern/Lantern v01.cbz"), b"manga");
+        write(&root.join("Lantern/trailer.mkv"), b"not a video");
+        write(&root.join("Atlas/Atlas c01/001.png"), b"page");
+        write(
+            &root.join("Atlas/Atlas c01/promo.mp4"),
+            b"not a video either",
+        );
+        let scan = scan(root, &KnownFiles::new()).unwrap();
+        assert_eq!(work(&scan, "Lantern").kind, MediaKind::Manga);
+        assert_eq!(work(&scan, "Lantern").chapters.len(), 1);
+        assert_eq!(work(&scan, "Atlas").kind, MediaKind::Manga);
+        assert_eq!(work(&scan, "Atlas").chapters.len(), 1);
     }
 }
