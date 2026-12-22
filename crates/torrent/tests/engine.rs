@@ -679,9 +679,19 @@ fn seeding_ends_by_time_and_survives_restarts(kind: Kind) {
         fx.files[0].1
     );
 
-    // Final: nothing starts it again.
+    // Final: nothing starts it again, but files added to it
+    // ([`a_finished_torrent_reopens_for_more_files`]); a selection that
+    // adds none leaves it as it is.
     assert_eq!(engine.resume(hash), Err(EngineError::Finished));
-    assert_eq!(engine.select(hash, &[0]), Err(EngineError::Finished));
+    assert_eq!(engine.select(hash, &[0]), Ok(()));
+    assert_eq!(
+        engine
+            .stats()
+            .iter()
+            .find(|s| s.info_hash == hash)
+            .map(|s| s.state.clone()),
+        Some(TorrentState::Finished(SeedEnd::Time))
+    );
     assert_eq!(
         engine.set_seeding(hash, Some(SeedLimits::UNLIMITED)),
         Err(EngineError::Finished)
@@ -704,6 +714,67 @@ fn seeding_ends_by_time_and_survives_restarts(kind: Kind) {
         .expect("remove");
     assert!(!folder.exists());
     assert_eq!(engine.stats().len(), 0);
+}
+
+/// Files added to a torrent done seeding (another episode of a cached
+/// batch) reopen it: no longer finished, after a restart included, it
+/// fetches them, keeping what it has. A selection it cannot take leaves
+/// it finished.
+fn a_finished_torrent_reopens_for_more_files(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = offline();
+    let fx = fixture(46);
+    let hash;
+    {
+        let engine = open_with(kind, &root, &network, &clock);
+        let meta = inspect(&*engine, &fx.torrent);
+        hash = engine.add(request(meta, &[0], true)).expect("add");
+        // The first file whole, and of the second only what shares its
+        // last piece, so the first checks complete and the second does
+        // not.
+        let len = fx.files[0].1.len();
+        let shared = (len.div_ceil(PIECE) * PIECE - len).min(fx.files[1].1.len() - 1);
+        for (i, upto) in [(0, len), (1, shared)] {
+            let (path, bytes) = &fx.files[i];
+            let file = path
+                .iter()
+                .fold(root.join(hash.to_string()), |p, c| p.join(c));
+            fs::write(file, &bytes[..upto]).expect("write");
+        }
+        engine.shutdown();
+    }
+    let engine = reopen_complete(kind, &root, &network, &clock, hash);
+    engine.resume(hash).expect("resume");
+    wait_for(&*engine, hash, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    engine.stop_seeding(hash).expect("stop");
+    let finished = |s: &torrent::Stats| s.state == TorrentState::Finished(SeedEnd::Stopped);
+    wait_for(&*engine, hash, SHORT, "finished", finished);
+    assert_eq!(
+        engine.select(hash, &[0, 9]),
+        Err(EngineError::InvalidSelection)
+    );
+    wait_for(&*engine, hash, SHORT, "still finished", finished);
+
+    engine.select(hash, &[0, 1]).expect("reopened");
+    let wanted = u64::try_from(fx.files[0].1.len() + fx.files[1].1.len()).expect("size");
+    let stats = wait_for(&*engine, hash, SHORT, "fetching the new file", |s| {
+        s.state == TorrentState::Downloading
+    });
+    assert_eq!(stats.selected_bytes, wanted);
+    assert!(!stats.is_finished());
+    assert_eq!(engine.resume(hash), Ok(()), "a torrent like any other");
+    engine.shutdown();
+    drop(engine);
+    let engine = open_with(kind, &root, &network, &clock);
+    let stats = wait_for(&*engine, hash, SHORT, "fetching after a restart", |s| {
+        s.state == TorrentState::Downloading
+    });
+    assert_eq!(stats.selected_bytes, wanted);
+    engine.shutdown();
 }
 
 /// Opens the engine again on `root`. The fake forgets what it has across
@@ -1542,6 +1613,7 @@ contract!(
     rate_limits_are_checked_and_apply_live,
     huge_saved_counts_saturate,
     a_finish_saved_late_is_still_final,
+    a_finished_torrent_reopens_for_more_files,
     each_kind_has_its_root,
     a_cached_torrent_moves_to_the_library_and_seeds_there,
     a_slow_move_holds_up_nothing_else,

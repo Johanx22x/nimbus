@@ -296,8 +296,9 @@ pub enum TorrentState {
     Moving,
     /// Done seeding, for the reason given: no longer in the swarm, its
     /// files left in its folder for the app to place. Final: it is never
-    /// started again, after a restart included; [`Engine::remove`] is
-    /// what is left to do with it.
+    /// started again, after a restart included, unless files are added
+    /// to it ([`Engine::select`]); else [`Engine::remove`] is what is
+    /// left to do with it.
     Finished(SeedEnd),
     /// Stopped by an error.
     Failed(Failure),
@@ -581,7 +582,7 @@ pub enum EngineError {
     /// Something is already where the torrent's folder must be created.
     FolderExists,
     /// The torrent is done seeding ([`TorrentState::Finished`]): it can
-    /// only be removed.
+    /// only be removed, or reopened by files added ([`Engine::select`]).
     Finished,
     /// The call needs every selected file in, and some are not.
     NotComplete,
@@ -696,6 +697,13 @@ pub trait Engine: Send + Sync {
     fn add(&self, request: AddRequest) -> Result<InfoHash, EngineError>;
 
     /// Changes which files are downloaded.
+    ///
+    /// Files added to a torrent done seeding ([`TorrentState::Finished`]),
+    /// as another episode of a cached batch, reopen it: no longer
+    /// finished, after a restart included, it is started again from its
+    /// folder, keeping what it has, to fetch them. Its seeding counts
+    /// carry over, so it may finish again as soon as they are in. A
+    /// selection that adds no file leaves a finished torrent as it is.
     ///
     /// # Errors
     ///

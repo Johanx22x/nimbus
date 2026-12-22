@@ -784,12 +784,17 @@ impl Engine for FakeEngine {
                 return Err(EngineError::Moving);
             }
             let saved = t.saved.as_mut().ok_or(EngineError::NotFound)?;
-            if saved.finished.is_some() {
-                return Err(EngineError::Finished);
-            }
             let selected = check_selection(&saved.metainfo, files)?;
+            if saved.finished.is_some() && selected.iter().all(|i| saved.selected.contains(i)) {
+                // Every file it was given is in: only files added reopen it.
+                return Ok(());
+            }
             if let Some(root) = &t.root {
                 root.check_space(added_bytes(&saved.metainfo, &saved.selected, &selected))?;
+            }
+            if saved.finished.take().is_some() {
+                // Reopened, and started, to fetch the files added.
+                saved.paused = false;
             }
             saved.selected = selected;
             let saved = saved.clone();

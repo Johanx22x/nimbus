@@ -493,6 +493,7 @@ impl Engine for Session {
         self.with_session(move |shared| async move {
             let mut inner = shared.inner.lock().await;
             let session = inner.live_session()?;
+            let network = inner.network.clone();
             let entry = inner
                 .torrents
                 .get_mut(&torrent)
@@ -501,13 +502,28 @@ impl Engine for Session {
                 return Err(EngineError::Moving);
             }
             let saved = entry.saved.as_mut().ok_or(EngineError::NotFound)?;
-            if saved.finished.is_some() {
-                return Err(EngineError::Finished);
-            }
             let selected = check_selection(&saved.metainfo, &files)?;
-            entry
-                .root
-                .check_space(added_bytes(&saved.metainfo, &saved.selected, &selected))?;
+            let added = added_bytes(&saved.metainfo, &saved.selected, &selected);
+            if saved.finished.is_some() {
+                // Every file it was given is in: only files added reopen it.
+                if selected.iter().all(|i| saved.selected.contains(i)) {
+                    return Ok(());
+                }
+                entry.root.check_space(added)?;
+                let mut reopened = saved.clone();
+                reopened.finished = None;
+                reopened.paused = false;
+                reopened.selected = selected;
+                // Saved first: a crash after brings it back reopened.
+                entry.root.save(&reopened)?;
+                *saved = reopened.clone();
+                entry.finish_unsaved = false;
+                restart(entry, &session, &network, reopened).await;
+                // Readers of its files find its new handle.
+                shared.streams.cut(torrent);
+                return Ok(());
+            }
+            entry.root.check_space(added)?;
             let mut deferred = None;
             if let Some(handle) = &entry.handle {
                 if is_initializing(handle) {
