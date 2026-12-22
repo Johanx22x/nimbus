@@ -64,7 +64,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::SystemTime;
 
 use domain::download::{Download, DownloadFile, DownloadState, FileStatus, PlacedFile};
@@ -224,15 +224,23 @@ pub struct Placed {
     pub link: Link,
 }
 
+/// The downloads folder and the engine root.
+#[derive(Debug, Clone)]
+struct Folders {
+    downloads: PathBuf,
+    engine_root: PathBuf,
+}
+
 /// Placement. Share it behind an [`Arc`]; give it to the download
 /// service as its [`Hooks`] and [`LibraryCopy`], then
 /// [`Placement::attach`] the service.
 pub struct Placement {
     store: Store,
-    /// The downloads folder as set now; a download keeps the one it was
-    /// first placed into ([`Download::library_root`]).
-    folder: PathBuf,
-    engine_root: PathBuf,
+    /// The downloads folder as set now, and the engine root in it; a
+    /// download keeps the folder it was first placed into
+    /// ([`Download::library_root`]). Moved with the service's root
+    /// ([`Hooks::root_moved`]).
+    folders: RwLock<Folders>,
     disk: Arc<dyn Disk>,
     scanned: Scanned,
     /// One placement or removal at a time.
@@ -247,8 +255,10 @@ impl Placement {
     pub fn new(setup: PlacementSetup) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             store: setup.store,
-            folder: setup.downloads_folder,
-            engine_root: setup.engine_root,
+            folders: RwLock::new(Folders {
+                downloads: setup.downloads_folder,
+                engine_root: setup.engine_root,
+            }),
             disk: setup.disk,
             scanned: setup.scanned,
             busy: Mutex::new(()),
@@ -267,6 +277,23 @@ impl Placement {
         self.busy.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn folders(&self) -> Folders {
+        self.folders
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The downloads folder new placements go to.
+    #[must_use]
+    pub fn downloads_folder(&self) -> PathBuf {
+        self.folders().downloads
+    }
+
+    fn engine_root(&self) -> PathBuf {
+        self.folders().engine_root
+    }
+
     /// Places download `id` and tells the service how it went: placed,
     /// it moves on; otherwise it waits in placing, and says why.
     pub fn run(&self, id: DownloadId) {
@@ -283,6 +310,9 @@ impl Placement {
                 );
                 if let Err(e) = service.placed(id) {
                     tracing::warn!("cannot record {id} as placed: {e}");
+                }
+                if placed.link == Link::Conflict {
+                    service.note_conflict(id);
                 }
                 return;
             }
@@ -318,14 +348,14 @@ impl Placement {
         let root_path = download
             .library_root
             .clone()
-            .unwrap_or_else(|| self.folder.clone());
+            .unwrap_or_else(|| self.downloads_folder());
         if !root_path.is_dir() {
             return Err(PlaceError::FolderUnavailable);
         }
         let root_path = self.store.download_set_library_root(id, &root_path)?;
         let root_path = root_path.as_path();
         let root = open_dir(root_path).map_err(io_error("open the downloads folder"))?;
-        let engine = self.engine_root.join(download.info_hash.to_string());
+        let engine = self.engine_root().join(download.info_hash.to_string());
         self.reconcile(root_path, &download, &engine)?;
         let files = self.store.download_files(id)?;
         let pending: Vec<&DownloadFile> = files
@@ -791,7 +821,7 @@ impl LibraryCopy for Placement {
         let Ok(files) = self.store.download_files(download.id) else {
             return false;
         };
-        let engine = self.engine_root.join(download.info_hash.to_string());
+        let engine = self.engine_root().join(download.info_hash.to_string());
         let mut done = true;
         let mut folders = BTreeSet::new();
         let mut deleted = false;
@@ -877,6 +907,19 @@ impl Hooks for Placement {
         if let Err(e) = spawned {
             tracing::error!("cannot place {download}: {e}");
         }
+    }
+
+    /// New placements go to the folder the engine root now sits in.
+    /// Under the placement lock, so no placement runs with half of it.
+    fn root_moved(&self, engine_root: &Path) {
+        let _busy = self.lock();
+        let downloads = engine_root
+            .parent()
+            .map_or_else(|| engine_root.to_path_buf(), Path::to_path_buf);
+        *self.folders.write().unwrap_or_else(PoisonError::into_inner) = Folders {
+            downloads,
+            engine_root: engine_root.to_path_buf(),
+        };
     }
 }
 

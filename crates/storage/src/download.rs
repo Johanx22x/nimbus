@@ -78,7 +78,7 @@ pub struct Added {
 const COLUMNS: &str =
     "id, info_hash, kind, name, magnet, torrent IS NOT NULL, feed_id, release_title,
      tracker, remote_id, work_id, state, error, selected_bytes, downloaded, uploaded, added_at,
-     completed_at, seed_until, delete_library_copy, work_title, library_root";
+     completed_at, seed_until, delete_library_copy, work_title, library_root, link_conflict";
 
 impl Store {
     /// Adds a download in [`DownloadState::Metadata`] when it came from a
@@ -413,6 +413,24 @@ impl Store {
             tx.execute(
                 "UPDATE downloads SET seed_until = ?2 WHERE id = ?1",
                 params![id.raw(), until.map(Timestamp::as_millis)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Sets, or clears, the download's link conflict
+    /// ([`Download::link_conflict`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the download was removed;
+    /// [`Error::NotFound`] if it does not exist.
+    pub fn download_set_link_conflict(&self, id: DownloadId, conflict: bool) -> Result<()> {
+        self.write(move |tx| {
+            live_state(tx, id)?;
+            tx.execute(
+                "UPDATE downloads SET link_conflict = ?2 WHERE id = ?1",
+                params![id.raw(), conflict],
             )?;
             Ok(())
         })
@@ -998,6 +1016,7 @@ struct RawDownload {
     delete_library_copy: bool,
     work_title: Option<String>,
     library_root: Option<Vec<u8>>,
+    link_conflict: bool,
 }
 
 fn raw_download(r: &Row<'_>) -> rusqlite::Result<RawDownload> {
@@ -1024,6 +1043,7 @@ fn raw_download(r: &Row<'_>) -> rusqlite::Result<RawDownload> {
         delete_library_copy: r.get(19)?,
         work_title: r.get(20)?,
         library_root: r.get(21)?,
+        link_conflict: r.get(22)?,
     })
 }
 
@@ -1060,6 +1080,7 @@ impl RawDownload {
             completed_at: self.completed_at.map(Timestamp::from_millis),
             seed_until: self.seed_until.map(Timestamp::from_millis),
             delete_library_copy: self.delete_library_copy,
+            link_conflict: self.link_conflict,
         })
     }
 }

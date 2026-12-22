@@ -54,9 +54,8 @@ const RAIL_ITEM: Pixels = px(44.0);
 const HOVER_GROW: Duration = Duration::from_millis(240);
 
 /// The sidebar's screens: id, label, icon and route. The account lives in
-/// Settings, so it has no entry of its own; Feeds and Downloads come with
-/// their milestone.
-const NAV: [(&str, &str, Icon, Route); 5] = [
+/// Settings, so it has no entry of its own, and so do the feeds.
+const NAV: [(&str, &str, Icon, Route); 6] = [
     ("nav-home", "nav-home", Icon::Home, Route::Home),
     ("nav-library", "nav-library", Icon::Library, Route::Library),
     (
@@ -70,6 +69,12 @@ const NAV: [(&str, &str, Icon, Route); 5] = [
         "nav-schedule",
         Icon::Schedule,
         Route::Schedule,
+    ),
+    (
+        "nav-downloads",
+        "nav-downloads",
+        Icon::Download,
+        Route::Downloads,
     ),
     (
         "nav-settings",
@@ -135,6 +140,9 @@ pub struct OpenPalette;
 pub struct Sidebar {
     /// The screen on top, as the root last said.
     route: Route,
+    /// Downloads on their way, as the root last said: the Downloads
+    /// entry's badge.
+    active_downloads: usize,
     activity: Entity<ActivityIndicator>,
     pill: Pill,
     /// The entry under the pointer.
@@ -180,6 +188,7 @@ impl Sidebar {
         cx.on_release(Self::save_now).detach();
         Self {
             route: Route::Home,
+            active_downloads: 0,
             activity,
             pill: Pill::default(),
             nav_hover: None,
@@ -199,6 +208,18 @@ impl Sidebar {
     /// sidebar, drawn after it, follows in the same frame.
     pub fn set_route(&mut self, route: Route) {
         self.route = route;
+    }
+
+    /// How many downloads are on their way, for the Downloads entry's
+    /// badge. The root calls it as it draws, as [`Self::set_route`].
+    pub fn set_active_downloads(&mut self, count: usize) {
+        self.active_downloads = count;
+    }
+
+    /// The Downloads entry's badge, as drawn.
+    #[must_use]
+    pub fn active_downloads(&self) -> usize {
+        self.active_downloads
     }
 
     /// Whether the user folded the sidebar.
@@ -577,6 +598,23 @@ impl Sidebar {
         let c = theme.colors;
         let on = NAV[self.nav_index()].3 == route;
         let hovered = self.nav_hover == Some(route);
+        let badge = (route == Route::Downloads && self.active_downloads > 0 && !rail).then(|| {
+            div()
+                .debug_selector(|| "nav-downloads-badge".into())
+                .min_w(px(20.0))
+                .h(px(20.0))
+                .px(px(6.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(10.0))
+                .bg(c.surface_raised)
+                .text_color(c.text_sub)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::BOLD)
+                .child(SharedString::from(self.active_downloads.to_string()))
+        });
         let glyph = icon(
             glyph,
             18.0,
@@ -639,7 +677,8 @@ impl Sidebar {
                     d.justify_center().tooltip(activity::tooltip(label))
                 } else {
                     d.px(theme.spacing.md)
-                        .child(div().whitespace_nowrap().child(label))
+                        .child(div().flex_1().whitespace_nowrap().child(label))
+                        .children(badge)
                 }
             });
         focusable(entry, theme)

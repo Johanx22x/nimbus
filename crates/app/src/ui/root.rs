@@ -17,6 +17,7 @@ use super::{
     button,
     conflicts::{ConflictDialog, ConflictEvent},
     discover::{DiscoverView, OpenDiscover},
+    downloads::DownloadsView,
     entry::{
         dialog::{EditRequest, EntryDialog, EntryDialogEvent},
         header as entry_header,
@@ -74,6 +75,7 @@ pub struct AppRoot {
     schedule: Entity<ScheduleView>,
     library: Entity<LibraryView>,
     discover: Entity<DiscoverView>,
+    downloads: Entity<DownloadsView>,
     work: Entity<WorkView>,
     /// The page of a work outside the user's lists.
     remote_work: Entity<RemoteWorkView>,
@@ -303,6 +305,8 @@ impl AppRoot {
             d.share_trending(trending.clone(), cx);
             d
         });
+        let downloads = cx.new(|cx| DownloadsView::new(services.clone(), cx));
+        Self::follow_navigation(&downloads, cx);
         let remote_work = cx.new(|cx| RemoteWorkView::new(services.clone(), images.clone(), cx));
         cx.subscribe(&remote_work, |this, _, _: &Back, cx| this.back(cx))
             .detach();
@@ -326,6 +330,9 @@ impl AppRoot {
             |this, _, event: &ActivityEvent, window, cx| {
                 if *event == ActivityEvent::ReviewConflicts {
                     this.open_conflicts(window, cx);
+                }
+                if let ActivityEvent::ToggleDownload(id) = *event {
+                    this.toggle_download(id, cx);
                 }
                 if *event == ActivityEvent::SeeChanges {
                     // Waiting and refused changes are listed with the sync.
@@ -447,6 +454,7 @@ impl AppRoot {
             schedule,
             library,
             discover,
+            downloads,
             work,
             remote_work,
             reading,
@@ -871,6 +879,7 @@ impl AppRoot {
             Some(Route::Home) => cx.t("nav-home"),
             Some(Route::Discover) => cx.t("nav-discover"),
             Some(Route::Schedule) => cx.t("nav-schedule"),
+            Some(Route::Downloads) => cx.t("nav-downloads"),
             Some(Route::Settings) => cx.t("nav-settings"),
             Some(Route::Login) => cx.t("nav-account"),
             Some(Route::Work(_) | Route::Reader(_)) => cx.t("nav-back"),
@@ -890,6 +899,9 @@ impl AppRoot {
         let discover = self.history.current() == Route::Discover && uncovered;
         self.discover
             .update(cx, |d, cx| d.set_visible(discover, cx));
+        let downloads = self.history.current() == Route::Downloads && uncovered;
+        self.downloads
+            .update(cx, |d, cx| d.set_visible(downloads, cx));
         let (remote, work) = match self.history.current() {
             Route::Work(key) => {
                 let remote = self.remote_only(key, cx).is_some();
@@ -1214,6 +1226,39 @@ impl AppRoot {
 }
 
 impl AppRoot {
+    /// Pauses or resumes the download the activity popover's button is
+    /// on, off the UI thread.
+    fn toggle_download(&mut self, id: u64, cx: &mut Context<Self>) {
+        let s = self.services.read(cx);
+        let (Some(service), Some(download)) = (
+            s.download_service().cloned(),
+            s.downloads().iter().find(|d| d.id == id).cloned(),
+        ) else {
+            return;
+        };
+        let Ok(raw) = i64::try_from(id) else {
+            return;
+        };
+        let id = domain::ids::DownloadId::from_raw(raw);
+        cx.background_spawn(async move {
+            let result = if download.paused {
+                service.resume(id)
+            } else {
+                service.pause(id)
+            };
+            if let Err(e) = result {
+                tracing::info!("cannot pause or resume {id}: {e}");
+            }
+        })
+        .detach();
+    }
+
+    /// The downloads screen, for tests.
+    #[cfg(test)]
+    pub(crate) fn downloads_view(&self) -> &Entity<DownloadsView> {
+        &self.downloads
+    }
+
     /// The screen on top, cached so that the sidebar's hover does not
     /// draw it again.
     fn screen(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1222,6 +1267,7 @@ impl AppRoot {
             Route::Schedule => cached(&self.schedule),
             Route::Library => cached(&self.library),
             Route::Discover => cached(&self.discover),
+            Route::Downloads => cached(&self.downloads),
             Route::Work(key) if self.remote_only(key, cx).is_some() => cached(&self.remote_work),
             Route::Work(_) => cached(&self.work),
             // Never in the history: the reader opens over the screen.
@@ -1259,7 +1305,17 @@ impl Render for AppRoot {
                 .into_any_element();
         }
         let route = self.history.current();
-        self.sidebar.update(cx, |s, _| s.set_route(route));
+        let active = self
+            .services
+            .read(cx)
+            .downloads()
+            .iter()
+            .filter(|d| !d.paused)
+            .count();
+        self.sidebar.update(cx, |s, _| {
+            s.set_route(route);
+            s.set_active_downloads(active);
+        });
         let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
         // Docked, a column after the screen; full or mini, over everything
         // but dialogs and the palette.

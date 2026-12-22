@@ -540,6 +540,10 @@ pub struct Download {
     /// Whether removing it also deletes its files from the library
     /// folder; only ever set on a removed download.
     pub delete_library_copy: bool,
+    /// Whether placement found its work linked to another entry of the
+    /// tracker it was picked for and left the link as it was; cleared
+    /// once the user keeps the link.
+    pub link_conflict: bool,
 }
 
 impl fmt::Debug for Download {
@@ -569,6 +573,7 @@ impl fmt::Debug for Download {
             .field("completed_at", &self.completed_at)
             .field("seed_until", &self.seed_until)
             .field("delete_library_copy", &self.delete_library_copy)
+            .field("link_conflict", &self.link_conflict)
             .finish()
     }
 }
@@ -781,6 +786,7 @@ mod tests {
             completed_at: None,
             seed_until: None,
             delete_library_copy: false,
+            link_conflict: false,
         };
         let shown = format!("{download:?}");
         assert!(!shown.contains("passkey"), "{shown}");

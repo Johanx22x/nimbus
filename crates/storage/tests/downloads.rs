@@ -757,3 +757,25 @@ fn two_downloads_of_one_kind_never_claim_the_same_placed_file() {
     s.download_purge(first).unwrap();
     place(s, second, 0, path);
 }
+
+#[test]
+fn a_link_conflict_is_kept_until_cleared() {
+    let fx = Fixture::new();
+    let id = add(&fx.store, &torrent(41), two_files());
+    let stored = |fx: &Fixture| fx.store.download(id).unwrap().unwrap().link_conflict;
+    assert!(!stored(&fx), "none at first");
+    fx.store.download_set_link_conflict(id, true).unwrap();
+    assert!(stored(&fx));
+    fx.store.download_set_link_conflict(id, false).unwrap();
+    assert!(!stored(&fx));
+    fx.store.download_remove(id, false).unwrap();
+    assert!(matches!(
+        fx.store.download_set_link_conflict(id, true),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        fx.store
+            .download_set_link_conflict(DownloadId::from_raw(99), true),
+        Err(Error::NotFound { .. })
+    ));
+}

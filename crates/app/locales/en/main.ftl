@@ -1143,6 +1143,61 @@ network-error-hours-high = At most 8760 hours, one year.
 network-error-port = Enter a port from 1024 to 65535.
 network-error-port-order = The last port must not be below the first.
 network-error-apply = The download engine did not take the new settings.
+
+## Downloads screen
+
+nav-downloads = Downloads
+downloads-title = Downloads
+downloads-empty = No downloads
+downloads-filter-all = All { $count }
+downloads-filter-active = Active { $count }
+downloads-filter-seeding = Seeding { $count }
+downloads-filter-done = Done { $count }
+downloads-filter-attention = Needs attention { $count }
+downloads-state-metadata = Fetching metadata
+downloads-state-queued = Queued
+downloads-state-downloading = Downloading
+downloads-state-verifying = Checking
+downloads-state-placing = Adding to library
+downloads-state-seeding = Seeding
+downloads-state-done = Done
+downloads-state-paused = Paused
+downloads-state-failed = Failed
+downloads-state-removed = Removed
+downloads-percent = { $percent }%
+downloads-of = { $have } of { $total }
+downloads-down = ↓ { $rate }
+downloads-up = ↑ { $rate }
+downloads-peers = { $count ->
+    [one] 1 peer
+   *[other] { $count } peers
+}
+downloads-eta-minutes = { $minutes } min left
+downloads-eta-hours = { $hours } h left
+downloads-ratio = Ratio { $ratio }
+downloads-ratio-limit = Ratio { $ratio } of { $limit }
+downloads-seeding-time = { $hours } h seeded
+downloads-seeding-time-limit = { $hours } h of { $limit } h
+downloads-conflict = Its work is linked to another tracker entry, and the link was left as it is.
+downloads-pause = Pause
+downloads-resume = Resume
+downloads-stop-seeding = Stop seeding
+downloads-retry = Retry
+downloads-open-folder = Open folder
+downloads-open-work = Open work
+downloads-keep-link = Keep current link
+downloads-remove = Remove
+downloads-remove-title = Remove this download?
+downloads-remove-library = Also delete the library copy
+downloads-remove-facts = What it downloaded so far is deleted.
+downloads-remove-facts-keep = The download engine's copy is deleted; the files in the library stay.
+downloads-remove-facts-delete = The download engine's copy and the files it added to the library are deleted, except files changed since.
+downloads-remove-facts-done-keep = The files in the library stay.
+downloads-remove-facts-done-delete = The files it added to the library are deleted, except files changed since.
+downloads-cancel = Cancel
+downloads-remove-confirm = Remove
+downloads-engine-failed = The download engine did not start, so downloads are not moving.
+
 ## Choosing a torrent's files (flow F3) and the first download (flow F5)
 
 files-title = Choose files

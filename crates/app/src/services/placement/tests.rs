@@ -1127,3 +1127,49 @@ fn a_placed_file_replaced_by_a_link_is_never_followed_nor_deleted() {
         "the user's link"
     );
 }
+
+/// After the service moves the engine root (Settings → Network), new
+/// downloads are placed in the folder it sits in, and the downloads
+/// placed before stay read against theirs.
+#[test]
+fn a_moved_root_takes_the_next_placements() {
+    let fx = Fx::new();
+    let before = fx.add(
+        30,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(1))],
+    );
+    fx.placement.place(before).unwrap();
+    let books = fx.dir.path().join("Books");
+    fs::create_dir_all(books.join(".engine")).unwrap();
+    fx.placement.root_moved(&books.join(".engine"));
+    assert_eq!(fx.placement.downloads_folder(), books);
+
+    let after = fx.add(
+        31,
+        Some("Example Manga"),
+        None,
+        &[("v02.cbz", Content::Cbz(1))],
+    );
+    // The engine writes the new download under the new root.
+    let hash = fx.store.download(after).unwrap().unwrap().info_hash;
+    fs::rename(
+        fx.engine_folder(after),
+        books.join(".engine").join(hash.to_string()),
+    )
+    .unwrap();
+    fx.placement.place(after).unwrap();
+    let placed = fx.files(after)[0].placed.clone().expect("placed");
+    assert!(books.join(&placed.path).is_file(), "in the new folder");
+    assert_eq!(
+        fx.store.download(after).unwrap().unwrap().library_root,
+        Some(books)
+    );
+    assert_eq!(
+        fx.store.download(before).unwrap().unwrap().library_root,
+        Some(fx.manga()),
+        "the earlier one keeps its folder"
+    );
+    assert!(fx.placed_path(before, 0).is_file());
+}
