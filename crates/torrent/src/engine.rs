@@ -1,0 +1,593 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The engine seam: what the app asks of a torrent engine, whichever
+//! implements it.
+//!
+//! [`crate::session::Session`] is the real one, on librqbit;
+//! `fake::FakeEngine` (feature `test-support`) is an in-memory one for tests and for
+//! building screens before the engine is wired in. Both keep the same
+//! rules:
+//!
+//! - Nothing reaches the engine unchecked: a .torrent goes through
+//!   [`Metainfo::from_torrent`], fetched metadata through
+//!   [`Metainfo::from_torrent`] on what the engine fetched, and a magnet
+//!   link is a [`Magnet`], which already dropped what it does not allow.
+//! - Every torrent lives in its own folder under the engine root, named
+//!   by its info hash in lowercase hex ([`InfoHash`]'s `Display`), created
+//!   empty by us (spike S3, finding 6; ADR 0020). Nothing is written
+//!   outside the root ([the engine root](crate#the-engine-root)).
+//! - Torrent names never reach a path we build or a log line. Our own
+//!   errors name the step that failed, not the file; the engine's own
+//!   words ([`EngineError::Engine`], [`Failure::Engine`]) are cleaned to
+//!   one line and meant for the UI only. librqbit 9.1.0 logs torrent
+//!   file names through `tracing` at every level up to `error`
+//!   (`librqbit::session` at `info`, `librqbit::torrent_state::initializing`
+//!   at `warn`, `librqbit::torrent_state::live` at `error` when a write
+//!   fails), and tracker URLs, which can hold a personal key, at `debug`
+//!   (`librqbit_tracker_comms`, through reqwest's errors). The app's
+//!   subscriber must drop every `librqbit` and `librqbit_*` target
+//!   whatever `RUST_LOG` says; the engine reports through [`Stats`] and
+//!   [`Failure`] instead.
+//!
+//! The methods block. Call them off the UI thread; each returns once the
+//! engine has done what was asked (or failed), except
+//! [`Engine::inspect`] for a magnet link, which waits for the metadata
+//! up to its timeout.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU32;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use domain::download::InfoHash;
+use domain::magnet::Magnet;
+
+use crate::metainfo::{Metainfo, MetainfoError};
+
+/// A torrent to look at before adding it.
+#[derive(Debug, Clone)]
+pub enum Source {
+    /// A magnet link: the metadata is fetched from peers.
+    Magnet(Magnet),
+    /// A .torrent file, already validated.
+    Torrent(Metainfo),
+}
+
+impl Source {
+    /// Validates a .torrent file into a source.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Metainfo`] when the file is refused.
+    pub fn from_torrent(bytes: &[u8]) -> Result<Self, EngineError> {
+        Ok(Self::Torrent(Metainfo::from_torrent(bytes)?))
+    }
+
+    /// The hash that will name the torrent and its folder.
+    #[must_use]
+    pub fn info_hash(&self) -> InfoHash {
+        match self {
+            Self::Magnet(m) => m.info_hashes().primary(),
+            Self::Torrent(t) => t.info_hashes.primary(),
+        }
+    }
+}
+
+/// How [`Engine::inspect`] looks for metadata.
+#[derive(Debug, Clone)]
+pub struct InspectOptions {
+    /// How long to wait for a magnet link's metadata.
+    pub timeout: Duration,
+    /// Peers to ask first, besides trackers and DHT: chosen by the app,
+    /// as the local swarm in tests. Never a magnet link's `x.pe`, which
+    /// [`Magnet`] drops. Peers on local networks are still refused unless
+    /// [`NetworkSettings::allow_lan`].
+    pub peers: Vec<SocketAddr>,
+    /// Stops the wait early with [`EngineError::Cancelled`].
+    pub cancel: Cancel,
+}
+
+impl Default for InspectOptions {
+    fn default() -> Self {
+        Self {
+            timeout: METADATA_TIMEOUT,
+            peers: Vec::new(),
+            cancel: Cancel::new(),
+        }
+    }
+}
+
+/// The metadata wait of the M2 plan (flow F3).
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Space left free on the disk after the selected files, beyond their
+/// own size (M2 plan, "Disk" in the threat model): [`Engine::add`] and a
+/// larger [`Engine::select`] are refused without it.
+pub const FREE_SPACE_MARGIN: u64 = 1024 * 1024 * 1024;
+
+/// A flag that cancels a wait. Clones share it.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    /// A flag not raised yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Raises the flag: the wait it was given to ends.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Cancel::cancel`] was called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// A torrent to add, after [`Engine::inspect`].
+#[derive(Debug, Clone)]
+pub struct AddRequest {
+    /// The validated metainfo, as `inspect` returned it.
+    pub metainfo: Metainfo,
+    /// Indices into [`Metainfo::files`] to download: at least one, none
+    /// of them padding.
+    pub selected: Vec<usize>,
+    /// Added paused: [`Engine::resume`] starts it. Otherwise it starts at
+    /// once.
+    pub paused: bool,
+    /// Peers to ask first, as in [`InspectOptions::peers`].
+    pub peers: Vec<SocketAddr>,
+}
+
+/// What [`Engine::remove`] does with the torrent's folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveData {
+    /// Leave the folder and its files.
+    Keep,
+    /// Delete the torrent's folder and everything in it.
+    Delete,
+}
+
+/// Where a torrent is in the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TorrentState {
+    /// Checking the files on disk against the piece hashes, as after a
+    /// restart.
+    Checking,
+    /// Receiving the selected files.
+    Downloading,
+    /// Every selected file received and checked; uploading to the swarm.
+    Seeding,
+    /// Stopped by [`Engine::pause`] or added paused.
+    Paused,
+    /// Stopped by an error.
+    Failed(Failure),
+}
+
+/// Why a torrent stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// Its folder is gone, as when it was removed by hand: it is not
+    /// downloaded again silently (M2 plan, flow F7).
+    FolderMissing,
+    /// Its saved state could not be read back.
+    BadState,
+    /// The engine stopped it. The engine's own words, on one line with
+    /// hidden characters removed: they may quote a file name, so they are
+    /// for the UI, never for logs.
+    Engine(String),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FolderMissing => f.write_str("the download's folder is missing"),
+            Self::BadState => f.write_str("the download's saved state is unreadable"),
+            Self::Engine(e) => f.write_str(e),
+        }
+    }
+}
+
+/// One torrent's numbers, as of when they were taken.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stats {
+    /// The torrent.
+    pub info_hash: InfoHash,
+    /// Its state.
+    pub state: TorrentState,
+    /// Total size of the selected files.
+    pub selected_bytes: u64,
+    /// Bytes of the selected files received and checked.
+    pub have_bytes: u64,
+    /// Bytes uploaded since it was added in this run.
+    pub uploaded_bytes: u64,
+    /// Receive rate, bytes per second.
+    pub download_rate: u64,
+    /// Send rate, bytes per second.
+    pub upload_rate: u64,
+    /// Peers connected now.
+    pub peers: u32,
+    /// Of those, peers that have every piece.
+    pub seeders: u32,
+}
+
+impl Stats {
+    /// Whether every selected file has been received.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.selected_bytes > 0 && self.have_bytes >= self.selected_bytes
+    }
+
+    /// Progress from 0 to 1.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, reason = "a progress bar")]
+    pub fn progress(&self) -> f64 {
+        if self.selected_bytes == 0 {
+            0.0
+        } else {
+            (self.have_bytes as f64 / self.selected_bytes as f64).min(1.0)
+        }
+    }
+}
+
+/// Where the engine listens for incoming peer connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listen {
+    /// Nowhere: only outgoing connections (the default, spike S3's
+    /// decision on network exposure).
+    Off,
+    /// TCP on one address, at the first free port of a range.
+    On {
+        /// The address to bind: an interface's address, never chosen for
+        /// the user.
+        address: IpAddr,
+        /// Ports to try, in order; `0..=0` lets the system pick one.
+        ports: RangeInclusive<u16>,
+    },
+}
+
+/// Rate caps, bytes per second; `None` is no cap. Stored here and applied
+/// by the seeding and rate-limit work (M2 plan, PR 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RateLimits {
+    /// Receive cap.
+    pub download: Option<NonZeroU32>,
+    /// Send cap.
+    pub upload: Option<NonZeroU32>,
+}
+
+/// The engine's network settings.
+///
+/// Local service discovery (LAN multicast) is always off and is not a
+/// setting (spike S3, finding 7). Whatever the settings, the engine
+/// holds one UDP socket on every interface while it runs: see
+/// [`crate::session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, each a setting the user sees"
+)]
+pub struct NetworkSettings {
+    /// Incoming connections.
+    pub listen: Listen,
+    /// Ask the router to forward the listening port (`UPnP`). Off by
+    /// default; ignored while [`Listen::Off`].
+    pub upnp: bool,
+    /// Find peers through the DHT. Off by default: a magnet link then
+    /// needs a tracker or a peer to fetch its metadata.
+    pub dht: bool,
+    /// Ask the torrents' trackers for peers. On by default. Tests turn it
+    /// off.
+    pub trackers: bool,
+    /// Connect to peers on this machine or the local network, and let
+    /// them connect. Off by default: a torrent from a public feed must not
+    /// make the engine probe the user's LAN through the peer addresses a
+    /// tracker, the DHT or another peer hands out. See [`crate::session`]
+    /// for what librqbit lets this cover.
+    pub allow_lan: bool,
+    /// Stored, not applied yet.
+    pub rate_limits: RateLimits,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            listen: Listen::Off,
+            upnp: false,
+            dht: false,
+            trackers: true,
+            allow_lan: false,
+            rate_limits: RateLimits::default(),
+        }
+    }
+}
+
+impl NetworkSettings {
+    /// Settings that keep everything on this machine: no DHT, no
+    /// trackers, a listener on 127.0.0.1 at any free port, and peers on
+    /// this machine allowed. For tests and local swarms.
+    #[must_use]
+    pub fn local_only() -> Self {
+        Self {
+            listen: Listen::On {
+                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                ports: 0..=0,
+            },
+            upnp: false,
+            dht: false,
+            trackers: false,
+            allow_lan: true,
+            rate_limits: RateLimits::default(),
+        }
+    }
+
+    /// Checks the settings.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Settings`] for an empty port range, or one that
+    /// holds port 0 but is not `0..=0`.
+    pub fn check(&self) -> Result<(), EngineError> {
+        if let Listen::On { ports, .. } = &self.listen
+            && (ports.is_empty() || (*ports.start() == 0 && *ports != (0..=0)))
+        {
+            return Err(EngineError::Settings("listen ports"));
+        }
+        Ok(())
+    }
+}
+
+/// Why an engine call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    /// The torrent or its fetched metadata was refused.
+    Metainfo(MetainfoError),
+    /// The engine cannot handle this torrent, as a v2-only one.
+    Unsupported(&'static str),
+    /// A magnet link with no way to find peers: no peers given, DHT off,
+    /// and no trackers (or trackers off).
+    NoPeerSource,
+    /// The metadata did not arrive in time.
+    MetadataTimeout,
+    /// The wait was cancelled.
+    Cancelled,
+    /// What the engine fetched or parsed is not the torrent asked for.
+    Mismatch(&'static str),
+    /// The torrent is already in the engine.
+    AlreadyAdded,
+    /// No such torrent in the engine.
+    NotFound,
+    /// The file selection is empty, or names a file that does not exist
+    /// or is padding.
+    InvalidSelection,
+    /// Something is already where the torrent's folder must be created.
+    FolderExists,
+    /// The disk lacks room for the selected files plus
+    /// [`FREE_SPACE_MARGIN`]; nothing was written.
+    NoSpace {
+        /// Bytes the selection needs, without the margin.
+        needed: u64,
+        /// Bytes free when it was checked.
+        available: u64,
+    },
+    /// The engine root is not a folder of ours, closed to others.
+    UnsafeRoot(&'static str),
+    /// A folder or state file could not be read or written.
+    Io(&'static str, std::io::ErrorKind),
+    /// The settings are invalid.
+    Settings(&'static str),
+    /// The engine refused or failed the call, in its own words, as
+    /// [`Failure::Engine`]: for the UI, never for logs.
+    Engine(String),
+    /// The engine panicked on this call; it was contained.
+    Panicked,
+    /// The engine was shut down.
+    Stopped,
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Metainfo(e) => e.fmt(f),
+            Self::Unsupported(what) => write!(f, "unsupported torrent: {what}"),
+            Self::NoPeerSource => {
+                f.write_str("no way to find peers: no trackers, DHT or known peers")
+            }
+            Self::MetadataTimeout => f.write_str("the torrent's metadata did not arrive in time"),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Mismatch(what) => write!(f, "the engine's {what} does not match the torrent"),
+            Self::AlreadyAdded => f.write_str("the torrent is already downloading"),
+            Self::NotFound => f.write_str("no such download"),
+            Self::InvalidSelection => f.write_str("invalid file selection"),
+            Self::FolderExists => f.write_str("the download's folder already exists"),
+            Self::NoSpace { needed, available } => write!(
+                f,
+                "not enough free space: {needed} bytes needed, {available} free, \
+                 and {FREE_SPACE_MARGIN} must stay free"
+            ),
+            Self::UnsafeRoot(why) => write!(f, "unsafe download folder: {why}"),
+            Self::Io(what, kind) => write!(f, "could not {what}: {kind}"),
+            Self::Settings(what) => write!(f, "invalid network setting: {what}"),
+            Self::Engine(e) => write!(f, "engine error: {e}"),
+            Self::Panicked => f.write_str("the engine failed unexpectedly"),
+            Self::Stopped => f.write_str("the engine is stopped"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<MetainfoError> for EngineError {
+    fn from(e: MetainfoError) -> Self {
+        Self::Metainfo(e)
+    }
+}
+
+/// A torrent engine.
+pub trait Engine: Send + Sync {
+    /// Fetches and validates a torrent's metadata without adding it or
+    /// touching the disk: a .torrent is checked again against the
+    /// engine's own reading of it, a magnet link's metadata is fetched
+    /// from peers (the engine's `list_only`).
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Metainfo`] when the metadata is refused,
+    /// [`EngineError::NoPeerSource`], [`EngineError::MetadataTimeout`], [`EngineError::Cancelled`],
+    /// [`EngineError::Unsupported`], [`EngineError::Mismatch`].
+    fn inspect(&self, source: Source, options: &InspectOptions) -> Result<Metainfo, EngineError>;
+
+    /// Adds a torrent in its own new folder, and starts it unless
+    /// [`AddRequest::paused`]. The torrent is saved, so the next start
+    /// resumes it.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::AlreadyAdded`], [`EngineError::InvalidSelection`],
+    /// [`EngineError::FolderExists`] when a folder of that name is
+    /// already there, [`EngineError::NoSpace`], [`EngineError::Io`],
+    /// [`EngineError::Engine`].
+    fn add(&self, request: AddRequest) -> Result<InfoHash, EngineError>;
+
+    /// Changes which files are downloaded.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`], [`EngineError::InvalidSelection`],
+    /// [`EngineError::NoSpace`] when the files added to the selection do
+    /// not fit, [`EngineError::Engine`].
+    fn select(&self, torrent: InfoHash, files: &[usize]) -> Result<(), EngineError>;
+
+    /// Stops a torrent, keeping it.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`], [`EngineError::Engine`].
+    fn pause(&self, torrent: InfoHash) -> Result<(), EngineError>;
+
+    /// Starts a paused torrent.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`], [`EngineError::Engine`] (a failed
+    /// torrent cannot be resumed; remove it).
+    fn resume(&self, torrent: InfoHash) -> Result<(), EngineError>;
+
+    /// Removes a torrent from the engine and from the saved state, and,
+    /// with [`RemoveData::Delete`], its folder. With `Delete`, a folder
+    /// left behind by an earlier run is deleted even when the torrent is
+    /// no longer in the engine.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`] when there was nothing to remove,
+    /// [`EngineError::Io`].
+    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError>;
+
+    /// Every torrent's numbers, now.
+    fn stats(&self) -> Vec<Stats>;
+
+    /// A stream of [`Engine::stats`] snapshots. Only the latest one is
+    /// kept while the receiver is not read, so a slow reader never
+    /// holds the engine back. Dropping the receiver ends the stream.
+    fn subscribe(&self) -> async_channel::Receiver<Vec<Stats>>;
+
+    /// The network settings in force.
+    fn network(&self) -> NetworkSettings;
+
+    /// Applies new network settings. The real engine restarts its session
+    /// for this; torrents resume from their saved state.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Settings`], or what restarting failed with.
+    fn set_network(&self, settings: NetworkSettings) -> Result<(), EngineError>;
+
+    /// Stops the engine: connections closed, sockets released, state
+    /// saved. Every later call fails with [`EngineError::Stopped`].
+    fn shutdown(&self);
+}
+
+/// Whether a magnet link has some way to find peers under `network`.
+pub(crate) fn has_peer_source(
+    magnet: &Magnet,
+    network: &NetworkSettings,
+    options: &InspectOptions,
+) -> bool {
+    !options.peers.is_empty() || network.dht || (network.trackers && !magnet.trackers().is_empty())
+}
+
+/// Checks that `metainfo` still says what its info dictionary says: its
+/// fields are public, so a caller could have changed a path, a hash or a
+/// tracker after validation. The trackers matter as much as the paths:
+/// [`Metainfo::to_torrent`] hands every one of them to the engine, so a
+/// tracker added by hand would skip the rules of
+/// [`domain::magnet::check_tracker`] (no LAN addresses among them). Runs
+/// before anything touches the disk.
+pub(crate) fn revalidate(metainfo: &Metainfo) -> Result<(), EngineError> {
+    let fresh = Metainfo::from_torrent(&metainfo.to_torrent())?;
+    if fresh.info_hashes != metainfo.info_hashes
+        || fresh.files != metainfo.files
+        || fresh.name != metainfo.name
+        || fresh.piece_length != metainfo.piece_length
+        || fresh.total_size != metainfo.total_size
+        || fresh.multi_file != metainfo.multi_file
+        || fresh.private != metainfo.private
+        || fresh.trackers != metainfo.trackers
+    {
+        return Err(EngineError::Mismatch("metainfo"));
+    }
+    Ok(())
+}
+
+/// Checks a selection against the files: not empty, every index a file
+/// that is not padding. Returns it sorted, without repeats.
+pub(crate) fn check_selection(
+    metainfo: &Metainfo,
+    selected: &[usize],
+) -> Result<Vec<usize>, EngineError> {
+    let mut out: Vec<usize> = selected.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    if out.is_empty()
+        || out
+            .iter()
+            .any(|&i| metainfo.files.get(i).is_none_or(|f| f.pad))
+    {
+        return Err(EngineError::InvalidSelection);
+    }
+    Ok(out)
+}
+
+/// The bytes `new` selects that `old` did not.
+pub(crate) fn added_bytes(metainfo: &Metainfo, old: &[usize], new: &[usize]) -> u64 {
+    let fresh: Vec<usize> = new.iter().copied().filter(|i| !old.contains(i)).collect();
+    selected_bytes(metainfo, &fresh)
+}
+
+/// The total size of the selected files.
+pub(crate) fn selected_bytes(metainfo: &Metainfo, selected: &[usize]) -> u64 {
+    selected
+        .iter()
+        .filter_map(|&i| metainfo.files.get(i))
+        .map(|f| f.length)
+        .sum()
+}
+
+/// An engine message made fit for [`EngineError::Engine`] and
+/// [`Failure::Engine`]: one line, no hidden characters, cut short.
+pub(crate) fn engine_message(raw: &str) -> String {
+    let mut line = domain::text::single_line(raw);
+    if let Some((cut, _)) = line.char_indices().nth(domain::download::MAX_ERROR_LEN) {
+        line.truncate(cut);
+    }
+    line
+}
