@@ -373,16 +373,6 @@ impl FeedEditor {
         self.kind
     }
 
-    /// The kind the last test's answer reads as, when it is not the one
-    /// picked: what the switch under the report offers.
-    #[must_use]
-    pub fn kind_mismatch(&self) -> Option<FeedKind> {
-        match &self.test {
-            TestState::Done(r) => read_as(self.kind, r),
-            _ => None,
-        }
-    }
-
     fn changed(&mut self, which: Field, cx: &mut Context<Self>) {
         match which {
             Field::Name => self.name_error = None,
