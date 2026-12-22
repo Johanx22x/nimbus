@@ -13,7 +13,8 @@ below. Both workspaces use it through `[patch.crates-io]` (`Cargo.toml`,
 librqbit hashes every selected piece on disk each time a torrent is
 handed to it, at most three torrents at a time. For anime-sized
 torrents that is tens of seconds after every start (7.3 GiB took 8 to
-16 s; the plan's 15 GB would take 17 to 32 s, against a budget of 10 s). Upstream's fast resume avoids it, but reads its
+17 s; the plan's 15 GB would take 17 s or more, against a budget of 10 s;
+`crates/torrent/src/verified.rs` has the numbers). Upstream's fast resume avoids it, but reads its
 bitfields only from its session persistence store, which also re-adds
 every torrent it lists on start, with overwrite on: a folder the user
 removed would be downloaded again (the reason `crates/torrent/src/root.rs`

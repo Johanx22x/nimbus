@@ -6,13 +6,16 @@
 //!
 //! **Why.** librqbit 9.1.0 reads every selected byte back and hashes it
 //! each time a torrent is handed to it, three torrents at a time.
-//! Measured with `tests/engine_start.rs` (release build, a solid-state disk, 10
-//! torrents of 750 MiB in 1 MiB pieces, 7.3 GiB in all, two runs on a
-//! machine already loaded at 14 to 32 on 20 threads, 2026-12-22): every
-//! torrent ready 8.4 to 15.5 s after start with a cold page cache, 11.1 to
-//! 13.5 s warm. The plan's budget is streams usable within 10 s of a
-//! start with 15 GB seeding: about twice that, so 17 to 32 s. With this
-//! record the same start took 0.28 s cold and 0.53 s warm.
+//! Measured with `tests/engine_start.rs` (release build, a solid-state
+//! disk, 10 torrents of 750 MiB in 1 MiB pieces, 7.3 GiB in all, three
+//! runs on a machine already loaded at 12 to 32 on 20 threads,
+//! 2026-12-22): every torrent ready 8.4 to 15.5 s after start with a cold
+//! page cache, 11.1 to 17.2 s "warm" (7.3 GiB did not stay cached under
+//! that load). The cold case is bound by the disk: at the best run's
+//! rate, the plan's 15 GB would take 17 s, against its budget of streams
+//! usable within 10 s of start. With this record the same start took
+//! 0.28 to 1.46 s cold and 0.44 to 0.53 s warm: librqbit still reads back
+//! a sample of the claimed pieces.
 //!
 //! **What.** Once a torrent holds every selected piece (seeding, or
 //! paused complete), librqbit writes to its files no more, and it gets
