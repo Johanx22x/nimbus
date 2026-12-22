@@ -14,12 +14,16 @@
 //!
 //! The swarm is scripted: [`FakeEngine::publish`] makes a torrent's
 //! metadata reachable by magnet link, [`FakeEngine::set_have`] and
-//! [`FakeEngine::complete`] move a download along, [`FakeEngine::fail`]
-//! stops one, [`FakeEngine::fail_next`] fails the next call.
+//! [`FakeEngine::complete`] move a download along,
+//! [`FakeEngine::add_uploaded`] and [`FakeEngine::set_rates`] stand in
+//! for the peers, [`FakeEngine::fail`] stops one, [`FakeEngine::fail_next`]
+//! fails the next call. The seeding policy runs as in the real engine, on
+//! every [`Engine::stats`] call, by the clock given to
+//! [`FakeEngine::with_clock`]; reported rates are held to the rate caps.
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use domain::download::InfoHash;
@@ -30,6 +34,7 @@ use crate::engine::{
 };
 use crate::metainfo::Metainfo;
 use crate::root::{Root, Saved};
+use crate::seeding::{Clock, Meter, SeedEnd, SeedLimits, SystemClock, seeding_done};
 use crate::subscribers::Subscribers;
 
 /// The in-memory engine.
@@ -43,14 +48,20 @@ struct Inner {
     swarm: Vec<Metainfo>,
     torrents: BTreeMap<InfoHash, Torrent>,
     network: NetworkSettings,
+    clock: Arc<dyn Clock>,
     fail_next: Option<EngineError>,
     stopped: bool,
 }
 
+#[derive(Default)]
 struct Torrent {
     saved: Option<Saved>,
     have: u64,
-    uploaded: u64,
+    /// The scripted upload counter, as the real engine's per-run one.
+    raw_uploaded: u64,
+    meter: Meter,
+    /// Scripted rates, before the caps.
+    rates: (u64, u64),
     failure: Option<Failure>,
 }
 
@@ -85,13 +96,19 @@ impl FakeEngine {
                     (Some(_), false) => Some(Failure::FolderMissing),
                     (Some(_), true) => None,
                 };
+                // A finished torrent had all of its files.
+                let have = entry
+                    .saved
+                    .as_ref()
+                    .filter(|s| s.finished.is_some())
+                    .map_or(0, |s| selected_bytes(&s.metainfo, &s.selected));
                 inner.torrents.insert(
                     entry.info_hash,
                     Torrent {
                         saved: entry.saved,
-                        have: 0,
-                        uploaded: 0,
+                        have,
                         failure,
+                        ..Torrent::default()
                     },
                 );
             }
@@ -106,11 +123,19 @@ impl FakeEngine {
                 swarm: Vec::new(),
                 torrents: BTreeMap::new(),
                 network: NetworkSettings::default(),
+                clock: Arc::new(SystemClock::new()),
                 fail_next: None,
                 stopped: false,
             }),
             subscribers: Mutex::new(Subscribers::default()),
         }
+    }
+
+    /// Counts seeding time by `clock` from now on.
+    #[must_use]
+    pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
+        self.lock().clock = clock;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -130,8 +155,10 @@ impl FakeEngine {
     /// [`EngineError::NotFound`].
     pub fn set_have(&self, torrent: InfoHash, bytes: u64) -> Result<(), EngineError> {
         self.mutate(torrent, |t| {
-            let selected = t.selected_bytes();
-            t.have = bytes.min(selected);
+            if !t.is_finished() {
+                let selected = t.selected_bytes();
+                t.have = bytes.min(selected);
+            }
         })
     }
 
@@ -150,7 +177,25 @@ impl FakeEngine {
     ///
     /// [`EngineError::NotFound`].
     pub fn add_uploaded(&self, torrent: InfoHash, bytes: u64) -> Result<(), EngineError> {
-        self.mutate(torrent, |t| t.uploaded = t.uploaded.saturating_add(bytes))
+        self.mutate(torrent, |t| {
+            t.raw_uploaded = t.raw_uploaded.saturating_add(bytes);
+        })
+    }
+
+    /// Sets the rates a download would have with no caps, bytes per
+    /// second; [`Engine::stats`] reports them held to
+    /// [`NetworkSettings::rate_limits`], and only while it transfers.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`].
+    pub fn set_rates(
+        &self,
+        torrent: InfoHash,
+        download: u64,
+        upload: u64,
+    ) -> Result<(), EngineError> {
+        self.mutate(torrent, |t| t.rates = (download, upload))
     }
 
     /// Stops a download with `failure`, as the engine would.
@@ -213,6 +258,71 @@ impl Torrent {
         self.saved
             .as_ref()
             .map_or(0, |s| selected_bytes(&s.metainfo, &s.selected))
+    }
+
+    fn is_finished(&self) -> bool {
+        self.saved.as_ref().is_some_and(|s| s.finished.is_some())
+    }
+
+    fn is_complete(&self) -> bool {
+        let selected = self.selected_bytes();
+        self.failure.is_none() && selected > 0 && self.have >= selected
+    }
+
+    fn state(&self) -> TorrentState {
+        let paused = self.saved.as_ref().is_some_and(|s| s.paused);
+        match (&self.failure, self.saved.as_ref().and_then(|s| s.finished)) {
+            (Some(f), _) => TorrentState::Failed(f.clone()),
+            (None, Some(end)) => TorrentState::Finished(end),
+            (None, None) if paused => TorrentState::Paused,
+            (None, None) if self.is_complete() => TorrentState::Seeding,
+            (None, None) => TorrentState::Downloading,
+        }
+    }
+}
+
+impl Inner {
+    /// A policy tick: counts, seeding time, and the seeding limits, as the
+    /// real engine's tick does.
+    fn tick(&mut self) {
+        let now = self.clock.now();
+        let default = self.network.seeding;
+        let root = self.root.clone();
+        for t in self.torrents.values_mut() {
+            if t.failure.is_some() || t.is_finished() {
+                continue;
+            }
+            let state = t.state();
+            let raw = t.raw_uploaded;
+            let complete = t.is_complete();
+            let Some(saved) = t.saved.as_mut() else {
+                continue;
+            };
+            saved.uploaded = saved.uploaded.saturating_add(t.meter.uploaded(raw));
+            saved.seeding += t.meter.seeded(state == TorrentState::Seeding, now);
+            let size = selected_bytes(&saved.metainfo, &saved.selected);
+            let limits = saved.limits.unwrap_or(default);
+            let end = complete
+                .then(|| seeding_done(&limits, saved.uploaded, size, saved.seeding))
+                .flatten();
+            if let Some(end) = end {
+                saved.finished = Some(end);
+                t.meter.saved(now);
+            } else if !t.meter.save_due(now) {
+                continue;
+            }
+            // A failed save keeps the counts in memory, for the next one.
+            if let Some(root) = &root {
+                let _ = root.save(saved);
+            }
+        }
+    }
+
+    fn limits_of(&self, t: &Torrent) -> SeedLimits {
+        t.saved
+            .as_ref()
+            .and_then(|s| s.limits)
+            .unwrap_or(self.network.seeding)
     }
 }
 
@@ -277,11 +387,7 @@ impl Engine for FakeEngine {
                 return Err(EngineError::AlreadyAdded);
             }
             let selected = check_selection(&metainfo, &request.selected)?;
-            let saved = Saved {
-                metainfo,
-                selected,
-                paused: request.paused,
-            };
+            let saved = Saved::new(metainfo, selected, request.paused, request.seeding);
             if let Some(root) = &inner.root {
                 root.check_space(selected_bytes(&saved.metainfo, &saved.selected))?;
                 root.create_folder(hash)?;
@@ -295,9 +401,7 @@ impl Engine for FakeEngine {
                 hash,
                 Torrent {
                     saved: Some(saved),
-                    have: 0,
-                    uploaded: 0,
-                    failure: None,
+                    ..Torrent::default()
                 },
             );
         }
@@ -314,6 +418,9 @@ impl Engine for FakeEngine {
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
             let saved = t.saved.as_mut().ok_or(EngineError::NotFound)?;
+            if saved.finished.is_some() {
+                return Err(EngineError::Finished);
+            }
             let selected = check_selection(&saved.metainfo, files)?;
             if let Some(root) = &root {
                 root.check_space(added_bytes(&saved.metainfo, &saved.selected, &selected))?;
@@ -336,6 +443,58 @@ impl Engine for FakeEngine {
         self.set_paused(torrent, false)
     }
 
+    fn set_seeding(
+        &self,
+        torrent: InfoHash,
+        limits: Option<SeedLimits>,
+    ) -> Result<(), EngineError> {
+        {
+            let mut inner = self.begin()?;
+            let root = inner.root.clone();
+            let t = inner
+                .torrents
+                .get_mut(&torrent)
+                .ok_or(EngineError::NotFound)?;
+            let saved = t.saved.as_mut().ok_or(EngineError::NotFound)?;
+            if saved.finished.is_some() {
+                return Err(EngineError::Finished);
+            }
+            saved.limits = limits;
+            if let Some(root) = &root {
+                root.save(saved)?;
+            }
+        }
+        self.notify();
+        Ok(())
+    }
+
+    fn stop_seeding(&self, torrent: InfoHash) -> Result<(), EngineError> {
+        {
+            let mut inner = self.begin()?;
+            inner.tick();
+            let now = inner.clock.now();
+            let root = inner.root.clone();
+            let t = inner
+                .torrents
+                .get_mut(&torrent)
+                .ok_or(EngineError::NotFound)?;
+            if t.is_finished() {
+                return Ok(());
+            }
+            if !t.is_complete() {
+                return Err(EngineError::NotComplete);
+            }
+            let saved = t.saved.as_mut().ok_or(EngineError::NotComplete)?;
+            saved.finished = Some(SeedEnd::Stopped);
+            t.meter.saved(now);
+            if let Some(root) = &root {
+                root.save(saved)?;
+            }
+        }
+        self.notify();
+        Ok(())
+    }
+
     fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
         {
             let mut inner = self.begin()?;
@@ -355,32 +514,37 @@ impl Engine for FakeEngine {
     }
 
     fn stats(&self) -> Vec<Stats> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         if inner.stopped {
             return Vec::new();
         }
+        inner.tick();
+        let caps = inner.network.rate_limits;
+        let cap = |rate: u64, cap: Option<std::num::NonZeroU32>| {
+            cap.map_or(rate, |c| rate.min(u64::from(c.get())))
+        };
         inner
             .torrents
             .iter()
             .map(|(hash, t)| {
-                let paused = t.saved.as_ref().is_some_and(|s| s.paused);
-                let selected = t.selected_bytes();
-                let state = match (&t.failure, paused) {
-                    (Some(f), _) => TorrentState::Failed(f.clone()),
-                    (None, true) => TorrentState::Paused,
-                    (None, false) if selected > 0 && t.have >= selected => TorrentState::Seeding,
-                    (None, false) => TorrentState::Downloading,
+                let state = t.state();
+                let (down, up) = match state {
+                    TorrentState::Downloading => (t.rates.0, t.rates.1),
+                    TorrentState::Seeding => (0, t.rates.1),
+                    _ => (0, 0),
                 };
                 Stats {
                     info_hash: *hash,
                     state,
-                    selected_bytes: selected,
+                    selected_bytes: t.selected_bytes(),
                     have_bytes: t.have,
-                    uploaded_bytes: t.uploaded,
-                    download_rate: 0,
-                    upload_rate: 0,
+                    uploaded_bytes: t.saved.as_ref().map_or(0, |s| s.uploaded),
+                    download_rate: cap(down, caps.download),
+                    upload_rate: cap(up, caps.upload),
                     peers: 0,
                     seeders: 0,
+                    seeding_time: t.saved.as_ref().map_or(Duration::ZERO, |s| s.seeding),
+                    seed_limits: inner.limits_of(t),
                 }
             })
             .collect()
@@ -411,7 +575,19 @@ impl Engine for FakeEngine {
     }
 
     fn shutdown(&self) {
-        self.lock().stopped = true;
+        {
+            let mut inner = self.lock();
+            if !inner.stopped {
+                // The counts as they are now, as the real engine saves them.
+                inner.tick();
+                if let Some(root) = &inner.root {
+                    for saved in inner.torrents.values().filter_map(|t| t.saved.as_ref()) {
+                        let _ = root.save(saved);
+                    }
+                }
+            }
+            inner.stopped = true;
+        }
         self.subscribers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -423,10 +599,20 @@ impl FakeEngine {
     fn set_paused(&self, torrent: InfoHash, paused: bool) -> Result<(), EngineError> {
         {
             let mut inner = self.begin()?;
+            // The counts up to now, before the state changes.
+            inner.tick();
             let t = inner
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if t.is_finished() {
+                // Nothing to stop; nothing to start again.
+                return if paused {
+                    Ok(())
+                } else {
+                    Err(EngineError::Finished)
+                };
+            }
             if !paused && t.failure.is_some() {
                 return Err(EngineError::Engine(
                     "a failed download cannot be resumed".to_owned(),

@@ -42,19 +42,26 @@
 //! socket exists only then. Reported upstream is deferred (S3, "Still to
 //! do"); the M2 security audit revisits it.
 //!
-//! Rate limits in [`NetworkSettings`] are stored and not applied yet
-//! (M2 plan, PR 10).
+//! **Rate caps** ([`NetworkSettings::rate_limits`]) are librqbit's
+//! session-wide limiters, set when the session starts and changed in
+//! place by [`Engine::set_network`], with no restart.
+//!
+//! **Seeding** ([`crate::seeding`]) is checked on every stats tick, every
+//! [`SessionConfig::stats_interval`] whether or not anyone subscribed,
+//! and on every [`Engine::stats`] call. A torrent done seeding is taken
+//! out of the librqbit session (its files kept) and saved as finished,
+//! so no later start adds it again.
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::Id20;
+use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
     ListenerOptions, ManagedTorrent, SessionOptions, TorrentStats, TorrentStatsState,
@@ -71,6 +78,7 @@ use crate::engine::{
 };
 use crate::metainfo::Metainfo;
 use crate::root::{Root, Saved};
+use crate::seeding::{Clock, Meter, SeedEnd, SeedLimits, SystemClock, seeding_done};
 use crate::subscribers::Subscribers;
 
 /// How a [`Session`] starts.
@@ -81,9 +89,12 @@ pub struct SessionConfig {
     pub root: PathBuf,
     /// The network settings.
     pub network: NetworkSettings,
-    /// How often [`Engine::subscribe`] streams get a snapshot. The M2
-    /// plan caps UI updates at 1 Hz; tests go faster.
+    /// How often [`Engine::subscribe`] streams get a snapshot, and the
+    /// seeding policy runs. The M2 plan caps UI updates at 1 Hz; tests go
+    /// faster.
     pub stats_interval: Duration,
+    /// The clock seeding time is counted by.
+    pub clock: Arc<dyn Clock>,
 }
 
 impl SessionConfig {
@@ -94,6 +105,7 @@ impl SessionConfig {
             root,
             network: NetworkSettings::default(),
             stats_interval: Duration::from_secs(1),
+            clock: Arc::new(SystemClock::new()),
         }
     }
 }
@@ -107,6 +119,7 @@ pub struct Session {
 
 struct Shared {
     root: Root,
+    clock: Arc<dyn Clock>,
     inner: tokio::sync::Mutex<Inner>,
     subscribers: Mutex<Subscribers>,
 }
@@ -122,7 +135,7 @@ struct Entry {
     saved: Option<Saved>,
     handle: Option<Arc<ManagedTorrent>>,
     failure: Option<Failure>,
-    uploaded: AtomicU64,
+    meter: Meter,
 }
 
 impl Session {
@@ -148,6 +161,7 @@ impl Session {
         let handle = runtime.handle().clone();
         let shared = Arc::new(Shared {
             root,
+            clock: config.clock,
             inner: tokio::sync::Mutex::new(Inner {
                 session: None,
                 network: config.network,
@@ -172,6 +186,8 @@ impl Session {
                     Some(saved) if !loaded.folder_ok => {
                         Entry::failed(Some(saved), Failure::FolderMissing)
                     }
+                    // Done seeding: never handed to librqbit again.
+                    Some(saved) if saved.finished.is_some() => Entry::finished(saved),
                     Some(saved) => {
                         resume_saved(&shared.root, &session, &inner.network, saved).await
                     }
@@ -182,7 +198,7 @@ impl Session {
         })?;
         let shared = this.shared.clone();
         let interval = config.stats_interval.max(Duration::from_millis(50));
-        this.handle.spawn(stats_loop(shared, interval));
+        this.handle.spawn(tick_loop(shared, interval));
         Ok(this)
     }
 
@@ -248,8 +264,21 @@ impl Entry {
             saved,
             handle: None,
             failure: Some(failure),
-            uploaded: AtomicU64::new(0),
+            meter: Meter::default(),
         }
+    }
+
+    fn finished(saved: Saved) -> Self {
+        Self {
+            saved: Some(saved),
+            handle: None,
+            failure: None,
+            meter: Meter::default(),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.saved.as_ref().is_some_and(|s| s.finished.is_some())
     }
 }
 
@@ -287,11 +316,7 @@ impl Engine for Session {
                 .root
                 .check_space(selected_bytes(&metainfo, &selected))?;
             shared.root.create_folder(hash)?;
-            let saved = Saved {
-                metainfo,
-                selected,
-                paused: request.paused,
-            };
+            let saved = Saved::new(metainfo, selected, request.paused, request.seeding);
             let added = async {
                 shared.root.save(&saved)?;
                 add_to_session(
@@ -312,7 +337,7 @@ impl Engine for Session {
                             saved: Some(saved),
                             handle: Some(handle),
                             failure: None,
-                            uploaded: AtomicU64::new(0),
+                            meter: Meter::default(),
                         },
                     );
                     Ok(hash)
@@ -336,6 +361,9 @@ impl Engine for Session {
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
             let saved = entry.saved.as_mut().ok_or(EngineError::NotFound)?;
+            if saved.finished.is_some() {
+                return Err(EngineError::Finished);
+            }
             let selected = check_selection(&saved.metainfo, &files)?;
             shared
                 .root
@@ -366,10 +394,15 @@ impl Engine for Session {
         self.with_session(move |shared| async move {
             let mut inner = shared.inner.lock().await;
             let session = inner.live_session()?;
+            // The counts up to now, before librqbit drops its own.
+            tick(&shared, &mut inner).await;
             let entry = inner
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if entry.is_finished() {
+                return Ok(());
+            }
             if let Some(handle) = &entry.handle
                 && matches!(
                     handle.stats().state,
@@ -394,6 +427,9 @@ impl Engine for Session {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if entry.is_finished() {
+                return Err(EngineError::Finished);
+            }
             let Some(handle) = &entry.handle else {
                 return Err(EngineError::Engine(
                     "a failed download cannot be resumed".to_owned(),
@@ -422,6 +458,50 @@ impl Engine for Session {
                 tokio::spawn(reconcile_after_check(shared.clone(), torrent, handle));
             }
             Ok(())
+        })
+    }
+
+    fn set_seeding(
+        &self,
+        torrent: InfoHash,
+        limits: Option<SeedLimits>,
+    ) -> Result<(), EngineError> {
+        self.with_session(move |shared| async move {
+            let mut inner = shared.inner.lock().await;
+            inner.live_session()?;
+            let entry = inner
+                .torrents
+                .get_mut(&torrent)
+                .ok_or(EngineError::NotFound)?;
+            let saved = entry.saved.as_mut().ok_or(EngineError::NotFound)?;
+            if saved.finished.is_some() {
+                return Err(EngineError::Finished);
+            }
+            saved.limits = limits;
+            shared.root.save(saved)
+        })
+    }
+
+    fn stop_seeding(&self, torrent: InfoHash) -> Result<(), EngineError> {
+        self.with_session(move |shared| async move {
+            let mut inner = shared.inner.lock().await;
+            let session = inner.live_session()?;
+            tick(&shared, &mut inner).await;
+            let default = inner.network.seeding;
+            let entry = inner
+                .torrents
+                .get_mut(&torrent)
+                .ok_or(EngineError::NotFound)?;
+            if entry.is_finished() {
+                return Ok(());
+            }
+            let stats = entry_stats(torrent, entry, default);
+            if !stats.is_finished()
+                || !matches!(stats.state, TorrentState::Seeding | TorrentState::Paused)
+            {
+                return Err(EngineError::NotComplete);
+            }
+            finish(&shared, &session, entry, SeedEnd::Stopped).await
         })
     }
 
@@ -463,8 +543,15 @@ impl Engine for Session {
     }
 
     fn stats(&self) -> Vec<Stats> {
-        self.with_session(|shared| async move { Ok(snapshot(&*shared.inner.lock().await)) })
-            .unwrap_or_default()
+        self.with_session(|shared| async move {
+            let mut inner = shared.inner.lock().await;
+            if inner.stopped {
+                return Ok(Vec::new());
+            }
+            tick(&shared, &mut inner).await;
+            Ok(snapshot(&inner))
+        })
+        .unwrap_or_default()
     }
 
     fn subscribe(&self) -> async_channel::Receiver<Vec<Stats>> {
@@ -496,6 +583,15 @@ impl Engine for Session {
             if inner.stopped {
                 return Err(EngineError::Stopped);
             }
+            if !inner.network.needs_restart(&settings) {
+                if let Some(session) = &inner.session {
+                    apply_rate_limits(session, &settings);
+                }
+                inner.network = settings;
+                return Ok(());
+            }
+            // The counts up to now: the new session's start from zero.
+            tick(&shared, &mut inner).await;
             if let Some(old) = inner.session.take() {
                 old.stop().await;
             }
@@ -543,6 +639,15 @@ impl Engine for Session {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         runtime.spawn(async move {
             let mut inner = shared.inner.lock().await;
+            if !inner.stopped {
+                // The counts as they are now, for the next start.
+                tick(&shared, &mut inner).await;
+                for saved in inner.torrents.values().filter_map(|e| e.saved.as_ref()) {
+                    if saved.finished.is_none() {
+                        let _ = shared.root.save(saved);
+                    }
+                }
+            }
             inner.stopped = true;
             if let Some(session) = inner.session.take() {
                 session.stop().await;
@@ -581,6 +686,9 @@ async fn restore_all(root: &Root, session: &Arc<librqbit::Session>, inner: &mut 
         let Some(saved) = entry.saved.clone() else {
             continue;
         };
+        if saved.finished.is_some() {
+            continue;
+        }
         *entry = if root.verify_folder(*hash).is_ok() {
             resume_saved(root, session, &network, saved).await
         } else {
@@ -645,7 +753,7 @@ async fn resume_saved(
             saved: Some(saved),
             handle: Some(handle),
             failure: None,
-            uploaded: AtomicU64::new(0),
+            meter: Meter::default(),
         },
         Err(e) => {
             let failure = match e {
@@ -713,6 +821,10 @@ async fn build_session_with(
             disable_local_service_discovery: true,
             ipv4_only,
             blocklist_url: blocklist.map(crate::lan::file_url),
+            ratelimits: LimitsConfig {
+                download_bps: network.rate_limits.download,
+                upload_bps: network.rate_limits.upload,
+            },
             ..SessionOptions::default()
         };
         let session = librqbit::Session::new_with_opts(root.to_owned(), options);
@@ -951,31 +1063,51 @@ fn snapshot(inner: &Inner) -> Vec<Stats> {
     inner
         .torrents
         .iter()
-        .map(|(hash, entry)| entry_stats(*hash, entry))
+        .map(|(hash, entry)| entry_stats(*hash, entry, inner.network.seeding))
         .collect()
 }
 
-fn entry_stats(info_hash: InfoHash, entry: &Entry) -> Stats {
-    let selected = entry
-        .saved
-        .as_ref()
-        .map_or(0, |s| selected_bytes(&s.metainfo, &s.selected));
+fn entry_stats(info_hash: InfoHash, entry: &Entry, default: SeedLimits) -> Stats {
+    let saved = entry.saved.as_ref();
+    let selected = saved.map_or(0, |s| selected_bytes(&s.metainfo, &s.selected));
     let mut stats = Stats {
         info_hash,
         state: TorrentState::Failed(entry.failure.clone().unwrap_or(Failure::BadState)),
         selected_bytes: selected,
         have_bytes: 0,
-        uploaded_bytes: 0,
+        uploaded_bytes: saved.map_or(0, |s| s.uploaded),
         download_rate: 0,
         upload_rate: 0,
         peers: 0,
         seeders: 0,
+        seeding_time: saved.map_or(Duration::ZERO, |s| s.seeding),
+        seed_limits: saved.and_then(|s| s.limits).unwrap_or(default),
     };
-    let (Some(handle), Some(saved)) = (&entry.handle, &entry.saved) else {
+    if let Some(end) = saved.and_then(|s| s.finished)
+        && entry.failure.is_none()
+    {
+        stats.state = TorrentState::Finished(end);
+        stats.have_bytes = selected;
+        return stats;
+    }
+    let (Some(handle), Some(saved)) = (&entry.handle, saved) else {
         return stats;
     };
     let raw: TorrentStats = handle.stats();
-    stats.have_bytes = if raw.file_progress.is_empty() {
+    (stats.state, stats.have_bytes) = read_live(&raw, saved);
+    if let Some(live) = &raw.live {
+        stats.download_rate = mib_per_s_to_bytes(live.download_speed.mbps);
+        stats.upload_rate = mib_per_s_to_bytes(live.upload_speed.mbps);
+        stats.peers = live.snapshot.peer_stats.live;
+        stats.seeders = live.snapshot.peer_stats.live_seeders;
+    }
+    stats
+}
+
+/// A torrent's state and the selected bytes it has, from librqbit's stats.
+fn read_live(raw: &TorrentStats, saved: &Saved) -> (TorrentState, u64) {
+    let selected = selected_bytes(&saved.metainfo, &saved.selected);
+    let have = if raw.file_progress.is_empty() {
         // While checking, librqbit counts the bytes checked so far, of
         // every file: not progress.
         0
@@ -987,12 +1119,7 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry) -> Stats {
             .sum::<u64>()
             .min(selected)
     };
-    // librqbit counts uploads only while live; keep the highest seen.
-    stats.uploaded_bytes = entry
-        .uploaded
-        .fetch_max(raw.uploaded_bytes, Ordering::Relaxed)
-        .max(raw.uploaded_bytes);
-    stats.state = match raw.state {
+    let state = match raw.state {
         TorrentStatsState::Initializing { .. } => TorrentState::Checking,
         TorrentStatsState::Paused => TorrentState::Paused,
         TorrentStatsState::Live if raw.finished => TorrentState::Seeding,
@@ -1001,13 +1128,89 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry) -> Stats {
             raw.error.as_deref().unwrap_or("unknown error"),
         ))),
     };
-    if let Some(live) = &raw.live {
-        stats.download_rate = mib_per_s_to_bytes(live.download_speed.mbps);
-        stats.upload_rate = mib_per_s_to_bytes(live.upload_speed.mbps);
-        stats.peers = live.snapshot.peer_stats.live;
-        stats.seeders = live.snapshot.peer_stats.live_seeders;
+    (state, have)
+}
+
+/// A policy tick: brings every live torrent's upload and seeding counts
+/// up to date, saves them when due, and finishes the torrents done
+/// seeding.
+async fn tick(shared: &Shared, inner: &mut Inner) {
+    let now = shared.clock.now();
+    let default = inner.network.seeding;
+    let mut done = Vec::new();
+    for (hash, entry) in &mut inner.torrents {
+        let (Some(handle), Some(saved)) = (&entry.handle, entry.saved.as_mut()) else {
+            continue;
+        };
+        if saved.finished.is_some() {
+            continue;
+        }
+        let raw = handle.stats();
+        saved.uploaded = saved
+            .uploaded
+            .saturating_add(entry.meter.uploaded(raw.uploaded_bytes));
+        let (state, have) = read_live(&raw, saved);
+        saved.seeding += entry.meter.seeded(state == TorrentState::Seeding, now);
+        let size = selected_bytes(&saved.metainfo, &saved.selected);
+        let complete = size > 0 && have >= size;
+        let end = (complete && matches!(state, TorrentState::Seeding | TorrentState::Paused))
+            .then(|| {
+                let limits = saved.limits.unwrap_or(default);
+                seeding_done(&limits, saved.uploaded, size, saved.seeding)
+            })
+            .flatten();
+        if let Some(end) = end {
+            done.push((*hash, end));
+        } else if entry.meter.save_due(now) {
+            // A failed save keeps the counts in memory, for the next one.
+            let _ = shared.root.save(saved);
+        }
     }
-    stats
+    let Some(session) = inner.session.clone() else {
+        return;
+    };
+    for (hash, end) in done {
+        if let Some(entry) = inner.torrents.get_mut(&hash) {
+            let _ = finish(shared, &session, entry, end).await;
+        }
+    }
+}
+
+/// Ends a torrent's seeding: saved as finished first, so a crash midway
+/// never seeds it again, then taken out of librqbit with its files kept.
+async fn finish(
+    shared: &Shared,
+    session: &Arc<librqbit::Session>,
+    entry: &mut Entry,
+    end: SeedEnd,
+) -> Result<(), EngineError> {
+    let Some(saved) = entry.saved.as_mut() else {
+        return Err(EngineError::NotComplete);
+    };
+    saved.finished = Some(end);
+    entry.meter.saved(shared.clock.now());
+    let saved_ok = shared.root.save(saved);
+    if let Some(handle) = entry.handle.take()
+        && session
+            .delete(TorrentIdOrHash::Id(handle.id()), false)
+            .await
+            .is_err()
+    {
+        // Still in librqbit until the session ends: at least not
+        // uploading.
+        let _ = session.pause(&handle).await;
+    }
+    saved_ok
+}
+
+/// Sets librqbit's session-wide limiters to `network`'s caps.
+fn apply_rate_limits(session: &librqbit::Session, network: &NetworkSettings) {
+    session
+        .ratelimits
+        .set_download_bps(network.rate_limits.download);
+    session
+        .ratelimits
+        .set_upload_bps(network.rate_limits.upload);
 }
 
 #[allow(
@@ -1023,23 +1226,24 @@ fn mib_per_s_to_bytes(mib: f64) -> u64 {
     }
 }
 
-async fn stats_loop(shared: Arc<Shared>, every: Duration) {
-    let mut tick = tokio::time::interval(every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+async fn tick_loop(shared: Arc<Shared>, every: Duration) {
+    let mut interval = tokio::time::interval(every);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
-        let wanted = !shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty();
-        if !wanted {
-            continue;
-        }
+        interval.tick().await;
         let stats = {
-            let inner = shared.inner.lock().await;
+            let mut inner = shared.inner.lock().await;
             if inner.stopped {
                 return;
+            }
+            tick(&shared, &mut inner).await;
+            let wanted = !shared
+                .subscribers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty();
+            if !wanted {
+                continue;
             }
             snapshot(&inner)
         };

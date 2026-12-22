@@ -11,13 +11,14 @@ mod common;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use domain::magnet::Magnet;
 use torrent::metainfo::MetainfoError;
 use torrent::names::NameError;
 use torrent::{
-    AddRequest, Engine, EngineError, InspectOptions, NetworkSettings, Session, Source, TorrentState,
+    AddRequest, Engine, EngineError, InspectOptions, NetworkSettings, RateLimits, Ratio, SeedEnd,
+    SeedLimits, Session, Source, TorrentState,
 };
 
 use common::{fixture, session, tree, wait_for};
@@ -27,9 +28,18 @@ const WAIT: Duration = Duration::from_secs(20);
 /// A seeder for `torrent`: added paused, its files written into the
 /// folder the engine made, then restarted so it checks them.
 fn seeder(root: &Path, torrent: &[u8], files: &[(Vec<&str>, Vec<u8>)]) -> Session {
+    seeder_with(root, torrent, files, &NetworkSettings::local_only())
+}
+
+fn seeder_with(
+    root: &Path,
+    torrent: &[u8],
+    files: &[(Vec<&str>, Vec<u8>)],
+    network: &NetworkSettings,
+) -> Session {
     let hash;
     {
-        let engine = session(root, NetworkSettings::local_only());
+        let engine = session(root, network.clone());
         let meta = engine
             .inspect(
                 Source::from_torrent(torrent).expect("valid"),
@@ -44,6 +54,7 @@ fn seeder(root: &Path, torrent: &[u8], files: &[(Vec<&str>, Vec<u8>)]) -> Sessio
                 selected: all,
                 paused: true,
                 peers: Vec::new(),
+                seeding: None,
             })
             .expect("add");
         let folder = engine.root().join(hash.to_string());
@@ -54,7 +65,7 @@ fn seeder(root: &Path, torrent: &[u8], files: &[(Vec<&str>, Vec<u8>)]) -> Sessio
         }
         engine.shutdown();
     }
-    let engine = session(root, NetworkSettings::local_only());
+    let engine = session(root, network.clone());
     engine.resume(hash).expect("resume");
     wait_for(&engine, hash, WAIT, "seeder seeding", |s| {
         s.state == TorrentState::Seeding
@@ -97,6 +108,7 @@ fn slow_a_magnet_link_downloads_the_selected_volume_and_resumes() {
                 selected: vec![1],
                 paused: false,
                 peers: vec![seed_addr],
+                seeding: None,
             })
             .expect("add");
         let done = wait_for(&leech, hash, WAIT, "download", |s| {
@@ -207,4 +219,128 @@ fn slow_fetched_metadata_is_validated() {
     assert_eq!(leech.stats().len(), 0);
     leech.shutdown();
     runtime.block_on(raw.stop());
+}
+
+/// One fictional volume large enough for a rate cap to show: about
+/// 400 KiB, or six seconds at 64 KiB/s.
+fn big_volume() -> common::Fixture {
+    let data = common::cbz(50, 20);
+    common::Fixture {
+        torrent: common::v1_single("Example Manga v10.cbz", &data),
+        files: vec![(vec!["Example Manga v10.cbz"], data)],
+    }
+}
+
+const CAP: u32 = 64 * 1024;
+
+/// Seconds the cap allows for `bytes`, less the one-second burst
+/// librqbit's limiter starts with, and some slack.
+#[allow(clippy::cast_precision_loss, reason = "a rough bound")]
+fn least_time(bytes: usize) -> Duration {
+    let secs = (bytes as f64 / f64::from(CAP) - 1.0) * 0.8;
+    Duration::from_secs_f64(secs.max(0.0))
+}
+
+/// Downloads the big volume from `seed` into a new session on `root`
+/// and returns how long it took.
+fn download(root: &Path, seed: &Session, network: NetworkSettings, torrent: &[u8]) -> Duration {
+    let leech = session(root, network);
+    let meta = leech
+        .inspect(
+            Source::from_torrent(torrent).expect("valid"),
+            &InspectOptions::default(),
+        )
+        .expect("inspect");
+    let hash = meta.info_hashes.primary();
+    let started = Instant::now();
+    leech
+        .add(AddRequest {
+            metainfo: meta,
+            selected: vec![0],
+            paused: false,
+            peers: vec![seed.listen_addr().expect("seeder listens")],
+            seeding: Some(SeedLimits::UNLIMITED),
+        })
+        .expect("add");
+    wait_for(&leech, hash, WAIT, "download", |s| {
+        s.state == TorrentState::Seeding
+    });
+    let took = started.elapsed();
+    leech.shutdown();
+    took
+}
+
+/// An upload cap set on a running seeder holds its upload, with no
+/// restart; then a ratio limit given to it live ends its seeding, the
+/// file left where it is.
+#[test]
+fn slow_an_upload_cap_applies_live_and_a_ratio_ends_seeding() {
+    let temp = tempfile::tempdir().expect("temp");
+    let common::Fixture { torrent, files } = big_volume();
+    let unlimited = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..NetworkSettings::local_only()
+    };
+    let seed = seeder_with(&temp.path().join("seeder"), &torrent, &files, &unlimited);
+    let addr = seed.listen_addr();
+    seed.set_network(NetworkSettings {
+        rate_limits: RateLimits::from_bytes_per_second(0, CAP),
+        ..unlimited.clone()
+    })
+    .expect("cap");
+    assert_eq!(seed.listen_addr(), addr, "applied without a restart");
+
+    let took = download(
+        &temp.path().join("leecher"),
+        &seed,
+        unlimited.clone(),
+        &torrent,
+    );
+    let size = files[0].1.len();
+    assert!(took >= least_time(size), "{took:?} for {size} bytes");
+
+    let hash = Source::from_torrent(&torrent).expect("valid").info_hash();
+    let stats = wait_for(&seed, hash, WAIT, "counted", |s| {
+        s.uploaded_bytes >= size as u64
+    });
+    assert!(stats.ratio() >= 1.0, "{}", stats.ratio());
+    assert_eq!(stats.state, TorrentState::Seeding, "unlimited so far");
+    seed.set_seeding(
+        hash,
+        Some(SeedLimits {
+            ratio: Some(Ratio::from_hundredths(100)),
+            time: None,
+        }),
+    )
+    .expect("limit");
+    let done = wait_for(&seed, hash, WAIT, "ratio reached", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Ratio)
+    });
+    assert_eq!(done.peers, 0);
+    let file = seed
+        .root()
+        .join(hash.to_string())
+        .join("Example Manga v10.cbz");
+    assert_eq!(fs::read(file).expect("kept"), files[0].1);
+    seed.shutdown();
+}
+
+/// A download cap set live on the leecher holds its download.
+#[test]
+fn slow_a_download_cap_holds() {
+    let temp = tempfile::tempdir().expect("temp");
+    let common::Fixture { torrent, files } = big_volume();
+    let unlimited = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..NetworkSettings::local_only()
+    };
+    let seed = seeder_with(&temp.path().join("seeder"), &torrent, &files, &unlimited);
+    let capped = NetworkSettings {
+        rate_limits: RateLimits::from_bytes_per_second(CAP, 0),
+        ..unlimited
+    };
+    let took = download(&temp.path().join("leecher"), &seed, capped, &torrent);
+    let size = files[0].1.len();
+    assert!(took >= least_time(size), "{took:?} for {size} bytes");
+    seed.shutdown();
 }

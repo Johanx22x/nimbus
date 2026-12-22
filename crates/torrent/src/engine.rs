@@ -47,6 +47,7 @@ use domain::download::InfoHash;
 use domain::magnet::Magnet;
 
 use crate::metainfo::{Metainfo, MetainfoError};
+use crate::seeding::{SeedEnd, SeedLimits};
 
 /// A torrent to look at before adding it.
 #[derive(Debug, Clone)]
@@ -145,6 +146,9 @@ pub struct AddRequest {
     pub paused: bool,
     /// Peers to ask first, as in [`InspectOptions::peers`].
     pub peers: Vec<SocketAddr>,
+    /// This torrent's own seeding limits; `None` follows
+    /// [`NetworkSettings::seeding`], whatever it is at the time.
+    pub seeding: Option<SeedLimits>,
 }
 
 /// What [`Engine::remove`] does with the torrent's folder.
@@ -168,6 +172,11 @@ pub enum TorrentState {
     Seeding,
     /// Stopped by [`Engine::pause`] or added paused.
     Paused,
+    /// Done seeding, for the reason given: no longer in the swarm, its
+    /// files left in its folder for the app to place. Final: it is never
+    /// started again, after a restart included; [`Engine::remove`] is
+    /// what is left to do with it.
+    Finished(SeedEnd),
     /// Stopped by an error.
     Failed(Failure),
 }
@@ -207,7 +216,7 @@ pub struct Stats {
     pub selected_bytes: u64,
     /// Bytes of the selected files received and checked.
     pub have_bytes: u64,
-    /// Bytes uploaded since it was added in this run.
+    /// Bytes uploaded since it was added, over every run.
     pub uploaded_bytes: u64,
     /// Receive rate, bytes per second.
     pub download_rate: u64,
@@ -217,6 +226,10 @@ pub struct Stats {
     pub peers: u32,
     /// Of those, peers that have every piece.
     pub seeders: u32,
+    /// How long it has seeded, over every run.
+    pub seeding_time: Duration,
+    /// The seeding limits it follows: its own, or the engine's default.
+    pub seed_limits: SeedLimits,
 }
 
 impl Stats {
@@ -224,6 +237,18 @@ impl Stats {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.selected_bytes > 0 && self.have_bytes >= self.selected_bytes
+    }
+
+    /// The upload ratio: bytes uploaded over the selected size, as
+    /// [`crate::seeding`] counts it. 0 with nothing selected.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, reason = "a ratio shown to the user")]
+    pub fn ratio(&self) -> f64 {
+        if self.selected_bytes == 0 {
+            0.0
+        } else {
+            self.uploaded_bytes as f64 / self.selected_bytes as f64
+        }
     }
 
     /// Progress from 0 to 1.
@@ -254,14 +279,43 @@ pub enum Listen {
     },
 }
 
-/// Rate caps, bytes per second; `None` is no cap. Stored here and applied
-/// by the seeding and rate-limit work (M2 plan, PR 10).
+/// Rate caps for the whole engine, bytes per second; `None` is no cap.
+/// Applied at once by [`Engine::set_network`], without restarting
+/// anything. A cap must be at least [`MIN_RATE_LIMIT`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RateLimits {
     /// Receive cap.
     pub download: Option<NonZeroU32>,
     /// Send cap.
     pub upload: Option<NonZeroU32>,
+}
+
+/// The lowest rate cap, bytes per second: one `BitTorrent` block (16 KiB).
+/// librqbit 9.1.0 takes a whole block from its limiter at once, and a
+/// limiter smaller than a block fails every transfer.
+pub const MIN_RATE_LIMIT: u32 = 16 * 1024;
+
+impl RateLimits {
+    /// Caps from plain numbers, as a settings screen holds them: 0 is no
+    /// cap.
+    #[must_use]
+    pub fn from_bytes_per_second(download: u32, upload: u32) -> Self {
+        Self {
+            download: NonZeroU32::new(download),
+            upload: NonZeroU32::new(upload),
+        }
+    }
+
+    fn check(self) -> Result<(), EngineError> {
+        if [self.download, self.upload]
+            .into_iter()
+            .flatten()
+            .any(|cap| cap.get() < MIN_RATE_LIMIT)
+        {
+            return Err(EngineError::Settings("rate limit below 16 KiB/s"));
+        }
+        Ok(())
+    }
 }
 
 /// The engine's network settings.
@@ -293,8 +347,11 @@ pub struct NetworkSettings {
     /// tracker, the DHT or another peer hands out. See [`crate::session`]
     /// for what librqbit lets this cover.
     pub allow_lan: bool,
-    /// Stored, not applied yet.
+    /// Rate caps for every torrent together.
     pub rate_limits: RateLimits,
+    /// When torrents stop seeding, unless they have limits of their own
+    /// ([`crate::seeding`]).
+    pub seeding: SeedLimits,
 }
 
 impl Default for NetworkSettings {
@@ -306,6 +363,7 @@ impl Default for NetworkSettings {
             trackers: true,
             allow_lan: false,
             rate_limits: RateLimits::default(),
+            seeding: SeedLimits::DEFAULT,
         }
     }
 }
@@ -326,6 +384,7 @@ impl NetworkSettings {
             trackers: false,
             allow_lan: true,
             rate_limits: RateLimits::default(),
+            seeding: SeedLimits::DEFAULT,
         }
     }
 
@@ -334,14 +393,28 @@ impl NetworkSettings {
     /// # Errors
     ///
     /// [`EngineError::Settings`] for an empty port range, or one that
-    /// holds port 0 but is not `0..=0`.
+    /// holds port 0 but is not `0..=0`, and for a rate cap below
+    /// [`MIN_RATE_LIMIT`].
     pub fn check(&self) -> Result<(), EngineError> {
         if let Listen::On { ports, .. } = &self.listen
             && (ports.is_empty() || (*ports.start() == 0 && *ports != (0..=0)))
         {
             return Err(EngineError::Settings("listen ports"));
         }
-        Ok(())
+        self.rate_limits.check()
+    }
+
+    /// Whether going from these settings to `new` needs the session
+    /// restarted: anything but the rate caps and the seeding limits,
+    /// which apply live.
+    #[must_use]
+    pub fn needs_restart(&self, new: &Self) -> bool {
+        let live = Self {
+            rate_limits: self.rate_limits,
+            seeding: self.seeding,
+            ..new.clone()
+        };
+        live != *self
     }
 }
 
@@ -370,6 +443,11 @@ pub enum EngineError {
     InvalidSelection,
     /// Something is already where the torrent's folder must be created.
     FolderExists,
+    /// The torrent is done seeding ([`TorrentState::Finished`]): it can
+    /// only be removed.
+    Finished,
+    /// The call needs every selected file in, and some are not.
+    NotComplete,
     /// The disk lacks room for the selected files plus
     /// [`FREE_SPACE_MARGIN`]; nothing was written.
     NoSpace {
@@ -408,6 +486,8 @@ impl fmt::Display for EngineError {
             Self::NotFound => f.write_str("no such download"),
             Self::InvalidSelection => f.write_str("invalid file selection"),
             Self::FolderExists => f.write_str("the download's folder already exists"),
+            Self::Finished => f.write_str("the download is finished"),
+            Self::NotComplete => f.write_str("the download is not complete"),
             Self::NoSpace { needed, available } => write!(
                 f,
                 "not enough free space: {needed} bytes needed, {available} free, \
@@ -477,9 +557,32 @@ pub trait Engine: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`EngineError::NotFound`], [`EngineError::Engine`] (a failed
-    /// torrent cannot be resumed; remove it).
+    /// [`EngineError::NotFound`], [`EngineError::Finished`],
+    /// [`EngineError::Engine`] (a failed torrent cannot be resumed;
+    /// remove it).
     fn resume(&self, torrent: InfoHash) -> Result<(), EngineError>;
+
+    /// Gives a torrent its own seeding limits, or with `None` puts it back
+    /// on the engine's default. Applies from the next stats tick: a
+    /// torrent already past the new limits finishes then.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`], [`EngineError::Finished`],
+    /// [`EngineError::Io`] when the state cannot be saved.
+    fn set_seeding(&self, torrent: InfoHash, limits: Option<SeedLimits>)
+    -> Result<(), EngineError>;
+
+    /// Stops a complete torrent's seeding now:
+    /// [`TorrentState::Finished`] with [`SeedEnd::Stopped`]. A finished
+    /// torrent is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`], [`EngineError::NotComplete`] while
+    /// files are still missing (or the torrent failed), [`EngineError::Io`],
+    /// [`EngineError::Engine`].
+    fn stop_seeding(&self, torrent: InfoHash) -> Result<(), EngineError>;
 
     /// Removes a torrent from the engine and from the saved state, and,
     /// with [`RemoveData::Delete`], its folder. With `Delete`, a folder
@@ -492,7 +595,9 @@ pub trait Engine: Send + Sync {
     /// [`EngineError::Io`].
     fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError>;
 
-    /// Every torrent's numbers, now.
+    /// Every torrent's numbers, now. Also a policy tick: seeding time is
+    /// counted and the seeding limits applied ([`crate::seeding`]), as on
+    /// every tick of the stream.
     fn stats(&self) -> Vec<Stats>;
 
     /// A stream of [`Engine::stats`] snapshots. Only the latest one is
@@ -503,8 +608,10 @@ pub trait Engine: Send + Sync {
     /// The network settings in force.
     fn network(&self) -> NetworkSettings;
 
-    /// Applies new network settings. The real engine restarts its session
-    /// for this; torrents resume from their saved state.
+    /// Applies new network settings. Rate caps and seeding limits apply
+    /// live; for anything else ([`NetworkSettings::needs_restart`]) the
+    /// real engine restarts its session, and torrents resume from their
+    /// saved state.
     ///
     /// # Errors
     ///
