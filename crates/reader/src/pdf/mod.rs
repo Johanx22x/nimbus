@@ -508,27 +508,34 @@ mod tests {
     #[test]
     fn books_share_the_process_render_slots() {
         let pool = Arc::new(Pool::new(1));
-        let limits = BookLimits {
+        // Only the wait for a slot is timed short: the renders that must
+        // succeed get the default limit, so a loaded machine cannot fail
+        // them.
+        let short = BookLimits {
             pdf: PdfLimits {
                 render_timeout_ms: 300,
                 ..PdfLimits::default()
             },
             ..BookLimits::default()
         };
-        let book = |pool: &Arc<Pool>| {
+        let book = |pool: &Arc<Pool>, limits: BookLimits| {
             PdfSource::from_bytes(tiny(), limits)
                 .unwrap()
                 .with_pool(Arc::clone(pool))
         };
-        let (first, second) = (book(&pool), book(&pool));
+        let first = book(&pool, BookLimits::default());
+        let waiting = book(&pool, short);
         // Another book's render holds the only slot: this one waits, and
-        // fails when its time is up.
+        // fails when its time is up, having started no render.
         set_pool(&pool, 1);
         assert!(matches!(
-            second.read_page(0),
+            waiting.read_page(0),
             Err(ReaderError::RenderTimeout { .. })
         ));
+        assert_eq!(waiting.shared.running.load(Ordering::SeqCst), 0);
+        assert_eq!(*pool.running.lock().unwrap(), 1, "the other's slot only");
         set_pool(&pool, 0);
+        let second = book(&pool, BookLimits::default());
         assert!(first.read_page(0).is_ok());
         assert!(second.read_page(0).is_ok());
         assert_eq!(*pool.running.lock().unwrap(), 0);
