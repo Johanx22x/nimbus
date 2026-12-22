@@ -2912,3 +2912,81 @@ fn a_page_that_failed_to_render_sharper_is_not_asked_again(cx: &mut TestAppConte
     rig.rest(sharp::SHARPEN_DELAY * 2);
     assert_eq!(at.lock().unwrap().len(), 2);
 }
+
+/// Fills the image cache's page decode slots with jobs of other keys,
+/// started and not yet run.
+fn fill_page_slots(r: &mut ReaderView, cx: &mut Context<ReaderView>) {
+    r.images.update(cx, |cache, cx| {
+        for n in 0..crate::images::PAGE_DECODES {
+            cache.request(
+                format!("elsewhere:{n}"),
+                || ImageInput::Load(Arc::new(|| Err("elsewhere".into()))),
+                cx,
+            );
+        }
+    });
+}
+
+#[gpui::test]
+fn a_render_not_started_yet_gives_way_to_the_next_zoom(cx: &mut TestAppContext) {
+    let (mut rig, at) = open_pdf(cx);
+    let base = rig.reader.read_with(rig.cx, |r, _| r.sizes[&0]);
+    rig.cx.update(|_, cx| {
+        rig.reader.update(cx, |r, cx| {
+            fill_page_slots(r, cx);
+            r.zoom_to(2.0 / r.device_scale, None, cx);
+            r.sharp_planned = r.sharp_wanted();
+            r.sharpen_now(cx);
+            // Queued behind the others: dropped for the bucket after.
+            r.zoom_to(3.0 / r.device_scale, None, cx);
+            r.sharp_planned = r.sharp_wanted();
+            r.sharpen_now(cx);
+        });
+    });
+    rig.rest(sharp::SHARPEN_DELAY * 2);
+    let asked: Vec<reader::TargetSize> = at.lock().unwrap().iter().map(|(_, t)| *t).collect();
+    assert_eq!(asked, [sharp::target(base, 4)], "only the bucket wanted");
+}
+
+#[gpui::test]
+fn letting_go_of_one_page_keeps_the_others_render_waiting(cx: &mut TestAppContext) {
+    let (mut rig, at) = open_pdf(cx);
+    rig.cx.update(|_, cx| {
+        rig.reader.update(cx, |r, cx| {
+            fill_page_slots(r, cx);
+            r.zoom_to(2.0 / r.device_scale, None, cx);
+            r.sharp_planned = r.sharp_wanted();
+            r.sharpen_now(cx);
+            r.drop_sharp(1, cx);
+            assert_eq!(
+                r.images.read(cx).waiting_in(crate::images::Lane::Page),
+                1,
+                "page 0's render still waits for a slot"
+            );
+        });
+    });
+    rig.rest(sharp::SHARPEN_DELAY * 2);
+    assert_eq!(at.lock().unwrap().len(), 1, "page 0's render still ran");
+    assert!(rig.drawn_size(0).w > 500.0);
+}
+
+#[gpui::test]
+fn a_started_render_is_waited_for_even_once_its_page_is_let_go(cx: &mut TestAppContext) {
+    let (mut rig, _) = open_pdf(cx);
+    let zoom_and_sharpen = |rig: &mut Rig<'_>, share: f32| {
+        rig.cx.update(|_, cx| {
+            rig.reader.update(cx, |r, cx| {
+                r.zoom_to(share / r.device_scale, None, cx);
+                r.sharp_planned = r.sharp_wanted();
+                r.sharpen_now(cx);
+                let cache = r.images.read(cx);
+                cache.running_in(crate::images::Lane::Page)
+                    + cache.waiting_in(crate::images::Lane::Page)
+            })
+        })
+    };
+    assert_eq!(zoom_and_sharpen(&mut rig, 2.0), 1);
+    // Zoomed out: page 0 wants nothing sharper, but its render goes on.
+    assert_eq!(zoom_and_sharpen(&mut rig, 1.0), 1);
+    assert_eq!(zoom_and_sharpen(&mut rig, 3.0), 1, "the next waits");
+}
