@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use domain::download::InfoHash;
 use sources::fake::{FakeFeed, torrent_release};
+use torrent::SeedEnd;
 use torrent::fake::FakeEngine;
 use tracker::{MediaKind as RemoteKind, RemoteId};
 
@@ -929,6 +930,113 @@ fn engine_states_map_to_download_states() {
     }
     assert!(!needs_engine(D::Paused) && !needs_engine(D::Failed) && !needs_engine(D::Done));
     assert!(needs_engine(D::Seeding) && needs_engine(D::Placing) && needs_engine(D::Queued));
+}
+
+#[test]
+fn an_engine_done_seeding_maps_by_how_far_the_download_got() {
+    use DownloadState as D;
+    use TorrentState as T;
+    for end in [SeedEnd::Ratio, SeedEnd::Time, SeedEnd::Stopped] {
+        let finished = T::Finished(end);
+        for receiving in [D::Metadata, D::Queued, D::Downloading, D::Verifying] {
+            assert_eq!(
+                next_state(receiving, &finished),
+                Some((D::Placing, None)),
+                "every file was received"
+            );
+        }
+        assert_eq!(
+            next_state(D::Placing, &finished),
+            None,
+            "placement moves it on"
+        );
+        assert_eq!(next_state(D::Seeding, &finished), Some((D::Done, None)));
+        for stays in [D::Paused, D::Done, D::Failed, D::Removed] {
+            assert_eq!(next_state(stays, &finished), None);
+        }
+    }
+}
+
+/// Moves a complete download to `seeding` behind the service's back, as
+/// placement (PR 12) will, and starts the app again.
+fn seeding_download(fx: Fixture, seed: u8) -> (Fixture, DownloadId) {
+    let id = complete_download(&fx, seed);
+    fx.service.shutdown();
+    fx.store
+        .download_set_state(id, DownloadState::Seeding, None, Timestamp::from_millis(2))
+        .unwrap();
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+    (fx, id)
+}
+
+#[test]
+fn a_download_done_seeding_is_done_and_leaves_the_engine() {
+    let (fx, id) = seeding_download(Fixture::new(), 70);
+    assert!(fx.service.engine_running(), "it seeds");
+    let hash = fx.hash(id);
+    fx.launcher.engine().stop_seeding(hash).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    assert!(
+        !fx.root().join(hash.to_string()).exists(),
+        "engine copy gone"
+    );
+    assert!(!fx.service.engine_running(), "nothing left to do");
+}
+
+#[test]
+fn a_done_download_still_in_the_engine_leaves_it_on_the_next_start() {
+    let (fx, id) = seeding_download(Fixture::new(), 71);
+    let hash = fx.hash(id);
+    fx.launcher.engine().stop_seeding(hash).unwrap();
+    // The app stops before it hears of it, and the row is marked done
+    // as if the removal had failed.
+    fx.service.shutdown();
+    fx.store
+        .download_set_state(id, DownloadState::Done, None, Timestamp::from_millis(3))
+        .unwrap();
+    let fx = fx.restart();
+    // Something else needs the engine.
+    let other = fx.start(72);
+    assert!(fx.service.engine_running());
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    assert!(!fx.root().join(hash.to_string()).exists());
+    assert!(
+        fx.launcher
+            .engine()
+            .stats()
+            .iter()
+            .all(|s| s.info_hash != hash)
+    );
+    assert_eq!(fx.stored(other).state, DownloadState::Downloading);
+}
+
+#[test]
+fn bytes_sent_are_the_engines_total_and_never_go_backwards() {
+    let fx = Fixture::new();
+    let id = fx.start(73);
+    let hash = fx.hash(id);
+    fx.launcher.engine().add_uploaded(hash, 100).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).uploaded, 100);
+    // The same total reported again, as on every report, is not added.
+    for _ in 0..5 {
+        fx.clock.advance(WRITE_INTERVAL);
+        fx.service.pump_now();
+    }
+    assert_eq!(fx.stored(id).uploaded, 100, "not counted twice");
+    // A stored count above the engine's, as from before it kept one,
+    // stays.
+    fx.service.shutdown();
+    fx.store.download_record_transfer(id, 0, 500).unwrap();
+    let fx = fx.restart();
+    fx.launcher.engine().add_uploaded(hash, 50).unwrap();
+    fx.clock.advance(WRITE_INTERVAL);
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).uploaded, 500);
+    fx.service.shutdown();
+    assert_eq!(fx.stored(id).uploaded, 500);
 }
 
 #[test]
