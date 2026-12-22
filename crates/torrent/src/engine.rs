@@ -486,8 +486,12 @@ pub(crate) fn has_peer_source(
 }
 
 /// Checks that `metainfo` still says what its info dictionary says: its
-/// fields are public, so a caller could have changed a path or a hash
-/// after validation. Runs before anything touches the disk.
+/// fields are public, so a caller could have changed a path, a hash or a
+/// tracker after validation. The trackers matter as much as the paths:
+/// [`Metainfo::to_torrent`] hands every one of them to the engine, so a
+/// tracker added by hand would skip the rules of
+/// [`domain::magnet::check_tracker`] (no LAN addresses among them). Runs
+/// before anything touches the disk.
 pub(crate) fn revalidate(metainfo: &Metainfo) -> Result<(), EngineError> {
     let fresh = Metainfo::from_torrent(&metainfo.to_torrent())?;
     if fresh.info_hashes != metainfo.info_hashes
@@ -497,6 +501,7 @@ pub(crate) fn revalidate(metainfo: &Metainfo) -> Result<(), EngineError> {
         || fresh.total_size != metainfo.total_size
         || fresh.multi_file != metainfo.multi_file
         || fresh.private != metainfo.private
+        || fresh.trackers != metainfo.trackers
     {
         return Err(EngineError::Mismatch("metainfo"));
     }

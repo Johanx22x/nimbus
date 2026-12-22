@@ -418,7 +418,12 @@ fn altered_metainfo_is_refused(kind: Kind) {
     escape.files[0].path = vec!["..".to_owned(), "evil.cbz".to_owned()];
     let mut renamed = meta.clone();
     renamed.info_hashes = domain::download::InfoHashes::from_v1([3; 20]);
-    for altered in [escape, renamed] {
+    // A tracker the validator would have dropped: one on the LAN.
+    let mut lan_tracker = meta.clone();
+    lan_tracker
+        .trackers
+        .push("http://192.168.0.1:6969/announce".to_owned());
+    for altered in [escape, renamed, lan_tracker] {
         assert_eq!(
             engine.inspect(Source::Torrent(altered.clone()), &InspectOptions::default()),
             Err(EngineError::Mismatch("metainfo"))
