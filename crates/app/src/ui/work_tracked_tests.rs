@@ -927,3 +927,23 @@ fn a_listed_works_related_works_and_recommendations_are_one_row(cx: &mut TestApp
         fixtures::one_row_to_the_end(rig.cx, "work-recommendations", &rows.1);
     }
 }
+
+/// The tracker's cover the page read is noted for the screens with no
+/// list entry to take it from, as a download's row in the popover.
+#[gpui::test]
+fn the_page_notes_the_trackers_cover_it_read(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig(cx, 1280.0, 800.0, listed(RKind::Manga, 2));
+    rig.draw();
+    let read = rig.view.read_with(rig.cx, |v, _| {
+        v.tracked
+            .details()
+            .and_then(|d| crate::services::covers::best(&d.card.cover))
+    });
+    assert!(read.is_some(), "the page was read with a cover");
+    let key = RemoteKey {
+        kind: RKind::Manga,
+        id: tracker::RemoteId(2),
+    };
+    let services = rig.view.read_with(rig.cx, |v, _| v.services.clone());
+    assert_eq!(services.read_with(rig.cx, |s, _| s.work_cover(key)), read);
+}
