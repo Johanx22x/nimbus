@@ -5,9 +5,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0023: Anime release names and mapping episodes onto tracker entries
 
-- **Status:** Proposed. The parser is built as our own (`parser::anime`)
-  pending the owner's answer to M3 Q6; the absolute-number mapping
-  through the season chain is built pending Q7
+- **Status:** Accepted: our own parser (Q6) and the season-chain
+  mapping with a weak-match fallback (Q7), decided by the maintainer's delegation, 2026-12-22
 - **Date:** 2026-12-22
 - **Type:** Two-way door: parsing sits behind `parser::anime::parse`,
   and the mapping behind `SeasonChain::map_absolute` and
@@ -48,7 +47,7 @@ relations, so `Title - 27` may be episode 3 of the second season's entry.
 
 ## Decision
 
-- **Proposed, pending Q6: our own `parser::anime`.** It reads title,
+- **Our own `parser::anime` (Q6).** It reads title,
   season and part, episode number or range with decimals, version,
   kind, batch and complete markers, tags (resolution, codec, bit depth,
   audio, subtitles, source; unknown bracket words kept, at most 16), an
@@ -78,7 +77,7 @@ relations, so `Title - 27` may be episode 3 of the second season's entry.
   past the last season, or any number when the chain is cut before its
   start, maps to nothing. Mapping and its inverse round-trip
   (proptested).
-- **Proposed, pending Q7: the fallback.** A release whose number does
+- **The fallback (Q7).** A release whose number does
   not map cleanly shows as a weak match with its raw number; no
   per-work offset in M3.
 
@@ -92,7 +91,8 @@ relations, so `Title - 27` may be episode 3 of the second season's entry.
 
 ## What would reopen it
 
-- The owner picking anitomy-ng or the hybrid (Q6), or an offset (Q7).
+- Users asking for a per-work offset for releases the chain cannot
+  map.
 - Real names tested locally by the maintainer (never in the repo) that
   our parser gets wrong more often than it gets right.
 - A tracker adapter whose relations cannot build the chain.

@@ -5,10 +5,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0022: The player is mpv in its own window, driven over JSON IPC
 
-- **Status:** Accepted for the process, its flags and its environment
-  (owner's answer to M3 Q1, 2026-12-22). Two parts are Proposed: the IPC
-  channel (open question Q13) and the user's own mpv configuration
-  (open question Q5)
+- **Status:** Accepted. Q1 by the owner's answer, 2026-12-22; Q5, Q8,
+  Q13 and Q15 decided by the maintainer's delegation, 2026-12-22. One sentence on the IPC
+  fallback stays provisional until the mpv process PR settles it
 - **Date:** 2026-12-22
 - **Type:** Two-way door: callers see a `Player` trait, so the embedded
   player of M4 is one more backend and changes no caller
@@ -80,15 +79,24 @@ starting the process and choosing the channel are not built yet.
   process. A process that exits on its own is noticed, and a new one is
   started on the next play. Closing mpv's window ends the session and
   saves the position (ADR 0024).
-- **Proposed, pending Q13 (IPC channel):** an inherited socketpair passed
-  as `--input-ipc-client=fd://3`, so no socket path exists for another
-  process to connect to; the fd passing through a small crate so `player`
-  keeps `unsafe` forbidden. Fallback, if mpv does not quit when the fd
-  closes or the minimum mpv lacks it: a socket in the run folder (0600).
-- **Proposed, pending Q5 (user's mpv configuration):** an opt-in "Use my
-  mpv configuration" that loads `mpv.conf` and `input.conf` only, with
-  the flag set above still applied after them; scripts never load in
-  M3. Off by default; the contract is tested with it off.
+- **IPC channel (Q13):** an inherited socketpair passed as
+  `--input-ipc-client=fd://3`, so no socket path exists for another
+  process to connect to, and `player` keeps `unsafe` forbidden.
+  *Provisional until the mpv process PR:* only if the socketpair cannot
+  be passed without `unsafe` code, the fallback is a socket in the run
+  folder (0700 folder, 0600 socket).
+- **User's mpv configuration (Q5):** an opt-in "Use my mpv
+  configuration" that loads `mpv.conf` and `input.conf` only, with the
+  flag set above still applied after them; scripts never load in M3.
+  Off by default; the contract is tested with it off.
+- **Small window (Q8):** the stable app id above and a "Small window"
+  toggle (`window-scale`/`autofit`). The user guide may show a
+  compositor window rule the user adds themselves; Teno never writes
+  compositor configuration. Real picture-in-picture comes with the
+  embedded player in M4.
+- **No sandbox in M3 (Q15):** the flag set, a separate process and a
+  cleared environment are the control. Running mpv under a sandbox is
+  an accepted risk for M3, revisited in the M4 audit.
 
 ## Consequences
 
@@ -99,12 +107,13 @@ starting the process and choosing the channel are not built yet.
   register's row changes from planned to in use when the process PR
   lands. A missing or too old mpv shows a state that leads to the
   player settings.
-- mpv still runs with the user's rights and full file access: a sandbox
-  is not in M3 (open question Q15, recommended as an accepted risk for
-  the M4 audit).
+- mpv still runs with the user's rights and full file access (the
+  accepted risk of Q15).
 
 ## What would reopen it
 
 - S2 passing its hand checks, for the M4 embedded backend.
-- The owner's answers to Q5, Q13 or Q15.
+- The mpv process PR finding the socketpair needs `unsafe` code (the
+  provisional fallback), or mpv not quitting when its fd closes.
+- The M4 audit's review of the sandbox risk.
 - An mpv release that drops or renames an option in the flag set.

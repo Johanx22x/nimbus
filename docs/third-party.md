@@ -21,7 +21,6 @@ spike has proposed a change that the maintainer has not decided yet.
 | GPUI Kit | Apache-2.0 | UI components | planned (S1); evaluated for the app shell and not adopted yet: its styled components would pre-empt the M1 design, and it brings its own i18n and many dependencies |
 | librqbit (and its own crates: librqbit-core, -dht, -bencode, -buffers, -clone-to-owned, -lsd, -peer-protocol, -sha1-wrapper, -tracker-comms and -upnp at 9.1.0; -utp and -dualstack-sockets at 0.7.0) | Apache-2.0 | BitTorrent engine (`torrent::Session`), version 9.1.0 pinned, with only the `rust-tls` feature: SHA-1 and HTTPS trackers on rustls and aws-lc-rs, no openssl. Brings about 80 other crates into the lock file, among them reqwest (with hyper and tokio-socks), governor, dashmap, chrono, bitvec, network-interface and axum (through axum-extra), most MIT or MIT OR Apache-2.0. Others: matchit (MIT AND BSD-3-Clause, through axum); assert_cfg, const_panic and typewit (Zlib, through librqbit-sha1-wrapper); lru-slab (MIT OR Apache-2.0 OR Zlib); hyper-rustls (Apache-2.0 OR ISC OR MIT). The HTTP API is off | in use (`torrent`) |
 | tokio | MIT | The engine's own runtime, which librqbit needs (already in the tree through zbus) | in use (`torrent`) |
-| anitomy-ng | MPL-2.0 | Anime release-name parsing; manga release names use our own parser (`parser::release`, ADR 0021). Note, 2026-12-22: M3 built its own anime parser (`parser::anime`, ADR 0023), pending the owner's choice between the two (M3 Q6); this row stays as it is until then | planned (M3) |
 | rusqlite, libsqlite3-sys (bundled SQLite) | MIT; SQLite is public domain | Storage (`storage` crate) | in use (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
 | image | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) | in use (`reader`, app) |
@@ -57,6 +56,12 @@ spike has proposed a change that the maintainer has not decided yet.
 | rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's owner check (`getuid`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
+
+Considered and left out: anitomy-ng (MPL-2.0), an anime release-name
+parser, planned for M3 by ADR 0002 and ADR 0021. M3 uses its own parser
+(`parser::anime`, ADR 0023) instead: one normaliser and one boundary
+shared with the manga parser, fuzzed the same way, with no MPL notices
+to carry. Manga release names were already ours (`parser::release`).
 
 Considered and left out: AVIF page decoding. The image crate decodes
 AVIF only through libdav1d, a C library (BSD-2-Clause), and mp4parse

@@ -5,9 +5,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0024: Playback progress and when an episode counts as watched
 
-- **Status:** Accepted for the watched rule and what goes to the tracker
-  (owner's answers to M3 Q3 and Q4, 2026-12-22). Resume is Proposed,
-  pending open question Q10
+- **Status:** Accepted. Q3 and Q4 by the owner's answers, 2026-12-22;
+  resume (Q10) and the next episode (Q9) decided by the maintainer's delegation, 2026-12-22
 - **Date:** 2026-12-22
 - **Type:** Two-way door: the threshold is a setting; only "never lower
   the tracker" shapes what is sent
@@ -62,9 +61,14 @@ rewatch and conflicts.
   (a download or a cached stream, ADR 0026) with the download's file
   row, and it moves to the chapter on placement or promotion with its
   watched time.
-- **Proposed, pending Q10 (resume):** the next play of the same file
-  resumes when the saved position is past 30 s and before the watched
-  threshold, with "Start over" in the Now playing bar for 10 s.
+- **Resume (Q10):** the next play of the same file resumes when the
+  saved position is past 30 s and before the watched threshold, with
+  "Start over" in the Now playing bar for 10 s.
+- **Next episode (Q9):** at end of file, when the next episode is in the
+  library, in the same torrent or in the cache (ADR 0026), it plays
+  after a 5 s countdown with Cancel; otherwise the bar offers "Find
+  episode N". Auto-next is a setting, on by default. Nothing is ever
+  fetched that the user did not pick.
 
 ## Consequences
 
@@ -78,7 +82,6 @@ rewatch and conflicts.
 
 ## What would reopen it
 
-- The owner's answer to Q10.
 - Users finding 85% too early on long specials or films: the setting
   covers it, a per-kind default would reopen this.
 - A tracker that counts partial episodes.

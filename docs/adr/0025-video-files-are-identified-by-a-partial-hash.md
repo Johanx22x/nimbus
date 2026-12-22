@@ -5,7 +5,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0025: Video files are identified by a partial hash
 
-- **Status:** Proposed, pending the owner's answer to M3 Q11
+- **Status:** Accepted (Q11), decided by the maintainer's delegation, 2026-12-22
 - **Date:** 2026-12-22
 - **Type:** Two-way door: each chapter row records which scheme made
   its hash, so a file can be hashed again under another one
@@ -33,15 +33,15 @@ only (ADR 0020).
 ## Alternatives
 
 - **Size plus the first and last 16 MiB, hashed with SHA-256, for video
-  only; placement keeps the whole-file hash** (proposed, Q11 (a)): about
-  30 ms per file.
+  only; placement keeps the whole-file hash** (chosen): about 30 ms per
+  file.
 - **The whole-file SHA-256, as for manga:** exact, fails 1.
 - **Size and modification time only:** fails 2 on a copy or a touch.
 - **Doing nothing:** the same as the whole-file hash.
 
 ## Decision
 
-- **Proposed:** for video files, the scanner's hash is a SHA-256 over
+- For video files, the scanner's hash is a SHA-256 over
   the file's size, its first 16 MiB and its last 16 MiB (all of it for
   a file of 32 MiB or less). It reads at most 2 × 16 MiB per file.
   Chapters record the scheme: `hash_scheme = 1` for the whole-file hash
@@ -64,7 +64,6 @@ only (ADR 0020).
 
 ## What would reopen it
 
-- The owner choosing the whole-file hash or size and time (Q11).
 - Real collections where two episodes share an identity.
 - A faster whole-file hash making criterion 1 reachable without a
   partial read.

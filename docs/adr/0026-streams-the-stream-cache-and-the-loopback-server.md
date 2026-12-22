@@ -5,8 +5,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0026: Streams, the stream cache and the loopback stream server
 
-- **Status:** Accepted (owner's answer to M3 Q2, design approved on
-  2026-12-22). The server is built (`crates/torrent/src/stream/`); the
+- **Status:** Accepted. Q2 by the owner (design approved on
+  2026-12-22); Q12 and Q14 decided by the maintainer's delegation, 2026-12-22. The server is built (`crates/torrent/src/stream/`); the
   cache and its settings are not built yet
 - **Date:** 2026-12-22
 - **Type:** Two-way door: the cache is a setting and a folder of the
@@ -74,7 +74,10 @@ and downloading to watch later should go straight to the library.
   (last played, watched) recorded per cached file.
 - **Before mpv sees a stream**, the first piece must verify and pass the
   container check (Matroska/WebM or MP4 magic). Other containers are
-  "not playable" (open question Q14, recommended).
+  "not playable", for streaming and placement alike (Q14).
+- **Seeding (Q12):** cached and downloaded anime torrents follow the same
+  policy as manga (ADR 0019: ratio 1.0 or 72 h, app open only), with the
+  per-torrent override.
 - **The loopback server** (`torrent::stream::Server`, ported from S3):
   127.0.0.1 only, on a port the kernel picks. Each route is
   `/<token>/<name>`, the token 128 bits from the OS random source and the
@@ -96,8 +99,8 @@ and downloading to watch later should go straight to the library.
   library until promoted.
 - Schema V9 differs from the plan's draft: `purpose` is
   `download | cache`, plus cache bookkeeping.
-- Seeding defaults for anime are open (Q12, recommended: the same
-  policy as manga).
+- One seeding setting for both media; anime torrents, 10–50× larger
+  than a volume, take longer to reach the ratio.
 
 ## What would reopen it
 
@@ -105,4 +108,5 @@ and downloading to watch later should go straight to the library.
   missing their budget.
 - Background downloads in a later milestone, which would change "only
   when played again".
-- The owner's answers to Q12 or Q14.
+- Users asking for a separate anime seeding default, or for containers
+  beyond Matroska/WebM and MP4.
