@@ -115,7 +115,7 @@ impl Worker {
             match self.inbox.recv_timeout(wait) {
                 Ok(Inbox::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(item) => self.handle(item),
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => self.reap_if_gone(),
             }
             self.send_out();
             if self.mirror.dirty
@@ -208,8 +208,20 @@ impl Worker {
             .map_err(|e| failure(&e))
     }
 
+    /// Notices an mpv that has exited when the notice of it did not
+    /// come: it is dropped when the notice queue is full (a flood of
+    /// events), and without this the worker would keep sending to a dead
+    /// process, failing every open.
+    fn reap_if_gone(&mut self) {
+        let exit = self.mpv.as_ref().and_then(|m| m.process.exit());
+        if let Some(exit) = exit {
+            self.exited(exit);
+        }
+    }
+
     /// Starts mpv if it is not running.
     fn ensure_running(&mut self) -> bool {
+        self.reap_if_gone();
         if self.mpv.is_some() {
             return true;
         }
