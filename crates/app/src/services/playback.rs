@@ -32,10 +32,12 @@ use domain::episode::{PlaybackPosition, Watched};
 use domain::ids::{ChapterId, DownloadId};
 use domain::library::CompanionRole;
 use domain::media::{SNIFF_LEN, sniff};
-use domain::playback::EpisodeProgress;
+use domain::playback::{EpisodeProgress, TrackChoice, TrackPrefs, TrackPrefsOwner};
 use domain::time::Timestamp;
-use player::ipc::MediaTime;
-use player::{EndReason, ExternalTrack, LoadId, Location, Media, Player, PlayerEvent, Snapshot};
+use player::ipc::{MediaTime, TrackId, TrackKind, TrackList, TrackSelection};
+use player::{
+    Control, EndReason, ExternalTrack, LoadId, Location, Media, Player, PlayerEvent, Snapshot,
+};
 use storage::Store;
 use torrent::{Cancel, StreamHandle, StreamPhase};
 
@@ -288,6 +290,73 @@ struct Playing {
     played: Duration,
     watched: Option<Watched>,
     saved_at: Option<Instant>,
+    /// Whose track choices this episode uses and keeps.
+    owner: Option<TrackPrefsOwner>,
+    tracks: TrackState,
+}
+
+/// Where the track choices of what plays stand.
+#[derive(Debug, Clone, Default)]
+enum TrackState {
+    /// The file's tracks are not known yet: the saved choices wait.
+    #[default]
+    Unknown,
+    /// The saved choices were asked for: until the player shows them or
+    /// [`SETTLE`] passes, a selection is not the user's.
+    Settling { until: Instant, wanted: Selected },
+    /// What the player shows; a change is the user's, and kept.
+    Known(Selected),
+}
+
+/// The tracks playing, as their language and name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Selected {
+    audio: Option<TrackChoice>,
+    subtitle: Option<TrackChoice>,
+}
+
+impl Selected {
+    fn of(tracks: &TrackList) -> Self {
+        let choice = |kind| {
+            tracks.selected(kind).map(|t| TrackChoice {
+                language: t.lang.clone(),
+                name: t.title.clone(),
+            })
+        };
+        Self {
+            audio: choice(TrackKind::Audio),
+            subtitle: choice(TrackKind::Sub),
+        }
+    }
+
+    fn prefs(&self) -> TrackPrefs {
+        TrackPrefs {
+            audio: self.audio.clone().unwrap_or_default(),
+            subtitle: self.subtitle.clone().unwrap_or_default(),
+            subtitles_on: self.subtitle.is_some(),
+        }
+    }
+}
+
+/// How long a track change Teno asked for may take to show.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// The track of `kind` in `tracks` that best matches `choice`: the same
+/// language and name, else the same language. `None` for a choice with
+/// neither, or no match: mpv's own choice stands.
+fn matching(tracks: &TrackList, kind: TrackKind, choice: &TrackChoice) -> Option<TrackId> {
+    let lang = choice.language.as_deref()?;
+    let of_lang = || {
+        tracks.of_kind(kind).filter(move |t| {
+            t.lang
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case(lang))
+        })
+    };
+    of_lang()
+        .find(|t| choice.name.is_some() && t.title == choice.name)
+        .or_else(|| of_lang().next())
+        .map(|t| t.id)
 }
 
 /// Plays library episodes and keeps their progress.
@@ -484,6 +553,7 @@ impl Playback {
         before: Option<EpisodeProgress>,
         streams: Option<(DownloadId, Vec<StreamHandle>)>,
     ) -> Result<LoadId, PlaybackError> {
+        let owner = self.owner(episode);
         // What plays now is saved before it is replaced.
         self.save_now();
         let load = match self.player.open(media) {
@@ -505,6 +575,8 @@ impl Playback {
             played: Duration::ZERO,
             watched: before.and_then(|p| p.watched),
             saved_at: None,
+            owner,
+            tracks: TrackState::Unknown,
         });
         // The streams of what played before close after the new load; a
         // download that goes on playing (another file of the same batch)
@@ -516,6 +588,106 @@ impl Playback {
             old => self.close(old),
         }
         Ok(load)
+    }
+
+    /// Whose track choices `episode` uses: its work, else the tracker
+    /// entry its download is for.
+    fn owner(&self, episode: Episode) -> Option<TrackPrefsOwner> {
+        let read = || -> storage::Result<Option<TrackPrefsOwner>> {
+            Ok(match episode {
+                Episode::Chapter(chapter) => self
+                    .store
+                    .chapter(chapter)?
+                    .map(|c| TrackPrefsOwner::Work(c.work)),
+                Episode::Streamed { download, .. } => {
+                    self.store
+                        .download(download)?
+                        .and_then(|d| match (d.work, d.target) {
+                            (Some(work), _) => Some(TrackPrefsOwner::Work(work)),
+                            (None, Some(t)) => Some(TrackPrefsOwner::Remote {
+                                tracker: t.tracker,
+                                remote_id: t.remote_id,
+                            }),
+                            (None, None) => None,
+                        })
+                }
+            })
+        };
+        read()
+            .inspect_err(|e| tracing::warn!("cannot read whose tracks these are: {e}"))
+            .ok()
+            .flatten()
+    }
+
+    /// Applies the saved track choices once the file's tracks are known,
+    /// and keeps a choice the user makes.
+    fn follow_tracks(&self, p: &mut Playing, tracks: &TrackList, now: Instant) {
+        let Some(owner) = p.owner.clone() else {
+            return;
+        };
+        let current = Selected::of(tracks);
+        match &p.tracks {
+            TrackState::Unknown => {
+                if tracks.tracks.is_empty() {
+                    return;
+                }
+                let saved = self
+                    .store
+                    .track_prefs(&owner)
+                    .inspect_err(|e| tracing::warn!("cannot read the track choices: {e}"))
+                    .ok()
+                    .flatten();
+                let Some(saved) = saved else {
+                    p.tracks = TrackState::Known(current);
+                    return;
+                };
+                if let Some(id) = matching(tracks, TrackKind::Audio, &saved.audio) {
+                    self.control(Control::AudioTrack(TrackSelection::Id(id)));
+                }
+                if !saved.subtitles_on {
+                    self.control(Control::SubtitleTrack(TrackSelection::Off));
+                } else if let Some(id) = matching(tracks, TrackKind::Sub, &saved.subtitle) {
+                    self.control(Control::SubtitleTrack(TrackSelection::Id(id)));
+                }
+                p.tracks = TrackState::Settling {
+                    until: now + SETTLE,
+                    wanted: Selected {
+                        audio: matching(tracks, TrackKind::Audio, &saved.audio)
+                            .map(|_| saved.audio.clone())
+                            .or(current.audio.clone()),
+                        subtitle: if saved.subtitles_on {
+                            matching(tracks, TrackKind::Sub, &saved.subtitle)
+                                .map(|_| saved.subtitle.clone())
+                                .or(current.subtitle.clone())
+                        } else {
+                            None
+                        },
+                    },
+                };
+            }
+            TrackState::Settling { until, wanted } => {
+                if same(&current, wanted) || now >= *until {
+                    p.tracks = TrackState::Known(current);
+                }
+            }
+            TrackState::Known(known) => {
+                if current != *known {
+                    if let Err(e) =
+                        self.store
+                            .set_track_prefs(&owner, &current.prefs(), (self.now)())
+                    {
+                        tracing::warn!("cannot keep the track choices: {e}");
+                    }
+                    p.tracks = TrackState::Known(current);
+                }
+            }
+        }
+    }
+
+    fn control(&self, control: Control) {
+        if let Err(e) = self.player.control(control) {
+            tracing::warn!("the player refused a track change: {e}");
+        }
     }
 
     fn open_lock(&self) -> MutexGuard<'_, Option<(DownloadId, Vec<StreamHandle>)>> {
@@ -623,6 +795,7 @@ impl Playback {
         p.duration = snapshot.duration.or(p.duration);
         p.paused = snapshot.paused;
         p.played = p.played.max(snapshot.progress.played);
+        self.follow_tracks(p, &snapshot.tracks, now);
         let due = p
             .saved_at
             .is_none_or(|at| now.duration_since(at) >= SAVE_EVERY);
@@ -661,6 +834,13 @@ impl Playback {
             current.saved_at = Some(now);
         }
     }
+}
+
+/// Whether the tracks playing are the ones asked for: the language of
+/// each, as a name may read differently.
+fn same(current: &Selected, wanted: &Selected) -> bool {
+    let lang = |c: &Option<TrackChoice>| c.as_ref().map(|c| c.language.clone());
+    lang(&current.audio) == lang(&wanted.audio) && lang(&current.subtitle) == lang(&wanted.subtitle)
 }
 
 /// `media` from where `before` left it, with the time played before

@@ -7,7 +7,8 @@
 use std::cell::Cell;
 use std::fs;
 
-use player::{Call, FakeMedia, FakePlayer};
+use player::ipc::{Track, TrackId, TrackKind, TrackList, TrackSelection};
+use player::{Call, Control, FakeMedia, FakePlayer};
 
 use super::*;
 use crate::services::scan::video::tests::mkv;
@@ -333,4 +334,147 @@ fn the_sync_sink_writes_and_tells_the_worker() {
         rx.try_recv(),
         Ok(Command::ProgressSaved { queued: false })
     ));
+}
+
+/// Japanese and English audio, English and Spanish subtitles; the first
+/// of each playing.
+fn tracks() -> TrackList {
+    let track = |id: u16, kind, lang: &str, selected| Track {
+        id: TrackId::new(id).unwrap(),
+        kind,
+        lang: Some(lang.into()),
+        title: None,
+        default: false,
+        forced: false,
+        external: false,
+        selected,
+    };
+    TrackList {
+        tracks: vec![
+            track(1, TrackKind::Audio, "ja", true),
+            track(2, TrackKind::Audio, "en", false),
+            track(1, TrackKind::Sub, "en", true),
+            track(2, TrackKind::Sub, "es", false),
+        ],
+        truncated: false,
+    }
+}
+
+impl Fixture {
+    /// Plays `chapter` of a file with [`tracks`].
+    fn play_with_tracks(&self, chapter: ChapterId) {
+        self.player
+            .script(FakeMedia::lasting(1440.0).with_tracks(tracks()));
+        self.playback
+            .play_chapter(chapter, "Example Anime - 2")
+            .unwrap();
+        self.pump(Duration::from_secs(1));
+    }
+
+    fn track_calls(&self) -> Vec<Control> {
+        self.player
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::Control(c @ (Control::AudioTrack(_) | Control::SubtitleTrack(_))) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn work(&self) -> TrackPrefsOwner {
+        TrackPrefsOwner::Work(self.store.works(None).unwrap()[0].id)
+    }
+}
+
+fn id(n: u16) -> TrackSelection {
+    TrackSelection::Id(TrackId::new(n).unwrap())
+}
+
+/// Tracks the user picks are kept for the work, and asked for when its
+/// next episode loads; nothing is asked for before any were picked.
+#[test]
+fn tracks_the_user_picks_are_kept_for_the_work() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    fx.play_with_tracks(two);
+    assert_eq!(fx.track_calls(), [], "nothing saved yet");
+    assert_eq!(fx.store.track_prefs(&fx.work()).unwrap(), None);
+    fx.player.control(Control::AudioTrack(id(2))).unwrap();
+    fx.player.control(Control::SubtitleTrack(id(2))).unwrap();
+    fx.pump(Duration::from_secs(1));
+    let kept = fx.store.track_prefs(&fx.work()).unwrap().expect("kept");
+    assert_eq!(kept.audio.language.as_deref(), Some("en"));
+    assert_eq!(kept.subtitle.language.as_deref(), Some("es"));
+    assert!(kept.subtitles_on);
+
+    let before = fx.track_calls().len();
+    fx.play_with_tracks(two);
+    assert_eq!(
+        fx.track_calls()[before..],
+        [Control::AudioTrack(id(2)), Control::SubtitleTrack(id(2))]
+    );
+    fx.pump(Duration::from_secs(3));
+    assert_eq!(fx.store.track_prefs(&fx.work()).unwrap(), Some(kept));
+}
+
+/// Subtitles turned off stay off.
+#[test]
+fn subtitles_turned_off_stay_off() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    fx.play_with_tracks(two);
+    fx.player
+        .control(Control::SubtitleTrack(TrackSelection::Off))
+        .unwrap();
+    fx.pump(Duration::from_secs(1));
+    let kept = fx.store.track_prefs(&fx.work()).unwrap().expect("kept");
+    assert!(!kept.subtitles_on);
+    let before = fx.track_calls().len();
+    fx.play_with_tracks(two);
+    assert_eq!(
+        fx.track_calls()[before..],
+        [
+            Control::AudioTrack(id(1)),
+            Control::SubtitleTrack(TrackSelection::Off)
+        ]
+    );
+}
+
+/// A saved language the file does not have leaves mpv's choice.
+#[test]
+fn a_language_the_file_lacks_leaves_the_players_choice() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    fx.store
+        .set_track_prefs(
+            &fx.work(),
+            &TrackPrefs {
+                audio: TrackChoice {
+                    language: Some("fr".into()),
+                    name: None,
+                },
+                subtitle: TrackChoice {
+                    language: Some("de".into()),
+                    name: None,
+                },
+                subtitles_on: true,
+            },
+            Timestamp::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
+    fx.play_with_tracks(two);
+    assert_eq!(fx.track_calls(), []);
+    fx.pump(Duration::from_secs(3));
+    assert_eq!(
+        fx.store
+            .track_prefs(&fx.work())
+            .unwrap()
+            .unwrap()
+            .audio
+            .language
+            .as_deref(),
+        Some("fr"),
+        "not overwritten by what mpv chose"
+    );
 }
