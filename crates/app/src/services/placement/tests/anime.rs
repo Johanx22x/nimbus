@@ -751,6 +751,7 @@ fn playback_moves_to_the_chapters_the_scan_made() {
                 index,
                 EpisodeProgress {
                     position: Some(PlaybackPosition::from_millis(position, 1_440_000).unwrap()),
+                    played_ms: None,
                     watched,
                     updated_at: at,
                 },
