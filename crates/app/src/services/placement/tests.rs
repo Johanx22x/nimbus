@@ -945,3 +945,29 @@ fn the_engine_restarting_never_changes_the_library_copy() {
     assert!(fx.placement.delete(&download));
     assert!(!placed.exists(), "still as placed, so deleted");
 }
+
+#[test]
+fn removal_never_follows_a_work_folder_replaced_by_a_link() {
+    let fx = Fx::new();
+    let id = fx.add(
+        31,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(1))],
+    );
+    fx.placement.place(id).unwrap();
+    let name = fx.files(id)[0].placed.as_ref().unwrap().path.clone();
+    // The user moved the work folder out of the downloads folder (times
+    // kept) and left a link to it in its place.
+    let moved = fx.dir.path().join("Moved");
+    fs::rename(fx.manga().join("Example Manga"), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, fx.manga().join("Example Manga")).unwrap();
+    let outside = moved.join(name.file_name().unwrap());
+    let download = fx.removed(id);
+    fx.placement.delete(&download);
+    assert!(
+        outside.exists(),
+        "deleted a file outside the downloads folder"
+    );
+    assert!(moved.is_dir());
+}

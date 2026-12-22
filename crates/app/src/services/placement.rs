@@ -48,7 +48,9 @@
 //! - **Removal with the library copy** ([`LibraryCopy::delete`])
 //!   deletes only recorded files that are still what was placed (size,
 //!   modification time and content hash), and then the folders placement
-//!   created, if they are empty.
+//!   created, if they are empty. Every folder on the way is opened
+//!   without following a link, and a file is unlinked only if its name
+//!   still holds the file that was checked.
 //!
 //! Every call blocks on the disk and the database: run them off the UI
 //! thread. [`Hooks::files_complete`] starts a thread of its own.
@@ -794,12 +796,11 @@ impl LibraryCopy for Placement {
         let mut folders = BTreeSet::new();
         let mut deleted = false;
         for f in &files {
-            let (rel, still_ours) = match (&f.placed, &f.intent) {
-                (Some(placed), _) => (&placed.path, still_placed(root, f, placed)),
+            let rel = match (&f.placed, &f.intent) {
+                (Some(placed), _) => &placed.path,
                 (None, Some(intent)) => {
                     remove_part(root, intent, download.id, f.index);
-                    let ours = ours(&engine.join(&f.rel_path), f.size, &root.join(intent));
-                    (intent, ours.is_ok_and(|h| h.is_some()))
+                    intent
                 }
                 (None, None) => continue,
             };
@@ -809,12 +810,21 @@ impl LibraryCopy for Placement {
                     .filter(|a| !a.as_os_str().is_empty())
                     .map(Path::to_owned),
             );
-            if !still_ours {
-                continue;
-            }
-            match std::fs::remove_file(root.join(rel)) {
-                Ok(()) => deleted = true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            let removed = if let Some(placed) = &f.placed {
+                delete_if(root, rel, |file, meta| {
+                    still_placed(file, meta, f.size, placed)
+                })
+            } else {
+                // Only the intent: ours if it is the engine's copy.
+                let Some(hash) = engine_hash(&engine.join(&f.rel_path), f.size) else {
+                    continue;
+                };
+                delete_if(root, rel, |file, meta| {
+                    meta.len() == f.size && digest(file, None).is_ok_and(|h| h == hash)
+                })
+            };
+            match removed {
+                Ok(gone) => deleted |= gone,
                 Err(e) => {
                     tracing::warn!(
                         "cannot delete a placed file of {}: {}",
@@ -837,10 +847,7 @@ impl LibraryCopy for Placement {
             .collect();
         folders.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
         for folder in folders {
-            let gone = match std::fs::remove_dir(root.join(&folder)) {
-                Ok(()) => true,
-                Err(e) => e.kind() == io::ErrorKind::NotFound,
-            };
+            let gone = remove_empty_dir(root, &folder);
             if gone
                 && let Err(e) = self
                     .store
@@ -957,7 +964,7 @@ fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     )?)
 }
 
-fn open_dir_at(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Errno> {
+fn open_dir_at<P: rustix::path::Arg>(parent: &OwnedFd, name: P) -> Result<OwnedFd, Errno> {
     rustix::fs::openat(
         parent,
         name,
@@ -968,20 +975,82 @@ fn open_dir_at(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Errno> {
 
 /// The folder at `rel` from `root`, each step opened without following
 /// a link.
-fn open_rel_dir(root: &Path, rel: &Path) -> io::Result<OwnedFd> {
-    let mut dir = open_dir(root)?;
+fn open_rel_dir(root: &Path, rel: &Path) -> Result<OwnedFd, Errno> {
+    let mut dir = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
     for part in rel.components() {
         let Component::Normal(name) = part else {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(Errno::INVAL);
         };
-        dir = rustix::fs::openat(
-            &dir,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
+        dir = open_dir_at(&dir, name)?;
     }
     Ok(dir)
+}
+
+/// Deletes the file at `rel` from `root` if `ours` says, from the file
+/// itself, that it is still Teno's. No link is followed on the way, nor
+/// at the file, and the name is unlinked only if it still holds the file
+/// that was checked. Whether it was deleted; `false` when there is no
+/// such file, or it is not ours.
+fn delete_if(
+    root: &Path,
+    rel: &Path,
+    ours: impl FnOnce(&File, &std::fs::Metadata) -> bool,
+) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(name) = rel.file_name() else {
+        return Ok(false);
+    };
+    let dir = match open_rel_dir(root, rel.parent().unwrap_or(Path::new(""))) {
+        Ok(dir) => dir,
+        // Gone, or a link or something else in the way: not ours.
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let file = match rustix::fs::openat(
+        &dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || !ours(&file, &meta) {
+        return Ok(false);
+    }
+    // The name may have been given to another file while this one was
+    // read: only the one checked goes.
+    match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(now) if (now.st_dev, now.st_ino) == (meta.dev(), meta.ino()) => {}
+        Ok(_) | Err(Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    match rustix::fs::unlinkat(&dir, name, AtFlags::empty()) {
+        Ok(()) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Removes the folder at `rel` from `root` if it is empty, no link
+/// followed on the way. Whether it is gone now.
+fn remove_empty_dir(root: &Path, rel: &Path) -> bool {
+    let Some(name) = rel.file_name() else {
+        return false;
+    };
+    match open_rel_dir(root, rel.parent().unwrap_or(Path::new(""))) {
+        Ok(dir) => matches!(
+            rustix::fs::unlinkat(&dir, name, AtFlags::REMOVEDIR),
+            Ok(()) | Err(Errno::NOENT)
+        ),
+        Err(e) => e == Errno::NOENT,
+    }
 }
 
 /// Whether anything at all, a dangling link included, has `name` in `dir`.
@@ -1044,17 +1113,26 @@ fn ours(source: &Path, size: u64, placed: &Path) -> io::Result<Option<ContentHas
     Ok((a == b).then_some(a))
 }
 
-/// Whether a placed file is still what was placed: size, modification
-/// time and content.
-fn still_placed(root: &Path, f: &DownloadFile, placed: &PlacedFile) -> bool {
-    let path = root.join(&placed.path);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return false;
-    };
+/// Whether the open placed file `file` is still what was placed: size,
+/// modification time and content.
+fn still_placed(file: &File, meta: &std::fs::Metadata, size: u64, placed: &PlacedFile) -> bool {
     meta.is_file()
-        && meta.len() == f.size
-        && modified(&path).is_ok_and(|m| m == placed.modified)
-        && hash_path(&path).is_ok_and(|h| h == placed.hash)
+        && meta.len() == size
+        && meta
+            .modified()
+            .map_or(Timestamp::EPOCH, Timestamp::from_system_time)
+            == placed.modified
+        && digest(file, None).is_ok_and(|h| h == placed.hash)
+}
+
+/// The digest of the engine's copy at `source`, when it is a file of
+/// `size` bytes.
+fn engine_hash(source: &Path, size: u64) -> Option<ContentHash> {
+    let meta = std::fs::symlink_metadata(source).ok()?;
+    if !meta.is_file() || meta.len() != size {
+        return None;
+    }
+    hash_path(source).ok()
 }
 
 /// Makes `name` in `dir` a copy of the engine's file `source` of `size`
