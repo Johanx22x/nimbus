@@ -9,9 +9,11 @@
 //! names: season, episodes, kind, tags, group and CRC32; [`matching`]
 //! scores parsed manga release names against a work's titles and
 //! compares what they cover with the library; [`episodes`] turns parsed
-//! anime numbers into the domain's episode types.
+//! anime numbers into the domain's episode types; [`episode_match`]
+//! says which tracker entry and episodes an anime release covers.
 
 pub mod anime;
+pub mod episode_match;
 pub mod episodes;
 pub mod manga;
 pub mod matching;
