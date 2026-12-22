@@ -21,6 +21,15 @@ quick-xml = "0.42.0"
 thiserror = "2.0.21"
 url = "2.5.9"
 zeroize = "1"
+# Feed requests: the same HTTPS stack as `tracker` and `fetch` (blocking
+# ureq over rustls, the platform verifier, the aws-lc-rs provider; no
+# gzip, no cookies). Our own resolver checks every address it connects to.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+
+[features]
+# `fake::FakeFeed`, an in-memory feed for other crates' tests.
+test-support = []
 
 [dev-dependencies]
 proptest = "1.12.0"

@@ -1,0 +1,606 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Searching the user's feeds.
+//!
+//! A [`Feed`] runs one query and returns [`Release`]s: items that passed
+//! the [link rules](crate::link), each with the link it may be fetched
+//! by. [`HttpFeed`] is the real one, over the network rules of
+//! [`Network`]; `FakeFeed` (behind the `test-support` feature) answers
+//! from memory. [`search_all`] queries several feeds at once and hands
+//! each feed's answer, or its error, back on its own.
+//!
+//! Every call blocks: run it on a worker thread. One feed runs one
+//! request at a time, and all feeds share a [`Limiter`] that bounds how
+//! many requests are in flight at once, so a search across many feeds
+//! stays polite to each server and to the user's connection.
+//!
+//! The key never leaves [`ApiKey`] and the expanded URL: errors carry no
+//! URL, server text is redacted ([`crate::template::redact`]) before it
+//! is kept, and no type here prints a URL with its query.
+
+use std::fmt;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use url::Url;
+
+use crate::Limits;
+use crate::feed::{self, FeedError, FeedItem, FeedKind};
+use crate::link::{self, DropCounts, ReleaseLink};
+use crate::net::Client;
+pub use crate::net::{MAX_REDIRECTS, Network};
+use crate::template::{ApiKey, Placeholder, TemplateError, TemplateValues, UrlTemplate, redact};
+
+#[cfg(test)]
+mod tests;
+
+/// Requests in flight at once across every feed, by default.
+pub const DEFAULT_MAX_REQUESTS: usize = 4;
+/// Titles a [`TestReport`] shows, at most.
+pub const TEST_SAMPLE: usize = 5;
+
+/// Time and size bounds for one feed request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchLimits {
+    /// Name resolution and TCP connect, each.
+    pub connect_timeout: Duration,
+    /// The longest wait for any single read or write.
+    pub read_timeout: Duration,
+    /// The whole request, redirects and body included.
+    pub total_timeout: Duration,
+    /// The parser's bounds; the body is capped at
+    /// [`Limits::max_document_bytes`] while it streams.
+    pub parse: Limits,
+}
+
+impl Default for FetchLimits {
+    /// Connect 10 s, each read 15 s, the whole answer 30 s; the parser's
+    /// default bounds (8 MiB).
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(15),
+            total_timeout: Duration::from_secs(30),
+            parse: Limits::DEFAULT,
+        }
+    }
+}
+
+/// What to search for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query {
+    /// The search text. A feed whose template has no `{query}` is
+    /// fetched as is and its items filtered on this text.
+    pub text: String,
+    /// A season number, for `{season}`.
+    pub season: Option<u32>,
+    /// An episode number, for `{episode}`.
+    pub episode: Option<u32>,
+}
+
+impl Query {
+    /// A query for `text` alone.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// One item that passed the link rules.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    /// The item, its `link` cleared (the kept link is [`Release::link`])
+    /// and the feed's key redacted from its text fields.
+    pub item: FeedItem,
+    /// Where its torrent comes from.
+    pub link: ReleaseLink,
+}
+
+/// What one feed answered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchResults {
+    /// The format the answer was read as.
+    pub kind: FeedKind,
+    /// The items kept, in document order.
+    pub releases: Vec<Release>,
+    /// Items dropped by the link rules, per reason.
+    pub dropped: DropCounts,
+    /// Items the parser dropped for having no title or link at all.
+    pub skipped: usize,
+    /// Items of a feed without `{query}` left out for not matching the
+    /// query text.
+    pub filtered: usize,
+    /// The parser's item cap was reached.
+    pub truncated: bool,
+    /// A syntax error ended the document early.
+    pub incomplete: bool,
+}
+
+/// What a feed's "Test" button shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TestReport {
+    /// The format the answer was read as.
+    pub kind: FeedKind,
+    /// Items kept.
+    pub kept: usize,
+    /// Items dropped by the link rules, per reason.
+    pub dropped: DropCounts,
+    /// Items the parser dropped.
+    pub skipped: usize,
+    /// The parser's item cap was reached.
+    pub truncated: bool,
+    /// A syntax error ended the document early.
+    pub incomplete: bool,
+    /// The first titles kept, at most [`TEST_SAMPLE`].
+    pub sample: Vec<String>,
+}
+
+impl From<&SearchResults> for TestReport {
+    fn from(r: &SearchResults) -> Self {
+        Self {
+            kind: r.kind,
+            kept: r.releases.len(),
+            dropped: r.dropped,
+            skipped: r.skipped,
+            truncated: r.truncated,
+            incomplete: r.incomplete,
+            sample: r
+                .releases
+                .iter()
+                .take(TEST_SAMPLE)
+                .map(|r| r.item.title.clone())
+                .collect(),
+        }
+    }
+}
+
+/// Why a redirect was not followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectError {
+    /// More than [`MAX_REDIRECTS`].
+    TooMany,
+    /// To another scheme (`https` to `http` or the reverse).
+    SchemeChanged,
+    /// A `Location` that is not a URL.
+    Invalid,
+}
+
+impl fmt::Display for RedirectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooMany => "too many redirects",
+            Self::SchemeChanged => "to another scheme",
+            Self::Invalid => "to an address that is not valid",
+        })
+    }
+}
+
+/// Why a search failed. None of these hold a URL or a key.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SearchError {
+    /// The template could not be filled in (a key is missing, a value is
+    /// too long).
+    #[error("the feed address could not be built: {0}")]
+    Template(TemplateError),
+    /// Plain `http` to a feed that is not allowed it.
+    #[error("this feed must use https")]
+    PlainHttp,
+    /// Not an `http` or `https` URL, or one with credentials.
+    #[error("the feed address is not a valid https address")]
+    BadUrl,
+    /// A public feed reached for this machine or the local network.
+    #[error("the feed's address is on this computer or the local network")]
+    LocalAddress,
+    /// A local feed reached for an address outside the local network.
+    #[error("the feed's address is not on this computer or the local network")]
+    NotLocal,
+    /// A redirect the rules do not follow.
+    #[error("the feed redirected in a way that is not followed: {0}")]
+    Redirect(RedirectError),
+    /// 401 or 403: the key is probably wrong.
+    #[error("the feed refused access (HTTP {0}); check its key")]
+    Unauthorized(u16),
+    /// 429.
+    #[error("the feed asks to slow down; try again later")]
+    RateLimited,
+    /// Another status that is not success.
+    #[error("the feed answered with HTTP {0}")]
+    Status(u16),
+    /// The body is over the parser's document limit.
+    #[error("the feed's answer is over {limit} bytes")]
+    TooLarge {
+        /// The limit, in bytes.
+        limit: usize,
+    },
+    /// A `Content-Type` that is not a feed, as the server gave it
+    /// (token characters only, at most 64).
+    #[error("the feed answered with {0}, not a feed")]
+    ContentType(String),
+    /// A timeout, connecting or reading.
+    #[error("the feed did not answer in time")]
+    Timeout,
+    /// The name did not resolve or nothing answered.
+    #[error("the feed could not be reached")]
+    Unreachable,
+    /// The TLS handshake or certificate check failed.
+    #[error("the feed's secure connection failed")]
+    Tls,
+    /// Any other transport failure.
+    #[error("the connection to the feed failed")]
+    Connection,
+    /// The answer is not a feed, or is the indexer's error document
+    /// (its description with the key redacted).
+    #[error("{0}")]
+    Feed(FeedError),
+    /// The feed's code failed unexpectedly; other feeds are unaffected.
+    #[error("the feed failed unexpectedly")]
+    Failed,
+}
+
+/// A feed that can be searched.
+pub trait Feed: Send + Sync {
+    /// The caller's id for the feed, copied into every item.
+    fn id(&self) -> &str;
+    /// The user's name for the feed.
+    fn name(&self) -> &str;
+    /// Whether [`search_all`] queries it.
+    fn enabled(&self) -> bool;
+    /// Runs one query.
+    ///
+    /// # Errors
+    ///
+    /// A [`SearchError`]; it concerns this feed only.
+    fn search(&self, query: &Query) -> Result<SearchResults, SearchError>;
+    /// Runs one query and sums up what came back, for the feed editor.
+    ///
+    /// # Errors
+    ///
+    /// As [`Feed::search`].
+    fn test(&self, query: &Query) -> Result<TestReport, SearchError> {
+        self.search(query).map(|r| TestReport::from(&r))
+    }
+}
+
+/// Bounds the requests in flight across feeds. Clones share the count.
+#[derive(Clone)]
+pub struct Limiter(Arc<LimiterInner>);
+
+struct LimiterInner {
+    max: usize,
+    busy: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl fmt::Debug for Limiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Limiter").field("max", &self.0.max).finish()
+    }
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_REQUESTS)
+    }
+}
+
+impl Limiter {
+    /// A limiter of `max` requests at once (at least one).
+    #[must_use]
+    pub fn new(max: usize) -> Self {
+        Self(Arc::new(LimiterInner {
+            max: max.max(1),
+            busy: Mutex::new(0),
+            freed: Condvar::new(),
+        }))
+    }
+
+    /// Waits for a free slot; the slot is given back when the guard drops.
+    fn acquire(&self) -> Slot<'_> {
+        let mut busy = self.0.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        while *busy >= self.0.max {
+            busy = self
+                .0
+                .freed
+                .wait(busy)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *busy += 1;
+        Slot(&self.0)
+    }
+}
+
+struct Slot<'a>(&'a LimiterInner);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        *busy -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// A feed as the user configured it.
+#[derive(Clone)]
+pub struct FeedConfig {
+    /// The caller's id for the feed.
+    pub id: String,
+    /// The user's name for it.
+    pub name: String,
+    /// Its URL template.
+    pub template: UrlTemplate,
+    /// Its key, for `{apikey}`.
+    pub api_key: Option<ApiKey>,
+    /// Torznab category ids, sent comma separated in `{category}`.
+    pub categories: Vec<u32>,
+    /// Which addresses it may reach; see [`Network::of`].
+    pub network: Network,
+    /// Whether [`search_all`] queries it.
+    pub enabled: bool,
+}
+
+impl fmt::Debug for FeedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FeedConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("template", &self.template)
+            .field("api_key", &self.api_key)
+            .field("categories", &self.categories)
+            .field("network", &self.network)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+/// A feed over HTTP.
+pub struct HttpFeed {
+    config: FeedConfig,
+    client: Client,
+    limiter: Limiter,
+    /// Held for the whole of a request: one at a time per feed.
+    turn: Mutex<()>,
+    parse: Limits,
+}
+
+impl fmt::Debug for HttpFeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpFeed")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpFeed {
+    /// A feed that shares `limiter` with the others.
+    ///
+    /// # Errors
+    ///
+    /// [`SearchError::Template`] when the template needs a key and none
+    /// is given; the address errors of a request when the template's own
+    /// host or scheme is not one `config.network` allows.
+    pub fn new(
+        config: FeedConfig,
+        limiter: Limiter,
+        limits: FetchLimits,
+    ) -> Result<Self, SearchError> {
+        let client = Client::new(config.network, limits);
+        Self::with_client(config, limiter, limits, client)
+    }
+
+    #[cfg(test)]
+    fn with_test_net(
+        config: FeedConfig,
+        limiter: Limiter,
+        limits: FetchLimits,
+        test: crate::net::TestNet,
+    ) -> Result<Self, SearchError> {
+        let client = Client::with_test_net(config.network, limits, test);
+        Self::with_client(config, limiter, limits, client)
+    }
+
+    fn with_client(
+        config: FeedConfig,
+        limiter: Limiter,
+        limits: FetchLimits,
+        client: Client,
+    ) -> Result<Self, SearchError> {
+        if config.template.uses(Placeholder::ApiKey) && config.api_key.is_none() {
+            return Err(SearchError::Template(TemplateError::MissingApiKey));
+        }
+        let origin = Url::parse(config.template.origin()).map_err(|_| SearchError::BadUrl)?;
+        client.precheck(&origin)?;
+        Ok(Self {
+            config,
+            client,
+            limiter,
+            turn: Mutex::new(()),
+            parse: limits.parse,
+        })
+    }
+
+    /// The configuration it was built with.
+    #[must_use]
+    pub fn config(&self) -> &FeedConfig {
+        &self.config
+    }
+
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn run(&self, query: &Query) -> Result<SearchResults, SearchError> {
+        let config = &self.config;
+        let key = config.api_key.as_ref();
+        let categories = config
+            .categories
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let plain = !config.template.uses(Placeholder::Query);
+        let values = TemplateValues {
+            query: (!plain).then_some(query.text.as_str()),
+            season: query.season,
+            episode: query.episode,
+            category: (!categories.is_empty()).then_some(categories.as_str()),
+            api_key: key,
+        };
+        let expanded = config
+            .template
+            .expand(&values)
+            .map_err(SearchError::Template)?;
+        let url = Url::parse(expanded.expose()).map_err(|_| SearchError::BadUrl)?;
+        let body = {
+            let _turn = self.turn();
+            let _slot = self.limiter.acquire();
+            self.client.get(&url)?
+        };
+        let parsed = feed::parse(&body, &config.id, &self.parse).map_err(|e| match e {
+            FeedError::Indexer { code, description } => SearchError::Feed(FeedError::Indexer {
+                code: scrub(&code, key),
+                description: scrub(&description, key),
+            }),
+            other => SearchError::Feed(other),
+        })?;
+        Ok(keep(
+            parsed,
+            &url,
+            key,
+            plain.then_some(query.text.as_str()),
+        ))
+    }
+}
+
+impl Feed for HttpFeed {
+    fn id(&self) -> &str {
+        &self.config.id
+    }
+
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    fn search(&self, query: &Query) -> Result<SearchResults, SearchError> {
+        self.run(query)
+    }
+}
+
+/// `text` with `key` redacted, if there is one.
+fn scrub(text: &str, key: Option<&ApiKey>) -> String {
+    key.map_or_else(|| text.to_owned(), |k| redact(text, k))
+}
+
+/// Applies the link rules (and, for a feed without `{query}`, the
+/// client-side filter on `filter`) to a parsed feed. `url` is the URL it
+/// was requested at.
+fn keep(
+    parsed: feed::Feed,
+    url: &Url,
+    key: Option<&ApiKey>,
+    filter: Option<&str>,
+) -> SearchResults {
+    let mut out = SearchResults {
+        kind: parsed.kind,
+        releases: Vec::with_capacity(parsed.items.len()),
+        dropped: DropCounts::default(),
+        skipped: parsed.skipped,
+        filtered: 0,
+        truncated: parsed.truncated,
+        incomplete: parsed.incomplete,
+    };
+    for mut item in parsed.items {
+        if let Some(text) = filter
+            && !matches_query(&item.title, text)
+        {
+            out.filtered += 1;
+            continue;
+        }
+        match link::choose(&item, url, key) {
+            Ok(link) => {
+                item.link = None;
+                if let Some(k) = key {
+                    item.title = redact(&item.title, k);
+                    item.guid = item.guid.map(|g| redact(&g, k));
+                    for c in &mut item.categories {
+                        *c = redact(c, k);
+                    }
+                    for (name, value) in &mut item.attributes {
+                        *name = redact(name, k);
+                        *value = redact(value, k);
+                    }
+                }
+                out.releases.push(Release { item, link });
+            }
+            Err(reason) => out.dropped.add(reason),
+        }
+    }
+    out
+}
+
+/// Whether `title` holds every word of `query`, ignoring case and
+/// punctuation. An empty query matches everything.
+#[must_use]
+pub fn matches_query(title: &str, query: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let title = words(title);
+    words(query).iter().all(|w| title.contains(w))
+}
+
+/// One feed's answer from [`search_all`].
+#[derive(Debug)]
+pub struct FeedOutcome {
+    /// Its position in the slice given to [`search_all`].
+    pub index: usize,
+    /// Its id.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// What it answered.
+    pub result: Result<SearchResults, SearchError>,
+}
+
+/// Runs `query` on every enabled feed of `feeds` at once and calls `each`
+/// with each feed's outcome as soon as it is in, on the calling thread.
+/// A slow feed never delays another's outcome; one failing, even by
+/// panicking, never affects another. Returns once every feed is done.
+/// Requests still go through each feed's own turn and the shared
+/// [`Limiter`].
+pub fn search_all(feeds: &[&dyn Feed], query: &Query, mut each: impl FnMut(FeedOutcome)) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for (index, feed) in feeds.iter().enumerate() {
+            if !feed.enabled() {
+                continue;
+            }
+            let tx = tx.clone();
+            scope.spawn(move || {
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| feed.search(query)))
+                        .unwrap_or(Err(SearchError::Failed));
+                let _ = tx.send(FeedOutcome {
+                    index,
+                    id: feed.id().to_owned(),
+                    name: feed.name().to_owned(),
+                    result,
+                });
+            });
+        }
+        drop(tx);
+        for outcome in rx {
+            each(outcome);
+        }
+    });
+}
