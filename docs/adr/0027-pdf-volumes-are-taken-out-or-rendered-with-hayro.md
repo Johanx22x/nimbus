@@ -117,7 +117,9 @@ decided, combining extraction and rendering:
   the library would open: the guard could not see its streams. There is
   no password prompt.
 - **Threads.** A render runs on a thread of its own (16 MiB stack),
-  at most two per book, and fails the page after 10 s. hayro cannot be
+  at most two per book and four in the whole process (covers open book
+  after book, and a stuck render keeps its thread, a core and its book's
+  file in memory), and fails the page after 10 s. hayro cannot be
   stopped midway, so a render that timed out keeps its slot until it
   ends. The reader view says which pages it still wants
   (`PageSource::want`); a page left behind while it waits for a slot

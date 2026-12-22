@@ -19,7 +19,8 @@
 //! declared size. A render that takes longer than
 //! [`PdfLimits::render_timeout_ms`] fails the page; the library cannot be
 //! stopped midway, so its thread finishes on its own and at most
-//! [`MAX_RENDERS`] run at once per book, stuck ones included. Pages the
+//! [`MAX_RENDERS`] run at once per book and [`MAX_RENDERS_IN_ALL`] in the
+//! process, stuck ones included. Pages the
 //! reader stops wanting ([`PageSource::want`]) are dropped while they wait
 //! for a render slot. A panic in the library fails the page or the open.
 
@@ -31,9 +32,9 @@ use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
@@ -48,6 +49,31 @@ use page::Extracted;
 
 /// Renders running at once for one book, stuck ones included.
 pub const MAX_RENDERS: usize = 2;
+
+/// Renders running at once in the whole process, stuck ones included: a
+/// render that timed out keeps its thread, a core and its book's file in
+/// memory until it ends, and covers open one book after another.
+pub const MAX_RENDERS_IN_ALL: usize = 4;
+
+/// The render slots every book shares.
+static POOL: LazyLock<Arc<Pool>> = LazyLock::new(|| Arc::new(Pool::new(MAX_RENDERS_IN_ALL)));
+
+/// Render slots shared by books: how many run in all, and the limit.
+pub(crate) struct Pool {
+    running: Mutex<usize>,
+    freed: Condvar,
+    size: usize,
+}
+
+impl Pool {
+    pub(crate) fn new(size: usize) -> Self {
+        Self {
+            running: Mutex::new(0),
+            freed: Condvar::new(),
+            size,
+        }
+    }
+}
 
 /// How often a wait for a render looks at the clock and at what the
 /// reader still wants.
@@ -76,9 +102,10 @@ struct Shared {
     pdf: Pdf,
     pdf_limits: PdfLimits,
     image_limits: ImageLimits,
-    /// Renders running now, finished or not.
-    running: Mutex<usize>,
-    freed: Condvar,
+    /// Renders of this book running now, finished or not; changed only
+    /// under the pool's lock.
+    running: AtomicUsize,
+    pool: Arc<Pool>,
     /// The pages the reader wants, and a count of how often it said so.
     wanted: Mutex<Range<usize>>,
     wanted_generation: AtomicU64,
@@ -154,13 +181,23 @@ impl PdfSource {
                 pdf,
                 pdf_limits,
                 image_limits: ImageLimits::default(),
-                running: Mutex::new(0),
-                freed: Condvar::new(),
+                running: AtomicUsize::new(0),
+                pool: Arc::clone(&POOL),
                 wanted: Mutex::new(0..usize::MAX),
                 wanted_generation: AtomicU64::new(0),
             }),
             pages,
         })
+    }
+
+    /// Shares render slots with the books of `pool` instead of every
+    /// other book's.
+    #[cfg(test)]
+    fn with_pool(mut self, pool: Arc<Pool>) -> Self {
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            shared.pool = pool;
+        }
+        self
     }
 
     /// Holds images to `limits` instead of the defaults.
@@ -249,27 +286,26 @@ fn render_on_thread(
     let deadline = Instant::now() + Duration::from_millis(limit_ms);
     let timeout = ReaderError::RenderTimeout { index, limit_ms };
     {
-        let mut running = shared
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        while *running >= MAX_RENDERS {
+        let pool = &shared.pool;
+        let mut all = pool.running.lock().unwrap_or_else(PoisonError::into_inner);
+        while *all >= pool.size || shared.running.load(Ordering::SeqCst) >= MAX_RENDERS {
             if shared.dropped(index, asked) {
                 return Err(ReaderError::Cancelled { index });
             }
             if Instant::now() >= deadline {
                 return Err(timeout);
             }
-            running = shared
+            all = pool
                 .freed
-                .wait_timeout(running, TICK)
+                .wait_timeout(all, TICK)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
         if shared.dropped(index, asked) {
             return Err(ReaderError::Cancelled { index });
         }
-        *running += 1;
+        *all += 1;
+        shared.running.fetch_add(1, Ordering::SeqCst);
     }
     let slot = Slot(Arc::clone(shared));
     let (send, receive) = mpsc::channel();
@@ -313,13 +349,17 @@ struct Slot(Arc<Shared>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut running = self
-            .0
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *running = running.saturating_sub(1);
-        self.0.freed.notify_one();
+        let pool = &self.0.pool;
+        let mut all = pool.running.lock().unwrap_or_else(PoisonError::into_inner);
+        *all = all.saturating_sub(1);
+        // Changed only under the pool's lock, held here.
+        let book = &self.0.running;
+        book.store(
+            book.load(Ordering::SeqCst).saturating_sub(1),
+            Ordering::SeqCst,
+        );
+        // Waiters for any book may now find a slot.
+        pool.freed.notify_all();
     }
 }
 
@@ -439,8 +479,43 @@ mod tests {
     }
 
     fn set_running(book: &PdfSource, n: usize) {
-        *book.shared.running.lock().unwrap() = n;
-        book.shared.freed.notify_all();
+        let _all = book.shared.pool.running.lock().unwrap();
+        book.shared.running.store(n, Ordering::SeqCst);
+        book.shared.pool.freed.notify_all();
+    }
+
+    fn set_pool(pool: &Pool, n: usize) {
+        *pool.running.lock().unwrap() = n;
+        pool.freed.notify_all();
+    }
+
+    #[test]
+    fn books_share_the_process_render_slots() {
+        let pool = Arc::new(Pool::new(1));
+        let limits = BookLimits {
+            pdf: PdfLimits {
+                render_timeout_ms: 300,
+                ..PdfLimits::default()
+            },
+            ..BookLimits::default()
+        };
+        let book = |pool: &Arc<Pool>| {
+            PdfSource::from_bytes(tiny(), limits)
+                .unwrap()
+                .with_pool(Arc::clone(pool))
+        };
+        let (first, second) = (book(&pool), book(&pool));
+        // Another book's render holds the only slot: this one waits, and
+        // fails when its time is up.
+        set_pool(&pool, 1);
+        assert!(matches!(
+            second.read_page(0),
+            Err(ReaderError::RenderTimeout { .. })
+        ));
+        set_pool(&pool, 0);
+        assert!(first.read_page(0).is_ok());
+        assert!(second.read_page(0).is_ok());
+        assert_eq!(*pool.running.lock().unwrap(), 0);
     }
 
     #[test]
@@ -477,7 +552,7 @@ mod tests {
             Err(ReaderError::RenderTimeout { .. })
         ));
         let started = Instant::now();
-        while *book.shared.running.lock().unwrap() > 0 {
+        while book.shared.running.load(Ordering::SeqCst) > 0 {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
                 "slot never freed"

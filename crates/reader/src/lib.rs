@@ -50,7 +50,7 @@ pub use folder::FolderSource;
 pub use limits::{BookLimits, ImageLimits, PdfLimits};
 pub use loader::{LoaderConfig, PageLoader, ReadyCallback};
 pub use natural::natural_cmp;
-pub use pdf::{MAX_RENDERS, PdfSource, is_pdf};
+pub use pdf::{MAX_RENDERS, MAX_RENDERS_IN_ALL, PdfSource, is_pdf};
 pub use source::{Direction, Page, PageSource};
 
 /// Opens a regular file for reading without following a link at the
