@@ -1,3 +1,5 @@
+// Modified by the Teno contributors: HTTP announces and UDP tracker
+// addresses go through the host's hooks (TENO-PATCH.md).
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
@@ -34,6 +36,8 @@ pub struct TrackerComms {
     tx: Sender,
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
+    // Teno patch: unused, HTTP announces go through the hooks.
+    #[allow(dead_code)]
     reqwest_client: reqwest::Client,
     key: u32,
 }
@@ -105,7 +109,11 @@ enum UdpTrackerResolveResult {
 async fn udp_tracker_to_socket_addrs(
     host: url::Host<&str>,
     port: u16,
+    peer_id: Id20,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
+    // Teno patch: only addresses the hooks allow.
+    let hooks = crate::teno_hooks::hooks()?;
+    let allowed = |addr: SocketAddr| hooks.udp_target_allowed(peer_id, addr);
     let res = match host {
         url::Host::Domain(name) => {
             // Use the first IPv4 and the first IPv6 addresses only.
@@ -115,6 +123,7 @@ async fn udp_tracker_to_socket_addrs(
             for addr in tokio::net::lookup_host((name, port))
                 .await
                 .with_context(|| format!("error looking up hostname {name}"))?
+                .filter(|addr| allowed(*addr))
             {
                 match (v4, v6, addr) {
                     (None, _, SocketAddr::V4(addr)) => v4 = Some(addr),
@@ -134,6 +143,11 @@ async fn udp_tracker_to_socket_addrs(
         url::Host::Ipv4(addr) => UdpTrackerResolveResult::One((addr, port).into()),
         url::Host::Ipv6(addr) => UdpTrackerResolveResult::One((addr, port).into()),
     };
+    if let UdpTrackerResolveResult::One(addr) = res
+        && !allowed(addr)
+    {
+        anyhow::bail!("tracker address refused");
+    }
     Ok(res)
 }
 
@@ -290,11 +304,10 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
-        if !response.status().is_success() {
-            anyhow::bail!("tracker responded with {:?}", response.status());
-        }
-        let bytes = response.bytes().await?;
+        // Teno patch: the hooks make the request, under the host's rules.
+        let bytes = crate::teno_hooks::hooks()?
+            .announce(self.peer_id, url)
+            .await?;
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
@@ -341,7 +354,7 @@ impl TrackerComms {
 
             // This should retry forever until the addrs are resolved.
             let addrs = (async || {
-                udp_tracker_to_socket_addrs(host.clone(), port)
+                udp_tracker_to_socket_addrs(host.clone(), port, self.peer_id)
                     .instrument(trace_span!("resolve", ?host))
                     .await
                     .or_else(|err| prev_addrs.ok_or(err))

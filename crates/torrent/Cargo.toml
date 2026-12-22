@@ -27,6 +27,15 @@ sha2 = "0.11"
 # the tree already has; "default-tls" would pull openssl through
 # crypto-hash. The HTTP API features stay off.
 librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
+# librqbit's tracker crate, our patched copy (vendor/, ADR 0029): its
+# hooks are how our client does the HTTP announces.
+librqbit-tracker-comms = "=9.1.0"
+# The error type of those hooks. Already in the tree through librqbit.
+anyhow = "1"
+# That client: the same reqwest and TLS stack librqbit already brings.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# The URL type the hooks take, url's own (reqwest re-exports it).
+url = { version = "2", default-features = false }
 # The engine's own runtime, on its own threads.
 tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
 # Stats pushed to the UI: blocking or async receivers. Already in the tree.
