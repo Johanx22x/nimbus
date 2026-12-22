@@ -21,6 +21,8 @@ path = "src/main.rs"
 domain = { path = "../domain" }
 fetch = { path = "../fetch" }
 parser = { path = "../parser" }
+# The mpv player behind the `Player` trait (M3).
+player = { path = "../player" }
 pixels = { path = "../pixels" }
 reader = { path = "../reader" }
 sources = { path = "../sources" }
