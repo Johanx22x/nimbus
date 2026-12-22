@@ -435,3 +435,24 @@ fn times_read_as_a_clock() {
     assert_eq!(clock_text(3_723_000), "1:02:03");
     assert_eq!(clock_text(3_600_000), "1:00:00");
 }
+
+#[gpui::test]
+fn the_done_filter_and_m2_segments_show_even_when_empty(cx: &mut TestAppContext) {
+    let rows = vec![
+        row(1, DownloadState::Done),
+        row(2, DownloadState::Paused),
+        row(3, DownloadState::Placing),
+    ];
+    let mut s = screen(rows, Vec::new(), 1280.0, cx);
+    s.click("downloads-filter-done");
+    let shown: Vec<i64> = s
+        .view
+        .read_with(s.cx, |v, _| v.shown().iter().map(|i| i.id.raw()).collect());
+    assert_eq!(shown, [1]);
+    assert!(
+        s.drawn("downloads-filter-seeding").is_some(),
+        "none seeding"
+    );
+    // Adding to the library with nothing held: nothing to retry.
+    assert_eq!(s.item(id(3)).acts(), [Act::Remove]);
+}

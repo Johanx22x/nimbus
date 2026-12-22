@@ -217,11 +217,12 @@ impl DownloadService {
             .filter_map(|f| f.placed.as_ref().map(|p| p.path.as_path()))
             .collect();
         let library = match download.work.filter(|_| !placed.is_empty()) {
+            // Only the chapters on disk.
             Some(work) => self
                 .store
                 .chapters(work)?
                 .into_iter()
-                .filter(|c| c.missing_since.is_none() && placed.contains(&c.file.path.as_path()))
+                .filter(|c| placed.contains(&c.file.path.as_path()))
                 .map(|c| {
                     Ok(LibraryEpisode {
                         progress: self.store.episode_progress(c.id)?,

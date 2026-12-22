@@ -11,7 +11,9 @@ use domain::episode::{EpisodeNumber, PlaybackPosition, Watched};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::sync::Arc;
 
-use domain::library::ContentHash;
+use domain::library::{
+    ChapterFile, ContentHash, Number, ScannedChapter, ScannedLibrary, ScannedVideo, ScannedWork,
+};
 use domain::time::Timestamp;
 use storage::Store;
 use torrent::Source;
@@ -280,8 +282,8 @@ fn a_placed_video_with_no_chapter_keeps_its_own_progress() {
     assert_eq!(e.files[0].progress, Some(progress(false, 5_000)));
 }
 
-#[test]
-fn the_service_reads_an_anime_downloads_episodes_and_none_for_manga() {
+/// The download service with an anime root and a stream cache.
+fn anime_fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -289,19 +291,22 @@ fn the_service_reads_an_anime_downloads_episodes_and_none_for_manga() {
         .create(dir.path().join("cache/stream"))
         .unwrap();
     let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
-    let fx = Fixture::build(
+    Fixture::build(
         dir,
         store,
         Arc::new(NoLibrary),
         Some((1 << 40, "cache/stream")),
-    );
-    let manga = fx.start(1);
-    assert_eq!(fx.service.episodes(manga).unwrap(), Episodes::default());
+    )
+}
+
+/// An anime download of episode 1 and its subtitles, then episode 2.
+fn start_anime(fx: &Fixture, purpose: DownloadPurpose) -> DownloadId {
     let bytes = torrent_bytes(
         "Example Anime",
         &[
             ("Example Anime - 01.mkv", 4096),
             ("Example Anime - 01.en.ass", 64),
+            ("Example Anime - 02.mkv", 4096),
         ],
         9,
     );
@@ -312,12 +317,11 @@ fn the_service_reads_an_anime_downloads_episodes_and_none_for_manga() {
         season: None,
         episodes,
     };
-    let id = fx
-        .service
+    fx.service
         .start(StartRequest {
             source: Source::Torrent(m.clone()),
             metainfo: m,
-            selected: vec![0, 1],
+            selected: vec![0, 1, 2],
             work: Some(WorkKey {
                 kind: RemoteKind::Anime,
                 id: RemoteId(777),
@@ -325,18 +329,127 @@ fn the_service_reads_an_anime_downloads_episodes_and_none_for_manga() {
             local_work: None,
             work_title: Some("Example Anime".into()),
             feed: None,
-            release_title: "Example Anime - 01".into(),
-            purpose: DownloadPurpose::Cache,
+            release_title: "Example Anime - 01-02".into(),
+            purpose,
             anime: BTreeMap::from([
                 (0, anime(FileRole::Video, None, Some(range(1, 1)))),
                 (1, anime(FileRole::Subtitle, Some(0), None)),
+                (2, anime(FileRole::Video, None, Some(range(2, 2)))),
             ]),
         })
+        .unwrap()
+}
+
+/// A chapter of the scan at `path`.
+fn scanned(path: &str, n: u32) -> ScannedChapter {
+    ScannedChapter {
+        volume: None,
+        number: Number::whole(n),
+        title: None,
+        file: ChapterFile {
+            path: PathBuf::from(path),
+            size: 4096,
+            modified: Timestamp::from_millis(1),
+            hash: ContentHash::from_bytes([u8::try_from(n).unwrap(); 32]),
+        },
+        video: Some(ScannedVideo {
+            season: None,
+            companions: Vec::new(),
+        }),
+    }
+}
+
+#[test]
+fn the_service_finds_the_chapters_of_placed_videos_only() {
+    let fx = anime_fixture();
+    let id = start_anime(&fx, DownloadPurpose::Download);
+    let root = fx.dir.path().join("Anime");
+    let one = "Example Anime/Example Anime - 01.mkv";
+    let two = "Example Anime/Example Anime - 02.mkv";
+    let scan = |chapters, at| {
+        fx.store
+            .upsert_library(
+                ScannedLibrary {
+                    folder: root.clone(),
+                    works: vec![ScannedWork {
+                        path: PathBuf::from("Example Anime"),
+                        title: "Example Anime".into(),
+                        kind: MediaKind::Anime,
+                        chapters,
+                    }],
+                },
+                Timestamp::from_millis(at),
+            )
+            .unwrap();
+    };
+    // Episode 2's chapter is scanned, then found missing; another
+    // chapter of the work was never placed by this download.
+    scan(
+        vec![
+            scanned(one, 1),
+            scanned(two, 2),
+            scanned("Example Anime/Example Anime - 03.mkv", 3),
+        ],
+        3,
+    );
+    scan(
+        vec![
+            scanned(one, 1),
+            scanned("Example Anime/Example Anime - 03.mkv", 3),
+        ],
+        4,
+    );
+    let work = fx.store.works(None).unwrap()[0].id;
+    let chapters = fx.store.chapters(work).unwrap();
+    let chapter = |path: &str| {
+        chapters
+            .iter()
+            .find(|c| c.file.path == Path::new(path))
+            .unwrap()
+            .id
+    };
+    fx.store
+        .record_playback(chapter(one), progress(true, 1_440_000), None)
         .unwrap();
+    // Before anything is placed, no chapter is looked for.
+    fx.store.download_set_work(id, work).unwrap();
+    let before = fx.service.episodes(id).unwrap();
+    assert!(before.files.iter().all(|f| f.chapter.is_none()));
+    fx.store.download_set_library_root(id, &root).unwrap();
+    for (index, path) in [(0, one), (2, two)] {
+        fx.store
+            .download_intend_placement(id, index, Path::new(path))
+            .unwrap();
+        fx.store
+            .download_mark_file(
+                id,
+                index,
+                domain::download::Placement::Placed(PlacedFile {
+                    path: PathBuf::from(path),
+                    modified: Timestamp::from_millis(5),
+                    hash: ContentHash::from_bytes([1; 32]),
+                }),
+            )
+            .unwrap();
+    }
     let e = fx.service.episodes(id).unwrap();
-    assert_eq!(e.files.len(), 1);
+    assert_eq!(e.files[0].chapter, Some(chapter(one)));
+    assert!(e.files[0].watched(), "the chapter's progress");
+    assert_eq!(e.files[1].file, 2);
+    assert_eq!(e.files[1].chapter, None, "its chapter is missing");
+}
+
+#[test]
+fn the_service_reads_an_anime_downloads_episodes_and_none_for_manga() {
+    let fx = anime_fixture();
+    let manga = fx.start(1);
+    assert_eq!(fx.service.episodes(manga).unwrap(), Episodes::default());
+    let id = start_anime(&fx, DownloadPurpose::Cache);
+    let e = fx.service.episodes(id).unwrap();
+    assert_eq!(e.files.len(), 2);
     assert_eq!(e.files[0].file, 0);
-    assert_eq!(e.coverage(), Some(range(1, 1)));
+    assert_eq!(e.coverage(), Some(range(1, 2)));
+    assert_eq!(e.files[1].companions, []);
     assert_eq!(e.files[0].companions[0].file, 1);
     assert_eq!(e.files[0].companions[0].language.as_deref(), Some("en"));
     assert!(matches!(
