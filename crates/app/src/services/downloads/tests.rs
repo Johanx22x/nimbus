@@ -929,3 +929,28 @@ fn bytes_sent_add_up_when_the_engine_stops_and_starts_in_one_run() {
     fx.service.pump_now();
     assert_eq!(fx.stored(id).uploaded, 150);
 }
+
+/// The engine removes every torrent no download names when it starts:
+/// a start before the downloads were loaded must not take the others for
+/// strays.
+#[test]
+fn a_start_before_the_downloads_are_loaded_keeps_the_others() {
+    let fx = Fixture::new();
+    let first = fx.start(40);
+    let hash = fx.hash(first);
+    fx.service.shutdown();
+    let Fixture { dir, store, .. } = fx;
+    // A new app start, with no reconcile yet.
+    let fx = Fixture::on(dir, store);
+    let second = fx.start(41);
+    assert!(fx.root().join(hash.to_string()).is_dir(), "its files stay");
+    let engine = fx.launcher.engine();
+    assert!(
+        engine.stats().iter().any(|s| s.info_hash == hash),
+        "still in the engine"
+    );
+    assert_eq!(fx.stored(first).state, DownloadState::Downloading);
+    assert_eq!(fx.stored(second).state, DownloadState::Downloading);
+    let ids: Vec<DownloadId> = fx.service.rows().iter().map(|r| r.download.id).collect();
+    assert_eq!(ids, vec![first, second], "both are followed");
+}

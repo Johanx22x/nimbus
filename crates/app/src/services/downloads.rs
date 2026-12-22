@@ -653,6 +653,10 @@ struct Inner {
     network: NetworkSettings,
     rows: BTreeMap<DownloadId, Tracked>,
     engine_error: Option<EngineError>,
+    /// Whether `rows` holds the stored downloads. Until it does, the
+    /// engine must not start: it would take every torrent for a stray
+    /// and delete it ([`DownloadService::align`]).
+    loaded: bool,
     last_notify: Option<Instant>,
     /// Database writes of byte counts, for the coalescing tests.
     transfer_writes: u64,
@@ -727,19 +731,12 @@ impl DownloadService {
     /// error here: the downloads keep their state, and
     /// [`DownloadService::engine_error`] says why.
     pub fn reconcile(&self) -> Result<(), DownloadError> {
-        let downloads = self.store.downloads()?;
         let mut after = After::default();
         {
             let mut inner = self.lock();
-            inner.rows.clear();
-            let mut removed = Vec::new();
-            for download in downloads {
-                if download.state == DownloadState::Removed {
-                    removed.push(download);
-                } else {
-                    inner.rows.insert(download.id, Tracked::new(download));
-                }
-            }
+            // Read under the lock, so a start or a removal running at
+            // the same time is not undone by an older list.
+            let removed = self.load(&mut inner)?;
             self.check_paused_folders(&mut inner);
             let wanted =
                 !removed.is_empty() || inner.rows.values().any(|t| needs_engine(t.state()));
@@ -768,6 +765,32 @@ impl DownloadService {
             after.notify = Some(self.activity_list(&mut inner));
         }
         self.run(after);
+        Ok(())
+    }
+
+    /// Reads the stored downloads into `rows`, and returns the removed
+    /// ones, whose removal is not finished.
+    fn load(&self, inner: &mut Inner) -> Result<Vec<Download>, DownloadError> {
+        let downloads = self.store.downloads()?;
+        inner.rows.clear();
+        let mut removed = Vec::new();
+        for download in downloads {
+            if download.state == DownloadState::Removed {
+                removed.push(download);
+            } else {
+                inner.rows.insert(download.id, Tracked::new(download));
+            }
+        }
+        inner.loaded = true;
+        Ok(removed)
+    }
+
+    /// Loads the downloads unless they are, as when a user action comes
+    /// before [`DownloadService::reconcile`].
+    fn ensure_loaded(&self, inner: &mut Inner) -> Result<(), DownloadError> {
+        if !inner.loaded {
+            self.load(inner)?;
+        }
         Ok(())
     }
 
@@ -844,7 +867,9 @@ impl DownloadService {
         let mut after = After::default();
         let result = {
             let mut inner = self.lock();
-            let result = self.start_locked(&mut inner, &mut after, &new, files, metainfo, selected);
+            let result = self.ensure_loaded(&mut inner).and_then(|()| {
+                self.start_locked(&mut inner, &mut after, &new, files, metainfo, selected)
+            });
             self.stop_if_idle(&mut inner);
             after.notify = Some(self.activity_list(&mut inner));
             result
@@ -1013,7 +1038,9 @@ impl DownloadService {
         let mut after = After::default();
         let result = {
             let mut inner = self.lock();
-            let result = f(self, &mut inner, &mut after);
+            let result = self
+                .ensure_loaded(&mut inner)
+                .and_then(|()| f(self, &mut inner, &mut after));
             self.stop_if_idle(&mut inner);
             after.notify = Some(self.activity_list(&mut inner));
             result
@@ -1109,6 +1136,11 @@ impl DownloadService {
     ) -> Result<Arc<dyn Engine>, DownloadError> {
         if let Some(engine) = inner.engine() {
             return Ok(engine);
+        }
+        if !inner.loaded {
+            // Never reached: every caller loads first. Starting now would
+            // delete every download's files as strays.
+            return Err(DownloadError::NotFound);
         }
         let engine = match self.launcher.launch(&inner.network) {
             Ok(engine) => engine,
