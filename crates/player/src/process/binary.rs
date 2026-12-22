@@ -108,6 +108,8 @@ pub enum Checked {
     Binary,
     /// The folder that holds it.
     Folder,
+    /// A folder above that one.
+    Ancestor,
 }
 
 impl fmt::Display for Checked {
@@ -115,6 +117,7 @@ impl fmt::Display for Checked {
         f.write_str(match self {
             Self::Binary => "the mpv binary",
             Self::Folder => "the folder of the mpv binary",
+            Self::Ancestor => "a folder above the mpv binary",
         })
     }
 }
@@ -143,6 +146,10 @@ pub enum FindError {
     /// Owned by someone other than root or this user.
     #[error("{0} belongs to another user")]
     Owner(Checked),
+    /// The binary is set-user-ID or set-group-ID: hostile media would
+    /// be parsed with another user's rights.
+    #[error("the mpv binary is set-user-ID or set-group-ID")]
+    SetId,
     /// `mpv --version` failed, timed out, or printed no version.
     #[error("the mpv version could not be read")]
     NoVersion,
@@ -152,8 +159,11 @@ pub enum FindError {
 }
 
 /// An mpv binary that passed the checks: an absolute canonical path,
-/// owned by root or this user, not writable by group or others (nor its
-/// folder), and at least [`MIN_VERSION`].
+/// owned by root or this user, not set-user-ID or set-group-ID, not
+/// writable by group or others (nor its folder, nor a folder above
+/// unless it is sticky), every folder on the way owned by root or this
+/// user, and at least [`MIN_VERSION`]. Since only root or this user can
+/// change the path, it is started by path later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MpvBinary {
     path: PathBuf,
@@ -231,11 +241,20 @@ fn check_binary(path: &Path) -> Result<(), FindError> {
     if meta.mode() & 0o111 == 0 {
         return Err(FindError::NotExecutable);
     }
+    if meta.mode() & 0o6000 != 0 {
+        return Err(FindError::SetId);
+    }
     check_owner_and_mode(Checked::Binary, meta.uid(), meta.mode(), me)?;
     // A canonical absolute path to a file always has a parent.
     let folder = path.parent().ok_or(FindError::NotAFile)?;
     let meta = std::fs::metadata(folder).map_err(|_| FindError::NotFound)?;
-    check_owner_and_mode(Checked::Folder, meta.uid(), meta.mode(), me)
+    check_owner_and_mode(Checked::Folder, meta.uid(), meta.mode(), me)?;
+    // The path is canonical, so these are real folders, not links.
+    for ancestor in folder.ancestors().skip(1) {
+        let meta = std::fs::metadata(ancestor).map_err(|_| FindError::NotFound)?;
+        check_ancestor(meta.uid(), meta.mode(), me)?;
+    }
+    Ok(())
 }
 
 /// Owned by root or `me`, and not writable by group or others. A
@@ -306,4 +325,19 @@ fn read_version(path: &Path) -> Result<Version, FindError> {
         .ok_or(FindError::NoVersion)?;
     let text = String::from_utf8_lossy(&out);
     Version::parse(&text).ok_or(FindError::NoVersion)
+}
+
+/// A folder above the binary's: owned by root or `me`, and not
+/// writable by group or others unless it is sticky (`/tmp`, a package
+/// store), where no one else may rename what is ours. Otherwise anyone
+/// who may write to it could move the binary's folder away and put
+/// another in its place between the check and the start.
+pub(crate) fn check_ancestor(uid: u32, mode: u32, me: u32) -> Result<(), FindError> {
+    if uid != 0 && uid != me {
+        return Err(FindError::Owner(Checked::Ancestor));
+    }
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        return Err(FindError::Writable(Checked::Ancestor));
+    }
+    Ok(())
 }

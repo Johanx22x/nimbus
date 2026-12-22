@@ -8,7 +8,9 @@
 //! - **Binary** ([`MpvBinary`]): the configured path or one `PATH`
 //!   lookup, resolved to an absolute canonical path; refused when it or
 //!   its folder is writable by group or others or owned by anyone but
-//!   root or this user, and when `mpv --version` is below
+//!   root or this user, when a folder above is owned by another user or
+//!   writable by others without the sticky bit, when it is set-user-ID
+//!   or set-group-ID, and when `mpv --version` is below
 //!   [`MIN_VERSION`].
 //! - **Command line**: an argument list, never a shell. The security
 //!   flags (`flags.rs`) come after any configuration file mpv reads, and

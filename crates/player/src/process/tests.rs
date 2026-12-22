@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::binary::check_owner_and_mode;
+use super::binary::{check_ancestor, check_owner_and_mode};
 use super::*;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -190,6 +190,62 @@ fn a_binary_others_can_change_is_refused() {
     let refused = MpvBinary::find_in(Some(&bin), None);
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(refused, Err(FindError::Writable(Checked::Folder)));
+}
+
+#[test]
+fn a_binary_under_a_folder_others_can_change_is_refused() {
+    // Anyone who may write to a folder above the binary can rename the
+    // binary's folder away and put another in its place, between the
+    // check and the start.
+    let dir = private_dir();
+    let open = dir.path().join("open");
+    let inner = open.join("bin");
+    fs::create_dir_all(&inner).unwrap();
+    let bin = version_stub(&inner, "mpv v0.42.0");
+    assert!(MpvBinary::find_in(Some(&bin), None).is_ok());
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+    let refused = MpvBinary::find_in(Some(&bin), None);
+    // Sticky, as `/tmp` is: others cannot rename what is ours in it.
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
+    let sticky = MpvBinary::find_in(Some(&bin), None);
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(refused, Err(FindError::Writable(Checked::Ancestor)));
+    assert!(sticky.is_ok(), "{sticky:?}");
+}
+
+#[test]
+fn ancestors_are_checked_for_owner_and_mode() {
+    let me = 1000;
+    let ok = |uid, mode| check_ancestor(uid, mode, me);
+    assert_eq!(ok(0, 0o40_755), Ok(()));
+    assert_eq!(ok(me, 0o40_700), Ok(()));
+    // `/tmp`, and a store folder its build group may write to.
+    assert_eq!(ok(0, 0o41_777), Ok(()));
+    assert_eq!(ok(0, 0o41_775), Ok(()));
+    assert_eq!(ok(1001, 0o40_755), Err(FindError::Owner(Checked::Ancestor)));
+    assert_eq!(ok(0, 0o40_775), Err(FindError::Writable(Checked::Ancestor)));
+    assert_eq!(
+        ok(me, 0o40_757),
+        Err(FindError::Writable(Checked::Ancestor))
+    );
+}
+
+#[test]
+fn a_setuid_or_setgid_binary_is_refused() {
+    let dir = private_dir();
+    let bin = version_stub(dir.path(), "mpv v0.42.0");
+    for mode in [0o4755, 0o2755] {
+        fs::set_permissions(&bin, fs::Permissions::from_mode(mode)).unwrap();
+        // Some file systems drop the bits silently: then nothing to test.
+        if fs::metadata(&bin).unwrap().mode() & 0o6000 == 0 {
+            continue;
+        }
+        assert_eq!(
+            MpvBinary::find_in(Some(&bin), None),
+            Err(FindError::SetId),
+            "{mode:o}"
+        );
+    }
 }
 
 #[test]
