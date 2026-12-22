@@ -15,6 +15,7 @@ use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 
 use super::*;
+use crate::services::repack::tests as repack_tests;
 
 /// A disk with as much room as a test says, cloning blocks or not.
 struct TestDisk {
@@ -38,6 +39,8 @@ struct Fx {
     disk: Arc<TestDisk>,
     scans: Arc<AtomicUsize>,
     placement: Arc<Placement>,
+    /// What placement is given as its repacker; tests may take it away.
+    repacker: Arc<Mutex<Option<Arc<Repacker>>>>,
 }
 
 /// What a file of a test torrent holds.
@@ -46,6 +49,10 @@ enum Content {
     Epub,
     Png(u32),
     Bytes(&'static [u8]),
+    /// A RAR 4 archive of this many pages, stored.
+    Rar4(usize),
+    /// A RAR 5 archive of this many pages and a text file, stored.
+    Rar5(usize),
 }
 
 fn cbz(pages: usize, seed: u32) -> Vec<u8> {
@@ -100,6 +107,22 @@ fn bytes(content: &Content, seed: u32) -> Vec<u8> {
         Content::Epub => epub(),
         Content::Png(i) => crate::cbz::page_png(*i as usize, 16, 24),
         Content::Bytes(b) => b.to_vec(),
+        Content::Rar4(pages) | Content::Rar5(pages) => {
+            let seed = usize::try_from(seed).unwrap();
+            let mut entries: Vec<(String, Vec<u8>)> = (0..*pages)
+                .map(|i| (format!("page {}.png", i + 1), repack_tests::page(seed + i)))
+                .collect();
+            entries.push(("credits.txt".into(), b"Example Manga".to_vec()));
+            let refs: Vec<(&str, &[u8])> = entries
+                .iter()
+                .map(|(n, d)| (n.as_str(), d.as_slice()))
+                .collect();
+            if matches!(content, Content::Rar4(_)) {
+                repack_tests::rar4(&refs)
+            } else {
+                repack_tests::rar5(&refs)
+            }
+        }
     }
 }
 
@@ -125,6 +148,12 @@ impl Fx {
         });
         let scans = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&scans);
+        // The system's bsdtar, without a sandbox, when there is one.
+        let repacker = Arc::new(Mutex::new(
+            crate::services::repack::tests::bsdtar()
+                .map(|tool| Arc::new(Repacker::new(tool, repack::Limits::default()))),
+        ));
+        let given = Arc::clone(&repacker);
         let placement = Placement::new(PlacementSetup {
             store: store.clone(),
             downloads_folder: dir.path().join("Manga"),
@@ -133,6 +162,7 @@ impl Fx {
             scanned: Arc::new(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
             }),
+            repackers: Arc::new(move || given.lock().unwrap().clone()),
         });
         Self {
             dir,
@@ -140,6 +170,7 @@ impl Fx {
             disk,
             scans,
             placement,
+            repacker,
         }
     }
 
@@ -920,6 +951,7 @@ fn removal_reads_the_folder_a_download_was_placed_into() {
         engine_root: elsewhere.join(".engine"),
         disk: Arc::clone(&fx.disk) as Arc<dyn Disk>,
         scanned: Arc::new(|| {}),
+        repackers: Arc::new(|| None),
     });
     let download = fx.removed(id);
     assert_eq!(download.library_root.as_deref(), Some(fx.manga().as_path()));
@@ -1198,4 +1230,332 @@ fn a_moved_root_takes_the_next_placements() {
         "the earlier one keeps its folder"
     );
     assert!(fx.placed_path(before, 0).is_file());
+}
+
+/// Whether the system has `bsdtar`; a note when it has not.
+fn has_bsdtar(fx: &Fx) -> bool {
+    let has = fx.repacker.lock().unwrap().is_some();
+    if !has {
+        eprintln!("skipped: no bsdtar");
+    }
+    has
+}
+
+fn pages_of(path: &Path) -> usize {
+    reader::open(path, BookLimits::default())
+        .unwrap()
+        .pages()
+        .len()
+}
+
+#[test]
+fn rar_files_are_repacked_and_zips_under_their_names_copied() {
+    let fx = Fx::new();
+    if !has_bsdtar(&fx) {
+        return;
+    }
+    let id = fx.add(
+        60,
+        Some("Example Manga"),
+        Some(target("60")),
+        &[
+            ("Example Manga v01.cbr", Content::Rar5(3)),
+            ("Example Manga v02.rar", Content::Rar4(2)),
+            ("Example Manga v03.cbr", Content::Cbz(2)),
+            (
+                "Example Manga v04.cbr",
+                Content::Bytes(b"not an archive at all"),
+            ),
+        ],
+    );
+    let engine: Vec<Vec<u8>> = fx
+        .files(id)
+        .iter()
+        .map(|f| fs::read(fx.engine_folder(id).join(&f.rel_path)).unwrap())
+        .collect();
+    let placed = fx.placement.place(id).unwrap();
+    assert_eq!((placed.placed, placed.unreadable), (3, 1));
+    assert_eq!(placed.link, Link::Linked);
+    assert_eq!(
+        fx.library(),
+        [
+            "Example Manga/Example Manga v01.cbz",
+            "Example Manga/Example Manga v02.cbz",
+            "Example Manga/Example Manga v03.cbz",
+        ]
+    );
+    assert_eq!(pages_of(&fx.placed_path(id, 0)), 3);
+    assert_eq!(pages_of(&fx.placed_path(id, 1)), 2);
+    // The ZIP under another name is the engine's bytes.
+    assert_eq!(fs::read(fx.placed_path(id, 2)).unwrap(), engine[2]);
+    // The records hold what is there, and the engine's copies are as
+    // they were, for seeding.
+    for (i, f) in fx.files(id).iter().enumerate().take(3) {
+        let placed = f.placed.as_ref().unwrap();
+        assert_eq!(
+            hash_path(&fx.manga().join(&placed.path)).unwrap(),
+            placed.hash
+        );
+        assert_eq!(
+            fs::read(fx.engine_folder(id).join(&f.rel_path)).unwrap(),
+            engine[i]
+        );
+    }
+    assert_eq!(fx.files(id)[3].status, FileStatus::Unreadable);
+    let work = placed.work.unwrap();
+    assert_eq!(fx.store.chapters(work).unwrap().len(), 3);
+    // Placing again changes nothing.
+    fx.placement.place(id).unwrap();
+    assert_eq!(fx.library().len(), 3);
+}
+
+#[test]
+fn an_archive_with_no_pages_is_unreadable_and_leaves_nothing() {
+    let fx = Fx::new();
+    if !has_bsdtar(&fx) {
+        return;
+    }
+    let id = fx.add(
+        61,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(0))],
+    );
+    let placed = fx.placement.place(id).unwrap();
+    assert_eq!((placed.placed, placed.unreadable), (0, 1));
+    let file = &fx.files(id)[0];
+    assert_eq!(file.intent, None);
+    let folder = fx.manga().join("Example Manga");
+    assert!(
+        !folder.exists() || fs::read_dir(&folder).unwrap().next().is_none(),
+        "no temporary file is left"
+    );
+}
+
+#[test]
+fn without_bsdtar_a_rar_file_waits_and_the_rest_is_placed() {
+    let fx = Fx::new();
+    let real = fx.repacker.lock().unwrap().take();
+    let id = fx.add(
+        62,
+        Some("Example Manga"),
+        None,
+        &[
+            ("Example Manga v01.cbr", Content::Rar5(2)),
+            ("Example Manga v02.cbz", Content::Cbz(1)),
+            ("Example Manga v03.cbr", Content::Cbz(1)),
+        ],
+    );
+    assert!(matches!(
+        fx.placement.place(id),
+        Err(PlaceError::NeedsRepacker)
+    ));
+    let files = fx.files(id);
+    assert_eq!(files[0].status, FileStatus::Pending);
+    assert_eq!(files[0].intent, None);
+    assert_eq!(files[1].status, FileStatus::Placed);
+    assert_eq!(files[2].status, FileStatus::Placed, "a ZIP needs no tool");
+    let Some(real) = real else {
+        eprintln!("skipped the rest: no bsdtar");
+        return;
+    };
+    *fx.repacker.lock().unwrap() = Some(real);
+    fx.placement.place(id).unwrap();
+    assert_eq!(fx.files(id)[0].status, FileStatus::Placed);
+    assert_eq!(pages_of(&fx.placed_path(id, 0)), 2);
+}
+
+#[test]
+fn a_repacked_file_renamed_before_a_crash_is_confirmed() {
+    let fx = Fx::new();
+    if !has_bsdtar(&fx) {
+        return;
+    }
+    let id = fx.add(
+        63,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(2))],
+    );
+    // A first run placed it; then the record was lost as a crash right
+    // after the rename would leave it.
+    fx.placement.place(id).unwrap();
+    let path = fx.placed_path(id, 0);
+    let bytes = fs::read(&path).unwrap();
+    let other = fx.add(
+        64,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(2))],
+    );
+    fs::remove_file(&path).unwrap();
+    let intent = Path::new("Example Manga/Example Manga v01 (2).cbz");
+    fx.store
+        .download_set_library_root(other, &fx.manga())
+        .unwrap();
+    fx.store
+        .download_intend_placement(other, 0, intent)
+        .unwrap();
+    // Same pages, so repacking gives the same bytes.
+    fs::write(fx.manga().join(intent), &bytes).unwrap();
+    let part = fx.manga().join("Example Manga").join(part_name(other, 0));
+    fs::write(&part, b"half a book").unwrap();
+    fx.placement.place(other).unwrap();
+    let file = &fx.files(other)[0];
+    assert_eq!(file.placed.as_ref().unwrap().path, intent, "no second name");
+    assert!(!part.exists());
+}
+
+#[test]
+fn an_intent_over_another_cbz_is_dropped_and_the_file_left() {
+    let fx = Fx::new();
+    if !has_bsdtar(&fx) {
+        return;
+    }
+    let id = fx.add(
+        65,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(2))],
+    );
+    fs::create_dir(fx.manga().join("Example Manga")).unwrap();
+    let intent = Path::new("Example Manga/Example Manga v01.cbz");
+    fx.store.download_intend_placement(id, 0, intent).unwrap();
+    let users = cbz(2, 99);
+    fs::write(fx.manga().join(intent), &users).unwrap();
+    fx.placement.place(id).unwrap();
+    assert_eq!(fs::read(fx.manga().join(intent)).unwrap(), users);
+    assert_eq!(
+        fx.files(id)[0].placed.as_ref().unwrap().path,
+        Path::new("Example Manga/Example Manga v01 (2).cbz")
+    );
+}
+
+#[test]
+fn removal_deletes_a_repacked_file_still_as_placed_only() {
+    let fx = Fx::new();
+    if !has_bsdtar(&fx) {
+        return;
+    }
+    let id = fx.add(
+        66,
+        Some("Example Manga"),
+        None,
+        &[
+            ("Example Manga v01.cbr", Content::Rar5(2)),
+            ("Example Manga v02.cbr", Content::Rar4(2)),
+        ],
+    );
+    fx.placement.place(id).unwrap();
+    let (gone, kept) = (fx.placed_path(id, 0), fx.placed_path(id, 1));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&kept)
+        .unwrap()
+        .write_all(b"!")
+        .unwrap();
+    let download = fx.removed(id);
+    assert!(fx.placement.delete(&download));
+    assert!(!gone.exists(), "a repacked file has its own size");
+    assert!(kept.exists(), "an edited one is the user's");
+}
+
+#[test]
+fn removal_deletes_an_intent_only_repacked_file_that_is_ours() {
+    let fx = Fx::new();
+    if !has_bsdtar(&fx) {
+        return;
+    }
+    let id = fx.add(
+        67,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(2))],
+    );
+    fx.placement.place(id).unwrap();
+    let path = fx.placed_path(id, 0);
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    let other = fx.add(
+        68,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(2))],
+    );
+    fx.store
+        .download_set_library_root(other, &fx.manga())
+        .unwrap();
+    let ours = Path::new("Example Manga/Example Manga v01 (2).cbz");
+    fx.store.download_intend_placement(other, 0, ours).unwrap();
+    fs::write(fx.manga().join(ours), &bytes).unwrap();
+    let download = fx.removed(other);
+    assert!(fx.placement.delete(&download));
+    assert!(!fx.manga().join(ours).exists());
+}
+
+/// A repacker whose tool is a stub that notes each run in `runs` and
+/// fails; `None` when the temporary folder is not safe for a stub.
+fn counting_repacker(dir: &Path, runs: &Path) -> Option<Arc<Repacker>> {
+    let program = repack_tests::stub(dir, &format!("echo run >> '{}'; exit 3", runs.display()));
+    let Ok(tool) = repack::Tool::unsandboxed(&program) else {
+        eprintln!("skipped: the temporary folder is not safe for a stub");
+        return None;
+    };
+    Some(Arc::new(Repacker::new(tool, repack::Limits::default())))
+}
+
+fn runs(path: &Path) -> usize {
+    fs::read_to_string(path).map_or(0, |s| s.lines().count())
+}
+
+#[test]
+fn a_crash_during_a_repack_does_not_repack_twice() {
+    let fx = Fx::new();
+    let dir = repack_tests::stub_dir();
+    let counted = dir.path().join("runs");
+    let Some(repacker) = counting_repacker(dir.path(), &counted) else {
+        return;
+    };
+    *fx.repacker.lock().unwrap() = Some(repacker);
+    let id = fx.add(
+        69,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(2))],
+    );
+    // A crash during the repack: the intent and a temporary file, and
+    // nothing at the intended name.
+    fx.store.download_set_library_root(id, &fx.manga()).unwrap();
+    fs::create_dir(fx.manga().join("Example Manga")).unwrap();
+    let intent = Path::new("Example Manga/Example Manga v01.cbz");
+    fx.store.download_intend_placement(id, 0, intent).unwrap();
+    let part = fx.manga().join("Example Manga").join(part_name(id, 0));
+    fs::write(&part, b"half a book").unwrap();
+    let _ = fx.placement.place(id);
+    assert_eq!(runs(&counted), 1, "only the placement itself runs the tool");
+    assert!(!part.exists());
+    assert_eq!(fx.files(id)[0].status, FileStatus::Unreadable);
+}
+
+#[test]
+fn removal_of_an_intent_with_no_file_does_not_repack() {
+    let fx = Fx::new();
+    let dir = repack_tests::stub_dir();
+    let counted = dir.path().join("runs");
+    let Some(repacker) = counting_repacker(dir.path(), &counted) else {
+        return;
+    };
+    *fx.repacker.lock().unwrap() = Some(repacker);
+    let id = fx.add(
+        70,
+        Some("Example Manga"),
+        None,
+        &[("Example Manga v01.cbr", Content::Rar5(2))],
+    );
+    fx.store.download_set_library_root(id, &fx.manga()).unwrap();
+    let intent = Path::new("Example Manga/Example Manga v01.cbz");
+    fx.store.download_intend_placement(id, 0, intent).unwrap();
+    let download = fx.removed(id);
+    fx.placement.delete(&download);
+    assert_eq!(runs(&counted), 0);
 }

@@ -9,7 +9,9 @@
 //! - Each folder directly inside the library folder is a **series**. Its
 //!   readable items are books (`.cbz`, `.zip`, `.epub`, `.pdf`) and
 //!   folders of images; each item is one chapter (or one volume, when only a volume
-//!   number is found).
+//!   number is found). A file named as a RAR, 7z or tar archive (`.cbr`,
+//!   `.rar`, …) that is really a ZIP is an archive too; a real one is
+//!   not readable here (placement repacks downloaded ones, ADR 0028).
 //! - Archives directly inside the library folder are grouped into series
 //!   by the title the parser reads from their names. Such a series has no
 //!   folder of its own: its path is the title.
@@ -142,7 +144,15 @@ fn entries_up_to(dir: &Path, cap: usize) -> io::Result<Vec<(String, PathBuf, fs:
 }
 
 fn is_archive(path: &Path) -> bool {
-    extension(path).is_some_and(|e| ARCHIVES.contains(&e.as_str()))
+    match extension(path) {
+        Some(e) if ARCHIVES.contains(&e.as_str()) => true,
+        // Told by its bytes: a ZIP under a RAR, 7z or tar name is read as
+        // the ZIP it is.
+        Some(e) if super::repack::repackable_extension(&e) => {
+            super::repack::sniff(path).is_ok_and(|f| f == super::repack::Format::Zip)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `dir` directly holds at least one image.
@@ -509,6 +519,32 @@ mod tests {
                 Path::new("Salt Road v02.PDF")
             ]
         );
+    }
+
+    #[test]
+    fn a_zip_under_a_rar_name_is_read_and_a_real_rar_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join("Lantern Atlas/Lantern Atlas v01.cbr"),
+            b"PK\x03\x04 a zip",
+        );
+        write(
+            &root.join("Lantern Atlas/Lantern Atlas v02.cbr"),
+            b"Rar!\x1a\x07\x01\x00",
+        );
+        write(
+            &root.join("Lantern Atlas/Lantern Atlas v03.cb7"),
+            b"not an archive",
+        );
+        let (library, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        let chapters: Vec<&Path> = library.works[0]
+            .chapters
+            .iter()
+            .map(|c| c.file.path.as_path())
+            .collect();
+        assert_eq!(chapters, [Path::new("Lantern Atlas/Lantern Atlas v01.cbr")]);
+        assert_eq!(skipped, 2);
     }
 
     #[test]

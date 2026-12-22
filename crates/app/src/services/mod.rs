@@ -24,6 +24,7 @@ pub mod library;
 pub mod match_titles;
 pub mod model;
 pub mod placement;
+pub mod repack;
 pub mod scan;
 pub mod schedule;
 pub mod search;
@@ -775,6 +776,7 @@ impl Services {
             engine_root: engine_root.clone(),
             disk: Arc::new(placement::SystemDisk),
             scanned,
+            repackers: Arc::new(repack::Repacker::system),
         });
         let mut setup = downloads::Setup::new(store.clone(), engine_root, notify);
         setup.network = network;
@@ -793,6 +795,9 @@ impl Services {
         // than GPUI does. Every state is written as it changes; what a
         // cut-short stop loses is the last second of byte counts.
         self.download_quit = Some(cx.on_app_quit(|this, _| {
+            // A RAR, 7z or tar archive being repacked stops now, its tool
+            // killed; placement goes on from the intent on the next start.
+            repack::shutdown();
             let service = this.download_service.clone();
             let (done, stopped) = async_channel::bounded::<()>(1);
             if let Some(service) = service {

@@ -1075,6 +1075,7 @@ download-error-engine = The download engine failed. Try again.
 download-held-folder-unavailable = The downloads folder is not there, as when its disk is not connected. It goes on once the folder is back.
 download-held-no-space = There is not enough free space to add its files to the library: { $margin } must stay free. Free some space; it tries again on the next start, or when you retry.
 download-held-not-placed = Its files could not be added to the library yet. It tries again on the next start, or when you retry.
+download-held-needs-bsdtar = Some of its files are RAR, 7z or tar archives, which need bsdtar to be added to the library. Install bsdtar, then retry.
 download-error-folder-unavailable = The downloads folder is not there, as when its disk is not connected. Connect it and try again.
 download-failed-files-missing = Some of its files were deleted or changed, so it was not downloaded again. Remove it, or add it again to start over.
 
@@ -1260,6 +1261,7 @@ files-back = Back
 files-all = Select all
 files-none = Select none
 files-not-readable = Not readable
+files-needs-bsdtar = Needs bsdtar
 files-selected = { $count ->
     [one] 1 file, { $size }
    *[other] { $count } files, { $size }

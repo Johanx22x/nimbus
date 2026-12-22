@@ -528,6 +528,11 @@ pub enum FailureReason {
     /// library yet (the log says why). Shown, never stored; placement
     /// runs again on the next start or a retry.
     NotPlaced,
+    /// Not a failure: complete, but some of its files are RAR, 7z or tar
+    /// archives and there is no `bsdtar` to repack them (ADR 0028); the
+    /// rest is placed. Shown, never stored; placement runs again on the
+    /// next start or a retry.
+    NeedsRepacker,
     /// The engine stopped it, in its own words (one line, cleaned; they
     /// may quote a file name, so they are for the UI only).
     Engine(String),
@@ -563,6 +568,7 @@ impl FailureReason {
             Self::FolderUnavailable => Some("folder-unavailable"),
             Self::NoSpaceToPlace => Some("no-space-to-place"),
             Self::NotPlaced => Some("not-placed"),
+            Self::NeedsRepacker => Some("needs-repacker"),
             Self::Engine(_) => None,
         }
     }
@@ -589,6 +595,7 @@ impl FailureReason {
             Self::FolderUnavailable,
             Self::NoSpaceToPlace,
             Self::NotPlaced,
+            Self::NeedsRepacker,
         ];
         stored
             .strip_prefix(REASON_PREFIX)
@@ -615,6 +622,7 @@ impl FailureReason {
                 i18n.message("download-held-no-space", Some(&args))
             }
             Self::NotPlaced => i18n.message("download-held-not-placed", None),
+            Self::NeedsRepacker => i18n.message("download-held-needs-bsdtar", None),
             Self::Engine(_) => i18n.message("download-failed-engine", None),
         }
     }
