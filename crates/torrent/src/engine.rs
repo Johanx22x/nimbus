@@ -281,7 +281,9 @@ pub enum Listen {
 
 /// Rate caps for the whole engine, bytes per second; `None` is no cap.
 /// Applied at once by [`Engine::set_network`], without restarting
-/// anything. A cap must be at least [`MIN_RATE_LIMIT`].
+/// anything. A cap below [`MIN_RATE_LIMIT`] is raised to it, and
+/// [`Engine::network`] reports the raised value, so a settings screen
+/// shows the cap that applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RateLimits {
     /// Receive cap.
@@ -292,7 +294,8 @@ pub struct RateLimits {
 
 /// The lowest rate cap, bytes per second: one `BitTorrent` block (16 KiB).
 /// librqbit 9.1.0 takes a whole block from its limiter at once, and a
-/// limiter smaller than a block fails every transfer.
+/// limiter smaller than a block fails every transfer, so the engines
+/// raise a lower cap to this ([`RateLimits::raised`]).
 pub const MIN_RATE_LIMIT: u32 = 16 * 1024;
 
 impl RateLimits {
@@ -306,15 +309,21 @@ impl RateLimits {
         }
     }
 
-    fn check(self) -> Result<(), EngineError> {
-        if [self.download, self.upload]
-            .into_iter()
-            .flatten()
-            .any(|cap| cap.get() < MIN_RATE_LIMIT)
-        {
-            return Err(EngineError::Settings("rate limit below 16 KiB/s"));
+    /// These caps with any below [`MIN_RATE_LIMIT`] raised to it: what
+    /// the engines apply and report. Raising rather than refusing keeps a
+    /// "slowest possible" choice working; the value shown says what it
+    /// became.
+    #[must_use]
+    pub fn raised(self) -> Self {
+        const MIN: NonZeroU32 = match NonZeroU32::new(MIN_RATE_LIMIT) {
+            Some(min) => min,
+            None => panic!("the lowest cap is not zero"),
+        };
+        let raise = |cap: Option<NonZeroU32>| cap.map(|c| c.max(MIN));
+        Self {
+            download: raise(self.download),
+            upload: raise(self.upload),
         }
-        Ok(())
     }
 }
 
@@ -393,15 +402,15 @@ impl NetworkSettings {
     /// # Errors
     ///
     /// [`EngineError::Settings`] for an empty port range, or one that
-    /// holds port 0 but is not `0..=0`, and for a rate cap below
-    /// [`MIN_RATE_LIMIT`].
+    /// holds port 0 but is not `0..=0`. A rate cap below
+    /// [`MIN_RATE_LIMIT`] is not an error: the engines raise it.
     pub fn check(&self) -> Result<(), EngineError> {
         if let Listen::On { ports, .. } = &self.listen
             && (ports.is_empty() || (*ports.start() == 0 && *ports != (0..=0)))
         {
             return Err(EngineError::Settings("listen ports"));
         }
-        self.rate_limits.check()
+        Ok(())
     }
 
     /// Whether going from these settings to `new` needs the session
@@ -608,8 +617,9 @@ pub trait Engine: Send + Sync {
     /// The network settings in force.
     fn network(&self) -> NetworkSettings;
 
-    /// Applies new network settings. Rate caps and seeding limits apply
-    /// live; for anything else ([`NetworkSettings::needs_restart`]) the
+    /// Applies new network settings, rate caps raised to
+    /// [`MIN_RATE_LIMIT`] ([`RateLimits::raised`]). Rate caps and seeding
+    /// limits apply live; for anything else ([`NetworkSettings::needs_restart`]) the
     /// real engine restarts its session, and torrents resume from their
     /// saved state.
     ///

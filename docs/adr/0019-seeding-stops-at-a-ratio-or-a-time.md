@@ -74,7 +74,11 @@ be changed while the session runs.
   engine shuts down.
 - **Rate caps** are engine-wide, bytes per second, 0 for none; at least
   16 KiB/s, as librqbit takes a whole 16 KiB block from its limiter at
-  once and fails transfers with a smaller one. They apply live.
+  once and fails transfers with a smaller one. A lower cap is raised to
+  16 KiB/s rather than refused, and the engine reports the raised value,
+  so the settings screen shows the cap that applies: a user who asks for
+  "as slow as possible" gets the slowest that works, not an error. They
+  apply live.
 
 ## Consequences
 

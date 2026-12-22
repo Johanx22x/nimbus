@@ -571,8 +571,9 @@ impl Engine for FakeEngine {
         inner.network.clone()
     }
 
-    fn set_network(&self, settings: NetworkSettings) -> Result<(), EngineError> {
+    fn set_network(&self, mut settings: NetworkSettings) -> Result<(), EngineError> {
         settings.check()?;
+        settings.rate_limits = settings.rate_limits.raised();
         self.begin()?.network = settings;
         Ok(())
     }

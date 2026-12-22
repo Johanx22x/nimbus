@@ -807,8 +807,8 @@ fn seeding_overrides_and_stop(kind: Kind) {
     }
 }
 
-/// Rate caps: 0 is no cap, a cap below one block is refused, and caps
-/// apply without restarting anything.
+/// Rate caps: 0 is no cap, a cap below one block is raised to one, and
+/// caps apply without restarting anything.
 fn rate_limits_are_checked_and_apply_live(kind: Kind) {
     let temp = tempfile::tempdir().expect("temp");
     let engine = open(kind, &temp.path().join("engine"));
@@ -816,14 +816,17 @@ fn rate_limits_are_checked_and_apply_live(kind: Kind) {
         RateLimits::from_bytes_per_second(0, 0),
         RateLimits::default()
     );
+    // A cap below one block is raised to one block, and reads back so.
     let small = NetworkSettings {
-        rate_limits: RateLimits::from_bytes_per_second(16 * 1024 - 1, 0),
+        rate_limits: RateLimits::from_bytes_per_second(1, 16 * 1024 - 1),
         ..offline()
     };
+    engine.set_network(small).expect("rounded up");
     assert_eq!(
-        engine.set_network(small),
-        Err(EngineError::Settings("rate limit below 16 KiB/s"))
+        engine.network().rate_limits,
+        RateLimits::from_bytes_per_second(torrent::MIN_RATE_LIMIT, torrent::MIN_RATE_LIMIT)
     );
+    engine.set_network(offline()).expect("no caps");
     assert_eq!(engine.network(), offline());
     let meta = inspect(&*engine, &fixture(46).torrent);
     let hash = engine.add(request(meta, &[0], false)).expect("add");

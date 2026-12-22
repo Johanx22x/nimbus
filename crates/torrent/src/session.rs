@@ -183,8 +183,9 @@ impl Session {
     /// [`EngineError::UnsafeRoot`], [`EngineError::Io`],
     /// [`EngineError::Settings`], or [`EngineError::Engine`] when the
     /// session cannot start (a port already taken, say).
-    pub fn start(config: SessionConfig) -> Result<Self, EngineError> {
+    pub fn start(mut config: SessionConfig) -> Result<Self, EngineError> {
         config.network.check()?;
+        config.network.rate_limits = config.network.rate_limits.raised();
         let root = Root::open(&config.root)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -618,8 +619,9 @@ impl Engine for Session {
             .unwrap_or_default()
     }
 
-    fn set_network(&self, settings: NetworkSettings) -> Result<(), EngineError> {
+    fn set_network(&self, mut settings: NetworkSettings) -> Result<(), EngineError> {
         settings.check()?;
+        settings.rate_limits = settings.rate_limits.raised();
         self.with_session(move |shared| async move {
             let mut inner = shared.inner.lock().await;
             if inner.stopped {
