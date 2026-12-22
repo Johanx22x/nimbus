@@ -94,7 +94,7 @@ pub(crate) fn titles(main: &str) -> MatchTitles {
 fn search(feeds: &Feeds, query: &str) -> Results {
     let work = work(&titles("Example Manga"));
     let mut results = Results::default();
-    run(&feeds.service, query, &work, &AtomicBool::new(false), |u| {
+    run(&feeds.service, query, &work, &Cancel::default(), |u| {
         results.apply(u);
     });
     results
@@ -197,7 +197,8 @@ fn a_cancelled_search_sends_nothing_more() {
     let feeds = Feeds::new();
     let (_, a) = feeds.add("Feed A", PLAIN);
     a.put([release("x", "Example Manga v01", 1)]);
-    let cancel = AtomicBool::new(true);
+    let cancel = Cancel::default();
+    cancel.cancel();
     let mut updates = 0;
     run(
         &feeds.service,
@@ -210,10 +211,36 @@ fn a_cancelled_search_sends_nothing_more() {
     assert_eq!(a.queries().len(), 0);
 }
 
+#[test]
+fn a_cancelled_search_stops_waiting_for_its_feeds() {
+    let feeds = Feeds::new();
+    let (_, slow) = feeds.add("Slow", PLAIN);
+    slow.set_delay(std::time::Duration::from_secs(30));
+    slow.put([release("x", "Example Manga v01", 1)]);
+    let cancel = Cancel::default();
+    let stop = cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stop.cancel();
+    });
+    let started = std::time::Instant::now();
+    let mut updates = 0;
+    run(
+        &feeds.service,
+        "Example Manga",
+        &work(&titles("Example Manga")),
+        &cancel,
+        |_| updates += 1,
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(updates, 1, "the feeds, then nothing");
+    stopper.join().unwrap();
+}
+
 /// A feed that stops the search it is part of while it answers, as
 /// leaving the page does while a feed is still being read.
 struct Leaves {
-    cancel: Arc<AtomicBool>,
+    cancel: Cancel,
 }
 
 impl sources::Feed for Leaves {
@@ -227,8 +254,7 @@ impl sources::Feed for Leaves {
         true
     }
     fn search(&self, _: &Query) -> Result<sources::search::SearchResults, SearchError> {
-        self.cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancel.cancel();
         Err(SearchError::Timeout)
     }
     fn torrent(
@@ -244,7 +270,7 @@ fn a_search_stopped_while_a_feed_answers_reports_nothing_of_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("feeds.toml");
     let fake = Fake::default();
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Cancel::default();
     let stop = cancel.clone();
     let service = FeedsService::new(
         move || FeedsStore::load(path.clone()),

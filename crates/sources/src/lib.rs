@@ -37,4 +37,6 @@ mod test_server;
 mod text;
 
 pub use limits::Limits;
-pub use search::{Feed, FeedConfig, HttpFeed, Network, Query, SearchError, search_all};
+pub use search::{
+    Cancel, Feed, FeedConfig, HttpFeed, Network, Query, SearchError, search_all, search_all_until,
+};

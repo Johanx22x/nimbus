@@ -1047,6 +1047,7 @@ feeds-test-error-unreachable = The feed could not be reached.
 feeds-test-error-tls = The feed's secure connection failed.
 feeds-test-error-connection = The connection to the feed failed.
 feeds-test-error-failed = The feed failed unexpectedly.
+feeds-test-error-cancelled = The search was stopped.
 
 ## Downloads: why one failed, and why an action did not happen.
 download-failed-folder-missing = Its folder was deleted, so it was not downloaded again. Remove it, or add it again to start over.

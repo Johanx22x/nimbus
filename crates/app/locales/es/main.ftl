@@ -1055,6 +1055,7 @@ feeds-test-error-unreachable = No se pudo llegar a la fuente.
 feeds-test-error-tls = Falló la conexión segura con la fuente.
 feeds-test-error-connection = Falló la conexión con la fuente.
 feeds-test-error-failed = La fuente falló de forma inesperada.
+feeds-test-error-cancelled = La búsqueda se detuvo.
 
 ## Descargas: por qué falló una y por qué no se hizo una acción.
 download-failed-folder-missing = Se borró su carpeta, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.

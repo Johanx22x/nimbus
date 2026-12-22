@@ -20,7 +20,9 @@ use domain::magnet::Magnet;
 
 use crate::feed::{Caps, FeedItem, FeedKind};
 use crate::link::{DropCounts, ReleaseLink, TorrentUrl};
-use crate::search::{Feed, Query, Release, SearchError, SearchResults, TorrentFile, matches_query};
+use crate::search::{
+    Cancel, Feed, Query, Release, SearchError, SearchResults, TorrentFile, matches_query,
+};
 
 /// A feed that answers from memory.
 #[derive(Debug)]
@@ -130,13 +132,23 @@ impl Feed for FakeFeed {
     }
 
     fn search(&self, query: &Query) -> Result<SearchResults, SearchError> {
+        self.search_until(query, &Cancel::default())
+    }
+
+    /// Stopped before its delay is over, it answers
+    /// [`SearchError::Cancelled`]; stopped before it starts, it records
+    /// no query.
+    fn search_until(&self, query: &Query, cancel: &Cancel) -> Result<SearchResults, SearchError> {
+        if cancel.is_cancelled() {
+            return Err(SearchError::Cancelled);
+        }
         let delay = {
             let mut s = self.state();
             s.queries.push(query.clone());
             s.delay
         };
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
+        if cancel.sleep(delay) {
+            return Err(SearchError::Cancelled);
         }
         let mut s = self.state();
         if let Some(e) = s.fail_next.pop_front() {
