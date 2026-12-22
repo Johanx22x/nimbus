@@ -651,3 +651,39 @@ fn a_quick_replacement_gets_its_own_load_events_and_tracks() {
     let _ = first;
     rig.player.shutdown();
 }
+
+#[test]
+fn track_choices_made_in_one_episode_do_not_reach_the_next() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    let first = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: first }
+    });
+    let s = rig.state("two audio tracks", |s| {
+        s.load == Some(first) && s.tracks.of_kind(TrackKind::Audio).count() == 2
+    });
+    let audio: Vec<_> = s.tracks.of_kind(TrackKind::Audio).cloned().collect();
+    let auto = s.tracks.selected(TrackKind::Audio).unwrap().id;
+    let other = audio.iter().find(|t| t.id != auto).unwrap().id;
+    rig.player
+        .control(Control::AudioTrack(player::ipc::TrackSelection::Id(other)))
+        .unwrap();
+    rig.state("the other audio track", |s| {
+        s.tracks
+            .selected(TrackKind::Audio)
+            .is_some_and(|t| t.id == other)
+    });
+    // The next episode starts from mpv's own choice again, not the track
+    // id picked for the last one (track ids are per file).
+    let next = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: next }
+    });
+    let s = rig.state("the next episode's tracks", |s| {
+        s.load == Some(next) && s.tracks.selected(TrackKind::Audio).is_some()
+    });
+    assert_eq!(s.tracks.selected(TrackKind::Audio).unwrap().id, auto);
+    rig.player.shutdown();
+}

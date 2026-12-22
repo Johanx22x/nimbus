@@ -511,6 +511,7 @@ fn the_command_line_holds_every_security_flag_and_nothing_secret() {
         "--input-ipc-client=fd://0",
         "--idle=yes",
         "--keep-open=yes",
+        "--reset-on-next-file=aid,sid,sub-delay,sub-visibility",
         "--hwdec=auto-safe",
         "--terminal=no",
         "--log-file=",
