@@ -20,6 +20,9 @@ fn private_dir(path: &Path) {
         .unwrap();
 }
 
+/// Where the cache root is, in the temporary folder.
+const CACHE_AT: &str = "cache/stream";
+
 /// A cap no test reaches by itself.
 const ROOMY: u64 = 1 << 40;
 
@@ -28,11 +31,11 @@ impl Fixture {
     fn with_cache(cap: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
-        Self::build(dir, store, Arc::new(NoLibrary), Some(cap))
+        Self::build(dir, store, Arc::new(NoLibrary), Some((cap, CACHE_AT)))
     }
 
     fn cache_root(&self) -> PathBuf {
-        self.dir.path().join("cache").join("stream")
+        self.dir.path().join(CACHE_AT)
     }
 
     fn anime_root(&self) -> PathBuf {
@@ -198,6 +201,10 @@ fn a_cached_episode_seeds_from_the_cache_and_is_never_placed() {
     let fx = fx.restart();
     assert_eq!(fx.stored(id).state, DownloadState::Done);
     assert!(fx.cache_root().join(&hash).is_dir());
+    // An engine started for something else keeps it too.
+    fx.start(2);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Cache));
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
 }
 
 /// Over the cap, watched episodes go first, then the ones played
@@ -262,7 +269,7 @@ fn completing_and_starting_keep_the_cache_to_its_cap() {
     fx.service.shutdown();
     let Fixture { dir, store, .. } = fx;
     // Restarted with a smaller cap: the start evicts.
-    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some(each));
+    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some((each, CACHE_AT)));
     fx.service.reconcile().unwrap();
     assert!(!fx.gone(first), "it fits");
     let second = fx.cache(2);
@@ -273,7 +280,7 @@ fn completing_and_starting_keep_the_cache_to_its_cap() {
     assert!(fx.gone(first));
     assert!(!fx.gone(second));
     let Fixture { dir, store, .. } = fx;
-    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some(1));
+    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some((1, CACHE_AT)));
     fx.service.reconcile().unwrap();
     assert!(fx.gone(second));
 }
@@ -420,7 +427,7 @@ fn a_library_root_that_is_away_holds_its_downloads_only() {
     fx.service.shutdown();
     fx.unmount();
     let Fixture { dir, store, .. } = fx;
-    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some(ROOMY));
+    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some((ROOMY, CACHE_AT)));
     fx.service.reconcile().unwrap();
     let rows = fx.service.rows();
     let row = |id| rows.iter().find(|r| r.download.id == id).unwrap();
@@ -452,4 +459,87 @@ fn the_eviction_order_is_the_stores() {
         .map(|e: &CacheEntry| e.id)
         .collect();
     assert_eq!(order, vec![b, a]);
+}
+
+/// A download the database promoted while its torrent stayed in the
+/// cache root moves to the library on the next start: the cache never
+/// holds a download.
+#[test]
+fn a_download_left_in_the_cache_moves_to_the_library() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.cache(5);
+    fx.complete(id);
+    private_dir(&fx.anime_root());
+    fx.store.download_promote(id).unwrap();
+    let fx = fx.restart();
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+    assert!(fx.anime_root().join(fx.hash(id).to_string()).is_dir());
+    assert!(!fx.cache_root().join(fx.hash(id).to_string()).exists());
+}
+
+/// Keep never makes the anime root again while another anime download
+/// needs the one that is away.
+#[test]
+fn keep_waits_for_an_anime_folder_that_is_away() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.cache(8);
+    fx.complete(id);
+    let bytes = torrent_bytes(
+        "Example Anime S2",
+        &[("Example Anime S2 - 01.mkv", PIECE)],
+        9,
+    );
+    let meta = Metainfo::from_torrent(&bytes).unwrap();
+    fx.store
+        .download_add(
+            &NewDownload {
+                info_hash: meta.info_hashes.primary(),
+                kind: MediaKind::Anime,
+                name: "Example Anime S2".into(),
+                release_title: "Example Anime S2 - 01".into(),
+                source: DownloadSource::Torrent(bytes),
+                feed: None,
+                target: None,
+                work: None,
+                work_title: None,
+                added_at: fx.clock.wall(),
+                purpose: DownloadPurpose::Download,
+            },
+            new_files(&meta, &[0]).unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        fx.service.promote(id),
+        Err(DownloadError::FolderUnavailable)
+    ));
+    assert!(!fx.anime_root().exists());
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Cache);
+}
+
+/// A cache inside a library folder is left out; downloads go on.
+#[test]
+fn a_cache_inside_a_library_folder_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let fx = Fixture::build(
+        dir,
+        store,
+        Arc::new(NoLibrary),
+        Some((ROOMY, "Manga/cache")),
+    );
+    let id = fx.start(3);
+    assert_eq!(fx.service.engine_error(), None);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Manga));
+    assert!(!fx.dir.path().join("Manga/cache").exists());
+}
+
+/// The default cap is 20 GiB, the settings' default.
+#[test]
+fn the_default_cap_is_twenty_gib() {
+    assert_eq!(DEFAULT_CACHE_CAP, 20 << 30);
+    assert_eq!(
+        crate::settings::StreamCacheSettings::default().cap_bytes(),
+        DEFAULT_CACHE_CAP
+    );
+    assert!(crate::settings::stream_cache_root().is_some_and(|p| p.ends_with("stream")));
 }

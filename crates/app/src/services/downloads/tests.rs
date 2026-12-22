@@ -170,8 +170,9 @@ pub(crate) struct Fixture {
     pub(crate) clock: Arc<ManualClock>,
     recorder: Arc<Recorder>,
     pub(crate) service: Arc<DownloadService>,
-    /// With anime and cache roots, and this cache cap.
-    cache_cap: Option<u64>,
+    /// With anime and cache roots: the cache cap, and the cache root
+    /// within the temporary folder.
+    cache: Option<(u64, &'static str)>,
 }
 
 impl Fixture {
@@ -194,7 +195,7 @@ impl Fixture {
         dir: tempfile::TempDir,
         store: Store,
         library: Arc<dyn LibraryCopy>,
-        cache_cap: Option<u64>,
+        cache: Option<(u64, &'static str)>,
     ) -> Self {
         let root = dir.path().join("Manga").join(".engine");
         let launcher = Arc::new(FakeLauncher {
@@ -215,9 +216,9 @@ impl Fixture {
         setup.library = library;
         setup.clock = Arc::clone(&clock) as Arc<dyn Clock>;
         setup.tracker = Some(TrackerKey::new("example-tracker").unwrap());
-        if let Some(cap) = cache_cap {
+        if let Some((cap, at)) = cache {
             setup.anime_engine_root = Some(dir.path().join("Anime").join(".engine"));
-            setup.cache_root = Some(dir.path().join("cache").join("stream"));
+            setup.cache_root = Some(dir.path().join(at));
             setup.cache_cap = cap;
         }
         let service = DownloadService::new(setup);
@@ -228,7 +229,7 @@ impl Fixture {
             clock,
             recorder,
             service,
-            cache_cap,
+            cache,
         }
     }
 
@@ -239,11 +240,11 @@ impl Fixture {
         let Self {
             dir,
             store,
-            cache_cap,
+            cache,
             launcher,
             ..
         } = self;
-        let next = Self::build(dir, store, Arc::new(NoLibrary), cache_cap);
+        let next = Self::build(dir, store, Arc::new(NoLibrary), cache);
         let copy = launcher.copy_moves.load(Ordering::SeqCst);
         next.launcher.copy_moves.store(copy, Ordering::SeqCst);
         next.service.reconcile().unwrap();
