@@ -1200,6 +1200,146 @@ fn a_cached_torrent_moves_to_the_library_and_seeds_there(kind: Kind) {
     }
 }
 
+/// Runs `f` on a thread of its own and waits [`SHORT`] for it: a call
+/// that waits on a held move fails the test rather than hanging it.
+fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(SHORT)
+        .unwrap_or_else(|_| panic!("{what} waited for the move"))
+}
+
+/// An engine on `roots` whose moves wait before they copy until the hold
+/// is dropped.
+fn open_held(kind: Kind, roots: &Roots) -> (Arc<dyn Engine>, torrent::fake::MoveHold) {
+    match kind {
+        Kind::Fake => {
+            let fake = FakeEngine::with_roots(roots)
+                .expect("fake engine")
+                .copying_moves();
+            fake.set_network(offline()).expect("settings");
+            let hold = fake.hold_moves();
+            (Arc::new(fake), hold)
+        }
+        Kind::Session => {
+            let session = Session::start(SessionConfig {
+                network: offline(),
+                stats_interval: Duration::from_millis(50),
+                ..SessionConfig::with_roots(roots.clone())
+            })
+            .expect("engine starts");
+            let hold = session.hold_moves();
+            (Arc::new(session), hold)
+        }
+    }
+}
+
+/// A move held at its copy, as a slow disk holds it, holds up nothing
+/// else: the engine answers and takes other torrents, and the torrent is
+/// moving, in the root it leaves with what it had, every call on it
+/// refused until it is in place, where it then seeds.
+fn a_slow_move_holds_up_nothing_else(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let roots = all_roots(temp.path());
+    let fx = fixture(33);
+    let hash;
+    {
+        let engine = open_roots(kind, &roots, false);
+        let meta = inspect(&*engine, &fx.torrent);
+        let all: Vec<usize> = (0..meta.files.len()).collect();
+        hash = engine
+            .add(AddRequest {
+                root: RootKind::Cache,
+                ..request(meta, &all, true)
+            })
+            .expect("add");
+        let folder = roots.cache.as_ref().expect("cache").join(hash.to_string());
+        for (path, bytes) in &fx.files {
+            let file = path.iter().fold(folder.clone(), |p, c| p.join(c));
+            fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            fs::write(file, bytes).expect("write");
+        }
+        engine.shutdown();
+    }
+    let (engine, hold) = open_held(kind, &roots);
+    wait_for(
+        &*engine,
+        hash,
+        SHORT,
+        "complete",
+        torrent::Stats::is_finished,
+    );
+    engine.resume(hash).expect("resume");
+    let before = wait_for(&*engine, hash, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    let keep = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || engine.move_to(hash, RootKind::Anime))
+    };
+    let deadline = Instant::now() + SHORT;
+    let moving = loop {
+        let engine = Arc::clone(&engine);
+        let stats = within("stats", move || engine.stats());
+        if let Some(s) = stats
+            .into_iter()
+            .find(|s| s.info_hash == hash && s.state == TorrentState::Moving)
+        {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "never moving");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(moving.root, RootKind::Cache);
+    assert_eq!(moving.have_bytes, before.selected_bytes);
+    // Calls on it wait for nothing: refused.
+    let e = Arc::clone(&engine);
+    let refused = within("calls on it", move || {
+        [
+            e.select(hash, &[0]),
+            e.pause(hash),
+            e.resume(hash),
+            e.stop_seeding(hash),
+            e.set_seeding(hash, None),
+            e.move_to(hash, RootKind::Manga),
+            e.remove(hash, RemoveData::Delete, RootKind::Cache),
+        ]
+    });
+    for result in refused {
+        assert_eq!(result, Err(EngineError::Moving));
+    }
+    // Another torrent comes and goes meanwhile.
+    let e = Arc::clone(&engine);
+    let other = inspect(&*engine, &fixture(34).torrent);
+    within("another torrent", move || {
+        let other = e.add(request(other, &[0], true)).expect("add");
+        e.remove(other, RemoveData::Delete, RootKind::Manga)
+            .expect("remove");
+    });
+    assert!(
+        roots
+            .cache
+            .as_ref()
+            .expect("cache")
+            .join(hash.to_string())
+            .is_dir()
+    );
+    drop(hold);
+    keep.join().expect("keep").expect("moved");
+    let stats = wait_for(&*engine, hash, SHORT, "seeding in anime", |s| {
+        s.state == TorrentState::Seeding && s.root == RootKind::Anime
+    });
+    assert!(stats.is_finished());
+    let moved = roots.anime.as_ref().expect("anime").join(hash.to_string());
+    for (path, bytes) in &fx.files {
+        let file = path.iter().fold(moved.clone(), |p, c| p.join(c));
+        assert_eq!(&fs::read(file).expect("read"), bytes);
+    }
+    engine.shutdown();
+}
+
 /// On start, whatever no saved torrent names goes from the cache root,
 /// and stays in a library root; a move an earlier run journalled and
 /// committed is finished.
@@ -1404,6 +1544,7 @@ contract!(
     a_finish_saved_late_is_still_final,
     each_kind_has_its_root,
     a_cached_torrent_moves_to_the_library_and_seeds_there,
+    a_slow_move_holds_up_nothing_else,
     the_cache_is_swept_and_moves_are_settled_on_start,
     private_torrents_have_no_ratio_limit_by_default,
     a_leftover_goes_only_from_the_root_named,

@@ -817,7 +817,9 @@ fn engine_message_id(e: &EngineError) -> &'static str {
         | EngineError::UnsafeRoot(_)
         | EngineError::NoRoot(_)
         | EngineError::Io(..) => "download-error-folder",
-        EngineError::Finished | EngineError::NotComplete => "download-error-not-now",
+        EngineError::Finished | EngineError::NotComplete | EngineError::Moving => {
+            "download-error-not-now"
+        }
         EngineError::Settings(_) => "download-error-settings",
         EngineError::Engine(_)
         | EngineError::Panicked
@@ -982,8 +984,11 @@ pub fn next_state(
                 TorrentState::Downloading => D::Downloading,
                 // Done seeding means every selected file was received.
                 TorrentState::Seeding | TorrentState::Finished(_) => D::Placing,
-                // The user's word wins: the engine is aligned to it.
-                TorrentState::Paused | TorrentState::Failed(_) => return None,
+                // The user's word wins: the engine is aligned to it. A
+                // move (Keep) changes where it is, not what it is.
+                TorrentState::Paused | TorrentState::Failed(_) | TorrentState::Moving => {
+                    return None;
+                }
             };
             (next != stored).then_some((next, None))
         }

@@ -623,3 +623,64 @@ fn a_finished_torrent_streams_from_disk_and_bad_bytes_are_cut() {
     engine.shutdown();
     assert!(!stream.is_open());
 }
+
+/// Keep while playing: a read of a piece not served yet waits out the
+/// move, held at its copy, and is then served from the new folder; the
+/// stream stays open through it.
+#[test]
+fn a_read_waits_out_a_move_and_reads_from_the_new_folder() {
+    let temp = tempfile::tempdir().expect("temp");
+    let batch = Batch::new(13, 200 * 1024);
+    let base = temp.path().join("engine");
+    let hash;
+    {
+        let engine = leecher(&base, offline());
+        let mut add = request(batch.metainfo(), &[0, 1], RootKind::Cache);
+        add.paused = true;
+        hash = engine.add(add).expect("add");
+        let folder = engine
+            .root(RootKind::Cache)
+            .expect("cache")
+            .join(hash.to_string());
+        fs::write(folder.join("Example Anime 01.ass"), &batch.subs).expect("write");
+        fs::write(folder.join("Example Anime 01.mkv"), &batch.video).expect("write");
+        engine.shutdown();
+    }
+    let engine = std::sync::Arc::new(leecher(&base, offline()));
+    engine.resume(hash).expect("resume");
+    wait_for(&*engine, hash, WAIT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    let stream = engine.stream(hash, 1).expect("stream");
+    assert_range(&stream, &batch.video, 0, 10_000);
+    let hold = engine.hold_moves();
+    let keep = {
+        let engine = std::sync::Arc::clone(&engine);
+        std::thread::spawn(move || engine.move_to(hash, RootKind::Anime))
+    };
+    wait_for(&*engine, hash, WAIT, "moving", |s| {
+        s.state == TorrentState::Moving
+    });
+    let last = u64::try_from(batch.video.len()).expect("len") - 1;
+    let later = get_later(&stream, (last - 1000, last));
+    assert!(
+        later.recv_timeout(Duration::from_millis(500)).is_err(),
+        "served while its folder moves"
+    );
+    drop(hold);
+    keep.join().expect("keep").expect("moved");
+    let answer = later.recv_timeout(WAIT).expect("served after the move");
+    assert_eq!(answer.status, 206);
+    let tail = usize::try_from(last - 1000).expect("at");
+    assert!(answer.body == batch.video[tail..], "the tail differs");
+    assert!(
+        !engine
+            .root(RootKind::Cache)
+            .expect("cache")
+            .join(hash.to_string())
+            .exists()
+    );
+    assert_range(&stream, &batch.video, 100_000, 120_000);
+    drop(stream);
+    engine.shutdown();
+}

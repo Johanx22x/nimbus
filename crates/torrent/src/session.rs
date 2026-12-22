@@ -165,6 +165,9 @@ struct Shared {
     /// Moves copy, as between two file systems, for the tests.
     #[cfg(test)]
     force_copy: AtomicBool,
+    /// Moves wait here before they copy, for the tests.
+    #[cfg(any(test, feature = "test-support"))]
+    move_gate: Mutex<Option<Arc<crate::fake::Gate>>>,
 }
 
 impl Shared {
@@ -200,6 +203,10 @@ struct Entry {
     /// Finished, but the save that says so failed: tried again on every
     /// tick and at shutdown, so the next start does not seed it again.
     finish_unsaved: bool,
+    /// Being moved to another root ([`Engine::move_to`]), with the
+    /// selected bytes it had: out of librqbit, its state and files the
+    /// move's alone until it is in place.
+    moving: Option<u64>,
 }
 
 /// Which librqbit run of a torrent was seen last: librqbit makes a new
@@ -263,6 +270,8 @@ impl Session {
             panic_ticks: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             force_copy: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            move_gate: Mutex::new(None),
         });
         let this = Self {
             runtime: Mutex::new(Some(runtime)),
@@ -305,6 +314,22 @@ impl Session {
         let interval = config.stats_interval.max(Duration::from_millis(50));
         this.handle.spawn(supervise_ticks(shared, interval));
         Ok(this)
+    }
+
+    /// Holds every move that starts from now on before it copies, as a
+    /// slow disk would, until the hold is dropped; for tests, as
+    /// [`crate::fake::FakeEngine::hold_moves`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_moves(&self) -> crate::fake::MoveHold {
+        let (hold, gate) = crate::fake::MoveHold::new();
+        *self
+            .shared
+            .move_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+        hold
     }
 
     /// The canonical engine root of `kind`, if the engine has one.
@@ -374,6 +399,7 @@ impl Entry {
             meter: Meter::default(),
             run: Run::default(),
             finish_unsaved: false,
+            moving: None,
         }
     }
 
@@ -387,6 +413,7 @@ impl Entry {
             meter: Meter::default(),
             run: Run::default(),
             finish_unsaved: false,
+            moving: None,
         }
     }
 
@@ -447,6 +474,7 @@ impl Engine for Session {
                             meter: Meter::default(),
                             run: Run::default(),
                             finish_unsaved: false,
+                            moving: None,
                         },
                     );
                     Ok(hash)
@@ -469,6 +497,9 @@ impl Engine for Session {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if entry.moving.is_some() {
+                return Err(EngineError::Moving);
+            }
             let saved = entry.saved.as_mut().ok_or(EngineError::NotFound)?;
             if saved.finished.is_some() {
                 return Err(EngineError::Finished);
@@ -509,6 +540,9 @@ impl Engine for Session {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if entry.moving.is_some() {
+                return Err(EngineError::Moving);
+            }
             if entry.is_finished() {
                 return Ok(());
             }
@@ -536,6 +570,9 @@ impl Engine for Session {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if entry.moving.is_some() {
+                return Err(EngineError::Moving);
+            }
             if entry.is_finished() {
                 return Err(EngineError::Finished);
             }
@@ -582,6 +619,9 @@ impl Engine for Session {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if entry.moving.is_some() {
+                return Err(EngineError::Moving);
+            }
             let saved = entry.saved.as_mut().ok_or(EngineError::NotFound)?;
             if saved.finished.is_some() {
                 return Err(EngineError::Finished);
@@ -601,6 +641,9 @@ impl Engine for Session {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if entry.moving.is_some() {
+                return Err(EngineError::Moving);
+            }
             if entry.is_finished() {
                 return Ok(());
             }
@@ -624,6 +667,14 @@ impl Engine for Session {
             let mut inner = shared.inner.lock().await;
             if inner.stopped {
                 return Err(EngineError::Stopped);
+            }
+            // Its state and folders are the move's until it is in place.
+            if inner
+                .torrents
+                .get(&torrent)
+                .is_some_and(|e| e.moving.is_some())
+            {
+                return Err(EngineError::Moving);
             }
             // Its own root; one the engine no longer knows, only the root
             // the caller names, and nothing when the engine lacks it.
@@ -673,61 +724,103 @@ impl Engine for Session {
 
     fn move_to(&self, torrent: InfoHash, to: RootKind) -> Result<(), EngineError> {
         self.with_session(move |shared| async move {
-            let mut inner = shared.inner.lock().await;
-            let session = inner.live_session()?;
-            let dest = shared.roots.get(to)?.clone();
-            // The counts up to now, saved with the state that moves.
-            tick(&shared, &mut inner).await;
-            let network = inner.network.clone();
-            let entry = inner
-                .torrents
-                .get_mut(&torrent)
-                .ok_or(EngineError::NotFound)?;
-            if entry.root.path() == dest.path() {
-                entry.kind = to;
-                return Ok(());
-            }
-            if entry.failure.is_some() {
-                return Err(EngineError::Engine(
-                    "a failed download cannot be moved".to_owned(),
-                ));
-            }
-            let saved = entry.saved.clone().ok_or(EngineError::NotFound)?;
-            // librqbit lets go of the files first; it takes them back
-            // from wherever they are after.
-            if let Some(handle) = entry.handle.take()
-                && let Err(e) = session
-                    .delete(TorrentIdOrHash::Id(handle.id()), false)
-                    .await
-            {
-                entry.handle = Some(handle);
-                return Err(engine_error(e));
-            }
-            let moved = relocate(&entry.root, &dest, to, &saved, shared.transfer());
-            let result = match moved {
-                Ok(()) => Ok(()),
-                Err(m) if m.committed => {
+            // Under the lock: the torrent let go of and marked as moving.
+            let (from, dest, saved) = {
+                let mut inner = shared.inner.lock().await;
+                let session = inner.live_session()?;
+                let dest = shared.roots.get(to)?.clone();
+                // The counts up to now, saved with the state that moves.
+                tick(&shared, &mut inner).await;
+                let default = inner.network.seeding;
+                let entry = inner
+                    .torrents
+                    .get_mut(&torrent)
+                    .ok_or(EngineError::NotFound)?;
+                if entry.moving.is_some() {
+                    return Err(EngineError::Moving);
+                }
+                if entry.root.path() == dest.path() {
+                    entry.kind = to;
+                    return Ok(());
+                }
+                if entry.failure.is_some() {
+                    return Err(EngineError::Engine(
+                        "a failed download cannot be moved".to_owned(),
+                    ));
+                }
+                let saved = entry.saved.clone().ok_or(EngineError::NotFound)?;
+                let have = entry_stats(torrent, entry, default).have_bytes;
+                // librqbit lets go of the files first; it takes them back
+                // from wherever they are after.
+                if let Some(handle) = entry.handle.take()
+                    && let Err(e) = session
+                        .delete(TorrentIdOrHash::Id(handle.id()), false)
+                        .await
+                {
+                    entry.handle = Some(handle);
+                    return Err(engine_error(e));
+                }
+                entry.moving = Some(have);
+                // Readers waiting on the old handle wait for the move.
+                shared.streams.cut(torrent);
+                (entry.root.clone(), dest, saved)
+            };
+            // Without it: a copy of gigabytes holds up no other call.
+            let transfer = shared.transfer();
+            #[cfg(any(test, feature = "test-support"))]
+            let gate = shared
+                .move_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let job = {
+                let (from, dest, saved) = (from.clone(), dest.clone(), saved.clone());
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(gate) = gate {
+                        gate.wait();
+                    }
+                    relocate(&from, &dest, to, &saved, transfer)
+                })
+            };
+            let (committed, result) = match job.await {
+                Ok(Ok(())) => (true, Ok(())),
+                Ok(Err(m)) if m.committed => {
                     // In its new folder: the rest is settled now if it
                     // can be, else on the next start.
-                    let _ = settle_now(&entry.root, &dest, torrent);
-                    Err(m.error)
+                    let _ = settle_now(&from, &dest, torrent);
+                    (true, Err(m.error))
                 }
-                Err(m) => {
-                    // Where it was: it goes on from there.
-                    if saved.finished.is_none() {
-                        restart(entry, &session, &network, saved).await;
-                    }
-                    shared.streams.cut(torrent);
-                    return Err(m.error);
+                Ok(Err(m)) => (false, Err(m.error)),
+                Err(_) => {
+                    // Cut short anywhere: settled as the next start would,
+                    // and the torrent goes on where that leaves it.
+                    let _ = settle_now(&from, &dest, torrent);
+                    (dest.has_state(torrent), Err(EngineError::Panicked))
                 }
             };
-            entry.kind = to;
-            entry.root = dest;
-            if saved.finished.is_none() {
-                restart(entry, &session, &network, saved).await;
+            // Under the lock again: the torrent goes on from where it is.
+            let mut inner = shared.inner.lock().await;
+            if inner.stopped {
+                // Shut down meanwhile: the disk says where it is.
+                return result;
             }
-            // Readers waiting on the old handle look again, in the new
-            // folder.
+            let session = inner.session.clone();
+            let network = inner.network.clone();
+            let Some(entry) = inner.torrents.get_mut(&torrent) else {
+                return result;
+            };
+            entry.moving = None;
+            if committed {
+                entry.kind = to;
+                entry.root = dest;
+            }
+            if saved.finished.is_none()
+                && let Some(session) = &session
+            {
+                restart(entry, session, &network, saved).await;
+            }
+            // Readers waiting for the move look again, in its folder.
             shared.streams.cut(torrent);
             result
         })
@@ -872,7 +965,8 @@ impl Engine for Session {
                 tick(&shared, &mut inner).await;
                 // Finished ones too: a finish whose save failed gets one
                 // more try.
-                for entry in inner.torrents.values() {
+                // Not one being moved: the move saves it where it lands.
+                for entry in inner.torrents.values().filter(|e| e.moving.is_none()) {
                     if let Some(saved) = &entry.saved {
                         let _ = entry.root.save(saved);
                     }
@@ -912,6 +1006,10 @@ impl Inner {
 async fn restore_all(session: &Arc<librqbit::Session>, inner: &mut Inner) {
     let network = inner.network.clone();
     for (hash, entry) in &mut inner.torrents {
+        // One being moved goes back to librqbit when the move is over.
+        if entry.moving.is_some() {
+            continue;
+        }
         entry.handle = None;
         let Some(saved) = entry.saved.clone() else {
             continue;
@@ -990,6 +1088,7 @@ async fn resume_saved(
             meter: Meter::default(),
             run: Run::default(),
             finish_unsaved: false,
+            moving: None,
         },
         Err(e) => {
             let failure = match e {
@@ -1356,6 +1455,11 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry, default: SeedLimits) -> Stats
         seed_limits: saved.map_or(default, |s| s.limits_or(default)),
         private: saved.is_some_and(|s| s.metainfo.private),
     };
+    if let Some(have) = entry.moving {
+        stats.state = TorrentState::Moving;
+        stats.have_bytes = have;
+        return stats;
+    }
     if let Some(end) = saved.and_then(|s| s.finished)
         && entry.failure.is_none()
     {
@@ -1419,6 +1523,10 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
     let default = inner.network.seeding;
     let mut done = Vec::new();
     for (hash, entry) in &mut inner.torrents {
+        // Its state is the move's until it is in place.
+        if entry.moving.is_some() {
+            continue;
+        }
         if entry.finish_unsaved {
             if let Some(saved) = &entry.saved {
                 entry.finish_unsaved = entry.root.save(saved).is_err();
@@ -1626,7 +1734,7 @@ impl Backend for SessionStream {
                 TorrentState::Finished(_) => ViewState::Finished,
                 TorrentState::Failed(f) => ViewState::Failed(f),
                 _ if resolving => ViewState::Metadata,
-                TorrentState::Checking => ViewState::Checking,
+                TorrentState::Checking | TorrentState::Moving => ViewState::Checking,
                 TorrentState::Paused => ViewState::Paused,
                 TorrentState::Downloading | TorrentState::Seeding => ViewState::Live,
             };
@@ -1766,13 +1874,15 @@ struct EngineCursor {
 }
 
 /// The torrent's handle now, and what a read waits on with it; notes
-/// the torrent's folder for the reads, which follow it.
+/// the torrent's folder for the reads, which follow it. `None` while it
+/// is being moved: the move's end cuts the streams, and the read looks
+/// again then.
 async fn resolve(
     shared: Weak<Shared>,
     torrent: InfoHash,
     file: usize,
     folder: Arc<Mutex<PathBuf>>,
-) -> std::io::Result<Mode> {
+) -> std::io::Result<Option<Mode>> {
     let gone = || std::io::Error::other("the download is not running");
     let shared = shared.upgrade().ok_or_else(gone)?;
     let handle = {
@@ -1782,9 +1892,12 @@ async fn resolve(
             .get(&torrent)
             .filter(|_| !inner.stopped)
             .ok_or_else(gone)?;
+        if entry.moving.is_some() {
+            return Ok(None);
+        }
         *folder.lock().unwrap_or_else(PoisonError::into_inner) = entry.root.folder(torrent);
         if entry.is_finished() && entry.failure.is_none() {
-            return Ok(Mode::Present);
+            return Ok(Some(Mode::Present));
         }
         entry.handle.clone().ok_or_else(gone)?
     };
@@ -1793,14 +1906,14 @@ async fn resolve(
         .stream(file)
         .await
         .map_err(|_| std::io::Error::other("the engine refused the stream"))?;
-    Ok(Mode::Live(Box::pin(stream)))
+    Ok(Some(Mode::Live(Box::pin(stream))))
 }
 
 impl Cursor for EngineCursor {
     fn ready(&mut self, pos: u64) -> Ready<'_> {
         Box::pin(async move {
             for _ in 0..RESOLVE_TRIES {
-                if self.mode.is_none() {
+                while self.mode.is_none() {
                     if let Some(cut) = &mut self.cut {
                         cut.borrow_and_update();
                     }
@@ -1810,7 +1923,20 @@ impl Cursor for EngineCursor {
                         self.file,
                         self.folder.clone(),
                     );
-                    self.mode = Some(found.await?);
+                    if let Some(mode) = found.await? {
+                        self.mode = Some(mode);
+                    } else {
+                        // Being moved: the move's end cuts the streams,
+                        // after the moving mark is gone, so this wakes
+                        // to find it in place.
+                        let cut = self
+                            .cut
+                            .as_mut()
+                            .ok_or_else(|| std::io::Error::other("the download is not running"))?;
+                        cut.changed()
+                            .await
+                            .map_err(|_| std::io::Error::other("the download is not running"))?;
+                    }
                 }
                 let Self { mode, cut, .. } = &mut *self;
                 let Some(Mode::Live(stream)) = mode.as_mut() else {
