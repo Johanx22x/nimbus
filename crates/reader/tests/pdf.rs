@@ -1,0 +1,380 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! PDF reading: scanned pages taken out as stored, vector pages rendered,
+//! and the limits against hostile files. Every PDF is written by the test.
+
+mod common;
+
+use std::time::Instant;
+
+use common::pdf::{PdfOptions, PdfPage, pdf, stream, zlib};
+use common::{jpeg, pattern_rgb};
+use reader::{
+    BookLimits, DecodeError, ImageLimits, PageSource, PdfLimits, PdfSource, ReaderError,
+    TargetSize, decode,
+};
+
+fn open(bytes: Vec<u8>) -> Result<PdfSource, ReaderError> {
+    PdfSource::from_bytes(bytes, BookLimits::default())
+}
+
+fn with_pdf(pdf: PdfLimits) -> BookLimits {
+    BookLimits {
+        pdf,
+        ..BookLimits::default()
+    }
+}
+
+fn jpeg_page(width: u32, height: u32) -> (PdfPage, Vec<u8>) {
+    let data = jpeg(width, height);
+    (
+        PdfPage::Jpeg {
+            width,
+            height,
+            channels: 3,
+            data: data.clone(),
+        },
+        data,
+    )
+}
+
+fn decoded(bytes: &[u8]) -> reader::DecodedPage {
+    decode(bytes, None, &ImageLimits::default()).expect("decodes")
+}
+
+#[test]
+fn a_scanned_jpeg_page_passes_through_unchanged() {
+    let (page, data) = jpeg_page(160, 240);
+    let book = open(pdf(&[page], PdfOptions::default())).unwrap();
+    assert_eq!(book.len(), 1);
+    assert!(book.is_extracted(0).unwrap());
+    assert_eq!(book.read_page(0).unwrap(), data);
+    // Zoom asks for more, but a scan has no more to give.
+    let big = TargetSize {
+        max_width: 6400,
+        max_height: 9600,
+    };
+    assert_eq!(book.read_page_at(0, big).unwrap(), data);
+}
+
+#[test]
+fn flate_samples_come_out_lossless() {
+    let rgb = pattern_rgb(64, 96);
+    let gray: Vec<u8> = (0..48u16 * 32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let book = open(pdf(
+        &[
+            PdfPage::Flate {
+                width: 64,
+                height: 96,
+                channels: 3,
+                samples: rgb.as_raw().clone(),
+            },
+            PdfPage::Flate {
+                width: 48,
+                height: 32,
+                channels: 1,
+                samples: gray.clone(),
+            },
+        ],
+        PdfOptions::default(),
+    ))
+    .unwrap();
+    assert!(book.is_extracted(0).unwrap() && book.is_extracted(1).unwrap());
+    let page = decoded(&book.read_page(0).unwrap());
+    assert_eq!((page.width, page.height), (64, 96));
+    let back: Vec<u8> = page
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    assert_eq!(&back, rgb.as_raw());
+    let page = decoded(&book.read_page(1).unwrap());
+    let back: Vec<u8> = page.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+    assert_eq!(back, gray);
+}
+
+#[test]
+fn a_vector_page_is_rendered_into_the_page_box() {
+    let book = open(pdf(&[PdfPage::Vector], PdfOptions::default())).unwrap();
+    assert!(!book.is_extracted(0).unwrap());
+    let page = decoded(&book.read_page(0).unwrap());
+    // 360 × 540 points fill 1600 × 2400 exactly.
+    assert_eq!((page.width, page.height), (1600, 2400));
+    let at = |x: u32, y: u32| {
+        let i = ((y * page.width + x) * 4) as usize;
+        [page.rgba[i], page.rgba[i + 1], page.rgba[i + 2]]
+    };
+    // The red square sits at the bottom left, the blue band at the top,
+    // and the rest is the white page.
+    assert_eq!(at(50, 2350), [255, 0, 0]);
+    assert_eq!(at(800, 50), [0, 0, 255]);
+    assert_eq!(at(800, 1200), [255, 255, 255]);
+
+    let zoomed = decoded(
+        &book
+            .read_page_at(
+                0,
+                TargetSize {
+                    max_width: 3200,
+                    max_height: 4800,
+                },
+            )
+            .unwrap(),
+    );
+    assert_eq!((zoomed.width, zoomed.height), (3200, 4800));
+}
+
+#[test]
+fn the_render_pixel_limit_holds_whatever_is_asked() {
+    let limits = with_pdf(PdfLimits {
+        max_render_pixels: 100_000,
+        ..PdfLimits::default()
+    });
+    let book =
+        PdfSource::from_bytes(pdf(&[PdfPage::Vector], PdfOptions::default()), limits).unwrap();
+    let huge = TargetSize {
+        max_width: u32::MAX,
+        max_height: u32::MAX,
+    };
+    let page = decoded(&book.read_page_at(0, huge).unwrap());
+    assert!(u64::from(page.width) * u64::from(page.height) <= 100_000);
+}
+
+#[test]
+fn pages_keep_the_order_of_the_file_and_open_by_content_or_name() {
+    let (first, data) = jpeg_page(40, 60);
+    let bytes = pdf(
+        &[first, PdfPage::Vector, jpeg_page(30, 50).0],
+        PdfOptions::default(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    // A PDF is found by its header whatever it is called...
+    let odd = dir.path().join("fictional-volume.bin");
+    std::fs::write(&odd, &bytes).unwrap();
+    let book = reader::open(&odd, BookLimits::default()).unwrap();
+    let names: Vec<&str> = book.pages().iter().map(|p| &*p.name).collect();
+    assert_eq!(names, ["page 1", "page 2", "page 3"]);
+    assert_eq!(book.read_page(0).unwrap(), data);
+    assert_eq!(decoded(&book.read_page(2).unwrap()).width, 30);
+    // ...and by its name when the header is missing, to say why.
+    let headless = dir.path().join("Example Manga v01.pdf");
+    std::fs::write(&headless, b"not a PDF at all").unwrap();
+    assert!(matches!(
+        reader::open(&headless, BookLimits::default()),
+        Err(ReaderError::MalformedPdf(_))
+    ));
+}
+
+#[test]
+fn an_encrypted_pdf_is_protected() {
+    let bytes = pdf(
+        &[jpeg_page(20, 30).0],
+        PdfOptions {
+            encrypted: true,
+            ..PdfOptions::default()
+        },
+    );
+    assert!(matches!(open(bytes), Err(ReaderError::Protected)));
+}
+
+#[test]
+fn a_broken_cross_reference_table_is_repaired_and_garbage_refused() {
+    let (page, data) = jpeg_page(20, 30);
+    let bytes = pdf(
+        &[page],
+        PdfOptions {
+            broken_xref: true,
+            ..PdfOptions::default()
+        },
+    );
+    let book = open(bytes).unwrap();
+    assert_eq!(book.read_page(0).unwrap(), data);
+
+    for garbage in [
+        b"%PDF-1.7\n".to_vec(),
+        b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF".to_vec(),
+        b"no header here".to_vec(),
+        Vec::new(),
+    ] {
+        assert!(
+            matches!(open(garbage), Err(ReaderError::MalformedPdf(_))),
+            "garbage opened"
+        );
+    }
+}
+
+#[test]
+fn file_size_and_page_count_are_limited() {
+    let pages: Vec<PdfPage> = (0..6).map(|_| PdfPage::Vector).collect();
+    let bytes = pdf(&pages, PdfOptions::default());
+    let few = with_pdf(PdfLimits {
+        max_pages: 5,
+        ..PdfLimits::default()
+    });
+    assert!(matches!(
+        PdfSource::from_bytes(bytes.clone(), few),
+        Err(ReaderError::TooManyPages { count: 6, limit: 5 })
+    ));
+    let small = with_pdf(PdfLimits {
+        max_file_size: 100,
+        ..PdfLimits::default()
+    });
+    assert!(matches!(
+        PdfSource::from_bytes(bytes.clone(), small),
+        Err(ReaderError::FileTooLarge { .. })
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fictional.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    assert!(matches!(
+        PdfSource::open(&path, small),
+        Err(ReaderError::FileTooLarge { .. })
+    ));
+}
+
+#[test]
+fn a_decompression_bomb_is_refused_before_parsing() {
+    let mut content = b"q ".to_vec();
+    content.extend(std::iter::repeat_n(b' ', 8 << 20));
+    content.extend_from_slice(b" Q");
+    let bytes = pdf(
+        &[PdfPage::Content {
+            content,
+            extra: String::new(),
+        }],
+        PdfOptions::default(),
+    );
+    let limits = with_pdf(PdfLimits {
+        max_stream_size: 1 << 20,
+        ..PdfLimits::default()
+    });
+    let started = Instant::now();
+    assert!(matches!(
+        PdfSource::from_bytes(bytes.clone(), limits),
+        Err(ReaderError::DecompressionBomb { .. })
+    ));
+    assert!(started.elapsed().as_secs() < 5);
+    // Within the default limits the same page is only blank.
+    assert!(open(bytes).unwrap().read_page(0).is_ok());
+}
+
+#[test]
+fn an_image_larger_than_the_limits_fails_its_page_only() {
+    // A page that draws a huge image and a square: rendered, not taken out.
+    let image = stream(
+        "/Type /XObject /Subtype /Image /Width 100000 /Height 100000 \
+         /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+        &zlib(&[0; 16]),
+    );
+    let content = b"q 100 0 0 100 0 0 cm /Big Do Q 0 0 10 10 re f".to_vec();
+    let mut bytes = pdf(
+        &[
+            PdfPage::Content {
+                content,
+                extra: "/XObject << /Big 99 0 R >>".to_owned(),
+            },
+            PdfPage::Vector,
+        ],
+        PdfOptions {
+            broken_xref: true,
+            ..PdfOptions::default()
+        },
+    );
+    // The image is object 99, after the end of the file: the library finds
+    // it as it repairs the broken cross-reference table.
+    let mut object = b"99 0 obj\n".to_vec();
+    object.extend_from_slice(&image);
+    object.extend_from_slice(b"\nendobj\n");
+    bytes.extend_from_slice(&object);
+    let book = open(bytes).unwrap();
+    let error = book.read_page(0).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ReaderError::Decode {
+                index: 0,
+                source: DecodeError::TooManyPixels { .. }
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(book.read_page(1).is_ok());
+}
+
+#[test]
+fn a_render_past_its_time_limit_fails_the_page() {
+    let limits = with_pdf(PdfLimits {
+        render_timeout_ms: 0,
+        ..PdfLimits::default()
+    });
+    let book =
+        PdfSource::from_bytes(pdf(&[PdfPage::Vector], PdfOptions::default()), limits).unwrap();
+    assert!(matches!(
+        book.read_page(0),
+        Err(ReaderError::RenderTimeout { index: 0, .. })
+    ));
+}
+
+#[test]
+fn the_first_page_is_the_cover() {
+    let (page, data) = jpeg_page(90, 135);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Example Manga v02.pdf");
+    std::fs::write(&path, pdf(&[page, PdfPage::Vector], PdfOptions::default())).unwrap();
+    let book = reader::open(&path, BookLimits::default()).unwrap();
+    assert_eq!(book.read_page(0).unwrap(), data);
+}
+
+/// Open and first page of a 200-page volume of 1600 × 2400 JPEG scans.
+/// Run with `cargo test --release -p reader --test pdf -- --ignored`.
+#[test]
+#[ignore = "a measurement, run in release by hand"]
+fn measure_a_scanned_volume() {
+    let scan = jpeg(1600, 2400);
+    let pages: Vec<PdfPage> = (0..200)
+        .map(|_| PdfPage::Jpeg {
+            width: 1600,
+            height: 2400,
+            channels: 3,
+            data: scan.clone(),
+        })
+        .collect();
+    let bytes = pdf(&pages, PdfOptions::default());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Example Manga v03.pdf");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let started = Instant::now();
+    let book = reader::open(&path, BookLimits::default()).unwrap();
+    let opened = started.elapsed();
+    let first = book.read_page(0).unwrap();
+    let read = started.elapsed();
+    let page = decoded(&first);
+    let shown = started.elapsed();
+    let last = Instant::now();
+    let _ = book.read_page(199).unwrap();
+    let later = last.elapsed();
+
+    let vector = PdfSource::from_bytes(
+        pdf(&[PdfPage::Vector], PdfOptions::default()),
+        BookLimits::default(),
+    )
+    .unwrap();
+    let render = Instant::now();
+    let _ = vector.read_page(0).unwrap();
+    let rendered = render.elapsed();
+    println!(
+        "file {} MB, {} pages: open {opened:?}, first page bytes {read:?}, \
+         decoded {}x{} at {shown:?}; page 200 bytes {later:?}; \
+         a vector page rendered to 1600x2400 and encoded {rendered:?}",
+        bytes.len() / 1_000_000,
+        book.len(),
+        page.width,
+        page.height,
+    );
+}

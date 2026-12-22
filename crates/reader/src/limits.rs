@@ -7,7 +7,7 @@
 //! pages of a few megabytes each) and small enough that a hostile file
 //! cannot exhaust memory or disk.
 
-/// Limits on archives (CBZ, EPUB) and folders.
+/// Limits on archives (CBZ, EPUB), PDFs and folders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BookLimits {
     /// Most entries an archive or folder may list, pages or not.
@@ -27,6 +27,8 @@ pub struct BookLimits {
     /// Most bytes one EPUB text document (package, page markup) may hold;
     /// the package files together may hold twice this.
     pub max_document_size: u64,
+    /// Limits on PDF files.
+    pub pdf: PdfLimits,
 }
 
 impl Default for BookLimits {
@@ -39,6 +41,55 @@ impl Default for BookLimits {
             ratio_check_min_size: 1024 * 1024,
             max_directory_size: 16 * 1024 * 1024,
             max_document_size: 4 * 1024 * 1024,
+            pdf: PdfLimits::default(),
+        }
+    }
+}
+
+/// Limits on PDF files. A PDF is read into memory whole, and its streams
+/// are decompressed by the PDF library without a limit of its own, so the
+/// file and every stream in it are checked first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdfLimits {
+    /// Most bytes the file may hold.
+    pub max_file_size: u64,
+    /// Most pages the file may have.
+    pub max_pages: usize,
+    /// Most bytes one stream may decompress to.
+    pub max_stream_size: u64,
+    /// Most bytes all streams of the file may decompress to together.
+    pub max_total_streams: u64,
+    /// Most streams the file may hold.
+    pub max_streams: usize,
+    /// The box a page drawn from vector content is rendered into, before
+    /// any zoom asks for a larger one.
+    pub render_width: u32,
+    /// See [`PdfLimits::render_width`].
+    pub render_height: u32,
+    /// Most pixels a rendered page may have, whatever size is asked for.
+    pub max_render_pixels: u64,
+    /// Longest one page may take to render; the page fails after it.
+    pub render_timeout_ms: u64,
+    /// Most objects looked at when checking what a page draws.
+    pub max_page_objects: usize,
+}
+
+impl Default for PdfLimits {
+    fn default() -> Self {
+        Self {
+            // A volume of 200 scanned pages at 2 MB each is 400 MB.
+            max_file_size: 1024 * 1024 * 1024,
+            max_pages: 5_000,
+            max_stream_size: 256 * 1024 * 1024,
+            max_total_streams: 4 * 1024 * 1024 * 1024,
+            max_streams: 1_000_000,
+            // The size of a 300 dpi scan of a tankobon page.
+            render_width: 1_600,
+            render_height: 2_400,
+            // 32 Mpx: RGBA at that size is 128 MiB.
+            max_render_pixels: 32 * 1024 * 1024,
+            render_timeout_ms: 10_000,
+            max_page_objects: 10_000,
         }
     }
 }
