@@ -1996,6 +1996,37 @@ mod tests {
         assert_eq!(work.link_cover, read);
     }
 
+    /// A page's cover is kept only with the links of works of its own
+    /// kind: an anime entry sharing its number with the manga entry a
+    /// work is linked to is another entry, and its cover is not the
+    /// manga's.
+    #[gpui::test]
+    fn a_page_cover_never_goes_to_a_work_of_the_other_kind(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let host = tracker::fake::IMAGE_HOST;
+        let read = tracker::ImageUrl::parse(&format!("https://{host}/page/a10.jpg"), &[host]);
+        // "Lantern Atlas" is linked to the manga entry 10.
+        let anime = WorkKey {
+            kind: tracker::MediaKind::Anime,
+            id: tracker::RemoteId(10),
+        };
+        services.update(cx, |s, cx| s.note_cover(anime, read.clone(), cx));
+        cx.run_until_parked();
+        let tracker_key = services.read_with(cx, |s, _| s.tracker_key().cloned().unwrap());
+        assert_eq!(f.store.link_covers(&tracker_key).unwrap(), []);
+    }
+
     #[gpui::test]
     fn the_title_language_follows_the_session_not_the_list_read(cx: &mut TestAppContext) {
         use tracker::TitleLanguage::{Native, Romaji};
