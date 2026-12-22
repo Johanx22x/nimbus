@@ -118,6 +118,7 @@ use super::{activity, convert};
 use crate::i18n::I18n;
 
 mod cache;
+mod stream;
 #[cfg(test)]
 pub(crate) mod tests;
 

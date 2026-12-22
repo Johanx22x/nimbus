@@ -25,6 +25,7 @@ pub mod library;
 pub mod match_titles;
 pub mod model;
 pub mod placement;
+pub mod playback;
 pub mod repack;
 pub mod scan;
 pub mod schedule;
