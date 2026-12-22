@@ -77,8 +77,8 @@ maintainer. Its files carry the plain MPL-2.0 header, without the
   changes its row from "planned (M2)" to "planned (M3)".
 - **Matching:** normalise both sides with the auto-link normaliser
   (`crates/app/src/services/sync.rs`, `normalise`), score the release title against
-  each of the work's titles (romaji, English, native, and synonyms once
-  the tracker query fetches them) by token overlap (Jaccard on word
+  each of the work's titles (romaji, English, native, and the synonyms
+  the tracker's work queries return) by token overlap (Jaccard on word
   tokens, with an exact-match bonus); keep the best. Thresholds: ≥ 0.8
   shown as a match, 0.5–0.8 under "weak matches", below dropped. The
   user always picks: nothing downloads on a score alone in M2.
@@ -128,3 +128,11 @@ maintainer. Its files carry the plain MPL-2.0 header, without the
   still cap at 0.75, since those are usually works of their own on the
   tracker. A library with chapters and no volumes is compared by
   chapter whenever the release has a chapter or unmarked range.
+- 2026-12-21, synonyms (`crates/app/src/services/match_titles.rs`): the
+  tracker's work and list queries already returned synonyms; matching
+  now uses them, with the three titles, as one list per work: each
+  title made single-line again with `domain::text` and cut to 256
+  characters, at most 16 synonyms, and repeats in the auto-link normal
+  form dropped. "Find volumes" searches
+  with one title at a time (the main one, editable, the others a pick
+  away) and scores every result against the whole list.

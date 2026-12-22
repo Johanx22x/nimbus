@@ -97,3 +97,17 @@ be changed while the session runs.
 - Background downloads, if a later milestone adds them: the time limit
   may then need to count wall-clock time instead.
 - Per-torrent rate caps, if a user asks for them.
+
+## Implementation notes
+
+- 2026-12-21, settings (`crates/app/src/settings.rs`, `[network]`):
+  `seed_ratio` and `seed_hours`, each a number or `"none"`, edited in
+  Settings → Network and downloads. The ratio is kept in hundredths and
+  capped at 100, the time at 8760 hours (a year). The rate caps are
+  `download_kib` and `upload_kib`, 0 for none. The notice before the
+  first download states the limits in force.
+- 2026-12-21, per-torrent limits and "stop seeding" exist in the engine
+  (`AddRequest::seeding`, `Engine::set_seeding`, `Engine::stop_seeding`),
+  but no screen sets them yet: the app starts every download with the
+  default. The Downloads screen (M2 plan, PR 16), which would show
+  "seeding until 1.0 or 72 h", is not built yet.
