@@ -637,3 +637,38 @@ fn a_saved_name_picks_its_track() {
     fx.pump(Duration::from_secs(1));
     assert_eq!(fx.track_calls(), [Control::AudioTrack(id(2))]);
 }
+
+/// Followed on its own thread, every state reaches the bar with the
+/// episode playing, the end says nothing plays, and the thread ends
+/// when Teno quits the player.
+#[test]
+fn followed_the_bar_hears_what_plays_until_the_player_closes() {
+    let fx = Fixture::new();
+    let one = fx.episodes()[0];
+    let playback = Arc::new(Playback::new(
+        fx.player.clone(),
+        fx.store.clone(),
+        Arc::new(StoreSink(fx.store.clone())),
+        Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+    ));
+    let (tx, rx) = mpsc::channel();
+    let thread = playback
+        .follow(move |now| {
+            let _ = tx.send(now);
+        })
+        .unwrap();
+    fx.player.script(FakeMedia::lasting(1440.0));
+    playback.play_chapter(one, "Example Anime - 1").unwrap();
+    fx.player.advance(Duration::from_secs(2));
+    let wait = Duration::from_secs(5);
+    let playing = rx.recv_timeout(wait).unwrap();
+    assert_eq!(playing.episode, Some(Episode::Chapter(one)));
+    playback.stop();
+    let ended = std::iter::from_fn(|| rx.recv_timeout(wait).ok())
+        .find(|n| n.episode.is_none())
+        .expect("the end reported");
+    assert!(ended.snapshot.load.is_none() || !ended.snapshot.loaded);
+    assert!(fx.saved(one).is_some());
+    playback.quit();
+    thread.join().unwrap();
+}

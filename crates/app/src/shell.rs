@@ -271,6 +271,7 @@ pub fn run() -> ExitCode {
             services.update(cx, |s, _| s.scan_anime_folder(anime));
         }
         start_downloads(&services, cx);
+        start_playback(&services, cx);
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
@@ -330,6 +331,26 @@ fn start_downloads(services: &gpui::Entity<Services>, cx: &mut App) {
     };
     let network = settings.network.engine_settings();
     services.update(cx, |s, cx| s.start_downloads(folders, network, cx));
+}
+
+/// Looks for mpv and readies playback on it. Without a run folder
+/// (`$XDG_RUNTIME_DIR`) mpv's control socket has nowhere private to
+/// live, so nothing plays.
+fn start_playback(services: &gpui::Entity<Services>, cx: &mut App) {
+    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+        tracing::warn!("no XDG_RUNTIME_DIR: episodes cannot be played");
+        return;
+    };
+    let screenshot_dir = directories::UserDirs::new()
+        .and_then(|d| d.picture_dir().map(PathBuf::from))
+        .unwrap_or_else(|| runtime_dir.clone());
+    let setup = crate::services::PlayerSetup {
+        // The mpv path setting comes with Settings → Player.
+        mpv: None,
+        runtime_dir,
+        screenshot_dir,
+    };
+    services.update(cx, |s, _| s.start_playback(setup));
 }
 
 /// Sets the theme for the fonts installed on this machine.
