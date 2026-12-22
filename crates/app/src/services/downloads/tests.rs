@@ -315,6 +315,8 @@ impl Fixture {
                 work_title: Some("Example Manga".into()),
                 feed: Some("feed-example".into()),
                 release_title: "Example Manga v01-02".into(),
+                purpose: DownloadPurpose::Download,
+                anime: BTreeMap::new(),
             })
             .unwrap()
     }
@@ -789,6 +791,8 @@ fn no_space_refuses_the_start_in_our_own_words_and_keeps_nothing() {
             work_title: None,
             feed: None,
             release_title: "Example Manga v01".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap_err();
     assert!(
@@ -826,6 +830,8 @@ fn a_source_and_metadata_that_disagree_are_refused() {
             work_title: None,
             feed: None,
             release_title: "Example Manga".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap_err();
     assert!(matches!(err, DownloadError::Mismatch), "{err:?}");
@@ -842,6 +848,8 @@ fn a_source_and_metadata_that_disagree_are_refused() {
                 work_title: None,
                 feed: None,
                 release_title: "Example Manga".into(),
+                purpose: DownloadPurpose::Download,
+                anime: BTreeMap::new(),
             })
             .unwrap_err();
         assert!(matches!(err, DownloadError::InvalidSelection), "{err:?}");
@@ -865,6 +873,8 @@ fn the_same_torrent_twice_is_one_download() {
             work_title: None,
             feed: None,
             release_title: "Example Manga".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap_err();
     assert!(matches!(err, DownloadError::AlreadyAdded(found) if found == id));
@@ -946,6 +956,8 @@ fn a_magnet_download_keeps_its_link_and_its_metadata() {
             work_title: None,
             feed: Some("feed-example".into()),
             release_title: "Example Manga v02".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap();
     let d = fx.stored(id);
@@ -1521,6 +1533,8 @@ fn request(seed: u8) -> StartRequest {
         work_title: None,
         feed: None,
         release_title: "Example Manga".into(),
+        purpose: DownloadPurpose::Download,
+        anime: BTreeMap::new(),
     }
 }
 
@@ -2085,6 +2099,8 @@ fn a_download_goes_from_the_engine_into_the_library_and_out_again() {
             work_title: Some("Example Manga".into()),
             feed: None,
             release_title: "Example Manga v01".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap();
     let folder = fx.root().join(fx.hash(id).to_string());
@@ -2179,6 +2195,8 @@ fn a_magnet_link_runs_the_engine_only_while_its_metadata_is_awaited() {
             work_title: None,
             feed: None,
             release_title: "Example Manga v02".into(),
+            purpose: DownloadPurpose::Download,
+            anime: BTreeMap::new(),
         })
         .unwrap();
     let files = fx.store.download_files(id).unwrap();

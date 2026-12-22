@@ -393,6 +393,8 @@ fn a_keep_cut_short_is_finished_and_never_evicted() {
 fn a_cached_stray_is_deleted_and_a_library_one_kept() {
     let fx = Fixture::with_cache(ROOMY);
     let kept = fx.cache(1);
+    // Complete, it seeds, so the engine starts with the app.
+    fx.complete(kept);
     private_dir(&fx.root());
     let fx = fx.restart();
     let engine = fx.launcher.engine();
@@ -566,4 +568,214 @@ fn the_default_cap_is_twenty_gib() {
         DEFAULT_CACHE_CAP
     );
     assert!(crate::settings::stream_cache_root().is_some_and(|p| p.ends_with("stream")));
+}
+
+impl Fixture {
+    /// Starts an anime episode as Play or Download does: one video and
+    /// its subtitles of a two-episode batch, with their roles.
+    fn start_anime(&self, seed: u8, purpose: DownloadPurpose) -> DownloadId {
+        self.service
+            .start(anime_request(seed, purpose))
+            .expect("started")
+    }
+}
+
+/// A two-episode anime batch, episode 1 and its subtitles chosen.
+fn anime_request(seed: u8, purpose: DownloadPurpose) -> StartRequest {
+    let bytes = torrent_bytes(
+        "Example Anime",
+        &[
+            ("Example Anime - 01.mkv", 4 * PIECE),
+            ("Example Anime - 01.ass", 100),
+            ("Example Anime - 02.mkv", 4 * PIECE),
+        ],
+        seed,
+    );
+    let m = Metainfo::from_torrent(&bytes).unwrap();
+    let file = |role, companion_of, episode: u32| AnimeFile {
+        role,
+        companion_of,
+        season: Some(domain::episode::Season::new(1)),
+        episodes: domain::episode::EpisodeNumber::whole(episode)
+            .map(domain::episode::EpisodeRange::single),
+    };
+    StartRequest {
+        source: Source::Torrent(m.clone()),
+        metainfo: m,
+        selected: vec![0, 1],
+        work: Some(WorkKey {
+            kind: RemoteKind::Anime,
+            id: RemoteId(777),
+        }),
+        local_work: None,
+        work_title: Some("Example Anime".into()),
+        feed: None,
+        release_title: "Example Anime - 01".into(),
+        purpose,
+        anime: BTreeMap::from([
+            (0, file(FileRole::Video, None, 1)),
+            (1, file(FileRole::Subtitle, Some(0), 1)),
+            (2, file(FileRole::Video, None, 2)),
+        ]),
+    }
+}
+
+/// Play on an episode not on disk: recorded as cached, fetched into
+/// the cache root, the roles kept for each file.
+#[test]
+fn play_starts_a_cached_episode_with_its_roles() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.start_anime(1, DownloadPurpose::Cache);
+    let d = fx.stored(id);
+    assert_eq!(d.purpose, DownloadPurpose::Cache);
+    assert_eq!(d.kind, MediaKind::Anime);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Cache));
+    let files = fx.store.download_files(id).unwrap();
+    let roles: Vec<_> = files
+        .iter()
+        .map(|f| f.anime.map(|a| (a.role, a.companion_of)))
+        .collect();
+    assert_eq!(
+        roles,
+        vec![
+            Some((FileRole::Video, None)),
+            Some((FileRole::Subtitle, Some(0))),
+            Some((FileRole::Video, None)),
+        ]
+    );
+    assert!(files.iter().all(|f| f.volumes.is_none()));
+    assert!(!fx.anime_root().join(fx.hash(id).to_string()).exists());
+}
+
+/// Download goes to the anime folder, never through the cache, and
+/// makes that root for the first anime download.
+#[test]
+fn download_of_an_episode_goes_to_the_anime_root() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.start_anime(2, DownloadPurpose::Download);
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Download);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+    assert!(fx.anime_root().join(fx.hash(id).to_string()).is_dir());
+    assert!(!fx.cache_root().join(fx.hash(id).to_string()).exists());
+}
+
+/// The cache holds episodes only: a manga start into it is refused,
+/// and so are anime roles on a manga download.
+#[test]
+fn the_cache_holds_no_manga() {
+    let fx = Fixture::with_cache(ROOMY);
+    let mut manga = anime_request(3, DownloadPurpose::Cache);
+    manga.work = None;
+    manga.anime.clear();
+    assert!(matches!(
+        fx.service.start(manga),
+        Err(DownloadError::InvalidSelection)
+    ));
+    let mut roles = anime_request(4, DownloadPurpose::Download);
+    roles.work = None;
+    assert!(matches!(
+        fx.service.start(roles),
+        Err(DownloadError::InvalidSelection)
+    ));
+    assert!(fx.store.downloads().unwrap().is_empty(), "nothing kept");
+}
+
+/// Without a cache the engine accepts, Play is refused in our words
+/// and nothing is kept; downloads still work.
+#[test]
+fn play_without_a_cache_is_refused_and_keeps_nothing() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(dir.path().join(CACHE_AT))
+        .unwrap();
+    fs::set_permissions(
+        dir.path().join(CACHE_AT),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some((ROOMY, CACHE_AT)));
+    let err = fx
+        .service
+        .start(anime_request(5, DownloadPurpose::Cache))
+        .unwrap_err();
+    // Refused either way: the engine started without the cache, or,
+    // with no library root yet to start for, refused the folder itself.
+    assert!(
+        matches!(
+            err,
+            DownloadError::FolderUnavailable | DownloadError::Engine(EngineError::UnsafeRoot(_))
+        ),
+        "{err:?}"
+    );
+    assert!(fx.store.downloads().unwrap().is_empty(), "nothing kept");
+    let id = fx.start_anime(6, DownloadPurpose::Download);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+}
+
+/// An episode left unfinished is not fetched in the background after
+/// a restart: it waits, paused, until it is played again, and pauses
+/// again when playing stops.
+#[test]
+fn an_unfinished_cached_episode_waits_to_be_played_again() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.start_anime(7, DownloadPurpose::Cache);
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+    assert!(
+        !fx.service.engine_running(),
+        "nothing else needs the engine, so it does not start"
+    );
+    fx.service.play_cached(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    let hash = fx.hash(id);
+    let running = |fx: &Fixture| {
+        fx.launcher
+            .engine()
+            .stats()
+            .into_iter()
+            .find(|s| s.info_hash == hash)
+            .map(|s| s.state)
+    };
+    assert_eq!(running(&fx), Some(torrent::TorrentState::Downloading));
+    fx.service.stop_playing(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+    // Paused in the engine, or the engine stopped, nothing else needing it.
+    assert_ne!(running(&fx), Some(torrent::TorrentState::Downloading));
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+}
+
+/// A cached episode playing is never evicted; once it stops, the cap
+/// holds again and a watched one goes.
+#[test]
+fn stopping_play_lets_the_cap_hold_again() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.cache(8);
+    fx.complete(id);
+    fx.played(id, 10, true);
+    fx.service.play_cached(id).unwrap();
+    fx.service.set_cache_cap(1).unwrap();
+    assert!(!fx.gone(id), "the one playing stays");
+    let evicted = fx.service.stop_playing(id).unwrap();
+    assert_eq!(evicted.downloads, vec![id]);
+    assert!(fx.gone(id) || fx.stored(id).state == DownloadState::Removed);
+}
+
+/// Play and stop on a download that is not cached change nothing.
+#[test]
+fn play_hooks_leave_a_download_as_it_is() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.start_anime(9, DownloadPurpose::Download);
+    fx.service.play_cached(id).unwrap();
+    fx.service.stop_playing(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    assert!(matches!(
+        fx.service.play_cached(DownloadId::from_raw(9999)),
+        Err(DownloadError::NotFound)
+    ));
 }

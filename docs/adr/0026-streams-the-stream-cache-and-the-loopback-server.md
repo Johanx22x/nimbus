@@ -168,3 +168,14 @@ and downloading to watch later should go straight to the library.
   video URL; the playback service must call it (it is not enforced by
   the route, since companions do not pass it). `Engine::stream` does
   not resume a paused torrent.
+- 2026-12-22, download service (M3 PR 20): a start says its purpose
+  (`StartRequest::purpose`). Play on an episode not on disk starts a
+  cached download into the cache root; Download goes to the anime root,
+  never through the cache; the cache refuses manga. A start into a root
+  the engine runs without (a cache folder it refused, a library disk
+  away) is refused and nothing is kept. The anime file selection's
+  roles, companions, seasons and episodes are recorded with the files
+  (`StartRequest::anime`), for placement to name them. On start, before
+  the engine runs, an unfinished cached episode is paused: it is fetched
+  again only by `DownloadService::play_cached`, and paused again by
+  `stop_playing`, which also lets the cap hold once nothing plays it.
