@@ -831,8 +831,10 @@ impl LibrarySettings {
         self.downloads_folder().map(|folder| folder.join(".engine"))
     }
 
-    /// The managed anime downloads folder, or `None` without a home
-    /// directory.
+    /// The anime folder: `library.anime_downloads_folder` if absolute,
+    /// else `~/Anime` (ADR 0020), or `None` without a home directory. It
+    /// is scanned with the library folders whenever it is there, and
+    /// holds the engine's anime root.
     #[must_use]
     pub fn anime_downloads_folder(&self) -> Option<PathBuf> {
         match &self.anime_downloads_folder {

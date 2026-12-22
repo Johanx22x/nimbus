@@ -67,3 +67,11 @@ only (ADR 0020).
 - Real collections where two episodes share an identity.
 - A faster whole-file hash making criterion 1 reachable without a
   partial read.
+
+## Implementation notes
+
+- 2026-12-22: the library scanner takes the partial hash for video
+  files (`crates/app/src/services/scan/video.rs`, `partial_hash`): the
+  size goes in first as eight little-endian bytes, then the first and
+  last 16 MiB. A stored digest is kept only while the size, the
+  modification time and the scheme all match.

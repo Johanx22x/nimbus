@@ -12,8 +12,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use player::ipc::{
-    AddFlag, Command, Demuxers, EndReason, Event, LoadMode, OptionName, Property, PropertyValue,
-    Scalar, Target,
+    AddFlag, Command, Demuxers, EndReason, Event, FileOptions, LoadMode, MediaTitle, OptionName,
+    Property, PropertyValue, Scalar, Target,
 };
 use player::process::{LaunchOptions, MIN_VERSION, MpvBinary, MpvProcess, Notice, Output};
 
@@ -126,6 +126,15 @@ fn real_mpv_starts_locked_down_and_stops_cleanly() {
     // Spawned, connected and every security flag read back.
     eprintln!("ready and verified in {:?}", started.elapsed());
     let pid = process.pid();
+
+    // No core dumps, soft or hard.
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let core = limits
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))
+        .unwrap();
+    let values: Vec<&str> = core.split_whitespace().skip(4).take(2).collect();
+    assert_eq!(values, ["0", "0"], "{core}");
 
     // The environment it was started with: the allowlist only.
     let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
@@ -387,7 +396,10 @@ fn a_session_description_posing_as_media_opens_no_ports() {
                 &Command::LoadFile {
                     target: Target::file(&fake).unwrap(),
                     mode: LoadMode::Replace,
-                    demuxers,
+                    options: FileOptions {
+                        demuxers,
+                        ..FileOptions::new(MediaTitle::new("Example Show").unwrap())
+                    },
                 },
                 WAIT,
             )
@@ -404,7 +416,10 @@ fn a_session_description_posing_as_media_opens_no_ports() {
             &Command::LoadFile {
                 target: Target::file(&real).unwrap(),
                 mode: LoadMode::Replace,
-                demuxers: Demuxers::MATROSKA,
+                options: FileOptions {
+                    demuxers: Demuxers::MATROSKA,
+                    ..FileOptions::new(MediaTitle::new("Example Show").unwrap())
+                },
             },
             WAIT,
         )

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::command::{Command, EncodeError, request_line};
 use super::frame::{Frame, LineReader};
 pub use super::message::ObserverId;
-use super::message::{Event, Incoming, MpvError, parse};
+use super::message::{Event, Incoming, MpvError, PlaylistEntryId, parse};
 use super::property::{Property, PropertyValue};
 use super::{MAX_OBSERVERS, MAX_PENDING};
 
@@ -102,6 +102,8 @@ enum Expect {
     Done,
     /// A property's value.
     Value(Property),
+    /// The reply to `loadfile`: the new playlist entry's id.
+    Entry,
     /// The reply to `observe_property`: on an error the observer is
     /// forgotten again.
     Observe(ObserverId),
@@ -219,6 +221,7 @@ impl Client {
     pub fn send(&self, command: &Command) -> Result<Ticket, Error> {
         let expect = match command {
             Command::Get(property) => Expect::Value(*property),
+            Command::LoadFile { .. } => Expect::Entry,
             _ => Expect::Done,
         };
         self.request(&command.args()?, expect)
@@ -382,7 +385,9 @@ impl Ticket {
     }
 
     /// Waits up to `timeout` for the reply: `Some` value for
-    /// [`Command::Get`] (`None` if mpv sent none), `None` for the rest.
+    /// [`Command::Get`] (`None` if mpv sent none), the new entry as
+    /// [`PropertyValue::Entry`] for [`Command::LoadFile`] (`None` if mpv
+    /// sent no valid id), `None` for the rest.
     ///
     /// # Errors
     ///
@@ -536,6 +541,9 @@ impl<R: Read> EventLoop<R> {
         // senders.
         let reply = match (waiting.expect, outcome) {
             (_, Err(e)) => Err(Error::Mpv(e)),
+            (Expect::Entry, Ok(data)) => Ok(
+                PlaylistEntryId::decode(data.get("playlist_entry_id")).map(PropertyValue::Entry)
+            ),
             (Expect::Done | Expect::Observe(_), Ok(_)) | (Expect::Value(_), Ok(Value::Null)) => {
                 Ok(None)
             }

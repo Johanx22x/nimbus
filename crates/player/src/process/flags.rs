@@ -39,6 +39,9 @@ pub(crate) const IPC_FD: &str = "fd://0";
 /// libavformat instance and breaks subtitle files.
 pub(crate) const LAVF_FORMATS: &str = "mov,matroska,ass,srt,webvtt";
 
+/// The options mpv resets when a file ends (`--reset-on-next-file`).
+pub(crate) const RESET_PER_FILE: [&str; 4] = ["aid", "sid", "sub-delay", "sub-visibility"];
+
 /// One `--name=value` flag and what `options/name` must read back as.
 pub(crate) struct Flag {
     pub(crate) name: OptionName,
@@ -118,6 +121,16 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         // The console runs any command typed into it (the plan's
         // `--load-osd-console` is a deprecated alias of this in 0.42).
         off(OptionName::new("options/load-console")),
+        // The built-in menu script reads `audio-device-list`, which
+        // connects to the sound server (`PipeWire`, then `PulseAudio`)
+        // even with no audio output, and the `PulseAudio` client then
+        // writes a cookie under `~/.config/pulse` (found by the hostile
+        // media tests on mpv 0.42). Its two front ends go with it: the
+        // context menu and the command palette (which needs the console,
+        // off above). Teno has its own menus.
+        off(OptionName::new("options/load-select")),
+        off(OptionName::new("options/load-context-menu")),
+        off(OptionName::new("options/load-commands")),
         // No files opened beside the one asked for.
         off(OptionName::new("options/sub-auto")),
         off(OptionName::new("options/audio-file-auto")),
@@ -170,6 +183,17 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         // that a compositor rule can match.
         on(OptionName::new("options/idle")),
         on(OptionName::new("options/keep-open")),
+        // Track choices and subtitle timing belong to one file: track ids
+        // mean another track in the next episode, and a delay fitted to
+        // one release's subtitles is wrong for the next. mpv puts these
+        // back to their values at start (with the user's configuration,
+        // its values) whenever a file ends, failed loads included. The
+        // volume, mute and speed are kept on purpose.
+        Flag {
+            name: OptionName::new("options/reset-on-next-file"),
+            arg: format!("--reset-on-next-file={}", RESET_PER_FILE.join(",")),
+            expect: Scalar::List(RESET_PER_FILE.iter().map(|&o| o.to_owned()).collect()),
+        },
         // Hardware decoding only where mpv knows it to be safe.
         Flag {
             name: OptionName::new("options/hwdec"),

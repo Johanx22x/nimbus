@@ -186,6 +186,9 @@ pub struct Services {
     placement: Option<Arc<placement::Placement>>,
     /// The library folders of the last scan asked for.
     scan_folders: std::cell::RefCell<Vec<PathBuf>>,
+    /// The anime folder, scanned with the library folders whenever it is
+    /// there ([`Services::scan_anime_folder`]).
+    anime_folder: Option<PathBuf>,
     /// Shuts the download engine down when the app quits.
     download_quit: Option<gpui::Subscription>,
     /// Set while a connection check runs, so only one runs at a time.
@@ -300,6 +303,7 @@ impl Services {
             download_service: None,
             placement: None,
             scan_folders: std::cell::RefCell::default(),
+            anime_folder: None,
             download_quit: None,
             probing: Arc::default(),
             revalidating: Arc::default(),
@@ -1044,6 +1048,15 @@ impl Services {
         self.send(Command::SignOut(tx)).then_some(rx)
     }
 
+    /// Scans the anime folder `folder` with the library folders from now
+    /// on, whenever it is there, whether or not the user listed it (M3
+    /// plan, scope 14), and scans again.
+    pub fn scan_anime_folder(&mut self, folder: PathBuf) {
+        self.anime_folder = Some(folder);
+        let folders = self.scan_folders.borrow().clone();
+        self.rescan(folders);
+    }
+
     /// Scans `folders` again in the background. The settings screen calls
     /// it after the folder list changes, and for "Rescan".
     pub fn rescan(&self, folders: Vec<PathBuf>) {
@@ -1077,6 +1090,12 @@ impl Services {
             && !scan.folders.contains(&folder)
         {
             scan.folders.push(folder);
+        }
+        if let Some(folder) = &self.anime_folder
+            && folder.is_dir()
+            && !scan.folders.contains(folder)
+        {
+            scan.folders.push(folder.clone());
         }
         if !self.threaded {
             worker::run_scan(
@@ -1443,6 +1462,47 @@ mod tests {
         // Never a request: a work not read yet has no titles.
         assert_eq!(services.read_with(cx, |s, _| s.match_titles(unseen)), None);
         assert_eq!(fake.calls().len(), reads);
+    }
+
+    #[gpui::test]
+    fn the_anime_folder_is_scanned_whenever_it_is_there(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: None,
+            tokens: Box::new(Fixed(None)),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let before = services.read_with(cx, |s, _| s.local().works.len());
+
+        let home = tempfile::tempdir().unwrap();
+        let anime = home.path().join("Anime");
+        // Not there yet: nothing is scanned and nothing fails.
+        services.update(cx, |s, _| s.scan_anime_folder(anime.clone()));
+        cx.run_until_parked();
+        assert_eq!(services.read_with(cx, |s, _| s.local().works.len()), before);
+
+        std::fs::create_dir_all(anime.join("Paper Kite")).unwrap();
+        std::fs::write(
+            anime.join("Paper Kite/Paper Kite - 01.mkv"),
+            scan::video::tests::mkv(),
+        )
+        .unwrap();
+        // Any later scan takes it, though no folder list names it.
+        services.update(cx, |s, _| s.rescan(Vec::new()));
+        cx.run_until_parked();
+        services.read_with(cx, |s, _| {
+            assert_eq!(s.local().works.len(), before + 1);
+        });
+        let stored = f.store.folders().unwrap();
+        assert!(
+            stored.iter().any(|folder| folder.path == anime),
+            "{stored:?}"
+        );
     }
 
     #[gpui::test]

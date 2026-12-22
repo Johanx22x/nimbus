@@ -267,6 +267,9 @@ pub fn run() -> ExitCode {
         let locked = cx.global::<InstanceGuard>().1.is_some();
         let config = services_config(Prefs::settings(cx), locked);
         let services = cx.new(|cx| Services::start(config, cx));
+        if let Some(anime) = Prefs::settings(cx).library.anime_downloads_folder() {
+            services.update(cx, |s, _| s.scan_anime_folder(anime));
+        }
         start_downloads(&services, cx);
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {

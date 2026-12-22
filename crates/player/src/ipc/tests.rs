@@ -167,6 +167,10 @@ fn a_line_at_the_cap_is_read() {
 
 // Commands.
 
+fn title(t: &str) -> MediaTitle {
+    MediaTitle::new(t).unwrap()
+}
+
 #[test]
 #[expect(clippy::too_many_lines, reason = "one case per command, in one table")]
 fn commands_are_arrays_of_typed_arguments() {
@@ -178,32 +182,47 @@ fn commands_are_arrays_of_typed_arguments() {
             Command::LoadFile {
                 target: file.clone(),
                 mode: LoadMode::Replace,
-                demuxers: Demuxers::default(),
-            },
-            json!(["loadfile", "/media/Example Show/01, part 1.mkv", "replace"]),
-        ),
-        (
-            Command::LoadFile {
-                target: file.clone(),
-                mode: LoadMode::Replace,
-                demuxers: Demuxers::MATROSKA,
+                options: FileOptions::new(title("Example Show - 01")),
             },
             json!([
                 "loadfile",
                 "/media/Example Show/01, part 1.mkv",
                 "replace",
                 -1,
-                "demuxer=mkv,sub-demuxer=lavf,audio-demuxer=lavf"
+                "force-media-title=%17%Example Show - 01"
+            ]),
+        ),
+        (
+            Command::LoadFile {
+                target: file.clone(),
+                mode: LoadMode::Replace,
+                options: FileOptions {
+                    demuxers: Demuxers::MATROSKA,
+                    start: Some(MediaTime::from_secs(61.25).unwrap()),
+                    hr_seek: Some(HrSeek::No),
+                    ..FileOptions::new(title("A, b=c [d] \"e\" %3% é"))
+                },
+            },
+            json!([
+                "loadfile",
+                "/media/Example Show/01, part 1.mkv",
+                "replace",
+                -1,
+                "demuxer=mkv,sub-demuxer=lavf,audio-demuxer=lavf,\
+                 force-media-title=%21%A, b=c [d] \"e\" %3% é,start=61.250,hr-seek=no"
             ]),
         ),
         (
             Command::LoadFile {
                 target: file.clone(),
                 mode: LoadMode::Append,
-                demuxers: Demuxers {
-                    main: Some(Demuxer::Lavf),
-                    sub: None,
-                    audio: Some(Demuxer::Mkv),
+                options: FileOptions {
+                    demuxers: Demuxers {
+                        main: Some(Demuxer::Lavf),
+                        sub: None,
+                        audio: Some(Demuxer::Mkv),
+                    },
+                    ..FileOptions::new(title("x"))
                 },
             },
             json!([
@@ -211,20 +230,58 @@ fn commands_are_arrays_of_typed_arguments() {
                 "/media/Example Show/01, part 1.mkv",
                 "append",
                 -1,
-                "demuxer=lavf,audio-demuxer=mkv"
+                "demuxer=lavf,audio-demuxer=mkv,force-media-title=%1%x"
             ]),
         ),
         (
             Command::LoadFile {
                 target: url,
                 mode: LoadMode::AppendPlay,
-                demuxers: Demuxers::default(),
+                options: FileOptions {
+                    demuxers: Demuxers::for_container(domain::media::Container::Mp4),
+                    ..FileOptions::new(title("Example Show - 02"))
+                },
             },
             json!([
                 "loadfile",
                 "http://127.0.0.1:41234/stream/abc?t=x%20y",
-                "append+play"
+                "append+play",
+                -1,
+                "demuxer=lavf,sub-demuxer=lavf,audio-demuxer=lavf,force-media-title=%17%Example Show - 02"
             ]),
+        ),
+        (
+            Command::ChapterStep(Step::Next),
+            json!(["add", "chapter", 1]),
+        ),
+        (
+            Command::ChapterStep(Step::Previous),
+            json!(["add", "chapter", -1]),
+        ),
+        (Command::FrameStep(Step::Next), json!(["frame-step"])),
+        (
+            Command::FrameStep(Step::Previous),
+            json!(["frame-back-step"]),
+        ),
+        (
+            Command::Screenshot(ScreenshotKind::WithSubtitles),
+            json!(["screenshot", "subtitles"]),
+        ),
+        (
+            Command::Screenshot(ScreenshotKind::Window),
+            json!(["screenshot", "window"]),
+        ),
+        (
+            Command::Set(Setting::SubVisibility(false)),
+            json!(["set_property", "sub-visibility", false]),
+        ),
+        (
+            Command::Set(Setting::SubDelay(-1.5)),
+            json!(["set_property", "sub-delay", -1.5]),
+        ),
+        (
+            Command::Set(Setting::WindowScale(0.5)),
+            json!(["set_property", "window-scale", 0.5]),
         ),
         (
             Command::Seek {
@@ -364,6 +421,10 @@ fn out_of_range_arguments_are_refused_before_sending() {
         Command::Set(Setting::Volume(f64::INFINITY)),
         Command::Set(Setting::Speed(0.0)),
         Command::Set(Setting::Speed(f64::NAN)),
+        Command::Set(Setting::SubDelay(600.5)),
+        Command::Set(Setting::SubDelay(f64::NAN)),
+        Command::Set(Setting::WindowScale(0.05)),
+        Command::Set(Setting::WindowScale(4.5)),
     ];
     for command in &bad {
         assert!(
@@ -373,6 +434,49 @@ fn out_of_range_arguments_are_refused_before_sending() {
     }
     assert_eq!(sent.requests(), Vec::<Value>::new());
     assert_eq!(client.pending(), 0);
+}
+
+#[test]
+fn media_titles_are_never_empty_and_never_shown() {
+    assert_eq!(MediaTitle::new(" \n\u{200b}"), None);
+    assert_eq!(MediaTitle::new(""), None);
+    let t = MediaTitle::new("Example\nShow - 01").unwrap();
+    assert_eq!(t.as_str(), "Example Show - 01");
+    let shown = format!("{t:?}");
+    assert_eq!(shown, "MediaTitle(<17 bytes>)");
+    let long = "é".repeat(400);
+    assert!(MediaTitle::new(&long).unwrap().as_str().len() <= MAX_TEXT_BYTES);
+}
+
+#[test]
+fn fonts_folders_are_real_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.ttf");
+    std::fs::write(&file, b"x").unwrap();
+    let fonts = FontsDir::new(dir.path()).unwrap();
+    assert_eq!(format!("{fonts:?}"), "FontsDir(..)");
+    assert_eq!(FontsDir::new(&file), Err(TargetError::NotRegularFile));
+    assert_eq!(
+        FontsDir::new(&dir.path().join("missing")),
+        Err(TargetError::Unreadable)
+    );
+    assert_eq!(
+        FontsDir::new(Path::new("/proc/self")),
+        Err(TargetError::NotRegularFile)
+    );
+    let options = FileOptions {
+        fonts_dir: Some(fonts),
+        ..FileOptions::new(title("x"))
+    };
+    let path = std::fs::canonicalize(dir.path()).unwrap();
+    let path = path.to_str().unwrap();
+    assert_eq!(
+        options.encode(),
+        format!(
+            "force-media-title=%1%x,sub-fonts-dir=%{}%{path}",
+            path.len()
+        )
+    );
 }
 
 #[test]
@@ -472,7 +576,10 @@ fn targets_never_show_in_debug_output() {
     let command = Command::LoadFile {
         target: url,
         mode: LoadMode::Replace,
-        demuxers: Demuxers::MP4,
+        options: FileOptions {
+            demuxers: Demuxers::MP4,
+            ..FileOptions::new(title("Example secret title"))
+        },
     };
     let shown = format!("{command:?} {file:?}");
     assert!(!shown.contains("secret"), "{shown}");
@@ -616,6 +723,34 @@ fn errors_from_mpv_are_mapped_and_never_kept_as_text() {
         c.wait(WAIT),
         Err(Error::Mpv(MpvError::CommandFailed))
     ));
+}
+
+#[test]
+fn a_loadfile_reply_carries_the_new_entry() {
+    let input = "{\"request_id\":1,\"error\":\"success\",\"data\":{\"playlist_entry_id\":4}}\n\
+                 {\"request_id\":2,\"error\":\"success\",\"data\":{\"playlist_entry_id\":-4}}\n\
+                 {\"request_id\":3,\"error\":\"success\"}\n\
+                 {\"request_id\":4,\"error\":\"success\",\"data\":{\"playlist_entry_id\":4}}\n";
+    let (client, event_loop) = connect(Cursor::new(input.as_bytes().to_vec()), io::sink());
+    let load = Command::LoadFile {
+        target: Target::file_path(Path::new("/media/a.mkv")).unwrap(),
+        mode: LoadMode::Replace,
+        options: FileOptions::new(title("x")),
+    };
+    let tickets: Vec<Ticket> = (0..3).map(|_| client.send(&load).unwrap()).collect();
+    let stop = client.send(&Command::Stop).unwrap();
+    let _ = event_loop.run(|_| {});
+    let got: Vec<_> = tickets.into_iter().map(|t| t.wait(WAIT).unwrap()).collect();
+    assert_eq!(
+        got,
+        [Some(PropertyValue::Entry(PlaylistEntryId(4))), None, None]
+    );
+    assert_eq!(
+        format!("{:?}", PropertyValue::Entry(PlaylistEntryId(4))),
+        "Entry(PlaylistEntryId(4))"
+    );
+    // Other commands ignore the data.
+    assert_eq!(stop.wait(WAIT).unwrap(), None);
 }
 
 #[test]
@@ -1252,6 +1387,34 @@ fn chapters_without_a_valid_time_are_dropped() {
                 title: None,
                 time: MediaTime::from_secs(90.0).unwrap(),
             },
+        ]
+    );
+}
+
+#[test]
+fn chapters_come_sorted_by_their_start() {
+    let data = json!([
+        {"title": "Late", "time": 30.0},
+        {"title": "Early", "time": 5.0},
+        {"title": "Same", "time": 30.0},
+    ])
+    .to_string();
+    let Some(PropertyValue::Chapters(list)) = value_of(Property::ChapterList, &data) else {
+        panic!("no chapters");
+    };
+    let order: Vec<_> = list
+        .chapters
+        .iter()
+        .map(|c| (c.title.as_deref(), c.time.as_secs()))
+        .collect();
+    assert!(!list.truncated);
+    // Stable: equal starts keep mpv's order.
+    assert_eq!(
+        order,
+        [
+            (Some("Early"), 5.0),
+            (Some("Late"), 30.0),
+            (Some("Same"), 30.0)
         ]
     );
 }
