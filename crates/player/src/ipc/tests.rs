@@ -1056,6 +1056,10 @@ fn option_values_are_scalars() {
         .map(|i| format!("\"k{i}\":\"v\""))
         .collect();
     assert_eq!(value_of(p, &format!("{{{}}}", many.join(","))), None);
+    let most: Vec<String> = (0..MAX_METADATA_ENTRIES)
+        .map(|i| format!("\"k{i}\":\"v\""))
+        .collect();
+    assert!(value_of(p, &format!("{{{}}}", most.join(","))).is_some());
 }
 
 #[test]

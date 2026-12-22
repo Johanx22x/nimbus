@@ -105,6 +105,8 @@ fn versions_are_read_from_the_first_line() {
     );
     assert_eq!(v("mpv v0.43.0-dirty"), Some(Version::new(0, 43, 0)));
     assert_eq!(v("mpv v1.0"), Some(Version::new(1, 0, 0)));
+    assert_eq!(v("mpv v65535.0.65535"), Some(Version::new(65535, 0, 65535)));
+    assert_eq!(v("mpv v0.042.0"), Some(Version::new(0, 42, 0)));
     for bad in [
         "",
         "mpv",
@@ -114,6 +116,8 @@ fn versions_are_read_from_the_first_line() {
         "mpv v.42.0",
         "mpv v0..0",
         "mpv v99999999.0.0",
+        "mpv v000000.42.0",
+        "mpv v65536.0.0",
         "\nmpv v0.42.0",
     ] {
         assert_eq!(v(bad), None, "{bad:?}");
@@ -288,6 +292,19 @@ fn path_is_searched_once_and_only_its_absolute_entries() {
         Err(FindError::NotFound)
     );
     assert_eq!(MpvBinary::find_in(None, None), Err(FindError::NotFound));
+
+    // A folder or a file without an execute bit named `mpv` is passed
+    // over, not checked.
+    let folder = private_dir();
+    fs::create_dir(folder.path().join("mpv")).unwrap();
+    let plain = private_dir();
+    fs::write(plain.path().join("mpv"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(plain.path().join("mpv"), fs::Permissions::from_mode(0o644)).unwrap();
+    let path = std::env::join_paths([folder.path(), plain.path(), second.path()]).unwrap();
+    assert_eq!(
+        MpvBinary::find_in(None, Some(&path)).unwrap().path(),
+        fs::canonicalize(&second_bin).unwrap()
+    );
 }
 
 /// `dir` relative to the current folder, as `..` steps from it.
@@ -508,6 +525,8 @@ fn the_command_line_holds_every_security_flag_and_nothing_secret() {
     let config_dir = format!("--config-dir={}", dir.config_dir().display());
     let watch_later = format!("--watch-later-dir={}", dir.watch_later_dir().display());
     assert!(args.contains(&config_dir) && args.contains(&watch_later));
+    let history = dir.path().join("watch-history.jsonl");
+    assert!(args.contains(&format!("--watch-history-path={}", history.display())));
     assert!(
         !args
             .iter()
@@ -790,6 +809,55 @@ fn a_process_that_drops_its_socket_is_killed() {
 }
 
 #[test]
+fn a_dropped_process_is_stopped_and_reaped() {
+    let dir = private_dir();
+    let runtime = private_dir();
+    // Ignores `quit` and the socket closing.
+    let bin = stub(
+        dir.path(),
+        "mpv",
+        &format!("trap '' TERM\nexec {} 30 < /dev/null", sleep_bin()),
+    );
+    let (process, notices, _checks) =
+        MpvProcess::start(&bin, &options(runtime.path(), runtime.path())).unwrap();
+    let pid = process.pid();
+    let run_dir = process.run_dir().unwrap().to_path_buf();
+    drop(process);
+    // Killed and waited for: no process, not even a zombie.
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert!(!run_dir.exists());
+    let exit = wait_for_exit(&notices);
+    assert!(exit.killed && exit.signal() == Some(9), "{exit:?}");
+}
+
+#[test]
+fn a_full_queue_drops_and_counts() {
+    let dir = private_dir();
+    let runtime = private_dir();
+    let extra = 76;
+    // Writes events into its socket, then exits.
+    let bin = stub(
+        dir.path(),
+        "mpv",
+        &format!(
+            "i=0\nwhile [ $i -lt {} ]; do echo '{{\"event\":\"idle\"}}'; i=$((i+1)); done >&0",
+            EVENT_QUEUE + extra
+        ),
+    );
+    let (process, notices, _checks) =
+        MpvProcess::start(&bin, &options(runtime.path(), runtime.path())).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while process.exit().is_none() || process.reader.as_ref().is_some_and(|r| !r.is_finished()) {
+        assert!(Instant::now() < deadline, "the stub did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The events past the queue, and the exit notice after them.
+    assert_eq!(process.dropped_events(), extra as u64 + 1);
+    assert_eq!(notices.try_iter().count(), EVENT_QUEUE);
+    assert!(process.exit().is_some());
+}
+
+#[test]
 fn folders_must_be_absolute_utf8() {
     let dir = private_dir();
     let bin = stub(dir.path(), "mpv", "exit 0");
@@ -804,6 +872,14 @@ fn folders_must_be_absolute_utf8() {
             Err(SpawnError::BadFolder(_))
         ));
     }
+    // At most 1 KiB.
+    let longest = format!("/{}", "a".repeat(1023));
+    assert!(utf8_folder(Path::new(&longest), "screenshot").is_ok());
+    let longer = format!("{longest}a");
+    assert!(matches!(
+        utf8_folder(Path::new(&longer), "screenshot"),
+        Err(SpawnError::BadFolder("screenshot"))
+    ));
 }
 
 // The real mpv.
