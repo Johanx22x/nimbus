@@ -81,7 +81,9 @@ impl RouteName {
     }
 
     /// The `Content-Type` its extension stands for. mpv sniffs the bytes
-    /// anyway; this only keeps the answer honest.
+    /// anyway; this only keeps the answer honest. Answers also carry
+    /// `X-Content-Type-Options: nosniff`, so a browser never takes a
+    /// subtitle or a video for a script or a page.
     fn content_type(&self) -> &'static str {
         let ext = self
             .0
@@ -611,7 +613,7 @@ async fn respond(
         None => ("200 OK", 0, serve.len),
     };
     let mut head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {body_len}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nAccept-Ranges: bytes\r\nContent-Length: {body_len}\r\nCache-Control: no-store\r\nConnection: close\r\n",
         serve.content_type
     );
     if let Some((first, last)) = serve.range {

@@ -737,3 +737,85 @@ async fn route_limits() {
             .is_ok()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_forbid_sniffing_and_grant_no_cors() {
+    let server = start();
+    let route = memory_route(&server, content(100));
+    let p = path(&server, &route);
+    let head = format!("HEAD {p} HTTP/1.1\r\nHost: {}\r\n\r\n", host(&server));
+    let options = format!(
+        "OPTIONS {p} HTTP/1.1\r\nHost: {}\r\nOrigin: http://attacker.example.test\r\nAccess-Control-Request-Method: GET\r\n\r\n",
+        host(&server)
+    );
+    let answered = [
+        get(&server, &p, ""),
+        get(&server, &p, "Range: bytes=1-2\r\n"),
+        head,
+    ];
+    for raw in &answered {
+        let response = request(server.addr(), raw.as_bytes()).await.unwrap();
+        assert!(matches!(response.status, 200 | 206), "{raw:?}");
+        assert_eq!(
+            response.header("X-Content-Type-Options"),
+            Some("nosniff"),
+            "{raw:?}"
+        );
+    }
+    let refused = [
+        options,
+        get(&server, "/nothing", ""),
+        format!("GET {p} HTTP/1.1\r\nHost: attacker.example.test\r\n\r\n"),
+    ];
+    for raw in answered.iter().chain(&refused) {
+        let response = request(server.addr(), raw.as_bytes()).await.unwrap();
+        assert!(
+            response
+                .headers
+                .iter()
+                .all(|(name, _)| !name.to_ascii_lowercase().starts_with("access-control")),
+            "{raw:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_tricks_are_403() {
+    let server = start();
+    let route = memory_route(&server, content(100));
+    let p = path(&server, &route);
+    let port = server.addr().port();
+    for wrong in [
+        format!("127.0.0.1:{port}@attacker.example.test"),
+        format!("attacker.example.test@127.0.0.1:{port}"),
+        format!("127.0.0.1:0{port}"),
+        format!("127.0.0.1:{port}:{port}"),
+        format!("127.0.0.1:{port}, attacker.example.test"),
+        format!("127.0.0.1.:{port}"),
+        format!("127.1:{port}"),
+        format!("0x7f000001:{port}"),
+        format!("[::ffff:127.0.0.1]:{port}"),
+        format!("127.0.0.1:{port}/"),
+    ] {
+        let raw = format!("GET {p} HTTP/1.1\r\nHost: {wrong}\r\n\r\n");
+        assert_eq!(status(server.addr(), &raw).await, 403, "{wrong}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_request_per_connection() {
+    let server = start();
+    let bytes = content(1000);
+    let route = memory_route(&server, bytes.clone());
+    let p = path(&server, &route);
+    // Two heads at once: only the first is answered, then the server
+    // closes; the second is never read as a request.
+    let raw = format!(
+        "{}{}",
+        get(&server, &p, "Range: bytes=0-9\r\n"),
+        get(&server, &p, "")
+    );
+    let response = request(server.addr(), raw.as_bytes()).await.unwrap();
+    assert_eq!(response.status, 206);
+    assert_eq!(response.body, bytes[..10]);
+}

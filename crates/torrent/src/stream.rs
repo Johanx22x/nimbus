@@ -22,6 +22,9 @@
 //!   request per connection.
 //! - At most one byte range, strictly parsed: 206 or 416
 //!   ([`request::parse_range`]).
+//! - The `Content-Type` comes from the route name's extension, never from
+//!   the bytes, and every answer says `X-Content-Type-Options: nosniff`.
+//!   No answer carries a CORS header, so no web page may read one.
 //! - The request head is at most 16 KiB (431) and must arrive within 2 s.
 //!   At most 64 connections may be sending their head at once; more are
 //!   closed without an answer.
