@@ -858,3 +858,64 @@ fn hand_built_release_titles_are_cut() {
     let m = work.score(&parse(&format!("{title} v01")));
     assert!((0.0..=1.0).contains(&m.score));
 }
+
+#[test]
+fn strength_thresholds_are_inclusive() {
+    assert_eq!(Strength::of(STRONG), Strength::Strong);
+    assert_eq!(Strength::of(WEAK), Strength::Weak);
+    assert_eq!(Strength::of(WEAK - 0.001), Strength::Dropped);
+    assert_eq!(Strength::of(f32::NAN), Strength::Dropped);
+}
+
+#[test]
+fn before_subtitle_is_a_floor_not_a_ceiling() {
+    // Nine of ten words: 0.81 by Jaccard, above the 0.75 floor.
+    let work = Work::new(
+        MediaKind::Manga,
+        Titles {
+            english: Some("Alpha Bravo Charlie Delta Echo Foxtrot Golf Hotel India: Juliet"),
+            ..Titles::default()
+        },
+    );
+    let m = work.score(&titled(
+        "Alpha Bravo Charlie Delta Echo Foxtrot Golf Hotel India",
+    ));
+    assert_eq!(m.title.kind, TitleMatchKind::Partial);
+    assert!((m.score - 0.81).abs() < 1e-6, "{m:?}");
+}
+
+#[test]
+fn only_the_first_bytes_of_long_titles_count() {
+    let long = "Example Manga ".repeat(100);
+    let work = Work::new(
+        MediaKind::Manga,
+        Titles {
+            romaji: Some(&format!("{long}Ending One")),
+            ..Titles::default()
+        },
+    );
+    let m = work.score(&titled(&format!("{long}Ending Two")));
+    assert_eq!(m.title.kind, TitleMatchKind::Exact);
+}
+
+#[test]
+fn an_empty_library_compares_volumes() {
+    let unmarked = Coverage {
+        unmarked: Some(range(1, 2)),
+        ..Coverage::default()
+    };
+    let c = Holdings::default().compare(&unmarked);
+    assert_eq!((c.ownership, c.unit), (Ownership::New, Some(Unit::Volumes)));
+}
+
+#[test]
+fn numbered_groups_come_before_unknown_ones_in_any_input_order() {
+    let work = example_work();
+    let matches: Vec<Match> = ["Example Manga", "Example Manga v09"]
+        .iter()
+        .map(|name| work.score(&parse(name)))
+        .collect();
+    let groups = group_by_coverage(&matches);
+    let items: Vec<Vec<usize>> = groups.iter().map(|g| g.items.clone()).collect();
+    assert_eq!(items, vec![vec![1], vec![0]]);
+}
