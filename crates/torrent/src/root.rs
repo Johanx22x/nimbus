@@ -1529,6 +1529,41 @@ mod tests {
         assert_eq!(whole_in(&set, &saved), RootKind::Cache);
     }
 
+    /// A torrent saved in two roots, as a crash between the steps of a
+    /// move by hand could leave it, loads once, from the root that holds
+    /// its folder, whichever comes first.
+    #[test]
+    fn a_torrent_saved_twice_loads_from_the_root_with_its_folder() {
+        for folder_in in [RootKind::Anime, RootKind::Cache] {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let set = RootSet::open(&anime_and_cache(temp.path())).expect("open");
+            let saved = Saved::new(metainfo(), vec![0], false, None);
+            let hash = saved.metainfo.info_hashes.primary();
+            for kind in [RootKind::Anime, RootKind::Cache] {
+                set.get(kind).expect("root").save(&saved).expect("save");
+            }
+            set.get(folder_in)
+                .expect("root")
+                .create_folder(hash)
+                .expect("folder");
+            let loaded = set.load().expect("load");
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].0, folder_in);
+            assert!(loaded[0].1.folder_ok);
+        }
+        // Neither has it: the first root's is kept.
+        let temp = tempfile::tempdir().expect("temp dir");
+        let set = RootSet::open(&anime_and_cache(temp.path())).expect("open");
+        let saved = Saved::new(metainfo(), vec![0], false, None);
+        for kind in [RootKind::Anime, RootKind::Cache] {
+            set.get(kind).expect("root").save(&saved).expect("save");
+        }
+        let loaded = set.load().expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, RootKind::Anime);
+        assert!(!loaded[0].1.folder_ok);
+    }
+
     #[test]
     fn the_sweep_keeps_only_the_torrents_named() {
         let temp = tempfile::tempdir().expect("temp dir");
