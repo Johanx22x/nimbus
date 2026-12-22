@@ -1242,4 +1242,152 @@ mod tests {
         assert!(!verify(&l, &Memory(end), 3).unwrap());
         assert!(!verify(&l, &good, 4).unwrap());
     }
+
+    /// A backend over memory whose cursor records where it was asked to
+    /// wait, holds `ready` pieces and never resolves on the others.
+    struct Recording {
+        bytes: Arc<Memory>,
+        ready: usize,
+        asked: Arc<Mutex<Vec<u64>>>,
+        dropped: Arc<AtomicBool>,
+        layout: Layout,
+    }
+
+    struct RecordingCursor {
+        ready: usize,
+        asked: Arc<Mutex<Vec<u64>>>,
+        dropped: Arc<AtomicBool>,
+        layout: Layout,
+    }
+
+    impl Drop for RecordingCursor {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Cursor for RecordingCursor {
+        fn ready(&mut self, pos: u64) -> Ready<'_> {
+            locked(&self.asked).push(pos);
+            let held = self.layout.piece_at(pos) < self.ready;
+            Box::pin(async move {
+                if !held {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    impl Backend for Recording {
+        fn cursor(&self) -> Box<dyn Cursor> {
+            Box::new(RecordingCursor {
+                ready: self.ready,
+                asked: self.asked.clone(),
+                dropped: self.dropped.clone(),
+                layout: self.layout.clone(),
+            })
+        }
+        fn bytes(&self) -> Arc<dyn Bytes> {
+            self.bytes.clone()
+        }
+        fn view(&self) -> View {
+            View::gone()
+        }
+        fn prefetch(&self, _: Arc<Semaphore>) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
+            None
+        }
+    }
+
+    fn recording_feed(
+        data: Vec<u8>,
+        ready: usize,
+    ) -> (Arc<Feed>, Arc<Mutex<Vec<u64>>>, Arc<AtomicBool>) {
+        let mut l = layout(16, 10, 40, 1);
+        l.hashes = data
+            .chunks(16)
+            .map(|c| sha1::Sha1::digest(c).into())
+            .collect();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(Recording {
+            bytes: Arc::new(Memory(data)),
+            ready,
+            asked: asked.clone(),
+            dropped: dropped.clone(),
+            layout: l.clone(),
+        });
+        let pieces = l.pieces();
+        let feed = Arc::new(Feed {
+            bytes: backend.bytes(),
+            backend,
+            checked: Mutex::new(vec![false; pieces]),
+            position: AtomicU64::new(0),
+            layout: l,
+        });
+        (feed, asked, dropped)
+    }
+
+    #[tokio::test]
+    async fn a_reader_reads_to_the_end_and_no_further() {
+        let data: Vec<u8> = (0..50u8).collect();
+        let (feed, asked, _) = recording_feed(data.clone(), 4);
+        let mut out = Vec::new();
+        let mut reader = feed.reader(3);
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, data[13..]);
+        // One wait per piece, never at the end of the file.
+        assert_eq!(*locked(&asked), vec![3, 6, 22, 38]);
+        assert_eq!(feed.position.load(Ordering::Relaxed), 40);
+        // Small reads get every byte too.
+        let mut reader = feed.reader(0);
+        let mut small = [0u8; 3];
+        let mut all = Vec::new();
+        loop {
+            let n = reader.read(&mut small).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&small[..n]);
+        }
+        assert_eq!(all, data[10..]);
+    }
+
+    #[tokio::test]
+    async fn a_reader_stops_at_a_bad_piece() {
+        let mut data: Vec<u8> = (0..50u8).collect();
+        let (feed, asked, _) = recording_feed(data.clone(), 4);
+        data[20] ^= 1;
+        let bad = Arc::new(Feed {
+            bytes: Arc::new(Memory(data)),
+            backend: feed.backend.clone(),
+            checked: Mutex::new(vec![false; feed.layout.pieces()]),
+            position: AtomicU64::new(0),
+            layout: feed.layout.clone(),
+        });
+        let mut reader = bad.reader(0);
+        let mut out = Vec::new();
+        let err = reader.read_to_end(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(out.len(), 6);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Nothing asked past the bad piece.
+        assert_eq!(*locked(&asked), vec![0, 6]);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_waiting_reader_drops_its_cursor_at_once() {
+        let data: Vec<u8> = (0..50u8).collect();
+        let (feed, _, dropped) = recording_feed(data, 1);
+        let mut reader = feed.reader(20);
+        let mut buf = [0u8; 4];
+        let waited = tokio::time::timeout(Duration::from_millis(100), reader.read(&mut buf)).await;
+        assert!(waited.is_err(), "the piece is not there");
+        drop(reader);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the cursor outlived its reader"
+        );
+    }
 }
