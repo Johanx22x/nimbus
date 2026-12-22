@@ -1475,15 +1475,18 @@ impl Engine {
         }
         store.set_device_bases(key, device_now)?;
         // The tracker's cover of each linked entry, kept with the link so
-        // the work keeps it once the entry leaves the lists.
+        // the work keeps it once the entry leaves the lists. The lists'
+        // cover wins over one a page kept; an entry listed with none
+        // leaves what is kept, so a page's cover is not cleared by every
+        // pass and written again by every visit.
         let covers = by_work
             .iter()
             .filter_map(|(work, wk)| {
-                let entry = entries.get(wk)?;
+                let cover = entries.get(wk)?.cover.as_ref()?;
                 Some((
                     *work,
-                    convert::to_domain_remote(entry.media.id),
-                    entry.cover.as_ref().map(|u| u.as_str().to_owned()),
+                    convert::to_domain_remote(wk.id),
+                    Some(cover.as_str().to_owned()),
                 ))
             })
             .collect();

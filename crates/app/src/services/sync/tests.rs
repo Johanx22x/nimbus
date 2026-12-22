@@ -2423,6 +2423,30 @@ fn a_pass_keeps_the_entrys_cover_with_the_link() {
     );
 }
 
+/// An entry listed with no cover leaves the cover a page kept with the
+/// link: a pass does not clear it for the next visit to write again.
+#[test]
+fn a_pass_leaves_a_page_cover_when_the_list_has_none() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let work = atlas(&f);
+    let key = e.key().clone();
+    let page = "https://img.example.test/page/10.jpg".to_owned();
+    f.store
+        .set_link_covers(
+            &key,
+            vec![(
+                work,
+                convert::to_domain_remote(RemoteId(10)),
+                Some(page.clone()),
+            )],
+        )
+        .unwrap();
+    assert!(!e.cycle(now()).links_changed);
+    assert_eq!(f.store.link_covers(&key).unwrap(), [(work, page)]);
+}
+
 /// A work the user unlinked stays unlinked: the next pass does not link
 /// it again by its title. Linking it again by hand lifts that, so a
 /// later unlink that was not the user's lets title matching link it.
