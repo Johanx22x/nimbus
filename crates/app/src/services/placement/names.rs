@@ -35,10 +35,11 @@ const NFKC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::
 /// or `None` when nothing is left of it.
 ///
 /// In order: Unicode NFC; control, invisible and reordering characters
-/// dropped, and NFC again for what they kept apart; path separators, characters that look like or normalise to
+/// dropped; path separators, characters that look like or normalise to
 /// one, and characters file systems reserve turned into spaces (a colon
 /// into ` - `); characters that normalise to dots written as those dots;
-/// runs of white space made one space; leading dots, dashes and spaces
+/// NFC again, for a letter and its accent a dropped character kept
+/// apart; runs of white space made one space; leading dots, dashes and spaces
 /// and trailing dots and spaces trimmed; cut to `max_bytes` on a
 /// character boundary; a device name given a `_`.
 #[must_use]
