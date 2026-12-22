@@ -659,6 +659,7 @@ mod properties {
             season_range in proptest::option::of((1u32..5, 0u32..2)),
             start in 1u32..80,
             len in 0u32..40,
+            part in proptest::option::of(1u32..4),
         ) {
             let c = chain(
                 &seasons
@@ -672,6 +673,7 @@ mod properties {
             let release = AnimeRelease {
                 season: season_range.map(|(s, extra)| season(s, s + extra)),
                 episodes: Some(parsed(n(start, 0), n(start + len, 0))),
+                part,
                 ..AnimeRelease::default()
             };
             let m = match_release(&release, &target, &c);
@@ -1125,5 +1127,130 @@ mod holdings {
         );
         let h = vec![(1, held(&[], 24)), (2, held(&["1"], 0))];
         assert_eq!(status(m.best().unwrap(), &h), Status::PartlyNew);
+    }
+}
+
+mod split_seasons {
+    use super::*;
+
+    /// Three finished entries of 12: a second season the tracker keeps
+    /// as two cours, or three seasons.
+    fn three_cours() -> Chain<u32> {
+        chain(&[
+            (1, Some(12), true),
+            (2, Some(12), true),
+            (3, Some(12), true),
+        ])
+    }
+
+    #[test]
+    fn a_season_number_past_its_entry_also_runs_into_the_next() {
+        let m = run(
+            "Example Anime S2 - 13",
+            &series(2, Some(12)),
+            &three_cours(),
+        );
+        assert_eq!(m.confidence(), Confidence::Ambiguous, "{m:?}");
+        // Both fit; the season's own entry first.
+        assert_eq!(
+            spans(&m),
+            vec![
+                vec![(2, Some(2), "1".to_owned())],
+                vec![(3, Some(3), "1".to_owned())],
+            ]
+        );
+        assert!(has(&m, Reason::SeasonContinued));
+    }
+
+    #[test]
+    fn only_the_next_entry_fitting_is_one_likely_reading() {
+        let m = run(
+            "Example Anime S01E13",
+            &series(1, Some(12)),
+            &chain(&[(1, Some(12), true), (2, Some(12), true)]),
+        );
+        assert_eq!(m.confidence(), Confidence::Likely, "{m:?}");
+        assert_eq!(spans(&m), one(2, Some(2), "1"));
+        assert!(has(&m, Reason::SeasonContinued));
+    }
+
+    #[test]
+    fn the_reading_inside_known_totals_comes_first() {
+        let m = run(
+            "Example Anime S2 - 10-15",
+            &series(2, Some(12)),
+            &three_cours(),
+        );
+        assert_eq!(m.confidence(), Confidence::Ambiguous, "{m:?}");
+        assert_eq!(
+            spans(&m),
+            vec![
+                vec![
+                    (2, Some(2), "10-12".to_owned()),
+                    (3, Some(3), "1-3".to_owned())
+                ],
+                vec![(2, Some(2), "10-12".to_owned())],
+            ]
+        );
+    }
+
+    #[test]
+    fn neither_reading_fitting_does_not_match() {
+        let m = run(
+            "Example Anime S2 - 40",
+            &series(2, Some(12)),
+            &three_cours(),
+        );
+        assert_eq!(m.confidence(), Confidence::NoMatch, "{m:?}");
+    }
+
+    #[test]
+    fn part_two_is_the_next_entry_or_the_season_continued() {
+        let m = run(
+            "Example Anime Season 2 Part 2 - 01",
+            &series(2, Some(12)),
+            &three_cours(),
+        );
+        assert_eq!(m.confidence(), Confidence::Ambiguous, "{m:?}");
+        // Both fit; for a part, the next entry first.
+        assert_eq!(
+            spans(&m),
+            vec![
+                vec![(3, Some(3), "1".to_owned())],
+                vec![(2, Some(2), "1".to_owned())],
+            ]
+        );
+        assert!(has(&m, Reason::PartMarker));
+    }
+
+    #[test]
+    fn part_two_numbered_on_from_part_one() {
+        // Split on the tracker: past the first cour, so the next entry.
+        let m = run(
+            "Example Anime Season 2 Part 2 - 13",
+            &series(2, Some(12)),
+            &three_cours(),
+        );
+        assert_eq!(m.confidence(), Confidence::Likely, "{m:?}");
+        assert_eq!(spans(&m), one(3, Some(3), "1"));
+        // One entry for the whole season: its own episode 13.
+        let m = run(
+            "Example Anime Season 2 Part 2 - 13",
+            &series(2, Some(24)),
+            &chain(&[(1, Some(12), true), (2, Some(24), true)]),
+        );
+        assert_eq!(m.confidence(), Confidence::Likely, "{m:?}");
+        assert_eq!(spans(&m), one(2, Some(2), "13"));
+    }
+
+    #[test]
+    fn a_season_inside_its_entry_has_one_reading() {
+        let m = run(
+            "Example Anime S2 - 12",
+            &series(2, Some(12)),
+            &three_cours(),
+        );
+        assert_eq!(m.confidence(), Confidence::Exact, "{m:?}");
+        assert_eq!(spans(&m), one(2, Some(2), "12"));
     }
 }
