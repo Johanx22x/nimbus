@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(toks("VI vii Mix Vie"), ["6", "7", "mix", "vie"]);
         assert_eq!(toks("12345th 1234th"), ["12345th", "1234"]);
         // A mark with no word before it is dropped, not a token.
-        assert!(toks("\u{e48}").is_empty());
+        assert_eq!(toks("\u{e48}"), Vec::<String>::new());
         assert_eq!(toks("\u{e48}ไม\u{e48}"), ["ไม\u{e48}"]);
         assert_eq!(toks("サ゠ン・プ"), ["サ", "ン", "プ"]);
         assert_eq!(toks("0 00"), ["0", "0"]);
