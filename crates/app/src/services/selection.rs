@@ -408,6 +408,93 @@ mod tests {
     }
 
     #[test]
+    fn nested_folders_of_pages_are_one_entry_each_by_their_own_folder() {
+        let mut m = metainfo(&[
+            ("Volume 01/Chapter 001/001.jpg", 10),
+            ("Volume 01/Extra.cbz", 5),
+            ("Volume 01/Chapter 002/001.jpg", 20),
+            ("Volume 01/Chapter 001/002.jpg", 30),
+            ("Volume 01/notes.cbz", 1),
+            ("Example Manga v09.cbr", 7),
+        ]);
+        // Padding is never listed, whatever its name.
+        m.files[4].pad = true;
+        let c = Choice::new(&m, &Holdings::default());
+        let names: Vec<&str> = c.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Volume 01/Chapter 001",
+                "Volume 01/Extra.cbz",
+                "Volume 01/Chapter 002",
+                "Example Manga v09.cbr"
+            ]
+        );
+        let first = &c.entries()[0];
+        assert_eq!(
+            (first.files.as_slice(), first.size),
+            ([0, 3].as_slice(), 40)
+        );
+        // Each folder is read by its own name.
+        assert_eq!(
+            first.coverage.chapters.map(|r| r.start),
+            Some(Number::whole(1))
+        );
+        assert_eq!(
+            c.entries()[2].coverage.chapters.map(|r| r.start),
+            Some(Number::whole(2))
+        );
+        // What the reader cannot open is not read for numbers.
+        assert!(c.entries()[3].coverage.is_unknown());
+        // The engine is asked for the files in the torrent's order.
+        assert_eq!(c.files(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn names_are_shown_without_what_could_hide_or_reorder_them() {
+        // The torrent crate refuses such names when it reads a torrent
+        // (`torrent::names`); the list cleans them again, in case.
+        let mut m = metainfo(&[("a.cbz", 10), ("b.exe", 10), ("c/001.jpg", 10)]);
+        let paths = [
+            vec!["Example\u{200b} Manga\n v01.cbz"],
+            vec!["Example Manga v02\u{202e}zbc.exe"],
+            vec!["Page\u{1b}s\u{2028}", "001.jpg"],
+        ];
+        for (file, path) in m.files.iter_mut().zip(paths) {
+            file.path = path.into_iter().map(str::to_owned).collect();
+        }
+        let c = Choice::new(&m, &Holdings::default());
+        let names: Vec<&str> = c.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Example Manga v01.cbz",
+                "Example Manga v02zbc.exe",
+                "Page s"
+            ]
+        );
+        // Read for numbers as it is shown.
+        assert_eq!(
+            c.entries()[0].coverage.volumes.map(|r| r.start),
+            Some(Number::whole(1))
+        );
+        assert!(!c.entries()[1].readable());
+    }
+
+    #[test]
+    fn choosing_what_is_chosen_changes_nothing() {
+        let m = metainfo(&[("Example Manga v01.cbz", 10), ("Example Manga v02.cbz", 20)]);
+        let mut c = Choice::new(&m, &Holdings::default());
+        assert!(!c.set(0, true), "already chosen");
+        assert_eq!((c.count(), c.bytes()), (2, 30));
+        assert!(c.set(0, false));
+        assert!(!c.set(0, false));
+        assert_eq!((c.count(), c.bytes()), (1, 20));
+        assert!(!c.set(9, true), "no such entry");
+        assert!(!c.is_chosen(9));
+    }
+
+    #[test]
     fn pages_at_the_top_take_the_torrent_name() {
         let m = metainfo(&[("001.jpg", 10), ("002.jpg", 10)]);
         let c = Choice::new(&m, &Holdings::default());
