@@ -346,6 +346,22 @@ pub(crate) fn enqueue_in(
     )
 }
 
+/// [`enqueue_in`] for any target: a local work, which must exist, or a
+/// work known only on the tracker. Never an add.
+pub(crate) fn enqueue_target_in(
+    tx: &rusqlite::Transaction<'_>,
+    target: &OutboxTarget,
+    tracker: &TrackerKey,
+    owner: Option<&AccountId>,
+    update: ProgressUpdate,
+    at: Timestamp,
+) -> Result<Enqueued> {
+    match target {
+        OutboxTarget::Work(work) => enqueue_in(tx, *work, tracker, owner, update, at),
+        OutboxTarget::Remote { .. } => queue_in(tx, target, false, tracker, owner, update, at),
+    }
+}
+
 /// Queues `update` for `target`, merged with the pending entry of the
 /// same target, kind of change, tracker and owner.
 fn queue_in(

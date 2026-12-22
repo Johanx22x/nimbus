@@ -450,6 +450,7 @@ fn playback_of_an_episode_merges_and_never_unwatches() {
             volumes: None,
             status: None,
         },
+        target: None,
     };
     let (changed, queued) = f
         .store
@@ -545,6 +546,137 @@ fn played_time_only_grows_and_a_saved_position_is_no_credit() {
     assert_eq!(
         f.store.episode_progress(ep2).unwrap().unwrap().played_ms,
         Some(1_440_000)
+    );
+}
+
+#[test]
+fn watched_episodes_carry_their_numbers_and_seasons() {
+    let f = Fixture::new();
+    let mut second = episode(3, vec![]);
+    second.video = Some(ScannedVideo {
+        season: Some(Season::new(2)),
+        companions: vec![],
+    });
+    let (work, chapters) = scan(
+        &f.store,
+        vec![episode(1, vec![]), episode(2, vec![]), second],
+    );
+    let (ep1, ep2, ep3) = (chapters[0].1, chapters[1].1, chapters[2].1);
+    let one = f.store.episode(ep1).unwrap().unwrap();
+    assert_eq!(one.work, work);
+    assert_eq!(
+        one.number,
+        EpisodeNumber::whole(1).map(EpisodeNumber::number)
+    );
+    assert_eq!(one.season, Some(Season::new(1)));
+    assert_eq!(
+        f.store.episode_seasons(work).unwrap(),
+        [Season::new(1), Season::new(2)]
+    );
+    assert_eq!(f.store.episode(ChapterId::from_raw(999)).unwrap(), None);
+    assert_eq!(f.store.watched_episodes(work, None).unwrap(), []);
+
+    f.store
+        .record_playback(ep1, played(Some(1_300_000), Some(20), 20), None)
+        .unwrap();
+    f.store
+        .record_playback(ep2, played(Some(5_000), None, 25), None)
+        .unwrap();
+    f.store
+        .record_playback(ep3, played(Some(1_300_000), Some(30), 30), None)
+        .unwrap();
+    let all: Vec<ChapterId> = f
+        .store
+        .watched_episodes(work, None)
+        .unwrap()
+        .iter()
+        .map(|e| e.chapter)
+        .collect();
+    assert_eq!(all, [ep1, ep3], "only the watched ones");
+    let since = f.store.watched_episodes(work, Some(at(21))).unwrap();
+    assert_eq!(since.len(), 1);
+    assert_eq!(since[0].chapter, ep3);
+    assert_eq!(since[0].season, Some(Season::new(2)));
+    assert_eq!(
+        f.store.watched_episodes(work, Some(at(30))).unwrap().len(),
+        1
+    );
+    assert_eq!(f.store.watched_episodes(work, Some(at(31))).unwrap(), []);
+
+    // A manga chapter is no episode.
+    f.store
+        .upsert_library(sample(Path::new("/lib")), at(1))
+        .unwrap();
+    let manga = f
+        .store
+        .works(None)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.kind == MediaKind::Manga)
+        .unwrap()
+        .id;
+    let ch = f.store.chapters(manga).unwrap()[0].id;
+    assert_eq!(f.store.episode(ch).unwrap(), None);
+    assert_eq!(f.store.watched_episodes(manga, None).unwrap(), []);
+}
+
+#[test]
+fn a_watched_episode_may_queue_for_another_entry() {
+    let f = Fixture::new();
+    let (work, chapters) = scan(&f.store, vec![episode(1, vec![]), episode(2, vec![])]);
+    let tracker = TrackerKey::new("example").unwrap();
+    let update = |chapters| ProgressUpdate {
+        chapters,
+        volumes: None,
+        status: None,
+    };
+    let sequel = domain::outbox::OutboxTarget::Remote {
+        kind: MediaKind::Anime,
+        id: RemoteId::new("20").unwrap(),
+    };
+    let queue = |target, chapters| Queue {
+        tracker: tracker.clone(),
+        owner: None,
+        update: update(chapters),
+        target,
+    };
+    f.store
+        .record_playback(
+            chapters[0].1,
+            played(Some(1_300_000), Some(20), 20),
+            Some(queue(Some(sequel.clone()), 1)),
+        )
+        .unwrap();
+    f.store
+        .record_playback(
+            chapters[1].1,
+            played(Some(1_300_000), Some(30), 30),
+            Some(queue(Some(domain::outbox::OutboxTarget::Work(work)), 2)),
+        )
+        .unwrap();
+    let pending = f.store.outbox_dequeue(&tracker, 10).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].target, sequel);
+    assert!(!pending[0].adds, "a progress change, never an add");
+    assert_eq!(pending[0].update, update(1));
+    assert_eq!(pending[1].work(), Some(work));
+    // A work that does not exist is refused, and nothing is written.
+    let missing = Some(domain::outbox::OutboxTarget::Work(WorkId::from_raw(999)));
+    assert!(matches!(
+        f.store.record_playback(
+            chapters[0].1,
+            played(Some(1), None, 40),
+            Some(queue(missing, 3))
+        ),
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(
+        f.store
+            .episode_progress(chapters[0].1)
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        at(20)
     );
 }
 

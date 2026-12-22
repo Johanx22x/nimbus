@@ -18,23 +18,113 @@
 //!   same transaction as the download's link to its work, and clears it
 //!   from the file only once it is on the chapter.
 
-use domain::episode::{PlaybackPosition, Watched};
+use domain::episode::{PlaybackPosition, Season, Watched};
 use domain::ids::{ChapterId, DownloadId, WorkId};
-use domain::library::MediaKind;
+use domain::library::{MediaKind, Number};
 use domain::playback::{
     EpisodeProgress, MAX_LANGUAGE_LEN, TrackChoice, TrackPrefs, TrackPrefsOwner,
 };
 use domain::time::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use crate::codec::{number_from_sql, to_u32};
 use crate::error::{Error, Result};
 use crate::library::check_label;
-use crate::outbox::{Enqueued, enqueue_in, tag_for};
-use crate::progress::Queue;
+use crate::outbox::Enqueued;
+use crate::progress::{Queue, enqueue_with};
 use crate::store::Store;
 use crate::tracker::require_work;
 
+/// A library episode as sync maps it onto a tracker entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpisodeRef {
+    /// Its chapter.
+    pub chapter: ChapterId,
+    /// The anime work it is an episode of.
+    pub work: WorkId,
+    /// Its episode number, if its name gave one.
+    pub number: Option<Number>,
+    /// The season its name gave, if any.
+    pub season: Option<Season>,
+}
+
 impl Store {
+    /// The episode `chapter` is; `None` if there is no such chapter or
+    /// it is not of an anime work.
+    ///
+    /// # Errors
+    ///
+    /// Database errors, or [`Error::Invalid`] for a stored value out of range.
+    pub fn episode(&self, chapter: ChapterId) -> Result<Option<EpisodeRef>> {
+        self.read(|tx| {
+            let row: Option<(i64, Option<i64>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT c.work_id, c.number, c.season FROM chapters c
+                     JOIN works w ON w.id = c.work_id
+                     WHERE c.id = ?1 AND w.kind = 'anime'",
+                    [chapter.raw()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            row.map(|(work, number, season)| episode_ref(chapter.raw(), work, number, season))
+                .transpose()
+        })
+    }
+
+    /// The watched episodes of `work`, missing ones included, as
+    /// [`Store::highest_completed_since`] counts them: with `since`, only
+    /// those last watched at or after it. By chapter id.
+    ///
+    /// # Errors
+    ///
+    /// Database errors, or [`Error::Invalid`] for a stored value out of range.
+    pub fn watched_episodes(
+        &self,
+        work: WorkId,
+        since: Option<Timestamp>,
+    ) -> Result<Vec<EpisodeRef>> {
+        self.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT c.id, c.number, c.season FROM chapters c
+                 JOIN chapter_progress p ON p.chapter_id = c.id
+                 JOIN works w ON w.id = c.work_id
+                 WHERE c.work_id = ?1 AND w.kind = 'anime' AND p.completed = 1
+                   AND (?2 IS NULL OR p.completed_at >= ?2)
+                 ORDER BY c.id",
+            )?;
+            let rows = stmt
+                .query_map(params![work.raw(), since.map(Timestamp::as_millis)], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(i64, Option<i64>, Option<i64>)>>>()?;
+            rows.into_iter()
+                .map(|(id, number, season)| episode_ref(id, work.raw(), number, season))
+                .collect()
+        })
+    }
+
+    /// The seasons the episodes of `work` name, missing ones included,
+    /// lowest first, each once: one season means the work is that
+    /// season's.
+    ///
+    /// # Errors
+    ///
+    /// Database errors, or [`Error::Invalid`] for a stored value out of range.
+    pub fn episode_seasons(&self, work: WorkId) -> Result<Vec<Season>> {
+        self.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT season FROM chapters
+                 WHERE work_id = ?1 AND season IS NOT NULL ORDER BY season",
+            )?;
+            let rows = stmt
+                .query_map([work.raw()], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            rows.into_iter()
+                .map(|s| to_u32(s, "season").map(Season::new))
+                .collect()
+        })
+    }
+
     /// Where playback of an episode stopped and whether it was watched;
     /// `None` if it was never played nor marked.
     ///
@@ -47,13 +137,15 @@ impl Store {
 
     /// Records playback of a library episode, merged with what is stored
     /// ([`EpisodeProgress::merge`]), and, in the same transaction, queues
-    /// `queue` for the chapter's work, only when something changed.
-    /// Returns whether it did, and what the enqueue did.
+    /// `queue` for its [target](Queue::target), else the chapter's work,
+    /// only when something changed. Returns whether it did, and what the
+    /// enqueue did.
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] if the chapter does not exist;
-    /// [`Error::Invalid`] if it is not a chapter of an anime work.
+    /// [`Error::NotFound`] if the chapter, or the work the queue names,
+    /// does not exist; [`Error::Invalid`] if it is not a chapter of an
+    /// anime work.
     pub fn record_playback(
         &self,
         chapter: ChapterId,
@@ -71,23 +163,10 @@ impl Store {
             if !merge_into_chapter(tx, chapter, progress)? {
                 return Ok((false, None));
             }
-            let Some(Queue {
-                tracker,
-                owner,
-                update,
-            }) = queue
-            else {
+            let Some(queue) = queue else {
                 return Ok((true, None));
             };
-            let owner = tag_for(tx, &tracker, owner)?;
-            let queued = enqueue_in(
-                tx,
-                work,
-                &tracker,
-                owner.as_ref(),
-                update,
-                progress.updated_at,
-            )?;
+            let queued = enqueue_with(tx, work, queue, progress.updated_at)?;
             Ok((true, Some(queued)))
         })
     }
@@ -185,6 +264,22 @@ impl Store {
             Ok(())
         })
     }
+}
+
+fn episode_ref(
+    chapter: i64,
+    work: i64,
+    number: Option<i64>,
+    season: Option<i64>,
+) -> Result<EpisodeRef> {
+    Ok(EpisodeRef {
+        chapter: ChapterId::from_raw(chapter),
+        work: WorkId::from_raw(work),
+        number: number_from_sql(number)?,
+        season: season
+            .map(|s| to_u32(s, "season").map(Season::new))
+            .transpose()?,
+    })
 }
 
 /// The columns naming `owner`: work, tracker, remote id.

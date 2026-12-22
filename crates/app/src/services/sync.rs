@@ -39,18 +39,21 @@ use std::{
 
 use domain::{
     conflict::{ConflictBase, ConflictSide, Keep, SyncConflict},
+    episode::Season,
     ids::{ChapterId, WorkId},
     library,
     outbox::{OutboxTarget, ProgressUpdate},
+    playback::EpisodeProgress,
     progress::ChapterProgress,
     time::Timestamp,
     tracker::{AccountId, Claim, TrackerKey, TrackerLink, TrackerOwner},
+    watched,
 };
 use sha2::{Digest, Sha256};
-use storage::{Queue, Store};
+use storage::{EpisodeRef, Queue, Store};
 use tracker::{
-    AccessToken, Error, ListEntry, ListOp, MediaKind, PlannedMutation, Progress, RemoteId, Tracker,
-    UserId, Viewer,
+    AccessToken, Error, ListEntry, ListOp, MediaKind, PlannedMutation, Progress, RemoteId,
+    SeasonChain, Tracker, UserId, Viewer,
     editor::{Applied, ListEditor},
     secret::{StoreError, StoreStatus, Unavailable},
     sync::{self as plan_sync, Base, Conflict, Input, Limits, LocalEntry, OutboxChange, WorkKey},
@@ -215,6 +218,54 @@ fn counted_read(
         Some(since) => store.highest_completed_since(work, since)?,
     };
     Ok(highest.max(extra).map_or(0, library::Number::floor))
+}
+
+/// The progress of `work` that counts as `owner`'s on its linked entry,
+/// whose episodes are `total` if known: [`counted_read`] for manga; for
+/// anime, the highest watched episode that is the linked entry's by
+/// [`watched::Placement::entry_of`] without a season chain, leaving out
+/// episodes past `total`: those are a sequel's, or not real, and are
+/// sent, clamped or mapped, only as they are watched
+/// ([`record_playback`]).
+fn counted_progress(
+    store: &Store,
+    work: WorkId,
+    kind: Option<library::MediaKind>,
+    owner: Option<&TrackerOwner>,
+    total: Option<u32>,
+) -> storage::Result<u32> {
+    if kind != Some(library::MediaKind::Anime) {
+        return counted_read(store, work, owner, None);
+    }
+    let placement = watched::Placement {
+        linked: (),
+        linked_total: total,
+        own_season: own_season(store, work)?,
+        seasons: None,
+    };
+    let within = |n: u32| total.filter(|t| *t > 0).is_none_or(|t| n <= t);
+    Ok(store
+        .watched_episodes(work, owner.and_then(|o| o.since))?
+        .iter()
+        .filter_map(|e| placement.entry_of(e.season.map(Season::get), episode_number(e)))
+        .map(|((), n)| n)
+        .filter(|n| within(*n))
+        .max()
+        .unwrap_or(0))
+}
+
+/// The season every episode of `work` that names one names, if they
+/// agree.
+fn own_season(store: &Store, work: WorkId) -> storage::Result<Option<u32>> {
+    Ok(match store.episode_seasons(work)?.as_slice() {
+        [one] => Some(one.get()),
+        _ => None,
+    })
+}
+
+/// An episode's whole number, 0 when its name gave none.
+fn episode_number(e: &EpisodeRef) -> u32 {
+    e.number.map_or(0, library::Number::floor)
 }
 
 /// A token's digest, to remember a refused token without keeping it.
@@ -1110,7 +1161,13 @@ impl Engine {
         // planner asks. Later only reading queues updates, so a progress
         // the user lowered on the tracker stays lowered.
         for (work, entry) in auto_link(&unlinked, &remote.entries, &taken) {
-            let read = counted_read(store, work, owner.as_ref(), None)?;
+            let read = counted_progress(
+                store,
+                work,
+                kinds.get(&work).copied(),
+                owner.as_ref(),
+                entry.media.episodes,
+            )?;
             let untouched =
                 entry.progress.count == 0 && entry.status == tracker::ListStatus::Planning;
             if untouched && read > entry.progress.count {
@@ -1167,9 +1224,22 @@ impl Engine {
         let device_bases = store.device_bases(key)?;
         let rewatches = store.rewatches(key)?;
         let mut local = Vec::new();
+        let listed_total = |wk: &WorkKey| {
+            remote
+                .entries
+                .iter()
+                .find(|e| e.media.kind == wk.kind && e.media.id == wk.id)
+                .and_then(|e| e.media.episodes)
+        };
         for (work, wk) in &by_work {
             let link = &links[work];
-            let read = counted_read(store, *work, owner.as_ref(), None)?;
+            let read = counted_progress(
+                store,
+                *work,
+                kinds.get(work).copied(),
+                owner.as_ref(),
+                listed_total(wk),
+            )?;
             let mirrored = link
                 .status
                 .zip(link.remote_progress)
@@ -1409,7 +1479,13 @@ impl Engine {
                     links_changed = true;
                 }
                 if !still_queued.contains(work) {
-                    let read = counted_read(store, *work, owner.as_ref(), None)?;
+                    let read = counted_progress(
+                        store,
+                        *work,
+                        kinds.get(work).copied(),
+                        owner.as_ref(),
+                        entry.media.episodes,
+                    )?;
                     device_now.push((*work, read));
                 }
             }
@@ -1486,6 +1562,34 @@ impl Engine {
         progress: ChapterProgress,
     ) -> storage::Result<bool> {
         record_progress(&self.store, &self.key, &self.signed, chapter, progress)
+    }
+
+    /// [`record_playback`] for this engine's store and tracker, with the
+    /// lists the last pass kept and `chain`.
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    #[cfg(test)]
+    pub fn record_playback(
+        &self,
+        chapter: ChapterId,
+        progress: EpisodeProgress,
+        chain: Option<&SeasonChain>,
+    ) -> storage::Result<bool> {
+        let lists = self.last_lists();
+        let context = WatchContext {
+            lists: lists.as_ref(),
+            chain,
+        };
+        record_playback(
+            &self.store,
+            &self.key,
+            &self.signed,
+            chapter,
+            progress,
+            context,
+        )
     }
 
     /// The session for a list edit built from lists read for `owner`:
@@ -1784,7 +1888,186 @@ fn update_for(
             volumes: None,
             status: None,
         },
+        target: None,
     }))
+}
+
+/// What is known of the tracker, beyond the links, when an episode is
+/// watched: the lists as the last pass read them, for an entry no local
+/// work is linked to and for episode counts, and the season chain of the
+/// work's entry when the app has read it, for episodes numbered from the
+/// show's first season on. Without either, an episode is the linked
+/// entry's, clamped to the count the link's lists give, if any.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WatchContext<'a> {
+    /// The lists last read. Used only when they are the account's the
+    /// update is worked out for.
+    pub lists: Option<&'a RemoteSnapshot>,
+    /// The season chain of the linked entry.
+    pub chain: Option<&'a SeasonChain>,
+}
+
+/// Records playback of an episode of `store` and, when it is watched and
+/// the tracker `key` should hear of it, queues the update in the same
+/// transaction (ADR 0024): see [`watched`] for the rules. Returns whether
+/// an update was queued. Offline, it waits in the outbox like any other.
+///
+/// # Errors
+///
+/// Database errors, and those of [`Store::record_playback`].
+pub fn record_playback(
+    store: &Store,
+    key: &TrackerKey,
+    signed: &SignedInAccount,
+    chapter: ChapterId,
+    progress: EpisodeProgress,
+    context: WatchContext<'_>,
+) -> storage::Result<bool> {
+    // As for reading: the playback is recorded even if the update cannot
+    // be worked out, and the update is the signed-in account's.
+    let queue = if progress.watched.is_some() {
+        watched_update_for(store, key, &signed.get(), chapter, context).unwrap_or_else(|e| {
+            tracing::warn!("cannot work out the tracker update for an episode: {e}");
+            None
+        })
+    } else {
+        None
+    };
+    let (_, queued) = store.record_playback(chapter, progress, queue)?;
+    Ok(queued.is_some_and(|q| q.applied))
+}
+
+/// The update watching `chapter` to the end would queue, for the entry
+/// it is ([`watched::Placement`]): its highest watched episode, as the
+/// account the watching belongs to counts it ([`update_for`] says whose
+/// that is), if the entry is on a list and that is above what the
+/// tracker confirmed ([`watched::update`]).
+fn watched_update_for(
+    store: &Store,
+    key: &TrackerKey,
+    signed: &Signed,
+    chapter: ChapterId,
+    context: WatchContext<'_>,
+) -> storage::Result<Option<Queue>> {
+    let Some(episode) = store.episode(chapter)? else {
+        return Ok(None);
+    };
+    let Some(link) = store.link(episode.work, key)? else {
+        return Ok(None);
+    };
+    let Some((tag, owner)) = counting_account(store, key, signed)? else {
+        return Ok(None);
+    };
+    let Some(linked) = convert::to_remote_id(&link.remote_id) else {
+        return Ok(None);
+    };
+    // Lists of another account say nothing of this one's entries.
+    let lists = context.lists.filter(|l| {
+        l.owner
+            .map(account_id)
+            .is_some_and(|o| tag.as_ref() == Some(&o))
+    });
+    let listed = |id: RemoteId| {
+        lists.and_then(|l| {
+            l.entries
+                .iter()
+                .find(|e| e.media.kind == MediaKind::Anime && e.media.id == id)
+        })
+    };
+    let chain = context.chain.filter(|c| !c.cut_before);
+    let seasons: Option<Vec<(RemoteId, Option<u32>)>> = chain
+        .map(|c| c.seasons().collect::<Vec<_>>())
+        .filter(|s| s.iter().any(|(id, _)| *id == linked));
+    let total_of = |id: RemoteId| {
+        listed(id).and_then(|e| e.media.episodes).or_else(|| {
+            chain
+                .and_then(|c| c.entries.iter().find(|e| e.work.id == id))
+                .and_then(|e| e.work.episodes)
+        })
+    };
+    let placement = watched::Placement {
+        linked,
+        linked_total: total_of(linked),
+        own_season: own_season(store, episode.work)?,
+        seasons: seasons.as_deref(),
+    };
+    let at_entry =
+        |e: &EpisodeRef| placement.entry_of(e.season.map(Season::get), episode_number(e));
+    let Some((target, this)) = at_entry(&episode) else {
+        return Ok(None);
+    };
+    let highest = store
+        .watched_episodes(episode.work, owner.as_ref().and_then(|o| o.since))?
+        .iter()
+        .filter_map(at_entry)
+        .filter(|(id, _)| *id == target)
+        .map(|(_, n)| n)
+        .max()
+        .unwrap_or(0);
+    let rewatches = store.rewatches(key)?;
+    let linked_state = |link: &TrackerLink, work: WorkId| watched::EntryState {
+        status: link.status,
+        progress: link.remote_progress,
+        total: total_of(target),
+        rewatch: rewatches.contains_key(&work),
+    };
+    let (state, queue_target) = if target == linked {
+        (linked_state(&link, episode.work), None)
+    } else {
+        // Another entry: by the local work linked to it, if there is one,
+        // else by the tracker's id, as the lists last showed it.
+        let remote = convert::to_domain_remote(target);
+        let other = match store.works_linked_to(key, &remote)?.first() {
+            Some(work) => store.link(*work, key)?.map(|l| (*work, l)),
+            None => None,
+        };
+        match other {
+            Some((work, l)) => (linked_state(&l, work), Some(OutboxTarget::Work(work))),
+            None => (
+                watched::EntryState {
+                    status: listed(target).map(|e| convert::to_domain_status(e.status)),
+                    progress: listed(target).map(|e| e.progress.count),
+                    total: total_of(target),
+                    rewatch: false,
+                },
+                Some(OutboxTarget::Remote {
+                    kind: library::MediaKind::Anime,
+                    id: remote,
+                }),
+            ),
+        }
+    };
+    let Some(update) = watched::update(&state, highest, this) else {
+        return Ok(None);
+    };
+    Ok(Some(Queue {
+        tracker: key.clone(),
+        owner: tag,
+        update,
+        target: queue_target,
+    }))
+}
+
+/// Whose a change worked out now is, by the rule [`update_for`] gives:
+/// the account to queue it for and the owner on record; `None` when it
+/// is nobody's and nothing is queued.
+fn counting_account(
+    store: &Store,
+    key: &TrackerKey,
+    signed: &Signed,
+) -> storage::Result<Option<(Option<AccountId>, Option<TrackerOwner>)>> {
+    let owner = store.tracker_owner(key)?;
+    let tag = match signed {
+        Signed::Account(a) => {
+            if owner.as_ref().map(|o| &o.account) != Some(a) {
+                return Ok(None);
+            }
+            Some(a.clone())
+        }
+        Signed::OnRecord => owner.as_ref().map(|o| o.account.clone()),
+        Signed::Nobody | Signed::SigningIn => return Ok(None),
+    };
+    Ok(Some((tag, owner)))
 }
 
 /// The domain's record of a conflict the planner found for `work`.
@@ -1835,5 +2118,7 @@ fn retry_after(e: &Error) -> Duration {
 pub(crate) mod tests;
 #[cfg(test)]
 mod upgrade_tests;
+#[cfg(test)]
+mod watched_tests;
 
 mod entries;

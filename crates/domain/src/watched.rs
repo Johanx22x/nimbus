@@ -23,9 +23,13 @@
 //!    confirmed. Status follows the progress where that is a fact:
 //!    a planned entry becomes current, and one whose count is reached is
 //!    completed. A work on no list syncs nothing (ADR 0020); a completed
-//!    or dropped entry is never touched; a repeating entry, or a rewatch
-//!    the user kept (`rewatch_from`), counts the episode just watched,
-//!    not the highest ever watched, and keeps its status.
+//!    or dropped entry is never touched. A rewatch the user kept
+//!    (`rewatch_from`, settled on the conflicts screen) counts the
+//!    episode just watched, not the highest ever watched. A repeating
+//!    entry keeps its status, and hears of an episode only when nothing
+//!    higher was watched here before: an earlier watch through cannot be
+//!    told from the repeat, and the conflicts screen settles it, as it
+//!    does when the tracker goes below this device.
 //!
 //! Pending updates coalesce in the outbox: one per entry, the larger
 //! count kept.
@@ -101,9 +105,10 @@ pub fn update(entry: &EntryState, highest: u32, this: u32) -> Option<ProgressUpd
     if matches!(status, ListStatus::Completed | ListStatus::Dropped) {
         return None;
     }
-    let repeating = status == ListStatus::Repeating;
-    let watched = if repeating || entry.rewatch {
+    let watched = if entry.rewatch {
         this
+    } else if status == ListStatus::Repeating && highest > this {
+        return None;
     } else {
         highest.max(this)
     };
@@ -206,11 +211,18 @@ mod tests {
     }
 
     #[test]
-    fn a_repeat_or_a_kept_rewatch_counts_the_episode_just_watched() {
+    fn a_kept_rewatch_counts_the_episode_just_watched_and_a_repeat_waits() {
         let repeat = entry(Some(Repeating), Some(2), Some(12));
-        assert_eq!(update(&repeat, 12, 3), sent(3, None));
-        assert_eq!(update(&repeat, 12, 2), None);
+        assert_eq!(update(&repeat, 3, 3), sent(3, None));
+        assert_eq!(update(&repeat, 2, 3), sent(3, None));
+        assert_eq!(update(&repeat, 12, 3), None, "an earlier watch through");
+        assert_eq!(update(&repeat, 2, 2), None);
         assert_eq!(update(&repeat, 12, 12), sent(12, None), "keeps its status");
+        let kept_repeat = EntryState {
+            rewatch: true,
+            ..repeat
+        };
+        assert_eq!(update(&kept_repeat, 12, 3), sent(3, None));
         let kept = EntryState {
             rewatch: true,
             ..entry(Some(Current), Some(1), Some(12))

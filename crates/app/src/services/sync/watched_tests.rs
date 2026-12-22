@@ -1,0 +1,440 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Watched episodes reaching the tracker through the outbox (ADR 0024),
+//! against the fake tracker. Fictional data only.
+
+use std::path::PathBuf;
+
+use domain::{
+    episode::{PlaybackPosition, Season, Watched},
+    ids::ChapterId,
+    library::{
+        ChapterFile, ContentHash, MediaKind as Kind, Number, ScannedChapter, ScannedLibrary,
+        ScannedVideo, ScannedWork,
+    },
+    playback::EpisodeProgress,
+    time::Timestamp,
+};
+use tracker::{
+    ChainEntry, ChainWork, EntryUpdate, Error, ListStatus, MediaFormat, MediaKind, Progress,
+    ReleaseStatus, RemoteId, SeasonChain,
+    fake::{self, FakeWrite},
+};
+
+use super::tests::{Fixture, engine, fixture};
+use super::*;
+
+/// The anime the fake lists as Current at 3 of 12 episodes.
+const SHOW: &str = "Kite Season";
+const SHOW_ID: u64 = 12;
+/// Its sequel, listed apart.
+const SEQUEL_ID: u64 = 13;
+
+fn episode_file(work: &str, n: u32, season: Option<u32>) -> ScannedChapter {
+    let mut hash = [7u8; 32];
+    hash[..work.len().min(24)].copy_from_slice(&work.as_bytes()[..work.len().min(24)]);
+    hash[30] = u8::try_from(season.unwrap_or(0)).unwrap();
+    hash[31] = u8::try_from(n).unwrap();
+    ScannedChapter {
+        volume: None,
+        number: Number::whole(n),
+        title: None,
+        file: ChapterFile {
+            path: PathBuf::from(format!("{work}/{work} - {n:02}.mkv")),
+            size: 10,
+            modified: Timestamp::from_millis(1),
+            hash: ContentHash::from_bytes(hash),
+        },
+        video: Some(ScannedVideo {
+            season: season.map(Season::new),
+            companions: Vec::new(),
+        }),
+    }
+}
+
+/// A work of the anime folder: its title and its episodes, by number
+/// and season.
+type Show<'a> = (&'a str, &'a [(u32, Option<u32>)]);
+
+/// Scans the anime folder holding `shows`; returns each one's chapters
+/// in the order its episodes are given.
+fn scan_shows(f: &Fixture, shows: &[Show<'_>]) -> Vec<Vec<ChapterId>> {
+    f.store
+        .upsert_library(
+            ScannedLibrary {
+                folder: f.dir.path().join("anime"),
+                works: shows
+                    .iter()
+                    .map(|(work, episodes)| ScannedWork {
+                        path: PathBuf::from(work),
+                        title: (*work).into(),
+                        kind: Kind::Anime,
+                        chapters: episodes
+                            .iter()
+                            .map(|(n, season)| episode_file(work, *n, *season))
+                            .collect(),
+                    })
+                    .collect(),
+            },
+            Timestamp::from_millis(2),
+        )
+        .unwrap();
+    shows
+        .iter()
+        .map(|(work, episodes)| {
+            let id = f
+                .store
+                .works(None)
+                .unwrap()
+                .into_iter()
+                .find(|w| w.title == *work && w.kind == Kind::Anime)
+                .unwrap()
+                .id;
+            let chapters = f.store.chapters(id).unwrap();
+            episodes
+                .iter()
+                .map(|(n, season)| {
+                    let hash = episode_file(work, *n, *season).file.hash;
+                    chapters.iter().find(|c| c.file.hash == hash).unwrap().id
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// [`scan_shows`] with one work, every episode of `season`.
+fn scan_show(f: &Fixture, work: &str, numbers: &[u32], season: Option<u32>) -> Vec<ChapterId> {
+    let episodes: Vec<(u32, Option<u32>)> = numbers.iter().map(|n| (*n, season)).collect();
+    scan_shows(f, &[(work, &episodes)]).remove(0)
+}
+
+/// `offset` ms after the test started: the tracker's entries are dated
+/// 2023, and a change older than an entry loses to it.
+fn ts(offset: i64) -> Timestamp {
+    Timestamp::from_millis(Timestamp::from_system_time(SystemTime::now()).as_millis() + offset)
+}
+
+/// Playback `at` ms into the test that reached the watched threshold.
+fn watched(at: i64) -> EpisodeProgress {
+    EpisodeProgress {
+        position: Some(PlaybackPosition::from_millis(1_300_000, 1_440_000).unwrap()),
+        played_ms: Some(1_250_000),
+        watched: Some(Watched { at: ts(at) }),
+        updated_at: ts(at),
+    }
+}
+
+/// Playback `at` ms into the test, short of the threshold.
+fn partway(at: i64) -> EpisodeProgress {
+    EpisodeProgress {
+        position: Some(PlaybackPosition::from_millis(300_000, 1_440_000).unwrap()),
+        played_ms: Some(300_000),
+        watched: None,
+        updated_at: ts(at),
+    }
+}
+
+/// The updates the fake was sent, in order.
+fn pushed(f: &Fixture) -> Vec<EntryUpdate> {
+    f.fake
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            FakeWrite::UpdateEntry(u) => Some(u),
+            _ => None,
+        })
+        .collect()
+}
+
+fn update(media: u64, count: u32, status: Option<ListStatus>) -> EntryUpdate {
+    EntryUpdate {
+        entry: Some(tracker::EntryId(media + 100_000)),
+        kind: MediaKind::Anime,
+        media: RemoteId(media),
+        status,
+        progress: Some(Progress { count, volumes: 0 }),
+    }
+}
+
+/// An engine signed in, after a first pass that linked the show.
+fn linked(f: &Fixture) -> Engine {
+    let mut e = engine(f, true);
+    e.cycle(now());
+    e
+}
+
+fn now() -> SystemTime {
+    SystemTime::now()
+}
+
+/// The two seasons of the show, both finished with 12 episodes.
+fn chain() -> SeasonChain {
+    let season = |id: u64| ChainEntry {
+        work: ChainWork {
+            id: RemoteId(id),
+            format: Some(MediaFormat::Tv),
+            status: Some(ReleaseStatus::Finished),
+            episodes: Some(12),
+            season: None,
+            season_year: Some(2020),
+            adult: Some(false),
+        },
+        counts: true,
+    };
+    SeasonChain {
+        start: RemoteId(SHOW_ID),
+        entries: vec![season(SHOW_ID), season(SEQUEL_ID)],
+        extras: Vec::new(),
+        cut_before: false,
+        cut_after: false,
+    }
+}
+
+#[test]
+fn watching_ahead_sends_the_highest_and_an_earlier_episode_nothing() {
+    let f = fixture();
+    let eps = scan_show(&f, SHOW, &[2, 4, 5], Some(1));
+    let mut e = linked(&f);
+    assert!(
+        !e.record_playback(eps[2], partway(10), None).unwrap(),
+        "short of the threshold"
+    );
+    assert!(e.record_playback(eps[2], watched(20), None).unwrap());
+    // Watched again, or a position saved after the threshold: the same
+    // update, nothing more.
+    assert!(!e.record_playback(eps[2], watched(25), None).unwrap());
+    e.cycle(now());
+    assert_eq!(pushed(&f), [update(SHOW_ID, 5, None)]);
+
+    // An earlier episode, watched or watched again, sends nothing.
+    assert!(!e.record_playback(eps[0], watched(30), None).unwrap());
+    assert!(!e.record_playback(eps[1], watched(40), None).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(pushed(&f).len(), 1);
+    assert_eq!(report.status.pending, 0);
+    assert_eq!(report.status.conflicts, []);
+}
+
+#[test]
+fn updates_queued_offline_coalesce_into_one_and_go_out_in_order() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Anime,
+        14,
+        "Paper Comet",
+        ListStatus::Planning,
+        0,
+    ));
+    let scanned = scan_shows(
+        &f,
+        &[
+            (SHOW, &[(4, None), (5, None), (6, None)]),
+            ("Paper Comet", &[(1, None)]),
+        ],
+    );
+    let (eps, comet) = (&scanned[0], &scanned[1]);
+    let mut e = linked(&f);
+    f.fake.set_offline(true);
+    assert!(e.record_playback(eps[0], watched(10), None).unwrap());
+    assert!(e.record_playback(eps[2], watched(20), None).unwrap());
+    assert!(
+        !e.record_playback(eps[1], watched(30), None).unwrap(),
+        "not higher than the one waiting"
+    );
+    assert!(e.record_playback(comet[0], watched(40), None).unwrap());
+    let report = e.cycle(now());
+    assert_eq!(report.status.pending, 2, "one change per entry");
+    let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
+    assert_eq!(rows[0].update.chapters, 6);
+    assert_eq!(pushed(&f), []);
+
+    f.fake.set_offline(false);
+    let report = e.cycle(now());
+    assert_eq!(report.status.pending, 0);
+    assert_eq!(
+        pushed(&f),
+        [
+            update(SHOW_ID, 6, None),
+            update(14, 1, Some(ListStatus::Current)),
+        ],
+        "the oldest change first; a planned entry starts"
+    );
+}
+
+#[test]
+fn an_episode_past_the_known_total_is_clamped_and_completes_the_entry() {
+    let f = fixture();
+    let eps = scan_show(&f, SHOW, &[11, 14], None);
+    let mut e = linked(&f);
+    assert!(e.record_playback(eps[0], watched(10), None).unwrap());
+    assert!(e.record_playback(eps[1], watched(20), None).unwrap());
+    let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].update.chapters, 12, "never past the 12 it has");
+    let report = e.cycle(now());
+    assert_eq!(
+        pushed(&f),
+        [update(SHOW_ID, 12, Some(ListStatus::Completed))]
+    );
+    // The completed entry is left alone after that.
+    assert_eq!(report.status.conflicts, []);
+    let more = scan_show(&f, SHOW, &[11, 14, 15], None);
+    assert!(!e.record_playback(more[2], watched(30), None).unwrap());
+    e.cycle(now());
+    assert_eq!(pushed(&f).len(), 1);
+}
+
+#[test]
+fn without_a_known_total_the_watched_episode_is_sent_as_it_is() {
+    let f = fixture();
+    let mut airing = fake::entry(MediaKind::Anime, SHOW_ID, SHOW, ListStatus::Current, 3);
+    airing.media.episodes = None;
+    f.fake.put_entry(airing);
+    let eps = scan_show(&f, SHOW, &[30], None);
+    let mut e = linked(&f);
+    assert!(e.record_playback(eps[0], watched(10), None).unwrap());
+    e.cycle(now());
+    assert_eq!(pushed(&f), [update(SHOW_ID, 30, None)], "never completed");
+}
+
+#[test]
+fn an_episode_of_the_sequel_updates_the_sequels_entry() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Anime,
+        SEQUEL_ID,
+        "Kite Season Second Wind",
+        ListStatus::Planning,
+        0,
+    ));
+    // Numbered from the first season on: 14 is the sequel's second.
+    let eps = scan_show(&f, SHOW, &[4, 13, 14], None);
+    let mut e = linked(&f);
+    let chain = chain();
+    assert!(
+        e.record_playback(eps[0], watched(10), Some(&chain))
+            .unwrap()
+    );
+    assert!(
+        e.record_playback(eps[2], watched(20), Some(&chain))
+            .unwrap()
+    );
+    assert!(
+        !e.record_playback(eps[1], watched(30), Some(&chain))
+            .unwrap(),
+        "the sequel's first is below its second"
+    );
+    let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1].target,
+        OutboxTarget::Remote {
+            kind: library::MediaKind::Anime,
+            id: convert::to_domain_remote(RemoteId(SEQUEL_ID)),
+        }
+    );
+    let report = e.cycle(now());
+    assert_eq!(
+        pushed(&f),
+        [
+            update(SHOW_ID, 4, None),
+            update(SEQUEL_ID, 2, Some(ListStatus::Current)),
+        ]
+    );
+    // The first season's own progress counts only its own episodes: it
+    // is not taken for 14, nor asked about.
+    assert_eq!(report.status.conflicts, []);
+    let report = e.cycle(now());
+    assert_eq!(pushed(&f).len(), 2);
+    assert_eq!(report.status.conflicts, []);
+}
+
+#[test]
+fn a_sequel_on_no_list_hears_nothing_and_a_mixed_season_folder_nothing_either() {
+    let f = fixture();
+    let eps = scan_show(&f, SHOW, &[14], None);
+    let e = linked(&f);
+    assert!(
+        !e.record_playback(eps[0], watched(10), Some(&chain()))
+            .unwrap()
+    );
+    // A work holding two seasons: a file naming one cannot be told.
+    let f = fixture();
+    let first = scan_shows(&f, &[(SHOW, &[(5, Some(1)), (2, Some(2))])]).remove(0);
+    let mut e = linked(&f);
+    assert!(!e.record_playback(first[0], watched(10), None).unwrap());
+    e.cycle(now());
+    assert_eq!(pushed(&f), []);
+    // The playback itself is kept.
+    assert!(f.store.episode_progress(first[0]).unwrap().is_some());
+}
+
+#[test]
+fn completed_and_dropped_entries_are_never_touched() {
+    for status in [ListStatus::Completed, ListStatus::Dropped] {
+        let f = fixture();
+        f.fake
+            .put_entry(fake::entry(MediaKind::Anime, SHOW_ID, SHOW, status, 3));
+        let eps = scan_show(&f, SHOW, &[5], None);
+        let mut e = linked(&f);
+        assert!(!e.record_playback(eps[0], watched(10), None).unwrap());
+        e.cycle(now());
+        assert_eq!(pushed(&f), [], "{status:?}");
+    }
+}
+
+#[test]
+fn a_repeat_counts_the_episode_just_watched_and_keeps_its_status() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Anime,
+        SHOW_ID,
+        SHOW,
+        ListStatus::Repeating,
+        1,
+    ));
+    let eps = scan_show(&f, SHOW, &[2, 3, 12], None);
+    let mut e = linked(&f);
+    assert!(e.record_playback(eps[0], watched(10), None).unwrap());
+    e.cycle(now());
+    assert_eq!(pushed(&f), [update(SHOW_ID, 2, None)], "no Completed later");
+    // An episode past the next one, then the next: the later one sends
+    // nothing, since a watch through before the repeat looks the same.
+    assert!(e.record_playback(eps[2], watched(20), None).unwrap());
+    assert!(!e.record_playback(eps[1], watched(30), None).unwrap());
+    e.cycle(now());
+    assert_eq!(
+        pushed(&f),
+        [update(SHOW_ID, 2, None), update(SHOW_ID, 12, None)]
+    );
+}
+
+#[test]
+fn a_failed_push_stays_queued_and_goes_out_on_a_later_pass() {
+    let f = fixture();
+    let eps = scan_show(&f, SHOW, &[5], None);
+    let mut e = linked(&f);
+    assert!(e.record_playback(eps[0], watched(10), None).unwrap());
+    f.fake.refuse_updates(
+        RemoteId(SHOW_ID),
+        Error::Transport("connection reset".into()),
+    );
+    let report = e.cycle(now());
+    assert_eq!(report.status.pending, 1);
+    assert!(report.retry_in.is_some());
+    assert_eq!(pushed(&f), []);
+    f.fake.clear_refusals();
+    let report = e.cycle(now());
+    assert_eq!(report.status.pending, 0);
+    assert_eq!(pushed(&f), [update(SHOW_ID, 5, None)]);
+}
+
+#[test]
+fn nobody_signed_in_queues_nothing_but_keeps_the_playback() {
+    let f = fixture();
+    let eps = scan_show(&f, SHOW, &[5], None);
+    let e = engine(&f, false);
+    assert!(!e.record_playback(eps[0], watched(10), None).unwrap());
+    assert!(f.store.episode_progress(eps[0]).unwrap().is_some());
+}

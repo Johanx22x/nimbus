@@ -20,6 +20,7 @@ fn queue(tracker: &TrackerKey, update: ProgressUpdate) -> Queue {
         tracker: tracker.clone(),
         owner: None,
         update,
+        target: None,
     }
 }
 
