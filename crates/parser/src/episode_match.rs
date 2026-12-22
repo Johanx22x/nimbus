@@ -41,6 +41,11 @@
 //!   Creditless openings and endings and previews are not episodes.
 //! - **Versions.** The version rides along; [`EpisodeMatch::replaces`]
 //!   says that a `v2` takes the place of the `v1` covering the same.
+//!
+//! [`status`] then compares one reading with what the library has and
+//! the tracker's progress: new, partly new, owned or watched.
+
+use std::collections::BTreeSet;
 
 use domain::episode::{EpisodeNumber, EpisodeRange, Season};
 use domain::library::Number as DomainNumber;
@@ -372,6 +377,104 @@ impl<Id: PartialEq> EpisodeMatch<Id> {
     #[must_use]
     pub fn replaces(&self, older: &Self) -> bool {
         !self.readings.is_empty() && self.readings == older.readings && self.version > older.version
+    }
+}
+
+/// What the user has of one entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryHoldings {
+    /// The episode numbers in the library, regular and extra.
+    pub owned: BTreeSet<EpisodeNumber>,
+    /// The tracker's progress: regular episodes 1 to this are watched.
+    pub watched: u32,
+}
+
+/// What the user has of what a reading covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    /// None of it is in the library or watched.
+    New,
+    /// Some of it is in the library or watched.
+    PartlyNew,
+    /// All of it is in the library or watched, and not all of it
+    /// watched: a watched episode the library lacks is not new.
+    Owned,
+    /// All of it is watched.
+    Watched,
+    /// It has no numbers to compare: an unnumbered film.
+    Unknown,
+}
+
+/// Compares `coverage` with `holdings`, each entry's at most once; an
+/// entry not listed has nothing. Regular episodes count as watched up
+/// to the tracker's progress; extras only as owned, since progress
+/// counts regular episodes. Linear in the holdings and the episodes the
+/// library has inside the coverage, not in the coverage's length.
+#[must_use]
+pub fn status<Id: PartialEq>(coverage: &Coverage<Id>, holdings: &[(Id, EntryHoldings)]) -> Status {
+    let empty = EntryHoldings::default();
+    let of = |id: &Id| {
+        holdings
+            .iter()
+            .find(|(entry, _)| entry == id)
+            .map_or(&empty, |(_, h)| h)
+    };
+    let (mut total, mut have, mut watched) = (0u64, 0u64, 0u64);
+    match coverage {
+        Coverage::Episodes(spans) => {
+            for span in spans {
+                let h = of(&span.entry);
+                let (lo, hi) = (
+                    span.episodes.start().number().floor(),
+                    span.episodes.end().number().floor(),
+                );
+                total += u64::from(hi - lo) + 1;
+                let seen = if h.watched < lo {
+                    0
+                } else {
+                    u64::from(h.watched.min(hi) - lo) + 1
+                };
+                watched += seen;
+                // Owned episodes past the progress add to what is had.
+                let from = h.watched.max(lo.saturating_sub(1)).saturating_add(1);
+                let owned = match (EpisodeNumber::whole(from), EpisodeNumber::whole(hi)) {
+                    (Some(a), Some(b)) if from <= hi => h
+                        .owned
+                        .range(a..=b)
+                        .filter(|n| n.number().thousandths() % 1000 == 0)
+                        .count(),
+                    _ => 0,
+                };
+                have += seen + u64::try_from(owned).unwrap_or(u64::MAX);
+            }
+        }
+        Coverage::Extra(extra) => {
+            let Some(range) = extra.episodes else {
+                return Status::Unknown;
+            };
+            let owned = &of(&extra.entry).owned;
+            if range.is_single() {
+                total = 1;
+                have = u64::from(owned.contains(&range.start()));
+            } else {
+                let (lo, hi) = (range.start().number().floor(), range.end().number().floor());
+                total = u64::from(hi - lo) + 1;
+                let have_extras = owned
+                    .range(range.start()..=range.end())
+                    .filter(|n| n.number().thousandths() % 1000 == 0)
+                    .count();
+                have = u64::try_from(have_extras).unwrap_or(u64::MAX);
+            }
+        }
+    }
+    if watched == total {
+        Status::Watched
+    } else if have >= total {
+        Status::Owned
+    } else if have > 0 {
+        Status::PartlyNew
+    } else {
+        Status::New
     }
 }
 

@@ -732,3 +732,137 @@ mod properties {
         }
     }
 }
+
+mod holdings {
+    use std::collections::BTreeSet;
+
+    use domain::episode::{EpisodeNumber, EpisodeRange};
+    use parser::episode_match::{EntryHoldings, Extra, Span, Status, status};
+
+    use super::*;
+
+    fn eps(numbers: &[&str]) -> BTreeSet<EpisodeNumber> {
+        numbers
+            .iter()
+            .map(|n| n.parse().expect("a number"))
+            .collect()
+    }
+
+    fn range(start: u32, end: u32) -> EpisodeRange {
+        EpisodeRange::new(
+            EpisodeNumber::whole(start).unwrap(),
+            EpisodeNumber::whole(end).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn episodes(spans: &[(u32, u32, u32)]) -> Coverage<u32> {
+        Coverage::Episodes(
+            spans
+                .iter()
+                .map(|&(entry, start, end)| Span {
+                    entry,
+                    season: None,
+                    episodes: range(start, end),
+                })
+                .collect(),
+        )
+    }
+
+    fn held(owned: &[&str], watched: u32) -> EntryHoldings {
+        EntryHoldings {
+            owned: eps(owned),
+            watched,
+        }
+    }
+
+    #[test]
+    fn regular_episodes_compare_with_library_and_progress() {
+        let h = vec![(1, held(&["4", "5", "6.5"], 3))];
+        assert_eq!(status(&episodes(&[(1, 1, 3)]), &h), Status::Watched);
+        assert_eq!(status(&episodes(&[(1, 1, 5)]), &h), Status::Owned);
+        assert_eq!(status(&episodes(&[(1, 4, 5)]), &h), Status::Owned);
+        assert_eq!(status(&episodes(&[(1, 5, 7)]), &h), Status::PartlyNew);
+        assert_eq!(status(&episodes(&[(1, 3, 3)]), &h), Status::Watched);
+        // 6.5 is an extra and does not make 6 or 7 owned.
+        assert_eq!(status(&episodes(&[(1, 6, 7)]), &h), Status::New);
+        assert_eq!(status(&episodes(&[(1, 7, 12)]), &h), Status::New);
+        // An entry with no holdings has nothing.
+        assert_eq!(status(&episodes(&[(2, 1, 1)]), &h), Status::New);
+        assert_eq!(
+            status(&episodes(&[(1, 1, 3), (2, 1, 1)]), &h),
+            Status::PartlyNew
+        );
+        assert_eq!(status(&episodes(&[(1, 1, 3)]), &[]), Status::New);
+    }
+
+    #[test]
+    fn a_span_over_two_entries_needs_both() {
+        let h = vec![(1, held(&[], 24)), (2, held(&["1", "2"], 0))];
+        assert_eq!(
+            status(&episodes(&[(1, 20, 24), (2, 1, 2)]), &h),
+            Status::Owned
+        );
+        let h = vec![(1, held(&[], 24)), (2, held(&[], 2))];
+        assert_eq!(
+            status(&episodes(&[(1, 20, 24), (2, 1, 2)]), &h),
+            Status::Watched
+        );
+    }
+
+    #[test]
+    fn a_huge_range_is_counted_without_walking_it() {
+        let h = vec![(1, held(&["7"], 0))];
+        assert_eq!(
+            status(&episodes(&[(1, 1, 4_000_000)]), &h),
+            Status::PartlyNew
+        );
+    }
+
+    #[test]
+    fn extras_are_owned_or_new_never_watched() {
+        let h = vec![(1, held(&["12.5", "0"], 24))];
+        let extra = |kind, episodes| {
+            Coverage::Extra(Extra {
+                entry: 1,
+                kind,
+                episodes,
+            })
+        };
+        let single = |n: &str| Some(EpisodeRange::single(n.parse().unwrap()));
+        assert_eq!(
+            status(&extra(ExtraKind::Interstitial, single("12.5")), &h),
+            Status::Owned
+        );
+        assert_eq!(
+            status(&extra(ExtraKind::Interstitial, single("13.5")), &h),
+            Status::New
+        );
+        assert_eq!(
+            status(&extra(ExtraKind::Prologue, single("0")), &h),
+            Status::Owned
+        );
+        assert_eq!(status(&extra(ExtraKind::Movie, None), &h), Status::Unknown);
+        let ova = vec![(1, held(&["1"], 0))];
+        assert_eq!(
+            status(&extra(ExtraKind::Ova, Some(range(1, 2))), &ova),
+            Status::PartlyNew
+        );
+        let ova = vec![(1, held(&["1", "2"], 0))];
+        assert_eq!(
+            status(&extra(ExtraKind::Ova, Some(range(1, 2))), &ova),
+            Status::Owned
+        );
+    }
+
+    #[test]
+    fn a_match_reading_compares_end_to_end() {
+        let m = run(
+            "Example Anime - 01-36 [Batch]",
+            &series(1, Some(24)),
+            &two_seasons(),
+        );
+        let h = vec![(1, held(&[], 24)), (2, held(&["1"], 0))];
+        assert_eq!(status(m.best().unwrap(), &h), Status::PartlyNew);
+    }
+}
