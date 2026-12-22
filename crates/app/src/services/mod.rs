@@ -20,6 +20,7 @@ pub(crate) mod fake_catalog;
 pub mod home;
 pub mod last_lists;
 pub mod library;
+pub mod match_titles;
 pub mod model;
 pub mod scan;
 pub mod schedule;
@@ -709,6 +710,21 @@ impl Services {
         self.catalog.as_ref()
     }
 
+    /// The titles to match releases of the tracker work `key` against:
+    /// from the lists' entry for it, or else its page kept on disk (fresh
+    /// or not). Never a request: `None` when neither holds the work, or
+    /// when it has no usable title.
+    #[must_use]
+    pub fn match_titles(&self, key: WorkKey) -> Option<match_titles::MatchTitles> {
+        let titles = if let Some(entry) = self.listed(key) {
+            match_titles::MatchTitles::of(&entry.media)
+        } else {
+            let kept = self.catalog.as_ref()?.peek_details(key)?;
+            match_titles::MatchTitles::of(&kept.value.card.media)
+        };
+        (!titles.is_empty()).then_some(titles)
+    }
+
     /// Uses `catalog`, for tests over detached services.
     #[cfg(test)]
     pub(crate) fn set_catalog(&mut self, catalog: Arc<Catalog>) {
@@ -1203,6 +1219,57 @@ mod tests {
         services.update(cx, |s, cx| s.apply(ended(true), cx));
         cx.run_until_parked();
         assert!(catalog.peek_details(key).is_none(), "signed out: gone");
+    }
+
+    #[gpui::test]
+    fn match_titles_come_from_the_kept_page_with_its_synonyms(cx: &mut TestAppContext) {
+        use crate::services::{
+            catalog::{Catalog, inline_runner, tests::session_of},
+            catalog_cache::DiskCache,
+            fake_catalog,
+            session::SharedSession,
+        };
+        let fake = fake_catalog::shared();
+        let key = fake.put_work(tracker::MediaKind::Manga, 3, "Example Manga", false);
+        fake.edit_work(3, |d| {
+            d.card.media.title.english = Some("example manga".into());
+            d.card.media.synonyms = vec![
+                "The Example\u{202e} Book".into(),
+                "EXAMPLE MANGA".into(),
+                "\u{200b}".into(),
+            ];
+        });
+        let unseen = fake.put_work(tracker::MediaKind::Manga, 4, "Example Tales", false);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(
+            storage::CatalogCache::open(dir.path(), storage::CATALOG_CACHE_MAX_BYTES).unwrap(),
+        );
+        let shared = SharedSession::default();
+        shared.set(Some(session_of(7, Some(false))));
+        let catalog = Arc::new(
+            Catalog::new(
+                fake.clone(),
+                shared.clone(),
+                inline_runner(),
+                Arc::new(|| {}),
+            )
+            .keeping_in(disk),
+        );
+        let services = cx.new(|_| Services::detached());
+        assert_eq!(services.read_with(cx, |s, _| s.match_titles(key)), None);
+        services.update(cx, |s, _| s.set_catalog(Arc::clone(&catalog)));
+        catalog.details_tagged(key).0.unwrap();
+        let reads = fake.calls().len();
+        let titles = services
+            .read_with(cx, |s, _| s.match_titles(key))
+            .expect("the page is kept");
+        assert_eq!(
+            titles.iter().collect::<Vec<_>>(),
+            ["Example Manga", "The Example Book"]
+        );
+        // Never a request: a work not read yet has no titles.
+        assert_eq!(services.read_with(cx, |s, _| s.match_titles(unseen)), None);
+        assert_eq!(fake.calls().len(), reads);
     }
 
     #[gpui::test]
