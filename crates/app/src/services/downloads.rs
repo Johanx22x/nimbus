@@ -67,6 +67,11 @@
 //!   until that is done. A crash halfway through finishes the same way on
 //!   the next start.
 //!
+//! - **A new downloads folder takes new downloads only**
+//!   ([`DownloadService::set_engine_root`]): the engine root moves only
+//!   while the engine is stopped and every download is done, so no
+//!   download is ever looked for in a folder it was not started in.
+//!
 //! Every method blocks on the database or the engine: call them off the
 //! UI thread. The engine's numbers arrive on a thread of the service's
 //! own.
@@ -74,7 +79,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use domain::download::{
@@ -111,32 +116,75 @@ pub const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 /// Starts an engine. The real one is [`SessionLauncher`]; tests give an
 /// in-memory one.
 pub trait Launch: Send + Sync {
-    /// Starts an engine with `network`, resuming what it saved.
+    /// Starts an engine on the engine root `root` with `network`,
+    /// resuming what it saved there.
     ///
     /// # Errors
     ///
     /// What starting the engine failed with.
-    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError>;
+    fn launch(
+        &self,
+        root: &Path,
+        network: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError>;
 }
 
-/// Starts librqbit ([`Session`]) on an engine root.
-pub struct SessionLauncher {
-    root: PathBuf,
-}
+/// Starts librqbit ([`Session`]).
+pub struct SessionLauncher;
 
-impl SessionLauncher {
-    /// A launcher for the engine root `root`.
-    #[must_use]
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
+impl Launch for SessionLauncher {
+    fn launch(
+        &self,
+        root: &Path,
+        network: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError> {
+        let mut config = SessionConfig::new(root.to_owned());
+        config.network = network.clone();
+        Ok(Arc::new(Session::start(config)?))
     }
 }
 
-impl Launch for SessionLauncher {
-    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
-        let mut config = SessionConfig::new(self.root.clone());
-        config.network = network.clone();
-        Ok(Arc::new(Session::start(config)?))
+/// What Settings → Network and downloads changes in the download
+/// engine (M2 plan, PR 17). [`DownloadService`] is the real one; the
+/// settings screen's tests give one on the in-memory engine. Every
+/// method may block: call them off the UI thread.
+pub trait NetworkControl: Send + Sync {
+    /// The network settings in force, rate caps as raised.
+    fn network(&self) -> NetworkSettings;
+
+    /// Applies new network settings.
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::set_network`].
+    fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError>;
+
+    /// The engine root in use.
+    fn engine_root(&self) -> PathBuf;
+
+    /// Moves the engine root for the downloads started from now on.
+    ///
+    /// # Errors
+    ///
+    /// As [`DownloadService::set_engine_root`].
+    fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError>;
+}
+
+impl NetworkControl for DownloadService {
+    fn network(&self) -> NetworkSettings {
+        Self::network(self)
+    }
+
+    fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError> {
+        Self::set_network(self, settings)
+    }
+
+    fn engine_root(&self) -> PathBuf {
+        Self::engine_root(self)
+    }
+
+    fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
+        Self::set_engine_root(self, root)
     }
 }
 
@@ -211,7 +259,7 @@ impl Setup {
     pub fn new(store: Store, engine_root: PathBuf, notify: Notify) -> Self {
         Self {
             store,
-            launcher: Arc::new(SessionLauncher::new(engine_root.clone())),
+            launcher: Arc::new(SessionLauncher),
             engine_root,
             network: NetworkSettings::default(),
             tracker: None,
@@ -428,6 +476,9 @@ pub enum DownloadError {
     /// mounted: the engine is not started, so that it does not create a
     /// new, empty folder in its place.
     FolderUnavailable,
+    /// The engine root cannot move: downloads still use it
+    /// ([`DownloadService::set_engine_root`]).
+    RootInUse,
     /// The feed could not fetch the torrent.
     Feed(SearchError),
     /// The engine refused or failed.
@@ -451,6 +502,7 @@ impl fmt::Display for DownloadError {
             Self::NotResumable => f.write_str("the download cannot be resumed now"),
             Self::FeedGone => f.write_str("the feed is gone or turned off"),
             Self::FolderUnavailable => f.write_str("the downloads folder is not there"),
+            Self::RootInUse => f.write_str("downloads still use the downloads folder"),
             Self::Feed(e) => e.fmt(f),
             Self::Engine(e) => e.fmt(f),
             Self::Store(e) => e.fmt(f),
@@ -504,6 +556,7 @@ impl DownloadError {
             Self::NotFound => "download-error-not-found",
             Self::FeedGone => "download-error-feed-gone",
             Self::FolderUnavailable => "download-error-folder-unavailable",
+            Self::RootInUse => "download-error-root-in-use",
             Self::NotPausable | Self::NotResumable => "download-error-not-now",
             Self::Mismatch => "download-error-bad-torrent",
             Self::InvalidSelection => "download-error-invalid-selection",
@@ -808,7 +861,9 @@ struct After {
 /// The download service. Share it behind an [`Arc`].
 pub struct DownloadService {
     store: Store,
-    engine_root: PathBuf,
+    /// Changed only by [`DownloadService::set_engine_root`], under the
+    /// lock of `inner`, while nothing uses it.
+    engine_root: RwLock<PathBuf>,
     launcher: Arc<dyn Launch>,
     tracker: Option<TrackerKey>,
     notify: Notify,
@@ -826,7 +881,7 @@ impl DownloadService {
     pub fn new(setup: Setup) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             store: setup.store,
-            engine_root: setup.engine_root,
+            engine_root: RwLock::new(setup.engine_root),
             launcher: setup.launcher,
             tracker: setup.tracker,
             notify: setup.notify,
@@ -834,7 +889,10 @@ impl DownloadService {
             clock: setup.clock,
             interval: setup.write_interval,
             inner: Mutex::new(Inner {
-                network: setup.network,
+                network: NetworkSettings {
+                    rate_limits: setup.network.rate_limits.raised(),
+                    ..setup.network
+                },
                 ..Inner::default()
             }),
             me: me.clone(),
@@ -873,7 +931,7 @@ impl DownloadService {
                     }
                 };
             // Without its root, a removal needs no engine (clean_up).
-            if engine || !self.engine_root.is_dir() {
+            if engine || !self.engine_root().is_dir() {
                 for download in &removed {
                     if let Err(e) = self.clean_up(&mut inner, &mut after, download) {
                         tracing::warn!("cannot finish removing {}: {}", download.id, log_text(&e));
@@ -927,14 +985,14 @@ impl DownloadService {
     /// root itself is (a missing root is more likely an unmounted disk
     /// than downloads deleted by hand, and the engine decides on resume).
     fn check_paused_folders(&self, inner: &mut Inner) {
-        if !self.engine_root.is_dir() {
+        if !self.engine_root().is_dir() {
             return;
         }
         let missing: Vec<DownloadId> = inner
             .rows
             .iter()
             .filter(|(_, t)| t.state() == DownloadState::Paused)
-            .filter(|(_, t)| !self.engine_root.join(t.hash().to_string()).is_dir())
+            .filter(|(_, t)| !self.engine_root().join(t.hash().to_string()).is_dir())
             .map(|(id, _)| *id)
             .collect();
         for id in missing {
@@ -949,7 +1007,7 @@ impl DownloadService {
     /// is the engine's to report ([`FailureReason::FolderMissing`]); a
     /// missing root, a disk that is away.
     fn check_complete_files(&self, inner: &mut Inner) {
-        if !self.engine_root.is_dir() {
+        if !self.engine_root().is_dir() {
             return;
         }
         let complete: Vec<(DownloadId, InfoHash)> = inner
@@ -959,7 +1017,7 @@ impl DownloadService {
             .map(|(id, t)| (*id, t.hash()))
             .collect();
         for (id, hash) in complete {
-            let folder = self.engine_root.join(hash.to_string());
+            let folder = self.engine_root().join(hash.to_string());
             if !folder.is_dir() {
                 continue;
             }
@@ -1114,7 +1172,7 @@ impl DownloadService {
     /// is recorded, so that a crash after leaves it there: with any other
     /// download recorded, a missing root means a disk that is not there.
     fn ready_root(&self, inner: &mut Inner, stored: &[Download]) -> Result<(), DownloadError> {
-        if !self.engine_root.is_dir() {
+        if !self.engine_root().is_dir() {
             if stored.iter().all(|d| d.state == DownloadState::Done) {
                 self.create_engine_root()?;
             } else {
@@ -1296,7 +1354,7 @@ impl DownloadService {
         // Without the engine root there is no engine copy here to delete:
         // on a disk that is away, it is deleted as a stray once the disk
         // is back ([`DownloadService::align`]).
-        if self.engine_root.is_dir() {
+        if self.engine_root().is_dir() {
             let engine = self.ensure_engine(inner, after)?;
             match engine.remove(download.info_hash, RemoveData::Delete) {
                 Ok(()) | Err(EngineError::NotFound) => {}
@@ -1351,21 +1409,33 @@ impl DownloadService {
     /// # Errors
     ///
     /// [`EngineError::Settings`], or what restarting the engine failed
-    /// with.
+    /// with; the settings before stay in force.
     pub fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError> {
         settings.check()?;
+        let settings = NetworkSettings {
+            rate_limits: settings.rate_limits.raised(),
+            ..settings
+        };
         let mut inner = self.lock();
-        inner.network = settings.clone();
+        // Kept only once the running engine took them: the engine went
+        // back to the settings that worked, and the next one starts with
+        // those too.
         if let Some(engine) = inner.engine() {
-            engine.set_network(settings)?;
+            engine.set_network(settings.clone())?;
         }
+        inner.network = settings;
         Ok(())
     }
 
-    /// The network settings the engine starts with.
+    /// The network settings in force: the running engine's, else those
+    /// it starts with; rate caps raised as the engine raises them
+    /// ([`torrent::RateLimits::raised`]).
     #[must_use]
     pub fn network(&self) -> NetworkSettings {
-        self.lock().network.clone()
+        let inner = self.lock();
+        inner
+            .engine()
+            .map_or_else(|| inner.network.clone(), |engine| engine.network())
     }
 
     /// Writes what is not written yet and stops the engine, as when the
@@ -1401,7 +1471,7 @@ impl DownloadService {
         // The engine creates a missing root, and the folders above it,
         // which on an unmounted disk would be a new, empty folder where
         // the disk should be, and every download lost.
-        if !self.engine_root.is_dir() {
+        if !self.engine_root().is_dir() {
             return Err(inner.unavailable());
         }
         if let Some(stopping) = inner.stopping.take()
@@ -1409,7 +1479,7 @@ impl DownloadService {
         {
             tracing::warn!("the download engine failed while stopping");
         }
-        let engine = match self.launcher.launch(&inner.network) {
+        let engine = match self.launcher.launch(&self.engine_root(), &inner.network) {
             Ok(engine) => engine,
             Err(e) => {
                 inner.engine_error = Some(e.clone());
@@ -1773,13 +1843,53 @@ impl DownloadService {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
                 Err(_) => Err(DownloadError::FolderUnavailable),
             };
-        if let Some(folder) = self.engine_root.parent()
+        let root = self.engine_root();
+        if let Some(folder) = root.parent()
             && !folder.as_os_str().is_empty()
             && !folder.is_dir()
         {
             create(folder, 0o755)?;
         }
-        create(&self.engine_root, 0o700)
+        create(&root, 0o700)
+    }
+
+    /// The engine root in use.
+    #[must_use]
+    pub fn engine_root(&self) -> PathBuf {
+        self.engine_root
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Moves the engine root to `root`, for the downloads started from
+    /// now on, when the downloads folder changes (ADR 0020: a change
+    /// moves nothing by itself). Only while nothing lives in the old
+    /// root: the engine stopped, the downloads loaded, and each of them
+    /// done, so its engine copy is gone and its files are in the library
+    /// where they were placed.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::RootInUse`] otherwise; nothing changes.
+    pub fn set_engine_root(&self, root: PathBuf) -> Result<(), DownloadError> {
+        let mut inner = self.lock();
+        let in_use = !inner.loaded
+            || inner.engine.is_some()
+            || inner
+                .rows
+                .values()
+                .any(|t| t.state() != DownloadState::Done);
+        if in_use {
+            return Err(DownloadError::RootInUse);
+        }
+        *self
+            .engine_root
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = root;
+        inner.folder_unavailable = false;
+        inner.engine_error = None;
+        Ok(())
     }
 
     /// Runs the hooks and tells the UI, with the lock let go.

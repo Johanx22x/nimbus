@@ -236,9 +236,9 @@ impl AppRoot {
                     cx.notify();
                 }
                 FilesEvent::Started(_) => this.leave_find(false, window, cx),
-                // Settings → Network and downloads is not in this branch
-                // yet (M2 PR 17): Settings opens where it was.
                 FilesEvent::NetworkSettings => {
+                    this.settings
+                        .update(cx, |s, cx| s.show(super::settings::Section::Network, cx));
                     this.navigate(Route::Settings, cx);
                     this.leave_find(true, window, cx);
                 }
@@ -1609,9 +1609,13 @@ mod tests {
         let files = pick(cx);
         files.update(cx, |_, cx| cx.emit(FilesEvent::NetworkSettings));
         cx.run_until_parked();
-        root.read_with(cx, |r, _| {
+        root.read_with(cx, |r, cx| {
             assert!(r.file_selection().is_none() && r.find_volumes().is_none());
             assert_eq!(r.history().current(), Route::Settings);
+            assert_eq!(
+                r.settings_view().read(cx).section(),
+                super::super::settings::Section::Network
+            );
         });
     }
 

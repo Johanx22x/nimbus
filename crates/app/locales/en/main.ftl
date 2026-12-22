@@ -1099,6 +1099,48 @@ find-new = New
 find-partly-new = { $owned } of { $total } on disk
 find-owned = On disk
 
+download-error-root-in-use = Downloads still use the current folder. Finish or remove them first.
+
+## Settings → Network and downloads
+
+settings-network = Network and downloads
+network-tab-general = General
+network-tab-connection = Connection
+network-no-limit = No limit
+network-where = Where files go
+network-folder = Downloads folder
+network-folder-change = Change…
+network-folder-use = Use
+network-folder-picker-accept = Choose
+network-folder-error-engine = That folder is inside the download engine's own folder.
+network-folder-error-system = That is a system folder. Choose a folder of your own.
+network-folder-error-in-use = Downloads still use the current folder. Finish or remove them first.
+network-folder-error-failed = The folder could not be changed.
+network-seeding = Seeding
+network-ratio = Stop at a ratio of
+network-hours = Or after
+network-unit-hours = hours
+network-speed = Speed
+network-download = Download limit
+network-upload = Upload limit
+network-unit-rate = KiB/s
+network-connections = Connections
+network-listen = Accept incoming connections
+network-ports = Ports
+network-upnp = Ask the router to open the port (UPnP)
+network-peers = Finding peers
+network-dht = Find peers without a tracker (DHT)
+network-trackers = Ask trackers for peers
+network-lan = Allow peers on the local network
+network-lan-warning = Devices on your local network can connect to { -app-name }.
+network-error-whole = Enter a whole number.
+network-error-rate-high = That is more than the highest limit.
+network-error-ratio = Enter a number such as 1 or 1.5.
+network-error-ratio-high = The ratio can be at most 100.
+network-error-hours-high = At most 8760 hours, one year.
+network-error-port = Enter a port from 1024 to 65535.
+network-error-port-order = The last port must not be below the first.
+network-error-apply = The download engine did not take the new settings.
 ## Choosing a torrent's files (flow F3) and the first download (flow F5)
 
 files-title = Choose files

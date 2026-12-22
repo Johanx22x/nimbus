@@ -42,7 +42,7 @@ struct Launcher {
 }
 
 impl Launch for Launcher {
-    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(&self, _: &Path, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
         self.launches.fetch_add(1, Ordering::SeqCst);
         let engine = FakeEngine::new();
         engine.set_network(network.clone())?;

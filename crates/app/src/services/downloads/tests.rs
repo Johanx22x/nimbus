@@ -99,7 +99,6 @@ impl Clock for ManualClock {
 /// Starts fake engines on one root, as the real one restarts on its
 /// saved state.
 struct FakeLauncher {
-    root: PathBuf,
     launches: AtomicUsize,
     current: Mutex<Option<Arc<FakeEngine>>>,
     /// The next launch fails with this; then the scripted engine call.
@@ -116,12 +115,16 @@ impl FakeLauncher {
 }
 
 impl Launch for FakeLauncher {
-    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(
+        &self,
+        root: &Path,
+        network: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError> {
         if let Some(e) = self.fail_launch.lock().unwrap().take() {
             return Err(e);
         }
         self.launches.fetch_add(1, Ordering::SeqCst);
-        let engine = Arc::new(FakeEngine::with_root(&self.root)?);
+        let engine = Arc::new(FakeEngine::with_root(root)?);
         engine.set_network(network.clone())?;
         for m in self.swarm.lock().unwrap().iter() {
             engine.publish(m.clone());
@@ -165,7 +168,6 @@ impl Fixture {
     fn on(dir: tempfile::TempDir, store: Store) -> Self {
         let root = dir.path().join("Manga").join(".engine");
         let launcher = Arc::new(FakeLauncher {
-            root: root.clone(),
             launches: AtomicUsize::new(0),
             current: Mutex::new(None),
             fail_launch: Mutex::new(None),
@@ -994,6 +996,114 @@ fn a_download_done_seeding_is_done_and_leaves_the_engine() {
     assert!(!fx.service.engine_running(), "nothing left to do");
 }
 
+/// A new downloads folder takes the downloads started after it, and only
+/// once nothing lives in the old engine root (ADR 0020).
+#[test]
+fn the_engine_root_moves_only_while_nothing_uses_it() {
+    let fx = Fixture::new();
+    let other = fx.dir.path().join("Other").join(".engine");
+    assert!(
+        matches!(
+            fx.service.set_engine_root(other.clone()),
+            Err(DownloadError::RootInUse)
+        ),
+        "not before the downloads are loaded"
+    );
+    fx.service.reconcile().unwrap();
+    let (fx, id) = seeding_download(fx, 73);
+    assert!(matches!(
+        fx.service.set_engine_root(other.clone()),
+        Err(DownloadError::RootInUse)
+    ));
+    assert_eq!(fx.service.engine_root(), fx.root(), "unchanged");
+    let hash = fx.hash(id);
+    fx.launcher.engine().stop_seeding(hash).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    fx.service.set_engine_root(other.clone()).unwrap();
+    assert_eq!(fx.service.engine_root(), other);
+
+    let next = fx.start(74);
+    assert!(
+        other.join(fx.hash(next).to_string()).is_dir(),
+        "the new download is in the new root"
+    );
+    assert!(
+        matches!(
+            fx.service.set_engine_root(fx.root()),
+            Err(DownloadError::RootInUse)
+        ),
+        "and holds it there"
+    );
+}
+
+/// The caps the service reports are the ones the engine applies, raised
+/// to the smallest that works, whether or not the engine runs.
+#[test]
+fn the_service_reports_raised_caps() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let low = NetworkSettings {
+        rate_limits: torrent::RateLimits::from_bytes_per_second(1024, 0),
+        ..NetworkSettings::default()
+    };
+    fx.service.set_network(low.clone()).unwrap();
+    let raised = torrent::RateLimits::from_bytes_per_second(torrent::MIN_RATE_LIMIT, 0);
+    assert_eq!(fx.service.network().rate_limits, raised, "stopped");
+    let (fx, _) = seeding_download(fx, 75);
+    fx.service.set_network(low).unwrap();
+    assert!(fx.service.engine_running());
+    assert_eq!(fx.service.network().rate_limits, raised, "running");
+    assert_eq!(fx.launcher.engine().network().rate_limits, raised);
+}
+
+/// A paused or failed download keeps its files in the engine root, with
+/// the engine stopped: the root stays where it is.
+#[test]
+fn a_paused_or_failed_download_holds_the_engine_root() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let other = fx.dir.path().join("Other").join(".engine");
+    let id = fx.start(77);
+    fx.service.pause(id).unwrap();
+    assert!(!fx.service.engine_running(), "nothing needs it");
+    assert!(matches!(
+        fx.service.set_engine_root(other.clone()),
+        Err(DownloadError::RootInUse)
+    ));
+    fs::remove_dir_all(fx.root().join(fx.hash(id).to_string())).unwrap();
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Failed);
+    assert!(!fx.service.engine_running());
+    assert!(matches!(
+        fx.service.set_engine_root(other),
+        Err(DownloadError::RootInUse)
+    ));
+    assert_eq!(fx.service.engine_root(), fx.root(), "unchanged");
+}
+
+/// Settings the running engine refused are not the ones the next engine
+/// starts with: that one would fail to start the same way.
+#[test]
+fn network_settings_the_engine_refuses_are_not_kept() {
+    let (fx, id) = seeding_download(Fixture::new(), 76);
+    let refused = NetworkSettings {
+        dht: true,
+        ..NetworkSettings::default()
+    };
+    fx.launcher.engine().fail_next(EngineError::Cancelled);
+    assert!(fx.service.set_network(refused).is_err());
+    assert!(!fx.service.network().dht, "the running engine's");
+    let hash = fx.hash(id);
+    fx.launcher.engine().stop_seeding(hash).unwrap();
+    fx.service.pump_now();
+    assert!(!fx.service.engine_running());
+    assert!(
+        !fx.service.network().dht,
+        "the next engine starts with the settings that worked"
+    );
+}
+
 #[test]
 fn a_done_download_still_in_the_engine_leaves_it_on_the_next_start() {
     let (fx, id) = seeding_download(Fixture::new(), 71);
@@ -1431,7 +1541,7 @@ struct SlowLauncher {
 }
 
 impl Launch for SlowLauncher {
-    fn launch(&self, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(&self, _: &Path, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
         let mut last = self.last_stopped.lock().unwrap();
         let before = last.as_ref().is_none_or(|s| s.load(Ordering::SeqCst));
         self.before.lock().unwrap().push(before);
@@ -1685,6 +1795,7 @@ fn the_engines_own_words_never_reach_the_user() {
             .map(DownloadError::Engine)
             .collect();
         errors.extend([
+            DownloadError::RootInUse,
             DownloadError::Mismatch,
             DownloadError::InvalidSelection,
             DownloadError::Feed(SearchError::Status(500)),

@@ -1107,6 +1107,48 @@ find-new = Nuevo
 find-partly-new = { $owned } de { $total } en disco
 find-owned = En disco
 
+download-error-root-in-use = Hay descargas que aún usan la carpeta actual. Termínalas o quítalas antes.
+
+## Ajustes → Red y descargas
+
+settings-network = Red y descargas
+network-tab-general = General
+network-tab-connection = Conexión
+network-no-limit = Sin límite
+network-where = Dónde van los archivos
+network-folder = Carpeta de descargas
+network-folder-change = Cambiar…
+network-folder-use = Usar
+network-folder-picker-accept = Elegir
+network-folder-error-engine = Esa carpeta está dentro de la carpeta propia del motor de descargas.
+network-folder-error-system = Es una carpeta del sistema. Elige una carpeta tuya.
+network-folder-error-in-use = Hay descargas que aún usan la carpeta actual. Termínalas o quítalas antes.
+network-folder-error-failed = No se pudo cambiar la carpeta.
+network-seeding = Compartir
+network-ratio = Parar al llegar a un ratio de
+network-hours = O tras
+network-unit-hours = horas
+network-speed = Velocidad
+network-download = Límite de descarga
+network-upload = Límite de subida
+network-unit-rate = KiB/s
+network-connections = Conexiones
+network-listen = Aceptar conexiones entrantes
+network-ports = Puertos
+network-upnp = Pedir al router que abra el puerto (UPnP)
+network-peers = Encontrar pares
+network-dht = Encontrar pares sin tracker (DHT)
+network-trackers = Pedir pares a los trackers
+network-lan = Permitir pares de la red local
+network-lan-warning = Los dispositivos de tu red local pueden conectarse a { -app-name }.
+network-error-whole = Escribe un número entero.
+network-error-rate-high = Supera el límite más alto.
+network-error-ratio = Escribe un número como 1 o 1,5.
+network-error-ratio-high = El ratio puede ser como mucho 100.
+network-error-hours-high = Como mucho 8760 horas, un año.
+network-error-port = Escribe un puerto del 1024 al 65535.
+network-error-port-order = El último puerto no puede ser menor que el primero.
+network-error-apply = El motor de descargas no aceptó los ajustes nuevos.
 ## Elegir los archivos de un torrent (flujo F3) y la primera descarga (flujo F5)
 
 files-title = Elegir archivos
