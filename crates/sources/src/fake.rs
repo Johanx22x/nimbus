@@ -41,6 +41,7 @@ struct State {
     delay: Duration,
     torrents: Vec<(String, TorrentFile)>,
     caps: Option<Result<Caps, SearchError>>,
+    kind: Option<FeedKind>,
 }
 
 impl FakeFeed {
@@ -97,6 +98,11 @@ impl FakeFeed {
         self.state().torrents.push((url.to_owned(), file));
     }
 
+    /// Answers as `kind` (Torznab, the default, when never set).
+    pub fn set_kind(&self, kind: FeedKind) {
+        self.state().kind = Some(kind);
+    }
+
     /// What [`Feed::caps`] answers (`None`, the default, for a feed that
     /// is not Torznab).
     pub fn set_caps(&self, caps: Option<Result<Caps, SearchError>>) {
@@ -146,7 +152,7 @@ impl Feed for FakeFeed {
             .cloned()
             .collect();
         Ok(SearchResults {
-            kind: FeedKind::Torznab,
+            kind: s.kind.unwrap_or(FeedKind::Torznab),
             filtered: s.releases.len() - releases.len(),
             releases,
             dropped: s.dropped,
