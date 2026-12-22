@@ -1193,6 +1193,7 @@ network-error-ratio-high = The ratio can be at most 100.
 network-error-hours-high = At most 8760 hours, one year.
 network-error-port = Enter a port from 1024 to 65535.
 network-error-port-order = The last port must not be below the first.
+network-ports-default-in-use = Until then, ports { $from }–{ $to } are used.
 network-error-apply = The download engine did not take the new settings.
 
 ## Downloads screen

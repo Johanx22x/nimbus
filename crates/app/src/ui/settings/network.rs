@@ -29,6 +29,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fluent_bundle::FluentArgs;
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement, PathPromptOptions, Render, SharedString, Styled, Subscription, Task, Window,
@@ -673,6 +674,34 @@ impl NetworkView {
         self.errors[which.index()]
     }
 
+    /// The error under the ports, if either is wrong: while the saved
+    /// range is one the engine cannot use, it listens on
+    /// [`PortRange::DEFAULT`], and the line says so, so a firewall rule
+    /// can follow.
+    pub fn ports_line(
+        &self,
+        prefs: &NetworkPrefs,
+        cx: &gpui::App,
+    ) -> Option<(&'static str, SharedString, bool)> {
+        let fallback = prefs.ports.usable().is_none().then(|| {
+            let mut args = FluentArgs::new();
+            args.set("from", PortRange::DEFAULT.from.to_string());
+            args.set("to", PortRange::DEFAULT.to.to_string());
+            cx.t_args("network-ports-default-in-use", &args)
+        });
+        [Number::PortFrom, Number::PortTo]
+            .into_iter()
+            .find_map(|w| {
+                self.error(w).map(|id| {
+                    let text = match &fallback {
+                        Some(more) => format!("{} {more}", cx.t(id)).into(),
+                        None => cx.t(id),
+                    };
+                    (w.error_selector(), text, true)
+                })
+            })
+    }
+
     /// Why the last folder change failed.
     #[must_use]
     pub fn folder_error(&self) -> Option<FolderProblem> {
@@ -1197,9 +1226,7 @@ impl NetworkView {
                         .child(SharedString::from("–")),
                 )
                 .child(self.number(Number::PortTo, None, cx));
-            let error = [Number::PortFrom, Number::PortTo]
-                .into_iter()
-                .find_map(|w| self.error(w).map(|id| (w.error_selector(), cx.t(id), true)));
+            let error = self.ports_line(&prefs, cx);
             listening.push(with_line(
                 row(div().child(cx.t("network-ports")), None, Some(ports), cx),
                 error,

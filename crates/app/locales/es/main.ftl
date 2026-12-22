@@ -1201,6 +1201,7 @@ network-error-ratio-high = El ratio puede ser como mucho 100.
 network-error-hours-high = Como mucho 8760 horas, un año.
 network-error-port = Escribe un puerto del 1024 al 65535.
 network-error-port-order = El último puerto no puede ser menor que el primero.
+network-ports-default-in-use = Mientras tanto se usan los puertos { $from }–{ $to }.
 network-error-apply = El motor de descargas no aceptó los ajustes nuevos.
 
 ## Downloads screen
