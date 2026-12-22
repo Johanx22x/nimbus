@@ -978,7 +978,7 @@ feeds-name = Nombre
 feeds-name-placeholder = Mi fuente
 feeds-kind = Tipo
 feeds-url = Dirección
-feeds-url-placeholder = https://feed.example.test/rss?q={"{"}query{"}"}
+feeds-url-placeholder = https://feeds.example/search?q={"{"}query{"}"}
 feeds-url-plain-http = http sin cifrar: cualquiera en tu red puede leer estas peticiones, clave incluida.
 feeds-key = Clave de API
 feeds-key-placeholder = Pega la clave
@@ -989,6 +989,7 @@ feeds-key-keep = Conservar la clave guardada
 feeds-key-memory-only = No hay llavero: la clave se guarda hasta que cierres { -app-name }.
 feeds-key-memory-locked = El llavero siguió bloqueado: la clave se guarda hasta que cierres { -app-name }.
 feeds-categories = Categorías
+feeds-media = Contenido
 feeds-enabled = Usar en las búsquedas
 feeds-query-placeholder = Texto de búsqueda
 feeds-save = Guardar

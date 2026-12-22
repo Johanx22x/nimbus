@@ -14,7 +14,7 @@ use super::*;
 use crate::{
     account::Account,
     feeds::{
-        FeedsStore,
+        FeedMedia, FeedsStore,
         service::tests::{KEY, Rig, fake_service},
     },
     i18n::I18n,
@@ -53,7 +53,7 @@ fn open<'a>(rig: &Rig, cx: &'a mut TestAppContext) -> Screen<'a> {
         let feeds = cx.new(|cx| FeedsView::new(service, cx));
         SettingsView::new(services, login, folders, feeds, cx)
     });
-    cx.simulate_resize(size(px(1280.0), px(900.0)));
+    cx.simulate_resize(size(px(1280.0), px(1100.0)));
     settings.update(cx, |s, cx| s.show(Section::Feeds, cx));
     cx.run_until_parked();
     let feeds = settings.read_with(cx, |s, _| s.feeds().clone());
@@ -471,6 +471,77 @@ fn a_feed_can_be_turned_off(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_feed_is_searched_for_manga_anime_or_both_and_never_nothing(cx: &mut TestAppContext) {
+    let rig = fake_service();
+    let mut s = open(&rig, cx);
+    s.click("feeds-add");
+    // A new feed starts as manga, as feeds were used before M3.
+    assert_eq!(s.with_editor(|e| e.media().to_vec()), [FeedMedia::Manga]);
+    assert!(s.drawn("feed-media-manga:true"));
+    assert!(s.drawn("feed-media-anime:false"));
+    // The last chip on cannot be turned off.
+    s.click("feed-media-manga:true");
+    assert_eq!(s.with_editor(|e| e.media().to_vec()), [FeedMedia::Manga]);
+    assert!(s.drawn("feed-media-manga:true"));
+
+    s.click("feed-media-anime:false");
+    assert!(s.drawn("feed-media-anime:true"));
+    s.click("feed-media-manga:true");
+    assert!(s.drawn("feed-media-manga:false"));
+    s.click("feed-media-anime:true");
+    assert_eq!(
+        s.with_editor(|e| e.media().to_vec()),
+        [FeedMedia::Anime],
+        "anime is now the last one on"
+    );
+    add_fields(
+        &mut s,
+        "Feed B",
+        "https://feeds.example/search?q={query}",
+        None,
+    );
+    s.click("feed-save");
+    assert!(!s.editor_open());
+    assert_eq!(s.feeds()[0].media(), [FeedMedia::Anime]);
+    assert_eq!(
+        FeedsStore::load(rig.path.clone()).feeds()[0].media(),
+        [FeedMedia::Anime]
+    );
+    // The row shows what the feed is searched for.
+    assert!(s.drawn("feed-media-0-anime"));
+    assert!(!s.drawn("feed-media-0-manga"));
+
+    // Edited again, the editor starts from the saved media.
+    s.click("feed-edit-0");
+    assert!(s.drawn("feed-media-manga:false"));
+    assert!(s.drawn("feed-media-anime:true"));
+    s.click("feed-media-manga:false");
+    s.click("feed-save");
+    assert_eq!(s.feeds()[0].media(), [FeedMedia::Manga, FeedMedia::Anime]);
+    assert!(s.drawn("feed-media-0-manga"));
+    assert!(s.drawn("feed-media-0-anime"));
+}
+
+#[gpui::test]
+fn feeds_from_before_media_show_as_manga(cx: &mut TestAppContext) {
+    let rig = fake_service();
+    std::fs::write(
+        &rig.path,
+        "version = 1\n\n[[feed]]\nid = \"f-a\"\nname = \"Feed A\"\nkind = \"rss\"\n\
+         url = \"https://feeds.example/search?q={query}\"\nenabled = false\n",
+    )
+    .unwrap();
+    let mut s = open(&rig, cx);
+    assert!(s.drawn("feed-media-0-manga"));
+    assert!(!s.drawn("feed-media-0-anime"));
+    // Turned off, it keeps its media badge next to Off.
+    assert!(!s.feeds()[0].enabled());
+    s.click("feed-edit-0");
+    assert!(s.drawn("feed-media-manga:true"));
+    assert!(s.drawn("feed-media-anime:false"));
+}
+
+#[gpui::test]
 fn the_list_draws_nothing_while_idle(cx: &mut TestAppContext) {
     let rig = fake_service();
     let mut s = open(&rig, cx);
@@ -612,6 +683,9 @@ fn the_editor_and_the_list_fit_a_narrow_window_and_do_not_stretch_a_wide_one(
         "feed-name",
         "feed-kind",
         "feed-url",
+        "feed-media",
+        "feed-media-manga:true",
+        "feed-media-anime:false",
         "feed-key",
         "feed-key-keep",
         "feed-categories",
@@ -668,7 +742,12 @@ fn the_editor_and_the_list_fit_a_narrow_window_and_do_not_stretch_a_wide_one(
             list.left() >= px(0.0) && list.right() <= px(width),
             "{width}"
         );
-        for selector in ["feed-name-0", "feed-test-0", "feed-edit-0"] {
+        for selector in [
+            "feed-name-0",
+            "feed-media-0-manga",
+            "feed-test-0",
+            "feed-edit-0",
+        ] {
             let b = s.cx.debug_bounds(selector).unwrap();
             assert!(
                 b.left() >= list.left() && b.right() <= list.right(),
