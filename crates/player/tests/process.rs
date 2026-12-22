@@ -215,15 +215,29 @@ fn the_users_own_configuration_is_read_only_when_asked_and_never_wins() {
     fs::create_dir_all(config.join("mpv")).unwrap();
     let rogue_socket = home.path().join("rogue.sock");
     let rogue_log = home.path().join("rogue.log");
+    // `--load-scripts=no` only stops the scripts folder: a script named
+    // in mpv.conf loads unless the list itself is cleared.
+    let rogue_script = home.path().join("rogue.lua");
+    let rogue_mark = home.path().join("rogue.ran");
+    fs::write(
+        &rogue_script,
+        format!(
+            "local f = io.open({:?}, \"w\")\nf:write(\"ran\")\nf:close()\n",
+            rogue_mark.to_str().unwrap()
+        ),
+    )
+    .unwrap();
     fs::write(
         config.join("mpv").join("mpv.conf"),
         format!(
             "ytdl=yes\n\
              load-scripts=yes\n\
+             script={}\n\
              save-position-on-quit=yes\n\
              input-ipc-server={}\n\
              log-file={}\n\
              volume=37\n",
+            rogue_script.display(),
             rogue_socket.display(),
             rogue_log.display()
         ),
@@ -252,7 +266,14 @@ fn the_users_own_configuration_is_read_only_when_asked_and_never_wins() {
             "own_config={own_config}"
         );
         assert!(!rogue_socket.exists() && !rogue_log.exists());
+        assert_eq!(
+            option(&process, OptionName::new("options/scripts")),
+            Scalar::List(Vec::new())
+        );
+        // mpv runs a script's top level before it starts playing, and
+        // the read-back came after that.
         assert!(process.shutdown().clean());
+        assert!(!rogue_mark.exists(), "own_config={own_config}");
     }
 }
 

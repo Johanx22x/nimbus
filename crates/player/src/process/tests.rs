@@ -461,16 +461,21 @@ fn the_command_line_holds_every_security_flag_and_nothing_secret() {
             .any(|a| a.starts_with("--vo") || a.starts_with("--ao"))
     );
     // Every flag is one argument, and every security flag is read back.
-    assert!(args.iter().all(|a| a.starts_with("--") && a.contains('=')));
+    assert!(
+        args.iter()
+            .all(|a| a.starts_with("--") && (a.contains('=') || a == "--scripts-clr"))
+    );
+    assert!(args.contains(&"--scripts-clr".to_owned()));
     assert!(!args.iter().any(|a| a.starts_with("--demuxer-lavf-format")));
     let checks = flags::security_flags(&plan(false, Output::Window, false));
-    assert_eq!(checks.len() + 1, args.len());
+    assert_eq!(checks.len(), args.len());
 
     let own = flags::args(&plan(true, Output::Headless, true));
     assert!(!own.iter().any(|a| a.starts_with("--config")));
     assert!(own.contains(&"--vo=null".to_owned()) && own.contains(&"--ao=null".to_owned()));
     assert!(own.contains(&format!("--log-file={}", dir.log_file().display())));
     assert!(own.contains(&"--load-scripts=no".to_owned()));
+    assert!(own.contains(&"--scripts-clr".to_owned()));
 }
 
 // The read-back, against a scripted peer.
@@ -521,6 +526,7 @@ fn a_flag_that_did_not_take_refuses_the_process() {
                 ipc::Scalar::Pairs(p) => {
                     Value::Object(p.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
                 }
+                ipc::Scalar::List(l) => json!(l),
                 other => panic!("unexpected {other:?}"),
             };
             (f.name.as_str().to_owned(), value)
@@ -541,6 +547,8 @@ fn a_flag_that_did_not_take_refuses_the_process() {
         ("options/config", json!("yes")),
         ("options/watch-later-dir", Value::Null),
         ("options/demuxer-lavf-o", json!({})),
+        ("options/scripts", json!(["/home/someone/rogue.lua"])),
+        ("options/hwdec", json!(["auto"])),
         (
             "options/demuxer-lavf-o",
             json!({"format_whitelist": "mov,matroska,sdp"}),

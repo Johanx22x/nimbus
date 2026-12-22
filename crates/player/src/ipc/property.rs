@@ -333,6 +333,11 @@ pub enum Scalar {
     /// mpv's key order, keys cleaned and capped like tags, values like
     /// text. A list with a value that is not text is refused.
     Pairs(Vec<(String, String)>),
+    /// A list of text (`scripts`, `hwdec`): at most
+    /// [`MAX_METADATA_ENTRIES`](super::MAX_METADATA_ENTRIES) items in
+    /// mpv's order, each cleaned and capped like text. A list with an
+    /// item that is not text (`vo`, `ao`) is refused.
+    List(Vec<String>),
 }
 
 impl std::fmt::Debug for Scalar {
@@ -343,6 +348,7 @@ impl std::fmt::Debug for Scalar {
             Self::Float(x) => f.debug_tuple("Float").field(x).finish(),
             Self::Text(t) => f.debug_tuple("Text").field(&Hidden(t)).finish(),
             Self::Pairs(p) => f.debug_tuple("Pairs").field(&p.len()).finish(),
+            Self::List(l) => f.debug_tuple("List").field(&l.len()).finish(),
         }
     }
 }
@@ -368,7 +374,17 @@ impl Scalar {
                 }
                 Self::Pairs(pairs)
             }
-            Value::Null | Value::Array(_) => return None,
+            Value::Array(items) => {
+                if items.len() > super::MAX_METADATA_ENTRIES {
+                    return None;
+                }
+                let list: Option<Vec<String>> = items
+                    .iter()
+                    .map(|v| Some(clean(v.as_str()?, MAX_TEXT_BYTES).unwrap_or_default()))
+                    .collect();
+                Self::List(list?)
+            }
+            Value::Null => return None,
         })
     }
 }

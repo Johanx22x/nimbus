@@ -98,6 +98,14 @@ fn check(value: &PropertyValue) {
                 }
             }
         }
+        PropertyValue::Scalar(Scalar::List(items)) => {
+            assert!(items.len() <= MAX_METADATA_ENTRIES);
+            for v in items {
+                if !v.is_empty() {
+                    shown(v, MAX_TEXT_BYTES);
+                }
+            }
+        }
         _ => {}
     }
 }

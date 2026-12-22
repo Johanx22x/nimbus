@@ -93,7 +93,15 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         // No user scripts, no network helpers, no references to other
         // files or hosts inside a file, no profiles that switch options
         // on a condition, no configuration next to the media.
+        // `load-scripts` only stops the scripts folder: a `script=` line
+        // in the user's own mpv.conf still loads (Lua, JavaScript or a C
+        // plugin) unless the list itself is cleared.
         off(OptionName::new("options/load-scripts")),
+        Flag {
+            name: OptionName::new("options/scripts"),
+            arg: "--scripts-clr".to_owned(),
+            expect: Scalar::List(Vec::new()),
+        },
         off(OptionName::new("options/ytdl")),
         off(OptionName::new("options/access-references")),
         off(OptionName::new("options/load-unsafe-playlists")),
@@ -162,6 +170,12 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
         // that a compositor rule can match.
         on(OptionName::new("options/idle")),
         on(OptionName::new("options/keep-open")),
+        // Hardware decoding only where mpv knows it to be safe.
+        Flag {
+            name: OptionName::new("options/hwdec"),
+            arg: "--hwdec=auto-safe".to_owned(),
+            expect: Scalar::List(vec!["auto-safe".to_owned()]),
+        },
         text(
             OptionName::new("options/wayland-app-id"),
             &format!("{}-player", product::BINARY),
@@ -173,9 +187,9 @@ pub(crate) fn security_flags(plan: &Plan<'_>) -> Vec<Flag> {
 /// The whole command line, without the program.
 pub(crate) fn args(plan: &Plan<'_>) -> Vec<String> {
     let mut args: Vec<String> = security_flags(plan).into_iter().map(|f| f.arg).collect();
-    // Hardware decoding only where mpv knows it to be safe. A list
-    // option: not read back as a scalar.
-    args.push("--hwdec=auto-safe".to_owned());
+    // The outputs are lists of objects, not read back: with no
+    // configuration file nothing else sets them, and the command line
+    // wins over one.
     if plan.output == Output::Headless {
         args.extend(["--vo=null".to_owned(), "--ao=null".to_owned()]);
     }

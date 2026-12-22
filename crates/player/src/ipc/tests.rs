@@ -1021,7 +1021,24 @@ fn option_values_are_scalars() {
         value_of(p, "\"\\u0000\""),
         Some(PropertyValue::Scalar(Scalar::Text(String::new())))
     );
-    assert_eq!(value_of(p, "[]"), None);
+    assert_eq!(
+        value_of(p, "[]"),
+        Some(PropertyValue::Scalar(Scalar::List(Vec::new())))
+    );
+    assert_eq!(
+        value_of(p, r#"["auto-safe","a\u0000",""]"#),
+        Some(PropertyValue::Scalar(Scalar::List(vec![
+            "auto-safe".into(),
+            "a".into(),
+            String::new(),
+        ])))
+    );
+    assert_eq!(value_of(p, r#"[{"name":"null"}]"#), None);
+    assert_eq!(value_of(p, r#"["a",1]"#), None);
+    let long: Vec<&str> = vec!["\"v\""; MAX_METADATA_ENTRIES + 1];
+    assert_eq!(value_of(p, &format!("[{}]", long.join(","))), None);
+    let full: Vec<&str> = vec!["\"v\""; MAX_METADATA_ENTRIES];
+    assert!(value_of(p, &format!("[{}]", full.join(","))).is_some());
     assert_eq!(
         value_of(p, "{}"),
         Some(PropertyValue::Scalar(Scalar::Pairs(Vec::new())))
@@ -1414,6 +1431,12 @@ fn check_value(value: &PropertyValue) {
             assert!(pairs.len() <= MAX_METADATA_ENTRIES);
             for (k, v) in pairs {
                 assert!(shown(k) && k.len() <= MAX_TAG_BYTES);
+                assert!(v.len() <= MAX_TEXT_BYTES && (v.is_empty() || shown(v)));
+            }
+        }
+        PropertyValue::Scalar(Scalar::List(items)) => {
+            assert!(items.len() <= MAX_METADATA_ENTRIES);
+            for v in items {
                 assert!(v.len() <= MAX_TEXT_BYTES && (v.is_empty() || shown(v)));
             }
         }
