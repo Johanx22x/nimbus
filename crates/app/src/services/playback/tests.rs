@@ -478,3 +478,68 @@ fn a_language_the_file_lacks_leaves_the_players_choice() {
         "not overwritten by what mpv chose"
     );
 }
+
+/// The next episode is the next number of the same work, none after the
+/// last; a chapter that is not an episode is not found.
+#[test]
+fn the_next_episode_follows_the_numbers() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    assert_eq!(fx.playback.next_episode(one).unwrap(), Some(two));
+    assert_eq!(fx.playback.next_episode(two).unwrap(), None);
+    assert!(matches!(
+        fx.playback.next_episode(ChapterId::from_raw(9999)),
+        Err(PlaybackError::NotFound)
+    ));
+}
+
+/// A gap is skipped, another season is not next, and a file gone from
+/// disk is not offered.
+#[test]
+fn the_next_episode_skips_gaps_seasons_and_missing_files() {
+    let fx = Fixture::new();
+    let work = fx.root.join("Example Anime");
+    fs::write(work.join("Example Anime - 05.mkv"), mkv()).unwrap();
+    fs::write(work.join("Example Anime - 04.mkv"), mkv()).unwrap();
+    fs::write(work.join("Example Anime S2 - 03.mkv"), mkv()).unwrap();
+    fx.store
+        .upsert_library(
+            scan(&fx.root, &KnownFiles::new()).unwrap(),
+            Timestamp::from_millis(1_800_000_000_001),
+        )
+        .unwrap();
+    let by_name = |name: &str| {
+        let work = fx.store.works(None).unwrap()[0].id;
+        fx.store
+            .chapters(work)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.file.path.ends_with(name))
+            .unwrap_or_else(|| panic!("{name}"))
+            .id
+    };
+    let two = by_name("Example Anime - 02.mkv");
+    let four = by_name("Example Anime - 04.mkv");
+    assert_eq!(fx.playback.next_episode(two).unwrap(), Some(four));
+    fs::remove_file(work.join("Example Anime - 04.mkv")).unwrap();
+    fx.store
+        .upsert_library(
+            scan(&fx.root, &KnownFiles::new()).unwrap(),
+            Timestamp::from_millis(1_800_000_000_002),
+        )
+        .unwrap();
+    let five = by_name("Example Anime - 05.mkv");
+    assert_eq!(fx.playback.next_episode(two).unwrap(), Some(five));
+    let s2 = by_name("Example Anime S2 - 03.mkv");
+    assert_eq!(
+        fx.store.episode(s2).unwrap().and_then(|e| e.season),
+        Some(domain::episode::Season::new(2))
+    );
+    assert_eq!(
+        fx.playback.next_episode(five).unwrap(),
+        None,
+        "S2 is not next"
+    );
+}

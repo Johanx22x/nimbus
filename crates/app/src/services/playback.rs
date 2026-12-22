@@ -710,6 +710,43 @@ impl Playback {
         self.close(old);
     }
 
+    /// The episode of the library after `chapter`: of the same work and
+    /// season, the lowest number above its own, with its file on disk.
+    /// `None` for an episode with no number, or the last one.
+    ///
+    /// # Errors
+    ///
+    /// [`PlaybackError::NotFound`] for a chapter that is not an episode;
+    /// [`PlaybackError::Store`].
+    pub fn next_episode(&self, chapter: ChapterId) -> Result<Option<ChapterId>, PlaybackError> {
+        let this = self
+            .store
+            .episode(chapter)?
+            .ok_or(PlaybackError::NotFound)?;
+        let Some(number) = this.number else {
+            return Ok(None);
+        };
+        let mut next: Option<(domain::library::Number, ChapterId)> = None;
+        for c in self.store.chapters(this.work)? {
+            if c.missing_since.is_some() || c.id == chapter {
+                continue;
+            }
+            let Some(other) = self.store.episode(c.id)? else {
+                continue;
+            };
+            if other.season != this.season {
+                continue;
+            }
+            if let Some(n) = other.number
+                && n > number
+                && next.is_none_or(|(best, _)| n < best)
+            {
+                next = Some((n, c.id));
+            }
+        }
+        Ok(next.map(|(_, id)| id))
+    }
+
     /// The library folder `work` is in.
     fn library_root(&self, work: domain::ids::WorkId) -> Result<PathBuf, PlaybackError> {
         let work = self.store.work(work)?.ok_or(PlaybackError::NotFound)?;
