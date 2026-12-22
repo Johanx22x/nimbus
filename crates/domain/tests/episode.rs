@@ -71,11 +71,14 @@ fn seasons_and_watched() {
 
 #[test]
 fn thresholds_are_fifty_to_a_hundred_percent() {
-    let cases: [(f64, Option<u16>); 10] = [
+    let cases: [(f64, Option<u16>); 12] = [
         (0.85, Some(850)),
         (0.5, Some(500)),
         (1.0, Some(1000)),
         (0.8504, Some(850)),
+        // Rounded, not cut: 849.6 is 850 and 999.6 is the end only.
+        (0.8496, Some(850)),
+        (0.9996, Some(1000)),
         (0.4999, None),
         (1.0001, None),
         (-0.85, None),
