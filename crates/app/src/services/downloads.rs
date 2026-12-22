@@ -906,6 +906,9 @@ pub struct DownloadRow {
     /// downloads folder is unavailable on a download that needs the
     /// engine, cleared once the engine starts.
     pub held: Option<FailureReason>,
+    /// Being moved into the library (Keep, ADR 0026): its other actions
+    /// are refused until it is in place.
+    pub moving: bool,
 }
 
 impl DownloadRow {
@@ -1054,6 +1057,7 @@ impl Tracked {
                 download,
                 live: None,
                 held: None,
+                moving: false,
             },
             written: counts,
             latest: counts,
@@ -1115,6 +1119,10 @@ struct Inner {
     cache_cap: u64,
     /// The cached downloads playing now: never evicted.
     playing: BTreeSet<DownloadId>,
+    /// The cached downloads being moved into the library now (Keep),
+    /// outside the lock: never removed or evicted meanwhile, and the
+    /// engine never stopped under them.
+    moving: BTreeSet<DownloadId>,
 }
 
 impl Inner {
@@ -1769,11 +1777,16 @@ impl DownloadService {
     ///
     /// # Errors
     ///
-    /// [`DownloadError::NotFound`], or what the engine or the database
-    /// failed with; the removal is recorded either way and finishes on
-    /// the next start.
+    /// [`DownloadError::NotFound`]; [`EngineError::Moving`] while it is
+    /// being kept ([`DownloadService::promote`]), with nothing recorded;
+    /// or what the engine or the database failed with, the removal
+    /// recorded either way and finished on the next start.
     pub fn remove(&self, id: DownloadId, delete_library_copy: bool) -> Result<(), DownloadError> {
         self.act(|this, inner, after| {
+            // Its torrent is the Keep's until it is in place.
+            if inner.moving.contains(&id) {
+                return Err(EngineError::Moving.into());
+            }
             this.store.download_remove(id, delete_library_copy)?;
             inner.rows.remove(&id);
             let download = this.store.download(id)?.ok_or(DownloadError::NotFound)?;
@@ -1868,7 +1881,14 @@ impl DownloadService {
     #[must_use]
     pub fn rows(&self) -> Vec<DownloadRow> {
         let inner = self.lock();
-        let mut rows: Vec<DownloadRow> = inner.rows.values().map(|t| t.row.clone()).collect();
+        let mut rows: Vec<DownloadRow> = inner
+            .rows
+            .iter()
+            .map(|(id, t)| DownloadRow {
+                moving: inner.moving.contains(id),
+                ..t.row.clone()
+            })
+            .collect();
         rows.sort_by_key(|r| (r.download.added_at, r.download.id));
         rows
     }
@@ -1954,7 +1974,9 @@ impl DownloadService {
             // download of its kind) needs a new start to be seen.
             let present = self.present_roots();
             let missing = |kind| present.get(kind).is_some() && running.roots.get(kind).is_none();
-            if !missing(RootKind::Manga) && !missing(RootKind::Anime) {
+            // Not under a Keep's move: the new root waits for the next start.
+            if !inner.moving.is_empty() || (!missing(RootKind::Manga) && !missing(RootKind::Anime))
+            {
                 return Ok(Arc::clone(&running.engine));
             }
             self.stop(inner);
@@ -2498,6 +2520,7 @@ impl DownloadService {
     fn stop_if_idle(&self, inner: &mut Inner) {
         if inner.engine.is_some()
             && inner.inspecting == 0
+            && inner.moving.is_empty()
             && !inner.rows.values().any(|t| needs_engine(t.state()))
         {
             self.stop(inner);

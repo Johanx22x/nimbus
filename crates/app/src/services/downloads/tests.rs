@@ -111,6 +111,10 @@ pub(crate) struct FakeLauncher {
     swarm: Mutex<Vec<Metainfo>>,
     /// Each engine moves between roots by copying, as across disks.
     copy_moves: std::sync::atomic::AtomicBool,
+    /// Each engine holds its moves before they copy, as a slow disk
+    /// would, until `held` is emptied.
+    pub(crate) hold_moves: std::sync::atomic::AtomicBool,
+    pub(crate) held: Mutex<Vec<torrent::fake::MoveHold>>,
 }
 
 impl FakeLauncher {
@@ -132,6 +136,9 @@ impl Launch for FakeLauncher {
         let mut engine = FakeEngine::with_roots(roots)?;
         if self.copy_moves.load(Ordering::SeqCst) {
             engine = engine.copying_moves();
+        }
+        if self.hold_moves.load(Ordering::SeqCst) {
+            self.held.lock().unwrap().push(engine.hold_moves());
         }
         let engine = Arc::new(engine);
         engine.set_network(network.clone())?;
@@ -207,6 +214,8 @@ impl Fixture {
             fail_next_call: Mutex::new(None),
             swarm: Mutex::new(Vec::new()),
             copy_moves: std::sync::atomic::AtomicBool::new(false),
+            hold_moves: std::sync::atomic::AtomicBool::new(false),
+            held: Mutex::new(Vec::new()),
         });
         let clock = ManualClock::new();
         let recorder = Arc::new(Recorder::default());

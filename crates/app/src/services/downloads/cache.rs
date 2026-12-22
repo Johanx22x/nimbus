@@ -28,9 +28,11 @@
 //!   first: a crash in between is finished on the next start, which
 //!   finds the torrent in the library root.
 
+use std::sync::Arc;
+
 use domain::download::{DownloadPurpose, DownloadState};
 use domain::ids::DownloadId;
-use torrent::{EngineError, RootKind};
+use torrent::{Engine, EngineError, RootKind};
 
 use super::{After, DownloadError, DownloadService, Inner, engine_log, log_text};
 
@@ -93,9 +95,11 @@ impl DownloadService {
         self.set_playing(id, false);
         let coming = {
             let inner = self.lock();
-            inner.rows.get(&id).is_some_and(|t| {
-                t.row.download.purpose == DownloadPurpose::Cache && coming(t.state())
-            })
+            // One being kept is out of the swarm until it is in place.
+            !inner.moving.contains(&id)
+                && inner.rows.get(&id).is_some_and(|t| {
+                    t.row.download.purpose == DownloadPurpose::Cache && coming(t.state())
+                })
         };
         if coming {
             match self.pause(id) {
@@ -274,6 +278,10 @@ impl DownloadService {
         if download.purpose != DownloadPurpose::Cache || download.state == DownloadState::Removed {
             return Ok(false);
         }
+        // Being kept: its copy goes to the library, never away.
+        if inner.moving.contains(&id) {
+            return Ok(false);
+        }
         let engine = self.ensure_engine(inner, after)?;
         let root = engine
             .stats()
@@ -299,44 +307,104 @@ impl DownloadService {
     /// one still coming keeps its state, as a download now. A download
     /// that is not cached is left as it is.
     ///
+    /// The engine's move, a copy across disks included, runs without the
+    /// service's lock: every other call answers meanwhile, the row says
+    /// it is moving ([`super::DownloadRow::moving`]), and the download is
+    /// never removed or evicted, nor the engine stopped, until it is over.
+    ///
     /// # Errors
     ///
-    /// [`DownloadError::NotFound`]; [`DownloadError::FolderUnavailable`]
+    /// [`DownloadError::NotFound`]; [`EngineError::Moving`] while it is
+    /// being kept already; [`DownloadError::FolderUnavailable`]
     /// when the library folder is away; what the engine failed with (the
     /// torrent then stays in the cache, or, past its move, is finished on
     /// the next start); the database failing.
     pub fn promote(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.act(|this, inner, after| {
-            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
-            let download = tracked.row.download.clone();
-            if download.purpose != DownloadPurpose::Cache {
-                return Ok(());
-            }
-            let target = RootKind::library(download.kind);
-            this.ready_library_root(inner, target)?;
-            let engine = this.ensure_engine(inner, after)?;
-            match engine.move_to(download.info_hash, target) {
-                Ok(()) => {}
-                Err(e @ EngineError::Io(..)) => {
-                    // Past its commit, the torrent may be in the library
-                    // root already: the engine says where it is.
-                    let moved = engine
-                        .stats()
-                        .iter()
-                        .any(|s| s.info_hash == download.info_hash && s.root == target);
-                    if !moved {
-                        return Err(e.into());
-                    }
-                    tracing::warn!(
-                        "{id} moved to the library, the rest on the next start: {}",
-                        engine_log(&e)
-                    );
+        // Under the lock: checked, its root ready, and marked as moving,
+        // which keeps removal, eviction and an engine stop away from it.
+        let mut after = After::default();
+        let prepared = {
+            let mut inner = self.lock();
+            let prepared = self.ensure_loaded(&mut inner).and_then(|()| {
+                let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+                let download = tracked.row.download.clone();
+                if download.purpose != DownloadPurpose::Cache {
+                    return Ok(None);
                 }
-                Err(e) => return Err(e.into()),
+                if inner.moving.contains(&id) {
+                    return Err(EngineError::Moving.into());
+                }
+                let target = RootKind::library(download.kind);
+                self.ready_library_root(&mut inner, target)?;
+                let engine = self.ensure_engine(&mut inner, &mut after)?;
+                inner.moving.insert(id);
+                Ok(Some((engine, download.info_hash, target)))
+            });
+            after.notify = Some(self.activity_list(&mut inner));
+            prepared
+        };
+        self.run(after);
+        let Some((engine, hash, target)) = prepared? else {
+            return Ok(());
+        };
+        // Without it: a copy across disks takes minutes, and the rows,
+        // the stats and every other download go on meanwhile.
+        let moved = engine.move_to(hash, target);
+        // Under the lock again: recorded as a download, if it still is
+        // the cached one that moved.
+        let mut after = After::default();
+        let result = {
+            let mut inner = self.lock();
+            inner.moving.remove(&id);
+            let result = self.promoted_after_move(&mut inner, &mut after, id, &engine, moved);
+            self.stop_if_idle(&mut inner);
+            after.notify = Some(self.activity_list(&mut inner));
+            result
+        };
+        self.run(after);
+        result
+    }
+
+    /// What a Keep's move ended with, recorded: the download becomes a
+    /// download when the engine has its torrent in the library root.
+    fn promoted_after_move(
+        &self,
+        inner: &mut Inner,
+        after: &mut After,
+        id: DownloadId,
+        engine: &Arc<dyn Engine>,
+        moved: Result<(), EngineError>,
+    ) -> Result<(), DownloadError> {
+        let Some(download) = inner.rows.get(&id).map(|t| t.row.download.clone()) else {
+            // Gone meanwhile: nothing of it is ours to record. Its torrent,
+            // wherever it is, is the removal's.
+            return moved.map_err(Into::into);
+        };
+        if download.purpose != DownloadPurpose::Cache {
+            return moved.map_err(Into::into);
+        }
+        let target = RootKind::library(download.kind);
+        match moved {
+            Ok(()) => {}
+            Err(e @ EngineError::Io(..)) => {
+                // Past its commit, the torrent may be in the library
+                // root already: the engine says where it is.
+                let moved = engine
+                    .stats()
+                    .iter()
+                    .any(|s| s.info_hash == download.info_hash && s.root == target);
+                if !moved {
+                    return Err(e.into());
+                }
+                tracing::warn!(
+                    "{id} moved to the library, the rest on the next start: {}",
+                    engine_log(&e)
+                );
             }
-            this.promoted(inner, after, id);
-            Ok(())
-        })
+            Err(e) => return Err(e.into()),
+        }
+        self.promoted(inner, after, id);
+        Ok(())
     }
 
     /// Records a cached download whose torrent is in the library root as
