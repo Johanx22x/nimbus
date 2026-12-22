@@ -6,6 +6,7 @@
 use std::error::Error;
 use std::fmt;
 
+pub mod absolute;
 pub mod conflict;
 pub mod download;
 pub mod entry;
