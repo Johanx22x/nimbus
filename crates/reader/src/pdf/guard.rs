@@ -30,15 +30,28 @@ use memchr::memmem;
 use crate::ReaderError;
 use crate::limits::PdfLimits;
 
+/// The window Flate is retried from: references before the start of the
+/// data read zeros, as in the library.
+static ZERO_WINDOW: [u8; 32 * 1024] = [0; 32 * 1024];
+
 /// How far back from `stream` a dictionary may start.
 const DICT_SEARCH: usize = 64 * 1024;
 
 /// Refuses a file whose streams decompress past `limits`.
+///
+/// Linear in the file: each `endstream` is searched for once, and a
+/// dictionary is looked for no further back than the previous stream.
+/// When its filters cannot be read, or name something other than Flate
+/// first, the data is also inflated as Flate, the usual bomb, and the
+/// larger size counts.
 pub(crate) fn check_streams(data: &[u8], limits: &PdfLimits) -> Result<(), ReaderError> {
     let mut total: u64 = 0;
     let mut count: usize = 0;
     let keyword = memmem::Finder::new(b"stream");
     let end_keyword = memmem::Finder::new(b"endstream");
+    // The first `endstream` at or after a position, found once.
+    let mut next_end: Option<usize> = None;
+    let mut floor = 0;
     let mut from = 0;
     while let Some(found) = keyword.find(&data[from..]) {
         let at = from + found;
@@ -54,13 +67,26 @@ pub(crate) fn check_streams(data: &[u8], limits: &PdfLimits) -> Result<(), Reade
             )));
         }
         let start = skip_eol(data, at + 6);
-        let end = end_keyword
-            .find(&data[start..])
-            .map_or(data.len(), |e| start + e);
-        let filters = dict_start(data, dict_end).map_or_else(Vec::new, |dict_start| {
+        let end = match next_end {
+            Some(end) if end >= start => end,
+            _ => {
+                let end = end_keyword
+                    .find(&data[start..])
+                    .map_or(data.len(), |e| start + e);
+                next_end = Some(end);
+                end
+            }
+        };
+        let filters = dict_start(data, dict_end, floor).map_or_else(Vec::new, |dict_start| {
             filters_in(&data[dict_start..dict_end])
         });
-        let size = decoded_len(&data[start..end], &filters, limits.max_stream_size)?;
+        floor = at;
+        let body = &data[start..end];
+        let cap = limits.max_stream_size;
+        let mut size = decoded_len(body, &filters, cap)?;
+        if filters.first() != Some(&Filter::FlateDecode) {
+            size = size.max(decoded_len(body, &[Filter::FlateDecode], cap)?);
+        }
         total = total.saturating_add(size);
         if total > limits.max_total_streams {
             return Err(ReaderError::DecompressionBomb {
@@ -154,9 +180,9 @@ fn dict_before(data: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The start of the dictionary that ends at `end` (just past its `>>`),
-/// matching nested `<<` and `>>` and skipping strings.
-fn dict_start(data: &[u8], end: usize) -> Option<usize> {
-    let floor = end.saturating_sub(DICT_SEARCH);
+/// matching nested `<<` and `>>`, found no further back than `floor`.
+fn dict_start(data: &[u8], end: usize, floor: usize) -> Option<usize> {
+    let floor = end.saturating_sub(DICT_SEARCH).max(floor);
     let mut depth = 0usize;
     let mut i = end;
     while i >= floor + 2 {
@@ -178,8 +204,8 @@ fn dict_start(data: &[u8], end: usize) -> Option<usize> {
     None
 }
 
-/// The filters a stream dictionary names under `/Filter`. A filter given as an indirect reference is not followed: the stream is
-/// then counted as Flate if it inflates, which is the worst case.
+/// The filters a stream dictionary names under `/Filter`. A filter given
+/// as an indirect reference is not followed: it is taken as Flate.
 fn filters_in(dict: &[u8]) -> Vec<Filter> {
     let Some(at) = memmem::find(dict, b"/Filter") else {
         return Vec::new();
@@ -296,10 +322,10 @@ fn inflate(
     zero_window: bool,
 ) -> Result<Result<Output, Output>, ReaderError> {
     let mut inflater = Decompress::new(false);
-    if zero_window && inflater.set_dictionary(&vec![0; 32 * 1024]).is_err() {
+    if zero_window && inflater.set_dictionary(&ZERO_WINDOW).is_err() {
         return Ok(Err(Output::Counted(0)));
     }
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 16 * 1024];
     let mut kept = Vec::new();
     let mut produced: u64 = 0;
     loop {
@@ -644,6 +670,36 @@ mod tests {
         assert_eq!(ascii_hex(b"48 65 6c6C6f7>"), b"Hellop");
         assert_eq!(ascii_85(b"87cURDZ~>", 100).unwrap(), b"Hello");
         assert_eq!(ascii_85(b"z~>", 100).unwrap(), [0; 4]);
+    }
+
+    #[test]
+    fn flate_data_counts_whatever_the_dictionary_says() {
+        let unnamed = stream("/Filter /Unknown", &zlib(&vec![0; 2 << 20]));
+        assert!(check_streams(&unnamed, &small()).is_err());
+        let hidden = stream("/Filter (FlateDecode)", &zlib(&vec![0; 2 << 20]));
+        assert!(check_streams(&hidden, &small()).is_err());
+    }
+
+    #[test]
+    fn many_streams_without_an_end_are_checked_in_linear_time() {
+        let mut data = b">>stream\n".repeat(200_000);
+        data.extend(std::iter::repeat_n(b'x', 1 << 20));
+        let started = std::time::Instant::now();
+        // Each stream runs to the end of the file, so together they count
+        // as a bomb; what matters is that the answer comes quickly.
+        let checked = check_streams(&data, &PdfLimits::default());
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        assert!(matches!(
+            checked,
+            Err(ReaderError::DecompressionBomb { .. })
+        ));
+        let limits = PdfLimits {
+            max_total_streams: u64::MAX,
+            ..PdfLimits::default()
+        };
+        let started = std::time::Instant::now();
+        assert!(check_streams(&data, &limits).is_ok());
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 
     #[test]
