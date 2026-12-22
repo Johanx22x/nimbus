@@ -151,3 +151,20 @@ maintainer. Its files carry the plain MPL-2.0 header, without the
   records (accepted by the maintainer's delegation, 2026-12-22). The
   "anitomy-ng stays planned for M3" point above is superseded: it is not
   used, and the register lists it as considered and left out.
+- 2026-12-22, anime titles (`crates/parser/src/matching/anime.rs`):
+  `Work::score_anime` scores a parsed anime release title with the same
+  normaliser, rules and thresholds, and first sets aside the words at
+  the end of either title that name an entry rather than the show
+  (season, part and cour words, a numeral from 2 to 9 after two words,
+  years, `TV`, `ONA`, film, OVA and special markers) as hints. Equal
+  bases score 0.95, equal bases once long vowels, `wo` and joined words
+  are respelled 0.9, a base equal to the other title before its
+  subtitle 0.85 when both name the same season (else 0.75). When the
+  hints name different entries (seasons that do not overlap, other
+  parts or years, a film, OVA or special against anything else) the
+  score is capped at 0.75, a weak match. A base of one word under four
+  characters keeps its words and is never respelled. The title scores
+  the show; which season and episode a release is stays with the
+  episode matcher, which gets the release's season hint
+  (`AnimeMatch::season_hint`), including a numeral the parser left in
+  the title.
