@@ -101,6 +101,7 @@ on every start.
 | `FakeEngine` (feature `test-support`) | `crates/torrent/src/fake.rs` | In-memory engine with a scripted swarm |
 | engine root, `.state/` | `crates/torrent/src/root.rs` | One folder per info hash; our own saved state |
 | LAN blocklist | `crates/torrent/src/lan.rs` | Keeps peers off the local network unless allowed |
+| `trackers`, the tracker hooks | `crates/torrent/src/trackers.rs`, `vendor/librqbit-tracker-comms/` | HTTP announces through our own client, and the LAN rule for tracker addresses (ADR 0029) |
 | `SeedLimits`, `seeding_done` | `crates/torrent/src/seeding.rs` | When seeding stops (ADR 0019) |
 | `DownloadService`, `needs_engine`, `next_state`, `FailureReason` | `crates/app/src/services/downloads.rs` | Engine events into the database; restart and reconcile |
 | `Store::download_*` | `crates/storage/src/download.rs` | The `downloads`, `download_files` and `download_folders` tables (schema V8, anime fields in V9, `schema.rs`) |

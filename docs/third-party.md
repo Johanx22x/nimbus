@@ -19,7 +19,7 @@ spike has proposed a change that the maintainer has not decided yet.
 |---|---|---|---|
 | GPUI, gpui_platform | Apache-2.0 | UI framework | in use (app) |
 | GPUI Kit | Apache-2.0 | UI components | planned (S1); evaluated for the app shell and not adopted yet: its styled components would pre-empt the M1 design, and it brings its own i18n and many dependencies |
-| librqbit (and its own crates: librqbit-core, -dht, -bencode, -buffers, -clone-to-owned, -lsd, -peer-protocol, -sha1-wrapper, -tracker-comms and -upnp at 9.1.0; -utp and -dualstack-sockets at 0.7.0) | Apache-2.0 | BitTorrent engine (`torrent::Session`), version 9.1.0 pinned, with only the `rust-tls` feature: SHA-1 and HTTPS trackers on rustls and aws-lc-rs, no openssl. Brings about 80 other crates into the lock file, among them reqwest (with hyper and tokio-socks), governor, dashmap, chrono, bitvec, network-interface and axum (through axum-extra), most MIT or MIT OR Apache-2.0. Others: matchit (MIT AND BSD-3-Clause, through axum); assert_cfg, const_panic and typewit (Zlib, through librqbit-sha1-wrapper); lru-slab (MIT OR Apache-2.0 OR Zlib); hyper-rustls (Apache-2.0 OR ISC OR MIT). The HTTP API is off | in use (`torrent`) |
+| librqbit (and its own crates: librqbit-core, -dht, -bencode, -buffers, -clone-to-owned, -lsd, -peer-protocol, -sha1-wrapper, -tracker-comms and -upnp at 9.1.0; -utp and -dualstack-sockets at 0.7.0) | Apache-2.0 | BitTorrent engine (`torrent::Session`), version 9.1.0 pinned, with only the `rust-tls` feature: SHA-1 and HTTPS trackers on rustls and aws-lc-rs, no openssl. librqbit-tracker-comms is **vendored and patched** (see "Vendored and patched" below). Brings about 80 other crates into the lock file, among them reqwest (with hyper and tokio-socks), governor, dashmap, chrono, bitvec, network-interface and axum (through axum-extra), most MIT or MIT OR Apache-2.0. Others: matchit (MIT AND BSD-3-Clause, through axum); assert_cfg, const_panic and typewit (Zlib, through librqbit-sha1-wrapper); lru-slab (MIT OR Apache-2.0 OR Zlib); hyper-rustls (Apache-2.0 OR ISC OR MIT). The HTTP API is off | in use (`torrent`) |
 | tokio | MIT | The engine's own runtime, which librqbit needs (already in the tree through zbus) | in use (`torrent`) |
 | rusqlite, libsqlite3-sys (bundled SQLite) | MIT; SQLite is public domain | Storage (`storage` crate) | in use (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
@@ -88,6 +88,20 @@ The licences above were read from each project's published metadata on
 2026-12-17; the crates librqbit brings were read again from the locked
 versions' metadata on 2026-12-21. `cargo deny` re-checks the exact
 versions once they are added.
+
+### Vendored and patched
+
+| Component | Version | Licence | Where | Change |
+|---|---|---|---|---|
+| librqbit-tracker-comms | 9.1.0 (upstream commit `4309d387`) | Apache-2.0 | `vendor/librqbit-tracker-comms/`, through `[patch.crates-io]` in `Cargo.toml` and `fuzz/Cargo.toml` | HTTP announces and UDP tracker addresses go through hooks Teno installs (`crates/torrent/src/trackers.rs`), so our own client with a timeout, a size cap, no redirects, no proxy and no LAN targets does the requests (ADR 0029) |
+
+Copied from the crates.io package, which ships no licence file or
+headers; its manifest says Apache-2.0. `REUSE.toml` annotates the folder
+(`The rqbit authors` and ours for the changes, under the same licence),
+and the text is in `LICENSES/Apache-2.0.txt`. Every change, what was left
+out of the copy, and how to redo it on an upgrade are in
+`vendor/librqbit-tracker-comms/TENO-PATCH.md`; each changed file says at
+its top that it was modified.
 
 ## Icons
 

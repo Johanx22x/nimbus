@@ -40,6 +40,10 @@ ignored = ["gpui"]
 # Its own workspace, so it is not a member of the one above.
 [workspace]
 
+# The same patched tracker client as the main workspace (ADR 0029).
+[patch.crates-io]
+librqbit-tracker-comms = { path = "../vendor/librqbit-tracker-comms" }
+
 [profile.release]
 debug = 1
 

@@ -5,8 +5,9 @@
 resolver = "3"
 members = ["crates/*"]
 # Spikes are throwaway experiments with their own workspaces (docs/spikes/),
-# and the fuzz targets build on nightly with their own lock file (fuzz/).
-exclude = ["spikes", "fuzz"]
+# the fuzz targets build on nightly with their own lock file (fuzz/), and
+# vendored crates are upstream code we patch, not ours to lint (vendor/).
+exclude = ["spikes", "fuzz", "vendor"]
 
 [workspace.package]
 version = "0.0.0"
@@ -17,6 +18,12 @@ repository = "https://github.com/Johanx22x/teno"
 # No crate is published: the product name lives in one place (ADR 0003),
 # and unpublished crates keep renaming cheap.
 publish = false
+
+# librqbit's HTTP tracker client, patched so that Teno's own client, with
+# a timeout, a size cap, no redirects and no LAN targets, does the
+# requests (ADR 0029, vendor/librqbit-tracker-comms/TENO-PATCH.md).
+[patch.crates-io]
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
