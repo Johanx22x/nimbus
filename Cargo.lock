@@ -4122,6 +4122,7 @@ name = "parser"
 version = "0.0.0"
 dependencies = [
  "domain",
+ "icu_normalizer",
  "proptest",
 ]
 

@@ -14,6 +14,9 @@ publish.workspace = true
 [dependencies]
 # The hidden-character list shared with the other crates.
 domain = { path = "../domain" }
+# Titles are compared NFKC-normalised and case folded. Already in the
+# tree through url's IDNA support and the torrent crate.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
 proptest = "1.12.0"

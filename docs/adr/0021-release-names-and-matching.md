@@ -97,3 +97,19 @@ maintainer. Its files carry the plain MPL-2.0 header, without the
 - Our parser falling behind on real names the maintainer tests locally
   (not in the repo), measured as wrong volume ranges.
 - M3's anime evaluation of anitomy-ng finding it also good for manga.
+
+## Implementation notes
+
+- 2026-12-21, matching (`crates/parser/src/matching.rs`): `parser` cannot
+  depend on the app, so the normaliser lives there. It does what the
+  auto-link one does (letters and digits of any script, lowercase,
+  single spaces) and also NFKC with case folding, `&` as `and`,
+  apostrophes dropped, ordinals, small roman numerals and padded
+  numbers as plain numbers, and each Han or kana character as its own
+  token. Jaccard is on token multisets; a non-exact match scores 0.9 ×
+  Jaccard, so only an exact match reaches 1.0. Two weak-only rules were
+  added: a release title equal to a work title before its subtitle
+  scores 0.75, and a title that only adds trailing extra or special
+  words is capped at 0.75. A release that covers volumes is compared
+  by volume, else by chapter, else its unmarked numbers are taken for
+  volumes.
