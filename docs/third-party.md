@@ -32,12 +32,12 @@ spike has proposed a change that the maintainer has not decided yet.
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
 | oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006; feed API keys, ADR 0018 | in use (`tracker`, app) |
 | futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`, app) |
-| ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API and cover images | in use (`tracker`, `fetch`) |
+| ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API, cover images and feeds | in use (`tracker`, `fetch`, `sources`) |
 | url | MIT OR Apache-2.0 | Validating feed URL templates and feed links (already in the tree through ureq) | in use (`sources`) |
 | icu_normalizer | Unicode-3.0 | NFKC normalisation, so torrent paths that a file system would merge (case, NFC and NFD, compatibility forms) are refused as collisions. Already in the tree through url's IDNA support | in use (`torrent`) |
-| rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`) |
-| aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`) |
-| rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`) |
+| rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`, `sources`) |
+| aws-lc-rs, aws-lc-sys | ISC AND (Apache-2.0 OR ISC); aws-lc-sys adds Apache-2.0, MIT, BSD-3-Clause and choices including MIT-0 | rustls crypto provider | in use (`tracker`, `fetch`, `sources`) |
+| rustls-platform-verifier | MIT OR Apache-2.0 | Certificate checks against the system CA store | in use (`tracker`, `fetch`, `sources`) |
 | sha2 | MIT OR Apache-2.0 | Image cache file names and content checks (`fetch`); content hashes of scanned chapter files, so a moved file keeps its progress (app); v2 info hashes (`torrent`). Already in the tree through oo7 | in use (`fetch`, app, `torrent`) |
 | sha1 | MIT OR Apache-2.0 | v1 info hashes of .torrent files and fetched metadata. sha2's RustCrypto sibling, on the same `digest` crate, so it adds one package | in use (`torrent`) |
 | serde_json | MIT OR Apache-2.0 | GraphQL request and response bodies; the list-edit dry run shown before confirming | in use (`tracker`, app) |
