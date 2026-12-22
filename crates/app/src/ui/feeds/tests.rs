@@ -448,6 +448,23 @@ fn a_locked_keyring_is_said_and_does_not_block_a_save(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_key_that_fell_back_to_memory_on_save_is_said(cx: &mut TestAppContext) {
+    let rig = fake_service();
+    let mut s = open(&rig, cx);
+    add(&mut s, "Plain", PLAIN, None);
+    assert!(!s.drawn("feeds-keys-in-memory"));
+    // The keyring stays locked while the key is saved: kept in memory.
+    rig.keyring
+        .go_down(Some(tracker::secret::Unavailable::Locked));
+    s.click("feeds-add");
+    s.click("feed-kind-torznab");
+    add_fields(&mut s, "My indexer", KEYED, Some(KEY));
+    s.click("feed-save");
+    assert!(!s.editor_open());
+    assert!(s.drawn("feeds-keys-in-memory"), "the key is lost on quit");
+}
+
+#[gpui::test]
 fn closing_the_editor_gives_focus_back_to_the_control_that_opened_it(cx: &mut TestAppContext) {
     let rig = fake_service();
     let mut s = open(&rig, cx);
