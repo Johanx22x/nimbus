@@ -88,7 +88,9 @@ mod tests;
 #[doc(hidden)]
 pub mod fuzzing {
     pub use super::names::{
-        MAX_FOLDER_BYTES, MAX_STEM_BYTES, MAX_SUFFIX, attempt, book_stem, clean, work_folder,
+        EpisodeNumbers, FONTS, MAX_EPISODE_STEM_BYTES, MAX_FOLDER_BYTES, MAX_LABEL_BYTES,
+        MAX_STEM_BYTES, MAX_SUFFIX, SPECIALS, attempt, book_stem, clean, companion, episode, font,
+        work_folder,
     };
 }
 
