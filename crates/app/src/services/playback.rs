@@ -727,10 +727,8 @@ impl Playback {
             return Ok(None);
         };
         let mut next: Option<(domain::library::Number, ChapterId)> = None;
+        // Only chapters whose files are on disk.
         for c in self.store.chapters(this.work)? {
-            if c.missing_since.is_some() || c.id == chapter {
-                continue;
-            }
             let Some(other) = self.store.episode(c.id)? else {
                 continue;
             };

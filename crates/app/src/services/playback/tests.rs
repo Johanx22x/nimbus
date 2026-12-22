@@ -416,6 +416,13 @@ fn tracks_the_user_picks_are_kept_for_the_work() {
     );
     fx.pump(Duration::from_secs(3));
     assert_eq!(fx.store.track_prefs(&fx.work()).unwrap(), Some(kept));
+
+    // Once they show, a change at once is the user's.
+    fx.play_with_tracks(two);
+    fx.player.control(Control::AudioTrack(id(1))).unwrap();
+    fx.pump(Duration::from_millis(500));
+    let now = fx.store.track_prefs(&fx.work()).unwrap().unwrap();
+    assert_eq!(now.audio.language.as_deref(), Some("ja"));
 }
 
 /// Subtitles turned off stay off.
@@ -542,4 +549,91 @@ fn the_next_episode_skips_gaps_seasons_and_missing_files() {
         None,
         "S2 is not next"
     );
+}
+
+/// While the choices asked for have not shown, what the player shows is
+/// not the user's: it is neither kept nor taken as theirs, and after
+/// the wait a change is kept again.
+#[test]
+fn a_choice_not_yet_shown_is_waited_for() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    let saved = TrackPrefs {
+        // The audio playing already; the subtitles not.
+        audio: TrackChoice {
+            language: Some("ja".into()),
+            name: None,
+        },
+        subtitle: TrackChoice {
+            language: Some("es".into()),
+            name: None,
+        },
+        subtitles_on: true,
+    };
+    fx.store
+        .set_track_prefs(
+            &fx.work(),
+            &saved,
+            Timestamp::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
+    // mpv does not take the change yet.
+    fx.player
+        .refuse_controls(Some(player::ipc::MpvError::PropertyUnavailable));
+    fx.play_with_tracks(two);
+    fx.player.refuse_controls(None);
+    fx.player
+        .control(Control::SubtitleTrack(TrackSelection::Off))
+        .unwrap();
+    fx.pump(Duration::from_millis(500));
+    assert_eq!(
+        fx.store.track_prefs(&fx.work()).unwrap(),
+        Some(saved.clone()),
+        "not the user's yet"
+    );
+    fx.pump(Duration::from_secs(2));
+    assert_eq!(fx.store.track_prefs(&fx.work()).unwrap(), Some(saved));
+    fx.player.control(Control::SubtitleTrack(id(1))).unwrap();
+    fx.pump(Duration::from_millis(500));
+    let kept = fx.store.track_prefs(&fx.work()).unwrap().unwrap();
+    assert_eq!(kept.subtitle.language.as_deref(), Some("en"));
+}
+
+/// A saved name picks that track among those of its language.
+#[test]
+fn a_saved_name_picks_its_track() {
+    let fx = Fixture::new();
+    let two = fx.episodes()[1];
+    let track = |id: u16, title: &str, selected| Track {
+        id: TrackId::new(id).unwrap(),
+        kind: TrackKind::Audio,
+        lang: Some("en".into()),
+        title: Some(title.into()),
+        default: false,
+        forced: false,
+        external: false,
+        selected,
+    };
+    fx.store
+        .set_track_prefs(
+            &fx.work(),
+            &TrackPrefs {
+                audio: TrackChoice {
+                    language: Some("EN".into()),
+                    name: Some("Commentary".into()),
+                },
+                subtitle: TrackChoice::default(),
+                subtitles_on: true,
+            },
+            Timestamp::from_millis(1_800_000_000_000),
+        )
+        .unwrap();
+    fx.player
+        .script(FakeMedia::lasting(1440.0).with_tracks(TrackList {
+            tracks: vec![track(1, "Main", true), track(2, "Commentary", false)],
+            truncated: false,
+        }));
+    fx.playback.play_chapter(two, "Example Anime - 2").unwrap();
+    fx.pump(Duration::from_secs(1));
+    assert_eq!(fx.track_calls(), [Control::AudioTrack(id(2))]);
 }
