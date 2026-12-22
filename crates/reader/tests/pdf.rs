@@ -439,3 +439,235 @@ fn a_page_with_more_operators_than_a_scan_is_rendered() {
     assert!(!nested.is_extracted(0).unwrap());
     assert!(nested.read_page(0).is_ok());
 }
+
+/// A one-page PDF, the page 36 × 54 points, drawing `content` with
+/// `resources`; `more` are objects 5, 6, … after the content stream.
+fn one_page(content: &str, resources: &str, more: &[Vec<u8>]) -> Vec<u8> {
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 36 54] \
+             /Resources << {resources} >> /Contents 4 0 R >>"
+        )
+        .into_bytes(),
+        stream("", content.as_bytes()),
+    ];
+    objects.extend_from_slice(more);
+    raw(&objects)
+}
+
+/// A 2 × 3 gray image stream with `extra` in its dictionary.
+fn gray_image(extra: &str) -> Vec<u8> {
+    stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 3 \
+             /ColorSpace /DeviceGray /BitsPerComponent 8 {extra}"
+        ),
+        &[0, 50, 100, 150, 200, 250],
+    )
+}
+
+fn extracted(content: &str, image: Vec<u8>) -> bool {
+    let book = open(one_page(content, "/XObject << /Im0 5 0 R >>", &[image])).unwrap();
+    let taken = book.is_extracted(0).unwrap();
+    assert!(book.read_page(0).is_ok(), "{content}");
+    taken
+}
+
+#[test]
+fn only_an_upright_image_covering_the_page_is_taken_out() {
+    let plain = || gray_image("");
+    assert!(extracted("36 0 0 54 0 0 cm /Im0 Do", plain()));
+    // Transforms compose: scaled twice, or moved then scaled.
+    assert!(extracted(
+        "2 0 0 2 0 0 cm 18 0 0 27 0 0 cm /Im0 Do",
+        plain()
+    ));
+    // Within the tolerance of each edge, and past it.
+    assert!(extracted(
+        "1 0 0 1 1 1 cm 34 0 0 52 0 0 cm /Im0 Do",
+        plain()
+    ));
+    assert!(!extracted(
+        "1 0 0 1 2 2 cm 32 0 0 50 0 0 cm /Im0 Do",
+        plain()
+    ));
+    // Short of an edge, past it, or turned.
+    assert!(!extracted("18 0 0 54 0 0 cm /Im0 Do", plain()));
+    assert!(!extracted("36 0 0 27 0 0 cm /Im0 Do", plain()));
+    assert!(!extracted("36 0 0 54 18 0 cm /Im0 Do", plain()));
+    assert!(!extracted("36 0 0 54 0 27 cm /Im0 Do", plain()));
+    assert!(!extracted("0 54 -36 0 36 0 cm /Im0 Do", plain()));
+    assert!(!extracted("36 1 0 54 0 0 cm /Im0 Do", plain()));
+    assert!(!extracted("36 0 1 54 0 0 cm /Im0 Do", plain()));
+    assert!(!extracted("-36 0 0 54 36 0 cm /Im0 Do", plain()));
+    assert!(!extracted("36 0 0 -54 0 54 cm /Im0 Do", plain()));
+    // A clip to the whole page changes nothing; a smaller one does.
+    assert!(extracted(
+        "0 0 36 54 re W n 36 0 0 54 0 0 cm /Im0 Do",
+        plain()
+    ));
+    assert!(!extracted(
+        "0 0 18 54 re W n 36 0 0 54 0 0 cm /Im0 Do",
+        plain()
+    ));
+    // Anything else drawn, or the image twice: rendered.
+    assert!(!extracted("0 0 1 1 re f 36 0 0 54 0 0 cm /Im0 Do", plain()));
+    assert!(!extracted("36 0 0 54 0 0 cm /Im0 Do /Im0 Do", plain()));
+    // State that does not paint is allowed.
+    assert!(extracted(
+        "1 w 0 g /DeviceGray cs 36 0 0 54 0 0 cm /Im0 Do",
+        plain()
+    ));
+    // Masks and decode arrays change what shows: rendered.
+    let full = "36 0 0 54 0 0 cm /Im0 Do";
+    for extra in [
+        "/Decode [1 0]",
+        "/SMaskInData 1",
+        "/Mask [0 10]",
+        "/SMask 5 0 R",
+    ] {
+        assert!(!extracted(full, gray_image(extra)), "{extra}");
+    }
+    assert!(extracted(full, gray_image("/SMaskInData 0")));
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 3 /ImageMask true",
+        &[0, 0, 0],
+    );
+    assert!(!extracted(full, mask));
+}
+
+#[test]
+fn one_bit_and_profiled_gray_scans_are_taken_out() {
+    let full = "36 0 0 54 0 0 cm /Im0 Do";
+    // Three rows of two pixels, each row padded to a byte; 0 is black.
+    let bilevel = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 3 \
+         /ColorSpace /DeviceGray /BitsPerComponent 1",
+        &[0b1000_0000, 0b0100_0000, 0b1100_0000],
+    );
+    let book = open(one_page(full, "/XObject << /Im0 5 0 R >>", &[bilevel])).unwrap();
+    assert!(book.is_extracted(0).unwrap());
+    let page = decoded(&book.read_page(0).unwrap());
+    let gray: Vec<u8> = page.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+    assert_eq!(gray, [255, 0, 0, 255, 255, 255]);
+    // An ICC profile with one or three components is read as gray or RGB.
+    let profiled = |n: u8| {
+        let image = stream(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 3 \
+             /ColorSpace [/ICCBased 6 0 R] /BitsPerComponent 8",
+            &[0; 18],
+        );
+        let profile = stream(&format!("/N {n}"), b"profile");
+        open(one_page(
+            full,
+            "/XObject << /Im0 5 0 R >>",
+            &[image, profile],
+        ))
+        .unwrap()
+        .is_extracted(0)
+        .unwrap()
+    };
+    assert!(profiled(1) && profiled(3));
+    assert!(!profiled(4));
+    let other = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 3 \
+         /ColorSpace [/CalGray << >>] /BitsPerComponent 8",
+        &[0; 6],
+    );
+    assert!(!extracted(full, other));
+}
+
+/// What reading the page fails with when `content` and `resources`
+/// reach a huge image, given in `more` (objects 5, …).
+fn huge(content: &str, resources: &str, more: &[Vec<u8>]) -> Result<Vec<u8>, ReaderError> {
+    open(one_page(content, resources, more))
+        .unwrap()
+        .read_page(0)
+}
+
+fn too_many_pixels(result: &Result<Vec<u8>, ReaderError>) -> bool {
+    matches!(
+        result,
+        Err(ReaderError::Decode {
+            source: DecodeError::TooManyPixels { .. },
+            ..
+        })
+    )
+}
+
+#[test]
+fn every_way_a_page_reaches_an_image_is_checked() {
+    let big = stream(
+        "/Type /XObject /Subtype /Image /Width 20000 /Height 20000 \
+         /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &[0; 4],
+    );
+    let inline = "BI /W 20000 /H 20000 /BPC 8 /CS /G ID \x00 EI";
+    // Through an array in the resources.
+    assert!(too_many_pixels(&huge(
+        "0 0 1 1 re f",
+        "/ExtGState << /A [5 0 R] >>",
+        &[big]
+    )));
+    // An inline image in the page, a form, a tiling pattern, a glyph.
+    assert!(too_many_pixels(&huge(inline, "", &[])));
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 1 1]",
+        inline.as_bytes(),
+    );
+    assert!(too_many_pixels(&huge(
+        "/Fm0 Do",
+        "/XObject << /Fm0 5 0 R >>",
+        &[form]
+    )));
+    let pattern = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1",
+        inline.as_bytes(),
+    );
+    assert!(too_many_pixels(&huge(
+        "0 0 1 1 re f",
+        "/Pattern << /P0 5 0 R >>",
+        &[pattern]
+    )));
+    let font = b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] \
+        /FontMatrix [1 0 0 1 0 0] /CharProcs << /a 6 0 R >> \
+        /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1] >>"
+        .to_vec();
+    let glyph = stream("", inline.as_bytes());
+    assert!(too_many_pixels(&huge(
+        "0 0 1 1 re f",
+        "/Font << /F0 5 0 R >>",
+        &[font, glyph]
+    )));
+    // A stream that draws nothing is not read for inline images.
+    let data = stream("", inline.as_bytes());
+    assert!(huge("0 0 1 1 re f", "/ExtGState << /A 5 0 R >>", &[data]).is_ok());
+}
+
+#[test]
+fn an_inline_image_is_held_to_the_stream_cap() {
+    let mut content = b"BI /W 1 /H 1 /BPC 8 /CS /G /F /Fl ID ".to_vec();
+    content.extend_from_slice(&zlib(&vec![0; 2 << 20]));
+    content.extend_from_slice(b" EI");
+    let bytes = raw(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 36 54] /Contents 4 0 R >>".to_vec(),
+        stream("", &content),
+    ]);
+    let limits = |cap| {
+        with_pdf(PdfLimits {
+            max_stream_size: cap,
+            ..PdfLimits::default()
+        })
+    };
+    let book = PdfSource::from_bytes(bytes.clone(), limits(1 << 20)).unwrap();
+    assert!(matches!(
+        book.read_page(0),
+        Err(ReaderError::DecompressionBomb { .. })
+    ));
+    let book = PdfSource::from_bytes(bytes, limits(4 << 20)).unwrap();
+    assert!(book.read_page(0).is_ok());
+}

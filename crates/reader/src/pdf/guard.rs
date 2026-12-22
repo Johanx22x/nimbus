@@ -1076,4 +1076,154 @@ mod tests {
         assert!(!is_encrypted(b"<< /Encr#79ptMetadata false >>"));
         assert!(!is_encrypted(b"trailer << /Root 1 0 R >>"));
     }
+
+    fn deflate(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// LZW as ISO 32000-1, 7.4.4.2 describes it, with or without early
+    /// change: what a writer of such streams does.
+    // Bytes are taken from the low bits of the accumulator on purpose.
+    #[allow(clippy::cast_possible_truncation)]
+    fn lzw_encode(bytes: &[u8], early_change: bool) -> Vec<u8> {
+        let mut table: std::collections::HashMap<Vec<u8>, usize> =
+            (0..=255u8).map(|b| (vec![b], usize::from(b))).collect();
+        let mut next = 258;
+        let mut out = Vec::new();
+        let (mut acc, mut bits) = (0u64, 0u32);
+        // The reader's table lags one entry behind, except right after a
+        // clear: it adds an entry only on the code after.
+        let mut put = |code: usize, size: usize, out: &mut Vec<u8>| {
+            let width = match size + usize::from(early_change) {
+                2048.. => 12,
+                1024.. => 11,
+                512.. => 10,
+                _ => 9,
+            };
+            acc = acc << width | code as u64;
+            bits += width;
+            while bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        };
+        put(256, next, &mut out);
+        let mut fresh = true;
+        let size = |next: usize, fresh: bool| if fresh { next } else { next - 1 };
+        let mut word: Vec<u8> = Vec::new();
+        for &b in bytes {
+            let mut longer = word.clone();
+            longer.push(b);
+            if table.contains_key(&longer) {
+                word = longer;
+                continue;
+            }
+            put(table[&word], size(next, fresh), &mut out);
+            fresh = false;
+            if next < 4094 {
+                table.insert(longer, next);
+                next += 1;
+            } else {
+                put(256, size(next, fresh), &mut out);
+                table.retain(|k, _| k.len() == 1);
+                next = 258;
+                fresh = true;
+            }
+            word = vec![b];
+        }
+        if !word.is_empty() {
+            put(table[&word], size(next, fresh), &mut out);
+            fresh = false;
+            next += 1;
+        }
+        put(257, size(next, fresh), &mut out);
+        if bits > 0 {
+            out.push((acc << (8 - bits)) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn decoders_give_exact_sizes_and_stop_at_the_cap() {
+        let zeros = vec![0u8; 3 << 20];
+        let exact = |data: &[u8], filters: &[Filter]| decode(data, filters, u64::MAX).unwrap();
+        // Flate with and without a zlib header, at a high ratio.
+        assert_eq!(exact(&zlib(&zeros), &[Filter::FlateDecode]).len, 3 << 20);
+        assert_eq!(exact(&deflate(&zeros), &[Filter::FlateDecode]).len, 3 << 20);
+        // Flate twice: the first result is inflated again, and both count.
+        let twice = zlib(&zlib(&zeros));
+        let both = exact(&twice, &[Filter::FlateDecode, Filter::FlateDecode]);
+        assert_eq!(both.len, 3 << 20);
+        assert_eq!(both.produced, zlib(&zeros).len() as u64 + (3 << 20));
+        // The raw inflate stops before the zlib checksum.
+        assert_eq!(both.consumed, twice.len() - 4);
+        // Image filters after it stop decoding; before nothing is decoded.
+        let image = exact(&zlib(&zeros), &[Filter::FlateDecode, Filter::DctDecode]);
+        assert_eq!(image.len, 3 << 20);
+        assert_eq!(exact(b"jpeg", &[Filter::DctDecode]).produced, 0);
+        // The cap is the most allowed, at every decoder.
+        let at = |data: &[u8], filters: &[Filter], cap| decode(data, filters, cap).is_ok();
+        assert!(at(&zlib(&zeros), &[Filter::FlateDecode], 3 << 20));
+        assert!(!at(&zlib(&zeros), &[Filter::FlateDecode], (3 << 20) - 1));
+        let runs = [129u8, 7].repeat(10);
+        assert!(at(&runs, &[Filter::RunLengthDecode], 1280));
+        assert!(!at(&runs, &[Filter::RunLengthDecode], 1279));
+        assert!(at(b"zz~>", &[Filter::Ascii85Decode], 8));
+        assert!(!at(b"zz~>", &[Filter::Ascii85Decode], 7));
+        let text: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let packed = lzw_encode(&text, true);
+        assert!(at(&packed, &[Filter::LzwDecode], 20_000));
+        assert!(!at(&packed, &[Filter::LzwDecode], 19_999));
+    }
+
+    #[test]
+    // Test data is the low byte of a hash on purpose.
+    #[allow(clippy::cast_possible_truncation)]
+    fn lzw_reads_every_code_width_and_both_early_change_settings() {
+        // Varied data fills the table past 512, 1024 and 2048 entries and
+        // clears it, so every width is read.
+        let text: Vec<u8> = (0..60_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for early in [true, false] {
+            let packed = lzw_encode(&text, early);
+            let step = lzw(&packed, u64::MAX, true).unwrap();
+            assert!(
+                matches!(&step.out, Output::Kept(b) if *b == text),
+                "early {early}"
+            );
+            assert_eq!(step.consumed, packed.len());
+            // Data after the end code is not read.
+            let mut longer = packed.clone();
+            longer.extend_from_slice(&[0xff; 64]);
+            assert_eq!(lzw(&longer, u64::MAX, false).unwrap().out.len(), 60_000);
+        }
+    }
+
+    #[test]
+    fn run_length_and_ascii_decoders_stop_at_their_ends() {
+        let rl = run_length(&[1, b'a', b'b', 128, 0, b'c'], u64::MAX, true).unwrap();
+        assert!(matches!(&rl.out, Output::Kept(b) if b == b"ab"));
+        assert_eq!(rl.consumed, 4);
+        let hex = ascii_hex(b"41 42>4344");
+        assert_eq!(kept(hex), b"AB");
+        assert_eq!(ascii_hex(b"4142>43").consumed, 5);
+        assert_eq!(ascii_hex(b"4142").consumed, 4);
+        // `z` only stands for zeros between groups.
+        assert_eq!(kept(ascii_85(b"!!!!!z~>", 100).unwrap()), [0; 8]);
+        assert_eq!(kept(ascii_85(b"!!z~>", 100).unwrap()), [0; 1]);
+        assert_eq!(ascii_85(b"87cURD]~>x", 100).unwrap().consumed, 8);
+        // A final group of one character gives nothing.
+        assert_eq!(kept(ascii_85(b"87cURD~>", 100).unwrap()), b"Hell");
+        assert_eq!(kept(ascii_85(b"87cURD]~>", 100).unwrap()), b"Hello");
+    }
+
+    #[test]
+    fn blanks_after_a_keyword_outside_an_object_still_refuse() {
+        assert!(refused(b"junk << >>stream \t\nx\nendstream\n"));
+        assert!(refused(b"junk << >>stream\t\r\nx\nendstream\n"));
+    }
 }

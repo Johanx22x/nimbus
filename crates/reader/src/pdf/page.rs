@@ -525,4 +525,50 @@ mod tests {
         assert_eq!(samples, [255, 0, 255, 0, 255, 0]);
         assert!(super::samples(&[0; 5], 3, 2, 3, false).is_none());
     }
+
+    #[test]
+    fn sizes_are_checked_side_by_side_and_in_pixels() {
+        let limits = ImageLimits {
+            max_pixels: 100,
+            max_side: 20,
+            ..ImageLimits::default()
+        };
+        let fits = |w, h| check_size(w, h, &limits).is_ok();
+        assert!(fits(20, 5) && fits(5, 20) && fits(10, 10));
+        assert!(!fits(20, 6) && !fits(6, 20));
+        assert!(!fits(21, 1) && !fits(1, 21));
+        assert!(!fits(0, 1) && !fits(1, 0));
+    }
+
+    #[test]
+    fn jpeg_markers_before_the_frame_are_skipped() {
+        // A frame header of 4 × 6 pixels and 3 components (one listed).
+        let frame = |kind: u8| {
+            vec![
+                0xFF, kind, 0x00, 0x0B, 0x08, 0x00, 0x04, 0x00, 0x06, 0x03, 0x01, 0x11, 0x00,
+            ]
+        };
+        let mut jpeg = vec![0xFF, 0xD8];
+        // An application segment, fill bytes and a restart marker.
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0xAA, 0xBB, 0xFF, 0xFF, 0xD0]);
+        let mut progressive = jpeg.clone();
+        progressive.extend(frame(0xC2));
+        assert!(jpeg_matches(&progressive, 6, 4, 3));
+        // An arithmetic or lossless frame first: rendered, whatever follows.
+        for kind in [0xC3, 0xC9, 0xCF] {
+            let mut other = jpeg.clone();
+            other.extend(frame(kind));
+            other.extend(frame(0xC0));
+            assert!(!jpeg_matches(&other, 6, 4, 3), "{kind:x}");
+        }
+        // A frame too short to hold its size, or not 8-bit.
+        let mut short = jpeg.clone();
+        short.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x06, 0x08, 0x00, 0x04, 0x00]);
+        assert!(!jpeg_matches(&short, 6, 4, 3));
+        let mut twelve = jpeg.clone();
+        let mut f = frame(0xC0);
+        f[4] = 12;
+        twelve.extend(f);
+        assert!(!jpeg_matches(&twelve, 6, 4, 3));
+    }
 }
