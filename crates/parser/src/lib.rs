@@ -10,11 +10,14 @@
 //! scores parsed manga release names against a work's titles and
 //! compares what they cover with the library; [`episodes`] turns parsed
 //! anime numbers into the domain's episode types; [`episode_match`]
-//! says which tracker entry and episodes an anime release covers.
+//! says which tracker entry and episodes an anime release covers;
+//! [`languages`] reads the audio and subtitle languages of an anime
+//! release name.
 
 pub mod anime;
 pub mod episode_match;
 pub mod episodes;
+pub mod languages;
 pub mod manga;
 pub mod matching;
 pub mod release;

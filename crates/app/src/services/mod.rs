@@ -7,6 +7,7 @@
 
 pub mod activity;
 pub mod airing;
+pub mod anime;
 pub mod catalog;
 pub mod catalog_cache;
 #[cfg(test)]

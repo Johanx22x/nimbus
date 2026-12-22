@@ -168,3 +168,8 @@ maintainer. Its files carry the plain MPL-2.0 header, without the
   episode matcher, which gets the release's season hint
   (`AnimeMatch::season_hint`), including a numeral the parser left in
   the title.
+- 2026-12-22, anime Play: [ADR 0030](0030-play-picks-a-release-on-its-own.md)
+  amends "the user always picks" for one-click Play of an anime
+  episode only: Play picks a release on its own when every filter
+  passes, and opens the list otherwise. Download, and manga, keep the
+  list.
