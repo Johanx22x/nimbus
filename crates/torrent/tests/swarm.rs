@@ -148,6 +148,64 @@ fn slow_a_magnet_link_downloads_the_selected_volume_and_resumes() {
     assert_eq!(resumed.have_bytes, fx.files[1].1.len() as u64);
 }
 
+/// A download whose last selected file shares a piece with an empty file
+/// before it reaches 100%. librqbit 9.1.0 credits a finished piece only
+/// to the files up to the first one that does not touch it, so an empty
+/// file in the middle of a piece leaves the next file short of that
+/// piece in its per-file counts for as long as the torrent runs: the
+/// download sat just under 100% for good, though every piece was there.
+#[test]
+fn slow_a_volume_after_an_empty_file_counts_in_full() {
+    let temp = tempfile::tempdir().expect("temp");
+    // 16 KiB pieces: the first volume ends inside the second piece, the
+    // empty file sits there too, and the second volume starts there.
+    let first = common::noise(60, 20_000);
+    let second = common::noise(61, 30_000);
+    let files: Vec<(Vec<&str>, Vec<u8>)> = vec![
+        (vec!["Example Manga v01.cbz"], first.clone()),
+        (vec!["empty.txt"], Vec::new()),
+        (vec!["Example Manga v02.cbz"], second.clone()),
+    ];
+    let refs: Vec<(&[&str], &[u8])> = files
+        .iter()
+        .map(|(p, b)| (p.as_slice(), b.as_slice()))
+        .collect();
+    let torrent = common::v1_multi("Example Manga", &refs);
+    let seed = seeder(&temp.path().join("seeder"), &torrent, &files);
+    let seed_addr = seed.listen_addr().expect("seeder listens");
+
+    let leech = session(&temp.path().join("leecher"), NetworkSettings::local_only());
+    let meta = leech
+        .inspect(
+            Source::from_torrent(&torrent).expect("valid"),
+            &InspectOptions::default(),
+        )
+        .expect("inspect");
+    let hash = meta.info_hashes.primary();
+    leech
+        .add(AddRequest {
+            metainfo: meta,
+            selected: vec![0, 2],
+            paused: false,
+            peers: vec![seed_addr],
+            seeding: None,
+        })
+        .expect("add");
+    let done = wait_for(&leech, hash, WAIT, "download", |s| {
+        s.state == TorrentState::Seeding
+    });
+    let folder = leech.root().join(hash.to_string());
+    assert_eq!(
+        fs::read(folder.join("Example Manga v02.cbz")).expect("volume"),
+        second
+    );
+    assert_eq!(done.selected_bytes, (first.len() + second.len()) as u64);
+    assert_eq!(done.have_bytes, done.selected_bytes, "{done:?}");
+    assert!(done.is_finished());
+    leech.shutdown();
+    seed.shutdown();
+}
+
 /// Metadata fetched for a magnet link goes through our validator, not
 /// only librqbit's: a raw librqbit seeder offers a torrent with a newline
 /// in a file name, which librqbit accepts (spike S3, finding 8).
@@ -268,6 +326,64 @@ fn download(root: &Path, seed: &Session, network: NetworkSettings, torrent: &[u8
     let took = started.elapsed();
     leech.shutdown();
     took
+}
+
+/// A hybrid torrent with a file larger than a piece: added from its file
+/// (which has its `piece layers`), restarted from the copy the engine
+/// saved without them, and fetched by magnet link, whose metadata never
+/// has them. librqbit checks the v1 pieces, so the data is still checked:
+/// a leecher ends with the seeder's bytes.
+#[test]
+fn slow_a_hybrid_torrent_seeds_restarts_and_downloads_by_magnet() {
+    let temp = tempfile::tempdir().expect("temp");
+    let data = common::cbz(40, 6);
+    assert!(data.len() > 2 * common::PIECE);
+    let name = "Example Manga v03.cbz";
+    let torrent = common::hybrid_single(name, &data, true);
+    // Strict where a file comes from outside: no layers, no torrent.
+    assert_eq!(
+        Source::from_torrent(&common::hybrid_single(name, &data, false)).err(),
+        Some(EngineError::Metainfo(MetainfoError::Missing(
+            "piece layers"
+        )))
+    );
+    let seed = seeder(
+        &temp.path().join("seeder"),
+        &torrent,
+        &[(vec![name], data.clone())],
+    );
+    let seed_addr = seed.listen_addr().expect("seeder listens");
+    let hash = Source::from_torrent(&torrent).expect("valid").info_hash();
+    let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{hash}")).expect("magnet");
+
+    let root = temp.path().join("leecher");
+    let leech = session(&root, NetworkSettings::local_only());
+    let meta = leech
+        .inspect(
+            Source::Magnet(magnet),
+            &InspectOptions {
+                peers: vec![seed_addr],
+                ..InspectOptions::default()
+            },
+        )
+        .expect("metadata from the seeder");
+    assert!(meta.info_hashes.v2().is_some());
+    leech
+        .add(AddRequest {
+            metainfo: meta,
+            selected: vec![0],
+            paused: false,
+            peers: vec![seed_addr],
+            seeding: None,
+        })
+        .expect("add");
+    wait_for(&leech, hash, WAIT, "download", |s| {
+        s.state == TorrentState::Seeding
+    });
+    assert_eq!(
+        fs::read(root.join(hash.to_string()).join(name)).expect("volume"),
+        data
+    );
 }
 
 /// An upload cap set on a running seeder holds its upload, with no

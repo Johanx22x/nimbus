@@ -156,7 +156,15 @@ impl TrackedHost for RemoteWorkView {
             && let PageState::Ready(d) = self.tracked.state()
         {
             let media = d.card.media.clone();
-            self.services.update(cx, |s, _| s.note_work(&media));
+            let key = tracker::sync::WorkKey {
+                kind: media.kind,
+                id: media.id,
+            };
+            let cover = covers::best(&d.card.cover);
+            self.services.update(cx, |s, _| {
+                s.note_work(&media);
+                s.note_cover(key, cover);
+            });
         }
     }
 }

@@ -363,7 +363,13 @@ impl SettingsView {
             &fits.map(|(_, id)| (id, cx.t(id))),
             fits.iter().position(|(f, _)| *f == reader.fit).unwrap_or(0),
             cx,
-            move |ix, cx| Prefs::update(cx, |s| s.reader.fit = fits[ix].0),
+            move |ix, cx| {
+                Prefs::update(cx, |s| {
+                    s.reader.fit = fits[ix].0;
+                    // A new default holds for every mode again.
+                    s.reader_layout.fits.clear();
+                });
+            },
         );
         div()
             .flex()

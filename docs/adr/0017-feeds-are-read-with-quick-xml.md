@@ -5,7 +5,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # ADR-0017: Read feeds with quick-xml and our own mapping
 
-- **Status:** Proposed
+- **Status:** Accepted by the maintainer's delegation, 2026-12-22, as
+  built and in use in M2
 - **Date:** 2026-12-18
 - **Type:** Two-way door: the parser is one module (`sources::feed`)
   behind a neutral `Feed` and `FeedItem`; swapping the XML layer changes

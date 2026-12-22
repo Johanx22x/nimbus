@@ -198,6 +198,48 @@ impl Metainfo {
     ///
     /// See [`MetainfoError`].
     pub fn from_torrent_with(bytes: &[u8], limits: &Limits) -> Result<Self, MetainfoError> {
+        Self::parse_torrent(bytes, limits, true)
+    }
+
+    /// Validates a .torrent Teno wrote itself with [`Metainfo::to_torrent`]
+    /// (the engine's saved copy, the database's) from metainfo it had
+    /// already validated, under [`Metainfo::SAVED_LIMITS`].
+    ///
+    /// Checked as [`Metainfo::from_torrent_with`] checks a file, except
+    /// that `piece layers` may be missing, since [`Metainfo::to_torrent`]
+    /// does not keep them and metadata fetched for a magnet link never
+    /// has them. Layers that are there are still checked. Nothing is lost
+    /// by it: the engine checks a hybrid torrent's data against its v1
+    /// pieces, and refuses a v2-only one. Never use it on a file from
+    /// outside: that is [`Metainfo::from_torrent`].
+    ///
+    /// # Errors
+    ///
+    /// See [`MetainfoError`].
+    pub fn from_saved(bytes: &[u8]) -> Result<Self, MetainfoError> {
+        Self::from_saved_with(bytes, &Self::SAVED_LIMITS)
+    }
+
+    /// The caps a .torrent [`Metainfo::to_torrent`] wrote is read back
+    /// under: the defaults, with room for the trackers it adds.
+    pub const SAVED_LIMITS: Limits = Limits {
+        max_bytes: Limits::DEFAULT.max_bytes + 64 * 1024,
+        ..Limits::DEFAULT
+    };
+
+    /// [`Metainfo::from_saved`] under `limits`; inside the crate, also
+    /// for the .torrent librqbit builds from metadata fetched for a
+    /// magnet link (BEP 9), which is only the info dictionary and the
+    /// magnet's trackers, so has no `piece layers` either.
+    pub(crate) fn from_saved_with(bytes: &[u8], limits: &Limits) -> Result<Self, MetainfoError> {
+        Self::parse_torrent(bytes, limits, false)
+    }
+
+    fn parse_torrent(
+        bytes: &[u8],
+        limits: &Limits,
+        require_layers: bool,
+    ) -> Result<Self, MetainfoError> {
         if bytes.len() > limits.max_bytes {
             return Err(MetainfoError::TooLarge);
         }
@@ -210,7 +252,8 @@ impl Metainfo {
         let mut metainfo = validate_info(info, limits)?;
         if let Some(layers) = root.get("piece layers") {
             check_piece_layers(layers, info, metainfo.piece_length)?;
-        } else if metainfo.info_hashes.v2().is_some()
+        } else if require_layers
+            && metainfo.info_hashes.v2().is_some()
             && metainfo
                 .files
                 .iter()
@@ -256,7 +299,9 @@ impl Metainfo {
 
     /// A minimal .torrent for the engine: the trackers that passed, then
     /// the info dictionary as received. Nothing else from the original
-    /// file is kept.
+    /// file is kept, `piece layers` included: a v2 torrent with a file
+    /// larger than a piece then fails [`Metainfo::from_torrent`], and is
+    /// read back with [`Metainfo::from_saved`].
     #[must_use]
     pub fn to_torrent(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.info.len() + 64);

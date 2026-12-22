@@ -133,12 +133,25 @@ impl Magnet {
         }
 
         let info_hashes = InfoHashes::new(v1, v2).ok_or(MagnetError::MissingHash)?;
-        Ok(Self {
+        let mut magnet = Self {
             info_hashes,
             display_name,
             trackers,
             dropped,
-        })
+        };
+        // The rebuilt link escapes what this one may have carried bare,
+        // three bytes for one, so it can outgrow the cap: the trackers it
+        // has no room for are dropped, last first, so that it can be
+        // stored and parsed again.
+        let mut len = magnet.to_link().len();
+        while len > MAX_MAGNET_BYTES {
+            let Some(last) = magnet.trackers.pop() else {
+                break;
+            };
+            len -= "&tr=".len() + encoded_len(&last);
+            magnet.dropped += 1;
+        }
+        Ok(magnet)
     }
 
     /// The info hashes: at least one.
@@ -156,7 +169,8 @@ impl Magnet {
     }
 
     /// `tr` URLs that passed [`check_tracker`], in order, without
-    /// repeats, at most [`MAX_TRACKERS`].
+    /// repeats, at most [`MAX_TRACKERS`], and only as many as
+    /// [`Magnet::to_link`] has room for.
     #[must_use]
     pub fn trackers(&self) -> &[String] {
         &self.trackers
@@ -171,7 +185,8 @@ impl Magnet {
 
     /// The link rebuilt from what was kept: the hashes, the display name
     /// and the trackers, nothing else. This is the link to store and to
-    /// hand to the engine.
+    /// hand to the engine; it is never longer than [`MAX_MAGNET_BYTES`]
+    /// and parses back to the same magnet.
     #[must_use]
     pub fn to_link(&self) -> String {
         let mut out = String::from("magnet:?");
@@ -310,10 +325,22 @@ fn decode(text: &str) -> Result<String, MagnetError> {
     String::from_utf8(out).map_err(|_| MagnetError::BadEncoding)
 }
 
+/// Whether `byte` is an RFC 3986 unreserved character, kept bare.
+fn unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+/// The length of `text` once [`encode_into`] escapes it.
+fn encoded_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| if unreserved(b) { 1 } else { 3 })
+        .sum()
+}
+
 /// Percent-encodes everything but the RFC 3986 unreserved characters.
 fn encode_into(text: &str, out: &mut String) {
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+        if unreserved(byte) {
             out.push(char::from(byte));
         } else {
             out.push('%');
@@ -398,6 +425,24 @@ mod tests {
         assert_eq!(again.info_hashes(), m.info_hashes());
         assert_eq!(again.display_name(), Some("A & B"));
         assert_eq!(again.trackers(), m.trackers());
+    }
+
+    #[test]
+    fn a_rebuilt_link_always_fits_the_cap() {
+        // Characters a link may carry bare are escaped when it is rebuilt,
+        // three bytes each: trackers that would not fit are dropped.
+        let path = "/".repeat(900);
+        let mut link = format!("magnet:?xt=urn:btih:{HEX}");
+        for i in 0..8 {
+            let _ = write!(link, "&tr=udp://t{i}.example:1{path}");
+        }
+        assert!(link.len() <= MAX_MAGNET_BYTES);
+        let m = Magnet::parse(&link).unwrap();
+        let rebuilt = m.to_link();
+        assert!(rebuilt.len() <= MAX_MAGNET_BYTES, "{}", rebuilt.len());
+        let again = Magnet::parse(&rebuilt).unwrap();
+        assert_eq!(again.trackers(), m.trackers());
+        assert_eq!(m.trackers().len() + m.dropped(), 8);
     }
 
     #[test]

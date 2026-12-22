@@ -316,7 +316,7 @@ pub(crate) mod testing {
     /// The sidebar's and the dock's widths in a window `window` wide with
     /// the reader docked as wide as it can be dragged.
     pub(crate) fn docked(window: f32) -> (Pixels, Pixels) {
-        let dock = crate::reader_view::clamp_dock(crate::reader_view::DOCK_MAX, window);
+        let dock = crate::reader_view::clamp_dock(f32::INFINITY, window);
         let theme = crate::theme::Theme::shelf_dark("sans-serif".into());
         let sidebar = crate::ui::sidebar::width_at(gpui::px(window), &theme);
         (sidebar, gpui::px(dock))
@@ -410,7 +410,7 @@ mod tests {
         );
         // At the minimum window with the dock open as wide as it may be.
         let (w, _) = MIN_WINDOW;
-        let dock = crate::reader_view::clamp_dock(crate::reader_view::DOCK_MAX, w);
+        let dock = crate::reader_view::clamp_dock(f32::INFINITY, w);
         let area = px(w - dock) - l.sidebar;
         let cb = ContentBox::new(area, px(w), &t);
         assert!(cb.width >= px(160.0), "{cb:?}");
@@ -419,7 +419,7 @@ mod tests {
 
         // Under the full sidebar's width the icons alone leave the room.
         for w in [400.0, 600.0, 819.0] {
-            let dock = crate::reader_view::clamp_dock(crate::reader_view::DOCK_MAX, w);
+            let dock = crate::reader_view::clamp_dock(f32::INFINITY, w);
             let area = px(w - dock) - crate::ui::sidebar::width_at(px(w), &t);
             let cb = ContentBox::new(area, px(w), &t);
             assert!(cb.width >= px(160.0) - px(0.01), "{w}: {cb:?}");
