@@ -252,6 +252,10 @@ pub struct WorkView {
     /// The tracker's page of the work and its sections, when it has an
     /// entry there.
     tracked: Tracked,
+    /// Chapters are read at once, for tests: the read lands before the
+    /// next frame, as it may in the app.
+    #[cfg(test)]
+    inline_reads: bool,
     /// The entry's controls, for a work the tracker knows.
     entry_header: Entity<EntryHeader>,
     /// "Find volumes", which takes focus back when its panel closes.
@@ -345,6 +349,8 @@ impl WorkView {
             scroll,
             load: None,
             tracked,
+            #[cfg(test)]
+            inline_reads: false,
             find_focus: cx.focus_handle().tab_stop(true),
         }
     }
@@ -473,26 +479,42 @@ impl WorkView {
             return;
         };
         self.loading = true;
+        #[cfg(test)]
+        if self.inline_reads {
+            self.load = None;
+            let rows = model::load_chapters(&store, id);
+            self.chapters_read(id, rows, cx);
+            return;
+        }
         let read = cx
             .background_executor()
             .spawn(async move { model::load_chapters(&store, id) });
         self.load = Some(cx.spawn(async move |this, cx| {
             let rows = read.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.local_id() != Some(id) {
-                    return;
-                }
-                this.loading = false;
-                match rows {
-                    Ok(rows) => {
-                        this.chapters = rows;
-                        this.rows = None;
-                    }
-                    Err(e) => tracing::warn!("cannot read the chapters: {e}"),
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.chapters_read(id, rows, cx));
         }));
+    }
+
+    /// The chapters of `id` were read: listed, unless the page moved on
+    /// to another work meanwhile.
+    fn chapters_read(
+        &mut self,
+        id: domain::ids::WorkId,
+        rows: storage::Result<Vec<ChapterRow>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.local_id() != Some(id) {
+            return;
+        }
+        self.loading = false;
+        match rows {
+            Ok(rows) => {
+                self.chapters = rows;
+                self.rows = None;
+            }
+            Err(e) => tracing::warn!("cannot read the chapters: {e}"),
+        }
+        cx.notify();
     }
 
     /// The work open, as the "Edit entry" dialog names it.
