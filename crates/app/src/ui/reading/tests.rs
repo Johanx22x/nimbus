@@ -707,6 +707,16 @@ fn the_reader_layout_is_kept_for_the_next_session(cx: &mut TestAppContext) {
         .cx
         .update(|_, cx| Prefs::settings(cx).reader_layout.clone());
     assert_eq!(stored.dock_width, Some(width));
+    // The mini card's size.
+    app.present(Presentation::Mini);
+    view.update(app.cx, |v, cx| {
+        v.set_mini_size(crate::reader_view::MiniSize::Large, cx);
+    });
+    app.draw();
+    let stored = app
+        .cx
+        .update(|_, cx| Prefs::settings(cx).reader_layout.clone());
+    assert_eq!(stored.mini_width, Some(440.0));
     app.present(Presentation::Full);
     app.keys("escape");
     assert!(app.view().is_none(), "the reader stayed open");
@@ -718,6 +728,7 @@ fn the_reader_layout_is_kept_for_the_next_session(cx: &mut TestAppContext) {
     );
     assert_eq!(view.read_with(app.cx, |v, _| v.fit()), Fit::Width);
     assert!((view.read_with(app.cx, |v, _| v.dock_width()) - width).abs() < 0.5);
+    assert!((view.read_with(app.cx, |v, _| v.mini_width()) - 440.0).abs() < 0.5);
 }
 
 #[test]
@@ -731,6 +742,17 @@ fn a_stored_layout_reads_back_and_unknown_fits_fall_back() {
     // Only what differs from the default is written.
     assert_eq!(stored.fits.len(), 2, "{stored:?}");
     assert_eq!(layout_of(&stored, Fit::Page), layout);
+    // The mini card's corner and size.
+    layout.corner = crate::reader_view::Corner::TopLeft;
+    layout.mini_width = 320.0;
+    store_layout(layout, Fit::Page, &mut stored);
+    assert_eq!(stored.mini_corner.as_deref(), Some("top-left"));
+    assert_eq!(layout_of(&stored, Fit::Page), layout);
+    stored.mini_corner = Some("middle".into());
+    assert_eq!(
+        layout_of(&stored, Fit::Page).corner,
+        crate::reader_view::Corner::BottomRight
+    );
     // A name from a newer version reads as the default.
     stored.fits.insert("single".into(), "zoomed-to-fill".into());
     assert_eq!(layout_of(&stored, Fit::Width).fits[0], Fit::Width);

@@ -44,7 +44,10 @@ use crate::{
     images::ImageCache,
     nav::WorkKey,
     prefs::Prefs,
-    reader_view::{Book, DOCK_DEFAULT, Fit, Layout, Mode, Presentation, ReaderEvent, ReaderView},
+    reader_view::{
+        Book, Corner, DOCK_DEFAULT, Fit, Layout, MiniSize, Mode, Presentation, ReaderEvent,
+        ReaderView,
+    },
     services::{
         Services, library,
         model::{self, ChapterRow},
@@ -154,6 +157,14 @@ pub fn fit_of(fit: PageFit) -> Fit {
     }
 }
 
+/// The names the settings file gives the mini card's corners.
+const CORNER_KEYS: [(Corner, &str); 4] = [
+    (Corner::TopLeft, "top-left"),
+    (Corner::TopRight, "top-right"),
+    (Corner::BottomLeft, "bottom-left"),
+    (Corner::BottomRight, "bottom-right"),
+];
+
 /// The names the settings file gives fits.
 const FIT_KEYS: [(Fit, &str); 4] = [
     (Fit::Page, "page"),
@@ -184,6 +195,12 @@ pub fn layout_of(stored: &ReaderLayout, default: Fit) -> Layout {
         fits,
         immersive: stored.immersive,
         dock_width: stored.dock_width.unwrap_or(DOCK_DEFAULT),
+        mini_width: stored.mini_width.unwrap_or(MiniSize::Small.width()),
+        corner: stored
+            .mini_corner
+            .as_deref()
+            .and_then(|key| CORNER_KEYS.iter().find(|(_, k)| *k == key))
+            .map_or_else(Corner::default, |(corner, _)| *corner),
     }
 }
 
@@ -204,6 +221,13 @@ pub fn store_layout(layout: Layout, default: Fit, stored: &mut ReaderLayout) {
     #[allow(clippy::float_cmp)]
     let width = (layout.dock_width != DOCK_DEFAULT).then_some(layout.dock_width);
     stored.dock_width = width;
+    #[allow(clippy::float_cmp)]
+    let mini = (layout.mini_width != MiniSize::Small.width()).then_some(layout.mini_width);
+    stored.mini_width = mini;
+    stored.mini_corner = (layout.corner != Corner::default())
+        .then(|| CORNER_KEYS.iter().find(|(c, _)| *c == layout.corner))
+        .flatten()
+        .map(|(_, key)| (*key).to_owned());
 }
 
 /// The stored mode for the reader's.

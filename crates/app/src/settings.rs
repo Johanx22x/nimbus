@@ -440,6 +440,28 @@ pub struct ReaderLayout {
         skip_serializing_if = "Option::is_none"
     )]
     pub dock_width: Option<f32>,
+    /// The mini card's width in logical pixels; `None` for the default.
+    #[serde(
+        deserialize_with = "lenient_width",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mini_width: Option<f32>,
+    /// The corner the mini card rests in: `top-left`, `top-right`,
+    /// `bottom-left` or `bottom-right`; `None`, or a name this version
+    /// does not know, for the default.
+    #[serde(
+        deserialize_with = "lenient_word",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mini_corner: Option<String>,
+}
+
+/// A word as saved; anything else reads as none.
+fn lenient_word<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Stored::deserialize(d)? {
+        Stored::Word(word) => Some(word),
+        _ => None,
+    })
 }
 
 /// A width in logical pixels as saved; anything but a positive number

@@ -12,10 +12,10 @@ use gpui::{
 };
 
 use super::{
-    CloseReader, DOCK_STEP, Edge, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, Mode, NextPage,
-    PageError, PageImage, PageState, PanDown, PanUp, Presentation, PreviousPage, ReaderView,
-    TURN_SLIDE, ToggleImmersive, TurnLeft, TurnRight, ZoomIn, ZoomOut, ZoomReset, bars_animation,
-    clamp_dock, scrub_segments, snap_animation, turn_animation,
+    CloseReader, Corner, DOCK_STEP, Edge, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, MiniSize,
+    Mode, NextPage, PageError, PageImage, PageState, PanDown, PanUp, Presentation, PreviousPage,
+    ReaderView, TURN_SLIDE, ToggleImmersive, TurnLeft, TurnRight, ZoomIn, ZoomOut, ZoomReset,
+    bars_animation, clamp_dock, scrub_segments, snap_animation, turn_animation,
 };
 use crate::{
     i18n::Translate,
@@ -30,12 +30,11 @@ use crate::{
 /// Padding around the mini card's page.
 const MINI_PAD: f32 = 10.0;
 
-/// Height of the mini card's footer.
-const MINI_FOOTER: f32 = 52.0;
+/// How far into the mini card its resize edges reach.
+const MINI_GRIP: f32 = 6.0;
 
-/// The mini reader's card: 230 px wide, a 2:3 page area padded by
-/// [`MINI_PAD`], and the footer.
-pub const MINI_CARD: Extent = Extent::new(230.0, 230.0 * 1.5 + MINI_FOOTER);
+/// The side of the mini card's inner resize corner.
+const MINI_CORNER_GRIP: f32 = 16.0;
 
 /// Height of the full and docked readers' top bar.
 const TOP_BAR: f32 = 64.0;
@@ -78,7 +77,10 @@ impl Render for ReaderView {
             Presentation::Mini => self.render_mini(window, cx),
         };
         self.load_missing(cx);
-        let tracking = self.resizing.is_some() || self.drag.is_some() || self.pan.is_some();
+        let tracking = self.resizing.is_some()
+            || self.drag.is_some()
+            || self.pan.is_some()
+            || self.mini_resize.is_some();
         let view = cx.entity();
         let dock = clamp_dock(self.dock_width, self.window_width);
         div()
@@ -475,9 +477,11 @@ impl ReaderView {
                 this.toggle_immersive(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseReader, _, cx| {
-                // Escape closes the page-fit menu first.
+                // Escape closes an open menu first.
                 if this.fit_menu {
                     this.toggle_fit_menu(cx);
+                } else if this.size_menu {
+                    this.toggle_size_menu(cx);
                 } else {
                     this.close(cx);
                 }
@@ -1390,7 +1394,7 @@ impl ReaderView {
         .bg(c.surface_raised)
         .on_click(cx.listener(|this, _, _, cx| this.page_key(true, cx)));
         div()
-            .h(px(MINI_FOOTER))
+            .h(px(super::MINI_FOOTER))
             .flex_none()
             .px(px(10.0))
             .flex()
@@ -1450,7 +1454,7 @@ impl ReaderView {
             .map(|d| {
                 faded(
                     d,
-                    if self.mini_controls_shown(window, cx) {
+                    if self.mini_controls_shown(window, cx) || self.size_menu {
                         1.0
                     } else {
                         0.0
@@ -1458,6 +1462,21 @@ impl ReaderView {
                 )
             })
             .group_hover("mini-card", |s| s.opacity(1.0))
+            .child(
+                glass_button(
+                    "mini-size",
+                    Icon::Filters,
+                    cx.t("reader-size"),
+                    cx,
+                    cx.listener(|this, _, _, cx| this.toggle_size_menu(cx)),
+                )
+                .child({
+                    let at = std::rc::Rc::clone(&self.size_button);
+                    canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {})
+                        .absolute()
+                        .inset_0()
+                }),
+            )
             .child(glass_button(
                 "expand",
                 Icon::Maximize,
@@ -1503,6 +1522,7 @@ impl ReaderView {
         #[cfg(test)]
         self.cards_drawn.push(self.mini_area.1.w > 0.0);
         let target = self.card_origin(area);
+        let card_size = self.mini_drawn();
         let stage = self.compact_stage(px(MINI_PAD), true, cx);
         let controls = self.mini_controls(window, cx);
         let footer = self.mini_footer(cx);
@@ -1515,8 +1535,8 @@ impl ReaderView {
             .debug_selector(|| "mini-card".into())
             .group("mini-card")
             .absolute()
-            .w(px(MINI_CARD.w))
-            .h(px(MINI_CARD.h))
+            .w(px(card_size.w))
+            .h(px(card_size.h))
             .rounded(theme.radii.xl)
             .overflow_hidden()
             .border_1()
@@ -1531,7 +1551,8 @@ impl ReaderView {
                     cx.notify();
                 }),
             )
-            .child(panel);
+            .child(panel)
+            .children(self.mini_grips(cx));
         let dragging = self.drag.is_some_and(|drag| drag.moved);
         let placed = match (self.snap, snap_animation(cx)) {
             (Some((from, serial)), Some(animation)) if !dragging => card
@@ -1542,12 +1563,144 @@ impl ReaderView {
                 .into_any_element(),
             _ => card.left(px(target.0)).top(px(target.1)).into_any_element(),
         };
+        let menu = self.size_menu.then(|| self.size_menu(cx));
         div()
             .absolute()
             .inset_0()
             .child(measure_area)
             .child(placed)
+            .children(menu)
             .into_any_element()
+    }
+
+    /// The mini card's resize grips: the edges and the corner that face
+    /// away from the corner it rests in, so that it grows into the window.
+    fn mini_grips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = Theme::get(cx).colors;
+        let (top, left) = match self.corner {
+            Corner::TopLeft => (true, true),
+            Corner::TopRight => (true, false),
+            Corner::BottomLeft => (false, true),
+            Corner::BottomRight => (false, false),
+        };
+        // Resting on the left it grows rightwards, at the top downwards.
+        let gx = if left { 1.0 } else { -1.0 };
+        let gy = if top { 1.0 } else { -1.0 };
+        let grip = |id: &'static str, grow: (f32, f32), cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .absolute()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let (x, y) = (event.position.x.as_f32(), event.position.y.as_f32());
+                        this.start_mini_resize(x, y, grow);
+                        cx.notify();
+                    }),
+                )
+                .hover(move |s| s.bg(with_alpha(c.accent, 0.25)))
+        };
+        let side = grip("mini-resize-x", (gx, 0.0), cx)
+            .top_0()
+            .bottom_0()
+            .w(px(MINI_GRIP))
+            .cursor_ew_resize()
+            .map(|d| if left { d.right_0() } else { d.left_0() });
+        let edge = grip("mini-resize-y", (0.0, gy), cx)
+            .left_0()
+            .right_0()
+            .h(px(MINI_GRIP))
+            .cursor_ns_resize()
+            .map(|d| if top { d.bottom_0() } else { d.top_0() });
+        let corner = grip("mini-resize-corner", (gx, gy), cx)
+            .w(px(MINI_CORNER_GRIP))
+            .h(px(MINI_CORNER_GRIP))
+            .map(|d| if left { d.right_0() } else { d.left_0() })
+            .map(|d| if top { d.bottom_0() } else { d.top_0() })
+            .map(|d| {
+                if top == left {
+                    d.cursor_nwse_resize()
+                } else {
+                    d.cursor_nesw_resize()
+                }
+            });
+        vec![
+            side.into_any_element(),
+            edge.into_any_element(),
+            corner.into_any_element(),
+        ]
+    }
+
+    /// The mini card's size menu, under its button.
+    fn size_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let current = self.mini_size();
+        let rows = MiniSize::ALL
+            .into_iter()
+            .map(|size| {
+                let (id, key) = match size {
+                    MiniSize::Small => ("mini-size-small", "reader-size-small"),
+                    MiniSize::Medium => ("mini-size-medium", "reader-size-medium"),
+                    MiniSize::Large => ("mini-size-large", "reader-size-large"),
+                };
+                let el = div()
+                    .id(id)
+                    .debug_selector(move || id.to_owned())
+                    .h(theme.layout.menu_row)
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.0))
+                    .text_size(theme.text.body)
+                    .text_color(c.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(c.surface_raised))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_mini_size(size, cx)))
+                    .child(div().flex_1().child(cx.t(key)))
+                    .when(current == Some(size), |d| {
+                        d.child(icon(Icon::Check, 16.0, c.accent))
+                    });
+                crate::ui::focusable(el, &theme)
+            })
+            .collect::<Vec<_>>();
+        let menu = div()
+            .id("mini-size-menu")
+            .debug_selector(|| "mini-size-menu".into())
+            .w(px(180.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .rounded(theme.radii.card)
+            .bg(c.surface)
+            .border_1()
+            .border_color(c.border_strong)
+            .shadow(theme.shadows.popover.clone())
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // A press on the size button is its own: it closes the menu.
+                let on_button = this
+                    .size_button
+                    .get()
+                    .is_some_and(|b| b.contains(&event.position));
+                if this.size_menu && !on_button {
+                    this.toggle_size_menu(cx);
+                }
+            }))
+            .children(rows);
+        let at = self.size_button.get().unwrap_or_default();
+        gpui::deferred(
+            gpui::anchored()
+                .anchor(gpui::Anchor::TopRight)
+                .attach(at, gpui::Anchor::BottomRight)
+                .offset(gpui::point(px(0.0), px(6.0)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(menu),
+        )
+        .with_priority(1)
+        .into_any_element()
     }
 }
 

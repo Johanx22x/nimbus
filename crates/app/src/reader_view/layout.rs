@@ -251,6 +251,62 @@ pub fn corner_origin(corner: Corner, card: Extent, area: Extent) -> (f32, f32) {
     }
 }
 
+/// Height of the mini card's footer.
+pub const MINI_FOOTER: f32 = 52.0;
+
+/// The mini card's page area is this many times as tall as it is wide.
+pub const MINI_ASPECT: f32 = 1.5;
+
+/// The narrowest the mini card gets.
+pub const MINI_MIN: f32 = 200.0;
+
+/// The widest the mini card gets, room allowing.
+pub const MINI_MAX: f32 = 720.0;
+
+/// A size the mini card's menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MiniSize {
+    /// The card's first size.
+    Small,
+    /// Between the two.
+    Medium,
+    /// Large enough to read a page.
+    Large,
+}
+
+impl MiniSize {
+    /// Every size, smallest first.
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    /// The card's width at this size.
+    #[must_use]
+    pub const fn width(self) -> f32 {
+        match self {
+            Self::Small => 230.0,
+            Self::Medium => 320.0,
+            Self::Large => 440.0,
+        }
+    }
+}
+
+/// The mini card `width` wide: its page area keeps [`MINI_ASPECT`], with
+/// the footer under it.
+#[must_use]
+pub const fn mini_card(width: f32) -> Extent {
+    Extent::new(width, width * MINI_ASPECT + MINI_FOOTER)
+}
+
+/// A mini card width kept within [`MINI_MIN`] and [`MINI_MAX`], and small
+/// enough for the card to fit `area` inside its margins; an area too
+/// small for [`MINI_MIN`] gets what fits.
+#[must_use]
+pub fn clamp_mini(width: f32, area: Extent) -> f32 {
+    let wide = area.w - 2.0 * CORNER_MARGIN;
+    let tall = (area.h - 2.0 * CORNER_MARGIN - MINI_FOOTER) / MINI_ASPECT;
+    let max = MINI_MAX.min(wide).min(tall).max(0.0);
+    width.clamp(MINI_MIN.min(max), max)
+}
+
 /// The narrowest the docked reader gets.
 pub const DOCK_MIN: f32 = 320.0;
 /// The widest the docked reader gets, as a share of the window.
@@ -455,6 +511,25 @@ mod tests {
         // A window smaller than the card keeps it at the top left.
         let tiny = Extent::new(100.0, 100.0);
         assert_eq!(corner_origin(Corner::BottomRight, card, tiny), (20.0, 20.0));
+    }
+
+    #[test]
+    fn the_mini_card_keeps_its_page_shape_and_fits_its_area() {
+        let card = mini_card(MiniSize::Small.width());
+        assert_eq!(card, Extent::new(230.0, 230.0 * 1.5 + MINI_FOOTER));
+        let area = Extent::new(1920.0, 1080.0);
+        assert_eq!(clamp_mini(100.0, area), MINI_MIN);
+        assert_eq!(clamp_mini(320.0, area), 320.0);
+        // A tall card stops at the area's height.
+        let tall = clamp_mini(5000.0, area);
+        assert!((mini_card(tall).h - (1080.0 - 2.0 * CORNER_MARGIN)).abs() < 0.01);
+        assert!(tall < MINI_MAX);
+        // A wide, short area: still inside it.
+        let small = Extent::new(300.0, 2000.0);
+        assert_eq!(clamp_mini(5000.0, small), 300.0 - 2.0 * CORNER_MARGIN);
+        assert_eq!(clamp_mini(5000.0, Extent::default()), 0.0);
+        let sizes = MiniSize::ALL.map(MiniSize::width);
+        assert!(sizes.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

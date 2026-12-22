@@ -59,8 +59,9 @@ use reader::{Direction, PageSource};
 
 pub use layout::{
     CORNER_MARGIN, Corner, DOCK_DEFAULT, DOCK_MAX_SHARE, DOCK_MIN, DOCK_STEP, Extent, Fit,
-    MAIN_MIN, Mode, Presentation, SCRUB_SEGMENTS, UNKNOWN_PAGE, WHEEL_TURN_PX, clamp_dock, contain,
-    corner_origin, dock_max, nearest_corner, next_view, page_box, previous_view, scrub_segments,
+    MAIN_MIN, MINI_ASPECT, MINI_FOOTER, MINI_MAX, MINI_MIN, MiniSize, Mode, Presentation,
+    SCRUB_SEGMENTS, UNKNOWN_PAGE, WHEEL_TURN_PX, clamp_dock, clamp_mini, contain, corner_origin,
+    dock_max, mini_card, nearest_corner, next_view, page_box, previous_view, scrub_segments,
     spread_boxes, view_at,
 };
 pub use pages::{PageError, PageImage, PageState, TEXTURE_LIMIT};
@@ -252,6 +253,10 @@ pub struct Layout {
     pub immersive: bool,
     /// The docked reader's width asked for ([`ReaderView::dock_width`]).
     pub dock_width: f32,
+    /// The mini card's width asked for ([`ReaderView::mini_width`]).
+    pub mini_width: f32,
+    /// The corner the mini card rests in.
+    pub corner: Corner,
 }
 
 impl Default for Layout {
@@ -260,6 +265,8 @@ impl Default for Layout {
             fits: [Fit::default(); 3],
             immersive: false,
             dock_width: DOCK_DEFAULT,
+            mini_width: MiniSize::Small.width(),
+            corner: Corner::default(),
         }
     }
 }
@@ -284,6 +291,18 @@ struct Drag {
     /// The card's origin now, inside its area.
     at: (f32, f32),
     moved: bool,
+}
+
+/// A resize of the mini card by one of its edges or its inner corner.
+#[derive(Clone, Copy, Debug)]
+struct MiniResize {
+    /// Where the press began, in window coordinates.
+    start: (f32, f32),
+    /// The card's width drawn when it began.
+    width: f32,
+    /// Which way growing goes: -1 for an edge on the left or the top, 1
+    /// for one on the right or the bottom, 0 for the axis not held.
+    grow: (f32, f32),
 }
 
 /// A press on the page that pans it: the pointer's last position.
@@ -396,6 +415,14 @@ pub struct ReaderView {
     dock_handle_focus: FocusHandle,
 
     corner: Corner,
+    /// The mini card's width asked for; drawn narrower when its area is
+    /// too small ([`clamp_mini`]).
+    mini_width: f32,
+    mini_resize: Option<MiniResize>,
+    /// The mini card's size menu is open.
+    size_menu: bool,
+    /// Where the size button was last drawn, for its menu to hang from.
+    size_button: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     drag: Option<Drag>,
     /// The card's last laid-out area: origin and size.
     mini_area: ((f32, f32), Extent),
@@ -489,6 +516,10 @@ impl ReaderView {
             resizing: None,
             dock_handle_focus: cx.focus_handle(),
             corner: Corner::default(),
+            mini_width: MiniSize::Small.width(),
+            mini_resize: None,
+            size_menu: false,
+            size_button: std::rc::Rc::default(),
             drag: None,
             mini_area: ((0.0, 0.0), Extent::default()),
             snap: None,
@@ -735,6 +766,58 @@ impl ReaderView {
         self.corner
     }
 
+    /// The mini card's width asked for, in logical pixels. It is drawn
+    /// narrower when the window leaves less room ([`clamp_mini`]).
+    #[must_use]
+    pub fn mini_width(&self) -> f32 {
+        self.mini_width
+    }
+
+    /// The mini card's size on screen: as asked, within its area.
+    #[must_use]
+    pub fn mini_drawn(&self) -> Extent {
+        let area = self.mini_area.1;
+        let width = if area.w > 0.0 {
+            clamp_mini(self.mini_width, area)
+        } else {
+            self.mini_width
+        };
+        mini_card(width)
+    }
+
+    /// Gives the mini card one of its menu's sizes, and keeps it.
+    pub fn set_mini_size(&mut self, size: MiniSize, cx: &mut Context<Self>) {
+        self.size_menu = false;
+        self.snap = None;
+        #[allow(clippy::float_cmp)]
+        if self.mini_width != size.width() {
+            self.mini_width = size.width();
+            cx.emit(ReaderEvent::LayoutChanged);
+        }
+        cx.notify();
+    }
+
+    /// The size of the mini card's menu it has now, if it is one of them.
+    #[must_use]
+    pub fn mini_size(&self) -> Option<MiniSize> {
+        let drawn = self.mini_drawn().w;
+        MiniSize::ALL
+            .into_iter()
+            .find(|s| (s.width() - drawn).abs() < 0.5)
+    }
+
+    /// Whether the mini card's size menu is open.
+    #[must_use]
+    pub fn size_menu_open(&self) -> bool {
+        self.size_menu
+    }
+
+    /// Opens or closes the mini card's size menu.
+    pub fn toggle_size_menu(&mut self, cx: &mut Context<Self>) {
+        self.size_menu = !self.size_menu;
+        cx.notify();
+    }
+
     /// Whether the full reader shows its bars: always, unless immersive.
     #[must_use]
     pub fn controls_visible(&self) -> bool {
@@ -778,6 +861,8 @@ impl ReaderView {
             fits: self.fits,
             immersive: self.immersive,
             dock_width: self.dock_width,
+            mini_width: self.mini_width,
+            corner: self.corner,
         }
     }
 
@@ -787,6 +872,9 @@ impl ReaderView {
         self.zoom = 1.0;
         self.immersive = layout.immersive;
         self.dock_width = clamp_dock(layout.dock_width, f32::INFINITY);
+        self.mini_width = layout.mini_width.clamp(MINI_MIN, MINI_MAX);
+        self.corner = layout.corner;
+        self.snap = None;
         self.controls = false;
         cx.notify();
     }
@@ -911,8 +999,10 @@ impl ReaderView {
         self.presentation = presentation;
         self.presentation_serial += 1;
         self.fit_menu = false;
+        self.size_menu = false;
         self.drag = None;
         self.resizing = None;
+        self.mini_resize = None;
         self.snap = None;
         self.pan = None;
         self.page = self.view_of(self.page).start;
@@ -1782,6 +1872,17 @@ impl ReaderView {
         self.resizing = Some((x, drawn, self.dock_width));
     }
 
+    /// Starts resizing the mini card at window position `(x, y)` by the
+    /// handle that grows it along `grow`.
+    fn start_mini_resize(&mut self, x: f32, y: f32, grow: (f32, f32)) {
+        self.snap = None;
+        self.mini_resize = Some(MiniResize {
+            start: (x, y),
+            width: self.mini_drawn().w,
+            grow,
+        });
+    }
+
     /// Starts panning a page larger than the stage, if it is.
     fn start_pan(&mut self, x: f32, y: f32) {
         let strip = self.paging() == Mode::Webtoon;
@@ -1795,6 +1896,19 @@ impl ReaderView {
         if let Some((start, width, _)) = self.resizing {
             // The panel sits on the right: moving left widens it.
             self.dock_width = clamp_dock(width + start - x, self.window_width);
+            cx.notify();
+        }
+        if let Some(resize) = self.mini_resize {
+            // The card keeps its page's shape: the axis moved further
+            // decides, a height turned into the width that gives it.
+            let across = (x - resize.start.0) * resize.grow.0;
+            let down = (y - resize.start.1) * resize.grow.1 / MINI_ASPECT;
+            let by = if across.abs() >= down.abs() {
+                across
+            } else {
+                down
+            };
+            self.mini_width = clamp_mini(resize.width + by, self.mini_area.1);
             cx.notify();
         }
         if let Some(pan) = self.pan.as_mut() {
@@ -1829,13 +1943,23 @@ impl ReaderView {
                 cx.emit(ReaderEvent::LayoutChanged);
             }
         }
+        if let Some(resize) = self.mini_resize.take() {
+            #[allow(clippy::float_cmp)]
+            if resize.width != self.mini_width {
+                cx.emit(ReaderEvent::LayoutChanged);
+            }
+        }
         self.pan = None;
         if let Some(drag) = self.drag.take()
             && drag.moved
         {
             let area = self.mini_area.1;
-            let card = render::MINI_CARD;
-            self.corner = nearest_corner(drag.at.0, drag.at.1, card, area);
+            let card = self.mini_drawn();
+            let corner = nearest_corner(drag.at.0, drag.at.1, card, area);
+            if corner != self.corner {
+                self.corner = corner;
+                cx.emit(ReaderEvent::LayoutChanged);
+            }
             self.snap = Some((drag.at, self.snap.map_or(0, |(_, n)| n + 1)));
         }
         cx.notify();
@@ -1856,7 +1980,7 @@ impl ReaderView {
     fn card_origin(&self, area: Extent) -> (f32, f32) {
         match self.drag {
             Some(drag) if drag.moved => drag.at,
-            _ => corner_origin(self.corner, render::MINI_CARD, area),
+            _ => corner_origin(self.corner, self.mini_drawn(), area),
         }
     }
 }

@@ -86,6 +86,9 @@ impl PageSource for FakeBook {
     }
 }
 
+/// The mini card at its first size.
+const MINI_CARD: Extent = mini_card(MiniSize::Small.width());
+
 const CHAPTER: ChapterId = ChapterId::from_raw(7);
 
 fn book(source: impl PageSource + 'static) -> Book {
@@ -678,9 +681,9 @@ fn the_mini_card_snaps_to_the_nearest_corner(cx: &mut TestAppContext) {
     let area = Extent::new(w, h);
     let corner = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.corner());
     assert_eq!(corner(&mut rig), Corner::BottomRight);
-    let (x, y) = corner_origin(Corner::BottomRight, render::MINI_CARD, area);
+    let (x, y) = corner_origin(Corner::BottomRight, MINI_CARD, area);
     // Grab the card in the middle of its page.
-    let grab = (x + render::MINI_CARD.w / 2.0, y + render::MINI_CARD.h / 2.0);
+    let grab = (x + MINI_CARD.w / 2.0, y + MINI_CARD.h / 2.0);
 
     // A press that barely moves is not a drag.
     rig.mouse_down(grab.0, grab.1);
@@ -698,7 +701,7 @@ fn the_mini_card_snaps_to_the_nearest_corner(cx: &mut TestAppContext) {
         let bounds = rig.cx.debug_bounds("mini-card").expect("the card is drawn");
         (bounds.origin.x.as_f32(), bounds.origin.y.as_f32())
     };
-    let top_left = corner_origin(Corner::TopLeft, render::MINI_CARD, area);
+    let top_left = corner_origin(Corner::TopLeft, MINI_CARD, area);
     assert!(card_at(&mut rig).0 > top_left.0 + 100.0, "no easing");
     rig.cx.executor().advance_clock(SNAP_DURATION * 2);
     rig.draw();
@@ -721,13 +724,13 @@ fn with_reduced_motion_the_card_lands_in_its_corner_at_once(cx: &mut TestAppCont
     rig.update(|reader, cx| reader.set_presentation(Presentation::Mini, cx));
     let (w, h) = rig.viewport();
     let area = Extent::new(w, h);
-    let (x, y) = corner_origin(Corner::BottomRight, render::MINI_CARD, area);
-    let grab = (x + render::MINI_CARD.w / 2.0, y + render::MINI_CARD.h / 2.0);
+    let (x, y) = corner_origin(Corner::BottomRight, MINI_CARD, area);
+    let grab = (x + MINI_CARD.w / 2.0, y + MINI_CARD.h / 2.0);
     rig.mouse_down(grab.0, grab.1);
     rig.mouse_move(w / 2.0 - 200.0, h / 2.0 - 100.0);
     rig.mouse_up(w / 2.0 - 200.0, h / 2.0 - 100.0);
     let bounds = rig.cx.debug_bounds("mini-card").unwrap();
-    let top_left = corner_origin(Corner::TopLeft, render::MINI_CARD, area);
+    let top_left = corner_origin(Corner::TopLeft, MINI_CARD, area);
     assert!((bounds.origin.x.as_f32() - top_left.0).abs() < 0.5);
     assert!((bounds.origin.y.as_f32() - top_left.1).abs() < 0.5);
 }
@@ -1953,4 +1956,154 @@ fn nothing_redraws_while_nothing_changes(cx: &mut TestAppContext) {
     assert_eq!(idle(&mut rig), 0, "the immersive reader redrew at rest");
     rig.update(|r, cx| r.set_mode(Mode::Webtoon, cx));
     assert_eq!(idle(&mut rig), 0, "the strip redrew at rest");
+}
+
+/// Drags from `from` to `to` with the left button.
+fn drag(rig: &mut Rig<'_>, from: (f32, f32), to: (f32, f32)) {
+    rig.mouse_down(from.0, from.1);
+    rig.mouse_move(to.0, to.1);
+    rig.mouse_up(to.0, to.1);
+}
+
+fn center_of(rig: &mut Rig<'_>, name: &'static str) -> (f32, f32) {
+    let b = rig
+        .cx
+        .debug_bounds(name)
+        .unwrap_or_else(|| panic!("{name}"));
+    (b.center().x.as_f32(), b.center().y.as_f32())
+}
+
+#[gpui::test]
+fn the_mini_card_resizes_by_its_inner_edges_keeping_its_shape(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|r, cx| r.set_presentation(Presentation::Mini, cx));
+    let (w, h) = rig.viewport();
+    let card = rig.cx.debug_bounds("mini-card").expect("the card");
+    assert_eq!(card.size.width, px(MINI_CARD.w));
+    // Resting bottom right, its left edge widens it.
+    let grip = center_of(&mut rig, "mini-resize-x");
+    drag(&mut rig, grip, (grip.0 - 100.0, grip.1));
+    let after = rig.cx.debug_bounds("mini-card").expect("the card");
+    assert!(
+        (after.size.width.as_f32() - (MINI_CARD.w + 100.0)).abs() < 0.5,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.size.height.as_f32(),
+        mini_card(after.size.width.as_f32()).h,
+        "the page area kept its shape"
+    );
+    assert!(
+        (after.right() - card.right()).abs() < px(0.5),
+        "it left its corner"
+    );
+    assert!((after.bottom() - card.bottom()).abs() < px(0.5));
+    assert_eq!(rig.count(ReaderEvent::LayoutChanged), 1, "kept on release");
+    assert_eq!(
+        rig.reader.read_with(rig.cx, |r, _| r.corner()),
+        Corner::BottomRight
+    );
+    // The top edge: a height turned into the width that gives it.
+    let grip = center_of(&mut rig, "mini-resize-y");
+    drag(&mut rig, grip, (grip.0, grip.1 - 150.0));
+    let width = rig.reader.read_with(rig.cx, |r, _| r.mini_width());
+    assert!((width - (MINI_CARD.w + 200.0)).abs() < 0.5, "{width}");
+    // The corner, far out: as large as the window lets it be.
+    let grip = center_of(&mut rig, "mini-resize-corner");
+    drag(&mut rig, grip, (0.0, 0.0));
+    let max = clamp_mini(f32::INFINITY, Extent::new(w, h));
+    let width = rig.reader.read_with(rig.cx, |r, _| r.mini_width());
+    assert!((width - max).abs() < 0.5, "{width} vs {max}");
+    let card = rig.cx.debug_bounds("mini-card").expect("the card");
+    assert!(
+        card.top() >= px(CORNER_MARGIN - 0.5) && card.left() >= px(0.0),
+        "{card:?}"
+    );
+    // And far in: no smaller than its least.
+    let grip = center_of(&mut rig, "mini-resize-corner");
+    drag(&mut rig, grip, (w, h));
+    let width = rig.reader.read_with(rig.cx, |r, _| r.mini_width());
+    assert!((width - MINI_MIN).abs() < 0.5, "{width}");
+}
+
+#[gpui::test]
+fn the_mini_cards_size_menu_offers_three_sizes(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|r, cx| r.set_presentation(Presentation::Mini, cx));
+    let open_menu = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.size_menu_open());
+    let button = center_of(&mut rig, "mini-size");
+    rig.cx
+        .simulate_click(point(px(button.0), px(button.1)), Modifiers::none());
+    rig.draw();
+    assert!(open_menu(&mut rig));
+    assert_eq!(
+        rig.reader.read_with(rig.cx, |r, _| r.mini_size()),
+        Some(MiniSize::Small)
+    );
+    for name in ["mini-size-small", "mini-size-medium", "mini-size-large"] {
+        let b = rig
+            .cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name}"));
+        let (w, h) = rig.viewport();
+        assert!(
+            b.right() <= px(w) && b.bottom() <= px(h),
+            "{name} off the window: {b:?}"
+        );
+    }
+    let large = center_of(&mut rig, "mini-size-large");
+    rig.cx
+        .simulate_click(point(px(large.0), px(large.1)), Modifiers::none());
+    rig.draw();
+    assert!(!open_menu(&mut rig));
+    assert_eq!(
+        rig.reader.read_with(rig.cx, |r, _| r.mini_size()),
+        Some(MiniSize::Large)
+    );
+    let card = rig.cx.debug_bounds("mini-card").expect("the card");
+    assert_eq!(card.size.width, px(MiniSize::Large.width()));
+    assert_eq!(rig.count(ReaderEvent::LayoutChanged), 1);
+    // The button moved with the card.
+    let button = center_of(&mut rig, "mini-size");
+    rig.cx
+        .simulate_click(point(px(button.0), px(button.1)), Modifiers::none());
+    rig.draw();
+    assert!(open_menu(&mut rig));
+    rig.keys("escape");
+    assert!(!open_menu(&mut rig));
+    assert_eq!(rig.count(ReaderEvent::Close), 0);
+}
+
+#[gpui::test]
+fn the_mini_card_stays_inside_a_smaller_window(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|r, cx| r.set_presentation(Presentation::Mini, cx));
+    rig.update(|r, cx| r.set_mini_size(MiniSize::Large, cx));
+    for (w, h) in [
+        (360.0, 640.0),
+        (600.0, 500.0),
+        (1280.0, 800.0),
+        (2560.0, 1440.0),
+    ] {
+        rig.cx.simulate_resize(gpui::size(px(w), px(h)));
+        rig.draw();
+        let card = rig.cx.debug_bounds("mini-card").expect("the card");
+        assert!(
+            card.left() >= px(0.0)
+                && card.top() >= px(0.0)
+                && card.right() <= px(w)
+                && card.bottom() <= px(h),
+            "{w}x{h}: {card:?}"
+        );
+        assert_eq!(
+            card.size.height.as_f32(),
+            mini_card(card.size.width.as_f32()).h
+        );
+    }
+    // The size asked for comes back with the room.
+    let card = rig.cx.debug_bounds("mini-card").expect("the card");
+    assert_eq!(card.size.width, px(MiniSize::Large.width()));
+    assert!(
+        (rig.reader.read_with(rig.cx, |r, _| r.mini_width()) - MiniSize::Large.width()).abs() < 0.5
+    );
 }
