@@ -563,3 +563,63 @@ fn a_search_runs_until_every_feed_answered() {
     });
     assert_eq!(r.found.len(), 1);
 }
+
+#[test]
+fn a_split_cour_match_preselects_the_next_season() {
+    // A second season the tracker keeps as two cours: `S2 - 13` is
+    // absolute episode 13 inside season 2's entry, or the season run on
+    // into the next entry from its episode 1. The design preselects the
+    // next season; the user can still pick the other.
+    let chain = fake_chain(&[
+        (1, Some(12), true),
+        (2, Some(12), true),
+        (3, Some(12), true),
+    ]);
+    let on = Episodes::new(SEASON_2, Some(MediaFormat::Tv), None, Some(&chain));
+    let w = AnimeWork::new(&titles("Example Anime"), on.clone());
+    let feeds = Feeds::new();
+    let (_, a) = feeds.add_for("Anime Feed", PLAIN, &[FeedMedia::Anime]);
+    a.put([
+        release("x", "[Example Subs] Example Anime S2 - 13 [1080p]", 1),
+        release(
+            "y",
+            "[Example Subs] Example Anime Season 2 Part 2 - 01 [1080p]",
+            2,
+        ),
+    ]);
+    let mut results = AnimeResults::default();
+    run(
+        &feeds.service,
+        "Example Anime",
+        &w,
+        &Cancel::default(),
+        |u| {
+            results.apply(u);
+        },
+    );
+    let next = placed(vec![span(RemoteId(3), 3, 1, 1)]);
+    for ix in 0..2 {
+        let f = &results.found[ix];
+        assert_eq!(f.episodes.confidence(), Confidence::Ambiguous, "{f:?}");
+        assert_eq!(results.covers(ix), Some(next.clone()), "{ix}");
+        assert_eq!(f.preselected, results.reading(ix));
+    }
+    // `S2 - 13` reads season 2's own entry first: the second reading.
+    assert_eq!(results.reading(0), 1);
+    // A part reads the next entry first already.
+    assert_eq!(results.reading(1), 0);
+    // Another pick still wins.
+    let other = 1 - results.reading(0);
+    assert!(results.choose(0, other));
+    assert_eq!(
+        results.covers(0),
+        Some(placed(vec![span(SEASON_2, 2, 1, 1)]))
+    );
+}
+
+#[test]
+fn an_absolute_or_relative_match_keeps_the_pages_own_reading() {
+    let f = found("[Example Subs] Example Anime - 03 [1080p]", SEASON_2);
+    assert_eq!(f.episodes.confidence(), Confidence::Ambiguous);
+    assert_eq!(f.preselected, 0);
+}

@@ -22,9 +22,12 @@
 //!   whose every reading lies on other entries (a sequel's episodes on a
 //!   first season's page), is at best a weak match: it shows under "Show
 //!   N weak matches", with its raw numbers.
-//! - **Ambiguous** matches keep their readings, best first; the first is
-//!   chosen until the user picks another ([`AnimeResults::choose`]), and
-//!   groups follow the chosen reading.
+//! - **Ambiguous** matches keep their readings, best first. One is
+//!   chosen until the user picks another ([`AnimeResults::choose`]):
+//!   for a split cour (a season numbered on past its entry, or a part)
+//!   the reading reaching furthest along the chain, the next season from
+//!   its episode 1, as the design preselects; else the first
+//!   ([`AnimeFound::preselected`]). Groups follow the chosen reading.
 //! - **Tags** ([`Tag`]): resolution, codec, bit depth and source, then
 //!   the audio and subtitle languages kept apart
 //!   ([`parser::languages`]), with Spanish Castellano and Latino as the
@@ -39,7 +42,9 @@
 use domain::episode::{EpisodeRange, PlaybackPosition, Season};
 use parser::{
     anime::{self, AnimeRelease, AudioTracks, BitDepth, Resolution, Source, Subtitles, VideoCodec},
-    episode_match::{Confidence, Counts, Coverage, EpisodeMatch, Status, counts, match_release},
+    episode_match::{
+        Confidence, Counts, Coverage, EpisodeMatch, Reason, Status, counts, match_release,
+    },
     episodes,
     languages::{self, Lang},
     matching::{AnimeMatch, HintSource, Strength, Titles, Work},
@@ -170,6 +175,9 @@ pub struct AnimeFound {
     pub strength: Strength,
     /// Its chips.
     pub tags: Vec<Tag>,
+    /// The reading chosen until the user picks another, an index into
+    /// [`EpisodeMatch::readings`]: see the [module](self).
+    pub preselected: usize,
 }
 
 impl AnimeFound {
@@ -209,6 +217,7 @@ pub fn score(feed: &FeedId, release: Release, work: &AnimeWork) -> AnimeFound {
     };
     let said = languages::read(&release.item.title);
     let tags = tags(&name, &said);
+    let preselected = preselect(&episodes, &work.episodes);
     AnimeFound {
         feed: feed.clone(),
         release,
@@ -217,7 +226,34 @@ pub fn score(feed: &FeedId, release: Release, work: &AnimeWork) -> AnimeFound {
         episodes,
         strength,
         tags,
+        preselected,
     }
+}
+
+/// The reading of `m` chosen before the user picks one: for an
+/// ambiguous split cour ([`Reason::SeasonContinued`],
+/// [`Reason::PartMarker`]) the one whose last entry lies furthest along
+/// the chain of `on`, the earlier reading on a tie; else the first.
+fn preselect(m: &EpisodeMatch<RemoteId>, on: &Episodes) -> usize {
+    let split = m.confidence() == Confidence::Ambiguous
+        && m.reasons()
+            .iter()
+            .any(|r| matches!(r, Reason::SeasonContinued | Reason::PartMarker));
+    if !split {
+        return 0;
+    }
+    let place = |id: RemoteId| on.chain.seasons.iter().position(|s| s.id == id);
+    let last = |c: &Coverage<RemoteId>| match c {
+        Coverage::Episodes(spans) => spans.last().and_then(|s| place(s.entry)),
+        Coverage::Extra(e) => place(e.entry),
+    };
+    let mut best = 0;
+    for (i, reading) in m.readings().iter().enumerate() {
+        if last(reading) > m.readings().get(best).and_then(last) {
+            best = i;
+        }
+    }
+    best
 }
 
 /// The episode match of `name`, with the season its title's words say
@@ -395,8 +431,8 @@ impl AnimeResults {
                 row.state = match result {
                     Ok(found) => {
                         let n = found.len();
+                        self.chosen.extend(found.iter().map(|f| f.preselected));
                         self.found.extend(found);
-                        self.chosen.resize(self.found.len(), 0);
                         FeedState::Done(n)
                     }
                     Err(e) => FeedState::Failed(FeedFailure::Search(e)),
@@ -431,7 +467,8 @@ impl AnimeResults {
     }
 
     /// The reading chosen for release `ix`: an index into its
-    /// [`EpisodeMatch::readings`], 0 until the user picks another.
+    /// [`EpisodeMatch::readings`], [`AnimeFound::preselected`] until the
+    /// user picks another.
     #[must_use]
     pub fn reading(&self, ix: usize) -> usize {
         self.chosen.get(ix).copied().unwrap_or(0)
