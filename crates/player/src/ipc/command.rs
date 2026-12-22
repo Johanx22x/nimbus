@@ -8,6 +8,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use domain::media::Container;
+
 use super::MAX_TEXT_BYTES;
 use super::property::{MediaTime, Property, TrackSelection};
 use super::text::{Hidden, clean, hidden};
@@ -25,6 +27,12 @@ const VOLUME: std::ops::RangeInclusive<f64> = 0.0..=130.0;
 
 /// The speed range accepted by [`Setting::Speed`].
 const SPEED: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+
+/// The range accepted by [`Setting::SubDelay`], in seconds.
+const SUB_DELAY: std::ops::RangeInclusive<f64> = -600.0..=600.0;
+
+/// The range accepted by [`Setting::WindowScale`].
+const WINDOW_SCALE: std::ops::RangeInclusive<f64> = 0.1..=4.0;
 
 /// What mpv may load: an absolute local path, or a URL on the loopback
 /// interface. Nothing else reaches `loadfile`, `sub-add` or `audio-add`,
@@ -86,10 +94,7 @@ impl Target {
     pub fn file(path: &Path) -> Result<Self, TargetError> {
         let canonical = std::fs::canonicalize(path).map_err(|_| TargetError::Unreadable)?;
         let meta = std::fs::metadata(&canonical).map_err(|_| TargetError::Unreadable)?;
-        let special = ["/proc", "/dev", "/sys"]
-            .iter()
-            .any(|root| canonical.starts_with(root));
-        if !meta.is_file() || special {
+        if !meta.is_file() || special(&canonical) {
             return Err(TargetError::NotRegularFile);
         }
         Self::file_path(&canonical)
@@ -241,6 +246,141 @@ impl Demuxers {
     }
 }
 
+impl Demuxers {
+    /// The demuxers for a file whose container was recognised by
+    /// [`domain::media::sniff`]: mpv never probes it by content.
+    #[must_use]
+    pub const fn for_container(container: Container) -> Self {
+        match container {
+            Container::Matroska | Container::WebM => Self::MATROSKA,
+            Container::Mp4 => Self::MP4,
+        }
+    }
+}
+
+/// The title mpv shows for a file (`force-media-title`): cleaned and
+/// capped like text from mpv, and never empty. mpv reads an empty title
+/// as unset and shows the file name, which for a stream comes from its
+/// URL, so a load cannot be built without one. `Debug` shows its length
+/// only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MediaTitle(String);
+
+impl MediaTitle {
+    /// `title` cleaned to one line and cut to [`MAX_TEXT_BYTES`];
+    /// `None` when nothing visible is left.
+    #[must_use]
+    pub fn new(title: &str) -> Option<Self> {
+        clean(title, MAX_TEXT_BYTES).map(Self)
+    }
+
+    /// The cleaned title.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for MediaTitle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MediaTitle").field(&Hidden(&self.0)).finish()
+    }
+}
+
+/// A folder of fonts for ASS subtitles (`sub-fonts-dir`), such as the
+/// fonts that came with a torrent. Resolved to its canonical form, which
+/// must be a folder outside `/proc`, `/dev` and `/sys`. `Debug` never
+/// shows the path.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FontsDir(String);
+
+impl FontsDir {
+    /// `path` as a fonts folder.
+    ///
+    /// # Errors
+    ///
+    /// [`TargetError::Unreadable`] when it cannot be resolved,
+    /// [`TargetError::NotRegularFile`] when it is not a folder or lies
+    /// under `/proc`, `/dev` or `/sys`, and as the path checks of
+    /// [`Target::file`].
+    pub fn new(path: &Path) -> Result<Self, TargetError> {
+        let canonical = std::fs::canonicalize(path).map_err(|_| TargetError::Unreadable)?;
+        let meta = std::fs::metadata(&canonical).map_err(|_| TargetError::Unreadable)?;
+        if !meta.is_dir() || special(&canonical) {
+            return Err(TargetError::NotRegularFile);
+        }
+        Ok(Self(Target::file_path(&canonical)?.as_str().to_owned()))
+    }
+}
+
+impl fmt::Debug for FontsDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FontsDir(..)")
+    }
+}
+
+/// The options one `loadfile` sets for its file alone. mpv resets each
+/// of them when the file is unloaded, so nothing carries over to the
+/// next episode. The title is required: every load names what plays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileOptions {
+    /// `force-media-title`.
+    pub title: MediaTitle,
+    /// `demuxer`, `sub-demuxer`, `audio-demuxer`.
+    pub demuxers: Demuxers,
+    /// `start`: where playback begins.
+    pub start: Option<MediaTime>,
+    /// `hr-seek`: keyframe seeks (`no`) while a stream is incomplete.
+    pub hr_seek: Option<HrSeek>,
+    /// `sub-fonts-dir`.
+    pub fonts_dir: Option<FontsDir>,
+}
+
+impl FileOptions {
+    /// Options with `title` and nothing else set.
+    #[must_use]
+    pub fn new(title: MediaTitle) -> Self {
+        Self {
+            title,
+            demuxers: Demuxers::default(),
+            start: None,
+            hr_seek: None,
+            fonts_dir: None,
+        }
+    }
+
+    /// The per-file option list. Free text (the title, the fonts path)
+    /// is quoted as `%<bytes>%<text>`, mpv's length-prefixed form, so a
+    /// comma, `=`, quote or bracket in it cannot end the value or start
+    /// another option.
+    pub(crate) fn encode(&self) -> String {
+        let mut list: Vec<String> = Vec::new();
+        list.extend(self.demuxers.options());
+        list.push(format!("force-media-title={}", quoted(self.title.as_str())));
+        if let Some(start) = self.start {
+            list.push(format!("start={:.3}", start.as_secs()));
+        }
+        if let Some(hr_seek) = self.hr_seek {
+            list.push(format!("hr-seek={}", hr_seek.name()));
+        }
+        if let Some(dir) = &self.fonts_dir {
+            list.push(format!("sub-fonts-dir={}", quoted(&dir.0)));
+        }
+        list.join(",")
+    }
+}
+
+/// `s` in mpv's length-prefixed quoting: `%<bytes>%` and the text.
+fn quoted(s: &str) -> String {
+    format!("%{}%{s}", s.len())
+}
+
+fn special(path: &Path) -> bool {
+    ["/proc", "/dev", "/sys"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
 /// Where `seek` goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeekTarget {
@@ -277,6 +417,37 @@ pub enum HrSeek {
     Absolute,
 }
 
+impl HrSeek {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::Absolute => "absolute",
+        }
+    }
+}
+
+/// Which way a chapter or frame step goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The next one.
+    Next,
+    /// The previous one.
+    Previous,
+}
+
+/// What a screenshot holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenshotKind {
+    /// The video with its subtitles (`subtitles`).
+    WithSubtitles,
+    /// The video alone (`video`).
+    Video,
+    /// The window as shown, with the on-screen display (`window`).
+    Window,
+}
+
 /// A property set with `set_property`, with a value of its own type.
 /// `Debug` shows a title's length, never the title.
 #[derive(Clone, PartialEq)]
@@ -303,6 +474,12 @@ pub enum Setting {
     ForceMediaTitle(String),
     /// `hr-seek`.
     HrSeek(HrSeek),
+    /// `sub-visibility`.
+    SubVisibility(bool),
+    /// `sub-delay`, in seconds, -600 to 600.
+    SubDelay(f64),
+    /// `window-scale`, 0.1 to 4: the window's size against the video's.
+    WindowScale(f64),
 }
 
 impl fmt::Debug for Setting {
@@ -317,6 +494,9 @@ impl fmt::Debug for Setting {
             Self::Vid(t) => f.debug_tuple("Vid").field(t).finish(),
             Self::ForceMediaTitle(t) => f.debug_tuple("ForceMediaTitle").field(&Hidden(t)).finish(),
             Self::HrSeek(h) => f.debug_tuple("HrSeek").field(h).finish(),
+            Self::SubVisibility(b) => f.debug_tuple("SubVisibility").field(b).finish(),
+            Self::SubDelay(d) => f.debug_tuple("SubDelay").field(d).finish(),
+            Self::WindowScale(w) => f.debug_tuple("WindowScale").field(w).finish(),
         }
     }
 }
@@ -369,8 +549,8 @@ pub enum Command {
         target: Target,
         /// Where it goes in the playlist.
         mode: LoadMode,
-        /// The demuxers for this file.
-        demuxers: Demuxers,
+        /// The options for this file alone, its title among them.
+        options: FileOptions,
     },
     /// `seek`.
     Seek {
@@ -416,6 +596,13 @@ pub enum Command {
     SubRemove(TrackId),
     /// `audio-remove`: an external audio track.
     AudioRemove(TrackId),
+    /// `add chapter 1` or `add chapter -1`: the next or previous
+    /// chapter.
+    ChapterStep(Step),
+    /// `frame-step` or `frame-back-step`: one frame, then paused.
+    FrameStep(Step),
+    /// `screenshot`, into the launch set's folder and file name.
+    Screenshot(ScreenshotKind),
     /// `stop`: unload the file and go idle.
     Stop,
     /// `quit`, with an exit code.
@@ -428,12 +615,12 @@ impl fmt::Debug for Command {
             Self::LoadFile {
                 target,
                 mode,
-                demuxers,
+                options,
             } => f
                 .debug_struct("LoadFile")
                 .field("target", target)
                 .field("mode", mode)
-                .field("demuxers", demuxers)
+                .field("options", options)
                 .finish(),
             Self::Seek { to, precision } => f
                 .debug_struct("Seek")
@@ -474,6 +661,9 @@ impl fmt::Debug for Command {
                 .finish(),
             Self::SubRemove(id) => f.debug_tuple("SubRemove").field(id).finish(),
             Self::AudioRemove(id) => f.debug_tuple("AudioRemove").field(id).finish(),
+            Self::ChapterStep(s) => f.debug_tuple("ChapterStep").field(s).finish(),
+            Self::FrameStep(s) => f.debug_tuple("FrameStep").field(s).finish(),
+            Self::Screenshot(k) => f.debug_tuple("Screenshot").field(k).finish(),
             Self::Stop => f.write_str("Stop"),
             Self::Quit(code) => f.debug_tuple("Quit").field(code).finish(),
         }
@@ -506,6 +696,10 @@ impl Command {
             Self::AudioAdd { .. } => "audio-add",
             Self::SubRemove(_) => "sub-remove",
             Self::AudioRemove(_) => "audio-remove",
+            Self::ChapterStep(_) => "add",
+            Self::FrameStep(Step::Next) => "frame-step",
+            Self::FrameStep(Step::Previous) => "frame-back-step",
+            Self::Screenshot(_) => "screenshot",
             Self::Stop => "stop",
             Self::Quit(_) => "quit",
         }
@@ -519,31 +713,9 @@ impl Command {
             Self::LoadFile {
                 target,
                 mode,
-                demuxers,
-            } => load_file(name, target, *mode, *demuxers),
-            Self::Seek { to, precision } => {
-                let (secs, mode) = match *to {
-                    SeekTarget::Absolute(t) => (t.as_secs(), "absolute"),
-                    SeekTarget::Relative(s) => {
-                        if !(s.is_finite() && s.abs() < super::MAX_MEDIA_SECONDS) {
-                            return Err(EncodeError::OutOfRange("seek offset"));
-                        }
-                        (s, "relative")
-                    }
-                    SeekTarget::Percent(p) => {
-                        if !(0.0..=100.0).contains(&p) {
-                            return Err(EncodeError::OutOfRange("seek percentage"));
-                        }
-                        (p, "absolute-percent")
-                    }
-                };
-                let flags = match precision {
-                    SeekPrecision::Default => mode.to_owned(),
-                    SeekPrecision::Keyframes => format!("{mode}+keyframes"),
-                    SeekPrecision::Exact => format!("{mode}+exact"),
-                };
-                vec![name, json!(secs), json!(flags)]
-            }
+                options,
+            } => load_file(name, target, *mode, options),
+            Self::Seek { to, precision } => seek(name, *to, *precision)?,
             Self::Set(setting) => {
                 let (prop, value) = setting.encode()?;
                 vec![name, json!(prop), value]
@@ -596,7 +768,23 @@ impl Command {
                 args
             }
             Self::SubRemove(id) | Self::AudioRemove(id) => vec![name, json!(id.get())],
-            Self::Stop => vec![name],
+            Self::ChapterStep(step) => vec![
+                name,
+                json!("chapter"),
+                json!(match step {
+                    Step::Next => 1,
+                    Step::Previous => -1,
+                }),
+            ],
+            Self::Screenshot(kind) => vec![
+                name,
+                json!(match kind {
+                    ScreenshotKind::WithSubtitles => "subtitles",
+                    ScreenshotKind::Video => "video",
+                    ScreenshotKind::Window => "window",
+                }),
+            ],
+            Self::FrameStep(_) | Self::Stop => vec![name],
             Self::Quit(code) => {
                 let mut args = vec![name];
                 if let Some(code) = code {
@@ -608,19 +796,45 @@ impl Command {
     }
 }
 
-fn load_file(name: Value, target: &Target, mode: LoadMode, demuxers: Demuxers) -> Vec<Value> {
+fn seek(name: Value, to: SeekTarget, precision: SeekPrecision) -> Result<Vec<Value>, EncodeError> {
+    let (secs, mode) = match to {
+        SeekTarget::Absolute(t) => (t.as_secs(), "absolute"),
+        SeekTarget::Relative(s) => {
+            if !(s.is_finite() && s.abs() < super::MAX_MEDIA_SECONDS) {
+                return Err(EncodeError::OutOfRange("seek offset"));
+            }
+            (s, "relative")
+        }
+        SeekTarget::Percent(p) => {
+            if !(0.0..=100.0).contains(&p) {
+                return Err(EncodeError::OutOfRange("seek percentage"));
+            }
+            (p, "absolute-percent")
+        }
+    };
+    let flags = match precision {
+        SeekPrecision::Default => mode.to_owned(),
+        SeekPrecision::Keyframes => format!("{mode}+keyframes"),
+        SeekPrecision::Exact => format!("{mode}+exact"),
+    };
+    Ok(vec![name, json!(secs), json!(flags)])
+}
+
+fn load_file(name: Value, target: &Target, mode: LoadMode, options: &FileOptions) -> Vec<Value> {
     let mode = match mode {
         LoadMode::Replace => "replace",
         LoadMode::Append => "append",
         LoadMode::AppendPlay => "append+play",
     };
-    let mut args = vec![name, json!(target.as_str()), json!(mode)];
-    if let Some(options) = demuxers.options() {
-        // `loadfile <url> <flags> <index> <options>`; -1 is "no index"
-        // (mpv 0.38 and later).
-        args.extend([json!(-1), json!(options)]);
-    }
-    args
+    // `loadfile <url> <flags> <index> <options>`; -1 is "no index"
+    // (mpv 0.38 and later).
+    vec![
+        name,
+        json!(target.as_str()),
+        json!(mode),
+        json!(-1),
+        json!(options.encode()),
+    ]
 }
 
 impl Setting {
@@ -647,15 +861,20 @@ impl Setting {
                 "force-media-title",
                 json!(clean(t, MAX_TEXT_BYTES).ok_or(EncodeError::Empty("media title"))?),
             ),
-            Self::HrSeek(h) => (
-                "hr-seek",
-                json!(match h {
-                    HrSeek::Default => "default",
-                    HrSeek::Yes => "yes",
-                    HrSeek::No => "no",
-                    HrSeek::Absolute => "absolute",
-                }),
-            ),
+            Self::HrSeek(h) => ("hr-seek", json!(h.name())),
+            Self::SubVisibility(b) => ("sub-visibility", json!(b)),
+            Self::SubDelay(d) => {
+                if !SUB_DELAY.contains(d) {
+                    return Err(EncodeError::OutOfRange("subtitle delay"));
+                }
+                ("sub-delay", json!(d))
+            }
+            Self::WindowScale(w) => {
+                if !WINDOW_SCALE.contains(w) {
+                    return Err(EncodeError::OutOfRange("window scale"));
+                }
+                ("window-scale", json!(w))
+            }
         })
     }
 }

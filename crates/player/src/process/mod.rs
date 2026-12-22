@@ -369,6 +369,13 @@ impl MpvProcess {
         drop(command);
         let child = spawned.map_err(SpawnError::Spawn)?;
         let pid = child.id();
+        // No core dump: one would keep what mpv held in memory (a stream
+        // URL with its token, what played) on disk. Set from outside
+        // right after the start, before the first file reaches mpv over
+        // the socket; the child handle still owns the PID, so the limit
+        // cannot land on another process. A failure is ignored: the
+        // dump stays as the system configures it.
+        let _ = no_core_dumps(pid);
         let reaper = Arc::new(Reaper {
             child: Mutex::new(child),
             exit: OnceLock::new(),
@@ -509,6 +516,17 @@ fn read(
     if let Err(TrySendError::Full(_)) = tx.try_send(Notice::Exited(exit)) {
         dropped.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Sets `pid`'s core file limit to zero, soft and hard.
+fn no_core_dumps(pid: u32) -> Option<()> {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
+    let zero = rustix::process::Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    rustix::process::prlimit(Some(pid), rustix::process::Resource::Core, zero).ok()?;
+    Some(())
 }
 
 /// `path` as an absolute UTF-8 string without control characters: mpv
