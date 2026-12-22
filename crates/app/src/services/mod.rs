@@ -24,6 +24,7 @@ pub mod last_lists;
 pub mod library;
 pub mod match_titles;
 pub mod model;
+pub mod mpv;
 pub mod placement;
 pub mod playback;
 pub mod repack;
@@ -149,7 +150,9 @@ fn ready_player(
         }
     };
     let version = binary.version();
-    let options = player::process::LaunchOptions::new(setup.runtime_dir, setup.screenshot_dir);
+    let options = player::process::LaunchOptions::new(setup.runtime_dir, setup.screenshot_dir)
+        .hardware_decoding(setup.hwdec)
+        .own_config(setup.own_config);
     let player = match player::MpvPlayer::new(binary, options) {
         Ok(player) => Arc::new(player) as Arc<dyn player::Player>,
         Err(e) => {
@@ -201,6 +204,11 @@ pub struct PlayerSetup {
     pub runtime_dir: PathBuf,
     /// Screenshots taken with mpv's keys go here.
     pub screenshot_dir: PathBuf,
+    /// Hardware decoding where mpv knows it to be safe
+    /// (`player.hwdec`).
+    pub hwdec: bool,
+    /// "Use my mpv configuration" (`player.own_config`).
+    pub own_config: bool,
 }
 
 /// Whether episodes can be played.
@@ -2639,6 +2647,8 @@ mod playback_tests {
                 mpv: None,
                 runtime_dir: PathBuf::from("/nonexistent"),
                 screenshot_dir: PathBuf::from("/nonexistent"),
+                hwdec: true,
+                own_config: false,
             });
             assert!(matches!(s.player_state(), PlayerState::NotStarted));
             s.play_chapter(ChapterId::from_raw(1), "Example Anime - 1".into(), cx);

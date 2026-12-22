@@ -20,6 +20,10 @@ use std::{
 use domain::product;
 use serde::{Deserialize, Serialize};
 
+pub mod player;
+
+pub use player::PlayerSettings;
+
 /// Everything the store keeps.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,6 +58,8 @@ pub struct Settings {
     /// What playing an episode that is not downloaded keeps, and how big
     /// the stream cache may grow (ADR 0026).
     pub stream_cache: StreamCacheSettings,
+    /// Settings → Player.
+    pub player: PlayerSettings,
 }
 
 /// What playing an episode that is not on disk keeps (ADR 0026): the

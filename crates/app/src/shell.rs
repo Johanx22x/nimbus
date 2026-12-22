@@ -272,6 +272,7 @@ pub fn run() -> ExitCode {
         }
         start_downloads(&services, cx);
         start_playback(&services, cx);
+        cx.set_global(crate::services::mpv::MpvProbe::system());
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
@@ -341,14 +342,16 @@ fn start_playback(services: &gpui::Entity<Services>, cx: &mut App) {
         tracing::warn!("no XDG_RUNTIME_DIR: episodes cannot be played");
         return;
     };
-    let screenshot_dir = directories::UserDirs::new()
-        .and_then(|d| d.picture_dir().map(PathBuf::from))
+    let player = &Prefs::settings(cx).player;
+    let screenshot_dir = player
+        .screenshot_folder()
         .unwrap_or_else(|| runtime_dir.clone());
     let setup = crate::services::PlayerSetup {
-        // The mpv path setting comes with Settings → Player.
-        mpv: None,
+        mpv: player.mpv_path().map(PathBuf::from),
         runtime_dir,
         screenshot_dir,
+        hwdec: player.hwdec,
+        own_config: player.own_config,
     };
     services.update(cx, |s, _| s.start_playback(setup));
 }

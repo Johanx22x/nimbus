@@ -8,6 +8,7 @@ use gpui::{App, Global};
 
 use crate::{
     desktop::portal::MotionPreference,
+    feeds::find::anime::play::PlayPrefs,
     i18n::{self, I18n, Translate},
     scroll::ScrollMotion,
     settings::{Settings, SettingsStore},
@@ -35,6 +36,16 @@ impl Prefs {
     #[must_use]
     pub fn settings(cx: &App) -> &Settings {
         cx.global::<Self>().store.get()
+    }
+
+    /// How one-click Play picks a release (Settings → Player), its
+    /// subtitle languages following the UI language until the user sets
+    /// them: what [`crate::feeds::find::anime::play::pick_for_play`]
+    /// takes.
+    #[must_use]
+    pub fn play_prefs(cx: &App) -> PlayPrefs {
+        let language = cx.try_global::<I18n>().map_or("en", I18n::language);
+        Self::settings(cx).player.play_prefs(language)
     }
 
     /// The system's reduce-motion preference, as last read.
@@ -130,5 +141,25 @@ mod tests {
         cx.run_until_parked();
         let expected = cx.update(|_, cx| cx.t("window-title"));
         assert_eq!(cx.window_title().as_deref(), Some(expected.as_str()));
+    }
+
+    #[gpui::test]
+    fn play_prefs_follow_the_ui_language_until_set(cx: &mut TestAppContext) {
+        use parser::{languages::Lang, release::Language};
+        cx.update(|cx| {
+            cx.set_global(Prefs::new(SettingsStore::memory()));
+            assert_eq!(Prefs::play_prefs(cx), PlayPrefs::for_ui_language("en"));
+            cx.set_global(I18n::new("es"));
+            assert_eq!(Prefs::play_prefs(cx), PlayPrefs::for_ui_language("es"));
+            let english = vec![Lang::plain(Language::English)];
+            Prefs::update(cx, |s| {
+                s.language = Some("es".into());
+                s.player.subtitle_languages = Some(english.clone());
+                s.player.min_seeders = 9;
+            });
+            let prefs = Prefs::play_prefs(cx);
+            assert_eq!(prefs.subtitles, english);
+            assert_eq!(prefs.min_seeders, 9);
+        });
     }
 }
