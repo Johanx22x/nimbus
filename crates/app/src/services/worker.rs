@@ -18,7 +18,11 @@ use std::{
 };
 
 use async_channel::Sender;
-use domain::{library::ScannedLibrary, time::Timestamp, tracker::TrackerKey};
+use domain::{
+    library::{HashScheme, MediaKind, ScannedLibrary},
+    time::Timestamp,
+    tracker::TrackerKey,
+};
 use storage::Store;
 use tracker::{AccessToken, PlannedMutation, UserId};
 
@@ -463,12 +467,24 @@ fn known_files(store: &Store, root: &std::path::Path) -> scan::KnownFiles {
     };
     for work in store.works(Some(folder.id)).unwrap_or_default() {
         for c in store.chapters(work.id).unwrap_or_default() {
+            // Only episodes may hold another scheme than the whole-file
+            // hash, so only theirs are read; one that cannot be read is
+            // hashed again.
+            let scheme = if work.kind == MediaKind::Anime {
+                match store.chapter_extras(c.id) {
+                    Ok(Some(extras)) => extras.hash_scheme,
+                    _ => continue,
+                }
+            } else {
+                HashScheme::Whole
+            };
             known.insert(
                 c.file.path.clone(),
                 scan::Known {
                     size: c.file.size,
                     modified: c.file.modified,
                     hash: c.file.hash,
+                    scheme,
                 },
             );
         }
@@ -801,6 +817,33 @@ impl Inline {
 mod tests {
     use super::*;
     use domain::progress::ChapterProgress;
+
+    #[test]
+    fn stored_episodes_are_known_under_their_own_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(root.join("Kite")).unwrap();
+        std::fs::create_dir_all(root.join("Lantern")).unwrap();
+        let mut episode = super::scan::video::tests::mkv();
+        episode.extend([1, 2, 3]);
+        std::fs::write(root.join("Kite/Kite - 01.mkv"), episode).unwrap();
+        std::fs::write(root.join("Lantern/Lantern v01.cbz"), b"manga").unwrap();
+        let store = Store::open(dir.path().join("db.sqlite3")).unwrap();
+        let report = scan_folder(&store, &root).unwrap();
+        assert!(!report.is_unchanged());
+        let known = known_files(&store, &root);
+        assert_eq!(known.len(), 2);
+        assert_eq!(
+            known[Path::new("Kite/Kite - 01.mkv")].scheme,
+            HashScheme::Partial
+        );
+        assert_eq!(
+            known[Path::new("Lantern/Lantern v01.cbz")].scheme,
+            HashScheme::Whole
+        );
+        // A second scan reads nothing new and changes nothing.
+        assert!(scan_folder(&store, &root).unwrap().is_unchanged());
+    }
 
     #[test]
     fn an_undo_window_never_brings_a_pass_before_the_backoff() {

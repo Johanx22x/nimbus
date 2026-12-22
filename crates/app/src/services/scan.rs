@@ -14,14 +14,25 @@
 //!   by the title the parser reads from their names. Such a series has no
 //!   folder of its own: its path is the title.
 //!
+//! - A folder directly inside the library folder that holds video files,
+//!   directly or in the folders inside it, is an **anime** series; each
+//!   video is an episode, with its external subtitles and audio as
+//!   companions ([`video`]). Its archives and image folders are not read.
+//! - Video files directly inside the library folder are grouped into
+//!   series by the title [`parser::anime`] reads, as loose archives are.
+//!   A loose file whose title names a series of the other kind is
+//!   skipped, so no two works share a path.
+//!
 //! Numbers come from [`parser::manga::parse_group`], so siblings decide
 //! what an unmarked number is. Symbolic links are never followed, hidden
 //! entries are skipped, and the walk stops at [`MAX_ITEMS`].
 //!
-//! A file's [`ContentHash`] is its SHA-256. Hashing reads the whole file,
-//! so a file whose size and modification time match the stored record
-//! keeps the stored hash. A folder of images is hashed by its listing
-//! (names and sizes), which identifies it without reading every page.
+//! A readable file's [`ContentHash`] is its SHA-256. Hashing reads the
+//! whole file, so a file whose size and modification time match the
+//! stored record keeps the stored hash. A folder of images is hashed by
+//! its listing (names and sizes), which identifies it without reading
+//! every page. A video's is the partial hash of ADR 0025, kept the same
+//! way when the stored one was taken under that scheme.
 //! Blocking I/O: run it off the UI thread.
 
 use std::{
@@ -33,12 +44,15 @@ use std::{
 
 use domain::{
     library::{
-        ChapterFile, ContentHash, MediaKind, Number, ScannedChapter, ScannedLibrary, ScannedWork,
+        ChapterFile, ContentHash, HashScheme, MediaKind, Number, ScannedChapter, ScannedLibrary,
+        ScannedWork,
     },
     time::Timestamp,
 };
 use parser::manga::{self, MangaName};
 use sha2::{Digest, Sha256};
+
+pub mod video;
 
 /// Most readable items one scan takes; the rest are left out and logged.
 pub const MAX_ITEMS: usize = 50_000;
@@ -63,6 +77,9 @@ pub struct Known {
     pub modified: Timestamp,
     /// The stored digest.
     pub hash: ContentHash,
+    /// How the stored digest was taken: a digest is kept only for a file
+    /// hashed again under the same scheme.
+    pub scheme: HashScheme,
 }
 
 /// Stored digests by path relative to the library folder.
@@ -291,7 +308,9 @@ fn chapter_file(item: &Item, rel: &Path, known: &KnownFiles) -> io::Result<Chapt
     let meta = fs::symlink_metadata(&item.path)?;
     let (size, modified) = (meta.len(), timestamp(&meta));
     let hash = match known.get(rel) {
-        Some(k) if k.size == size && k.modified == modified => k.hash,
+        Some(k) if k.size == size && k.modified == modified && k.scheme == HashScheme::Whole => {
+            k.hash
+        }
         _ => hash_file(&item.path, &meta)?,
     };
     Ok(ChapterFile {
@@ -364,8 +383,16 @@ pub fn scan_counted(root: &Path, known: &KnownFiles) -> io::Result<(ScannedLibra
     // folder's name join that series, so no two works share a path.
     let mut series: BTreeMap<String, (String, Vec<Item>)> = BTreeMap::new();
     let mut loose: BTreeMap<String, (String, Vec<Item>)> = BTreeMap::new();
+    // Anime series folders by name, and the loose video files.
+    let mut anime: BTreeMap<String, video::Files> = BTreeMap::new();
+    let mut loose_videos = video::Files::default();
     for (name, path, meta) in entries(root)? {
         if meta.is_dir() && !holds_images(&path) {
+            let files = video::walk(root, &path);
+            if !files.videos.is_empty() {
+                anime.insert(name, files);
+                continue;
+            }
             let found = match items(&path, &mut budget, &mut skipped) {
                 Ok(found) => found,
                 Err(err) => {
@@ -391,36 +418,123 @@ pub fn scan_counted(root: &Path, known: &KnownFiles) -> io::Result<(ScannedLibra
                     path,
                     name,
                 });
+        } else if video::class(&name).is_some() {
+            loose_videos.push(root, name, path, meta);
         } else {
             skipped += 1;
         }
     }
     for (title, found) in loose.into_values() {
+        if anime.contains_key(&title) {
+            tracing::warn!("skipped loose files of {title}: an anime folder has that name");
+            skipped += found.len();
+            continue;
+        }
         let (_, items) = series
             .entry(title.clone())
             .or_insert_with(|| (title, Vec::new()));
         items.extend(found);
     }
-    let mut works = Vec::new();
+    let mut works = BTreeMap::new();
     for (path, (title, mut found)) in series {
         found.sort_by(|a, b| reader::natural_cmp(&a.name, &b.name));
         let chapters = chapters(root, &title, &found, known, &mut skipped);
         if !chapters.is_empty() {
-            works.push(ScannedWork {
-                path: PathBuf::from(path),
-                title,
-                kind: MediaKind::Manga,
-                chapters,
-            });
+            works.insert(
+                path.clone(),
+                ScannedWork {
+                    path: PathBuf::from(path),
+                    title,
+                    kind: MediaKind::Manga,
+                    chapters,
+                },
+            );
         }
     }
+    add_anime(
+        &mut works,
+        anime,
+        loose_videos,
+        known,
+        &mut budget,
+        &mut skipped,
+    );
     Ok((
         ScannedLibrary {
             folder: root.to_owned(),
-            works,
+            works: works.into_values().collect(),
         },
         skipped,
     ))
+}
+
+/// Adds the anime series folders and the loose videos to `works`, which
+/// holds the manga works by path. Loose videos are grouped by title; a
+/// title with no work yet takes the spelling of its first file, and one
+/// that names a manga work is skipped.
+fn add_anime(
+    works: &mut BTreeMap<String, ScannedWork>,
+    anime: BTreeMap<String, video::Files>,
+    loose_videos: video::Files,
+    known: &KnownFiles,
+    budget: &mut usize,
+    skipped: &mut usize,
+) {
+    for (path, files) in anime {
+        let episodes = video::episodes(files, Path::new(&path), known, budget, skipped);
+        if !episodes.is_empty() {
+            works.insert(
+                path.clone(),
+                ScannedWork {
+                    title: anime_title(&path),
+                    path: PathBuf::from(path),
+                    kind: MediaKind::Anime,
+                    chapters: episodes.into_iter().map(|e| e.chapter).collect(),
+                },
+            );
+        }
+    }
+    let mut by_title: BTreeMap<String, String> = BTreeMap::new();
+    for episode in video::episodes(loose_videos, Path::new(""), known, budget, skipped) {
+        let title = episode
+            .title
+            .clone()
+            .unwrap_or_else(|| episode.chapter.file.path.to_string_lossy().into_owned());
+        let path = by_title
+            .entry(title.to_lowercase())
+            .or_insert_with(|| {
+                works
+                    .keys()
+                    .find(|p| p.to_lowercase() == title.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| title.clone())
+            })
+            .clone();
+        let work = works.entry(path.clone()).or_insert_with(|| ScannedWork {
+            path: PathBuf::from(&path),
+            title: title.clone(),
+            kind: MediaKind::Anime,
+            chapters: Vec::new(),
+        });
+        if work.kind == MediaKind::Anime {
+            work.chapters.push(episode.chapter);
+        } else {
+            tracing::warn!(
+                "skipped {}: a manga series has its title",
+                episode.chapter.file.path.display()
+            );
+            *skipped += 1;
+        }
+    }
+}
+
+/// The display title of an anime series folder: what the parser reads,
+/// or the folder name.
+fn anime_title(name: &str) -> String {
+    parser::anime::parse(name)
+        .title
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| name.to_owned())
 }
 
 #[cfg(test)]
@@ -517,6 +631,7 @@ mod tests {
                 size: chapter.size,
                 modified: chapter.modified,
                 hash: stored,
+                scheme: HashScheme::Whole,
             },
         )]);
         let again = scan(dir.path(), &known).unwrap();
@@ -617,5 +732,476 @@ mod tests {
         }
         assert_eq!(entries_up_to(dir.path(), 3).unwrap().len(), 3);
         assert_eq!(entries_up_to(dir.path(), 10).unwrap().len(), 5);
+    }
+
+    use super::video::tests::{mkv, mp4};
+
+    /// A video file `extra` bytes longer than its header.
+    fn video(path: &Path, header: &[u8], extra: usize) {
+        let mut bytes = header.to_vec();
+        bytes.extend(std::iter::repeat_n(7u8, extra));
+        write(path, &bytes);
+    }
+
+    const ASS: &[u8] = b"[Script Info]\nTitle: Example\n";
+    const SRT: &[u8] = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+
+    fn work<'a>(scan: &'a ScannedLibrary, path: &str) -> &'a ScannedWork {
+        scan.works
+            .iter()
+            .find(|w| w.path == Path::new(path))
+            .unwrap_or_else(|| panic!("no work {path} in {scan:#?}"))
+    }
+
+    fn episode<'a>(work: &'a ScannedWork, file: &str) -> &'a ScannedChapter {
+        work.chapters
+            .iter()
+            .find(|c| c.file.path == Path::new(file))
+            .unwrap_or_else(|| panic!("no episode {file} in {work:#?}"))
+    }
+
+    #[test]
+    fn a_folder_of_videos_is_an_anime_work_with_episodes_and_companions() {
+        use domain::library::CompanionRole::{Audio, Subtitle};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let kite = root.join("Paper Kite");
+        video(&kite.join("Paper Kite - 01.mkv"), &mkv(), 10);
+        video(&kite.join("Paper Kite - 02.mp4"), &mp4(), 20);
+        write(&kite.join("Paper Kite - 01.en.ass"), ASS);
+        write(&kite.join("Paper Kite - 01.Signs.pt-BR.srt"), SRT);
+        video(&kite.join("Paper Kite - 01.ja.mka"), &mkv(), 5);
+        write(&kite.join("Subs/Paper Kite - 02/English.ass"), ASS);
+        write(&kite.join("Fonts/Example Sans.ttf"), b"font");
+        write(&kite.join("loose.ttf"), b"font");
+        write(&kite.join("Paper Kite - 03.mkv.part"), &mkv());
+        write(&kite.join(".Paper Kite - 04.mkv"), &mkv());
+        // Named as video, but not one: never taken by its extension.
+        write(
+            &kite.join("Paper Kite - 05.mkv"),
+            b"#EXTM3U\nhttp://x.example.test/\n",
+        );
+        // Named as companions, but not ones.
+        write(&kite.join("Paper Kite - 02.en.ass"), b"not a subtitle");
+        write(&kite.join("Paper Kite - 02.ja.mka"), b"not matroska");
+        write(&kite.join("notes.txt"), b"text");
+        write(
+            &kite.join("Paper Kite v01.cbz"),
+            b"an archive in an anime folder",
+        );
+
+        let (scan, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        assert_eq!(scan.works.len(), 1, "{scan:#?}");
+        let work = work(&scan, "Paper Kite");
+        assert_eq!(work.kind, MediaKind::Anime);
+        assert_eq!(work.title, "Paper Kite");
+        assert_eq!(work.chapters.len(), 2, "{work:#?}");
+        let one = episode(work, "Paper Kite/Paper Kite - 01.mkv");
+        assert_eq!(one.number.map(|n| n.to_string()).as_deref(), Some("1"));
+        assert_eq!(one.volume, None);
+        let video_of = |c: &ScannedChapter| c.video.clone().unwrap();
+        let companions: Vec<_> = video_of(one)
+            .companions
+            .into_iter()
+            .map(|c| {
+                (
+                    c.path.to_string_lossy().into_owned(),
+                    c.role,
+                    c.language,
+                    c.label,
+                )
+            })
+            .collect();
+        assert_eq!(
+            companions,
+            [
+                (
+                    "Paper Kite/Paper Kite - 01.Signs.pt-BR.srt".to_owned(),
+                    Subtitle,
+                    Some("pt-BR".to_owned()),
+                    Some("Signs".to_owned())
+                ),
+                (
+                    "Paper Kite/Paper Kite - 01.en.ass".to_owned(),
+                    Subtitle,
+                    Some("en".to_owned()),
+                    None
+                ),
+                (
+                    "Paper Kite/Paper Kite - 01.ja.mka".to_owned(),
+                    Audio,
+                    Some("ja".to_owned()),
+                    None
+                ),
+            ]
+        );
+        let two = episode(work, "Paper Kite/Paper Kite - 02.mp4");
+        assert_eq!(two.number.map(|n| n.to_string()).as_deref(), Some("2"));
+        let companions = video_of(two).companions;
+        assert_eq!(companions.len(), 1, "{companions:#?}");
+        assert_eq!(
+            companions[0].path,
+            Path::new("Paper Kite/Subs/Paper Kite - 02/English.ass")
+        );
+        assert_eq!(companions[0].label.as_deref(), Some("English"));
+        assert_ne!(one.file.hash, two.file.hash);
+        assert_eq!(one.file.size, mkv().len() as u64 + 10);
+        // The part file, the playlist, the two false companions, the
+        // notes and the archive; fonts and hidden files are not counted.
+        assert_eq!(skipped, 6);
+
+        // The store takes it, under the partial scheme.
+        let store = storage::Store::open(root.join("db.sqlite3")).unwrap();
+        store
+            .upsert_library(scan, Timestamp::from_millis(1))
+            .unwrap();
+        let works = store.works(None).unwrap();
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0].kind, MediaKind::Anime);
+        for chapter in store.chapters(works[0].id).unwrap() {
+            let extras = store.chapter_extras(chapter.id).unwrap().unwrap();
+            assert_eq!(extras.hash_scheme, HashScheme::Partial);
+        }
+    }
+
+    #[test]
+    fn seasons_come_from_the_name_or_the_nearest_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(
+            &root.join("Salt Road/Season 1/Salt Road - 01.mkv"),
+            &mkv(),
+            1,
+        );
+        video(
+            &root.join("Salt Road/Season 2/Salt Road - 01.mkv"),
+            &mkv(),
+            2,
+        );
+        video(
+            &root.join("Salt Road/Season 2/Salt Road S3E04.mkv"),
+            &mkv(),
+            3,
+        );
+        video(&root.join("Salt Road/Extras/Salt Road - 07.mkv"), &mkv(), 4);
+        video(
+            &root.join("Night Garden S2/Night Garden - 05.mkv"),
+            &mkv(),
+            5,
+        );
+        // Below the depth the scanner reads.
+        video(&root.join("Salt Road/a/b/c/Salt Road - 09.mkv"), &mkv(), 6);
+        let (scan, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        let season = |w: &str, f: &str| {
+            episode(work(&scan, w), f)
+                .video
+                .as_ref()
+                .unwrap()
+                .season
+                .map(domain::episode::Season::get)
+        };
+        assert_eq!(
+            season("Salt Road", "Salt Road/Season 1/Salt Road - 01.mkv"),
+            Some(1)
+        );
+        assert_eq!(
+            season("Salt Road", "Salt Road/Season 2/Salt Road - 01.mkv"),
+            Some(2)
+        );
+        assert_eq!(
+            season("Salt Road", "Salt Road/Season 2/Salt Road S3E04.mkv"),
+            Some(3)
+        );
+        assert_eq!(
+            season("Salt Road", "Salt Road/Extras/Salt Road - 07.mkv"),
+            None
+        );
+        assert_eq!(
+            season("Night Garden S2", "Night Garden S2/Night Garden - 05.mkv"),
+            Some(2)
+        );
+        assert_eq!(work(&scan, "Night Garden S2").title, "Night Garden");
+        assert_eq!(work(&scan, "Salt Road").chapters.len(), 4);
+        assert_eq!(skipped, 1, "the folder past the depth");
+    }
+
+    #[test]
+    fn extras_get_no_episode_number() {
+        let dir = tempfile::tempdir().unwrap();
+        video(&dir.path().join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        video(&dir.path().join("Kite/Kite - NCOP1.mkv"), &mkv(), 2);
+        video(&dir.path().join("Kite/Kite - OVA 2.mkv"), &mkv(), 3);
+        let scan = scan(dir.path(), &KnownFiles::new()).unwrap();
+        let numbers: Vec<_> = scan.works[0]
+            .chapters
+            .iter()
+            .map(|c| c.number.map(|n| n.to_string()))
+            .collect();
+        assert_eq!(numbers, [Some("1".to_owned()), None, None]);
+    }
+
+    #[test]
+    fn loose_videos_are_grouped_by_title_and_join_their_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(&root.join("Kite - 01.mkv"), &mkv(), 1);
+        video(&root.join("Kite - 02.mkv"), &mkv(), 2);
+        write(&root.join("Kite - 02.en.srt"), SRT);
+        video(&root.join("Salt Road/Salt Road - 01.mkv"), &mkv(), 3);
+        video(&root.join("salt road - 02.webm"), &mkv(), 4);
+        let scan = scan(root, &KnownFiles::new()).unwrap();
+        let found: Vec<_> = scan
+            .works
+            .iter()
+            .map(|w| {
+                (
+                    w.path.to_string_lossy().into_owned(),
+                    w.kind,
+                    w.chapters.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("Kite".to_owned(), MediaKind::Anime, 2),
+                ("Salt Road".to_owned(), MediaKind::Anime, 2),
+            ]
+        );
+        let two = episode(work(&scan, "Kite"), "Kite - 02.mkv");
+        let companions = &two.video.as_ref().unwrap().companions;
+        assert_eq!(companions.len(), 1);
+        assert_eq!(companions[0].path, Path::new("Kite - 02.en.srt"));
+        let store = storage::Store::open(root.join("db.sqlite3")).unwrap();
+        store
+            .upsert_library(scan, Timestamp::from_millis(1))
+            .unwrap();
+    }
+
+    #[test]
+    fn loose_files_never_join_a_series_of_the_other_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(&root.join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        write(&root.join("Kite c01.cbz"), b"manga");
+        write(&root.join("Lantern/Lantern v01.cbz"), b"manga");
+        video(&root.join("Lantern - 01.mkv"), &mkv(), 2);
+        let (scan, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        let found: Vec<_> = scan
+            .works
+            .iter()
+            .map(|w| {
+                (
+                    w.path.to_string_lossy().into_owned(),
+                    w.kind,
+                    w.chapters.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("Kite".to_owned(), MediaKind::Anime, 1),
+                ("Lantern".to_owned(), MediaKind::Manga, 1),
+            ]
+        );
+        assert_eq!(skipped, 2);
+        let store = storage::Store::open(root.join("db.sqlite3")).unwrap();
+        store
+            .upsert_library(scan, Timestamp::from_millis(1))
+            .unwrap();
+    }
+
+    #[test]
+    fn unchanged_videos_keep_their_partial_hash_and_others_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Kite/Kite - 01.mkv");
+        video(&file, &mkv(), 3);
+        let first = scan(dir.path(), &KnownFiles::new()).unwrap();
+        let chapter = first.works[0].chapters[0].file.clone();
+        let stored = ContentHash::from_bytes([9; 32]);
+        let known = |scheme| {
+            KnownFiles::from([(
+                chapter.path.clone(),
+                Known {
+                    size: chapter.size,
+                    modified: chapter.modified,
+                    hash: stored,
+                    scheme,
+                },
+            )])
+        };
+        let hash_with = |known: &KnownFiles| {
+            scan(dir.path(), known).unwrap().works[0].chapters[0]
+                .file
+                .hash
+        };
+        assert_eq!(hash_with(&known(HashScheme::Partial)), stored);
+        // A whole-file digest is not a partial one.
+        assert_eq!(hash_with(&known(HashScheme::Whole)), chapter.hash);
+        // A different time means the file changed.
+        let mut later = known(HashScheme::Partial);
+        later.get_mut(&chapter.path).unwrap().modified = Timestamp::from_millis(1);
+        assert_eq!(hash_with(&later), chapter.hash);
+        // The header is read each time: a file no longer a video goes.
+        write(&file, &[0; 15]);
+        let mut same = known(HashScheme::Partial);
+        let meta = fs::symlink_metadata(&file).unwrap();
+        let entry = same.get_mut(&chapter.path).unwrap();
+        entry.size = meta.len();
+        entry.modified = timestamp(&meta);
+        assert_eq!(scan(dir.path(), &same).unwrap().works.len(), 0);
+    }
+
+    #[test]
+    fn a_large_video_is_read_only_at_its_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Kite/Kite - 01.mkv");
+        video(&path, &mkv(), 0);
+        let size = 3 * video::PARTIAL_SPAN;
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+        let before = scan(dir.path(), &KnownFiles::new()).unwrap().works[0].chapters[0]
+            .file
+            .clone();
+        assert_eq!(before.size, size);
+        let poke = |at: u64| {
+            use std::io::{Seek, Write};
+            let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(std::io::SeekFrom::Start(at)).unwrap();
+            file.write_all(b"x").unwrap();
+        };
+        let hash = || {
+            scan(dir.path(), &KnownFiles::new()).unwrap().works[0].chapters[0]
+                .file
+                .hash
+        };
+        poke(size / 2);
+        assert_eq!(hash(), before.hash, "the middle is not read");
+        poke(size - 1);
+        assert_ne!(hash(), before.hash, "the tail is");
+    }
+
+    #[test]
+    fn companions_over_their_cap_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(&root.join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        let sub = root.join("Kite/Kite - 01.en.ass");
+        write(&sub, ASS);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&sub)
+            .unwrap()
+            .set_len(video::MAX_SUBTITLE_BYTES + 1)
+            .unwrap();
+        let mut fits = ASS.to_vec();
+        fits.resize(usize::try_from(video::MAX_SUBTITLE_BYTES).unwrap(), b'\n');
+        write(&root.join("Kite/Kite - 01.ja.ass"), &fits);
+        let audio = root.join("Kite/Kite - 01.ja.mka");
+        write(&audio, &mkv());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&audio)
+            .unwrap()
+            .set_len(video::MAX_AUDIO_BYTES + 1)
+            .unwrap();
+        write(&root.join("Kite/Kite - 01.de.ass"), b"");
+        let (scan, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        let companions = &scan.works[0].chapters[0].video.as_ref().unwrap().companions;
+        let paths: Vec<_> = companions.iter().map(|c| c.path.clone()).collect();
+        assert_eq!(paths, [PathBuf::from("Kite/Kite - 01.ja.ass")]);
+        assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn a_video_takes_at_most_its_cap_of_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(&root.join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        for n in 0..video::MAX_COMPANIONS + 2 {
+            write(&root.join(format!("Kite/Kite - 01.track{n}.ass")), ASS);
+        }
+        let (scan, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        let companions = &scan.works[0].chapters[0].video.as_ref().unwrap().companions;
+        assert_eq!(companions.len(), video::MAX_COMPANIONS);
+        assert_eq!(skipped, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_and_special_files_are_never_read_as_videos() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(&outside.path().join("Far - 01.mkv"), &mkv(), 1);
+        write(&outside.path().join("Far - 01.en.ass"), ASS);
+        video(&root.join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        std::os::unix::fs::symlink(
+            outside.path().join("Far - 01.mkv"),
+            root.join("Kite/Kite - 02.mkv"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("Far - 01.en.ass"),
+            root.join("Kite/Kite - 01.en.ass"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("Kite/Season 2")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("Far")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("Far - 01.mkv"),
+            root.join("Far - 01.mkv"),
+        )
+        .unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join("Kite/Kite - 03.mkv"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (scan, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        assert_eq!(scan.works.len(), 1, "{scan:#?}");
+        let work = work(&scan, "Kite");
+        assert_eq!(work.chapters.len(), 1);
+        let video = work.chapters[0].video.as_ref().unwrap();
+        assert_eq!(video.companions, []);
+        assert_eq!(skipped, 1, "the FIFO; links are left out on purpose");
+    }
+
+    #[test]
+    fn a_huge_series_folder_is_read_up_to_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let kite = dir.path().join("Kite");
+        video(&kite.join("Kite - 01.mkv"), &mkv(), 1);
+        write(&kite.join("other.txt"), b"x");
+        let files = video::walk(dir.path(), &kite);
+        assert_eq!((files.videos.len(), files.skipped), (1, 1));
+        let mut capped = video::Files::default();
+        let mut left = 1;
+        video::walk_into(dir.path(), &kite, 0, &mut capped, &mut left);
+        assert_eq!((capped.videos.len(), capped.skipped), (1, 1));
+        let mut none = video::Files::default();
+        let mut left = 0;
+        video::walk_into(dir.path(), &kite, 0, &mut none, &mut left);
+        assert_eq!((none.videos.len(), none.skipped), (0, 2));
+    }
+
+    #[test]
+    fn the_item_budget_holds_for_videos() {
+        let dir = tempfile::tempdir().unwrap();
+        video(&dir.path().join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        video(&dir.path().join("Kite/Kite - 02.mkv"), &mkv(), 2);
+        let files = video::walk(dir.path(), &dir.path().join("Kite"));
+        let (mut budget, mut skipped) = (1, 0);
+        let episodes = video::episodes(
+            files,
+            Path::new("Kite"),
+            &KnownFiles::new(),
+            &mut budget,
+            &mut skipped,
+        );
+        assert_eq!((episodes.len(), budget, skipped), (1, 0, 1));
     }
 }
