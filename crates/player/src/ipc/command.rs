@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::MAX_TEXT_BYTES;
 use super::property::{MediaTime, Property, TrackSelection};
-use super::text::clean;
+use super::text::{Hidden, clean, hidden};
 use super::tracks::TrackId;
 
 /// The longest file path accepted as a [`Target`], in bytes.
@@ -59,16 +59,46 @@ pub enum TargetError {
     /// Over 4 KiB for a path, 2 KiB for a URL.
     #[error("the path or URL is too long")]
     TooLong,
+    /// The path cannot be resolved or its file read.
+    #[error("the file cannot be read")]
+    Unreadable,
+    /// The path names a folder, a device, a pipe or a socket, or lies
+    /// under `/proc`, `/dev` or `/sys`.
+    #[error("the path is not a regular file")]
+    NotRegularFile,
 }
 
 impl Target {
-    /// An absolute path to a local file.
+    /// A local file: `path` resolved to its canonical form (no links,
+    /// `.` or `..` left), which must name a regular file outside
+    /// `/proc`, `/dev` and `/sys`. So a folder (which mpv would play as
+    /// a playlist of everything in it), a device, a pipe, or a
+    /// `/proc/self/fd` or `/dev/fd` link to an open descriptor cannot
+    /// be loaded. The file is checked now, and mpv opens it later; a
+    /// file swapped in between is the caller's own folder's problem.
     ///
     /// # Errors
     ///
-    /// When the path is not UTF-8, not absolute, too long, or holds a
+    /// [`TargetError::Unreadable`] when the path cannot be resolved or
+    /// read, [`TargetError::NotRegularFile`] for anything but a regular
+    /// file, and as the path checks: not UTF-8, too long, or holding a
     /// control character.
     pub fn file(path: &Path) -> Result<Self, TargetError> {
+        let canonical = std::fs::canonicalize(path).map_err(|_| TargetError::Unreadable)?;
+        let meta = std::fs::metadata(&canonical).map_err(|_| TargetError::Unreadable)?;
+        let special = ["/proc", "/dev", "/sys"]
+            .iter()
+            .any(|root| canonical.starts_with(root));
+        if !meta.is_file() || special {
+            return Err(TargetError::NotRegularFile);
+        }
+        Self::file_path(&canonical)
+    }
+
+    /// The path checks of [`Target::file`] alone, without touching the
+    /// file system: absolute, UTF-8, at most 4 KiB, no control
+    /// characters.
+    pub(crate) fn file_path(path: &Path) -> Result<Self, TargetError> {
         let s = path.to_str().ok_or(TargetError::NotUtf8)?;
         if !s.starts_with('/') {
             return Err(TargetError::NotAbsolute);
@@ -147,6 +177,70 @@ pub enum LoadMode {
     AppendPlay,
 }
 
+/// A demuxer mpv may be told to use for one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Demuxer {
+    /// mpv's own Matroska reader (`mkv`).
+    Mkv,
+    /// libavformat (`lavf`), held to the launch set's format allowlist.
+    Lavf,
+}
+
+impl Demuxer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mkv => "mkv",
+            Self::Lavf => "lavf",
+        }
+    }
+}
+
+/// The demuxers for one `loadfile`, passed as its per-file options so
+/// they last for that file only. `None` leaves mpv's probing, which the
+/// launch set's libavformat allowlist still bounds. Pinning the main
+/// demuxer keeps a file that fails one reader from falling through to
+/// probing by another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Demuxers {
+    /// `demuxer`: the file itself.
+    pub main: Option<Demuxer>,
+    /// `sub-demuxer`: external subtitle files added while it plays.
+    pub sub: Option<Demuxer>,
+    /// `audio-demuxer`: external audio files added while it plays.
+    pub audio: Option<Demuxer>,
+}
+
+impl Demuxers {
+    /// A Matroska or `WebM` file: mpv's own reader, external tracks
+    /// through libavformat.
+    pub const MATROSKA: Self = Self {
+        main: Some(Demuxer::Mkv),
+        sub: Some(Demuxer::Lavf),
+        audio: Some(Demuxer::Lavf),
+    };
+
+    /// An MP4 file: libavformat for it and its external tracks.
+    pub const MP4: Self = Self {
+        main: Some(Demuxer::Lavf),
+        sub: Some(Demuxer::Lavf),
+        audio: Some(Demuxer::Lavf),
+    };
+
+    /// The per-file option list, or `None` when nothing is set. Fixed
+    /// words only, so nothing needs escaping.
+    fn options(self) -> Option<String> {
+        let list: Vec<String> = [
+            ("demuxer", self.main),
+            ("sub-demuxer", self.sub),
+            ("audio-demuxer", self.audio),
+        ]
+        .into_iter()
+        .filter_map(|(key, d)| d.map(|d| format!("{key}={}", d.name())))
+        .collect();
+        (!list.is_empty()).then(|| list.join(","))
+    }
+}
+
 /// Where `seek` goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeekTarget {
@@ -184,7 +278,8 @@ pub enum HrSeek {
 }
 
 /// A property set with `set_property`, with a value of its own type.
-#[derive(Clone, Debug, PartialEq)]
+/// `Debug` shows a title's length, never the title.
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Setting {
     /// `pause`.
@@ -208,6 +303,22 @@ pub enum Setting {
     ForceMediaTitle(String),
     /// `hr-seek`.
     HrSeek(HrSeek),
+}
+
+impl fmt::Debug for Setting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pause(b) => f.debug_tuple("Pause").field(b).finish(),
+            Self::Mute(b) => f.debug_tuple("Mute").field(b).finish(),
+            Self::Volume(v) => f.debug_tuple("Volume").field(v).finish(),
+            Self::Speed(s) => f.debug_tuple("Speed").field(s).finish(),
+            Self::Sid(t) => f.debug_tuple("Sid").field(t).finish(),
+            Self::Aid(t) => f.debug_tuple("Aid").field(t).finish(),
+            Self::Vid(t) => f.debug_tuple("Vid").field(t).finish(),
+            Self::ForceMediaTitle(t) => f.debug_tuple("ForceMediaTitle").field(&Hidden(t)).finish(),
+            Self::HrSeek(h) => f.debug_tuple("HrSeek").field(h).finish(),
+        }
+    }
 }
 
 /// A property `cycle` steps through.
@@ -247,8 +358,9 @@ pub enum AddFlag {
 }
 
 /// A command for mpv. Each is sent as a JSON array with one argument
-/// per element.
-#[derive(Clone, Debug, PartialEq)]
+/// per element. `Debug` shows no path, URL, title or language; log
+/// [`Command::name`] where a log line needs the command.
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Command {
     /// `loadfile`.
@@ -257,6 +369,8 @@ pub enum Command {
         target: Target,
         /// Where it goes in the playlist.
         mode: LoadMode,
+        /// The demuxers for this file.
+        demuxers: Demuxers,
     },
     /// `seek`.
     Seek {
@@ -308,6 +422,64 @@ pub enum Command {
     Quit(Option<u8>),
 }
 
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LoadFile {
+                target,
+                mode,
+                demuxers,
+            } => f
+                .debug_struct("LoadFile")
+                .field("target", target)
+                .field("mode", mode)
+                .field("demuxers", demuxers)
+                .finish(),
+            Self::Seek { to, precision } => f
+                .debug_struct("Seek")
+                .field("to", to)
+                .field("precision", precision)
+                .finish(),
+            Self::Set(s) => f.debug_tuple("Set").field(s).finish(),
+            Self::Get(p) => f.debug_tuple("Get").field(p).finish(),
+            Self::Cycle {
+                property,
+                direction,
+            } => f
+                .debug_struct("Cycle")
+                .field("property", property)
+                .field("direction", direction)
+                .finish(),
+            Self::SubAdd {
+                target,
+                flag,
+                title,
+                lang,
+            }
+            | Self::AudioAdd {
+                target,
+                flag,
+                title,
+                lang,
+            } => f
+                .debug_struct(if matches!(self, Self::SubAdd { .. }) {
+                    "SubAdd"
+                } else {
+                    "AudioAdd"
+                })
+                .field("target", target)
+                .field("flag", flag)
+                .field("title", &hidden(title.as_ref()))
+                .field("lang", &hidden(lang.as_ref()))
+                .finish(),
+            Self::SubRemove(id) => f.debug_tuple("SubRemove").field(id).finish(),
+            Self::AudioRemove(id) => f.debug_tuple("AudioRemove").field(id).finish(),
+            Self::Stop => f.write_str("Stop"),
+            Self::Quit(code) => f.debug_tuple("Quit").field(code).finish(),
+        }
+    }
+}
+
 /// Why a command could not be encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -344,14 +516,11 @@ impl Command {
     pub(crate) fn args(&self) -> Result<Vec<Value>, EncodeError> {
         let name = json!(self.name());
         Ok(match self {
-            Self::LoadFile { target, mode } => {
-                let mode = match mode {
-                    LoadMode::Replace => "replace",
-                    LoadMode::Append => "append",
-                    LoadMode::AppendPlay => "append+play",
-                };
-                vec![name, json!(target.as_str()), json!(mode)]
-            }
+            Self::LoadFile {
+                target,
+                mode,
+                demuxers,
+            } => load_file(name, target, *mode, *demuxers),
             Self::Seek { to, precision } => {
                 let (secs, mode) = match *to {
                     SeekTarget::Absolute(t) => (t.as_secs(), "absolute"),
@@ -437,6 +606,21 @@ impl Command {
             }
         })
     }
+}
+
+fn load_file(name: Value, target: &Target, mode: LoadMode, demuxers: Demuxers) -> Vec<Value> {
+    let mode = match mode {
+        LoadMode::Replace => "replace",
+        LoadMode::Append => "append",
+        LoadMode::AppendPlay => "append+play",
+    };
+    let mut args = vec![name, json!(target.as_str()), json!(mode)];
+    if let Some(options) = demuxers.options() {
+        // `loadfile <url> <flags> <index> <options>`; -1 is "no index"
+        // (mpv 0.38 and later).
+        args.extend([json!(-1), json!(options)]);
+    }
+    args
 }
 
 impl Setting {

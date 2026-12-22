@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 
 use super::property::MediaTime;
-use super::text::clean;
+use super::text::{clean, hidden};
 use super::{MAX_LIST_ENTRIES, MAX_METADATA_ENTRIES, MAX_TAG_BYTES, MAX_TEXT_BYTES};
 
 /// A track's id as `sid`, `aid` and `vid` use it: unique within one kind
@@ -56,8 +56,9 @@ impl TrackKind {
     }
 }
 
-/// One entry of the track list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One entry of the track list. `Debug` shows the lengths of its
+/// language and title, never the text.
+#[derive(Clone, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "mpv's own track flags, one each"
@@ -79,6 +80,21 @@ pub struct Track {
     pub external: bool,
     /// It is playing.
     pub selected: bool,
+}
+
+impl std::fmt::Debug for Track {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Track")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("lang", &hidden(self.lang.as_ref()))
+            .field("title", &hidden(self.title.as_ref()))
+            .field("default", &self.default)
+            .field("forced", &self.forced)
+            .field("external", &self.external)
+            .field("selected", &self.selected)
+            .finish()
+    }
 }
 
 /// The `track-list` property: at most [`MAX_LIST_ENTRIES`] tracks.
@@ -132,13 +148,23 @@ impl TrackList {
     }
 }
 
-/// One entry of the chapter list.
-#[derive(Clone, Debug, PartialEq)]
+/// One entry of the chapter list. `Debug` shows the length of its
+/// title, never the text.
+#[derive(Clone, PartialEq)]
 pub struct Chapter {
     /// The title, cleaned and capped at [`MAX_TEXT_BYTES`].
     pub title: Option<String>,
     /// Where it starts.
     pub time: MediaTime,
+}
+
+impl std::fmt::Debug for Chapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chapter")
+            .field("title", &hidden(self.title.as_ref()))
+            .field("time", &self.time)
+            .finish()
+    }
 }
 
 /// The `chapter-list` property: at most [`MAX_LIST_ENTRIES`] chapters.
@@ -176,13 +202,23 @@ impl ChapterList {
 /// Keys are cleaned and capped at [`MAX_TAG_BYTES`], values at
 /// [`MAX_TEXT_BYTES`]; tags whose key or value is empty after cleaning,
 /// or whose value is not text, are dropped, and so is a key that cleans
-/// to one already kept.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// to one already kept. `Debug` shows how many tags there are, never
+/// their keys or values.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Metadata {
     /// The tags, sorted by mpv's key.
     pub tags: Vec<(String, String)>,
     /// mpv sent more tags than were looked at.
     pub truncated: bool,
+}
+
+impl std::fmt::Debug for Metadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Metadata")
+            .field("tags", &self.tags.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 impl Metadata {

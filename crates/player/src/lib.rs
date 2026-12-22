@@ -3,7 +3,9 @@
 
 //! Video player control: mpv over JSON IPC, later embedded.
 //!
-//! [`ipc`] speaks mpv's JSON IPC protocol over any byte stream. Starting
-//! the mpv process and choosing the channel come later.
+//! [`ipc`] speaks mpv's JSON IPC protocol over any byte stream.
+//! [`process`] finds, checks, starts and stops the mpv process, and
+//! hands [`ipc`] its socket.
 
 pub mod ipc;
+pub mod process;

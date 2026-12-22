@@ -6,7 +6,7 @@
 use serde_json::{Map, Value};
 
 use super::property::{Property, PropertyValue};
-use super::text::clean;
+use super::text::{clean, hidden};
 
 /// The longest `file_error` text kept from an `end-file` event, in bytes.
 const MAX_FILE_ERROR_BYTES: usize = 128;
@@ -73,8 +73,9 @@ impl EndReason {
     }
 }
 
-/// An event from mpv, with every field checked.
-#[derive(Clone, Debug, PartialEq)]
+/// An event from mpv, with every field checked. `Debug` shows the
+/// length of mpv's error text, never the text.
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Event {
     /// A file is about to load (`start-file`).
@@ -111,6 +112,39 @@ pub enum Event {
         /// The checked value; `None` when mpv says it is unavailable.
         value: Option<PropertyValue>,
     },
+}
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StartFile { entry } => f.debug_struct("StartFile").field("entry", entry).finish(),
+            Self::FileLoaded => f.write_str("FileLoaded"),
+            Self::PlaybackRestart => f.write_str("PlaybackRestart"),
+            Self::EndFile {
+                reason,
+                entry,
+                error,
+            } => f
+                .debug_struct("EndFile")
+                .field("reason", reason)
+                .field("entry", entry)
+                .field("error", &hidden(error.as_ref()))
+                .finish(),
+            Self::Seek => f.write_str("Seek"),
+            Self::Idle => f.write_str("Idle"),
+            Self::Shutdown => f.write_str("Shutdown"),
+            Self::PropertyChange {
+                observer,
+                property,
+                value,
+            } => f
+                .debug_struct("PropertyChange")
+                .field("observer", observer)
+                .field("property", property)
+                .field("value", value)
+                .finish(),
+        }
+    }
 }
 
 /// An error mpv reported for a command.

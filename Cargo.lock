@@ -5328,7 +5328,9 @@ name = "player"
 version = "0.0.0"
 dependencies = [
  "domain",
+ "getrandom 0.3.4",
  "proptest",
+ "rustix",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

@@ -170,7 +170,7 @@ fn a_line_at_the_cap_is_read() {
 #[test]
 #[expect(clippy::too_many_lines, reason = "one case per command, in one table")]
 fn commands_are_arrays_of_typed_arguments() {
-    let file = Target::file(Path::new("/media/Example Show/01, part 1.mkv")).unwrap();
+    let file = Target::file_path(Path::new("/media/Example Show/01, part 1.mkv")).unwrap();
     let url = Target::loopback("http://127.0.0.1:41234/stream/abc?t=x%20y").unwrap();
     let id = TrackId::new(3).unwrap();
     let cases = [
@@ -178,13 +178,47 @@ fn commands_are_arrays_of_typed_arguments() {
             Command::LoadFile {
                 target: file.clone(),
                 mode: LoadMode::Replace,
+                demuxers: Demuxers::default(),
             },
             json!(["loadfile", "/media/Example Show/01, part 1.mkv", "replace"]),
         ),
         (
             Command::LoadFile {
+                target: file.clone(),
+                mode: LoadMode::Replace,
+                demuxers: Demuxers::MATROSKA,
+            },
+            json!([
+                "loadfile",
+                "/media/Example Show/01, part 1.mkv",
+                "replace",
+                -1,
+                "demuxer=mkv,sub-demuxer=lavf,audio-demuxer=lavf"
+            ]),
+        ),
+        (
+            Command::LoadFile {
+                target: file.clone(),
+                mode: LoadMode::Append,
+                demuxers: Demuxers {
+                    main: Some(Demuxer::Lavf),
+                    sub: None,
+                    audio: Some(Demuxer::Mkv),
+                },
+            },
+            json!([
+                "loadfile",
+                "/media/Example Show/01, part 1.mkv",
+                "append",
+                -1,
+                "demuxer=lavf,audio-demuxer=mkv"
+            ]),
+        ),
+        (
+            Command::LoadFile {
                 target: url,
                 mode: LoadMode::AppendPlay,
+                demuxers: Demuxers::default(),
             },
             json!([
                 "loadfile",
@@ -240,8 +274,8 @@ fn commands_are_arrays_of_typed_arguments() {
             json!(["get_property", "track-list"]),
         ),
         (
-            Command::Get(Property::Option(OptionName::new("load-scripts"))),
-            json!(["get_property", "load-scripts"]),
+            Command::Get(Property::Option(OptionName::new("options/load-scripts"))),
+            json!(["get_property", "options/load-scripts"]),
         ),
         (
             Command::Cycle {
@@ -293,7 +327,7 @@ fn commands_are_arrays_of_typed_arguments() {
 fn request_lines_hold_one_newline_at_the_end() {
     let sent = Sent::default();
     let (client, _loop) = connect(io::empty(), sent.clone());
-    let target = Target::file(Path::new("/media/a\u{2028}b.mkv")).unwrap();
+    let target = Target::file_path(Path::new("/media/a\u{2028}b.mkv")).unwrap();
     client
         .send(&Command::SubAdd {
             target,
@@ -344,7 +378,7 @@ fn out_of_range_arguments_are_refused_before_sending() {
 #[test]
 fn targets_are_local_files_or_loopback_urls() {
     for ok in ["/a.mkv", "/media/Example Manga/vol 1/ep [01].mkv"] {
-        assert!(Target::file(Path::new(ok)).unwrap().is_file());
+        assert!(Target::file_path(Path::new(ok)).unwrap().is_file());
     }
     for (bad, err) in [
         ("a.mkv", TargetError::NotAbsolute),
@@ -354,10 +388,10 @@ fn targets_are_local_files_or_loopback_urls() {
         ("/a\nb.mkv", TargetError::BadCharacter),
         ("/a\u{7f}.mkv", TargetError::BadCharacter),
     ] {
-        assert_eq!(Target::file(Path::new(bad)), Err(err), "{bad:?}");
+        assert_eq!(Target::file_path(Path::new(bad)), Err(err), "{bad:?}");
     }
     assert_eq!(
-        Target::file(Path::new(&format!("/{}", "a".repeat(4096)))),
+        Target::file_path(Path::new(&format!("/{}", "a".repeat(4096)))),
         Err(TargetError::TooLong)
     );
 
@@ -389,16 +423,120 @@ fn targets_are_local_files_or_loopback_urls() {
 }
 
 #[test]
+fn file_targets_are_canonical_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(dir.path()).unwrap();
+    let media = real.join("Example Show - 01.mkv");
+    std::fs::write(&media, b"not really video").unwrap();
+    let link = real.join("link.mkv");
+    std::os::unix::fs::symlink(&media, &link).unwrap();
+
+    let expected = Target::file_path(&media).unwrap();
+    assert_eq!(Target::file(&media).unwrap(), expected);
+    // A link and a path with `..` are resolved to the file itself.
+    assert_eq!(Target::file(&link).unwrap(), expected);
+    let dotted = real.join("sub").join("..").join("Example Show - 01.mkv");
+    std::fs::create_dir(real.join("sub")).unwrap();
+    assert_eq!(Target::file(&dotted).unwrap(), expected);
+
+    // A folder would play as a playlist of its files.
+    assert_eq!(Target::file(&real), Err(TargetError::NotRegularFile));
+    assert_eq!(
+        Target::file(&real.join("missing.mkv")),
+        Err(TargetError::Unreadable)
+    );
+    std::os::unix::fs::symlink(real.join("gone"), real.join("dangling")).unwrap();
+    assert_eq!(
+        Target::file(&real.join("dangling")),
+        Err(TargetError::Unreadable)
+    );
+    for special in [
+        "/dev/null",
+        "/dev/zero",
+        "/proc/self/status",
+        "/proc/self/fd/0",
+    ] {
+        assert!(Target::file(Path::new(special)).is_err(), "{special}");
+    }
+    // An open descriptor that points at a regular file resolves to that
+    // file, which is then checked like any other path.
+    let open = std::fs::File::open(&media).unwrap();
+    let fd_link = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&open));
+    assert_eq!(Target::file(Path::new(&fd_link)).unwrap(), expected);
+}
+
+#[test]
 fn targets_never_show_in_debug_output() {
     let url = Target::loopback("http://127.0.0.1:8080/s?token=secret").unwrap();
-    let file = Target::file(Path::new("/home/someone/secret.mkv")).unwrap();
+    let file = Target::file_path(Path::new("/home/someone/secret.mkv")).unwrap();
     let command = Command::LoadFile {
         target: url,
         mode: LoadMode::Replace,
+        demuxers: Demuxers::MP4,
     };
     let shown = format!("{command:?} {file:?}");
     assert!(!shown.contains("secret"), "{shown}");
     assert!(!shown.contains("127.0.0.1"), "{shown}");
+}
+
+#[test]
+fn debug_output_never_shows_text_from_media() {
+    let secret = "Example Secret Title";
+    let commands = [
+        Command::Set(Setting::ForceMediaTitle(secret.into())),
+        Command::SubAdd {
+            target: Target::file_path(Path::new("/media/Example Secret Title.ass")).unwrap(),
+            flag: AddFlag::Select,
+            title: Some(secret.into()),
+            lang: Some(secret.into()),
+        },
+        Command::AudioAdd {
+            target: Target::file_path(Path::new("/media/Example Secret Title.mka")).unwrap(),
+            flag: AddFlag::Auto,
+            title: Some(secret.into()),
+            lang: None,
+        },
+    ];
+    for command in &commands {
+        let shown = format!("{command:?}");
+        assert!(!shown.contains("Secret"), "{shown}");
+        assert!(
+            shown.contains("bytes>") || shown.contains("Target"),
+            "{shown}"
+        );
+    }
+
+    let tracks = tracks_of(&format!(
+        r#"[{{"id":1,"type":"sub","lang":"{secret}","title":"{secret}"}}]"#
+    ));
+    let chapters = value_of(
+        Property::ChapterList,
+        &format!(r#"[{{"title":"{secret}","time":1.0}}]"#),
+    )
+    .unwrap();
+    let metadata = value_of(Property::Metadata, &format!(r#"{{"title":"{secret}"}}"#)).unwrap();
+    let title = value_of(Property::MediaTitle, &format!(r#""{secret}""#)).unwrap();
+    let option = value_of(
+        Property::Option(OptionName::new("options/force-media-title")),
+        &format!(r#""{secret}""#),
+    )
+    .unwrap();
+    let event = Event::EndFile {
+        reason: EndReason::Error,
+        entry: None,
+        error: Some(secret.into()),
+    };
+    let change = Event::PropertyChange {
+        observer: ObserverId(1),
+        property: Property::MediaTitle,
+        value: Some(title.clone()),
+    };
+    let shown = format!(
+        "{tracks:?} {:?} {chapters:?} {metadata:?} {title:?} {option:?} {event:?} {change:?}",
+        tracks.tracks[0]
+    );
+    assert!(!shown.contains("Secret"), "{shown}");
+    assert!(shown.contains("<20 bytes>"), "{shown}");
 }
 
 // Replies.
@@ -732,6 +870,35 @@ fn observing_sends_the_id_and_a_refusal_forgets_it() {
 }
 
 #[test]
+fn a_refusal_after_the_ticket_is_dropped_still_frees_the_slot() {
+    let input = "{\"request_id\":1,\"error\":\"property not found\"}\n\
+        {\"request_id\":2,\"error\":\"success\"}\n\
+        {\"event\":\"property-change\",\"id\":1,\"name\":\"duration\",\"data\":5}\n\
+        {\"event\":\"property-change\",\"id\":2,\"name\":\"pause\",\"data\":true}\n";
+    let (client, event_loop) = connect(Cursor::new(input.as_bytes().to_vec()), io::sink());
+    // Both tickets are dropped before mpv answers.
+    let (_refused, ticket) = client.observe(Property::Duration).unwrap();
+    drop(ticket);
+    let (accepted, ticket) = client.observe(Property::Pause).unwrap();
+    drop(ticket);
+    let mut events = Vec::new();
+    let ended = event_loop.run(|e| events.push(e));
+    // The refused one is gone: its change is dropped. The accepted one
+    // still reports.
+    assert_eq!(
+        events,
+        vec![Event::PropertyChange {
+            observer: accepted,
+            property: Property::Pause,
+            value: Some(PropertyValue::Flag(true)),
+        }]
+    );
+    assert_eq!(ended.stats.unmatched, 1);
+    // Only the accepted one holds a slot.
+    assert_eq!(client.observers(), 1);
+}
+
+#[test]
 fn unobserved_properties_stop_arriving() {
     let input = "{\"event\":\"property-change\",\"id\":1,\"name\":\"pause\",\"data\":true}\n";
     let (events, ended) = read_all(
@@ -833,7 +1000,7 @@ fn other_numbers_are_range_checked() {
 
 #[test]
 fn option_values_are_scalars() {
-    let p = Property::Option(OptionName::new("keep-open"));
+    let p = Property::Option(OptionName::new("options/keep-open"));
     assert_eq!(
         value_of(p, "\"yes\""),
         Some(PropertyValue::Scalar(Scalar::Text("yes".into())))
@@ -854,14 +1021,78 @@ fn option_values_are_scalars() {
         value_of(p, "\"\\u0000\""),
         Some(PropertyValue::Scalar(Scalar::Text(String::new())))
     );
-    assert_eq!(value_of(p, "[]"), None);
-    assert_eq!(value_of(p, "{}"), None);
+    assert_eq!(
+        value_of(p, "[]"),
+        Some(PropertyValue::Scalar(Scalar::List(Vec::new())))
+    );
+    assert_eq!(
+        value_of(p, r#"["auto-safe","a\u0000",""]"#),
+        Some(PropertyValue::Scalar(Scalar::List(vec![
+            "auto-safe".into(),
+            "a".into(),
+            String::new(),
+        ])))
+    );
+    assert_eq!(value_of(p, r#"[{"name":"null"}]"#), None);
+    assert_eq!(value_of(p, r#"["a",1]"#), None);
+    let long: Vec<&str> = vec!["\"v\""; MAX_METADATA_ENTRIES + 1];
+    assert_eq!(value_of(p, &format!("[{}]", long.join(","))), None);
+    let full: Vec<&str> = vec!["\"v\""; MAX_METADATA_ENTRIES];
+    assert!(value_of(p, &format!("[{}]", full.join(","))).is_some());
+    assert_eq!(
+        value_of(p, "{}"),
+        Some(PropertyValue::Scalar(Scalar::Pairs(Vec::new())))
+    );
+    assert_eq!(
+        value_of(p, r#"{"format_whitelist":"mov,matroska","x\n":"a\u0000"}"#),
+        Some(PropertyValue::Scalar(Scalar::Pairs(vec![
+            ("format_whitelist".into(), "mov,matroska".into()),
+            ("x".into(), "a".into()),
+        ])))
+    );
+    assert_eq!(value_of(p, r#"{"a":1}"#), None);
+    assert_eq!(value_of(p, r#"{"\u200b":"a"}"#), None);
+    let many: Vec<String> = (0..=MAX_METADATA_ENTRIES)
+        .map(|i| format!("\"k{i}\":\"v\""))
+        .collect();
+    assert_eq!(value_of(p, &format!("{{{}}}", many.join(","))), None);
+    let most: Vec<String> = (0..MAX_METADATA_ENTRIES)
+        .map(|i| format!("\"k{i}\":\"v\""))
+        .collect();
+    assert!(value_of(p, &format!("{{{}}}", most.join(","))).is_some());
 }
 
 #[test]
 #[should_panic(expected = "option name character")]
 fn option_names_are_checked() {
-    let _ = OptionName::new("bad name");
+    let _ = OptionName::new("options/bad name");
+}
+
+#[test]
+#[should_panic(expected = "option name prefix")]
+fn option_names_live_in_the_options_namespace() {
+    // `path` holds the current file's path or stream URL.
+    let _ = OptionName::new("path");
+}
+
+#[test]
+#[should_panic(expected = "option name character")]
+fn option_names_cannot_leave_the_namespace() {
+    let _ = OptionName::new("options/../path");
+}
+
+#[test]
+fn denied_option_names_are_refused() {
+    for name in OptionName::DENIED {
+        let full: &'static str = Box::leak(format!("options/{name}").into_boxed_str());
+        let refused = std::panic::catch_unwind(|| OptionName::new(full));
+        assert!(refused.is_err(), "{name} was accepted");
+    }
+    // A name that only starts like a denied one is fine.
+    assert_eq!(
+        OptionName::new("options/playlist-start").as_str(),
+        "options/playlist-start"
+    );
 }
 
 #[test]
@@ -1130,7 +1361,7 @@ fn every_hostile_line_as_a_reply_to_each_property_is_contained() {
         Property::ChapterList,
         Property::MediaTitle,
         Property::Metadata,
-        Property::Option(OptionName::new("vo")),
+        Property::Option(OptionName::new("options/vo")),
     ];
     let data = [
         "null",
@@ -1200,6 +1431,19 @@ fn check_value(value: &PropertyValue) {
             assert!(t.len() <= MAX_TEXT_BYTES && (t.is_empty() || shown(t)));
         }
         PropertyValue::Scalar(Scalar::Float(f)) => assert!(f.is_finite()),
+        PropertyValue::Scalar(Scalar::Pairs(pairs)) => {
+            assert!(pairs.len() <= MAX_METADATA_ENTRIES);
+            for (k, v) in pairs {
+                assert!(shown(k) && k.len() <= MAX_TAG_BYTES);
+                assert!(v.len() <= MAX_TEXT_BYTES && (v.is_empty() || shown(v)));
+            }
+        }
+        PropertyValue::Scalar(Scalar::List(items)) => {
+            assert!(items.len() <= MAX_METADATA_ENTRIES);
+            for v in items {
+                assert!(v.len() <= MAX_TEXT_BYTES && (v.is_empty() || shown(v)));
+            }
+        }
         _ => {}
     }
 }

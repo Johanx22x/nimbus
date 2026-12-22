@@ -18,6 +18,22 @@ pub(crate) fn clean(s: &str, max: usize) -> Option<String> {
     (!looks_blank(&out)).then_some(out)
 }
 
+/// Text from mpv or from media (titles, languages, tags, error text)
+/// as `Debug` shows it: its length, never its content. Torrent media
+/// names whatever it likes there, and `Debug` output ends up in logs.
+pub(crate) struct Hidden<'a>(pub(crate) &'a str);
+
+impl std::fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
+}
+
+/// [`Hidden`] for an optional text.
+pub(crate) fn hidden(text: Option<&String>) -> Option<Hidden<'_>> {
+    text.map(|t| Hidden(t))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

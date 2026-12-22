@@ -31,7 +31,7 @@ const PROPERTIES: [Property; 13] = [
     Property::ChapterList,
     Property::MediaTitle,
     Property::Metadata,
-    Property::Option(OptionName::new("vo")),
+    Property::Option(OptionName::new("options/vo")),
 ];
 
 fn shown(s: &str, max: usize) {
@@ -89,6 +89,23 @@ fn check(value: &PropertyValue) {
             }
         }
         PropertyValue::Scalar(Scalar::Float(f)) => assert!(f.is_finite()),
+        PropertyValue::Scalar(Scalar::Pairs(pairs)) => {
+            assert!(pairs.len() <= MAX_METADATA_ENTRIES);
+            for (k, v) in pairs {
+                shown(k, MAX_TAG_BYTES);
+                if !v.is_empty() {
+                    shown(v, MAX_TEXT_BYTES);
+                }
+            }
+        }
+        PropertyValue::Scalar(Scalar::List(items)) => {
+            assert!(items.len() <= MAX_METADATA_ENTRIES);
+            for v in items {
+                if !v.is_empty() {
+                    shown(v, MAX_TEXT_BYTES);
+                }
+            }
+        }
         _ => {}
     }
 }
