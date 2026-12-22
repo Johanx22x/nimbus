@@ -721,7 +721,16 @@ fn folders_the_system_empties_are_refused() {
         Ok(real)
     );
     // This system's own table reads, and its /tmp is never a choice.
-    assert!(Volatile::system().contains(Path::new("/tmp/x")));
+    let system = Volatile::system();
+    assert!(system.contains(Path::new("/tmp/x")));
+    assert!(
+        system
+            .mounts
+            .iter()
+            .any(|(point, _)| point == Path::new("/")),
+        "the mount table was read: {:?}",
+        system.mounts
+    );
 }
 
 #[test]

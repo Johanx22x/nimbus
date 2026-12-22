@@ -1882,8 +1882,7 @@ impl ReaderView {
     }
 
     /// Resizes the dock by `by` pixels from the width drawn, within its
-    /// range, and keeps it: the dock handle's arrow keys.
-    /// Resizes the dock from the keyboard. The width is kept once the
+    /// range: the dock handle's arrow keys. The width is kept once the
     /// key is let go ([`Self::keep_dock`]), or [`DOCK_KEY_SETTLE`] after
     /// the last key, not on every repeat of a held one.
     fn resize_dock_by(&mut self, by: f32, cx: &mut Context<Self>) {
