@@ -230,15 +230,15 @@ pub fn score(feed: &FeedId, release: Release, work: &AnimeWork) -> AnimeFound {
     }
 }
 
-/// The reading of `m` chosen before the user picks one: for an
-/// ambiguous split cour ([`Reason::SeasonContinued`],
-/// [`Reason::PartMarker`]) the one whose last entry lies furthest along
-/// the chain of `on`, the earlier reading on a tie; else the first.
+/// The reading of `m` chosen before the user picks one: for a split
+/// cour ([`Reason::SeasonContinued`], [`Reason::PartMarker`]) read more
+/// than one way, the reading whose last entry lies furthest along the
+/// chain of `on`, the earlier one on a tie; else the first.
 fn preselect(m: &EpisodeMatch<RemoteId>, on: &Episodes) -> usize {
-    let split = m.confidence() == Confidence::Ambiguous
-        && m.reasons()
-            .iter()
-            .any(|r| matches!(r, Reason::SeasonContinued | Reason::PartMarker));
+    let split = m
+        .reasons()
+        .iter()
+        .any(|r| matches!(r, Reason::SeasonContinued | Reason::PartMarker));
     if !split {
         return 0;
     }
