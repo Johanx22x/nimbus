@@ -463,6 +463,165 @@ CREATE TABLE download_folders (
 ) STRICT, WITHOUT ROWID;
 ";
 
+/// Version 9: anime episodes, playback and the stream cache (ADRs 0024,
+/// 0025, 0026).
+///
+/// - An episode file is a `chapters` row of an anime work, its number
+///   the episode in thousandths, so work progress and sync count episodes
+///   as they count chapters. `chapters.hash_scheme` says how its `hash`
+///   was taken: 1 the whole file (every chapter before this version), 2
+///   the size and the first and last 16 MiB (video files the scanner
+///   finds). `chapters.season` is the season its name gives.
+/// - `chapter_progress.position_ms` and `duration_ms` are where playback
+///   of an episode stopped and the duration mpv reported, both or
+///   neither, the position never past the duration, which is at most
+///   48 h (what the player accepts, ADR 0024). `completed` is
+///   "watched" for an episode, `completed_at` when.
+/// - `chapter_companions` lists the external subtitle and audio files
+///   beside an episode, by path relative to the library folder. They go
+///   with their chapter.
+/// - `downloads.purpose` is why a download exists: `download` (placed in
+///   the managed folder, as before) or `cache` (an episode the user
+///   played, kept in the engine's stream cache and never placed). Only
+///   anime is cached. A cached download may be promoted to a download,
+///   never the other way.
+/// - `download_files` gains what the anime parser read of each file:
+///   `role`, the video a companion goes with (`companion_of`, a `video`
+///   row of the same download), `season` and `episode_from`/`episode_to`
+///   (both or neither, in thousandths); and, for a video still in the
+///   engine, where playback got to (`position_ms`, `duration_ms`, as on
+///   `chapter_progress`), when it was watched (`watched_at`) and when it
+///   was last played (`last_played_at`, the cache's eviction order).
+///   These are anime-only, and `volume_from`/`volume_to` manga-only: a
+///   volume an anime row had before this version is dropped, since it
+///   was only a manga reading of an episode's name.
+/// - A file of a cached download is never placed, nor about to be.
+/// - `track_prefs` keeps the audio and subtitle tracks chosen for a work,
+///   or for a tracker entry with no local work yet: one row per owner.
+const V9: &str = r"
+ALTER TABLE chapters ADD COLUMN hash_scheme INTEGER NOT NULL DEFAULT 1
+    CHECK (hash_scheme IN (1, 2));
+ALTER TABLE chapters ADD COLUMN season INTEGER CHECK (season >= 0);
+
+ALTER TABLE chapter_progress ADD COLUMN position_ms INTEGER CHECK (position_ms >= 0);
+ALTER TABLE chapter_progress ADD COLUMN duration_ms INTEGER
+    CHECK ((duration_ms IS NULL) = (position_ms IS NULL)
+           AND (duration_ms IS NULL
+                OR (duration_ms BETWEEN 1 AND 172800000 AND position_ms <= duration_ms)));
+
+CREATE TABLE chapter_companions (
+    chapter_id INTEGER NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    path       BLOB NOT NULL CHECK (length(path) >= 1),
+    role       TEXT NOT NULL CHECK (role IN ('subtitle', 'audio')),
+    language   TEXT CHECK (length(language) BETWEEN 1 AND 16),
+    label      TEXT CHECK (length(label) BETWEEN 1 AND 128),
+    PRIMARY KEY (chapter_id, path)
+) STRICT, WITHOUT ROWID;
+
+ALTER TABLE downloads ADD COLUMN purpose TEXT NOT NULL DEFAULT 'download'
+    CHECK (purpose IN ('download', 'cache') AND (purpose = 'download' OR kind = 'anime'));
+CREATE INDEX downloads_purpose ON downloads (purpose) WHERE purpose != 'download';
+CREATE TRIGGER downloads_cache_promotes_only BEFORE UPDATE OF purpose ON downloads
+    WHEN OLD.purpose = 'download' AND NEW.purpose != 'download'
+BEGIN
+    SELECT RAISE(ABORT, 'a download never becomes a cached stream');
+END;
+
+UPDATE download_files SET volume_from = NULL, volume_to = NULL WHERE kind != 'manga';
+ALTER TABLE download_files ADD COLUMN role TEXT
+    CHECK (role IS NULL
+           OR (role IN ('video', 'subtitle', 'audio', 'font', 'other') AND kind = 'anime'));
+ALTER TABLE download_files ADD COLUMN companion_of INTEGER
+    CHECK (companion_of IS NULL OR role IN ('subtitle', 'audio', 'font'));
+ALTER TABLE download_files ADD COLUMN season INTEGER
+    CHECK (season IS NULL OR (season >= 0 AND kind = 'anime'));
+ALTER TABLE download_files ADD COLUMN episode_from INTEGER
+    CHECK (episode_from IS NULL OR (episode_from >= 0 AND kind = 'anime'));
+ALTER TABLE download_files ADD COLUMN episode_to INTEGER
+    CHECK ((episode_to IS NULL) = (episode_from IS NULL)
+           AND (episode_to IS NULL OR episode_to >= episode_from));
+ALTER TABLE download_files ADD COLUMN position_ms INTEGER
+    CHECK (position_ms IS NULL OR (position_ms >= 0 AND role = 'video'));
+ALTER TABLE download_files ADD COLUMN duration_ms INTEGER
+    CHECK ((duration_ms IS NULL) = (position_ms IS NULL)
+           AND (duration_ms IS NULL
+                OR (duration_ms BETWEEN 1 AND 172800000 AND position_ms <= duration_ms)));
+ALTER TABLE download_files ADD COLUMN watched_at INTEGER
+    CHECK (watched_at IS NULL OR role = 'video');
+ALTER TABLE download_files ADD COLUMN last_played_at INTEGER
+    CHECK ((last_played_at IS NULL OR role = 'video')
+           AND (last_played_at IS NOT NULL OR (position_ms IS NULL AND watched_at IS NULL)));
+
+CREATE TRIGGER download_files_volumes_insert BEFORE INSERT ON download_files
+    WHEN NEW.kind != 'manga' AND (NEW.volume_from IS NOT NULL OR NEW.volume_to IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'only a manga file has volumes');
+END;
+CREATE TRIGGER download_files_volumes_update
+    BEFORE UPDATE OF kind, volume_from, volume_to ON download_files
+    WHEN NEW.kind != 'manga' AND (NEW.volume_from IS NOT NULL OR NEW.volume_to IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'only a manga file has volumes');
+END;
+CREATE TRIGGER download_files_companion_insert BEFORE INSERT ON download_files
+    WHEN NEW.companion_of IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM download_files
+                     WHERE download_id = NEW.download_id AND file_index = NEW.companion_of
+                       AND role = 'video')
+BEGIN
+    SELECT RAISE(ABORT, 'a companion goes with a video of the same download');
+END;
+CREATE TRIGGER download_files_companion_update
+    BEFORE UPDATE OF download_id, companion_of ON download_files
+    WHEN NEW.companion_of IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM download_files
+                     WHERE download_id = NEW.download_id AND file_index = NEW.companion_of
+                       AND role = 'video')
+BEGIN
+    SELECT RAISE(ABORT, 'a companion goes with a video of the same download');
+END;
+CREATE TRIGGER download_files_video_keeps_companions
+    BEFORE UPDATE OF download_id, file_index, role ON download_files
+    WHEN OLD.role = 'video'
+     AND (NEW.role IS NOT 'video' OR NEW.file_index != OLD.file_index
+          OR NEW.download_id != OLD.download_id)
+     AND EXISTS (SELECT 1 FROM download_files
+                 WHERE download_id = OLD.download_id AND companion_of = OLD.file_index)
+BEGIN
+    SELECT RAISE(ABORT, 'a video with companions stays a video');
+END;
+CREATE TRIGGER download_files_cache_insert BEFORE INSERT ON download_files
+    WHEN (NEW.status = 'placed' OR NEW.intent_path IS NOT NULL)
+     AND (SELECT purpose FROM downloads WHERE id = NEW.download_id) = 'cache'
+BEGIN
+    SELECT RAISE(ABORT, 'a cached file is never placed');
+END;
+CREATE TRIGGER download_files_cache_update
+    BEFORE UPDATE OF download_id, status, intent_path ON download_files
+    WHEN (NEW.status = 'placed' OR NEW.intent_path IS NOT NULL)
+     AND (SELECT purpose FROM downloads WHERE id = NEW.download_id) = 'cache'
+BEGIN
+    SELECT RAISE(ABORT, 'a cached file is never placed');
+END;
+
+CREATE TABLE track_prefs (
+    work_id    INTEGER REFERENCES works(id) ON DELETE CASCADE,
+    tracker    TEXT CHECK (length(tracker) BETWEEN 1 AND 64),
+    remote_id  TEXT CHECK (length(remote_id) BETWEEN 1 AND 256),
+    audio_lang TEXT CHECK (length(audio_lang) BETWEEN 1 AND 16),
+    audio_name TEXT CHECK (length(audio_name) BETWEEN 1 AND 128),
+    sub_lang   TEXT CHECK (length(sub_lang) BETWEEN 1 AND 16),
+    sub_name   TEXT CHECK (length(sub_name) BETWEEN 1 AND 128),
+    subs_on    INTEGER NOT NULL CHECK (subs_on IN (0, 1)),
+    updated_at INTEGER NOT NULL,
+    CHECK ((work_id IS NULL) <> (remote_id IS NULL)),
+    CHECK ((tracker IS NULL) = (remote_id IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX track_prefs_work ON track_prefs (work_id) WHERE work_id IS NOT NULL;
+CREATE UNIQUE INDEX track_prefs_remote ON track_prefs (tracker, remote_id)
+    WHERE remote_id IS NOT NULL;
+";
+
 const LIST: &[M<'static>] = &[
     M::up(V1).foreign_key_check(),
     M::up(V2),
@@ -472,6 +631,7 @@ const LIST: &[M<'static>] = &[
     M::up(V6),
     M::up(V7),
     M::up(V8).foreign_key_check(),
+    M::up(V9).foreign_key_check(),
 ];
 
 /// Every migration, oldest first.
@@ -482,6 +642,8 @@ pub const LATEST: usize = LIST.len();
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::OptionalExtension;
+
     use super::*;
 
     #[test]
@@ -786,10 +948,14 @@ mod tests {
         assert_eq!(ok, "ok");
     }
 
-    /// A migrated database with one queued download of two files.
+    /// A version 8 database with one queued download of two files. It
+    /// stays at version 8: the statements below write whole rows of that
+    /// version.
     fn v8_with_a_download() -> rusqlite::Connection {
         let mut conn = realistic_v7();
-        MIGRATIONS.to_latest(&mut conn).unwrap();
+        Migrations::from_slice(&LIST[..8])
+            .to_latest(&mut conn)
+            .unwrap();
         conn.execute_batch(
             "INSERT INTO downloads (id, info_hash, kind, name, magnet, release_title, work_id,
                                     state, added_at)
@@ -961,5 +1127,591 @@ mod tests {
         ] {
             assert!(conn.execute(sql, []).is_err(), "refused: {sql}");
         }
+    }
+
+    /// A version 8 database with something in every table: the version 7
+    /// rows, a manga download with a placed file, an anime download whose
+    /// files have volumes (as M2 parsed every name as manga), a removed
+    /// download and a recorded work folder.
+    fn realistic_v8() -> rusqlite::Connection {
+        let conn = v8_with_a_download();
+        conn.execute_batch(
+            "UPDATE download_files SET status = 'placed', placed_path = x'70',
+                 placed_modified = 1, placed_hash = zeroblob(32)
+             WHERE download_id = 1 AND file_index = 0;
+             INSERT INTO downloads (id, info_hash, kind, name, magnet, release_title, tracker,
+                                    remote_id, state, added_at)
+                 VALUES (2, randomblob(20), 'anime', 'Example Show 01-02',
+                         'magnet:?xt=urn:btih:02', 'Example Show 01-02', 't', '201',
+                         'downloading', 210),
+                        (3, randomblob(32), 'manga', 'Old', 'magnet:?xt=urn:btih:03', 'Old',
+                         NULL, NULL, 'removed', 220);
+             INSERT INTO download_files (download_id, kind, file_index, rel_path, size,
+                                         selected, volume_from, volume_to, status)
+                 VALUES (2, 'anime', 0, x'6531', 9, 1, 1000, 1000, 'pending'),
+                        (2, 'anime', 1, x'6532', 9, 1, NULL, NULL, 'pending');
+             INSERT INTO download_folders VALUES ('manga', x'2f6d', x'45', 230);",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Row counts of every table that existed at version 8.
+    fn counts_v8(conn: &rusqlite::Connection) -> Vec<(&'static str, i64)> {
+        let mut all = counts(conn);
+        for t in ["downloads", "download_files", "download_folders"] {
+            let n = conn
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap();
+            all.push((t, n));
+        }
+        all
+    }
+
+    #[test]
+    fn a_version_8_database_gains_episodes_and_keeps_every_row() {
+        let mut conn = realistic_v8();
+        let before = counts_v8(&conn);
+        assert!(before.iter().all(|&(_, n)| n > 0), "{before:?}");
+        let files = |conn: &rusqlite::Connection| -> Vec<(i64, i64, String, Option<Vec<u8>>)> {
+            conn.prepare(
+                "SELECT download_id, file_index, status, placed_path FROM download_files
+                 ORDER BY download_id, file_index",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let files_before = files(&conn);
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usize::try_from(version).unwrap(), LATEST);
+        assert_eq!(counts_v8(&conn), before, "every row stays");
+        assert_eq!(files(&conn), files_before, "files keep their records");
+        let schemes: Vec<i64> = conn
+            .prepare("SELECT hash_scheme FROM chapters ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            schemes,
+            [1, 1, 1],
+            "every chapter so far hashed whole files"
+        );
+        let purposes: Vec<String> = conn
+            .prepare("SELECT purpose FROM downloads ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(purposes, ["download"; 3]);
+        let volumes: Vec<(i64, Option<i64>)> = conn
+            .prepare(
+                "SELECT download_id, volume_from FROM download_files WHERE selected = 1
+                 ORDER BY download_id, file_index",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            volumes,
+            [(1, Some(1000)), (2, None), (2, None)],
+            "a manga file keeps its volume, an anime file loses its manga reading"
+        );
+        let positions: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM chapter_progress WHERE position_ms IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(positions, 0);
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+        let fk: Option<String> = conn
+            .query_row("PRAGMA foreign_key_check", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(fk, None);
+    }
+
+    /// A migrated database with an anime episode and an anime download
+    /// of a video, its subtitles and a font.
+    fn v9_with_episodes() -> rusqlite::Connection {
+        let mut conn = realistic_v8();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO chapters (id, work_id, number, path, size, modified, hash, hash_scheme,
+                                   season)
+                 VALUES (4, 3, 1000, x'53652f3031', 40, 4, randomblob(32), 2, 1);
+             INSERT INTO chapter_progress (chapter_id, page, completed, updated_at,
+                                           completed_at, position_ms, duration_ms)
+                 VALUES (4, 0, 0, 300, NULL, 1000, 1440000);
+             INSERT INTO chapter_companions VALUES (4, x'53652f30312e617373', 'subtitle', 'eng',
+                                                    'Signs');
+             INSERT INTO download_files (download_id, kind, file_index, rel_path, size, selected,
+                                         status, role, companion_of, season, episode_from,
+                                         episode_to, position_ms, duration_ms, watched_at,
+                                         last_played_at)
+                 VALUES (2, 'anime', 2, x'6533', 9, 1, 'pending', 'video', NULL, 1, 3000, 3000,
+                         5, 10, NULL, 400),
+                        (2, 'anime', 3, x'6534', 9, 1, 'pending', 'subtitle', 2, NULL, 3000,
+                         3000, NULL, NULL, NULL, NULL),
+                        (2, 'anime', 4, x'6535', 9, 1, 'pending', 'font', 2, NULL, NULL, NULL,
+                         NULL, NULL, NULL, NULL);
+             INSERT INTO downloads (id, info_hash, kind, name, magnet, release_title, state,
+                                    added_at, purpose)
+                 VALUES (4, randomblob(20), 'anime', 'Example Show 05', 'magnet:?xt=urn:btih:04',
+                         'Example Show 05', 'downloading', 240, 'cache');
+             INSERT INTO download_files (download_id, kind, file_index, rel_path, size, selected,
+                                         status, role)
+                 VALUES (4, 'anime', 0, x'6635', 9, 1, 'pending', 'video');
+             INSERT INTO track_prefs (work_id, audio_lang, sub_lang, subs_on, updated_at)
+                 VALUES (3, 'jpn', 'eng', 1, 500);
+             INSERT INTO track_prefs (tracker, remote_id, subs_on, updated_at)
+                 VALUES ('t', '201', 0, 510);",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Runs `sql` and checks SQLite refused it for the reason `needle`
+    /// names, so a statement that fails for another reason (a typo, a
+    /// column count) does not pass for a refusal.
+    fn refused(conn: &rusqlite::Connection, sql: &str, needle: &str) {
+        let err = conn
+            .execute_batch(sql)
+            .expect_err(&format!("accepted: {sql}"));
+        let text = err.to_string();
+        assert!(
+            text.contains(needle),
+            "{sql}\nfailed with {text:?}, not {needle:?}"
+        );
+    }
+
+    #[test]
+    fn the_version_9_schema_refuses_what_an_episode_cannot_be() {
+        let conn = v9_with_episodes();
+        let chapter = |cols: &str, values: &str| {
+            format!(
+                "INSERT INTO chapters (work_id, number, path, size, modified, hash {cols})
+                 VALUES (3, 2000, x'6e', 1, 1, zeroblob(32) {values})"
+            )
+        };
+        refused(&conn, &chapter(", hash_scheme", ", 3"), "hash_scheme IN");
+        refused(&conn, &chapter(", hash_scheme", ", NULL"), "NOT NULL");
+        refused(&conn, &chapter(", season", ", -1"), "season >= 0");
+
+        let progress =
+            |sets: &str| format!("UPDATE chapter_progress SET {sets} WHERE chapter_id = 4");
+        let both = "(duration_ms IS NULL) = (position_ms IS NULL)";
+        refused(&conn, &progress("duration_ms = NULL"), both);
+        refused(&conn, &progress("position_ms = NULL"), both);
+        refused(
+            &conn,
+            &progress("position_ms = 1440001"),
+            "position_ms <= duration_ms",
+        );
+        refused(
+            &conn,
+            &progress("duration_ms = 0, position_ms = 0"),
+            "duration_ms BETWEEN",
+        );
+        refused(
+            &conn,
+            &progress("duration_ms = 172800001"),
+            "duration_ms BETWEEN",
+        );
+        refused(&conn, &progress("position_ms = -1"), "position_ms >= 0");
+
+        let companion = |values: &str| format!("INSERT INTO chapter_companions VALUES ({values})");
+        refused(&conn, &companion("4, x'6d', 'font', NULL, NULL"), "role IN");
+        refused(
+            &conn,
+            &companion("4, x'', 'audio', NULL, NULL"),
+            "length(path)",
+        );
+        refused(
+            &conn,
+            &companion("4, x'6d', 'audio', 'abcdefghijklmnopq', NULL"),
+            "length(language)",
+        );
+        refused(
+            &conn,
+            &format!(
+                "INSERT INTO chapter_companions VALUES (4, x'6d', 'audio', NULL, '{}')",
+                "l".repeat(129)
+            ),
+            "length(label)",
+        );
+        refused(
+            &conn,
+            &companion("4, x'53652f30312e617373', 'audio', NULL, NULL"),
+            "UNIQUE",
+        );
+        refused(
+            &conn,
+            &companion("99, x'6d', 'audio', NULL, NULL"),
+            "FOREIGN KEY",
+        );
+
+        // Deleting the episode takes its companions along.
+        conn.execute("DELETE FROM chapters WHERE id = 4", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM chapter_companions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// An insert of file 9 of the anime download 2 with `cols` set to
+    /// `values`.
+    fn anime_file(cols: &str, values: &str) -> String {
+        format!(
+            "INSERT INTO download_files (download_id, kind, file_index, rel_path, size,
+                                         selected, status {cols})
+             VALUES (2, 'anime', 9, x'7a', 1, 1, 'pending' {values})"
+        )
+    }
+
+    #[test]
+    fn the_version_9_schema_refuses_what_an_anime_file_cannot_be() {
+        let conn = v9_with_episodes();
+        let anime = anime_file;
+        let manga = |cols: &str, values: &str| {
+            format!(
+                "INSERT INTO download_files (download_id, kind, file_index, rel_path, size,
+                                             selected, status {cols})
+                 VALUES (1, 'manga', 9, x'7a', 1, 1, 'pending' {values})"
+            )
+        };
+        let only_manga = "only a manga file has volumes";
+        // Each anime field only on anime files; volumes only on manga ones.
+        refused(&conn, &manga(", role", ", 'video'"), "kind = 'anime'");
+        refused(&conn, &manga(", season", ", 1"), "kind = 'anime'");
+        refused(
+            &conn,
+            &manga(", episode_from, episode_to", ", 1000, 1000"),
+            "kind = 'anime'",
+        );
+        refused(
+            &conn,
+            &anime(", volume_from, volume_to", ", 1000, 1000"),
+            only_manga,
+        );
+        refused(
+            &conn,
+            "UPDATE download_files SET volume_from = 1000, volume_to = 1000
+             WHERE download_id = 2 AND file_index = 0",
+            only_manga,
+        );
+        // Values out of their sets and ranges.
+        refused(&conn, &anime(", role", ", 'poster'"), "role IN");
+        refused(&conn, &anime(", season", ", -1"), "season >= 0");
+        refused(
+            &conn,
+            &anime(", episode_from, episode_to", ", -1, 0"),
+            "episode_from >= 0",
+        );
+        // Episodes both or neither, never backwards.
+        let range = "(episode_to IS NULL) = (episode_from IS NULL)";
+        refused(&conn, &anime(", episode_from", ", 1000"), range);
+        refused(&conn, &anime(", episode_to", ", 1000"), range);
+        refused(
+            &conn,
+            &anime(", episode_from, episode_to", ", 2000, 1000"),
+            "episode_to >= episode_from",
+        );
+    }
+
+    #[test]
+    fn the_version_9_schema_refuses_what_a_companion_cannot_be() {
+        let conn = v9_with_episodes();
+        let anime = anime_file;
+        let companion = "a companion goes with a video of the same download";
+        // Companions: of a subtitle, audio or font file, never of itself,
+        // and naming a video of the same download.
+        refused(
+            &conn,
+            &anime(", role, companion_of", ", 'video', 2"),
+            "role IN ('subtitle'",
+        );
+        refused(
+            &conn,
+            &anime(", role, companion_of", ", 'other', 2"),
+            "role IN ('subtitle'",
+        );
+        refused(
+            &conn,
+            &anime(", role, companion_of", ", 'subtitle', 9"),
+            companion,
+        );
+        refused(
+            &conn,
+            &anime(", role, companion_of", ", 'subtitle', 3"),
+            companion,
+        );
+        refused(
+            &conn,
+            &anime(", role, companion_of", ", 'subtitle', 7"),
+            companion,
+        );
+        refused(
+            &conn,
+            "INSERT INTO download_files (download_id, kind, file_index, rel_path, size, selected,
+                                         status, role, companion_of)
+                 VALUES (4, 'anime', 1, x'7a', 1, 1, 'pending', 'subtitle', 2)",
+            companion,
+        );
+        refused(
+            &conn,
+            "UPDATE download_files SET companion_of = 4 WHERE download_id = 2 AND file_index = 3",
+            companion,
+        );
+        refused(
+            &conn,
+            "UPDATE download_files SET role = 'other' WHERE download_id = 2 AND file_index = 2",
+            "a video with companions stays a video",
+        );
+        refused(
+            &conn,
+            "UPDATE download_files SET file_index = 8 WHERE download_id = 2 AND file_index = 2",
+            "a video with companions stays a video",
+        );
+    }
+
+    #[test]
+    fn the_version_9_schema_refuses_what_playback_of_a_file_cannot_be() {
+        let conn = v9_with_episodes();
+        let anime = anime_file;
+        // Playback only on a video, with its duration and when it was
+        // played, the position never past the end.
+        refused(
+            &conn,
+            &anime(
+                ", role, position_ms, duration_ms, last_played_at",
+                ", 'subtitle', 1, 2, 3",
+            ),
+            "role = 'video'",
+        );
+        refused(
+            &conn,
+            &anime(", role, watched_at, last_played_at", ", 'audio', 1, 1"),
+            "role = 'video'",
+        );
+        refused(
+            &conn,
+            &anime(", role, last_played_at", ", 'font', 1"),
+            "role = 'video'",
+        );
+        refused(
+            &conn,
+            &anime(", role, position_ms, last_played_at", ", 'video', 1, 3"),
+            "(duration_ms IS NULL) = (position_ms IS NULL)",
+        );
+        refused(
+            &conn,
+            &anime(
+                ", role, position_ms, duration_ms, last_played_at",
+                ", 'video', 3, 2, 3",
+            ),
+            "position_ms <= duration_ms",
+        );
+        refused(
+            &conn,
+            &anime(
+                ", role, position_ms, duration_ms, last_played_at",
+                ", 'video', 0, 0, 3",
+            ),
+            "duration_ms BETWEEN",
+        );
+        refused(
+            &conn,
+            &anime(
+                ", role, position_ms, duration_ms, last_played_at",
+                ", 'video', 0, 172800001, 3",
+            ),
+            "duration_ms BETWEEN",
+        );
+        refused(
+            &conn,
+            &anime(
+                ", role, position_ms, duration_ms, last_played_at",
+                ", 'video', -1, 2, 3",
+            ),
+            "position_ms >= 0",
+        );
+        refused(
+            &conn,
+            &anime(", role, position_ms, duration_ms", ", 'video', 1, 2"),
+            "last_played_at IS NOT NULL",
+        );
+        refused(
+            &conn,
+            &anime(", role, watched_at", ", 'video', 1"),
+            "last_played_at IS NOT NULL",
+        );
+        // What is accepted: a video with everything, and its subtitles.
+        conn.execute_batch(&format!(
+            "{};
+             INSERT INTO download_files (download_id, kind, file_index, rel_path, size,
+                                         selected, status, role, companion_of)
+                 VALUES (2, 'anime', 10, x'7a32', 1, 1, 'pending', 'subtitle', 9);",
+            anime(
+                ", role, season, episode_from, episode_to, position_ms, duration_ms, watched_at,
+                   last_played_at",
+                ", 'video', 0, 0, 1500, 10, 10, 20, 20"
+            )
+        ))
+        .unwrap();
+        // A file list is replaced whole, videos and companions together.
+        conn.execute("DELETE FROM download_files WHERE download_id = 2", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn the_version_9_schema_keeps_cached_streams_out_of_the_library() {
+        let conn = v9_with_episodes();
+        let cache = "a cached file is never placed";
+        refused(
+            &conn,
+            "UPDATE downloads SET purpose = 'stream' WHERE id = 4",
+            "purpose IN",
+        );
+        refused(
+            &conn,
+            "INSERT INTO downloads (info_hash, kind, name, magnet, release_title, state, added_at,
+                                    purpose)
+                 VALUES (randomblob(20), 'manga', 'n', 'm', 'r', 'queued', 1, 'cache')",
+            "kind = 'anime'",
+        );
+        refused(
+            &conn,
+            "UPDATE downloads SET purpose = 'cache' WHERE id = 2",
+            "a download never becomes a cached stream",
+        );
+        refused(
+            &conn,
+            "UPDATE download_files SET intent_path = x'71' WHERE download_id = 4",
+            cache,
+        );
+        refused(
+            &conn,
+            "UPDATE download_files SET status = 'placed', placed_path = x'71',
+                 placed_modified = 1, placed_hash = zeroblob(32) WHERE download_id = 4",
+            cache,
+        );
+        refused(
+            &conn,
+            "INSERT INTO download_files (download_id, kind, file_index, rel_path, size, selected,
+                                         status, intent_path, role)
+                 VALUES (4, 'anime', 1, x'71', 1, 1, 'pending', x'71', 'video')",
+            cache,
+        );
+        // Promoted, it is a download like any other and may be placed.
+        conn.execute_batch(
+            "UPDATE downloads SET purpose = 'download' WHERE id = 4;
+             UPDATE download_files SET intent_path = x'71' WHERE download_id = 4;",
+        )
+        .unwrap();
+        refused(
+            &conn,
+            "UPDATE downloads SET purpose = 'cache' WHERE id = 4",
+            "a download never becomes a cached stream",
+        );
+    }
+
+    #[test]
+    fn the_version_9_schema_refuses_what_track_choices_cannot_be() {
+        let conn = v9_with_episodes();
+        let row = |cols: &str, values: &str| {
+            format!("INSERT INTO track_prefs (subs_on, updated_at {cols}) VALUES (1, 1 {values})")
+        };
+        let owner = "(work_id IS NULL) <> (remote_id IS NULL)";
+        refused(
+            &conn,
+            &row(", work_id, tracker, remote_id", ", 1, 't', '9'"),
+            owner,
+        );
+        refused(&conn, &row("", ""), owner);
+        refused(
+            &conn,
+            &row(", work_id, tracker", ", 1, 't'"),
+            "(tracker IS NULL) = (remote_id IS NULL)",
+        );
+        refused(
+            &conn,
+            &row(", remote_id", ", '9'"),
+            "(tracker IS NULL) = (remote_id IS NULL)",
+        );
+        refused(&conn, &row(", work_id", ", 3"), "UNIQUE");
+        refused(
+            &conn,
+            &row(", tracker, remote_id", ", 't', '201'"),
+            "UNIQUE",
+        );
+        refused(&conn, &row(", work_id", ", 99"), "FOREIGN KEY");
+        refused(
+            &conn,
+            &row(", work_id, audio_lang", ", 1, ''"),
+            "length(audio_lang)",
+        );
+        refused(
+            &conn,
+            &row(", work_id, sub_lang", ", 1, 'abcdefghijklmnopq'"),
+            "length(sub_lang)",
+        );
+        refused(
+            &conn,
+            &row(
+                ", work_id, audio_name",
+                &format!(", 1, '{}'", "a".repeat(129)),
+            ),
+            "length(audio_name)",
+        );
+        refused(
+            &conn,
+            &row(", work_id, sub_name", ", 1, ''"),
+            "length(sub_name)",
+        );
+        refused(
+            &conn,
+            &row(", tracker, remote_id", ", '', '9'"),
+            "length(tracker)",
+        );
+        refused(
+            &conn,
+            &row(", tracker, remote_id", ", 't', ''"),
+            "length(remote_id)",
+        );
+        refused(
+            &conn,
+            "INSERT INTO track_prefs (work_id, subs_on, updated_at) VALUES (1, 2, 1)",
+            "subs_on IN",
+        );
+        // The same remote id on another tracker is another owner, and a
+        // work's choices go with it.
+        conn.execute_batch(&row(", tracker, remote_id", ", 'u', '201'"))
+            .unwrap();
+        conn.execute("DELETE FROM works WHERE id = 3", []).unwrap();
+        let left: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM track_prefs WHERE work_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

@@ -272,6 +272,7 @@ fn chapters(
                 number,
                 title: None,
                 file,
+                video: None,
             })
         })
         .collect()

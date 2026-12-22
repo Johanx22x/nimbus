@@ -502,6 +502,7 @@ pub(crate) fn add_work(store: &Store, folder: &std::path::Path, files: &[&str]) 
                     modified: Timestamp::from_millis(1),
                     hash: ContentHash::from_bytes(hash),
                 },
+                video: None,
             }
         })
         .collect();

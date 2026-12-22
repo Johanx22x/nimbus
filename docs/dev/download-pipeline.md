@@ -103,8 +103,10 @@ on every start.
 | LAN blocklist | `crates/torrent/src/lan.rs` | Keeps peers off the local network unless allowed |
 | `SeedLimits`, `seeding_done` | `crates/torrent/src/seeding.rs` | When seeding stops (ADR 0019) |
 | `DownloadService`, `needs_engine`, `next_state`, `FailureReason` | `crates/app/src/services/downloads.rs` | Engine events into the database; restart and reconcile |
-| `Store::download_*` | `crates/storage/src/download.rs` | The `downloads`, `download_files` and `download_folders` tables (schema V8, `schema.rs`) |
+| `Store::download_*` | `crates/storage/src/download.rs` | The `downloads`, `download_files` and `download_folders` tables (schema V8, anime fields in V9, `schema.rs`) |
 | `Download`, `DownloadFile`, `DownloadState`, `FileStatus` | `crates/domain/src/download.rs` (`DownloadId` in `ids.rs`) | The stored rows and their states |
+| `DownloadPurpose`, `FileRole`, `AnimeFile`, `CacheEntry` | `crates/domain/src/download.rs` | Download or cached stream (ADR 0026); what an anime torrent's files are |
+| `Store::cache_*`, `Store::download_promote` | `crates/storage/src/cache.rs`, `download.rs` | The stream cache's size and eviction order; Keep |
 
 ## 7. Placement, library, scan, link
 
@@ -121,6 +123,7 @@ its own copy.
 | `BookLimits`, `ImageLimits` | `crates/reader/` | The check before placing |
 | `worker::scan_folder` | `crates/app/src/services/worker.rs` | Scans and merges the downloads folder after placing |
 | `Store::set_link`, `TrackerLink` | `crates/storage/`, `crates/domain/src/tracker.rs` | Links the work to the tracker entry it was downloaded for |
+| `Store::download_set_work`, `EpisodeProgress::merge` | `crates/storage/src/playback.rs`, `crates/domain/src/playback.rs` | Links the download to its work and, in the same transaction, moves the playback of its placed episodes to their chapters (ADR 0024) |
 
 After that, the reader and the progress sync treat the files as any
 other library file.

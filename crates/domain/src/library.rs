@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use crate::ParseError;
+use crate::episode::Season;
 use crate::ids::{ChapterId, FolderId, VolumeId, WorkId};
 use crate::time::Timestamp;
 
@@ -260,11 +261,128 @@ pub struct ScannedChapter {
     pub title: Option<String>,
     /// The file.
     pub file: ChapterFile,
+    /// For an episode file, what the scanner found beside it; `None` for
+    /// a readable file.
+    pub video: Option<ScannedVideo>,
+}
+
+/// How a file's [`ContentHash`] was taken (ADR 0025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HashScheme {
+    /// SHA-256 of the whole file: readable files, and every file
+    /// placement records.
+    #[default]
+    Whole,
+    /// SHA-256 of the file's size, its first 16 MiB and its last 16 MiB:
+    /// video files the scanner finds.
+    Partial,
+}
+
+impl HashScheme {
+    /// The number stored for it.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Whole => 1,
+            Self::Partial => 2,
+        }
+    }
+
+    /// The scheme stored as `code`, if there is one.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Whole),
+            2 => Some(Self::Partial),
+            _ => None,
+        }
+    }
+}
+
+/// What an external file beside an episode adds to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompanionRole {
+    /// Subtitles.
+    Subtitle,
+    /// An audio track.
+    Audio,
+}
+
+impl CompanionRole {
+    /// Every role.
+    pub const ALL: [Self; 2] = [Self::Subtitle, Self::Audio];
+
+    /// Stable lowercase name, used when the role is stored.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Subtitle => "subtitle",
+            Self::Audio => "audio",
+        }
+    }
+}
+
+impl FromStr for CompanionRole {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|role| role.as_str() == s)
+            .ok_or_else(|| ParseError::new("companion role", s))
+    }
+}
+
+/// An external subtitle or audio file beside an episode.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Companion {
+    /// Path relative to the library folder, as the episode's.
+    pub path: PathBuf,
+    /// What it adds.
+    pub role: CompanionRole,
+    /// The language its name gives, 1 to 16 bytes.
+    pub language: Option<String>,
+    /// A label to show, cleaned, 1 to 128 characters.
+    pub label: Option<String>,
+}
+
+/// What the scanner found for an episode file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScannedVideo {
+    /// The season its name gives, if any.
+    pub season: Option<Season>,
+    /// The subtitle and audio files beside it.
+    pub companions: Vec<Companion>,
+}
+
+/// What is stored of a chapter beyond [`Chapter`]: how its hash was
+/// taken and, for an episode, its season and companions.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChapterExtras {
+    /// How its hash was taken.
+    pub hash_scheme: HashScheme,
+    /// The season of an episode, if known.
+    pub season: Option<Season>,
+    /// The subtitle and audio files beside an episode, by path.
+    pub companions: Vec<Companion>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_schemes_and_companion_roles_round_trip() {
+        for scheme in [HashScheme::Whole, HashScheme::Partial] {
+            assert_eq!(HashScheme::from_code(scheme.code()), Some(scheme));
+        }
+        assert_eq!(HashScheme::from_code(0), None);
+        assert_eq!(HashScheme::from_code(3), None);
+        for role in CompanionRole::ALL {
+            assert_eq!(role.as_str().parse::<CompanionRole>(), Ok(role));
+        }
+        assert!("font".parse::<CompanionRole>().is_err());
+    }
 
     #[test]
     fn numbers_parse_and_print_exactly() {
