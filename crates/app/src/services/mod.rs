@@ -1170,6 +1170,19 @@ impl Services {
         });
     }
 
+    /// Plays the episode of the library after the one playing, on a
+    /// background thread.
+    pub fn play_next(&mut self, cx: &App) {
+        self.play(cx, |p| p.play_next().map(drop));
+    }
+
+    /// Sends `control` to the player.
+    pub fn player_control(&self, control: player::Control) {
+        if let Some(playback) = &self.playback {
+            playback.send(control);
+        }
+    }
+
     /// Stops what plays.
     pub fn stop_playing(&self) {
         if let Some(playback) = &self.playback {
@@ -2542,6 +2555,7 @@ mod playback_tests {
             s.apply(
                 Event::NowPlaying(Arc::new(playback::NowPlaying {
                     episode: Some(playback::Episode::Chapter(ChapterId::from_raw(3))),
+                    next: None,
                     snapshot: player::Snapshot::default(),
                 })),
                 cx,

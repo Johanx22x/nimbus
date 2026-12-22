@@ -115,6 +115,8 @@ pub struct AppRoot {
     /// The sync, connection and download indicator, in the sidebar.
     activity: Entity<ActivityIndicator>,
     sidebar: Entity<Sidebar>,
+    /// What plays in mpv, under the screen.
+    now_playing: Entity<super::now_playing::NowPlayingBar>,
 }
 
 impl AppRoot {
@@ -345,6 +347,7 @@ impl AppRoot {
         .detach();
         let sidebar = cx.new(|cx| Sidebar::new(activity.clone(), cx));
         Self::follow_navigation(&sidebar, cx);
+        let now_playing = cx.new(|cx| super::now_playing::NowPlayingBar::new(services.clone(), cx));
         // The mini reader sits beside the sidebar's edge, which moves
         // while the sidebar folds or opens.
         cx.observe(&sidebar, |this, _, cx| {
@@ -480,6 +483,7 @@ impl AppRoot {
             notice: None,
             activity,
             sidebar,
+            now_playing,
         };
         // Home starts hidden behind the first run.
         this.sync_screen(cx);
@@ -1319,7 +1323,7 @@ impl Render for AppRoot {
         let reading_notice = self.reading.update(cx, |r, cx| r.notice(cx));
         // Docked, a column after the screen; full or mini, over everything
         // but dialogs and the palette.
-        let sidebar = self.sidebar.read(cx).shown_width(window, cx);
+        let sidebar = self.lay_out_column(window, cx);
         let reader = self.reading.update(cx, |r, cx| r.layer(sidebar, cx));
         let screen = self.screen(cx);
         let undo = self.undo_layer(&theme, cx);
@@ -1371,6 +1375,7 @@ impl Render for AppRoot {
                     })
                     .children(reading_notice)
                     .child(div().flex_1().min_h_0().child(screen))
+                    .child(self.now_playing.clone())
                     .children(undo),
             )
             .when_some(reader, |d, (_, reader)| d.child(reader))
@@ -1394,6 +1399,17 @@ impl Render for AppRoot {
                 d.child(Self::palette_overlay(palette, &theme, window, cx))
             })
             .into_any_element()
+    }
+}
+
+impl AppRoot {
+    /// The sidebar's width this frame; the content column beside it is
+    /// what the Now playing bar is sized to.
+    fn lay_out_column(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Pixels {
+        let sidebar = self.sidebar.read(cx).shown_width(window, cx);
+        let column = window.viewport_size().width - sidebar;
+        self.now_playing.update(cx, |b, _| b.set_column(column));
+        sidebar
     }
 }
 

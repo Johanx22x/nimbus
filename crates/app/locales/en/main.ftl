@@ -1288,3 +1288,15 @@ notice-download-seed-none = Downloads are not shared once they are complete.
 notice-download-folder = Files go to { $folder }.
 notice-download-network = Network settings
 notice-download-continue = Continue
+
+## Now playing bar
+
+now-playing-play = Play
+now-playing-pause = Pause
+now-playing-next = Next episode
+now-playing-stop = Stop
+now-playing-small-window = Small window
+now-playing-audio = Audio
+now-playing-subtitles = Subtitles
+now-playing-subtitles-off = Off
+now-playing-track = Track { $number }

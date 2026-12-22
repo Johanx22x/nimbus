@@ -292,6 +292,8 @@ struct Playing {
     saved_at: Option<Instant>,
     /// Whose track choices this episode uses and keeps.
     owner: Option<TrackPrefsOwner>,
+    /// The episode of the library after it.
+    next: Option<ChapterId>,
     tracks: TrackState,
 }
 
@@ -385,6 +387,8 @@ impl std::fmt::Debug for Playback {
 pub struct NowPlaying {
     /// The episode, while one plays.
     pub episode: Option<Episode>,
+    /// The episode of the library after it, if one is.
+    pub next: Option<ChapterId>,
     /// The player's state.
     pub snapshot: Snapshot,
 }
@@ -456,8 +460,13 @@ impl Playback {
                         _ => None,
                     };
                     if let Some(snapshot) = snapshot {
+                        let (episode, next) = this
+                            .lock()
+                            .as_ref()
+                            .map_or((None, None), |p| (Some(p.episode), p.next));
                         report(NowPlaying {
-                            episode: this.playing(),
+                            episode,
+                            next,
                             snapshot,
                         });
                     }
@@ -479,6 +488,14 @@ impl Playback {
     pub fn quit(&self) {
         if let Err(e) = self.player.quit() {
             tracing::warn!("the player did not quit: {e}");
+        }
+    }
+
+    /// Sends `control` to the player: pause, seek, a track, the small
+    /// window.
+    pub fn send(&self, control: Control) {
+        if let Err(e) = self.player.control(control) {
+            tracing::warn!("the player refused a control: {e}");
         }
     }
 
@@ -643,6 +660,10 @@ impl Playback {
         streams: Option<(DownloadId, Vec<StreamHandle>)>,
     ) -> Result<LoadId, PlaybackError> {
         let owner = self.owner(episode);
+        let next = match episode {
+            Episode::Chapter(chapter) => self.next_episode(chapter).ok().flatten(),
+            Episode::Streamed { .. } => None,
+        };
         // What plays now is saved before it is replaced.
         self.save_now();
         let load = match self.player.open(media) {
@@ -665,6 +686,7 @@ impl Playback {
             watched: before.and_then(|p| p.watched),
             saved_at: None,
             owner,
+            next,
             tracks: TrackState::Unknown,
         });
         // The streams of what played before close after the new load; a
@@ -832,6 +854,38 @@ impl Playback {
             }
         }
         Ok(next.map(|(_, id)| id))
+    }
+
+    /// Plays the episode of the library after the one playing, titled
+    /// with its work and number. `None` when nothing plays or there is
+    /// no next one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Playback::play_chapter`].
+    pub fn play_next(&self) -> Result<Option<LoadId>, PlaybackError> {
+        let next = self.lock().as_ref().and_then(|p| p.next);
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        let title = self.episode_title(next)?;
+        self.play_chapter(next, &title).map(Some)
+    }
+
+    /// `chapter` as the player titles it: its work, then its number.
+    fn episode_title(&self, chapter: ChapterId) -> Result<String, PlaybackError> {
+        let episode = self
+            .store
+            .episode(chapter)?
+            .ok_or(PlaybackError::NotFound)?;
+        let work = self
+            .store
+            .work(episode.work)?
+            .ok_or(PlaybackError::NotFound)?;
+        Ok(match episode.number {
+            Some(n) => format!("{} – {n}", work.title),
+            None => work.title,
+        })
     }
 
     /// The library folder `work` is in.

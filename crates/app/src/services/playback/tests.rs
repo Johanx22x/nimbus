@@ -663,6 +663,7 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     let wait = Duration::from_secs(5);
     let playing = rx.recv_timeout(wait).unwrap();
     assert_eq!(playing.episode, Some(Episode::Chapter(one)));
+    assert_eq!(playing.next, Some(fx.episodes()[1]));
     playback.stop();
     let ended = std::iter::from_fn(|| rx.recv_timeout(wait).ok())
         .find(|n| n.episode.is_none())
@@ -671,4 +672,24 @@ fn followed_the_bar_hears_what_plays_until_the_player_closes() {
     assert!(fx.saved(one).is_some());
     playback.quit();
     thread.join().unwrap();
+}
+
+/// Next plays the following episode, titled with its work and number,
+/// and nothing after the last.
+#[test]
+fn next_plays_the_following_episode() {
+    let fx = Fixture::new();
+    let [one, two] = fx.episodes()[..] else {
+        panic!("two episodes");
+    };
+    assert_eq!(fx.playback.play_next().unwrap(), None, "nothing plays");
+    fx.play(one);
+    fx.player.script(FakeMedia::lasting(1440.0));
+    assert!(fx.playback.play_next().unwrap().is_some());
+    assert_eq!(fx.playback.playing(), Some(Episode::Chapter(two)));
+    let Call::Open { title, .. } = fx.last_open() else {
+        unreachable!()
+    };
+    assert_eq!(title, "Example Anime – 2");
+    assert_eq!(fx.playback.play_next().unwrap(), None, "the last one");
 }
