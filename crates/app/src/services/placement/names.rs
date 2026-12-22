@@ -544,6 +544,10 @@ mod tests {
             book_stem("Example Manga", "Extra. Side story"),
             "Example Manga - Extra. Side story"
         );
+        assert_eq!(
+            book_stem("Example Manga", "Extra.Sidestory"),
+            "Example Manga - Extra.Sidestory"
+        );
     }
 
     fn numbers(

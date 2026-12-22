@@ -458,10 +458,14 @@ fn the_records_numbers_and_pairing_win_over_the_names() {
             ("Example Anime - 27.mkv", Media::Mkv),
             ("Example Anime - 28.mkv", Media::Mkv),
             ("Subs/English.ass", Media::Ass),
+            ("Example Anime - 12.5.mkv", Media::Mkv),
+            // Named after its video, whose stem holds a dot.
+            ("Subs/Example Anime - 12.5.en.ass", Media::Ass),
         ],
         &[
             (0, record(FileRole::Video, None, Some(2), episodes(3, 3))),
             (2, record(FileRole::Subtitle, Some(1), None, None)),
+            (4, record(FileRole::Subtitle, Some(3), None, None)),
         ],
         DownloadPurpose::Download,
     );
@@ -469,11 +473,68 @@ fn the_records_numbers_and_pairing_win_over_the_names() {
     assert_eq!(
         fx.anime_library(),
         [
+            "Example Anime/Example Anime - E12.5.en.ass",
+            "Example Anime/Example Anime - E12.5.mkv",
             "Example Anime/Example Anime - E28.English.ass",
             "Example Anime/Example Anime - E28.mkv",
             "Example Anime/Season 02/Example Anime - S02E03.mkv",
         ]
     );
+}
+
+#[test]
+fn companions_pair_by_stem_folder_and_number_as_the_scanner_does() {
+    let fx = Fx::new();
+    let id = fx.add_anime(
+        17,
+        Some("Example Anime"),
+        None,
+        &[
+            // Two videos of one episode: only the stem tells them apart.
+            ("Example Anime - 01.mkv", Media::Mkv),
+            ("Example Anime - 01v2.mkv", Media::Mkv),
+            ("Example Anime - 01v2.en.ass", Media::Ass),
+            ("Example Anime - 02.mkv", Media::Mkv),
+            // By the episode its name gives, from another folder.
+            ("Subs/Example Anime 02 [eng].ass", Media::Ass),
+            // The season comes from the torrent's folder.
+            ("Season 3/Example Anime - 07.mkv", Media::Mkv),
+            // Artwork is never a font, whatever its bytes.
+            ("poster.jpg", Media::Font),
+        ],
+    );
+    let placed = fx.placement.place(id).unwrap();
+    assert_eq!((placed.placed, placed.unreadable), (6, 1));
+    assert_eq!(
+        fx.anime_library(),
+        [
+            "Example Anime/Example Anime - E01 (2).en.ass",
+            "Example Anime/Example Anime - E01 (2).mkv",
+            "Example Anime/Example Anime - E01.mkv",
+            "Example Anime/Example Anime - E02.eng.ass",
+            "Example Anime/Example Anime - E02.mkv",
+            "Example Anime/Season 03/Example Anime - S03E07.mkv",
+        ]
+    );
+}
+
+#[test]
+fn a_font_at_the_cap_is_placed() {
+    static FONT: Media = Media::Font;
+    let fx = Fx::new();
+    let id = fx.add_anime(
+        18,
+        Some("Example Anime"),
+        None,
+        &[
+            ("Example Anime - 01.mkv", Media::Mkv),
+            (
+                "Fonts/Example Sans.ttf",
+                Media::Sparse(&FONT, MAX_FONT_BYTES),
+            ),
+        ],
+    );
+    assert_eq!(fx.placement.place(id).unwrap().placed, 2);
 }
 
 #[test]
