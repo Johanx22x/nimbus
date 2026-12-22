@@ -25,7 +25,10 @@ spike has proposed a change that the maintainer has not decided yet.
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
 | image | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) | in use (`reader`, app) |
 | fast_image_resize | MIT OR Apache-2.0 | Downscaling pages | in use (`reader`) |
-| zip | MIT | CBZ and EPUB archives; writing the generated test CBZ | in use (`reader`; app and `torrent` tests, and the `reader-view` example) |
+| hayro (and its own crates: hayro-syntax, hayro-interpret at 0.10.0; hayro-ccitt, hayro-font, hayro-jpeg2000 at 0.6.0; hayro-jbig2 0.5.0; hayro-postscript 0.2.0; hayro-cmap 0.1.2) | MIT OR Apache-2.0 | PDF volumes (ADR 0027): hayro-syntax is **vendored and patched** (see "Vendored and patched" below); hayro-syntax, through hayro's re-export, reads the file and takes scanned page images out as stored; hayro renders every other page. Default features off, so the standard 14 fonts and the predefined CMaps it can embed (BSD-3-Clause, with notices of their own) are not built in. Brings vello_cpu, vello_common, peniko, color, glifo, guillotiere, fearless_simd and fearless_simd_macros, skrifa 0.49 and read-fonts 0.46 (all MIT OR Apache-2.0), pic-scale (BSD-3-Clause OR Apache-2.0) and ab_glyph_rasterizer (Apache-2.0) | in use (`reader`) |
+| flate2 | MIT OR Apache-2.0 | Counting what a PDF's Flate streams inflate to before the PDF library reads them, on the zlib-rs backend zip uses (already in the tree through zip) | in use (`reader`) |
+| memchr | Unlicense OR MIT | Finding the streams and the encryption key in a PDF's bytes (already in the tree through hayro-syntax and others) | in use (`reader`) |
+| zip | MIT | CBZ and EPUB archives; writing the CBZ that RAR, 7z and tar archives are repacked into (ADR 0028); writing the generated test CBZ | in use (`reader`, app; `torrent` tests, and the `reader-view` example) |
 | rbook | Apache-2.0 | EPUB package parsing | in use (`reader`) |
 | quick-xml | MIT | Scanning EPUB page markup for images; reading RSS, Atom and Torznab feeds (ADR 0017) | in use (`reader`, `sources`) |
 | thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`, `sources`, `player`) |
@@ -94,6 +97,7 @@ versions once they are added.
 | Component | Version | Licence | Where | Change |
 |---|---|---|---|---|
 | librqbit-tracker-comms | 9.1.0 (upstream commit `4309d387`) | Apache-2.0 | `vendor/librqbit-tracker-comms/`, through `[patch.crates-io]` in `Cargo.toml` and `fuzz/Cargo.toml` | HTTP announces and UDP tracker addresses go through hooks Teno installs (`crates/torrent/src/trackers.rs`), so our own client with a timeout, a size cap, no redirects, no proxy and no LAN targets does the requests (ADR 0029) |
+| hayro-syntax | 0.10.0 (upstream commit `3edadef1`) | Apache-2.0 OR MIT | `vendor/hayro-syntax/`, through `[patch.crates-io]` in `Cargo.toml` and `fuzz/Cargo.toml` | The page-tree walk that runs while a PDF opens is held to page, node and kid limits Teno passes (`crates/reader/src/pdf/mod.rs`), so shared arrays of kids cannot make a small file list millions of pages (ADR 0027) |
 
 Copied from the crates.io package, which ships no licence file or
 headers; its manifest says Apache-2.0. `REUSE.toml` annotates the folder
@@ -102,6 +106,13 @@ and the text is in `LICENSES/Apache-2.0.txt`. Every change, what was left
 out of the copy, and how to redo it on an upgrade are in
 `vendor/librqbit-tracker-comms/TENO-PATCH.md`; each changed file says at
 its top that it was modified.
+
+hayro-syntax ships `LICENSE-APACHE` and `LICENSE-MIT`, kept in its
+folder, and a header in one file only; `REUSE.toml` annotates the folder
+(`The Hayro Authors`, the kurbo authors for `src/transform.rs`, and ours
+for the changes, under the same licences), and the texts are also in
+`LICENSES/`. Its changes, the upgrade procedure and what was left out
+are in `vendor/hayro-syntax/TENO-PATCH.md`.
 
 ## Icons
 
@@ -157,6 +168,8 @@ crate's two are checked by hand here.
 | Program | Licence | Use | Status |
 |---|---|---|---|
 | mpv | GPL-2.0-or-later | Video playback, started as a separate process (0.42.0 or later) and driven over JSON IPC on an inherited socket; a runtime dependency, not linked | in use (`player`) |
+| bsdtar (libarchive) | BSD-2-Clause (a few files under other permissive terms, as the distribution package lists: BSD-4-Clause-UC, Apache-2.0 OR CC0-1.0 OR OpenSSL) | Optional. Reads downloaded RAR (4 and 5), 7z and tar archives in a separate process and writes their entries as a tar stream, from which Teno writes a CBZ itself (ADR 0028). Found only in system folders, never bundled; without it those files stay unreadable. libarchive's RAR reader is its own code, not the official RAR decompressor, whose licence is not GPL-compatible | in use (app, placement) |
+| bubblewrap (`bwrap`) | LGPL-2.1-or-later | Optional. Runs `bsdtar` with no network, no home and only the archive visible, when it is installed and works (ADR 0028) | in use (app, placement) |
 | ffmpeg | LGPL-2.1-or-later or GPL, by build | Generates test media during tests only | planned (M3) |
 
 ## Web services

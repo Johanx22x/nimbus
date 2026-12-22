@@ -87,3 +87,18 @@ SPDX-FileCopyrightText = [
     "2026 The Teno contributors",
 ]
 SPDX-License-Identifier = "Apache-2.0"
+
+# hayro-syntax 0.10.0, vendored from crates.io and patched by us
+# (vendor/hayro-syntax/TENO-PATCH.md, docs/third-party.md). Upstream
+# ships LICENSE-MIT and LICENSE-APACHE, kept in the folder, and a header
+# in one file only (src/transform.rs, from kurbo); our changes are under
+# the same licences.
+[[annotations]]
+path = "vendor/hayro-syntax/**"
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "The Hayro Authors",
+    "2018 the Kurbo Authors",
+    "2026 The Teno contributors",
+]
+SPDX-License-Identifier = "Apache-2.0 OR MIT"

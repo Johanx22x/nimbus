@@ -6,9 +6,9 @@
 use fluent_bundle::FluentArgs;
 use gpui::{
     AnimationExt as _, AnyElement, App, ClickEvent, Context, ElementId, Entity, ImageSource,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PinchEvent, Render, Rgba, ScrollEvent, SharedString, StatefulInteractiveElement,
-    Styled, Window, canvas, div, img, prelude::FluentBuilder as _, px,
+    InteractiveElement, IntoElement, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PinchEvent, Render, Rgba, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, img, prelude::FluentBuilder as _, px,
 };
 
 use super::{
@@ -1334,6 +1334,8 @@ impl ReaderView {
         div()
             .id("dock-resize")
             .debug_selector(|| "dock-resize".into())
+            .role(gpui::Role::Splitter)
+            .aria_label(cx.t("reader-dock-resize"))
             .absolute()
             .top_0()
             .bottom_0()
@@ -1345,6 +1347,7 @@ impl ReaderView {
             .track_focus(&self.dock_handle_focus)
             .tab_index(0)
             .group("dock-resize")
+            .on_key_up(cx.listener(|this, _: &KeyUpEvent, _, cx| this.keep_dock(cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {

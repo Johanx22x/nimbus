@@ -367,6 +367,12 @@ impl FeedEditor {
         &self.categories
     }
 
+    /// The kind picked.
+    #[must_use]
+    pub fn kind(&self) -> FeedKind {
+        self.kind
+    }
+
     fn changed(&mut self, which: Field, cx: &mut Context<Self>) {
         match which {
             Field::Name => self.name_error = None,
@@ -614,6 +620,29 @@ impl FeedEditor {
     fn insert_token(&mut self, token: &str, cx: &mut Context<Self>) {
         self.url.update(cx, |f, cx| f.insert(token, cx));
     }
+}
+
+/// The kind a test's answer `r` reads as, when it is not `chosen`.
+///
+/// Torznab is told apart from RSS by its item attributes, so an answer
+/// with no item reads as RSS whatever the feed is: for a feed picked as
+/// Torznab that is not taken as a disagreement, and neither is an
+/// answer whose capabilities request worked.
+#[must_use]
+pub fn read_as(chosen: FeedKind, r: &TestReport) -> Option<FeedKind> {
+    let read = match r.kind {
+        Format::Rss => FeedKind::Rss,
+        Format::Atom => FeedKind::Atom,
+        Format::Torznab => FeedKind::Torznab,
+    };
+    if read == chosen {
+        return None;
+    }
+    let items = r.kept + r.dropped.total() + r.skipped;
+    let unsure = chosen == FeedKind::Torznab
+        && read == FeedKind::Rss
+        && (items == 0 || matches!(r.caps, Some(Ok(_))));
+    (!unsure).then_some(read)
 }
 
 /// The categories of `caps`, flattened in the indexer's order.
@@ -911,6 +940,47 @@ impl FeedEditor {
         ))
     }
 
+    /// The answer reads as `read`, not the kind picked: says so, with
+    /// the switch to it.
+    fn mismatch_notice(&self, read: FeedKind, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let me = cx.entity().downgrade();
+        let mut args = FluentArgs::new();
+        args.set("kind", cx.t(kind_label(read)).to_string());
+        args.set("chosen", cx.t(kind_label(self.kind)).to_string());
+        let text = cx.t_args("feeds-kind-mismatch", &args);
+        let mut args = FluentArgs::new();
+        args.set("kind", cx.t(kind_label(read)).to_string());
+        let switch = cx.t_args("feeds-kind-switch", &args);
+        div()
+            .debug_selector(|| "feed-kind-mismatch".into())
+            .flex()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(theme.text.small)
+                    .text_color(c.accent)
+                    .child(icon(Icon::Alert, 14.0, c.accent))
+                    .child(text),
+            )
+            .child(ghost_button(
+                "feed-kind-switch",
+                switch,
+                cx,
+                move |_, _, cx| {
+                    let _ = me.update(cx, |this, cx| this.set_kind(read, cx));
+                },
+            ))
+            .into_any_element()
+    }
+
     fn test_block(&self, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
         let c = theme.colors;
@@ -937,10 +1007,14 @@ impl FeedEditor {
                     .into_any_element(),
             ),
             TestState::Done(r) => {
+                let mismatch = read_as(self.kind, r);
                 let caps_error = match &r.caps {
-                    Some(Err(e)) => Some(super::search_problem(e).text(cx)),
+                    Some(Err(e)) if mismatch.is_none() && self.kind == FeedKind::Torznab => {
+                        Some(super::search_problem(e).text(cx))
+                    }
                     _ => None,
                 };
+                let notice = mismatch.map(|read| self.mismatch_notice(read, cx));
                 Some(
                     div()
                         .debug_selector(|| "feed-test-report".into())
@@ -965,6 +1039,7 @@ impl FeedEditor {
                                 .text_color(c.text_sub)
                                 .child(SharedString::from(title.clone()))
                         }))
+                        .children(notice)
                         .when_some(caps_error, |d, e| {
                             d.child(
                                 div()

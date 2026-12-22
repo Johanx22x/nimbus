@@ -111,3 +111,13 @@ be changed while the session runs.
   but no screen sets them yet: the app starts every download with the
   default. The Downloads screen (M2 plan, PR 16), which would show
   "seeding until 1.0 or 72 h", is not built yet.
+- 2026-12-22, private torrents (BEP 27): a torrent with no limits of
+  its own follows the default without its ratio limit when it is
+  private (`SeedLimits::default_for`), since the trackers that mark
+  torrents private usually count the ratio and an early stop would
+  hurt the user's standing there. The time limit stays, so it still
+  stops by itself; a default of no seeding stays no seeding, and a
+  default with no time limit keeps its ratio, so no private torrent
+  seeds forever unless the user asks. The Downloads screen says "no
+  limit: private torrent" next to the ratio. Its own limits, when set,
+  win as for any torrent.

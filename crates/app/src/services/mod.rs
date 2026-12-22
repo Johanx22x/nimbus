@@ -24,6 +24,7 @@ pub mod library;
 pub mod match_titles;
 pub mod model;
 pub mod placement;
+pub mod repack;
 pub mod scan;
 pub mod schedule;
 pub mod search;
@@ -796,12 +797,14 @@ impl Services {
             cache_root,
             cache_cap,
         } = folders;
+        let links_changed: downloads::LinksChanged = scanned.clone();
         let placement = placement::Placement::new(placement::PlacementSetup {
             store: store.clone(),
             downloads_folder,
             engine_root: engine_root.clone(),
             disk: Arc::new(placement::SystemDisk),
             scanned,
+            repackers: Arc::new(repack::Repacker::system),
         });
         let mut setup = downloads::Setup::new(store.clone(), engine_root, notify);
         setup.anime_engine_root = anime_engine_root;
@@ -809,6 +812,7 @@ impl Services {
         setup.cache_cap = cache_cap;
         setup.network = network;
         setup.tracker.clone_from(&self.tracker_key);
+        setup.links_changed = links_changed;
         setup.hooks = Arc::clone(&placement) as Arc<dyn downloads::Hooks>;
         setup.library = Arc::clone(&placement) as Arc<dyn downloads::LibraryCopy>;
         let service = downloads::DownloadService::new(setup);
@@ -823,6 +827,9 @@ impl Services {
         // than GPUI does. Every state is written as it changes; what a
         // cut-short stop loses is the last second of byte counts.
         self.download_quit = Some(cx.on_app_quit(|this, _| {
+            // A RAR, 7z or tar archive being repacked stops now, its tool
+            // killed; placement goes on from the intent on the next start.
+            repack::shutdown();
             let service = this.download_service.clone();
             let (done, stopped) = async_channel::bounded::<()>(1);
             if let Some(service) = service {
@@ -2030,6 +2037,49 @@ mod tests {
             assert_eq!(s.remote().owner, Some(fixtures::OWNER));
             assert_eq!(s.listed(key), None);
         });
+    }
+
+    /// A cover a page read is kept with the link of the local work linked
+    /// to that entry, and the library reads it back with the work, so it
+    /// shows with the entry off the lists.
+    #[gpui::test]
+    fn a_cover_a_page_read_is_kept_with_the_works_link(cx: &mut TestAppContext) {
+        let f = fixtures::fixture();
+        fixtures::engine(&f, true).cycle(std::time::SystemTime::now());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: Some(f.fake.clone()),
+            tokens: Box::new(Fixed(Some(fixtures::token()))),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        cx.run_until_parked();
+        let host = tracker::fake::IMAGE_HOST;
+        let read = tracker::ImageUrl::parse(&format!("https://{host}/page/10.jpg"), &[host]);
+        let key = WorkKey {
+            kind: tracker::MediaKind::Manga,
+            id: tracker::RemoteId(10),
+        };
+        services.update(cx, |s, cx| s.note_cover(key, read.clone(), cx));
+        cx.run_until_parked();
+        let tracker_key = services.read_with(cx, |s, _| s.tracker_key().cloned().unwrap());
+        let lantern = f
+            .store
+            .works(None)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.title == "Lantern Atlas")
+            .unwrap()
+            .id;
+        assert_eq!(
+            f.store.link_covers(&tracker_key).unwrap(),
+            [(lantern, read.as_ref().unwrap().as_str().to_owned())]
+        );
+        let local = model::load_local(&f.store, Some(&tracker_key)).unwrap();
+        let work = local.works.iter().find(|w| w.work.id == lantern).unwrap();
+        assert_eq!(work.link_cover, read);
     }
 
     #[gpui::test]

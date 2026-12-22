@@ -227,3 +227,9 @@ layout into the second, and whether seeding can continue meanwhile.
   downloads) is refused while a download still uses the current one:
   the engine root moves only while the engine is stopped and every
   download is done (`DownloadService::set_engine_root`).
+- 2026-12-22, [ADR 0028](0028-rar-archives-are-converted-outside-the-app-process.md):
+  RAR, 7z and tar archives are told by content and placed as a CBZ,
+  repacked outside the app process; a ZIP under such a name is copied as
+  a `.cbz`. A repacked file's size is its own, so removal checks a file
+  whose extension changed by its time and hash only, and a crash
+  leftover is confirmed by repacking the engine's file again.

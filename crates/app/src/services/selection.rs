@@ -5,12 +5,17 @@
 //! the download starts (flow F3), without the screen.
 //!
 //! Each entry is one thing the library can hold: an archive the reader
-//! opens (`.cbz`, `.zip`, `.epub`), a folder of page images taken
+//! opens (`.cbz`, `.zip`, `.epub`, `.pdf`), a RAR, 7z or tar archive placement
+//! repacks as a CBZ (`.cbr`, `.rar`, `.cb7`, `.7z`, `.cbt`, `.tar`; ADR
+//! 0028) when the system has `bsdtar`, a folder of page images taken
 //! whole, or a file it cannot read. Unreadable files are listed, marked,
 //! and never selected: ADR 0020 keeps them out of the library, so
-//! downloading them would only fill the disk. Hidden files (a leading
-//! dot, `__MACOSX`) count as unreadable, as the library scanner skips
-//! them.
+//! downloading them would only fill the disk. Without `bsdtar` a RAR,
+//! 7z or tar archive is unreadable too, and marked as needing it. Only
+//! names are known before the download, so a ZIP under one of those
+//! names counts as one of them here; placement tells it by its bytes.
+//! Hidden files (a leading dot, `__MACOSX`) count as unreadable, as the
+//! library scanner skips them.
 //!
 //! Each entry's name is read as a release name ([`parser::release`]) and
 //! compared with what the library has ([`Holdings`]); the readable ones
@@ -27,6 +32,7 @@ use parser::{
 };
 use torrent::metainfo::Metainfo;
 
+use super::repack;
 use super::scan::{ARCHIVES, IMAGES};
 
 /// What the reader makes of an entry.
@@ -34,6 +40,11 @@ use super::scan::{ARCHIVES, IMAGES};
 pub enum Kind {
     /// An archive the reader opens.
     Archive,
+    /// A RAR, 7z or tar archive, repacked as a CBZ when placed.
+    Repacked,
+    /// A RAR, 7z or tar archive, with no `bsdtar` to repack it: not
+    /// readable.
+    NeedsBsdtar,
     /// A folder of page images.
     Images,
     /// A file the reader cannot open.
@@ -59,10 +70,11 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Whether it can be chosen: only what the reader opens.
+    /// Whether it can be chosen: only what the reader opens, as it is or
+    /// once repacked.
     #[must_use]
     pub fn readable(&self) -> bool {
-        self.kind != Kind::Unreadable
+        !matches!(self.kind, Kind::Unreadable | Kind::NeedsBsdtar)
     }
 
     /// Whether the library has all of it.
@@ -86,9 +98,10 @@ impl Choice {
     /// order, with the readable ones the library lacks (by `have`)
     /// chosen, the first only of entries with the same numbers. An entry
     /// with no number cannot be compared, and is chosen when readable:
-    /// the user asked for this torrent.
+    /// the user asked for this torrent. RAR, 7z and tar archives are
+    /// readable when `repacks`, as when the system has `bsdtar`.
     #[must_use]
-    pub fn new(metainfo: &Metainfo, have: &Holdings) -> Self {
+    pub fn new(metainfo: &Metainfo, have: &Holdings, repacks: bool) -> Self {
         let mut entries: Vec<Entry> = Vec::new();
         // The image folders met so far, by their path.
         let mut folders: HashMap<&[String], usize> = HashMap::new();
@@ -101,6 +114,8 @@ impl Choice {
             let kind = match ext.as_deref() {
                 _ if hidden => Kind::Unreadable,
                 Some(e) if ARCHIVES.contains(&e) => Kind::Archive,
+                Some(e) if repack::repackable_extension(e) && repacks => Kind::Repacked,
+                Some(e) if repack::repackable_extension(e) => Kind::NeedsBsdtar,
                 Some(e) if IMAGES.contains(&e) => Kind::Images,
                 _ => Kind::Unreadable,
             };
@@ -251,7 +266,7 @@ impl Choice {
 }
 
 fn entry(shown: &str, label: &str, index: usize, size: u64, kind: Kind, have: &Holdings) -> Entry {
-    let coverage = if kind == Kind::Unreadable {
+    let coverage = if matches!(kind, Kind::Unreadable | Kind::NeedsBsdtar) {
         Coverage::default()
     } else {
         Coverage::of(&release::parse(label))
@@ -305,22 +320,22 @@ mod tests {
             ("notes.txt", 5),
             ("Extras/cover.cbz", 7),
         ]);
-        let c = Choice::new(&m, &have(&[1]));
+        let c = Choice::new(&m, &have(&[1]), false);
         let kinds: Vec<Kind> = c.entries().iter().map(|e| e.kind).collect();
         assert_eq!(
             kinds,
             [
                 Kind::Archive,
                 Kind::Archive,
-                Kind::Unreadable,
+                Kind::NeedsBsdtar,
                 Kind::Archive,
                 Kind::Unreadable,
                 Kind::Archive
             ]
         );
         let chosen: Vec<bool> = (0..6).map(|i| c.is_chosen(i)).collect();
-        // v01 is on disk; v03 and the notes cannot be read; the cover has
-        // no number and is taken.
+        // v01 is on disk; v03 (no bsdtar) and the notes cannot be read;
+        // the cover has no number and is taken.
         assert_eq!(chosen, [false, true, false, true, false, true]);
         assert_eq!(c.count(), 3);
         assert_eq!(c.bytes(), 607);
@@ -334,9 +349,17 @@ mod tests {
     }
 
     #[test]
+    fn a_pdf_volume_is_readable_and_chosen() {
+        let m = metainfo(&[("Example Manga v05.pdf", 50), ("Example Manga v06.PDF", 60)]);
+        let c = Choice::new(&m, &have(&[5]), false);
+        assert!(c.entries().iter().all(|e| e.kind == Kind::Archive));
+        assert_eq!(c.files(), [1]);
+    }
+
+    #[test]
     fn an_unreadable_file_is_never_chosen() {
         let m = metainfo(&[("Example Manga v01.cbr", 10), ("v02.cbz", 10)]);
-        let mut c = Choice::new(&m, &Holdings::default());
+        let mut c = Choice::new(&m, &Holdings::default(), false);
         assert!(!c.set(0, true));
         assert!(!c.toggle(0));
         c.all();
@@ -359,7 +382,7 @@ mod tests {
             (".hidden/001.jpg", 5),
             ("__MACOSX/v07.cbz", 5),
         ]);
-        let c = Choice::new(&m, &have(&[6]));
+        let c = Choice::new(&m, &have(&[6]), false);
         let names: Vec<&str> = c.entries().iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,
@@ -397,7 +420,7 @@ mod tests {
             ("Extras/poster.cbz", 10),
             ("Example Manga v01 Extra.cbz", 10),
         ]);
-        let c = Choice::new(&m, &Holdings::default());
+        let c = Choice::new(&m, &Holdings::default(), false);
         let chosen: Vec<bool> = (0..c.entries().len()).map(|i| c.is_chosen(i)).collect();
         // The first v01 is taken, the other two are the same volume
         // again; files with no number cannot be told apart, so each is
@@ -419,7 +442,7 @@ mod tests {
         ]);
         // Padding is never listed, whatever its name.
         m.files[4].pad = true;
-        let c = Choice::new(&m, &Holdings::default());
+        let c = Choice::new(&m, &Holdings::default(), false);
         let names: Vec<&str> = c.entries().iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,
@@ -463,7 +486,7 @@ mod tests {
         for (file, path) in m.files.iter_mut().zip(paths) {
             file.path = path.into_iter().map(str::to_owned).collect();
         }
-        let c = Choice::new(&m, &Holdings::default());
+        let c = Choice::new(&m, &Holdings::default(), false);
         let names: Vec<&str> = c.entries().iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,
@@ -484,7 +507,7 @@ mod tests {
     #[test]
     fn choosing_what_is_chosen_changes_nothing() {
         let m = metainfo(&[("Example Manga v01.cbz", 10), ("Example Manga v02.cbz", 20)]);
-        let mut c = Choice::new(&m, &Holdings::default());
+        let mut c = Choice::new(&m, &Holdings::default(), false);
         assert!(!c.set(0, true), "already chosen");
         assert_eq!((c.count(), c.bytes()), (2, 30));
         assert!(c.set(0, false));
@@ -497,7 +520,7 @@ mod tests {
     #[test]
     fn pages_at_the_top_take_the_torrent_name() {
         let m = metainfo(&[("001.jpg", 10), ("002.jpg", 10)]);
-        let c = Choice::new(&m, &Holdings::default());
+        let c = Choice::new(&m, &Holdings::default(), false);
         assert_eq!(c.entries().len(), 1);
         assert_eq!(c.entries()[0].name, "Example Manga");
         assert_eq!(c.files(), [0, 1]);
@@ -511,7 +534,7 @@ mod tests {
         let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 1)).collect();
         let m = metainfo(&files);
         let started = std::time::Instant::now();
-        let mut c = Choice::new(&m, &Holdings::default());
+        let mut c = Choice::new(&m, &Holdings::default(), false);
         assert_eq!(c.count(), 5000);
         c.none();
         c.all();
@@ -526,5 +549,38 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn rar_7z_and_tar_archives_are_chosen_when_they_can_be_repacked() {
+        let m = metainfo(&[
+            ("Example Manga v01.cbr", 100),
+            ("Example Manga v02.RAR", 200),
+            ("Example Manga v03.cb7", 300),
+            ("Example Manga v04.7z", 400),
+            ("Example Manga v05.cbt", 500),
+            ("Example Manga v06.tar", 600),
+        ]);
+        let c = Choice::new(&m, &have(&[2]), true);
+        assert!(c.entries().iter().all(|e| e.kind == Kind::Repacked));
+        let chosen: Vec<bool> = (0..6).map(|i| c.is_chosen(i)).collect();
+        assert_eq!(chosen, [true, false, true, true, true, true]);
+        // The size is the archive's, as downloaded.
+        assert_eq!(c.bytes(), 1900);
+        assert_eq!(
+            c.entries()[0].coverage.volumes.map(|r| r.start),
+            Some(Number::whole(1))
+        );
+        let without = Choice::new(&m, &have(&[2]), false);
+        assert!(
+            without
+                .entries()
+                .iter()
+                .all(|e| e.kind == Kind::NeedsBsdtar)
+        );
+        assert!(without.entries().iter().all(|e| !e.readable()));
+        assert_eq!(without.count(), 0);
+        let mut without = without;
+        assert!(!without.set(0, true), "never chosen without bsdtar");
     }
 }

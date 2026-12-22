@@ -60,14 +60,16 @@ pub fn sources<'a>(file: Option<&'a Path>, url: Option<&'a ImageUrl>) -> Vec<Art
 }
 
 /// The cover sources of `item` ([`sources()`]): the cover the tracker sent
-/// with its list entry, then its first page on disk, then generated art.
+/// with its list entry, or the one kept with its link
+/// ([`Item::tracker_cover`]), then its first page on disk, then generated
+/// art.
 ///
-/// The list entry is the only tracker source here: a work linked to the
-/// tracker whose entry is not in the lists the app holds (they have not
-/// loaded yet, or the work was taken off them) shows its file or
-/// generated art, unless the screen has the tracker's cover from
-/// elsewhere and passes it to [`sources()`] itself, as the work page does
-/// with the page it read.
+/// A work linked to the tracker whose entry is not in the lists the app
+/// holds (they have not loaded yet, or the work was taken off them) shows
+/// the cover kept with its link, if a sync or a page ever saw one; else
+/// its file or generated art, unless the screen has the tracker's cover
+/// from elsewhere and passes it to [`sources()`] itself, as the work page
+/// does with the page it read.
 #[must_use]
 pub fn cover_sources(item: &Item) -> Vec<Art<'_>> {
     cover_sources_or(item, None)
@@ -75,10 +77,13 @@ pub fn cover_sources(item: &Item) -> Vec<Art<'_>> {
 
 /// [`cover_sources`], with `known` as the tracker's cover when the list
 /// entry is not held: the cover of the entry `item` is linked to, as the
-/// screen read it.
+/// screen read it, before the one kept with the link.
 #[must_use]
 pub fn cover_sources_or<'a>(item: &'a Item, known: Option<&'a ImageUrl>) -> Vec<Art<'a>> {
-    sources(item.cover.as_deref(), item.list_cover().or(known))
+    // A cover the screen read now is fresher than the one kept with the
+    // link, which only a sync or an earlier page wrote.
+    let kept = item.local.as_ref().and_then(|l| l.link_cover.as_ref());
+    sources(item.cover.as_deref(), item.list_cover().or(known).or(kept))
 }
 
 /// The banner sources of `item`: the wide banner the tracker sent with
@@ -1511,6 +1516,33 @@ mod tests {
         assert_eq!(
             cover_sources_or(&listed, Some(&read)),
             [Art::Remote(&read), Art::File(&file)]
+        );
+    }
+
+    /// A linked work whose entry is not in the lists shows the cover kept
+    /// with its link, before its file and after a cover the screen read.
+    #[test]
+    fn a_linked_work_off_the_lists_keeps_the_cover_stored_with_its_link() {
+        use crate::services::model::{LocalSnapshot, RemoteSnapshot};
+        let kept = testing::url("kept-cover/7.png");
+        let file = std::path::PathBuf::from("/library/Lantern Atlas/01.cbz");
+        let mut work = crate::services::library::tests::work(1, "Lantern Atlas", 3, 1, Some(7));
+        work.cover = Some(file.clone());
+        work.link_cover = Some(kept.clone());
+        let local = LocalSnapshot { works: vec![work] };
+        let item = crate::services::library::items(
+            &local,
+            &RemoteSnapshot::default(),
+            crate::nav::MediaKind::Manga,
+        )
+        .remove(0);
+        assert_eq!(item.tracker_cover(), Some(&kept));
+        assert_eq!(cover_sources(&item), [Art::Remote(&kept), Art::File(&file)]);
+        let read = testing::url("page-cover/7.png");
+        assert_eq!(
+            cover_sources_or(&item, Some(&read)),
+            [Art::Remote(&read), Art::File(&file)],
+            "a cover read now is fresher than the kept one"
         );
     }
 

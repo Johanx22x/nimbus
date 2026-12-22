@@ -241,11 +241,38 @@ impl Default for NetworkPrefs {
     }
 }
 
+/// Whether this system takes IPv6 sockets: asked once, by binding a
+/// TCP socket to `[::]` on a port the system picks, then closing it.
+fn ipv6_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE
+        .get_or_init(|| std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_ok())
+}
+
+/// Where a listener binds: every interface, both families (`[::]`,
+/// which the engine opens dual-stack) when the system has IPv6, else
+/// every IPv4 interface.
+#[must_use]
+pub fn listen_address(ipv6: bool) -> std::net::IpAddr {
+    if ipv6 {
+        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+    } else {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    }
+}
+
 impl NetworkPrefs {
     /// The engine's settings for these choices. A port range the engine
-    /// cannot use, from a hand edit, gives the default range.
+    /// cannot use, from a hand edit, gives the default range. A listener
+    /// binds [`listen_address`] for this system.
     #[must_use]
     pub fn engine_settings(&self) -> torrent::NetworkSettings {
+        self.engine_settings_with(ipv6_available())
+    }
+
+    /// [`Self::engine_settings`] on a system with IPv6 or without.
+    #[must_use]
+    pub fn engine_settings_with(&self, ipv6: bool) -> torrent::NetworkSettings {
         let ports = if self.ports.is_valid() {
             self.ports
         } else {
@@ -255,7 +282,7 @@ impl NetworkPrefs {
         torrent::NetworkSettings {
             listen: if self.listen {
                 torrent::Listen::On {
-                    address: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    address: listen_address(ipv6),
                     ports: ports.from..=ports.to,
                 }
             } else {
@@ -1247,13 +1274,25 @@ mod tests {
         assert!(text.contains("seed_hours = \"none\""), "{text}");
         assert_eq!(SettingsStore::load(path.clone()).get().network, chosen);
 
-        let engine = chosen.engine_settings();
+        let engine = chosen.engine_settings_with(true);
         assert_eq!(
             engine.listen,
+            torrent::Listen::On {
+                address: std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                ports: 50_000..=50_010,
+            },
+            "both families where the system has IPv6"
+        );
+        assert_eq!(
+            chosen.engine_settings_with(false).listen,
             torrent::Listen::On {
                 address: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
                 ports: 50_000..=50_010,
             }
+        );
+        assert_eq!(
+            chosen.engine_settings(),
+            chosen.engine_settings_with(ipv6_available())
         );
         assert!(engine.upnp && engine.dht && !engine.trackers && engine.allow_lan);
         assert_eq!(

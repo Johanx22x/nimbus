@@ -390,6 +390,7 @@ reader-open-failed = This chapter cannot be opened. The file may have moved or b
 
 reader-close = Close
 reader-dock = Dock beside the app
+reader-dock-resize = Panel width
 reader-mini = Shrink to a corner
 reader-next = Next
 reader-previous = Previous
@@ -1003,6 +1004,8 @@ feeds-mode-tv = TV search
 feeds-mode-movie = Movie search
 feeds-mode-music = Music search
 feeds-caps-error = Categories not read:
+feeds-kind-mismatch = The feed answers as { $kind }, not { $chosen }.
+feeds-kind-switch = Use { $kind }
 feeds-name-error-empty = The feed needs a name.
 feeds-url-error-empty = The feed needs an address.
 feeds-url-error-too-long = The address is too long.
@@ -1045,6 +1048,7 @@ feeds-test-error-unreachable = The feed could not be reached.
 feeds-test-error-tls = The feed's secure connection failed.
 feeds-test-error-connection = The connection to the feed failed.
 feeds-test-error-failed = The feed failed unexpectedly.
+feeds-test-error-cancelled = The search was stopped.
 
 ## Downloads: why one failed, and why an action did not happen.
 download-failed-folder-missing = Its folder was deleted, so it was not downloaded again. Remove it, or add it again to start over.
@@ -1071,6 +1075,7 @@ download-error-engine = The download engine failed. Try again.
 download-held-folder-unavailable = The downloads folder is not there, as when its disk is not connected. It goes on once the folder is back.
 download-held-no-space = There is not enough free space to add its files to the library: { $margin } must stay free. Free some space; it tries again on the next start, or when you retry.
 download-held-not-placed = Its files could not be added to the library yet. It tries again on the next start, or when you retry.
+download-held-needs-bsdtar = Some of its files are RAR, 7z or tar archives, which need bsdtar to be added to the library. Install bsdtar, then retry.
 download-error-folder-unavailable = The downloads folder is not there, as when its disk is not connected. Connect it and try again.
 download-failed-files-missing = Some of its files were deleted or changed, so it was not downloaded again. Remove it, or add it again to start over.
 
@@ -1158,6 +1163,8 @@ network-folder-use = Use
 network-folder-picker-accept = Choose
 network-folder-error-engine = That folder is inside the download engine's own folder.
 network-folder-error-system = That is a system folder. Choose a folder of your own.
+network-folder-error-volatile = The system empties that folder on its own. Choose another.
+network-folder-error-not-writable = That folder cannot be written to. Choose another, or check its permissions.
 network-folder-error-in-use = Downloads still use the current folder. Finish or remove them first.
 network-folder-error-failed = The folder could not be changed.
 network-seeding = Seeding
@@ -1218,9 +1225,11 @@ downloads-eta-minutes = { $minutes } min left
 downloads-eta-hours = { $hours } h left
 downloads-ratio = Ratio { $ratio }
 downloads-ratio-limit = Ratio { $ratio } of { $limit }
+downloads-ratio-private = Ratio { $ratio }, no limit: private torrent
 downloads-seeding-time = { $hours } h seeded
 downloads-seeding-time-limit = { $hours } h of { $limit } h
 downloads-conflict = Its work is linked to another tracker entry, and the link was left as it is.
+downloads-conflict-titles = Its work is linked to { $current } on the tracker, not to { $picked }.
 downloads-pause = Pause
 downloads-resume = Resume
 downloads-stop-seeding = Stop seeding
@@ -1228,6 +1237,8 @@ downloads-retry = Retry
 downloads-open-folder = Open folder
 downloads-open-work = Open work
 downloads-keep-link = Keep current link
+downloads-link-picked = Link to this download's entry
+downloads-unlink = Unlink
 downloads-remove = Remove
 downloads-remove-title = Remove this download?
 downloads-remove-library = Also delete the library copy
@@ -1254,9 +1265,14 @@ files-back = Back
 files-all = Select all
 files-none = Select none
 files-not-readable = Not readable
+files-needs-bsdtar = Needs bsdtar
 files-selected = { $count ->
     [one] 1 file, { $size }
    *[other] { $count } files, { $size }
+}
+files-ignored = { $count ->
+    [one] 1 part of this link was ignored
+   *[other] { $count } parts of this link were ignored
 }
 files-free = { $size } free
 files-download = Download

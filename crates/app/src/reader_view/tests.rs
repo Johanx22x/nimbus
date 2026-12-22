@@ -640,6 +640,7 @@ fn the_dock_handle_takes_the_keyboard_and_a_double_click(cx: &mut TestAppContext
     // A press focuses it.
     rig.mouse_down(handle.center().x.as_f32(), 300.0);
     rig.mouse_up(handle.center().x.as_f32(), 300.0);
+    let before = rig.count(ReaderEvent::LayoutChanged);
     rig.keys("left left");
     assert!((dock(&mut rig) - (DOCK_DEFAULT + 2.0 * DOCK_STEP)).abs() < 0.5);
     assert_eq!(rig.page(), 0, "the arrows turned the page");
@@ -662,14 +663,105 @@ fn the_dock_handle_takes_the_keyboard_and_a_double_click(cx: &mut TestAppContext
             "{name}: {b:?} outside {panel:?}"
         );
     }
+    // Kept once the keys settle, not on every press.
+    rig.cx.executor().advance_clock(DOCK_KEY_SETTLE * 2);
+    rig.draw();
     let kept = rig.count(ReaderEvent::LayoutChanged);
-    assert!(kept >= 4, "{kept}");
+    assert_eq!(kept, before + 1);
     assert!((rig.reader.read_with(rig.cx, |r, _| r.layout().dock_width) - DOCK_MIN).abs() < 0.5);
     // A double click puts the default back.
     let handle = rig.cx.debug_bounds("dock-resize").expect("the handle");
     double_click(&mut rig, handle.center().x.as_f32(), 300.0);
     assert!((dock(&mut rig) - DOCK_DEFAULT).abs() < 0.5);
     assert_eq!(rig.count(ReaderEvent::LayoutChanged), kept + 1);
+}
+
+#[gpui::test]
+fn a_held_arrow_on_the_dock_handle_keeps_the_width_once(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|reader, cx| reader.set_presentation(Presentation::Docked, cx));
+    rig.cx.executor().advance_clock(BARS_FADE * 2);
+    rig.draw();
+    let handle = rig.cx.debug_bounds("dock-resize").expect("the handle");
+    rig.mouse_down(handle.center().x.as_f32(), 300.0);
+    rig.mouse_up(handle.center().x.as_f32(), 300.0);
+    let before = rig.count(ReaderEvent::LayoutChanged);
+    // A held key: presses that repeat, then one key-up.
+    for _ in 0..6 {
+        rig.cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("left").unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        });
+        rig.cx.executor().advance_clock(Duration::from_millis(30));
+    }
+    rig.draw();
+    let width = rig.reader.read_with(rig.cx, |r, _| r.dock_width());
+    assert!((width - (DOCK_DEFAULT + 6.0 * DOCK_STEP)).abs() < 0.5);
+    assert_eq!(
+        rig.count(ReaderEvent::LayoutChanged),
+        before,
+        "not per repeat"
+    );
+    rig.cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("left").unwrap(),
+    });
+    rig.draw();
+    assert_eq!(
+        rig.count(ReaderEvent::LayoutChanged),
+        before + 1,
+        "on key-up"
+    );
+    let kept = rig.reader.read_with(rig.cx, |r, _| r.layout().dock_width);
+    assert!((kept - width).abs() < 0.5);
+    // Nothing more once it settles.
+    rig.cx.executor().advance_clock(DOCK_KEY_SETTLE * 2);
+    rig.draw();
+    assert_eq!(rig.count(ReaderEvent::LayoutChanged), before + 1);
+}
+
+/// The role and label of each node of the last accessibility tree whose
+/// element is `id`.
+fn a11y(rig: &mut Rig<'_>, id: &str) -> Vec<(String, Option<String>)> {
+    let json = rig
+        .cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a tree was built");
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let element = format!("Name({id:?})");
+    tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|n| n["element_id"].as_str() == Some(element.as_str()))
+        .map(|n| {
+            (
+                n["aria"]["role"].as_str().unwrap_or_default().to_owned(),
+                n["aria"]["label"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_dock_handle_and_the_icon_buttons_are_named_for_a_screen_reader(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|reader, cx| reader.set_presentation(Presentation::Docked, cx));
+    rig.cx.simulate_accessibility_activation();
+    rig.cx.executor().advance_clock(BARS_FADE * 2);
+    rig.draw();
+    let (resize, close) = rig.cx.update(|_, cx| {
+        use crate::i18n::Translate as _;
+        (cx.t("reader-dock-resize"), cx.t("reader-close"))
+    });
+    assert_eq!(
+        a11y(&mut rig, "dock-resize"),
+        [("Splitter".to_owned(), Some(resize.to_string()))]
+    );
+    assert_eq!(
+        a11y(&mut rig, "close"),
+        [("Button".to_owned(), Some(close.to_string()))]
+    );
 }
 
 #[gpui::test]

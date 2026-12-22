@@ -152,6 +152,43 @@ impl Panel<'_> {
 }
 
 #[gpui::test]
+fn many_feeds_scroll_above_the_list(cx: &mut TestAppContext) {
+    let feeds = Feeds::new();
+    let fakes: Vec<_> = (0..14)
+        .map(|i| feeds.add(&format!("Feed {i}"), PLAIN).1)
+        .collect();
+    for (i, fake) in fakes.iter().enumerate() {
+        let n = u8::try_from(i).unwrap();
+        fake.put([release("x", &format!("Example Manga v{:02}", i + 1), n)]);
+    }
+    let mut p = open(&feeds, None, None, cx);
+    let shown = p.cx.debug_bounds("find-feeds").expect("the feed rows");
+    assert!(
+        shown.size.height <= px(FEEDS_MAX),
+        "held to {FEEDS_MAX}: {shown:?}"
+    );
+    let first = p.cx.debug_bounds("find-feed-0").unwrap();
+    let last = p.cx.debug_bounds("find-feed-13").unwrap();
+    assert!(
+        last.bottom() > shown.bottom(),
+        "the rest is below, scrolled to"
+    );
+    // The list still has its room under them.
+    assert!(p.drawn("find-group-0"));
+
+    p.cx.simulate_event(gpui::ScrollEvent {
+        position: shown.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-400.0))),
+        ..Default::default()
+    });
+    p.cx.run_until_parked();
+    p.cx.executor().advance_clock(Duration::from_secs(1));
+    p.cx.run_until_parked();
+    let moved = p.cx.debug_bounds("find-feed-0").unwrap();
+    assert!(moved.top() < first.top(), "{moved:?} after {first:?}");
+}
+
+#[gpui::test]
 fn results_are_grouped_with_what_the_library_has(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (store, work) = library(dir.path(), &["v01", "v02"]);

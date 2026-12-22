@@ -344,8 +344,12 @@ pub struct Stats {
     pub seeders: u32,
     /// How long it has seeded, over every run.
     pub seeding_time: Duration,
-    /// The seeding limits it follows: its own, or the engine's default.
+    /// The seeding limits it follows: its own, or the engine's default
+    /// for it ([`SeedLimits::default_for`]).
     pub seed_limits: SeedLimits,
+    /// Whether it is private (BEP 27): peers come from its trackers only,
+    /// and by default it has no ratio limit.
+    pub private: bool,
 }
 
 impl Stats {
