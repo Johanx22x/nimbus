@@ -1908,7 +1908,8 @@ impl DownloadService {
                 .store
                 .download_torrent(id)?
                 .ok_or(EngineError::NotFound)?;
-            let metainfo = Metainfo::from_torrent(&bytes).map_err(EngineError::from)?;
+            // Written by `Metainfo::to_torrent`, which keeps no `piece layers`.
+            let metainfo = Metainfo::from_saved(&bytes).map_err(EngineError::from)?;
             let selected = self
                 .store
                 .download_files(id)?
@@ -2262,6 +2263,13 @@ impl DownloadService {
                     peers: live.map_or(0, |l| l.peers),
                     paused: d.state == DownloadState::Paused,
                     eta: (rate > 0).then(|| Duration::from_secs(left.div_ceil(rate))),
+                    remote: d.target.as_ref().and_then(|t| {
+                        convert::to_remote_id(&t.remote_id).map(|id| tracker::sync::WorkKey {
+                            kind: convert::to_remote_kind(d.kind),
+                            id,
+                        })
+                    }),
+                    work: d.work,
                 }
             })
             .collect()

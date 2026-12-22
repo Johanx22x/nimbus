@@ -45,6 +45,8 @@ pub struct Settings {
     pub home: HomeSettings,
     /// What the reader remembers per work.
     pub reading: ReadingMemory,
+    /// How the reader was left: kept for the next session.
+    pub reader_layout: ReaderLayout,
     /// The sidebar's state.
     pub sidebar: SidebarSettings,
     /// How the download engine reaches the network.
@@ -415,6 +417,64 @@ impl ReadingMemory {
         self.modes
             .insert(work.raw().to_string(), mode.key().to_owned());
     }
+}
+
+/// How the user left the reader's layout, for the next session. Saved as
+/// `[reader_layout]`; every value a hand edit broke reads as its default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReaderLayout {
+    /// The fit last picked for each layout mode, by mode name
+    /// ([`ReadingMode::key`]): `page`, `width`, `height` or `original`.
+    /// Both are strings, so that a name from a newer version reads as the
+    /// default rather than breaking the file. Modes not listed use
+    /// [`ReaderSettings::fit`]; changing that default clears the list.
+    pub fits: std::collections::BTreeMap<String, String>,
+    /// The full reader hides its bars.
+    #[serde(deserialize_with = "lenient_off")]
+    pub immersive: bool,
+    /// The docked reader's width in logical pixels, as last dragged;
+    /// `None` for the default. The window narrows it as it must.
+    #[serde(
+        deserialize_with = "lenient_width",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dock_width: Option<f32>,
+    /// The mini card's width in logical pixels; `None` for the default.
+    #[serde(
+        deserialize_with = "lenient_width",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mini_width: Option<f32>,
+    /// The corner the mini card rests in: `top-left`, `top-right`,
+    /// `bottom-left` or `bottom-right`; `None`, or a name this version
+    /// does not know, for the default.
+    #[serde(
+        deserialize_with = "lenient_word",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mini_corner: Option<String>,
+}
+
+/// A word as saved; anything else reads as none.
+fn lenient_word<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Stored::deserialize(d)? {
+        Stored::Word(word) => Some(word),
+        _ => None,
+    })
+}
+
+/// A width in logical pixels as saved; anything but a positive number
+/// reads as none.
+fn lenient_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+    Ok(match Stored::deserialize(d)? {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to a window's width first"
+        )]
+        Stored::Number(n) if n.is_finite() && n > 0.0 => Some(n.min(100_000.0) as f32),
+        _ => None,
+    })
 }
 
 /// A section of Home. The settings file names sections by

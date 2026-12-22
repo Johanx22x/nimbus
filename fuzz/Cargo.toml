@@ -140,3 +140,38 @@ path = "fuzz_targets/mpv_ipc.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "metainfo"
+path = "fuzz_targets/metainfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "magnet"
+path = "fuzz_targets/magnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_state"
+path = "fuzz_targets/engine_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "placement_name"
+path = "fuzz_targets/placement_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "container_sniff"
+path = "fuzz_targets/container_sniff.rs"
+test = false
+doc = false
+bench = false

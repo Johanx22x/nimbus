@@ -12,7 +12,10 @@
 //! sidebar only the 44 px mark shows, with a count badge, and the words
 //! move to a tooltip.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
@@ -69,6 +72,17 @@ pub enum ActivityEvent {
     ReviewConflicts,
 }
 
+/// Where a download row's cover comes from: the first page of a file,
+/// the tracker's image ([`Services::download_cover`]).
+type DownloadArt = (Option<std::path::PathBuf>, Option<tracker::ImageUrl>);
+
+/// What a download row's cover is looked up by: the entry and the local
+/// work it was picked for.
+type DownloadPick = (Option<tracker::sync::WorkKey>, Option<domain::ids::WorkId>);
+
+/// The download rows' covers held, with the picks they were looked up by.
+type HeldArts = Option<(Vec<DownloadPick>, Rc<Vec<DownloadArt>>)>;
+
 /// The indicator. The root view owns one and tells it the sidebar's
 /// width each frame.
 pub struct ActivityIndicator {
@@ -89,6 +103,10 @@ pub struct ActivityIndicator {
     /// A batch just ended: the row stays full a moment, so a pause
     /// between two bursts of covers does not make it flicker.
     covers_grace: Option<Task<()>>,
+    /// The download rows' covers, for the picks they were looked up by:
+    /// looked up again when the downloads or the library change, not on
+    /// every frame.
+    arts: std::cell::RefCell<HeldArts>,
     _tick: Task<()>,
 }
 
@@ -317,6 +335,12 @@ impl ActivityIndicator {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&services, |this, _, changed, _| {
+            if *changed == crate::services::Changed::Library {
+                this.arts.get_mut().take();
+            }
+        })
+        .detach();
         cx.observe(&images, |this, _, cx| {
             this.follow_covers(cx);
             if this.open {
@@ -343,6 +367,7 @@ impl ActivityIndicator {
             scroll: SmoothScrollHandle::new(),
             covers_base: 0,
             covers_grace: None,
+            arts: std::cell::RefCell::new(None),
             _tick: tick,
         }
     }
@@ -821,7 +846,37 @@ impl ActivityIndicator {
         }
     }
 
-    fn download_row(d: &Download, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A download row's cover: the one of the work it was picked for, by
+    /// the rule every cover follows; the plain tile without one.
+    fn download_cover(
+        d: &Download,
+        (file, url): &DownloadArt,
+        images: &Entity<ImageCache>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = d.id;
+        let sources = super::cover::sources(file.as_deref(), url.as_ref());
+        let art = (!sources.is_empty())
+            .then(|| super::cover::first_of(&d.name, &sources, images, false, theme.radii.sm, cx));
+        div()
+            .debug_selector(move || format!("activity-download-cover-{id}"))
+            .w(px(34.0))
+            .h(px(48.0))
+            .flex_none()
+            .rounded(theme.radii.sm)
+            .overflow_hidden()
+            .bg(theme.colors.anime.1)
+            .children(art)
+    }
+
+    fn download_row(
+        d: &Download,
+        art: &DownloadArt,
+        images: &Entity<ImageCache>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = theme.colors;
         let id = d.id;
         let mut meta = FluentArgs::new();
@@ -834,14 +889,7 @@ impl ActivityIndicator {
             .px(theme.spacing.md)
             .py(theme.spacing.sm)
             .rounded(theme.radii.lg)
-            .child(
-                div()
-                    .w(px(34.0))
-                    .h(px(48.0))
-                    .flex_none()
-                    .rounded(theme.radii.sm)
-                    .bg(c.anime.1),
-            )
+            .child(Self::download_cover(d, art, images, theme, cx))
             .child(
                 div()
                     .flex_1()
@@ -933,6 +981,18 @@ impl ActivityIndicator {
         let services = self.services.read(cx);
         let network = services.network();
         let downloads = services.downloads().to_vec();
+        let picks: Vec<DownloadPick> = downloads.iter().map(|d| (d.remote, d.work)).collect();
+        let arts = {
+            let mut held = self.arts.borrow_mut();
+            match held.as_ref() {
+                Some((was, arts)) if *was == picks => Rc::clone(arts),
+                _ => {
+                    let arts = Rc::new(services.download_covers(&picks));
+                    *held = Some((picks, Rc::clone(&arts)));
+                    arts
+                }
+            }
+        };
         let covers = self.covers_row(cx);
         let conflicts = self.conflicts(cx);
         let (net, net_color) = match network {
@@ -996,7 +1056,7 @@ impl ActivityIndicator {
                             .when(conflicts > 0, |d| {
                                 d.child(Self::needs_you(conflicts, &theme, cx))
                             })
-                            .child(Self::downloads(&downloads, &theme, cx)),
+                            .child(Self::downloads(&downloads, &arts, &self.images, &theme, cx)),
                     ),
                 ))
                 .when_some(covers, |d, row| d.child(Self::covers(row, &theme, cx))),
@@ -1004,9 +1064,12 @@ impl ActivityIndicator {
         .with_priority(1)
     }
 
-    /// The downloads section: its heading and a row each.
+    /// The downloads section: its heading and a row each, with the
+    /// cover sources of each one's work in `arts`.
     fn downloads(
         downloads: &[Download],
+        arts: &[DownloadArt],
+        images: &Entity<ImageCache>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1039,7 +1102,10 @@ impl ActivityIndicator {
             .children(
                 downloads
                     .iter()
-                    .map(|d| Self::download_row(d, theme, cx).into_any_element())
+                    .zip(arts)
+                    .map(|(d, art)| {
+                        Self::download_row(d, art, images, theme, cx).into_any_element()
+                    })
                     .collect::<Vec<_>>(),
             )
     }

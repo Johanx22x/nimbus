@@ -661,6 +661,113 @@ fn the_next_chapter_opens_in_the_same_dock(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn the_reader_layout_is_kept_for_the_next_session(cx: &mut TestAppContext) {
+    let mut app = app(cx);
+    app.continue_reading();
+    app.keys("h");
+    let view = app.view().unwrap();
+    assert!(view.read_with(app.cx, |v, _| v.immersive()));
+    view.update(app.cx, |v, cx| v.pick_fit(Fit::Width, cx));
+    app.draw();
+    let stored = app
+        .cx
+        .update(|_, cx| Prefs::settings(cx).reader_layout.clone());
+    assert!(stored.immersive, "not saved: {stored:?}");
+    assert_eq!(
+        stored.fits.get("single").map(String::as_str),
+        Some("width"),
+        "{stored:?}"
+    );
+    // The dock's width, dragged.
+    app.present(Presentation::Docked);
+    app.cx.executor().advance_clock(Duration::from_secs(1));
+    app.draw();
+    let handle = app.cx.debug_bounds("dock-resize").expect("the handle");
+    let (x, y) = (handle.center().x, handle.center().y);
+    app.cx.simulate_mouse_down(
+        gpui::point(x, y),
+        gpui::MouseButton::Left,
+        Modifiers::none(),
+    );
+    app.cx.simulate_mouse_move(
+        gpui::point(x - gpui::px(100.0), y),
+        Some(gpui::MouseButton::Left),
+        Modifiers::none(),
+    );
+    app.cx.simulate_mouse_up(
+        gpui::point(x - gpui::px(100.0), y),
+        gpui::MouseButton::Left,
+        Modifiers::none(),
+    );
+    app.draw();
+    let width = view.read_with(app.cx, |v, _| v.dock_width());
+    assert!((width - (DOCK_DEFAULT + 100.0)).abs() < 0.5, "{width}");
+    let stored = app
+        .cx
+        .update(|_, cx| Prefs::settings(cx).reader_layout.clone());
+    assert_eq!(stored.dock_width, Some(width));
+    // The mini card's size.
+    app.present(Presentation::Mini);
+    view.update(app.cx, |v, cx| {
+        v.set_mini_size(crate::reader_view::MiniSize::Large, cx);
+    });
+    app.draw();
+    let stored = app
+        .cx
+        .update(|_, cx| Prefs::settings(cx).reader_layout.clone());
+    assert_eq!(stored.mini_width, Some(440.0));
+    app.present(Presentation::Full);
+    app.keys("escape");
+    assert!(app.view().is_none(), "the reader stayed open");
+    app.continue_reading();
+    let view = app.view().unwrap();
+    assert!(
+        view.read_with(app.cx, |v, _| v.immersive()),
+        "the next session forgot"
+    );
+    assert_eq!(view.read_with(app.cx, |v, _| v.fit()), Fit::Width);
+    assert!((view.read_with(app.cx, |v, _| v.dock_width()) - width).abs() < 0.5);
+    assert!((view.read_with(app.cx, |v, _| v.mini_width()) - 440.0).abs() < 0.5);
+}
+
+#[test]
+fn a_stored_layout_reads_back_and_unknown_fits_fall_back() {
+    let mut stored = ReaderLayout::default();
+    let mut layout = layout_of(&stored, Fit::Page);
+    assert_eq!(layout.fits, [Fit::Page, Fit::Page, Fit::Width]);
+    layout.fits[1] = Fit::Height;
+    layout.fits[2] = Fit::Original;
+    store_layout(layout, Fit::Page, &mut stored);
+    // Only what differs from the default is written.
+    assert_eq!(stored.fits.len(), 2, "{stored:?}");
+    assert_eq!(layout_of(&stored, Fit::Page), layout);
+    // The mini card's corner and size.
+    layout.corner = crate::reader_view::Corner::TopLeft;
+    layout.mini_width = 320.0;
+    store_layout(layout, Fit::Page, &mut stored);
+    assert_eq!(stored.mini_corner.as_deref(), Some("top-left"));
+    assert_eq!(layout_of(&stored, Fit::Page), layout);
+    stored.mini_corner = Some("middle".into());
+    assert_eq!(
+        layout_of(&stored, Fit::Page).corner,
+        crate::reader_view::Corner::BottomRight
+    );
+    // A name from a newer version reads as the default.
+    stored.fits.insert("single".into(), "zoomed-to-fill".into());
+    assert_eq!(layout_of(&stored, Fit::Width).fits[0], Fit::Width);
+    let text = "[reader_layout]\nimmersive = 3\nfits = { spread = \"height\" }\n";
+    let parsed: crate::settings::Settings = toml::from_str(text).unwrap();
+    assert!(
+        !parsed.reader_layout.immersive,
+        "a broken value reads as off"
+    );
+    assert_eq!(
+        layout_of(&parsed.reader_layout, Fit::Page).fits[1],
+        Fit::Height
+    );
+}
+
 impl App<'_> {
     fn update_focus_to_reader(&mut self) {
         let view = self.view().unwrap();
@@ -800,7 +907,7 @@ fn a_book_that_names_no_direction_opens_right_to_left_by_default(cx: &mut TestAp
 #[test]
 fn page_fit_defaults_map_to_the_reader() {
     use crate::settings::{PageFit, ReadMode};
-    assert_eq!(fit_of(PageFit::Page), Fit::Height);
+    assert_eq!(fit_of(PageFit::Page), Fit::Page);
     assert_eq!(fit_of(PageFit::Height), Fit::Height);
     assert_eq!(fit_of(PageFit::Width), Fit::Width);
     for (stored, mode) in [

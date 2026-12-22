@@ -94,6 +94,11 @@ outside the main workspace with its own lock file:
 | `url_template` | A source's URL template and a query: validation, expansion (`sources`) |
 | `stream_request` | A stream server request head and its `Range` against a file length; route names (`torrent`) |
 | `mpv_ipc` | What mpv sends over JSON IPC: framing, replies to every property read, property changes, events (`player`) |
+| `metainfo` | A .torrent file or fetched metadata: the bencode pass, names, limits, the rebuilt torrent (`torrent`) |
+| `magnet` | A magnet link: parse, rebuild, parse again (`domain::magnet`) |
+| `engine_state` | A saved state file (format 1 or 2) against a saved .torrent, as the next start reads it (`torrent`) |
+| `placement_name` | A work title and a torrent's file name: the folder and file names placement makes (`app`) |
+| `container_sniff` | A video file's first bytes: the Matroska, WebM and MP4 magic check (`domain`) |
 
 They need [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and a
 nightly compiler. With only a stable one, `RUSTC_BOOTSTRAP=1` lets it take
@@ -112,8 +117,9 @@ Keep corpora and crashes outside the repository, since they are binary.
 A crash that is a bug is fixed with a regression test in its crate, with
 the minimised input written out as bytes in the test. `cargo fuzz` builds
 with `--cfg fuzzing`, which turns on a few hooks: the tracker client
-answering a canned body instead of the network, and the fetch and
-thumbnail parsers' entry points. Nothing else sees them. The last runs
+answering a canned body instead of the network, and entry points into
+the fetch and thumbnail parsers, the engine's state reader and
+placement's names. Nothing else sees them. The last runs
 and what they found are in `docs/audit/`.
 
 ## Reporting security issues

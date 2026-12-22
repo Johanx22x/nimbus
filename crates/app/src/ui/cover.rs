@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Covers: the first page of a work's first chapter, scaled down off the
-//! UI thread and kept in the image cache. A work on the tracker shows the
-//! cover image the tracker provides for it, as metadata of the user's own
-//! list entries (sent with the lists) and of the works they look up; it
-//! is downloaded through [`Covers`] and decoded off the UI thread too. A
-//! work with neither, or an image that does not load, gets generated art:
-//! a gradient picked from its title, with the title on it.
+//! Covers. A work on the tracker shows the cover image the tracker
+//! provides for it, as metadata of the user's own list entries (sent with
+//! the lists) and of the works they look up; it is downloaded through
+//! [`Covers`] and decoded off the UI thread. A work on disk that is not
+//! linked to the tracker, or whose tracker image does not load, shows the
+//! first page of its first chapter, scaled down off the UI thread and
+//! kept in the image cache. A work with neither, or with images that do
+//! not load, gets generated art: a gradient picked from its title, with
+//! the title on it. The order is one rule, [`sources()`], for every screen.
 
 use std::{path::Path, sync::Arc};
 
@@ -42,33 +44,47 @@ pub enum Art<'a> {
     Generated,
 }
 
-/// Cover sources in the order they are tried: the first page of `file`,
-/// then the tracker's image at `url`. Each one that is missing or does
-/// not load gives way to the next; after the last comes generated art.
+/// Cover sources in the order they are tried, the one rule every screen
+/// follows: the tracker's image at `url`, then the first page of `file`.
+/// A work linked to the tracker keeps the tracker's cover once files of
+/// it are on disk, whatever their first page shows; its file stands in
+/// only when that image does not load, and is the cover of a work the
+/// tracker does not know. Each one that is missing or does not load
+/// gives way to the next; after the last comes generated art.
 #[must_use]
 pub fn sources<'a>(file: Option<&'a Path>, url: Option<&'a ImageUrl>) -> Vec<Art<'a>> {
-    file.map(Art::File)
+    url.map(Art::Remote)
         .into_iter()
-        .chain(url.map(Art::Remote))
+        .chain(file.map(Art::File))
         .collect()
 }
 
-/// The cover sources of `item`: its first page on disk, then the cover
-/// the tracker sent with its list entry, then generated art.
+/// The cover sources of `item` ([`sources()`]): the cover the tracker sent
+/// with its list entry, then its first page on disk, then generated art.
 ///
-/// The list entry is the only tracker source: a work linked to the
+/// The list entry is the only tracker source here: a work linked to the
 /// tracker whose entry is not in the lists the app holds (they have not
 /// loaded yet, or the work was taken off them) shows its file or
-/// generated art. No other cover address is kept for it.
+/// generated art, unless the screen has the tracker's cover from
+/// elsewhere and passes it to [`sources()`] itself, as the work page does
+/// with the page it read.
 #[must_use]
 pub fn cover_sources(item: &Item) -> Vec<Art<'_>> {
-    sources(item.cover.as_deref(), item.list_cover())
+    cover_sources_or(item, None)
+}
+
+/// [`cover_sources`], with `known` as the tracker's cover when the list
+/// entry is not held: the cover of the entry `item` is linked to, as the
+/// screen read it.
+#[must_use]
+pub fn cover_sources_or<'a>(item: &'a Item, known: Option<&'a ImageUrl>) -> Vec<Art<'a>> {
+    sources(item.cover.as_deref(), item.list_cover().or(known))
 }
 
 /// The banner sources of `item`: the wide banner the tracker sent with
-/// its list entry, then its cover sources ([`cover_sources`]). A page of
-/// the work on disk is a portrait image, so the tracker's banner fits the
-/// wide slot better, but a banner that does not load falls back to it.
+/// its list entry, then its cover sources ([`cover_sources`]). A cover is
+/// a portrait image, so the tracker's banner fits the wide slot better,
+/// but a banner that does not load falls back to them.
 #[must_use]
 pub fn banner_sources(item: &Item) -> Vec<Art<'_>> {
     item.list_banner()
@@ -214,9 +230,22 @@ pub fn item_cover<V: 'static>(
     radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    item_cover_or(item, None, images, with_title, radius, cx)
+}
+
+/// [`item_cover`] with the tracker's cover `known` when the list entry is
+/// not held; see [`cover_sources_or`].
+pub fn item_cover_or<V: 'static>(
+    item: &Item,
+    known: Option<&ImageUrl>,
+    images: &Entity<ImageCache>,
+    with_title: bool,
+    radius: impl Into<Corners<Pixels>>,
+    cx: &mut Context<V>,
+) -> AnyElement {
     first_of_toned(
         &item.title,
-        &cover_sources(item),
+        &cover_sources_or(item, known),
         item.list_cover_color(),
         images,
         with_title,
@@ -272,11 +301,23 @@ pub fn item_banner_wash<V: 'static>(
     radius: impl Into<Corners<Pixels>>,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    item_banner_wash_or(item, None, images, radius, cx)
+}
+
+/// [`item_banner_wash`] with the tracker's cover `known` when the list
+/// entry is not held; see [`cover_sources_or`].
+pub fn item_banner_wash_or<V: 'static>(
+    item: &Item,
+    known: Option<&ImageUrl>,
+    images: &Entity<ImageCache>,
+    radius: impl Into<Corners<Pixels>>,
+    cx: &mut Context<V>,
+) -> AnyElement {
     banner_with(
         &item.title,
         item.list_banner(),
         Kind::Banner,
-        &cover_sources(item),
+        &cover_sources_or(item, known),
         false,
         images,
         radius,
@@ -1418,7 +1459,21 @@ mod tests {
     }
 
     #[test]
-    fn a_cover_is_the_file_then_the_list_entrys_then_generated() {
+    fn the_trackers_cover_comes_before_the_file_whenever_there_is_one() {
+        let url = testing::url("list-cover/9.png");
+        let file = Path::new("/library/Kite Season/01.cbz");
+        assert_eq!(
+            sources(Some(file), Some(&url)),
+            [Art::Remote(&url), Art::File(file)],
+            "linked: the tracker's cover, the file only if it fails"
+        );
+        assert_eq!(sources(Some(file), None), [Art::File(file)], "unlinked");
+        assert_eq!(sources(None, Some(&url)), [Art::Remote(&url)]);
+        assert_eq!(sources(None, None), []);
+    }
+
+    #[test]
+    fn a_cover_is_the_list_entrys_then_the_file_then_generated() {
         use tracker::{ListStatus, MediaKind as RKind, fake};
         let bare = fake::entry(RKind::Anime, 5, "Kite Season", ListStatus::Current, 1);
         let plain = anime_item(bare.clone());
@@ -1438,23 +1493,31 @@ mod tests {
         listed.cover = Some(file.clone());
         assert_eq!(
             cover_sources(&listed),
-            [Art::File(&file), Art::Remote(&cover)],
-            "a file on disk first"
+            [Art::Remote(&cover), Art::File(&file)],
+            "the tracker's cover first, though a file is on disk"
         );
         assert_eq!(
             banner_sources(&listed),
-            [Art::Remote(&banner), Art::File(&file), Art::Remote(&cover)],
-            "the wide banner first, then the cover"
+            [Art::Remote(&banner), Art::Remote(&cover), Art::File(&file)],
+            "the wide banner first, then the covers"
         );
 
-        // A linked work whose entry is not held has only its file.
+        // A linked work whose entry is not held has only its file, unless
+        // the screen read the tracker's cover itself.
         listed.entry = None;
         assert_eq!(cover_sources(&listed), [Art::File(&file)]);
         assert_eq!(banner_sources(&listed), [Art::File(&file)]);
+        let read = testing::url("page-cover/5.png");
+        assert_eq!(
+            cover_sources_or(&listed, Some(&read)),
+            [Art::Remote(&read), Art::File(&file)]
+        );
     }
 
     #[gpui::test]
-    fn a_banner_that_fails_to_download_gives_way_to_the_file(cx: &mut gpui::TestAppContext) {
+    fn a_banner_and_cover_that_fail_to_download_give_way_to_the_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use gpui::AppContext as _;
         use tracker::{ListStatus, MediaKind as RKind, fake};
         crate::ui::library::tests::init(cx);
@@ -1481,14 +1544,15 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        // The banner is asked for and fails; then the file is read.
-        draw(cx);
-        draw(cx);
-        draw(cx);
+        // The banner is asked for and fails, then the tracker's cover;
+        // then the file is read.
+        for _ in 0..4 {
+            draw(cx);
+        }
         assert!(recorder.asked(&testing::url("list-banner/5.png")));
         assert!(
-            !recorder.asked(&testing::url("list-cover/5.png")),
-            "the file comes before the list cover"
+            recorder.asked(&testing::url("list-cover/5.png")),
+            "the tracker's cover comes before the file"
         );
         assert!(
             images.read_with(cx, |c, _| c.used_bytes()) > 0,

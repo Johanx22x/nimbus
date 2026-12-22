@@ -158,6 +158,37 @@ pub fn v2_single(name: &str, length: i64) -> Vec<u8> {
     )]))
 }
 
+/// A hybrid (v1 and v2) single-file torrent with real v1 piece hashes
+/// and, when `layers` is set, the `piece layers` BEP 52 asks for when the
+/// file is larger than a piece. The v2 hashes are made up: nothing here
+/// checks them, librqbit included, which checks the v1 pieces.
+pub fn hybrid_single(name: &str, data: &[u8], layers: bool) -> Vec<u8> {
+    let root = vec![9; 32];
+    let leaf = d(vec![(
+        "",
+        d(vec![
+            ("length", len(data.len())),
+            ("pieces root", B::S(root.clone())),
+        ]),
+    )]);
+    let info = d(vec![
+        ("file tree", d(vec![(name, leaf)])),
+        ("length", len(data.len())),
+        ("meta version", B::I(2)),
+        ("name", s(name)),
+        ("piece length", len(PIECE)),
+        ("pieces", B::S(pieces(data))),
+    ]);
+    let mut top = vec![("info", info)];
+    if layers {
+        let layer = vec![3; 32 * data.len().div_ceil(PIECE)];
+        let mut map = BTreeMap::new();
+        map.insert(root, B::S(layer));
+        top.push(("piece layers", B::D(map)));
+    }
+    enc(&d(top))
+}
+
 fn pieces(all: &[u8]) -> Vec<u8> {
     all.chunks(PIECE)
         .flat_map(|c| Sha1::digest(c).to_vec())

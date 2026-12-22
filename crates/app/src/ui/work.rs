@@ -171,6 +171,18 @@ pub fn has_volumes(rows: &[ChapterRow]) -> bool {
     rows.iter().any(|r| r.volume.is_some())
 }
 
+/// What the list says when it has no rows, for a work of `kind` with
+/// (`on_disk`) or without a local work: a manga's list is of chapters
+/// and volumes, an anime's of episodes.
+#[must_use]
+pub fn empty_list_key(kind: MediaKind, on_disk: bool) -> &'static str {
+    match (kind, on_disk) {
+        (MediaKind::Anime, _) => "work-no-episodes",
+        (MediaKind::Manga, false) => "work-nothing-on-disk",
+        (MediaKind::Manga, true) => "work-no-chapters",
+    }
+}
+
 /// Episodes 1 to `total`, the first `watched` done and the one after
 /// them next.
 pub fn episode_items(total: u32, watched: u32, cx: &gpui::App) -> Vec<ListItem> {
@@ -217,6 +229,10 @@ pub struct WorkView {
     key: Option<WorkKey>,
     back_label: SharedString,
     chapters: Vec<ChapterRow>,
+    /// The local work `chapters` were read for: a page on a tracker entry
+    /// whose link moves to another work, or goes, drops them at once
+    /// rather than list the old work's until the new read lands.
+    chapters_of: Option<domain::ids::WorkId>,
     /// The chapters of a local work are being read: the list shows a
     /// skeleton, not "nothing to show".
     loading: bool,
@@ -236,6 +252,10 @@ pub struct WorkView {
     /// The tracker's page of the work and its sections, when it has an
     /// entry there.
     tracked: Tracked,
+    /// Chapters are read at once, for tests: the read lands before the
+    /// next frame, as it may in the app.
+    #[cfg(test)]
+    inline_reads: bool,
     /// The entry's controls, for a work the tracker knows.
     entry_header: Entity<EntryHeader>,
     /// "Find volumes", which takes focus back when its panel closes.
@@ -247,10 +267,22 @@ impl TrackedHost for WorkView {
         &mut self.tracked
     }
 
-    fn tracked_changed(&mut self, part: Option<Part>, _: &mut Context<Self>) {
+    fn tracked_changed(&mut self, part: Option<Part>, cx: &mut Context<Self>) {
         // The page or its schedule: the list's rows may change.
         if matches!(part, None | Some(Part::Episodes)) {
             self.rows = None;
+        }
+        // Its cover, for the screens that have no list entry to take it
+        // from, as a download's row.
+        if part.is_none()
+            && let remote_work::PageState::Ready(d) = self.tracked.state()
+        {
+            let key = tracker::sync::WorkKey {
+                kind: d.card.media.kind,
+                id: d.card.media.id,
+            };
+            let cover = crate::services::covers::best(&d.card.cover);
+            self.services.update(cx, |s, _| s.note_cover(key, cover));
         }
     }
 }
@@ -307,6 +339,7 @@ impl WorkView {
             key: None,
             back_label: SharedString::default(),
             chapters: Vec::new(),
+            chapters_of: None,
             loading: false,
             by_volume: true,
             item: None,
@@ -316,6 +349,8 @@ impl WorkView {
             scroll,
             load: None,
             tracked,
+            #[cfg(test)]
+            inline_reads: false,
             find_focus: cx.focus_handle().tab_stop(true),
         }
     }
@@ -421,34 +456,65 @@ impl WorkView {
         }
     }
 
+    /// The local work whose chapters the page lists: the one opened, or,
+    /// for an entry opened from the tracker's lists, the local work linked
+    /// to it, which a download placed for it may have just made.
+    fn local_id(&self) -> Option<domain::ids::WorkId> {
+        match self.key? {
+            WorkKey::Local(id) => Some(id),
+            WorkKey::Remote(_) => self.item.as_ref()?.local.as_ref().map(|l| l.work.id),
+        }
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let (Some(WorkKey::Local(id)), Some(store)) =
-            (self.key, self.services.read(cx).store().cloned())
-        else {
+        let local = self.local_id();
+        if local != self.chapters_of {
+            self.chapters_of = local;
+            self.chapters.clear();
+            self.rows = None;
+            self.load = None;
+        }
+        let (Some(id), Some(store)) = (local, self.services.read(cx).store().cloned()) else {
             self.loading = false;
             return;
         };
         self.loading = true;
+        #[cfg(test)]
+        if self.inline_reads {
+            self.load = None;
+            let rows = model::load_chapters(&store, id);
+            self.chapters_read(id, rows, cx);
+            return;
+        }
         let read = cx
             .background_executor()
             .spawn(async move { model::load_chapters(&store, id) });
         self.load = Some(cx.spawn(async move |this, cx| {
             let rows = read.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.key != Some(WorkKey::Local(id)) {
-                    return;
-                }
-                this.loading = false;
-                match rows {
-                    Ok(rows) => {
-                        this.chapters = rows;
-                        this.rows = None;
-                    }
-                    Err(e) => tracing::warn!("cannot read the chapters: {e}"),
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.chapters_read(id, rows, cx));
         }));
+    }
+
+    /// The chapters of `id` were read: listed, unless the page moved on
+    /// to another work meanwhile.
+    fn chapters_read(
+        &mut self,
+        id: domain::ids::WorkId,
+        rows: storage::Result<Vec<ChapterRow>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.local_id() != Some(id) {
+            return;
+        }
+        self.loading = false;
+        match rows {
+            Ok(rows) => {
+                self.chapters = rows;
+                self.rows = None;
+            }
+            Err(e) => tracing::warn!("cannot read the chapters: {e}"),
+        }
+        cx.notify();
     }
 
     /// The work open, as the "Edit entry" dialog names it.
@@ -814,15 +880,7 @@ impl WorkView {
             body.child(Self::skeleton(width, cx))
         } else if rows.is_empty() {
             body.child(super::muted(
-                cx.t(
-                    if item.local.is_none()
-                        && item.remote.map(|r| r.kind) == Some(RemoteKind::Manga)
-                    {
-                        "work-nothing-on-disk"
-                    } else {
-                        "work-no-episodes"
-                    },
-                ),
+                cx.t(empty_list_key(item.tab, item.local.is_some())),
                 cx,
             ))
         } else {
@@ -935,6 +993,33 @@ impl WorkView {
         .into_any_element()
     }
 
+    /// The banner's wash and the cover of `item`. The page draws its own
+    /// cover beside the banner: the wash alone. A linked work whose list
+    /// entry is not held still gets the tracker's cover, from the page
+    /// read for it.
+    fn art(&self, item: &Item, theme: &Theme, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let page_cover = self
+            .tracked
+            .details()
+            .and_then(|d| crate::services::covers::best(&d.card.cover));
+        let banner = cover::item_banner_wash_or(
+            item,
+            page_cover.as_ref(),
+            &self.images,
+            work_header::banner_corners(),
+            cx,
+        );
+        let cover = cover::item_cover_or(
+            item,
+            page_cover.as_ref(),
+            &self.images,
+            true,
+            theme.radii.md,
+            cx,
+        );
+        [banner, cover]
+    }
+
     /// The page laid out in `area`, the width the screen really has.
     fn page(&mut self, area: Pixels, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
@@ -981,10 +1066,7 @@ impl WorkView {
                 )
                 .into_any_element();
         };
-        // The page draws its own cover beside the banner: the wash alone.
-        let banner_art =
-            cover::item_banner_wash(&item, &self.images, work_header::banner_corners(), cx);
-        let cover_art = cover::item_cover(&item, &self.images, true, theme.radii.md, cx);
+        let [banner_art, cover_art] = self.art(&item, &theme, cx);
 
         let tabbed = self.tabbed();
         let tab = self.tracked.tab();
@@ -1223,6 +1305,144 @@ mod tests {
         assert_eq!(current.note.as_deref(), Some("Page 12"));
         assert_eq!(items[1].row().unwrap().title, "Chapter 1");
         assert_eq!(items[5].row().unwrap().note.as_deref(), Some("On disk"));
+    }
+
+    /// The stored work titled `title`.
+    fn titled(store: &storage::Store, title: &str) -> domain::ids::WorkId {
+        store
+            .works(None)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.title == title)
+            .unwrap()
+            .id
+    }
+
+    /// Links `work` to the tracker's entry 10, as placement does.
+    fn link(
+        store: &storage::Store,
+        tracker: &domain::tracker::TrackerKey,
+        work: domain::ids::WorkId,
+    ) {
+        store
+            .set_link(domain::tracker::TrackerLink {
+                work,
+                tracker: tracker.clone(),
+                remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(10)),
+                status: None,
+                score: None,
+                remote_progress: None,
+                synced_at: None,
+            })
+            .unwrap();
+    }
+
+    /// A page open on a tracker entry with nothing on disk lists the
+    /// chapters of the local work a placed download linked to it, as soon
+    /// as the library says it changed: no navigation.
+    #[gpui::test]
+    fn a_tracker_entrys_page_lists_the_chapters_placed_for_it(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use gpui::AppContext as _;
+        use tracker::{ListStatus, MediaKind as RKind, fake, sync::WorkKey as RemoteKey};
+
+        use crate::services::{
+            Config,
+            model::{self, RemoteSnapshot},
+            session::Fixed,
+            sync::{self, tests as fixtures},
+            worker::Event,
+        };
+        crate::ui::library::tests::init(cx);
+        let f = fixtures::fixture();
+        let key = sync::tracker_key(f.fake.as_ref());
+        let config = Config {
+            store: Some(f.store.clone()),
+            tracker: None,
+            tokens: Box::new(Fixed(None)),
+            folders: Vec::new(),
+            backup_dir: f.backups.clone(),
+            debounce: std::time::Duration::ZERO,
+        };
+        let services = cx.new(|cx| Services::start_inline(config, cx).0);
+        let remote = RemoteSnapshot {
+            entries: vec![fake::entry(
+                RKind::Manga,
+                10,
+                "Lantern Atlas",
+                ListStatus::Current,
+                0,
+            )],
+            ..RemoteSnapshot::default()
+        };
+        let local = |store: &storage::Store| {
+            Event::Local(Arc::new(model::load_local(store, Some(&key)).unwrap()))
+        };
+        services.update(cx, |s, cx| {
+            s.apply(Event::Remote(Arc::new(remote)), cx);
+            s.apply(local(&f.store), cx);
+        });
+        let images = cx.new(|_| ImageCache::new(1024 * 1024));
+        let (view, cx) = cx.add_window_view(|_, cx| WorkView::new(services.clone(), images, cx));
+        let entry = WorkKey::Remote(RemoteKey {
+            kind: RKind::Manga,
+            id: tracker::RemoteId(10),
+        });
+        view.update(cx, |v, cx| v.open(entry, "Library".into(), cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.chapters().is_empty()));
+
+        // Placement links the work on disk to the entry, then reports the
+        // library read again.
+        let work = titled(&f.store, "Lantern Atlas");
+        link(&f.store, &key, work);
+        services.update(cx, |s, cx| s.apply(local(&f.store), cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.chapters().len()), 4);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let rows = items(&view, cx);
+        assert_eq!(rows.iter().filter(|i| i.row().is_some()).count(), 4);
+
+        // The link moves to another work: the old work's chapters go at
+        // once, and the new one's take their place.
+        let other = titled(&f.store, "Salt Road");
+        assert!(f.store.remove_link(work, &key).unwrap());
+        link(&f.store, &key, other);
+        services.update(cx, |s, cx| s.apply(local(&f.store), cx));
+        assert!(
+            view.read_with(cx, |v, _| v.chapters().is_empty()),
+            "the old work's chapters are not listed under the new one"
+        );
+        cx.run_until_parked();
+        let works: Vec<_> = view.read_with(cx, |v, _| {
+            v.chapters().iter().map(|r| r.chapter.work).collect()
+        });
+        assert_eq!(works, vec![other; 4]);
+
+        // Unlinked: nothing on disk for the entry any more.
+        assert!(f.store.remove_link(other, &key).unwrap());
+        services.update(cx, |s, cx| s.apply(local(&f.store), cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.chapters().is_empty()));
+    }
+
+    #[gpui::test]
+    fn an_empty_list_names_chapters_for_manga_and_episodes_for_anime(cx: &mut TestAppContext) {
+        crate::ui::library::tests::init(cx);
+        let said = |kind, on_disk| cx.update(|cx| cx.t(empty_list_key(kind, on_disk)));
+        assert_eq!(
+            said(MediaKind::Manga, true),
+            "No chapters or volumes to show."
+        );
+        assert_eq!(
+            said(MediaKind::Manga, false),
+            "No chapters on disk. Add the folder that holds them in Settings."
+        );
+        assert_eq!(said(MediaKind::Anime, true), "No episodes to show.");
+        assert_eq!(said(MediaKind::Anime, false), "No episodes to show.");
     }
 
     #[gpui::test]

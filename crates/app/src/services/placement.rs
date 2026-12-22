@@ -59,6 +59,16 @@ mod names;
 #[cfg(test)]
 mod tests;
 
+/// Entry points for the fuzz targets (`fuzz/`), built only under
+/// `cargo fuzz`, which sets `--cfg fuzzing`. Not an API.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use super::names::{
+        MAX_FOLDER_BYTES, MAX_STEM_BYTES, MAX_SUFFIX, attempt, book_stem, clean, work_folder,
+    };
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
