@@ -658,7 +658,11 @@ fn the_episode_field_keeps_the_groups_holding_it() {
     assert_eq!(results.weak_for(&on, None), results.weak());
     let weak5 = results.weak_for(&on, Some(ep(5)));
     let weak3 = results.weak_for(&on, Some(ep(3)));
-    assert!(weak5 <= results.weak() && weak3 <= weak5, "{weak3} {weak5}");
+    assert_eq!(
+        (results.weak(), weak3, weak5),
+        (2, 0, 1),
+        "of the two weak, one holds episode 5"
+    );
 }
 
 #[test]
