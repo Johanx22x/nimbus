@@ -712,3 +712,31 @@ fn a_refused_open_stops_what_played() {
     });
     rig.player.shutdown();
 }
+
+#[test]
+fn an_open_right_after_quit_is_not_ended_by_the_old_process() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    let first = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: first }
+    });
+    // Back to back: the old process's own exit notice reaches the worker
+    // after the new process has started, and must not be taken for it.
+    rig.player.quit().unwrap();
+    let next = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: next }
+    });
+    thread::sleep(Duration::from_secs(1));
+    while let Ok(e) = rig.events.try_recv() {
+        assert!(
+            !matches!(e, PlayerEvent::Ended { load, .. } if load == next),
+            "{e:?}"
+        );
+    }
+    let s = rig.player.snapshot();
+    assert!(s.running && s.loaded && s.load == Some(next), "{s:?}");
+    rig.player.shutdown();
+}
