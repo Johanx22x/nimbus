@@ -9,7 +9,7 @@
 //! [`Media`] may also come from the catalogue cache or the lists kept on
 //! disk, decoded without the adapter: so each title is made single-line
 //! again with the shared [`domain::text`] list, cut, and compared in the
-//! auto-link normal form ([`normalise`]).
+//! auto-link normal form (`services::sync::normalise`).
 
 use tracker::Media;
 
@@ -25,7 +25,7 @@ pub const MAX_MATCH_TITLE_CHARS: usize = 256;
 ///
 /// Each title is single-line, free of hidden and reordering characters,
 /// at most [`MAX_MATCH_TITLE_CHARS`] long, and has at least one letter or
-/// digit. No two of them are equal after [`normalise`]: a title equal to
+/// digit. No two of them are equal after the auto-link normalisation: a title equal to
 /// an earlier one (romaji, then English, then native, then the synonyms
 /// in the tracker's order) is left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
