@@ -700,6 +700,10 @@ struct Inner {
     loaded: bool,
     /// Whether the engine last could not start for want of its folder.
     folder_unavailable: bool,
+    /// The engine last stopped, stopping on a thread of its own: it can
+    /// take seconds, so no call waits for it but the next engine start,
+    /// lest two engines share the root.
+    stopping: Option<std::thread::JoinHandle<()>>,
     last_notify: Option<Instant>,
     /// Database writes of byte counts, for the coalescing tests.
     transfer_writes: u64,
@@ -1238,10 +1242,18 @@ impl DownloadService {
     }
 
     /// Writes what is not written yet and stops the engine, as when the
-    /// app quits.
+    /// app quits; returns once it stopped.
     pub fn shutdown(&self) {
-        let mut inner = self.lock();
-        self.stop(&mut inner);
+        let stopping = {
+            let mut inner = self.lock();
+            self.stop(&mut inner);
+            inner.stopping.take()
+        };
+        if let Some(stopping) = stopping
+            && stopping.join().is_err()
+        {
+            tracing::warn!("the download engine failed while stopping");
+        }
     }
 
     /// The engine, started if it is not running, and brought in line with
@@ -1264,6 +1276,11 @@ impl DownloadService {
         // the disk should be, and every download lost.
         if !self.engine_root.is_dir() {
             return Err(inner.unavailable());
+        }
+        if let Some(stopping) = inner.stopping.take()
+            && stopping.join().is_err()
+        {
+            tracing::warn!("the download engine failed while stopping");
         }
         let engine = match self.launcher.launch(&inner.network) {
             Ok(engine) => engine,
@@ -1551,7 +1568,16 @@ impl DownloadService {
             self.write_transfer(inner, id, now);
         }
         if let Some(running) = inner.engine.take() {
-            running.engine.shutdown();
+            // At most one stop at a time: the engine before was waited for
+            // when this one started.
+            let engine = Arc::clone(&running.engine);
+            let spawned = std::thread::Builder::new()
+                .name("download-stop".into())
+                .spawn(move || engine.shutdown());
+            match spawned {
+                Ok(handle) => inner.stopping = Some(handle),
+                Err(_) => running.engine.shutdown(),
+            }
         }
         for tracked in inner.rows.values_mut() {
             tracked.row.live = None;

@@ -733,12 +733,27 @@ impl Services {
         setup.tracker.clone_from(&self.tracker_key);
         let service = downloads::DownloadService::new(setup);
         self.download_service = Some(Arc::clone(&service));
+        // Stopping the engine can take seconds, and a quit handler runs
+        // on the UI thread, which GPUI lets wait only briefly: the stop
+        // runs on a thread of its own, and the quit waits for it no longer
+        // than GPUI does. Every state is written as it changes; what a
+        // cut-short stop loses is the last second of byte counts.
         self.download_quit = Some(cx.on_app_quit(|this, _| {
             let service = this.download_service.clone();
-            async move {
-                if let Some(service) = service {
-                    service.shutdown();
+            let (done, stopped) = async_channel::bounded::<()>(1);
+            if let Some(service) = service {
+                let spawned = std::thread::Builder::new()
+                    .name("download-quit".into())
+                    .spawn(move || {
+                        service.shutdown();
+                        drop(done);
+                    });
+                if let Err(e) = spawned {
+                    tracing::warn!("cannot stop the download engine: {e}");
                 }
+            }
+            async move {
+                let _ = stopped.recv().await;
             }
         }));
         let spawned = std::thread::Builder::new()

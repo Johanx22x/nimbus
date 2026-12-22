@@ -1236,3 +1236,129 @@ fn the_engines_own_words_never_reach_the_log() {
     assert!(log.contains("cannot remove"), "{log}");
     assert!(!log.contains("FICTIONAL"), "{log}");
 }
+
+/// A fake engine whose shutdown waits for the test, as the real one
+/// can take seconds.
+struct SlowStop {
+    engine: Arc<FakeEngine>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Engine for SlowStop {
+    fn inspect(
+        &self,
+        source: Source,
+        options: &torrent::InspectOptions,
+    ) -> Result<Metainfo, EngineError> {
+        self.engine.inspect(source, options)
+    }
+    fn add(&self, request: AddRequest) -> Result<InfoHash, EngineError> {
+        self.engine.add(request)
+    }
+    fn select(&self, torrent: InfoHash, files: &[usize]) -> Result<(), EngineError> {
+        self.engine.select(torrent, files)
+    }
+    fn pause(&self, torrent: InfoHash) -> Result<(), EngineError> {
+        self.engine.pause(torrent)
+    }
+    fn resume(&self, torrent: InfoHash) -> Result<(), EngineError> {
+        self.engine.resume(torrent)
+    }
+    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
+        self.engine.remove(torrent, data)
+    }
+    fn stats(&self) -> Vec<Stats> {
+        self.engine.stats()
+    }
+    fn subscribe(&self) -> async_channel::Receiver<Vec<Stats>> {
+        self.engine.subscribe()
+    }
+    fn network(&self) -> NetworkSettings {
+        self.engine.network()
+    }
+    fn set_network(&self, settings: NetworkSettings) -> Result<(), EngineError> {
+        self.engine.set_network(settings)
+    }
+    fn shutdown(&self) {
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        self.engine.shutdown();
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+}
+
+struct SlowLauncher {
+    root: PathBuf,
+    releases: Mutex<Vec<std::sync::mpsc::Receiver<()>>>,
+    last_stopped: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// For each launch, whether the engine before it had stopped.
+    before: Mutex<Vec<bool>>,
+}
+
+impl Launch for SlowLauncher {
+    fn launch(&self, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+        let mut last = self.last_stopped.lock().unwrap();
+        let before = last.as_ref().is_none_or(|s| s.load(Ordering::SeqCst));
+        self.before.lock().unwrap().push(before);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *last = Some(Arc::clone(&stopped));
+        Ok(Arc::new(SlowStop {
+            engine: Arc::new(FakeEngine::with_root(&self.root)?),
+            release: Mutex::new(self.releases.lock().unwrap().remove(0)),
+            stopped,
+        }))
+    }
+}
+
+/// Stopping the engine can take seconds: the call that stops it does not
+/// wait, and no other call waits but the one that starts it again,
+/// which waits for the stop to end, so two engines never share a root.
+#[test]
+fn a_slow_engine_stop_holds_up_only_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let root = dir.path().join("Manga").join(".engine");
+    let (first_tx, first_rx) = std::sync::mpsc::channel();
+    let (second_tx, second_rx) = std::sync::mpsc::channel();
+    let launcher = Arc::new(SlowLauncher {
+        root: root.clone(),
+        releases: Mutex::new(vec![first_rx, second_rx]),
+        last_stopped: Mutex::new(None),
+        before: Mutex::new(Vec::new()),
+    });
+    let mut setup = Setup::new(store, root, Arc::new(|_| {}));
+    setup.launcher = Arc::clone(&launcher) as Arc<dyn Launch>;
+    let service = DownloadService::new(setup);
+    let id = service.start(request(61)).unwrap();
+
+    let started = Instant::now();
+    service.pause(id).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the pause did not wait for the stop"
+    );
+    assert!(!service.engine_running());
+    assert_eq!(service.rows().len(), 1, "others are not held up");
+
+    let resuming = {
+        let service = Arc::clone(&service);
+        std::thread::spawn(move || service.resume(id))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!resuming.is_finished(), "the start waits for the stop");
+    first_tx.send(()).unwrap();
+    resuming.join().unwrap().unwrap();
+    assert_eq!(*launcher.before.lock().unwrap(), vec![true, true]);
+
+    second_tx.send(()).unwrap();
+    service.shutdown();
+    let stopped = launcher.last_stopped.lock().unwrap().clone().unwrap();
+    assert!(
+        stopped.load(Ordering::SeqCst),
+        "shutdown waits for the stop"
+    );
+}
