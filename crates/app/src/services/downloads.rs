@@ -1,0 +1,1521 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The download service: the torrent engine's events written into the
+//! library database, and the database read back into the engine on the
+//! next start (M2 plan, flows F3–F7; ADR 0020).
+//!
+//! The database is what the user asked for; the engine is what is
+//! happening. So:
+//!
+//! - **The engine starts only while it has work** ([`needs_engine`]):
+//!   something downloading, verifying, being placed or seeding. A paused,
+//!   failed or finished download needs no engine, and with none of the
+//!   others the engine is shut down. librqbit holds a UDP socket on every
+//!   interface for as long as it runs (`crates/torrent/src/session.rs`),
+//!   so it runs only then. With no downloads at all, app start never
+//!   starts it. Removing a download starts it for as long as the removal
+//!   takes, since the engine owns the files it deletes.
+//! - **Each start reconciles** ([`DownloadService::reconcile`]): a
+//!   download the engine reports with its folder gone, or with saved
+//!   state it cannot read, fails with our own reason ([`FailureReason`]);
+//!   one the engine no longer knows fails as [`FailureReason::Lost`].
+//!   None of them is downloaded again: the user removes it, or adds it
+//!   again (flow F7). The exception is a download whose start was cut
+//!   short before the engine got it (still `queued` or `metadata`): the
+//!   user asked for it and nothing was downloaded yet, so it is added
+//!   now, as the user asked. A torrent in the engine that no download
+//!   names any more is removed from it, with its engine folder, which
+//!   only ever holds the engine's own copy.
+//! - **The user's choices win**: a paused or failed download the engine
+//!   resumed on its own is paused again, and the engine's numbers never
+//!   take a download out of `paused`.
+//! - **Writes are bounded**: the byte counts of one download are written
+//!   at most once per [`WRITE_INTERVAL`], the last value kept until then
+//!   and written once the interval has passed, or when the engine stops.
+//!   A change of state is written at once. The UI hears of it through
+//!   [`Notify`] (the services' [`super::worker::Event::Downloads`]) at
+//!   the same rate, and at once on a change of state.
+//! - **Completion is a hook**: when every selected file is received and
+//!   checked, the download moves to `placing` and
+//!   [`Hooks::files_complete`] runs (placement into the library is the
+//!   next step of the plan, PR 12). It runs again on each start for a
+//!   download still in `placing`, so placement must pick up where it
+//!   left off.
+//! - **Removal** deletes the engine's folder always (ADR 0020), and the
+//!   library copy only when the user asks, which is placement's job: a
+//!   removed download whose library copy must go stays in the database
+//!   until that is done. A crash halfway through finishes the same way on
+//!   the next start.
+//!
+//! Every method blocks on the database or the engine: call them off the
+//! UI thread. The engine's numbers arrive on a thread of the service's
+//! own.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant, SystemTime};
+
+use domain::download::{
+    Download, DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash, NewDownload,
+    NewFile, VolumeRange,
+};
+use domain::ids::{DownloadId, WorkId};
+use domain::library::{MediaKind, Number};
+use domain::time::Timestamp;
+use domain::tracker::TrackerKey;
+use fluent_bundle::FluentArgs;
+use sources::Feed;
+use sources::link::ReleaseLink;
+use sources::search::{Release, SearchError, TorrentFile};
+use storage::Store;
+use torrent::metainfo::Metainfo;
+use torrent::{
+    AddRequest, Engine, EngineError, FREE_SPACE_MARGIN, Failure, NetworkSettings, RemoveData,
+    Session, SessionConfig, Source, Stats, TorrentState,
+};
+use tracker::sync::WorkKey;
+
+use super::{activity, convert};
+use crate::i18n::I18n;
+
+#[cfg(test)]
+mod tests;
+
+/// The shortest time between two writes of one download's byte counts,
+/// and between two updates of the UI that are not a change of state (M2
+/// plan: stats pushed at 1 Hz at most).
+pub const WRITE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Starts an engine. The real one is [`SessionLauncher`]; tests give an
+/// in-memory one.
+pub trait Launch: Send + Sync {
+    /// Starts an engine with `network`, resuming what it saved.
+    ///
+    /// # Errors
+    ///
+    /// What starting the engine failed with.
+    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError>;
+}
+
+/// Starts librqbit ([`Session`]) on an engine root.
+pub struct SessionLauncher {
+    root: PathBuf,
+}
+
+impl SessionLauncher {
+    /// A launcher for the engine root `root`.
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
+
+impl Launch for SessionLauncher {
+    fn launch(&self, network: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+        let mut config = SessionConfig::new(self.root.clone());
+        config.network = network.clone();
+        Ok(Arc::new(Session::start(config)?))
+    }
+}
+
+/// What the rest of the app does when a download reaches a step.
+pub trait Hooks: Send + Sync {
+    /// Every selected file of `download` was received and checked, and it
+    /// is in [`DownloadState::Placing`]: its files can be placed into the
+    /// library (PR 12). Called on the service's own threads, once per
+    /// completion and once per start while it stays there; it must
+    /// return quickly and do its work elsewhere.
+    fn files_complete(&self, download: DownloadId);
+}
+
+/// Hooks that do nothing, until placement exists.
+pub struct NoHooks;
+
+impl Hooks for NoHooks {
+    fn files_complete(&self, _: DownloadId) {}
+}
+
+/// The clock the service measures write intervals with.
+pub trait Clock: Send + Sync {
+    /// Now, for intervals.
+    fn now(&self) -> Instant;
+    /// Now, for the database.
+    fn wall(&self) -> Timestamp;
+}
+
+/// The system's clock.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wall(&self) -> Timestamp {
+        Timestamp::from_system_time(SystemTime::now())
+    }
+}
+
+/// Where the downloads the activity indicator shows go.
+pub type Notify = Arc<dyn Fn(Vec<activity::Download>) + Send + Sync>;
+
+/// What [`DownloadService::new`] needs.
+pub struct Setup {
+    /// The library database.
+    pub store: Store,
+    /// The engine root, `<downloads folder>/.engine` (ADR 0020): one
+    /// folder per info hash inside.
+    pub engine_root: PathBuf,
+    /// Starts the engine.
+    pub launcher: Arc<dyn Launch>,
+    /// The engine's network settings.
+    pub network: NetworkSettings,
+    /// The tracker a download's work key belongs to.
+    pub tracker: Option<TrackerKey>,
+    /// Where the indicator's list goes.
+    pub notify: Notify,
+    /// What runs when a download reaches a step.
+    pub hooks: Arc<dyn Hooks>,
+    /// The clock.
+    pub clock: Arc<dyn Clock>,
+    /// See [`WRITE_INTERVAL`].
+    pub write_interval: Duration,
+}
+
+impl Setup {
+    /// The real engine on `engine_root`, default network settings, no
+    /// hooks, the system clock.
+    #[must_use]
+    pub fn new(store: Store, engine_root: PathBuf, notify: Notify) -> Self {
+        Self {
+            store,
+            launcher: Arc::new(SessionLauncher::new(engine_root.clone())),
+            engine_root,
+            network: NetworkSettings::default(),
+            tracker: None,
+            notify,
+            hooks: Arc::new(NoHooks),
+            clock: Arc::new(SystemClock),
+            write_interval: WRITE_INTERVAL,
+        }
+    }
+}
+
+/// A download to start, after [`Engine::inspect`] read its metadata and
+/// the user picked its files (flow F3).
+#[derive(Debug, Clone)]
+pub struct StartRequest {
+    /// Where the torrent came from: the magnet link is kept, a .torrent
+    /// file is kept as the metadata.
+    pub source: Source,
+    /// The metadata, as `inspect` returned it for `source`.
+    pub metainfo: Metainfo,
+    /// Indices into [`Metainfo::files`] to download.
+    pub selected: Vec<usize>,
+    /// The tracker work it is for, if any. Its kind is the download's;
+    /// without one, a download is manga (M2).
+    pub work: Option<WorkKey>,
+    /// The local work it is for, if there is one already.
+    pub local_work: Option<WorkId>,
+    /// The id of the feed whose item this was, kept with the download
+    /// ([`Pick::feed`]).
+    pub feed: Option<String>,
+    /// The feed item's title.
+    pub release_title: String,
+}
+
+/// The torrent link of a release the user picked, with the id of the
+/// feed that returned it: a .torrent link is fetched through that feed
+/// only, under its rules ([`fetch_source`]), never through another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pick {
+    /// The feed's id ([`sources::feed::FeedItem::source_feed`]).
+    pub feed: String,
+    /// The link.
+    pub link: ReleaseLink,
+}
+
+impl Pick {
+    /// The pick for `release`.
+    #[must_use]
+    pub fn of(release: &Release) -> Self {
+        Self {
+            feed: release.item.source_feed.clone(),
+            link: release.link.clone(),
+        }
+    }
+}
+
+/// The engine source for a pick: its magnet link, or its .torrent file
+/// fetched through the feed that returned it. Blocks on the network.
+///
+/// # Errors
+///
+/// [`DownloadError::FeedGone`] when that feed is no longer there or is
+/// turned off; [`DownloadError::Feed`] when the fetch fails;
+/// [`DownloadError::Engine`] when the file is not a torrent we accept.
+pub fn fetch_source(pick: &Pick, feeds: &[Arc<dyn Feed>]) -> Result<Source, DownloadError> {
+    match &pick.link {
+        ReleaseLink::Magnet(magnet) => Ok(Source::Magnet(magnet.clone())),
+        ReleaseLink::Torrent(url) => {
+            let feed = feeds
+                .iter()
+                .find(|f| f.id() == pick.feed && f.enabled())
+                .ok_or(DownloadError::FeedGone)?;
+            match feed.torrent(url).map_err(DownloadError::Feed)? {
+                TorrentFile::Bytes(bytes) => {
+                    Source::from_torrent(&bytes).map_err(DownloadError::Engine)
+                }
+                TorrentFile::Magnet(magnet) => Ok(Source::Magnet(magnet)),
+            }
+        }
+    }
+}
+
+/// Why a download failed, as stored with it. Ours are stored as a code,
+/// so the UI words them in the user's language; the engine's own words
+/// are kept as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailureReason {
+    /// Its engine folder is gone, as when it was deleted by hand. It is
+    /// not downloaded again.
+    FolderMissing,
+    /// The engine could not read its saved state back.
+    BadState,
+    /// The engine no longer knows it.
+    Lost,
+    /// The disk had no room for it.
+    NoSpace,
+    /// The engine stopped it, in its own words (one line, cleaned; they
+    /// may quote a file name, so they are for the UI only).
+    Engine(String),
+}
+
+/// Prefix of the stored codes of our own reasons.
+const REASON_PREFIX: &str = "reason:";
+
+impl FailureReason {
+    fn from_failure(failure: &Failure) -> Self {
+        match failure {
+            Failure::FolderMissing => Self::FolderMissing,
+            Failure::BadState => Self::BadState,
+            Failure::Engine(text) => Self::Engine(text.clone()),
+        }
+    }
+
+    fn from_error(error: &EngineError) -> Self {
+        match error {
+            EngineError::NoSpace { .. } => Self::NoSpace,
+            EngineError::NotFound => Self::Lost,
+            other => Self::Engine(other.to_string()),
+        }
+    }
+
+    fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::FolderMissing => Some("folder-missing"),
+            Self::BadState => Some("bad-state"),
+            Self::Lost => Some("lost"),
+            Self::NoSpace => Some("no-space"),
+            Self::Engine(_) => None,
+        }
+    }
+
+    /// The text stored in the download's `error`.
+    #[must_use]
+    pub fn to_stored(&self) -> String {
+        match (self.code(), self) {
+            (Some(code), _) => format!("{REASON_PREFIX}{code}"),
+            (None, Self::Engine(text)) if !text.trim().is_empty() => text.clone(),
+            (None, _) => "the engine stopped the download".to_owned(),
+        }
+    }
+
+    /// The reason a stored `error` stands for.
+    #[must_use]
+    pub fn from_stored(stored: &str) -> Self {
+        let known = [
+            Self::FolderMissing,
+            Self::BadState,
+            Self::Lost,
+            Self::NoSpace,
+        ];
+        stored
+            .strip_prefix(REASON_PREFIX)
+            .and_then(|code| known.into_iter().find(|r| r.code() == Some(code)))
+            .unwrap_or_else(|| Self::Engine(stored.to_owned()))
+    }
+
+    /// The reason in the user's language.
+    #[must_use]
+    pub fn message(&self, i18n: &I18n) -> String {
+        match self {
+            Self::FolderMissing => i18n.message("download-failed-folder-missing", None),
+            Self::BadState => i18n.message("download-failed-bad-state", None),
+            Self::Lost => i18n.message("download-failed-lost", None),
+            Self::NoSpace => i18n.message("download-failed-no-space", None),
+            Self::Engine(text) => {
+                let mut args = FluentArgs::new();
+                args.set("reason", text.clone());
+                i18n.message("download-failed-engine", Some(&args))
+            }
+        }
+    }
+}
+
+/// Why a download call failed.
+#[derive(Debug)]
+pub enum DownloadError {
+    /// The disk lacks room for the selected files plus
+    /// [`FREE_SPACE_MARGIN`]; nothing was written.
+    NoSpace {
+        /// Bytes the selection needs.
+        needed: u64,
+        /// Bytes free when it was checked.
+        available: u64,
+    },
+    /// The torrent is already a download.
+    AlreadyAdded(DownloadId),
+    /// No such download.
+    NotFound,
+    /// The metadata is not the torrent of the source.
+    Mismatch,
+    /// No file selected, or one that does not exist or is padding.
+    InvalidSelection,
+    /// The download cannot be paused in its state.
+    NotPausable,
+    /// The download cannot be resumed in its state.
+    NotResumable,
+    /// The feed that returned the link is gone or turned off.
+    FeedGone,
+    /// The feed could not fetch the torrent.
+    Feed(SearchError),
+    /// The engine refused or failed.
+    Engine(EngineError),
+    /// The database failed.
+    Store(storage::Error),
+}
+
+impl fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSpace { needed, available } => write!(
+                f,
+                "not enough free space: {needed} bytes needed, {available} free"
+            ),
+            Self::AlreadyAdded(id) => write!(f, "already downloading as {id}"),
+            Self::NotFound => f.write_str("no such download"),
+            Self::Mismatch => f.write_str("the metadata is not the source's torrent"),
+            Self::InvalidSelection => f.write_str("invalid file selection"),
+            Self::NotPausable => f.write_str("the download cannot be paused now"),
+            Self::NotResumable => f.write_str("the download cannot be resumed now"),
+            Self::FeedGone => f.write_str("the feed is gone or turned off"),
+            Self::Feed(e) => e.fmt(f),
+            Self::Engine(e) => e.fmt(f),
+            Self::Store(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DownloadError {}
+
+impl From<storage::Error> for DownloadError {
+    fn from(e: storage::Error) -> Self {
+        match e {
+            storage::Error::NotFound {
+                what: "download", ..
+            } => Self::NotFound,
+            other => Self::Store(other),
+        }
+    }
+}
+
+impl From<EngineError> for DownloadError {
+    fn from(e: EngineError) -> Self {
+        match e {
+            EngineError::NoSpace { needed, available } => Self::NoSpace { needed, available },
+            EngineError::InvalidSelection => Self::InvalidSelection,
+            other => Self::Engine(other),
+        }
+    }
+}
+
+impl DownloadError {
+    /// The error in the user's language.
+    #[must_use]
+    pub fn message(&self, i18n: &I18n) -> String {
+        let mut args = FluentArgs::new();
+        let id = match self {
+            Self::NoSpace { needed, available } => {
+                args.set("needed", size_text(*needed));
+                args.set("available", size_text(*available));
+                args.set("margin", size_text(FREE_SPACE_MARGIN));
+                "download-error-no-space"
+            }
+            Self::AlreadyAdded(_) => "download-error-already-added",
+            Self::NotFound => "download-error-not-found",
+            Self::FeedGone => "download-error-feed-gone",
+            Self::NotPausable | Self::NotResumable => "download-error-not-now",
+            Self::Mismatch
+            | Self::InvalidSelection
+            | Self::Feed(_)
+            | Self::Engine(_)
+            | Self::Store(_) => {
+                args.set("reason", self.to_string());
+                "download-error-other"
+            }
+        };
+        i18n.message(id, Some(&args))
+    }
+}
+
+/// A size for people: binary units, one decimal from KiB up.
+#[must_use]
+pub fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    #[allow(clippy::cast_precision_loss, reason = "shown with one decimal")]
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+/// What the engine says of a download now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Live {
+    /// Bytes of the selected files received and checked.
+    pub have_bytes: u64,
+    /// Receive rate, bytes per second.
+    pub download_rate: u64,
+    /// Send rate, bytes per second.
+    pub upload_rate: u64,
+    /// Peers connected.
+    pub peers: u32,
+    /// Of those, peers that have everything.
+    pub seeders: u32,
+}
+
+impl From<&Stats> for Live {
+    fn from(s: &Stats) -> Self {
+        Self {
+            have_bytes: s.have_bytes,
+            download_rate: s.download_rate,
+            upload_rate: s.upload_rate,
+            peers: s.peers,
+            seeders: s.seeders,
+        }
+    }
+}
+
+/// One download for the Downloads screen: the stored row, and the
+/// engine's numbers while it runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadRow {
+    /// As stored.
+    pub download: Download,
+    /// As the engine last reported it, while the engine runs.
+    pub live: Option<Live>,
+}
+
+impl DownloadRow {
+    /// Why it failed, when it did.
+    #[must_use]
+    pub fn failure(&self) -> Option<FailureReason> {
+        self.download
+            .error
+            .as_deref()
+            .map(FailureReason::from_stored)
+    }
+
+    /// Progress from 0 to 1.
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "a progress bar, from 0 to 1"
+    )]
+    pub fn progress(&self) -> f32 {
+        let total = self.download.selected_bytes;
+        if total == 0 {
+            return 0.0;
+        }
+        if self.download.state.is_complete() {
+            return 1.0;
+        }
+        let have = self.live.map_or(self.download.downloaded, |l| l.have_bytes);
+        (have as f64 / total as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// Whether a download in `state` needs the engine running: it moves
+/// data, or is about to. Paused, failed, finished and removed ones do
+/// not.
+#[must_use]
+pub fn needs_engine(state: DownloadState) -> bool {
+    matches!(
+        state,
+        DownloadState::Metadata
+            | DownloadState::Queued
+            | DownloadState::Downloading
+            | DownloadState::Verifying
+            | DownloadState::Placing
+            | DownloadState::Seeding
+    )
+}
+
+/// The state a download moves to on the engine's word, if it moves.
+///
+/// A finished, failed or removed download never moves; a paused one
+/// moves only to failed; a complete one (placing, seeding) only to
+/// failed, so a restart's check does not take it back to verifying.
+#[must_use]
+pub fn next_state(
+    stored: DownloadState,
+    engine: &TorrentState,
+) -> Option<(DownloadState, Option<FailureReason>)> {
+    use DownloadState as D;
+    if let TorrentState::Failed(failure) = engine {
+        return match stored {
+            D::Done | D::Failed | D::Removed => None,
+            _ => Some((D::Failed, Some(FailureReason::from_failure(failure)))),
+        };
+    }
+    match stored {
+        D::Metadata | D::Queued | D::Downloading | D::Verifying => {
+            let next = match engine {
+                TorrentState::Checking => D::Verifying,
+                TorrentState::Downloading => D::Downloading,
+                TorrentState::Seeding => D::Placing,
+                // The user's word wins: the engine is aligned to it.
+                TorrentState::Paused | TorrentState::Failed(_) => return None,
+            };
+            (next != stored).then_some((next, None))
+        }
+        _ => None,
+    }
+}
+
+/// One download the service follows.
+struct Tracked {
+    row: DownloadRow,
+    /// Bytes sent in earlier runs: the engine counts from zero each run.
+    upload_base: u64,
+    /// The byte counts last written.
+    written: (u64, u64),
+    /// The byte counts last reported.
+    latest: (u64, u64),
+    /// When they were last written.
+    last_write: Option<Instant>,
+}
+
+impl Tracked {
+    fn new(download: Download) -> Self {
+        let counts = (download.downloaded, download.uploaded);
+        Self {
+            upload_base: download.uploaded,
+            row: DownloadRow {
+                download,
+                live: None,
+            },
+            written: counts,
+            latest: counts,
+            last_write: None,
+        }
+    }
+
+    fn hash(&self) -> InfoHash {
+        self.row.download.info_hash
+    }
+
+    fn state(&self) -> DownloadState {
+        self.row.download.state
+    }
+}
+
+struct Running {
+    engine: Arc<dyn Engine>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    engine: Option<Running>,
+    generation: u64,
+    network: NetworkSettings,
+    rows: BTreeMap<DownloadId, Tracked>,
+    engine_error: Option<EngineError>,
+    last_notify: Option<Instant>,
+    /// Database writes of byte counts, for the coalescing tests.
+    transfer_writes: u64,
+}
+
+impl Inner {
+    fn id_of(&self, hash: InfoHash) -> Option<DownloadId> {
+        self.rows
+            .iter()
+            .find(|(_, t)| t.hash() == hash)
+            .map(|(id, _)| *id)
+    }
+
+    fn engine(&self) -> Option<Arc<dyn Engine>> {
+        self.engine.as_ref().map(|r| Arc::clone(&r.engine))
+    }
+}
+
+/// What to do once the lock is let go.
+#[derive(Default)]
+struct After {
+    complete: Vec<DownloadId>,
+    notify: Option<Vec<activity::Download>>,
+}
+
+/// The download service. Share it behind an [`Arc`].
+pub struct DownloadService {
+    store: Store,
+    engine_root: PathBuf,
+    launcher: Arc<dyn Launch>,
+    tracker: Option<TrackerKey>,
+    notify: Notify,
+    hooks: Arc<dyn Hooks>,
+    clock: Arc<dyn Clock>,
+    interval: Duration,
+    inner: Mutex<Inner>,
+    me: Weak<Self>,
+}
+
+impl DownloadService {
+    /// A service with nothing loaded and no engine:
+    /// [`DownloadService::reconcile`] loads the downloads.
+    #[must_use]
+    pub fn new(setup: Setup) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            store: setup.store,
+            engine_root: setup.engine_root,
+            launcher: setup.launcher,
+            tracker: setup.tracker,
+            notify: setup.notify,
+            hooks: setup.hooks,
+            clock: setup.clock,
+            interval: setup.write_interval,
+            inner: Mutex::new(Inner {
+                network: setup.network,
+                ..Inner::default()
+            }),
+            me: me.clone(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Loads the downloads and brings the engine in line with them, as
+    /// at app start (flow F7): see the [module documentation](self).
+    ///
+    /// # Errors
+    ///
+    /// The database failing. An engine that cannot start is not an
+    /// error here: the downloads keep their state, and
+    /// [`DownloadService::engine_error`] says why.
+    pub fn reconcile(&self) -> Result<(), DownloadError> {
+        let downloads = self.store.downloads()?;
+        let mut after = After::default();
+        {
+            let mut inner = self.lock();
+            inner.rows.clear();
+            let mut removed = Vec::new();
+            for download in downloads {
+                if download.state == DownloadState::Removed {
+                    removed.push(download);
+                } else {
+                    inner.rows.insert(download.id, Tracked::new(download));
+                }
+            }
+            self.check_paused_folders(&mut inner);
+            let wanted =
+                !removed.is_empty() || inner.rows.values().any(|t| needs_engine(t.state()));
+            if wanted {
+                match self.ensure_engine(&mut inner, &mut after) {
+                    Ok(_) => {
+                        for download in &removed {
+                            if let Err(e) = self.clean_up(&mut inner, &mut after, download) {
+                                tracing::warn!("cannot finish removing {}: {e}", download.id);
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!("cannot start the download engine: {e}"),
+                }
+            }
+            after.complete.extend(
+                inner
+                    .rows
+                    .iter()
+                    .filter(|(_, t)| t.state() == DownloadState::Placing)
+                    .map(|(id, _)| *id),
+            );
+            after.complete.sort_unstable();
+            after.complete.dedup();
+            self.stop_if_idle(&mut inner);
+            after.notify = Some(self.activity_list(&mut inner));
+        }
+        self.run(after);
+        Ok(())
+    }
+
+    /// A paused download needs no engine, so the engine cannot tell
+    /// whether its folder is still there: this does, when the engine
+    /// root itself is (a missing root is more likely an unmounted disk
+    /// than downloads deleted by hand, and the engine decides on resume).
+    fn check_paused_folders(&self, inner: &mut Inner) {
+        if !self.engine_root.is_dir() {
+            return;
+        }
+        let missing: Vec<DownloadId> = inner
+            .rows
+            .iter()
+            .filter(|(_, t)| t.state() == DownloadState::Paused)
+            .filter(|(_, t)| !self.engine_root.join(t.hash().to_string()).is_dir())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in missing {
+            self.fail(inner, id, &FailureReason::FolderMissing);
+        }
+    }
+
+    /// Starts a download: recorded first, then handed to the engine, so
+    /// a crash between the two finishes it on the next start. When the
+    /// engine refuses it, nothing is kept.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::Mismatch`], [`DownloadError::InvalidSelection`],
+    /// [`DownloadError::AlreadyAdded`], [`DownloadError::NoSpace`], or
+    /// what the engine or the database failed with.
+    pub fn start(&self, request: StartRequest) -> Result<DownloadId, DownloadError> {
+        let StartRequest {
+            source,
+            metainfo,
+            selected,
+            work,
+            local_work,
+            feed,
+            release_title,
+        } = request;
+        if !metainfo.info_hashes.contains(source.info_hash()) {
+            return Err(DownloadError::Mismatch);
+        }
+        if let Source::Torrent(t) = &source
+            && t.info_hashes != metainfo.info_hashes
+        {
+            return Err(DownloadError::Mismatch);
+        }
+        let files = new_files(&metainfo, &selected)?;
+        let hash = metainfo.info_hashes.primary();
+        let name = display_text(&metainfo.name, &hash.to_string());
+        let new = NewDownload {
+            info_hash: hash,
+            kind: work.map_or(MediaKind::Manga, |w| convert::to_local_kind(w.kind)),
+            release_title: display_text(&release_title, &name),
+            name,
+            source: match &source {
+                Source::Magnet(m) => DownloadSource::Magnet(m.to_link()),
+                Source::Torrent(t) => DownloadSource::Torrent(t.to_torrent()),
+            },
+            feed,
+            target: match (&self.tracker, work) {
+                (Some(tracker), Some(work)) => Some(DownloadTarget {
+                    tracker: tracker.clone(),
+                    remote_id: convert::to_domain_remote(work.id),
+                }),
+                _ => None,
+            },
+            work: local_work,
+            added_at: self.clock.wall(),
+        };
+        let mut after = After::default();
+        let result = {
+            let mut inner = self.lock();
+            let result = self.start_locked(&mut inner, &mut after, &new, files, metainfo, selected);
+            self.stop_if_idle(&mut inner);
+            after.notify = Some(self.activity_list(&mut inner));
+            result
+        };
+        self.run(after);
+        result
+    }
+
+    fn start_locked(
+        &self,
+        inner: &mut Inner,
+        after: &mut After,
+        new: &NewDownload,
+        files: Vec<NewFile>,
+        metainfo: Metainfo,
+        selected: Vec<usize>,
+    ) -> Result<DownloadId, DownloadError> {
+        let hash = new.info_hash;
+        if let Some(id) = inner.id_of(hash) {
+            return Err(DownloadError::AlreadyAdded(id));
+        }
+        // A removed download of the same torrent shares its engine
+        // folder: its removal finishes first (ADR 0020).
+        let pending: Vec<Download> = self
+            .store
+            .downloads()?
+            .into_iter()
+            .filter(|d| d.state == DownloadState::Removed && d.info_hash == hash)
+            .collect();
+        if !pending.is_empty() {
+            self.ensure_engine(inner, after)?;
+            for download in &pending {
+                self.clean_up(inner, after, download)?;
+            }
+        }
+        let added = self.store.download_add(new, files)?;
+        if !added.created {
+            return Err(DownloadError::AlreadyAdded(added.id));
+        }
+        let id = added.id;
+        let handed = (|| {
+            if matches!(new.source, DownloadSource::Magnet(_)) {
+                self.store.download_set_torrent(id, metainfo.to_torrent())?;
+            }
+            let engine = self.ensure_engine(inner, after)?;
+            engine.add(AddRequest {
+                metainfo,
+                selected,
+                paused: false,
+                peers: Vec::new(),
+            })?;
+            Ok::<_, DownloadError>(())
+        })();
+        if let Err(e) = handed {
+            if let Err(undo) = self
+                .store
+                .download_remove(id, false)
+                .and_then(|()| self.store.download_purge(id).map(drop))
+            {
+                tracing::warn!("cannot undo the download {id}: {undo}");
+            }
+            return Err(e);
+        }
+        self.store
+            .download_set_state(id, DownloadState::Downloading, None, self.clock.wall())?;
+        if let Some(download) = self.store.download(id)? {
+            let mut tracked = Tracked::new(download);
+            // Counted from zero in this run, as the engine counts it.
+            tracked.upload_base = 0;
+            inner.rows.insert(id, tracked);
+        }
+        Ok(id)
+    }
+
+    /// Pauses a download that is not complete yet. Stopping a complete
+    /// one's seeding is the seeding policy's (ADR 0019).
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], [`DownloadError::NotPausable`], or
+    /// what the engine or the database failed with.
+    pub fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.act(|this, inner, _| {
+            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+            let state = tracked.state();
+            if !matches!(
+                state,
+                DownloadState::Metadata
+                    | DownloadState::Queued
+                    | DownloadState::Downloading
+                    | DownloadState::Verifying
+            ) {
+                return Err(DownloadError::NotPausable);
+            }
+            let hash = tracked.hash();
+            if let Some(engine) = inner.engine() {
+                match engine.pause(hash) {
+                    Ok(()) => {}
+                    Err(EngineError::NotFound) => {
+                        this.fail(inner, id, &FailureReason::Lost);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            this.set_state(inner, id, DownloadState::Paused, None)
+        })
+    }
+
+    /// Resumes a paused download, starting the engine if needed.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], [`DownloadError::NotResumable`] (also
+    /// when the engine reports it failed on start, as with its folder
+    /// gone), or what the engine or the database failed with.
+    pub fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.act(|this, inner, after| {
+            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+            if tracked.state() != DownloadState::Paused {
+                return Err(DownloadError::NotResumable);
+            }
+            let hash = tracked.hash();
+            let engine = this.ensure_engine(inner, after)?;
+            // Starting the engine may have found it failed.
+            if inner.rows.get(&id).map(Tracked::state) != Some(DownloadState::Paused) {
+                return Err(DownloadError::NotResumable);
+            }
+            match engine.resume(hash) {
+                Ok(()) => this.set_state(inner, id, DownloadState::Downloading, None),
+                Err(EngineError::NotFound) => {
+                    this.fail(inner, id, &FailureReason::Lost);
+                    Err(DownloadError::NotResumable)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    /// Removes a download: recorded as removed, its engine folder
+    /// deleted, and its row dropped, unless `delete_library_copy` asks
+    /// for files placement put in the library to go too, which placement
+    /// does (PR 12). Confirming with the user is the UI's.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], or what the engine or the database
+    /// failed with; the removal is recorded either way and finishes on
+    /// the next start.
+    pub fn remove(&self, id: DownloadId, delete_library_copy: bool) -> Result<(), DownloadError> {
+        self.act(|this, inner, after| {
+            this.store.download_remove(id, delete_library_copy)?;
+            inner.rows.remove(&id);
+            let download = this.store.download(id)?.ok_or(DownloadError::NotFound)?;
+            this.ensure_engine(inner, after)?;
+            this.clean_up(inner, after, &download)
+        })
+    }
+
+    /// Runs a user action under the lock, then stops an idle engine and
+    /// tells the UI.
+    fn act(
+        &self,
+        f: impl FnOnce(&Self, &mut Inner, &mut After) -> Result<(), DownloadError>,
+    ) -> Result<(), DownloadError> {
+        let mut after = After::default();
+        let result = {
+            let mut inner = self.lock();
+            let result = f(self, &mut inner, &mut after);
+            self.stop_if_idle(&mut inner);
+            after.notify = Some(self.activity_list(&mut inner));
+            result
+        };
+        self.run(after);
+        result
+    }
+
+    /// Deletes a removed download's engine copy, then drops its row
+    /// unless its library copy waits for placement to delete it.
+    fn clean_up(
+        &self,
+        inner: &mut Inner,
+        after: &mut After,
+        download: &Download,
+    ) -> Result<(), DownloadError> {
+        let engine = self.ensure_engine(inner, after)?;
+        match engine.remove(download.info_hash, RemoveData::Delete) {
+            Ok(()) | Err(EngineError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if download.delete_library_copy {
+            let placed = self
+                .store
+                .download_files(download.id)?
+                .iter()
+                .any(|f| f.status == FileStatus::Placed || f.intent.is_some());
+            if placed {
+                return Ok(());
+            }
+        }
+        self.store.download_purge(download.id)?;
+        Ok(())
+    }
+
+    /// The downloads, removed ones left out, oldest first.
+    #[must_use]
+    pub fn rows(&self) -> Vec<DownloadRow> {
+        let inner = self.lock();
+        let mut rows: Vec<DownloadRow> = inner.rows.values().map(|t| t.row.clone()).collect();
+        rows.sort_by_key(|r| (r.download.added_at, r.download.id));
+        rows
+    }
+
+    /// Whether the engine runs now.
+    #[must_use]
+    pub fn engine_running(&self) -> bool {
+        self.lock().engine.is_some()
+    }
+
+    /// Why the engine last failed to start, until it starts.
+    #[must_use]
+    pub fn engine_error(&self) -> Option<EngineError> {
+        self.lock().engine_error.clone()
+    }
+
+    /// Applies new network settings, now if the engine runs, else on its
+    /// next start.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Settings`], or what restarting the engine failed
+    /// with.
+    pub fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError> {
+        settings.check()?;
+        let mut inner = self.lock();
+        inner.network = settings.clone();
+        if let Some(engine) = inner.engine() {
+            engine.set_network(settings)?;
+        }
+        Ok(())
+    }
+
+    /// The network settings the engine starts with.
+    #[must_use]
+    pub fn network(&self) -> NetworkSettings {
+        self.lock().network.clone()
+    }
+
+    /// Writes what is not written yet and stops the engine, as when the
+    /// app quits.
+    pub fn shutdown(&self) {
+        let mut inner = self.lock();
+        self.stop(&mut inner);
+    }
+
+    /// The engine, started if it is not running, and brought in line with
+    /// the downloads when it starts.
+    fn ensure_engine(
+        &self,
+        inner: &mut Inner,
+        after: &mut After,
+    ) -> Result<Arc<dyn Engine>, DownloadError> {
+        if let Some(engine) = inner.engine() {
+            return Ok(engine);
+        }
+        let engine = match self.launcher.launch(&inner.network) {
+            Ok(engine) => engine,
+            Err(e) => {
+                inner.engine_error = Some(e.clone());
+                return Err(e.into());
+            }
+        };
+        inner.engine_error = None;
+        inner.generation += 1;
+        let generation = inner.generation;
+        for tracked in inner.rows.values_mut() {
+            let d = &tracked.row.download;
+            tracked.upload_base = d.uploaded;
+            tracked.written = (d.downloaded, d.uploaded);
+            tracked.latest = tracked.written;
+        }
+        inner.engine = Some(Running {
+            engine: Arc::clone(&engine),
+            generation,
+        });
+        self.align(inner, after, engine.as_ref());
+        self.spawn_pump(engine.as_ref(), generation);
+        Ok(engine)
+    }
+
+    /// Brings a freshly started engine in line with the downloads.
+    fn align(&self, inner: &mut Inner, after: &mut After, engine: &dyn Engine) {
+        let reported: BTreeMap<InfoHash, Stats> = engine
+            .stats()
+            .into_iter()
+            .map(|s| (s.info_hash, s))
+            .collect();
+        let ids: Vec<DownloadId> = inner.rows.keys().copied().collect();
+        for id in ids {
+            let Some(tracked) = inner.rows.get(&id) else {
+                continue;
+            };
+            let (hash, state) = (tracked.hash(), tracked.state());
+            match reported.get(&hash) {
+                Some(s) => {
+                    let engine_runs =
+                        !matches!(s.state, TorrentState::Paused | TorrentState::Failed(_));
+                    let wanted = needs_engine(state);
+                    if !wanted
+                        && engine_runs
+                        && let Err(e) = engine.pause(hash)
+                    {
+                        tracing::warn!("cannot pause {id} in the engine: {e}");
+                    } else if wanted
+                        && s.state == TorrentState::Paused
+                        && let Err(e) = engine.resume(hash)
+                    {
+                        tracing::warn!("cannot resume {id} in the engine: {e}");
+                    }
+                    self.apply(inner, after, id, s, engine);
+                }
+                None => match state {
+                    DownloadState::Metadata | DownloadState::Queued => {
+                        self.finish_start(inner, id, engine);
+                    }
+                    DownloadState::Done | DownloadState::Failed | DownloadState::Removed => {}
+                    _ => self.fail(inner, id, &FailureReason::Lost),
+                },
+            }
+        }
+        for hash in reported.keys() {
+            if inner.id_of(*hash).is_none() {
+                // A torrent nothing names: its folder holds only the
+                // engine's own copy.
+                tracing::warn!("removing a torrent no download names from the engine");
+                if let Err(e) = engine.remove(*hash, RemoveData::Delete) {
+                    tracing::warn!("cannot remove it: {e}");
+                }
+            }
+        }
+    }
+
+    /// Hands the engine a download whose start was cut short.
+    fn finish_start(&self, inner: &mut Inner, id: DownloadId, engine: &dyn Engine) {
+        let request = (|| {
+            let bytes = self
+                .store
+                .download_torrent(id)?
+                .ok_or(EngineError::NotFound)?;
+            let metainfo = Metainfo::from_torrent(&bytes).map_err(EngineError::from)?;
+            let selected = self
+                .store
+                .download_files(id)?
+                .iter()
+                .filter(|f| f.selected)
+                .map(|f| usize::try_from(f.index).unwrap_or(usize::MAX))
+                .collect();
+            Ok::<_, DownloadError>(AddRequest {
+                metainfo,
+                selected,
+                paused: false,
+                peers: Vec::new(),
+            })
+        })();
+        let added = request.and_then(|r| match engine.add(r) {
+            Ok(_) | Err(EngineError::AlreadyAdded) => Ok(()),
+            Err(e) => Err(DownloadError::Engine(e)),
+        });
+        match added {
+            Ok(()) => {
+                if let Err(e) = self.set_state(inner, id, DownloadState::Downloading, None) {
+                    tracing::warn!("cannot record {id} as started: {e}");
+                }
+            }
+            Err(DownloadError::Engine(e)) => self.fail(inner, id, &FailureReason::from_error(&e)),
+            Err(DownloadError::NoSpace { .. }) => self.fail(inner, id, &FailureReason::NoSpace),
+            Err(e) => self.fail(inner, id, &FailureReason::Engine(e.to_string())),
+        }
+    }
+
+    /// Follows the engine's numbers on a thread of its own, until the
+    /// engine stops.
+    fn spawn_pump(&self, engine: &dyn Engine, generation: u64) {
+        let rx = engine.subscribe();
+        let me = self.me.clone();
+        let spawned = std::thread::Builder::new()
+            .name("download-stats".into())
+            .spawn(move || {
+                while let Ok(stats) = rx.recv_blocking() {
+                    let Some(service) = me.upgrade() else {
+                        break;
+                    };
+                    service.ingest(generation, &stats);
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::error!("cannot follow the download engine: {e}");
+        }
+    }
+
+    /// Takes one snapshot of the engine's numbers.
+    fn ingest(&self, generation: u64, stats: &[Stats]) {
+        let mut after = After::default();
+        {
+            let mut inner = self.lock();
+            let Some(engine) = inner
+                .engine
+                .as_ref()
+                .filter(|r| r.generation == generation)
+                .map(|r| Arc::clone(&r.engine))
+            else {
+                return;
+            };
+            let mut moved = false;
+            for s in stats {
+                if let Some(id) = inner.id_of(s.info_hash) {
+                    moved |= self.apply(&mut inner, &mut after, id, s, engine.as_ref());
+                }
+            }
+            let now = self.clock.now();
+            let due = inner
+                .last_notify
+                .is_none_or(|t| now.duration_since(t) >= self.interval);
+            if moved || due {
+                after.notify = Some(self.activity_list(&mut inner));
+            }
+            if moved {
+                self.stop_if_idle(&mut inner);
+            }
+        }
+        self.run(after);
+    }
+
+    /// Applies one torrent's numbers to its download. Returns whether it
+    /// changed state.
+    fn apply(
+        &self,
+        inner: &mut Inner,
+        after: &mut After,
+        id: DownloadId,
+        s: &Stats,
+        engine: &dyn Engine,
+    ) -> bool {
+        let now = self.clock.now();
+        let Some(tracked) = inner.rows.get_mut(&id) else {
+            return false;
+        };
+        tracked.row.live = Some(Live::from(s));
+        tracked.latest = (
+            s.have_bytes,
+            tracked.upload_base.saturating_add(s.uploaded_bytes),
+        );
+        let state = tracked.state();
+        if let Some((next, reason)) = next_state(state, &s.state) {
+            if let Some(reason) = reason {
+                // Saved paused, so a later start does not resume it.
+                if let Err(e) = engine.pause(s.info_hash) {
+                    tracing::debug!("cannot pause the failed {id}: {e}");
+                }
+                self.fail(inner, id, &reason);
+                return true;
+            }
+            if let Err(e) = self.set_state(inner, id, next, None) {
+                tracing::warn!("cannot record the state of {id}: {e}");
+                return false;
+            }
+            if next == DownloadState::Placing {
+                after.complete.push(id);
+            }
+            return true;
+        }
+        if tracked.latest != tracked.written
+            && tracked
+                .last_write
+                .is_none_or(|w| now.duration_since(w) >= self.interval)
+        {
+            self.write_transfer(inner, id, now);
+        }
+        false
+    }
+
+    fn write_transfer(&self, inner: &mut Inner, id: DownloadId, now: Instant) {
+        let Some(tracked) = inner.rows.get_mut(&id) else {
+            return;
+        };
+        let (downloaded, uploaded) = tracked.latest;
+        if let Err(e) = self
+            .store
+            .download_record_transfer(id, downloaded, uploaded)
+        {
+            tracing::warn!("cannot record the transfer of {id}: {e}");
+            return;
+        }
+        let d = &mut tracked.row.download;
+        d.downloaded = d.downloaded.max(downloaded);
+        d.uploaded = d.uploaded.max(uploaded);
+        tracked.written = tracked.latest;
+        tracked.last_write = Some(now);
+        inner.transfer_writes += 1;
+    }
+
+    /// Moves a download to `state`, with its byte counts, and reads it
+    /// back.
+    fn set_state(
+        &self,
+        inner: &mut Inner,
+        id: DownloadId,
+        state: DownloadState,
+        reason: Option<&FailureReason>,
+    ) -> Result<(), DownloadError> {
+        let stored = reason.map(FailureReason::to_stored);
+        self.store
+            .download_set_state(id, state, stored.as_deref(), self.clock.wall())?;
+        let now = self.clock.now();
+        if inner.rows.get(&id).is_some_and(|t| t.latest != t.written) {
+            self.write_transfer(inner, id, now);
+        }
+        if let (Some(tracked), Some(download)) = (inner.rows.get_mut(&id), self.store.download(id)?)
+        {
+            tracked.row.download = download;
+        }
+        Ok(())
+    }
+
+    fn fail(&self, inner: &mut Inner, id: DownloadId, reason: &FailureReason) {
+        if let Err(e) = self.set_state(inner, id, DownloadState::Failed, Some(reason)) {
+            tracing::warn!("cannot record {id} as failed: {e}");
+        }
+    }
+
+    /// Stops the engine when no download needs it.
+    fn stop_if_idle(&self, inner: &mut Inner) {
+        if inner.engine.is_some() && !inner.rows.values().any(|t| needs_engine(t.state())) {
+            self.stop(inner);
+        }
+    }
+
+    fn stop(&self, inner: &mut Inner) {
+        let now = self.clock.now();
+        let unwritten: Vec<DownloadId> = inner
+            .rows
+            .iter()
+            .filter(|(_, t)| t.latest != t.written)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unwritten {
+            self.write_transfer(inner, id, now);
+        }
+        if let Some(running) = inner.engine.take() {
+            running.engine.shutdown();
+        }
+        for tracked in inner.rows.values_mut() {
+            tracked.row.live = None;
+        }
+    }
+
+    /// The downloads the activity indicator shows: those on their way,
+    /// paused ones included.
+    fn activity_list(&self, inner: &mut Inner) -> Vec<activity::Download> {
+        inner.last_notify = Some(self.clock.now());
+        inner
+            .rows
+            .values()
+            .filter(|t| {
+                matches!(
+                    t.state(),
+                    DownloadState::Metadata
+                        | DownloadState::Queued
+                        | DownloadState::Downloading
+                        | DownloadState::Verifying
+                        | DownloadState::Paused
+                )
+            })
+            .map(|t| {
+                let d = &t.row.download;
+                let live = t.row.live;
+                let rate = live.map_or(0, |l| l.download_rate);
+                let have = live.map_or(d.downloaded, |l| l.have_bytes);
+                let left = d.selected_bytes.saturating_sub(have);
+                activity::Download {
+                    id: u64::try_from(d.id.raw()).unwrap_or_default(),
+                    name: d.name.clone(),
+                    progress: t.row.progress(),
+                    rate,
+                    peers: live.map_or(0, |l| l.peers),
+                    paused: d.state == DownloadState::Paused,
+                    eta: (rate > 0).then(|| Duration::from_secs(left.div_ceil(rate))),
+                }
+            })
+            .collect()
+    }
+
+    /// Runs the hooks and tells the UI, with the lock let go.
+    fn run(&self, after: After) {
+        for id in after.complete {
+            self.hooks.files_complete(id);
+        }
+        if let Some(list) = after.notify {
+            (self.notify)(list);
+        }
+    }
+
+    /// How many times byte counts were written.
+    #[cfg(test)]
+    fn transfer_writes(&self) -> u64 {
+        self.lock().transfer_writes
+    }
+
+    /// Takes the engine's numbers now, as the stats thread does, so a
+    /// test need not wait for it.
+    #[cfg(test)]
+    fn pump_now(&self) {
+        let running = {
+            let inner = self.lock();
+            inner
+                .engine
+                .as_ref()
+                .map(|r| (Arc::clone(&r.engine), r.generation))
+        };
+        if let Some((engine, generation)) = running {
+            self.ingest(generation, &engine.stats());
+        }
+    }
+}
+
+/// Text fit to store as a name: on one line, hidden characters gone; the
+/// fallback when nothing is left.
+fn display_text(raw: &str, fallback: &str) -> String {
+    let text = domain::text::single_line(raw);
+    if domain::text::looks_blank(&text) {
+        fallback.to_owned()
+    } else {
+        text
+    }
+}
+
+/// The file list to store: every file but padding, the selected ones
+/// with the volumes their names hold.
+fn new_files(metainfo: &Metainfo, selected: &[usize]) -> Result<Vec<NewFile>, DownloadError> {
+    if selected.is_empty()
+        || selected
+            .iter()
+            .any(|&i| metainfo.files.get(i).is_none_or(|f| f.pad))
+    {
+        return Err(DownloadError::InvalidSelection);
+    }
+    metainfo
+        .files
+        .iter()
+        .filter(|f| !f.pad)
+        .map(|f| {
+            let index = u32::try_from(f.index).map_err(|_| DownloadError::InvalidSelection)?;
+            Ok(NewFile {
+                index,
+                rel_path: f.path.iter().collect(),
+                size: f.length,
+                selected: selected.contains(&f.index),
+                volumes: f.path.last().and_then(|name| volumes(name)),
+            })
+        })
+        .collect()
+}
+
+/// The volumes a file name holds, as the library scanner reads them.
+fn volumes(name: &str) -> Option<VolumeRange> {
+    let parsed = parser::manga::parse_name(name).volume?;
+    let number = |n: parser::manga::Number| {
+        n.whole
+            .checked_mul(1000)
+            .and_then(|w| w.checked_add(u32::from(n.thousandths)))
+            .map(Number::from_thousandths)
+    };
+    VolumeRange::new(number(parsed.range.start)?, number(parsed.range.end)?)
+}

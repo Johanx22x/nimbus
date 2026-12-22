@@ -14,6 +14,7 @@ mod catalog_cache_tests;
 pub mod convert;
 pub mod covers;
 pub mod discover;
+pub mod downloads;
 pub mod entry;
 #[cfg(test)]
 pub(crate) mod fake_catalog;
@@ -155,8 +156,13 @@ pub struct Services {
     sync_activity: SyncActivity,
     /// The one offline signal, shared with the catalogue.
     connectivity: Arc<Connectivity>,
-    /// The downloads; none until the download engine exists.
+    /// The downloads the activity indicator shows, as the download
+    /// service last reported them.
     downloads: Vec<Download>,
+    /// The download service, once [`Services::start_downloads`] ran.
+    download_service: Option<Arc<downloads::DownloadService>>,
+    /// Shuts the download engine down when the app quits.
+    download_quit: Option<gpui::Subscription>,
     /// Set while a connection check runs, so only one runs at a time.
     probing: Arc<AtomicBool>,
     /// Set while kept work pages are checked, so only one check runs.
@@ -263,6 +269,8 @@ impl Services {
             sync_activity: SyncActivity::default(),
             connectivity: Arc::default(),
             downloads: Vec::new(),
+            download_service: None,
+            download_quit: None,
             probing: Arc::default(),
             revalidating: Arc::default(),
             session: SharedSession::default(),
@@ -686,10 +694,63 @@ impl Services {
         .detach();
     }
 
-    /// The downloads, empty until the download engine exists.
+    /// The downloads the activity indicator shows.
     #[must_use]
     pub fn downloads(&self) -> &[Download] {
         &self.downloads
+    }
+
+    /// The download service, for the screens' actions, which run off
+    /// the UI thread. `None` without a library database.
+    #[must_use]
+    pub fn download_service(&self) -> Option<&Arc<downloads::DownloadService>> {
+        self.download_service.as_ref()
+    }
+
+    /// Starts the download service on the engine root `engine_root`, and
+    /// reconciles the stored downloads with the engine off the UI thread.
+    /// The engine itself starts only if a download needs it. Its reports
+    /// arrive as [`Event::Downloads`]. Does nothing without a library
+    /// database, or when it already ran.
+    pub fn start_downloads(
+        &mut self,
+        engine_root: PathBuf,
+        network: torrent::NetworkSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if self.download_service.is_some() {
+            return;
+        }
+        let (Some(store), Some(events)) = (&self.store, &self.events) else {
+            return;
+        };
+        let events = events.clone();
+        let notify: downloads::Notify = Arc::new(move |list| {
+            let _ = events.send_blocking(Event::Downloads(list));
+        });
+        let mut setup = downloads::Setup::new(store.clone(), engine_root, notify);
+        setup.network = network;
+        setup.tracker.clone_from(&self.tracker_key);
+        let service = downloads::DownloadService::new(setup);
+        self.download_service = Some(Arc::clone(&service));
+        self.download_quit = Some(cx.on_app_quit(|this, _| {
+            let service = this.download_service.clone();
+            async move {
+                if let Some(service) = service {
+                    service.shutdown();
+                }
+            }
+        }));
+        let spawned = std::thread::Builder::new()
+            .name("download-start".into())
+            .spawn(move || {
+                if let Err(e) = service.reconcile() {
+                    tracing::error!("cannot load the downloads: {e}");
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::error!("cannot start the download service: {e}");
+        }
     }
 
     /// The one background state the activity indicator shows.
