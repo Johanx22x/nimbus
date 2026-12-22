@@ -80,6 +80,11 @@ pub const KEY_CONTEXT: &str = "ReaderView";
 /// Progress is reported once page turns pause this long.
 pub const PROGRESS_DEBOUNCE: Duration = Duration::from_millis(750);
 
+/// How long after the last arrow key on the dock's handle its width is
+/// kept, when no key-up comes first: a held key repeats, and the
+/// settings are written once, not on every repeat.
+pub const DOCK_KEY_SETTLE: Duration = Duration::from_millis(500);
+
 /// In the immersive reader, a bar shows while the pointer is this close
 /// to its edge of the window, in logical pixels.
 pub const REVEAL_EDGE: f32 = 24.0;
@@ -413,6 +418,9 @@ pub struct ReaderView {
     /// The dock's resize handle, which the arrow keys resize while it has
     /// focus.
     dock_handle_focus: FocusHandle,
+    /// A width set by the keyboard and not yet kept: kept on key-up, or
+    /// [`DOCK_KEY_SETTLE`] after the last key.
+    dock_unsaved: Option<Task<()>>,
 
     corner: Corner,
     /// The mini card's width asked for; drawn narrower when its area is
@@ -515,6 +523,7 @@ impl ReaderView {
             dock_width: DOCK_DEFAULT,
             resizing: None,
             dock_handle_focus: cx.focus_handle(),
+            dock_unsaved: None,
             corner: Corner::default(),
             mini_width: MiniSize::Small.width(),
             mini_resize: None,
@@ -991,6 +1000,17 @@ impl ReaderView {
         self.clamp_scroll();
         self.prefetch(cx);
         cx.notify();
+    }
+
+    /// Takes a fit for every mode, as a new default in the settings
+    /// gives, without reporting it; the current mode goes back to its fit.
+    pub fn set_fits(&mut self, fits: [Fit; 3], cx: &mut Context<Self>) {
+        if self.fits == fits {
+            return;
+        }
+        let current = fits[mode_index(self.paging())];
+        self.fits = fits;
+        self.set_fit(current, cx);
     }
 
     /// A fit picked from the menu: applied, and kept for the mode.
@@ -1714,8 +1734,8 @@ impl ReaderView {
             .collect()
     }
 
-    /// How the paged view is scaled: the docked and mini readers show the
-    /// whole page.
+    /// How the paged view is scaled: the mini card shows the whole page;
+    /// the full and docked readers use the fit chosen for the mode.
     fn paged_fit(&self) -> Fit {
         if self.presentation == Presentation::Mini {
             Fit::Page
@@ -1862,20 +1882,33 @@ impl ReaderView {
     }
 
     /// Resizes the dock by `by` pixels from the width drawn, within its
-    /// range, and keeps it: the dock handle's arrow keys.
+    /// range: the dock handle's arrow keys. The width is kept once the
+    /// key is let go ([`Self::keep_dock`]), or [`DOCK_KEY_SETTLE`] after
+    /// the last key, not on every repeat of a held one.
     fn resize_dock_by(&mut self, by: f32, cx: &mut Context<Self>) {
         let drawn = clamp_dock(self.dock_width, self.window_width);
         let width = clamp_dock(drawn + by, self.window_width);
         #[allow(clippy::float_cmp)]
         if width != self.dock_width {
             self.dock_width = width;
-            cx.emit(ReaderEvent::LayoutChanged);
+            self.dock_unsaved = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(DOCK_KEY_SETTLE).await;
+                let _ = this.update(cx, Self::keep_dock);
+            }));
             cx.notify();
+        }
+    }
+
+    /// Keeps a width the keyboard set, if one is waiting.
+    fn keep_dock(&mut self, cx: &mut Context<Self>) {
+        if self.dock_unsaved.take().is_some() {
+            cx.emit(ReaderEvent::LayoutChanged);
         }
     }
 
     /// Puts the dock's default width back and keeps it.
     fn reset_dock(&mut self, cx: &mut Context<Self>) {
+        self.dock_unsaved = None;
         self.dock_width = DOCK_DEFAULT;
         cx.emit(ReaderEvent::LayoutChanged);
         cx.notify();

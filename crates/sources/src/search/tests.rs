@@ -662,6 +662,96 @@ fn the_limiter_bounds_requests_across_feeds() {
     assert_eq!(server.peak(), 2);
 }
 
+/// Sets `cancel` after `after`, on its own thread.
+fn cancel_after(cancel: &Cancel, after: Duration) -> std::thread::JoinHandle<()> {
+    let cancel = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        cancel.cancel();
+    })
+}
+
+#[test]
+fn a_stopped_search_gives_its_place_in_the_limiter_back() {
+    let server = Server::start(|_| Reply::ok(RSS, rss(&[])).delay(Duration::from_millis(600)));
+    let limiter = Limiter::new(1);
+    let feed = |i: usize| {
+        let mut cfg = config(&format!("{}/rss/{i}", server.base()), LOCAL);
+        cfg.id = format!("f-{i}");
+        HttpFeed::new(cfg, limiter.clone(), limits()).unwrap()
+    };
+    let (busy, waiting) = (feed(0), feed(1));
+    std::thread::scope(|s| {
+        let first = s.spawn(|| busy.search(&q()));
+        // The first request holds the only place.
+        while server.hits() == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cancel = Cancel::default();
+        let stopper = cancel_after(&cancel, Duration::from_millis(50));
+        let started = Instant::now();
+        assert_eq!(
+            waiting.search_until(&q(), &cancel).unwrap_err(),
+            SearchError::Cancelled
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "not after the first"
+        );
+        stopper.join().unwrap();
+        assert!(first.join().unwrap().is_ok());
+    });
+    assert_eq!(server.hits(), 1, "the stopped search sent nothing");
+}
+
+#[test]
+fn a_stopped_search_does_not_wait_out_its_feeds_interval() {
+    let server = Server::start(|_| Reply::ok(RSS, rss(&[])));
+    let template = format!("{}/rss", server.base());
+    let slow = FetchLimits {
+        min_interval: Duration::from_secs(20),
+        ..limits()
+    };
+    let feed = HttpFeed::new(config(&template, LOCAL), Limiter::default(), slow).unwrap();
+    assert!(feed.search(&q()).is_ok());
+    let cancel = Cancel::default();
+    let stopper = cancel_after(&cancel, Duration::from_millis(50));
+    let started = Instant::now();
+    assert_eq!(
+        feed.search_until(&q(), &cancel).unwrap_err(),
+        SearchError::Cancelled
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    stopper.join().unwrap();
+    assert_eq!(server.hits(), 1);
+}
+
+#[test]
+fn search_all_until_asks_nothing_once_stopped() {
+    let server = Server::start(|_| Reply::ok(RSS, rss(&[])));
+    let real = local_feed(&server, "/rss");
+    let fake = FakeFeed::new("f-fake", "Fake");
+    fake.put([release("f-fake", "Example Manga v01", 1)]);
+    let feeds: [&dyn Feed; 2] = [&real, &fake];
+    let cancel = Cancel::default();
+    cancel.cancel();
+    assert!(cancel.is_cancelled());
+    let mut n = 0;
+    search_all_until(&feeds, &q(), &cancel, |o| {
+        assert_eq!(o.result.unwrap_err(), SearchError::Cancelled);
+        n += 1;
+    });
+    assert_eq!(n, 2);
+    assert_eq!(server.hits(), 0);
+    assert_eq!(fake.queries(), [], "the fake is not asked either");
+    // A token that is never set changes nothing.
+    let mut kept = 0;
+    search_all_until(&feeds, &q(), &Cancel::default(), |o| {
+        kept += o.result.unwrap().releases.len();
+    });
+    assert_eq!(kept, 1);
+}
+
 struct Panics;
 
 impl Feed for Panics {

@@ -256,7 +256,8 @@ pub fn icon(icon: Icon, size: f32, color: impl Into<gpui::Hsla>) -> Svg {
 }
 
 /// A square icon button, `size` pixels a side, with `label` as its
-/// tooltip: the prototype's `.ib`, no fill until hovered. Add `on_click`.
+/// tooltip and as its name for a screen reader: the prototype's `.ib`,
+/// no fill until hovered. Add `on_click`.
 pub fn icon_button(
     id: impl Into<gpui::ElementId>,
     glyph: Icon,
@@ -278,6 +279,8 @@ pub fn icon_button(
         .cursor_pointer()
         .hover(move |s| s.bg(c.surface_raised))
         .active(move |s| s.bg(c.border_strong))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .tooltip(super::activity::tooltip(label));
     super::focusable(el, theme).child(icon(glyph, (size * 0.45).round().max(15.0), c.text))
 }

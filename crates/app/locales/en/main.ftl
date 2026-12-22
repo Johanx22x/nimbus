@@ -390,6 +390,7 @@ reader-open-failed = This chapter cannot be opened. The file may have moved or b
 
 reader-close = Close
 reader-dock = Dock beside the app
+reader-dock-resize = Panel width
 reader-mini = Shrink to a corner
 reader-next = Next
 reader-previous = Previous
@@ -1003,6 +1004,8 @@ feeds-mode-tv = TV search
 feeds-mode-movie = Movie search
 feeds-mode-music = Music search
 feeds-caps-error = Categories not read:
+feeds-kind-mismatch = The feed answers as { $kind }, not { $chosen }.
+feeds-kind-switch = Use { $kind }
 feeds-name-error-empty = The feed needs a name.
 feeds-url-error-empty = The feed needs an address.
 feeds-url-error-too-long = The address is too long.
@@ -1045,6 +1048,7 @@ feeds-test-error-unreachable = The feed could not be reached.
 feeds-test-error-tls = The feed's secure connection failed.
 feeds-test-error-connection = The connection to the feed failed.
 feeds-test-error-failed = The feed failed unexpectedly.
+feeds-test-error-cancelled = The search was stopped.
 
 ## Downloads: why one failed, and why an action did not happen.
 download-failed-folder-missing = Its folder was deleted, so it was not downloaded again. Remove it, or add it again to start over.
@@ -1158,6 +1162,8 @@ network-folder-use = Use
 network-folder-picker-accept = Choose
 network-folder-error-engine = That folder is inside the download engine's own folder.
 network-folder-error-system = That is a system folder. Choose a folder of your own.
+network-folder-error-volatile = The system empties that folder on its own. Choose another.
+network-folder-error-not-writable = That folder cannot be written to. Choose another, or check its permissions.
 network-folder-error-in-use = Downloads still use the current folder. Finish or remove them first.
 network-folder-error-failed = The folder could not be changed.
 network-seeding = Seeding
@@ -1257,6 +1263,10 @@ files-not-readable = Not readable
 files-selected = { $count ->
     [one] 1 file, { $size }
    *[other] { $count } files, { $size }
+}
+files-ignored = { $count ->
+    [one] 1 part of this link was ignored
+   *[other] { $count } parts of this link were ignored
 }
 files-free = { $size } free
 files-download = Download

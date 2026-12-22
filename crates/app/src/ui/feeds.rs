@@ -138,6 +138,7 @@ pub fn search_problem(e: &SearchError) -> Problem {
         SearchError::Tls => Problem::of("feeds-test-error-tls"),
         SearchError::Connection => Problem::of("feeds-test-error-connection"),
         SearchError::Failed => Problem::of("feeds-test-error-failed"),
+        SearchError::Cancelled => Problem::of("feeds-test-error-cancelled"),
     }
 }
 
