@@ -617,17 +617,48 @@ impl Services {
         remote: Option<WorkKey>,
         work: Option<domain::ids::WorkId>,
     ) -> (Option<std::path::PathBuf>, Option<tracker::ImageUrl>) {
-        use crate::nav::WorkKey as Key;
-        let find = |key| super::library::find(self.local(), self.remote(), key);
-        let by_entry = remote.and_then(|key| find(Key::Remote(key)));
-        let by_work = work.and_then(|id| find(Key::Local(id)));
-        let url = remote
-            .and_then(|key| self.work_cover(key))
-            .or_else(|| by_work.as_ref().and_then(|i| i.list_cover().cloned()));
-        let file = by_work
-            .and_then(|i| i.cover)
-            .or_else(|| by_entry.and_then(|i| i.cover));
-        (file, url)
+        self.download_covers(&[(remote, work)])
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// [`Services::download_cover`] of each pick, reading the library
+    /// once for all of them: a lookup builds every item of both tabs, too
+    /// costly to run twice per download on every frame of the popover.
+    #[must_use]
+    pub fn download_covers(
+        &self,
+        picks: &[(Option<WorkKey>, Option<domain::ids::WorkId>)],
+    ) -> Vec<(Option<std::path::PathBuf>, Option<tracker::ImageUrl>)> {
+        use crate::nav::{MediaKind, WorkKey as Key};
+        let items: Vec<super::library::Item> = if picks.iter().any(|p| *p != (None, None)) {
+            MediaKind::ALL
+                .into_iter()
+                .flat_map(|tab| super::library::items(self.local(), self.remote(), tab))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // As [`super::library::find`] matches a key.
+        let find = |key: Key| {
+            items
+                .iter()
+                .find(|i| i.key == key || matches!(key, Key::Remote(r) if i.remote == Some(r)))
+        };
+        picks
+            .iter()
+            .map(|&(remote, work)| {
+                let by_entry = remote.and_then(|key| find(Key::Remote(key)));
+                let by_work = work.and_then(|id| find(Key::Local(id)));
+                let url = remote
+                    .and_then(|key| self.work_cover(key))
+                    .or_else(|| by_work.and_then(|i| i.list_cover().cloned()));
+                let file = by_work
+                    .and_then(|i| i.cover.clone())
+                    .or_else(|| by_entry.and_then(|i| i.cover.clone()));
+                (file, url)
+            })
+            .collect()
     }
 
     /// The title of `key` in the user's language: from the lists, a work

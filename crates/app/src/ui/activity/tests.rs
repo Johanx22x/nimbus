@@ -884,3 +884,73 @@ fn download_rows_show_the_cover_of_the_work_they_were_picked_for(cx: &mut TestAp
         assert!(cx.debug_bounds(selector).is_some(), "{selector}");
     }
 }
+
+/// The download rows' covers are looked up once, not on every frame, and
+/// again when the lists change: an entry that arrives brings its cover.
+#[gpui::test]
+fn download_covers_are_looked_up_again_when_the_lists_change(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+
+    use tracker::{ListStatus, MediaKind as RKind, fake, sync::WorkKey as RemoteKey};
+
+    use crate::services::model::RemoteSnapshot;
+    use crate::ui::cover::testing::{Recorder, url, with_art};
+
+    init(cx);
+    let _recorder = Recorder::install(cx);
+    let services = cx.new(|_| Services::detached());
+    let picked = RemoteKey {
+        kind: RKind::Manga,
+        id: tracker::RemoteId(9),
+    };
+    let (root, cx) = root(&services, cx);
+    services.update(cx, |s, cx| {
+        s.apply(Event::Status(signed_in(0)), cx);
+        s.apply(
+            Event::Downloads(vec![Download {
+                id: 1,
+                name: "Example Manga v01".into(),
+                progress: 0.5,
+                rate: 0,
+                peers: 2,
+                paused: false,
+                eta: None,
+                remote: Some(picked),
+                work: None,
+            }]),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    click(cx, "activity-chip");
+    let held = |cx: &mut VisualTestContext| {
+        indicator(&root, cx).read_with(cx, |i, _| {
+            i.arts
+                .borrow()
+                .as_ref()
+                .map(|(_, arts)| arts.iter().map(|(_, url)| url.clone()).collect::<Vec<_>>())
+        })
+    };
+    assert_eq!(held(cx), Some(vec![None]), "not in the lists yet");
+
+    let lists = RemoteSnapshot {
+        entries: vec![with_art(fake::entry(
+            RKind::Manga,
+            9,
+            "Salt Road",
+            ListStatus::Current,
+            0,
+        ))],
+        ..RemoteSnapshot::default()
+    };
+    services.update(cx, |s, cx| s.apply(Event::Remote(Arc::new(lists)), cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert_eq!(
+        held(cx),
+        Some(vec![Some(url("list-cover/9.png"))]),
+        "the cover of the entry now listed"
+    );
+}

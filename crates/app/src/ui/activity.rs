@@ -12,7 +12,10 @@
 //! sidebar only the 44 px mark shows, with a count badge, and the words
 //! move to a tooltip.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 
 use fluent_bundle::FluentArgs;
 use gpui::{
@@ -73,6 +76,13 @@ pub enum ActivityEvent {
 /// the tracker's image ([`Services::download_cover`]).
 type DownloadArt = (Option<std::path::PathBuf>, Option<tracker::ImageUrl>);
 
+/// What a download row's cover is looked up by: the entry and the local
+/// work it was picked for.
+type DownloadPick = (Option<tracker::sync::WorkKey>, Option<domain::ids::WorkId>);
+
+/// The download rows' covers held, with the picks they were looked up by.
+type HeldArts = Option<(Vec<DownloadPick>, Rc<Vec<DownloadArt>>)>;
+
 /// The indicator. The root view owns one and tells it the sidebar's
 /// width each frame.
 pub struct ActivityIndicator {
@@ -93,6 +103,10 @@ pub struct ActivityIndicator {
     /// A batch just ended: the row stays full a moment, so a pause
     /// between two bursts of covers does not make it flicker.
     covers_grace: Option<Task<()>>,
+    /// The download rows' covers, for the picks they were looked up by:
+    /// looked up again when the downloads or the library change, not on
+    /// every frame.
+    arts: std::cell::RefCell<HeldArts>,
     _tick: Task<()>,
 }
 
@@ -321,6 +335,12 @@ impl ActivityIndicator {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&services, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&services, |this, _, changed, _| {
+            if *changed == crate::services::Changed::Library {
+                this.arts.get_mut().take();
+            }
+        })
+        .detach();
         cx.observe(&images, |this, _, cx| {
             this.follow_covers(cx);
             if this.open {
@@ -347,6 +367,7 @@ impl ActivityIndicator {
             scroll: SmoothScrollHandle::new(),
             covers_base: 0,
             covers_grace: None,
+            arts: std::cell::RefCell::new(None),
             _tick: tick,
         }
     }
@@ -960,10 +981,18 @@ impl ActivityIndicator {
         let services = self.services.read(cx);
         let network = services.network();
         let downloads = services.downloads().to_vec();
-        let arts: Vec<_> = downloads
-            .iter()
-            .map(|d| services.download_cover(d.remote, d.work))
-            .collect();
+        let picks: Vec<DownloadPick> = downloads.iter().map(|d| (d.remote, d.work)).collect();
+        let arts = {
+            let mut held = self.arts.borrow_mut();
+            match held.as_ref() {
+                Some((was, arts)) if *was == picks => Rc::clone(arts),
+                _ => {
+                    let arts = Rc::new(services.download_covers(&picks));
+                    *held = Some((picks, Rc::clone(&arts)));
+                    arts
+                }
+            }
+        };
         let covers = self.covers_row(cx);
         let conflicts = self.conflicts(cx);
         let (net, net_color) = match network {
