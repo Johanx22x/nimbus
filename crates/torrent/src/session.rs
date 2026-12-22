@@ -19,7 +19,7 @@
 //!   pieces verified at a clean shutdown are recorded with what their
 //!   files looked like, and the next start hands them to librqbit when
 //!   the files are unchanged, through our patch of it
-//!   ([`crate::verified`], `vendor/librqbit/TENO-PATCH.md`);
+//!   (`src/verified.rs`, `vendor/librqbit/TENO-PATCH.md`);
 //! - local service discovery off; `UPnP` only with a listener and the
 //!   setting on; no listener unless [`Listen::On`];
 //! - private torrents (BEP 27) as librqbit reads them: no DHT, local
