@@ -374,6 +374,8 @@ fn only_allowed_variables_pass() {
         "PATH",
         "DBUS_SESSION_BUS_ADDRESS",
         "LIBVA_DRIVERS_PATH",
+        "LIBGL_DRIVERS_PATH",
+        "GST_PLUGIN_PATH",
         "VK_LAYER_PATH",
         "VK_INSTANCE_LAYERS",
         "LC_",

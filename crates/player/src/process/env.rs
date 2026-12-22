@@ -13,10 +13,23 @@
 //!   loopback, and nothing else should be fetched;
 //! - `PATH`: mpv runs no helper programs with `--ytdl=no` and no
 //!   scripts, so it needs none;
-//! - search paths that load code from any folder (`LIBVA_DRIVERS_PATH`,
-//!   `VK_LAYER_PATH`, `VK_INSTANCE_LAYERS`, `GST_PLUGIN_PATH`);
+//! - search paths and layer lists that load code from any folder
+//!   (`LIBVA_DRIVERS_PATH`, `LIBGL_DRIVERS_PATH`, `VK_LAYER_PATH`,
+//!   `VK_INSTANCE_LAYERS`, `GST_PLUGIN_PATH`): no driver setup mpv needs
+//!   relies on them;
 //! - everything else Teno's own process holds (keys, tokens, session
 //!   bus addresses).
+//!
+//! The list is not a defence against the environment itself: it is the
+//! user's, and whoever can set it already runs code as the user (in
+//! Teno too). It keeps Teno's secrets out of a process that parses
+//! hostile media, and keeps mpv from being steered by settings meant
+//! for something else. So a few variables that do name driver files
+//! pass on purpose: `__EGL_VENDOR_LIBRARY_FILENAMES`, `VK_DRIVER_FILES`
+//! and `VK_ICD_FILENAMES` list JSON manifests that name the `.so` to
+//! load, and are how a hybrid-GPU or NVIDIA setup picks its driver; the
+//! same values already reach Teno's own GPU stack. The `MESA_` prefix
+//! likewise passes Mesa's debug and cache knobs.
 //!
 //! The GPU list follows the drivers hwdec is checked on (Mesa, NVIDIA
 //! with PRIME offload, VA-API and VDPAU); a variable a driver needs and
