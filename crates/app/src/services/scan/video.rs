@@ -22,6 +22,7 @@
 //!   above it that holds videos (`pair`). Font files (`.ttf`, `.otf`,
 //!   `.ttc`), loose or in a fonts folder, are left as they are: the
 //!   player is pointed at them when it plays, they are not recorded.
+//!   Neither is artwork or media-server metadata (posters, `.nfo`).
 //! - **Identity**: the partial hash of ADR 0025 (`partial_hash`,
 //!   `hash_scheme = 2`), read again only when the size, the modification
 //!   time or the stored scheme changed.
@@ -60,6 +61,9 @@ pub(crate) const SUBTITLES: &[&str] = &["ass", "ssa", "srt", "vtt"];
 pub(crate) const AUDIO: &[&str] = &["mka"];
 /// Font extensions, left alone without counting them as skipped.
 pub(crate) const FONTS: &[&str] = &["ttf", "otf", "ttc"];
+/// Artwork and media-server metadata beside the episodes, left alone
+/// without counting them as skipped.
+pub(crate) const ARTWORK: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "nfo"];
 
 /// Name endings of files a download is still writing, in lowercase.
 const PARTIAL: &[&str] = &[
@@ -97,7 +101,8 @@ pub const PARTIAL_SPAN: u64 = 16 << 20;
 pub(crate) enum Class {
     Video,
     Companion(CompanionRole),
-    Font,
+    /// Fonts and artwork: neither recorded nor counted as skipped.
+    Left,
 }
 
 /// What `name`'s extension makes it a candidate for, if anything.
@@ -110,8 +115,8 @@ pub(crate) fn class(name: &str) -> Option<Class> {
         Some(Class::Companion(CompanionRole::Subtitle))
     } else if AUDIO.contains(&ext) {
         Some(Class::Companion(CompanionRole::Audio))
-    } else if FONTS.contains(&ext) {
-        Some(Class::Font)
+    } else if FONTS.contains(&ext) || ARTWORK.contains(&ext) {
+        Some(Class::Left)
     } else {
         None
     }
@@ -171,7 +176,7 @@ impl Files {
             Some(Class::Video) => self.videos.push(found),
             Some(Class::Companion(CompanionRole::Subtitle)) => self.subtitles.push(found),
             Some(Class::Companion(CompanionRole::Audio)) => self.audio.push(found),
-            Some(Class::Font) => {}
+            Some(Class::Left) => {}
             None => self.skipped += 1,
         }
     }
@@ -809,8 +814,10 @@ pub(crate) mod tests {
         }
         assert_eq!(class("a.mka"), Some(Class::Companion(CompanionRole::Audio)));
         for ext in ["ttf", "otf", "TTC"] {
-            assert_eq!(class(&format!("a.{ext}")), Some(Class::Font));
+            assert_eq!(class(&format!("a.{ext}")), Some(Class::Left));
         }
+        assert_eq!(class("poster.JPG"), Some(Class::Left));
+        assert_eq!(class("Kite.nfo"), Some(Class::Left));
         assert_eq!(class("a.avi"), None);
         assert_eq!(class("mkv"), None);
         for name in [

@@ -387,12 +387,15 @@ pub fn scan_counted(root: &Path, known: &KnownFiles) -> io::Result<(ScannedLibra
     let mut anime: BTreeMap<String, video::Files> = BTreeMap::new();
     let mut loose_videos = video::Files::default();
     for (name, path, meta) in entries(root)? {
-        if meta.is_dir() && !holds_images(&path) {
+        // Videos first: an anime folder often holds its poster too.
+        if meta.is_dir() {
             let files = video::walk(root, &path);
             if !files.videos.is_empty() {
                 anime.insert(name, files);
                 continue;
             }
+        }
+        if meta.is_dir() && !holds_images(&path) {
             let found = match items(&path, &mut budget, &mut skipped) {
                 Ok(found) => found,
                 Err(err) => {
@@ -418,7 +421,10 @@ pub fn scan_counted(root: &Path, known: &KnownFiles) -> io::Result<(ScannedLibra
                     path,
                     name,
                 });
-        } else if video::class(&name).is_some() {
+        } else if matches!(
+            video::class(&name),
+            Some(video::Class::Video | video::Class::Companion(_))
+        ) {
             loose_videos.push(root, name, path, meta);
         } else {
             skipped += 1;
@@ -863,6 +869,21 @@ mod tests {
             let extras = store.chapter_extras(chapter.id).unwrap().unwrap();
             assert_eq!(extras.hash_scheme, HashScheme::Partial);
         }
+    }
+
+    #[test]
+    fn a_poster_does_not_make_an_anime_folder_a_manga_chapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(&root.join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        write(&root.join("Kite/poster.jpg"), b"image");
+        write(&root.join("Kite/fanart.png"), b"image");
+        write(&root.join("Kite/Kite.nfo"), b"metadata");
+        write(&root.join("Lantern/001.png"), b"page");
+        let (scan, skipped) = scan_counted(root, &KnownFiles::new()).unwrap();
+        assert_eq!(work(&scan, "Kite").kind, MediaKind::Anime);
+        assert_eq!(work(&scan, "Lantern").kind, MediaKind::Manga);
+        assert_eq!(skipped, 0, "artwork and metadata are not counted");
     }
 
     #[test]
