@@ -518,6 +518,32 @@ fn unreadable_files_stay_in_the_engine_copy() {
     assert!(fx.engine_folder(id).join("v02.rar").exists());
 }
 
+/// A one-page PDF without a cross-reference table: the reader repairs it.
+const TINY_PDF: &[u8] = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 36 54] >>\nendobj\n\
+trailer\n<< /Root 1 0 R >>\n%%EOF\n";
+
+#[test]
+fn a_pdf_volume_is_placed_and_a_broken_one_is_not() {
+    let fx = Fx::new();
+    let id = fx.add(
+        12,
+        Some("Example Manga"),
+        None,
+        &[
+            ("Example Manga v04.pdf", Content::Bytes(TINY_PDF)),
+            (
+                "Example Manga v05.pdf",
+                Content::Bytes(b"%PDF-1.4 cut short"),
+            ),
+        ],
+    );
+    let placed = fx.placement.place(id).unwrap();
+    assert_eq!((placed.placed, placed.unreadable), (1, 1));
+    assert_eq!(fx.library(), ["Example Manga/Example Manga v04.pdf"]);
+}
+
 #[test]
 fn hostile_names_never_leave_the_work_folder() {
     let fx = Fx::new();

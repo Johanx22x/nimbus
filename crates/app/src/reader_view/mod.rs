@@ -1344,6 +1344,8 @@ impl ReaderView {
             self.ensure(index, cx);
         }
         let keep = self.keep(behind..ahead);
+        // A PDF drops renders it has not started for pages left behind.
+        self.book.source.want(keep.clone());
         self.slots
             .retain(|index, slot| keep.contains(index) || matches!(slot, Slot::Failed(_)));
         self.waiting.retain(|i| keep.contains(i));
