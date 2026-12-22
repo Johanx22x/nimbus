@@ -24,9 +24,17 @@
 //!   [`Confidence::Ambiguous`] with the target's own reading first.
 //! - **Seasons.** `S2 - 03` is episode 3 of the chain's second season.
 //!   A number past that season's count is tried as an absolute number
-//!   that falls inside it (`S2 - 27`). Without a usable chain the season
-//!   cannot be checked and the target's own numbers are taken, as a
-//!   likely match at best.
+//!   that falls inside it (`S2 - 27`), and also as running on into the
+//!   next entries, as for a season the tracker keeps as two cours
+//!   (`S2 - 13` on entries of 12, 12 and 12). A part above 1 (`Season 2
+//!   Part 2 - 01`) is read as the next entry from its episode 1, or as
+//!   the season's own entry with the numbers as given; numbered on past
+//!   the season's entry (`Part 2 - 13`), as running on. When both
+//!   readings fit the match is [`Confidence::Ambiguous`]: the one inside
+//!   known totals first, else the next entry first for a part and the
+//!   season's entry first otherwise. When neither fits, no match.
+//!   Without a usable chain the season cannot be checked and the
+//!   target's own numbers are taken, as a likely match at best.
 //! - **Batches.** A range is split over the seasons it crosses, one
 //!   [`Span`] per entry. A batch with no numbers covers the seasons it
 //!   names, or the whole target, when their counts are known.
@@ -168,7 +176,9 @@ pub enum Confidence {
     Ambiguous,
     /// One reading, resting on something unchecked (see the reasons).
     Likely,
-    /// One reading, every number inside known, final counts.
+    /// One reading, placed with no guess: every number inside a known
+    /// count (final, or planned for a season still airing), and any
+    /// absolute number mapped through final counts only.
     Exact,
 }
 
@@ -240,6 +250,10 @@ pub enum Reason {
     SeasonNotChecked,
     /// The name gives a season and an absolute number inside it.
     SeasonWithAbsoluteNumber,
+    /// The name's season numbers were read as running on past its
+    /// entry into the next ones: a season the tracker keeps as more than
+    /// one entry, such as two cours.
+    SeasonContinued,
     /// The seasons a range was split over are not the ones the name
     /// gives.
     SeasonsDisagree,
@@ -264,7 +278,8 @@ pub enum Reason {
     EpisodeZero,
     /// The parser guessed the episode number.
     GuessedNumber,
-    /// The name gives a part or cour, which is not mapped.
+    /// The name gives a part or cour above 1: with a season, read as the
+    /// next entry or the season continued; without, not mapped.
     PartMarker,
     /// The name carries an ONA marker.
     OnaMarker,
@@ -297,6 +312,7 @@ impl Reason {
             | Self::ChainUnknown
             | Self::SeasonNotChecked
             | Self::SeasonWithAbsoluteNumber
+            | Self::SeasonContinued
             | Self::SeasonsDisagree
             | Self::ClampedToTotal
             | Self::WholeSeasons
@@ -516,6 +532,7 @@ pub fn match_release<Id: Clone + PartialEq>(
     let mut m = Matcher {
         target,
         chain,
+        part: release.part.filter(|p| *p > 1),
         notes: Vec::new(),
     };
     let attempts = m.readings(release);
@@ -562,6 +579,8 @@ type Attempt<Id> = Result<Reading<Id>, Reason>;
 struct Matcher<'a, Id> {
     target: &'a Target<Id>,
     chain: &'a Chain<Id>,
+    /// The part or cour the name gives, when above 1.
+    part: Option<u32>,
     /// Reasons that hold whatever the reading.
     notes: Vec<Reason>,
 }
@@ -693,7 +712,7 @@ impl<Id: Clone + PartialEq> Matcher<'_, Id> {
         }
         match seasons {
             None => self.seasonless(start, end),
-            Some((a, b)) if a == b => vec![self.in_season(a, start, end)],
+            Some((a, b)) if a == b => self.seasoned(a, start, end),
             Some((a, b)) => vec![self.across_seasons(a, b, start, end)],
         }
     }
@@ -789,6 +808,140 @@ impl<Id: Clone + PartialEq> Matcher<'_, Id> {
                 season: season_at(i),
                 episodes: whole_range(lo, hi)?,
             });
+        }
+        if spans.len() > 1 {
+            reasons.push(Reason::SpansSeasons);
+        }
+        Ok(Reading {
+            coverage: Coverage::Episodes(spans),
+            reasons,
+        })
+    }
+
+    /// Episodes `start..=end` of a name that gives one season. With a
+    /// part above 1, or a number past the season's entry, a season the
+    /// tracker splits over entries is read both ways: the season's entry
+    /// ([`Self::in_season`], or for a part its own numbers) and the
+    /// numbers run on into the next entries ([`Self::continued`]). The
+    /// reading inside known totals comes first; on a tie, the next entry
+    /// for a part, the season's entry otherwise.
+    fn seasoned(&self, season: Season, start: u32, end: u32) -> Vec<Attempt<Id>> {
+        let index = usize::try_from(season.get())
+            .ok()
+            .and_then(|s| s.checked_sub(1))
+            .filter(|i| *i < self.chain.seasons.len());
+        let Some(i) = index.filter(|_| self.chain.usable()) else {
+            return vec![self.in_season(season, start, end)];
+        };
+        let entry = &self.chain.seasons[i];
+        let total = self.bound(&entry.id, entry.total());
+        let (own, next, next_first) = if self.part.is_some() {
+            let own = self.own(i, start, end);
+            // Numbered on from part one past the entry: the numbers run
+            // on; numbered afresh: the next entry from its episode 1.
+            let next = if total.is_some_and(|t| start > t) {
+                self.continued(i, start, end)
+            } else if i + 1 < self.chain.seasons.len() {
+                self.continued(i + 1, start, end)
+            } else {
+                Err(Reason::SeasonNotInChain)
+            };
+            (own, next, true)
+        } else {
+            let own = self.in_season(season, start, end);
+            if total.is_none_or(|t| end <= t) {
+                return vec![own];
+            }
+            (own, self.continued(i, start, end), false)
+        };
+        let inside = |a: &Attempt<Id>| {
+            a.as_ref().is_ok_and(|r| {
+                !r.reasons.contains(&Reason::ClampedToTotal)
+                    && !r.reasons.contains(&Reason::TotalUnknown)
+            })
+        };
+        let next_wins = match (inside(&own), inside(&next)) {
+            (true, false) => false,
+            (false, true) => true,
+            _ => next_first,
+        };
+        if next_wins {
+            vec![next, own]
+        } else {
+            vec![own, next]
+        }
+    }
+
+    /// Episodes `start..=end` of the season at chain index `i`, as they
+    /// are, cut at its total.
+    fn own(&self, i: usize, start: u32, end: u32) -> Attempt<Id> {
+        let entry = &self.chain.seasons[i];
+        let mut reasons = Vec::new();
+        let hi = cut(
+            self.bound(&entry.id, entry.total()),
+            start,
+            end,
+            &mut reasons,
+        )?;
+        if entry.id != self.target.id {
+            reasons.push(Reason::MappedAcrossChain);
+        }
+        Ok(Reading {
+            coverage: Coverage::Episodes(vec![Span {
+                entry: entry.id.clone(),
+                season: season_at(i),
+                episodes: whole_range(start, hi)?,
+            }]),
+            reasons,
+        })
+    }
+
+    /// Episodes `start..=end` counted from the first episode of the
+    /// season at chain index `from`, running on into the later ones by
+    /// their known counts. An entry with no known count, or one still
+    /// airing, takes the rest; past the last entry the range is cut.
+    fn continued(&self, from: usize, start: u32, end: u32) -> Attempt<Id> {
+        let mut reasons = vec![Reason::SeasonContinued];
+        let mut spans = Vec::new();
+        let mut before: u32 = 0;
+        let mut reached = false;
+        for (i, season) in self.chain.seasons.iter().enumerate().skip(from) {
+            let total = self.bound(&season.id, season.total());
+            let last = match total {
+                None => end,
+                Some(t) if season.counted().is_none() => before.saturating_add(t).min(end),
+                Some(t) => before.checked_add(t).ok_or(Reason::OutOfRange)?.min(end),
+            };
+            if start <= last {
+                let lo = start.max(before.saturating_add(1)) - before;
+                let hi = last - before;
+                if total.is_none() {
+                    reasons.push(Reason::TotalUnknown);
+                }
+                if season.counted().is_none() {
+                    reasons.push(Reason::CountNotFinal);
+                }
+                if season.id != self.target.id {
+                    reasons.push(Reason::MappedAcrossChain);
+                }
+                spans.push(Span {
+                    entry: season.id.clone(),
+                    season: season_at(i),
+                    episodes: whole_range(lo, hi)?,
+                });
+            }
+            // An entry with no final count hides the ones after it.
+            if last == end || season.counted().is_none() {
+                reached = last == end;
+                break;
+            }
+            before = last;
+        }
+        if spans.is_empty() {
+            return Err(Reason::PastTotal);
+        }
+        if !reached {
+            reasons.push(Reason::ClampedToTotal);
         }
         if spans.len() > 1 {
             reasons.push(Reason::SpansSeasons);

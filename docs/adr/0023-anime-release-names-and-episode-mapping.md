@@ -113,3 +113,8 @@ relations, so `Title - 27` may be episode 3 of the second season's entry.
   their kind; decimals and episode 0 are extras beside the regular
   episodes. `parser::episodes` is the one conversion from the parser's
   numbers to `domain::episode`.
+- 2026-12-22: a season number past its entry's count, or a part above
+  1, is read both as the season's own entry and as running on into the
+  next entries (a season the tracker keeps as two cours), as an
+  ambiguous match when both fit and no match when neither does; the
+  user picks ([ADR 0021](0021-release-names-and-matching.md)).
