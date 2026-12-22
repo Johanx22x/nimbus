@@ -2157,3 +2157,60 @@ fn the_engines_own_words_never_reach_the_user() {
         .contains("2.0 GiB")
     );
 }
+
+/// A complete download with its first file recorded as placed in
+/// `<root>/<folder>/v01.cbz`, as placement leaves it.
+fn placed_in(fx: &Fixture, seed: u8, root: &Path, folder: &str) -> DownloadId {
+    let id = complete_download(fx, seed);
+    fx.store.download_set_library_root(id, root).unwrap();
+    let path = Path::new(folder).join("v01.cbz");
+    fx.store.download_intend_placement(id, 0, &path).unwrap();
+    fx.store
+        .download_mark_file(
+            id,
+            0,
+            domain::download::Placement::Placed(domain::download::PlacedFile {
+                path,
+                modified: domain::time::Timestamp::from_millis(1),
+                hash: domain::library::ContentHash::from_bytes([7; 32]),
+            }),
+        )
+        .unwrap();
+    id
+}
+
+/// Open folder opens a folder of ours: under the recorded library root,
+/// as the disk has it now, never where a link put in its place points.
+#[test]
+fn the_library_folder_stays_inside_the_recorded_root() {
+    let fx = Fixture::new();
+    let manga = fx.manga();
+    let id = placed_in(&fx, 80, &manga, "Example Manga");
+    assert_eq!(fx.service.library_folder(id).unwrap(), None, "not made yet");
+    fs::create_dir_all(manga.join("Example Manga")).unwrap();
+    let real = fs::canonicalize(manga.join("Example Manga")).unwrap();
+    assert_eq!(fx.service.library_folder(id).unwrap(), Some(real));
+
+    // The work folder replaced by a link to somewhere else.
+    let outside = fx.dir.path().join("Elsewhere");
+    fs::create_dir_all(&outside).unwrap();
+    fs::remove_dir(manga.join("Example Manga")).unwrap();
+    std::os::unix::fs::symlink(&outside, manga.join("Example Manga")).unwrap();
+    assert_eq!(
+        fx.service.library_folder(id).unwrap(),
+        None,
+        "a link out of the root is refused"
+    );
+
+    // A root that is itself a link, as a library on another disk, is
+    // read where it really is.
+    let disk = fx.dir.path().join("Disk");
+    fs::create_dir_all(disk.join("Example Other")).unwrap();
+    let linked = fx.dir.path().join("Linked");
+    std::os::unix::fs::symlink(&disk, &linked).unwrap();
+    let other = placed_in(&fx, 81, &linked, "Example Other");
+    assert_eq!(
+        fx.service.library_folder(other).unwrap(),
+        Some(fs::canonicalize(disk.join("Example Other")).unwrap())
+    );
+}

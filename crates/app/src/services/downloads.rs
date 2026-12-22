@@ -921,6 +921,15 @@ pub fn next_state(
 /// copy of its files: the library holds the placed ones (ADR 0020,
 /// "Engine cleanup"). A failure is retried every [`REMOVAL_RETRY`] while
 /// the engine runs, and on the next start.
+/// `root.join(relative)` resolved on the disk, if it is a folder and,
+/// with every link followed, still inside `root` as resolved; `None`
+/// otherwise. `root` may itself be a link, as a library on another disk.
+fn folder_inside(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let folder = std::fs::canonicalize(root.join(relative)).ok()?;
+    (folder.starts_with(&root) && folder.is_dir()).then_some(folder)
+}
+
 fn remove_engine_copy(inner: &mut Inner, engine: &dyn Engine, id: DownloadId, hash: InfoHash) {
     match engine.remove(hash, RemoveData::Delete) {
         Ok(()) | Err(EngineError::NotFound) => {
@@ -1628,7 +1637,10 @@ impl DownloadService {
     /// The library folder of `id`'s work: the folder its first placed
     /// file is in, under the managed folder it was placed into; `None`
     /// while nothing is placed, or when that folder is gone. Built from
-    /// our own records, never from the torrent's names (ADR 0020).
+    /// our own records, never from the torrent's names (ADR 0020), and
+    /// resolved on the disk as it is now: a folder that a link took
+    /// outside the managed folder is refused, so the system's file
+    /// manager is never sent anywhere else.
     ///
     /// # Errors
     ///
@@ -1644,8 +1656,8 @@ impl DownloadService {
             .into_iter()
             .filter(|f| f.status == FileStatus::Placed)
             .find_map(|f| f.placed)
-            .and_then(|p| p.path.parent().map(|parent| root.join(parent)))
-            .filter(|folder| folder.is_dir());
+            .and_then(|p| p.path.parent().map(Path::to_path_buf))
+            .and_then(|parent| folder_inside(&root, &parent));
         Ok(folder)
     }
 
