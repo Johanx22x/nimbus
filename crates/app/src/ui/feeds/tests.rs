@@ -421,3 +421,28 @@ fn the_list_draws_nothing_while_idle(cx: &mut TestAppContext) {
     }
     assert_eq!(frames(&mut s), settled, "no frame without a change");
 }
+
+#[gpui::test]
+fn a_locked_keyring_is_said_and_does_not_block_a_save(cx: &mut TestAppContext) {
+    let rig = fake_service();
+    let mut s = open(&rig, cx);
+    s.click("feeds-add");
+    s.click("feed-kind-torznab");
+    add_fields(&mut s, "My indexer", KEYED, Some(KEY));
+    s.click("feed-save");
+    rig.keyring
+        .go_down(Some(tracker::secret::Unavailable::Locked));
+
+    s.click("feed-edit-0");
+    assert_eq!(
+        s.with_editor(FeedEditor::key_error),
+        Some("feeds-key-error-unavailable"),
+        "the keyring is the problem, not the key"
+    );
+    s.type_in(name, "Renamed");
+    s.click("feed-save");
+    assert!(!s.editor_open(), "saved: the key may well be there");
+    assert_eq!(s.feeds()[0].name(), "Renamed");
+    rig.keyring.go_down(None);
+    assert_eq!(rig.keyring.stored(), [KEY], "the key was kept");
+}

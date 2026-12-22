@@ -259,13 +259,14 @@ impl FeedsService {
     ///
     /// # Errors
     ///
-    /// [`KeyError::Corrupt`] when the stored item is not a key.
+    /// [`KeyError::Corrupt`] when the stored item is not a key, and
+    /// [`KeyError::Unavailable`] when the keyring cannot say.
     pub fn has_key(&self, id: &FeedId) -> Result<bool, KeyError> {
         let name = self.with_store(|s| s.feed(id).map(|f| f.name().to_owned()));
         let Some(name) = name else {
             return Ok(false);
         };
-        self.with_keys(|k| k.get(id, &name)).map(|k| k.is_some())
+        self.with_keys(|k| k.lookup(id, &name)).map(|k| k.is_some())
     }
 
     /// Adds a feed (`id` `None`) or replaces the feed `id` with `draft`,
@@ -285,7 +286,15 @@ impl FeedsService {
         feed_config(&checked, None).map_err(EditError::Address)?;
         if checked.needs_key() && matches!(key, KeyEdit::Keep | KeyEdit::Remove) {
             let stored = match (&key, id) {
-                (KeyEdit::Keep, Some(id)) => self.has_key(id).unwrap_or(false),
+                (KeyEdit::Keep, Some(id)) => match self.has_key(id) {
+                    Ok(has) => has,
+                    // The keyring cannot say: a feed that was saved with
+                    // a key keeps it.
+                    Err(KeyError::Unavailable(_)) => {
+                        self.with_store(|s| s.feed(id).is_some_and(Feed::needs_key))
+                    }
+                    Err(_) => false,
+                },
                 _ => false,
             };
             if !stored {
@@ -334,34 +343,25 @@ impl FeedsService {
 
     /// Runs `edit` on the store and saves; on a file changed on disk,
     /// loads it again and runs `edit` once more. On any failure the
-    /// feeds in memory are put back as they were.
+    /// feeds in memory are put back as they were (as read again, after a
+    /// change on disk).
     fn apply(
         &self,
         edit: impl Fn(&mut FeedsStore) -> Result<FeedId, FeedError>,
     ) -> Result<FeedId, EditError> {
         let mut guard = self.store();
         let store = guard.as_mut().unwrap_or_else(|| unreachable!("loaded"));
-        let before = store.feeds().to_vec();
-        let id = edit(store).map_err(EditError::Feed)?;
-        match store.save() {
-            Ok(()) => return Ok(id),
-            Err(SaveError::ChangedOnDisk) => {}
-            Err(e) => {
-                restore(store, &before);
-                return Err(EditError::Save(e));
-            }
+        match attempt(store, &edit) {
+            Err(EditError::Save(SaveError::ChangedOnDisk)) => {}
+            done => return done,
         }
         tracing::info!("the feeds file changed on disk; reading it again");
         *store = FeedsStore::load(store.path().to_owned());
-        let before = store.feeds().to_vec();
-        let id = edit(store).map_err(EditError::Feed)?;
-        store.save().map(|()| id).map_err(|e| {
-            restore(store, &before);
-            EditError::Save(e)
-        })
+        attempt(store, &edit)
     }
 
-    /// Deletes the feed `id` and its key.
+    /// Deletes the feed `id` and its key. On a failure the feeds in
+    /// memory stay as the file has them.
     ///
     /// # Errors
     ///
@@ -369,6 +369,7 @@ impl FeedsService {
     pub fn delete(&self, id: &FeedId) -> Result<(), DeleteError> {
         let mut guard = self.store();
         let store = guard.as_mut().unwrap_or_else(|| unreachable!("loaded"));
+        let before = store.clone();
         let first = self.with_keys(|keys| delete_feed(store, keys, id));
         match first {
             Ok(_) => Ok(()),
@@ -379,10 +380,17 @@ impl FeedsService {
                 if store.feed(id).is_none() {
                     return Ok(());
                 }
+                let before = store.clone();
                 store.remove(id).map_err(DeleteError::Feed)?;
-                store.save().map_err(DeleteError::Save)
+                store.save().map_err(|e| {
+                    *store = before;
+                    DeleteError::Save(e)
+                })
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                *store = before;
+                Err(e)
+            }
         }
     }
 
@@ -404,11 +412,15 @@ impl FeedsService {
         let key = match (key, id) {
             (KeyEdit::Set(k), _) => Some(k),
             (KeyEdit::Remove, _) | (KeyEdit::Keep, None) => None,
+            // No keyring prompt for a feed that takes no key.
+            (KeyEdit::Keep, Some(_)) if !feed.needs_key() => None,
             (KeyEdit::Keep, Some(id)) => {
                 let name = self.with_store(|s| s.feed(id).map(|f| f.name().to_owned()));
                 match name {
+                    // A keyring that does not answer is said as such, not
+                    // as a missing key.
                     Some(name) => self
-                        .with_keys(|k| k.get(id, &name))
+                        .with_keys(|k| k.lookup(id, &name))
                         .map_err(TestError::Key)?,
                     None => None,
                 }
@@ -446,19 +458,20 @@ impl FeedsService {
     }
 }
 
-/// Puts the feeds of `store` back to `before`, after a failed save.
-fn restore(store: &mut FeedsStore, before: &[Feed]) {
-    let now: Vec<FeedId> = store.feeds().iter().map(|f| f.id().clone()).collect();
-    for id in &now {
-        if !before.iter().any(|f| f.id() == id) {
-            let _ = store.remove(id);
-        }
+/// Runs `edit` on `store` and saves it; on any failure `store` is put
+/// back as it was.
+fn attempt(
+    store: &mut FeedsStore,
+    edit: impl Fn(&mut FeedsStore) -> Result<FeedId, FeedError>,
+) -> Result<FeedId, EditError> {
+    let before = store.clone();
+    let done = edit(store)
+        .map_err(EditError::Feed)
+        .and_then(|id| store.save().map(|()| id).map_err(EditError::Save));
+    if done.is_err() {
+        *store = before;
     }
-    for feed in before {
-        if store.feed(feed.id()).is_some_and(|f| f != feed) {
-            let _ = store.update(feed.id(), feed.draft());
-        }
-    }
+    done
 }
 
 #[cfg(test)]
@@ -647,6 +660,117 @@ pub(crate) mod tests {
                 .test(Some(&saved.id), draft(KEYED), KeyEdit::Keep, ""),
             Err(TestError::Search(SearchError::Unauthorized(401)))
         ));
+    }
+
+    #[test]
+    fn a_locked_keyring_does_not_turn_a_saved_key_into_a_missing_one() {
+        let rig = fake_service();
+        let saved = rig
+            .service
+            .save(None, &draft(KEYED), KeyEdit::Set(key()))
+            .unwrap();
+        rig.keyring.go_down(Some(Unavailable::Locked));
+        let mut renamed = draft(KEYED);
+        renamed.name = "Renamed".into();
+        rig.service
+            .save(Some(&saved.id), &renamed, KeyEdit::Keep)
+            .expect("the key may well be there: the keyring cannot say");
+        assert_eq!(rig.service.snapshot().feeds[0].name(), "Renamed");
+        assert!(matches!(
+            rig.service.has_key(&saved.id),
+            Err(KeyError::Unavailable(Unavailable::Locked))
+        ));
+        // A test says the keyring is the problem, not a missing key.
+        assert!(matches!(
+            rig.service
+                .test(Some(&saved.id), draft(KEYED), KeyEdit::Keep, ""),
+            Err(TestError::Key(KeyError::Unavailable(Unavailable::Locked)))
+        ));
+        // A feed that needs no key is tested without asking the keyring.
+        let plain = "https://feed.example.test/rss?q={query}";
+        rig.service
+            .test(Some(&saved.id), draft(plain), KeyEdit::Keep, "")
+            .unwrap();
+
+        // Still refused where no key can be stored: a new feed, and a feed
+        // that was saved without one.
+        assert!(matches!(
+            rig.service.save(None, &draft(KEYED), KeyEdit::Keep),
+            Err(EditError::NeedsKey)
+        ));
+        let keyless = rig
+            .service
+            .save(None, &draft(plain), KeyEdit::Keep)
+            .unwrap();
+        assert!(matches!(
+            rig.service
+                .save(Some(&keyless.id), &draft(KEYED), KeyEdit::Keep),
+            Err(EditError::NeedsKey)
+        ));
+    }
+
+    #[test]
+    fn a_delete_that_cannot_write_keeps_the_feed_in_memory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let rig = fake_service();
+        let plain = "https://feed.example.test/rss?q={query}";
+        let saved = rig
+            .service
+            .save(None, &draft(plain), KeyEdit::Keep)
+            .unwrap();
+        let dir = rig.path.parent().unwrap().to_owned();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let deleted = rig.service.delete(&saved.id);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(deleted, Err(DeleteError::Save(SaveError::Io(_)))),
+            "{deleted:?}"
+        );
+        assert_eq!(FeedsStore::load(rig.path.clone()).feeds().len(), 1);
+        assert_eq!(
+            rig.service.snapshot().feeds.len(),
+            1,
+            "memory says what the file says"
+        );
+        // And the next save does not drop it from the file.
+        rig.service
+            .save(None, &draft(plain), KeyEdit::Keep)
+            .unwrap();
+        assert_eq!(FeedsStore::load(rig.path.clone()).feeds().len(), 2);
+    }
+
+    #[test]
+    fn an_edit_of_a_feed_removed_on_disk_leaves_the_file_as_read() {
+        let rig = fake_service();
+        let plain = "https://feed.example.test/rss?q={query}";
+        let first = rig
+            .service
+            .save(None, &draft(plain), KeyEdit::Keep)
+            .unwrap();
+        // Another writer replaces the feed with its own.
+        let mut other = FeedsStore::load(rig.path.clone());
+        other.remove(&first.id).unwrap();
+        let mut d = draft(plain);
+        d.name = "Other".into();
+        other.add(d).unwrap();
+        other.save().unwrap();
+        assert!(matches!(
+            rig.service.set_enabled(&first.id, false),
+            Err(EditError::Feed(FeedError::NotFound))
+        ));
+        let names: Vec<String> = rig
+            .service
+            .snapshot()
+            .feeds
+            .iter()
+            .map(|f| f.name().to_owned())
+            .collect();
+        assert_eq!(names, ["Other"], "the file as it is now");
+        // And it is saved from there, not refused as changed again.
+        rig.service
+            .save(None, &draft(plain), KeyEdit::Keep)
+            .unwrap();
+        assert_eq!(FeedsStore::load(rig.path.clone()).feeds().len(), 2);
     }
 
     #[test]

@@ -235,26 +235,51 @@ impl FeedKeys {
     /// [`KeyError::Corrupt`] when the stored item is not a key. A store
     /// that became unavailable is not an error: the status changes to
     /// [`StoreStatus::MemoryOnly`] and the key in memory, if any, is
-    /// returned.
+    /// returned. Use [`FeedKeys::lookup`] where "no key" and "cannot
+    /// tell" must differ.
     pub fn get(&mut self, id: &FeedId, name: &str) -> Result<Option<ApiKey>, KeyError> {
+        match self.lookup(id, name) {
+            Err(KeyError::Unavailable(_)) => Ok(None),
+            found => found,
+        }
+    }
+
+    /// As [`FeedKeys::get`], but a store that cannot be reached is an
+    /// error: the key may be in it.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::Corrupt`] when the stored item is not a key, and
+    /// [`KeyError::Unavailable`] when a store exists but does not answer
+    /// (the status changes as with `get`). With no secret service at all
+    /// a key can only be in memory, so its absence is `Ok(None)`.
+    pub fn lookup(&mut self, id: &FeedId, name: &str) -> Result<Option<ApiKey>, KeyError> {
         if let Some(k) = self.memory.get(id).cloned() {
             if self.backend.is_some() {
                 self.set(id, name, &k);
             }
             return Ok(Some(k));
         }
-        if let Some(b) = &self.backend {
-            match b.load(&self.item(id, name)) {
-                Ok(None) => return Ok(None),
-                Ok(Some(raw)) => {
-                    // A secret that is not UTF-8 is not ours.
-                    let text = std::str::from_utf8(&raw).map_err(|_| KeyError::Corrupt)?;
-                    return parse_key(text).map(Some).map_err(|_| KeyError::Corrupt);
+        let Some(b) = &self.backend else {
+            return match &self.status {
+                StoreStatus::MemoryOnly(Unavailable::NoService) | StoreStatus::Persistent => {
+                    Ok(None)
                 }
-                Err(why) => self.fall_back(id, why),
+                StoreStatus::MemoryOnly(why) => Err(KeyError::Unavailable(why.clone())),
+            };
+        };
+        match b.load(&self.item(id, name)) {
+            Ok(None) => Ok(None),
+            Ok(Some(raw)) => {
+                // A secret that is not UTF-8 is not ours.
+                let text = std::str::from_utf8(&raw).map_err(|_| KeyError::Corrupt)?;
+                parse_key(text).map(Some).map_err(|_| KeyError::Corrupt)
+            }
+            Err(why) => {
+                self.fall_back(id, why.clone());
+                Err(KeyError::Unavailable(why))
             }
         }
-        Ok(None)
     }
 
     /// Forgets the key of the feed `id` everywhere, as when the feed is
@@ -382,6 +407,32 @@ pub(crate) mod tests {
         assert_eq!(k.get(&id(1), "My indexer").unwrap(), Some(key()));
         assert_eq!(k.status(), &StoreStatus::Persistent);
         assert_eq!(fake.stored()[0], KEY);
+    }
+
+    #[test]
+    fn a_lookup_tells_no_key_from_cannot_tell() {
+        let fake = Fake::default();
+        let mut k = keys(&fake);
+        assert_eq!(k.lookup(&id(1), "My indexer").unwrap(), None);
+        fake.go_down(Some(Unavailable::Locked));
+        assert_eq!(
+            k.lookup(&id(1), "My indexer").unwrap_err(),
+            KeyError::Unavailable(Unavailable::Locked)
+        );
+        assert_eq!(k.get(&id(1), "My indexer").unwrap(), None, "get forgives");
+        // A key kept in memory is known either way.
+        k.set(&id(1), "My indexer", &key());
+        assert_eq!(k.lookup(&id(1), "My indexer").unwrap(), Some(key()));
+
+        // A store that was locked from the start may hold any key.
+        let mut locked = FeedKeys::with_backend("test.app", Err(Unavailable::Locked), no_service);
+        assert_eq!(
+            locked.lookup(&id(1), "My indexer").unwrap_err(),
+            KeyError::Unavailable(Unavailable::Locked)
+        );
+        // With no store at all, only memory can hold one.
+        let mut none = FeedKeys::with_backend("test.app", no_service(), no_service);
+        assert_eq!(none.lookup(&id(1), "My indexer").unwrap(), None);
     }
 
     #[test]
