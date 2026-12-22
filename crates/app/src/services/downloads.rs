@@ -1308,7 +1308,7 @@ impl DownloadService {
     /// # Errors
     ///
     /// [`EngineError::Settings`], or what restarting the engine failed
-    /// with.
+    /// with; the settings before stay in force.
     pub fn set_network(&self, settings: NetworkSettings) -> Result<(), DownloadError> {
         settings.check()?;
         let settings = NetworkSettings {
@@ -1316,10 +1316,13 @@ impl DownloadService {
             ..settings
         };
         let mut inner = self.lock();
-        inner.network = settings.clone();
+        // Kept only once the running engine took them: the engine went
+        // back to the settings that worked, and the next one starts with
+        // those too.
         if let Some(engine) = inner.engine() {
-            engine.set_network(settings)?;
+            engine.set_network(settings.clone())?;
         }
+        inner.network = settings;
         Ok(())
     }
 

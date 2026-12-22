@@ -1048,6 +1048,28 @@ fn the_service_reports_raised_caps() {
     assert_eq!(fx.launcher.engine().network().rate_limits, raised);
 }
 
+/// Settings the running engine refused are not the ones the next engine
+/// starts with: that one would fail to start the same way.
+#[test]
+fn network_settings_the_engine_refuses_are_not_kept() {
+    let (fx, id) = seeding_download(Fixture::new(), 76);
+    let refused = NetworkSettings {
+        dht: true,
+        ..NetworkSettings::default()
+    };
+    fx.launcher.engine().fail_next(EngineError::Cancelled);
+    assert!(fx.service.set_network(refused).is_err());
+    assert!(!fx.service.network().dht, "the running engine's");
+    let hash = fx.hash(id);
+    fx.launcher.engine().stop_seeding(hash).unwrap();
+    fx.service.pump_now();
+    assert!(!fx.service.engine_running());
+    assert!(
+        !fx.service.network().dht,
+        "the next engine starts with the settings that worked"
+    );
+}
+
 #[test]
 fn a_done_download_still_in_the_engine_leaves_it_on_the_next_start() {
     let (fx, id) = seeding_download(Fixture::new(), 71);
