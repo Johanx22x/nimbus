@@ -1026,6 +1026,16 @@ mod holdings {
             assert_eq!(status(&cov, &h), counts(&cov, &h).status());
         }
         assert_eq!(Counts::default().status(), Status::Unknown);
+        // An owned episode the progress covers counts once.
+        let h = vec![(1, held(&["3"], 3))];
+        assert_eq!(
+            counts(&episodes(&[(1, 1, 5)]), &h),
+            Counts {
+                total: 5,
+                have: 3,
+                watched: 3
+            }
+        );
     }
 
     #[test]

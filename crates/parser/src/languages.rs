@@ -399,20 +399,23 @@ fn words(name: &str, group: Option<&str>) -> Vec<Word> {
             .iter()
             .position(|s| release::clean(&chars[s.inner()]).as_deref() == Some(g))
     });
-    // For each char, its segment and bracket.
-    let mut segment = vec![0usize; chars.len()];
+    // For each char, its bracket and its segment: bracket `k` is segment
+    // `2k + 1`, the text after `k` brackets segment `2k`.
     let mut inside: Vec<Option<usize>> = vec![None; chars.len()];
-    let mut next = 0;
-    let mut at = 0;
     for (k, span) in spans.iter().enumerate() {
-        segment[at..span.open].fill(next);
-        next += 1;
-        segment[span.open..=span.close].fill(next);
         inside[span.open..=span.close].fill(Some(k));
-        next += 1;
-        at = span.close + 1;
     }
-    segment[at..].fill(next);
+    let mut closed = 0;
+    let segment: Vec<usize> = inside
+        .iter()
+        .map(|b| match b {
+            Some(k) => {
+                closed = k + 1;
+                2 * k + 1
+            }
+            None => 2 * closed,
+        })
+        .collect();
 
     let mut out = Vec::new();
     let mut digit_seen = false;
@@ -425,9 +428,7 @@ fn words(name: &str, group: Option<&str>) -> Vec<Word> {
         let start = i;
         while i < chars.len()
             && (chars[i].is_alphanumeric()
-                || (chars[i] == '-'
-                    && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
-                    && segment[i + 1] == segment[start]))
+                || (chars[i] == '-' && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())))
         {
             i += 1;
         }
@@ -523,6 +524,9 @@ mod tests {
     fn plain_languages_with_no_role_are_unsaid() {
         let l = read("Example Anime - 05 [1080p][ENG]");
         assert_eq!(l.unsaid, [EN]);
+        assert!(!l.is_empty());
+        assert!(!read("Example Anime - 05 [Sub EN]").is_empty());
+        assert!(!read("Example Anime - 05 [Audio EN]").is_empty());
         // Said with a role elsewhere: not unsaid.
         let l = read("Example Anime - 05 [English][Sub English]");
         assert_eq!((l.subtitles, l.unsaid), (vec![EN], vec![]));
@@ -547,6 +551,10 @@ mod tests {
 
     #[test]
     fn markers_reach_only_their_own_bracket() {
+        let l = read("Example Anime - 05 Sub [Latino]");
+        assert_eq!((l.subtitles, l.audio), (vec![], vec![LATINO]));
+        let l = read("Example Anime - 05 Sub [1080p] Latino");
+        assert_eq!((l.subtitles, l.audio), (vec![], vec![LATINO]));
         let l = read("Example Anime - 05 [Sub][Latino]");
         assert_eq!((l.subtitles, l.audio), (vec![], vec![LATINO]));
         let l = read("Example Anime - 05 [Sub][EN]");
