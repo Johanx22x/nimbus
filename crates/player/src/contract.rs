@@ -692,8 +692,11 @@ pub trait Player: Send + Sync {
     fn events(&self) -> async_channel::Receiver<PlayerEvent>;
 }
 
-/// Where a chapter step lands, as mpv's `add chapter` does: the start of
-/// the next chapter, or of the one before the current.
+/// Where a chapter step lands, as mpv 0.42's `add chapter` does (checked
+/// by hand): the start of the next chapter, the end of the file after the
+/// last one, the start of the chapter before the current, and the start
+/// of the file from the first. `None` without chapters, where mpv
+/// refuses the step.
 pub(crate) fn chapter_target(snapshot: &Snapshot, step: Step) -> Option<f64> {
     let pos = snapshot.position.map_or(0.0, MediaTime::as_secs);
     let starts: Vec<f64> = snapshot
@@ -702,14 +705,19 @@ pub(crate) fn chapter_target(snapshot: &Snapshot, step: Step) -> Option<f64> {
         .iter()
         .map(|c| c.time.as_secs())
         .collect();
+    if starts.is_empty() {
+        return None;
+    }
     let current = starts.iter().rposition(|t| *t <= pos);
-    let index = match (step, current) {
-        (Step::Next, None) => 0,
-        (Step::Next, Some(i)) => i + 1,
-        (Step::Previous, Some(i)) => i.checked_sub(1)?,
-        (Step::Previous, None) => return None,
-    };
-    starts.get(index).copied()
+    match (step, current) {
+        (Step::Next, None) => starts.first().copied(),
+        (Step::Next, Some(i)) => starts
+            .get(i + 1)
+            .copied()
+            .or_else(|| snapshot.duration.map(MediaTime::as_secs)),
+        (Step::Previous, Some(0) | None) => Some(0.0),
+        (Step::Previous, Some(i)) => starts.get(i - 1).copied(),
+    }
 }
 
 #[cfg(test)]
@@ -737,7 +745,24 @@ mod tests {
         assert!(!shown.contains("/media"), "{shown}");
         assert_eq!(media.title(), "Example Show - 01");
         let url = Location::loopback("http://127.0.0.1:4000/s/abc").unwrap();
-        assert!(!format!("{url:?}").contains("127"));
+        assert_eq!(format!("{url:?}"), "Location::Loopback(..)");
+        assert_eq!(
+            format!("{:?}", Location::file(path).unwrap()),
+            "Location::File(..)"
+        );
+        assert!(
+            shown.starts_with("Media { location: Location::File(..)"),
+            "{shown}"
+        );
+        let track = ExternalTrack::new(url).selected(true);
+        assert_eq!(
+            format!("{track:?}"),
+            "ExternalTrack { location: Location::Loopback(..), select: true, .. }"
+        );
+        assert_eq!(media.start(), None);
+        let resumed = media.clone().start_at(MediaTime::from_secs(61.0).unwrap());
+        assert_eq!(resumed.start(), MediaTime::from_secs(61.0));
+        assert_eq!(LoadId(7).get(), 7);
         assert_eq!(
             Location::file(Path::new("relative.mkv")),
             Err(TargetError::NotAbsolute)

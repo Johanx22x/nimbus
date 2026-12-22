@@ -121,6 +121,7 @@ fn a_user_seek_counts_and_a_jump_does_not() {
     let load = player.open(media("x")).unwrap();
     player.advance(Duration::from_secs(30));
     player.jump(t(1400.0));
+    assert_eq!(player.snapshot().position, Some(t(1400.0)));
     player.advance(Duration::from_secs(40));
     assert!(!player.snapshot().progress.watched);
     let _ = events(&rx);
@@ -198,6 +199,7 @@ fn a_bogus_duration_change_does_not_make_watched() {
     // The file now claims to be 61 s long: 85% is passed by position,
     // but only 20 s were played.
     player.set_duration(Some(t(61.0)));
+    assert_eq!(player.snapshot().duration, Some(t(61.0)));
     player.jump(t(60.0));
     assert!(!player.snapshot().progress.watched);
 }
@@ -223,6 +225,13 @@ fn open_failures_end_the_load_with_their_reason() {
         );
         assert!(!player.snapshot().loaded);
         assert_eq!(player.snapshot().load, None);
+        // mpv ran for the file it could not load, and not when it could
+        // not start.
+        assert_eq!(
+            player.snapshot().running,
+            outcome == FakeOutcome::FailsToLoad,
+            "{outcome:?}"
+        );
     }
     assert!(!player.snapshot().running);
 }
@@ -466,40 +475,46 @@ fn chapter_steps_seek_like_mpv_and_count_forward_as_sought() {
         title: None,
         time: t(secs),
     };
-    player.script(FakeMedia::default().with_chapters(ChapterList {
+    player.script(FakeMedia::lasting(1440.0).with_chapters(ChapterList {
         chapters: vec![chapter(0.0), chapter(90.0), chapter(1300.0)],
         truncated: false,
     }));
-    player.open(media("x")).unwrap();
+    let load = player.open(media("x")).unwrap();
     player.advance(Duration::from_secs(10));
     player.control(Control::Chapter(Step::Next)).unwrap();
     assert_eq!(player.snapshot().position, Some(t(90.0)));
     assert_eq!(player.snapshot().progress.sought, Duration::from_secs(80));
-    player.control(Control::Chapter(Step::Next)).unwrap();
-    assert_eq!(player.snapshot().position, Some(t(1300.0)));
-    let _ = events(&rx);
-    player.control(Control::Chapter(Step::Next)).unwrap();
-    assert!(matches!(
-        events(&rx)[..],
-        [PlayerEvent::Failed {
-            what: "chapter",
-            failure: Failure::Refused(MpvError::CommandFailed),
-            ..
-        }]
-    ));
-    player.control(Control::Chapter(Step::Previous)).unwrap();
-    assert_eq!(player.snapshot().position, Some(t(90.0)));
     player.control(Control::Chapter(Step::Previous)).unwrap();
     assert_eq!(player.snapshot().position, Some(MediaTime::ZERO));
-    let _ = events(&rx);
+    // From the first chapter, back to the start.
     player.control(Control::Chapter(Step::Previous)).unwrap();
-    assert!(matches!(
-        events(&rx)[..],
-        [PlayerEvent::Failed {
-            what: "chapter",
-            ..
-        }]
-    ));
+    assert_eq!(player.snapshot().position, Some(MediaTime::ZERO));
+    player.control(Control::Chapter(Step::Next)).unwrap();
+    player.control(Control::Chapter(Step::Next)).unwrap();
+    assert_eq!(player.snapshot().position, Some(t(1300.0)));
+    player.control(Control::Chapter(Step::Previous)).unwrap();
+    assert_eq!(player.snapshot().position, Some(t(90.0)));
+    let _ = events(&rx);
+    // After the last chapter: the end of the file.
+    player.control(Control::Chapter(Step::Next)).unwrap();
+    player.control(Control::Chapter(Step::Next)).unwrap();
+    assert_eq!(player.snapshot().position, Some(t(1440.0)));
+    assert!(events(&rx).contains(&PlayerEvent::EndReached { load }));
+
+    // Without chapters mpv refuses.
+    player.open(media("x")).unwrap();
+    let _ = events(&rx);
+    for step in [Step::Next, Step::Previous] {
+        player.control(Control::Chapter(step)).unwrap();
+        assert!(matches!(
+            events(&rx)[..],
+            [PlayerEvent::Failed {
+                what: "chapter",
+                failure: Failure::Refused(MpvError::CommandFailed),
+                ..
+            }]
+        ));
+    }
 }
 
 #[test]
@@ -528,6 +543,8 @@ fn a_resumed_load_starts_there_and_keeps_its_credit() {
 #[test]
 fn a_full_queue_drops_and_counts() {
     let player = FakePlayer::new();
+    assert_eq!(player.dropped_events(), 0);
+    assert_eq!(format!("{player:?}"), "FakePlayer { .. }");
     player.open(media("x")).unwrap();
     player.advance(Duration::from_secs(300));
     assert!(player.dropped_events() > 0);
