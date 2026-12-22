@@ -1236,6 +1236,10 @@ downloads-remove-facts-done-delete = Se borran los archivos que añadió a la bi
 downloads-cancel = Cancelar
 downloads-remove-confirm = Quitar
 downloads-engine-failed = El motor de descargas no arrancó, así que las descargas no avanzan.
+downloads-strays = { $count ->
+    [one] Un torrent de la carpeta de descargas no pertenece a ninguna descarga. Está en pausa y se conserva con sus archivos; no se ha borrado nada.
+   *[other] { $count } torrents de la carpeta de descargas no pertenecen a ninguna descarga. Están en pausa y se conservan con sus archivos; no se ha borrado nada.
+}
 
 ## Choosing a torrent's files (flow F3) and the first download (flow F5)
 

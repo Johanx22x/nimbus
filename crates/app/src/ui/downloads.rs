@@ -658,6 +658,13 @@ impl Render for RemoveDialog {
     }
 }
 
+/// One read of the downloads, off the UI thread.
+struct Read {
+    rows: Vec<DownloadRow>,
+    engine_failed: bool,
+    strays: usize,
+}
+
 /// The Downloads screen.
 #[expect(
     clippy::struct_excessive_bools,
@@ -672,6 +679,8 @@ pub struct DownloadsView {
     shown: Rc<Vec<usize>>,
     loaded: bool,
     engine_failed: bool,
+    /// Torrents in the engine that no download names, kept paused.
+    strays: usize,
     filter: Filter,
     visible: bool,
     /// A read is running; `again` asks for one more after it.
@@ -722,6 +731,7 @@ impl DownloadsView {
             shown: Rc::default(),
             loaded: false,
             engine_failed: false,
+            strays: 0,
             filter: Filter::All,
             visible: false,
             loading: None,
@@ -843,13 +853,19 @@ impl DownloadsView {
         };
         self.reads += 1;
         let read_no = self.reads;
-        let read = cx.background_spawn(async move { (control.rows(), control.engine_failed()) });
+        let read = cx.background_spawn(async move {
+            Read {
+                rows: control.rows(),
+                engine_failed: control.engine_failed(),
+                strays: control.strays(),
+            }
+        });
         self.loading = Some(cx.spawn(async move |this, cx| {
-            let (rows, failed) = read.await;
+            let read = read.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = None;
                 this.settling.retain(|_, before| *before >= read_no);
-                this.take(&rows, failed, cx);
+                this.take(&read, cx);
                 if std::mem::take(&mut this.again) {
                     this.reload(cx);
                 }
@@ -858,16 +874,25 @@ impl DownloadsView {
     }
 
     /// Takes rows as read; draws again only if what is shown changed.
-    fn take(&mut self, rows: &[DownloadRow], engine_failed: bool, cx: &mut Context<Self>) {
+    fn take(&mut self, read: &Read, cx: &mut Context<Self>) {
         let services = self.services.read(cx);
-        let mut items: Vec<Item> = rows.iter().filter_map(|r| Item::of(r, services)).collect();
+        let mut items: Vec<Item> = read
+            .rows
+            .iter()
+            .filter_map(|r| Item::of(r, services))
+            .collect();
         // Stable: the service's order (oldest first) within a group.
         items.sort_by_key(|i| i.group);
-        if self.loaded && *self.items == items && self.engine_failed == engine_failed {
+        if self.loaded
+            && *self.items == items
+            && self.engine_failed == read.engine_failed
+            && self.strays == read.strays
+        {
             return;
         }
         self.items = Rc::new(items);
-        self.engine_failed = engine_failed;
+        self.engine_failed = read.engine_failed;
+        self.strays = read.strays;
         self.loaded = true;
         let ids: HashSet<DownloadId> = self.items.iter().map(|i| i.id).collect();
         self.controls.retain(|c, _| match c {
@@ -1135,6 +1160,14 @@ impl DownloadsView {
             out.push(line(
                 "downloads-engine-failed",
                 cx.t("downloads-engine-failed"),
+            ));
+        }
+        if self.strays > 0 {
+            let mut args = FluentArgs::new();
+            args.set("count", self.strays);
+            out.push(line(
+                "downloads-strays",
+                cx.t_args("downloads-strays", &args),
             ));
         }
         if let Some(e) = &self.error {
