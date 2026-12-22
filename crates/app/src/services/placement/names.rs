@@ -75,24 +75,27 @@ pub fn clean(raw: &str, max_bytes: usize) -> Option<String> {
             }
         }
     }
-    let mut name = out
+    let joined = out
         .split(' ')
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    name = trim(cut(&name, max_bytes)).to_owned();
+    let mut name = trim(cut(&joined, max_bytes)).to_owned();
     // A device name, by the torrent crate's own rule (`COM0`, `LPT¹`,
     // `CONIN$` and the rest), gets a `_` after its stem, with room made
     // for it within the limit.
     if torrent::names::check_component(name.as_bytes()) == Err(NameError::DeviceName) {
-        name = cut(&name, max_bytes.saturating_sub(1)).to_owned();
+        name.truncate(cut(&name, max_bytes.saturating_sub(1)).len());
         let stem = name
             .split('.')
             .next()
             .unwrap_or_default()
             .trim_end_matches(' ');
         name.insert(stem.len(), '_');
-        name = trim(&name).to_owned();
+        // The start was trimmed already; the cut may leave a dot or space.
+        while name.ends_with(['.', ' ']) {
+            name.pop();
+        }
     }
     (!name.is_empty() && torrent::names::check_component(name.as_bytes()).is_ok()).then_some(name)
 }
