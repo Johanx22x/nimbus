@@ -798,7 +798,7 @@ impl DownloadError {
 fn engine_message_id(e: &EngineError) -> &'static str {
     match e {
         EngineError::Metainfo(_) | EngineError::Mismatch(_) => "download-error-bad-torrent",
-        EngineError::Unsupported(_) => "download-error-unsupported",
+        EngineError::Unsupported(_) | EngineError::NotPlayable => "download-error-unsupported",
         EngineError::NoPeerSource => "download-error-no-peers",
         EngineError::MetadataTimeout => "download-error-metadata-timeout",
         EngineError::Cancelled => "download-error-cancelled",
@@ -812,9 +812,12 @@ fn engine_message_id(e: &EngineError) -> &'static str {
         | EngineError::Io(..) => "download-error-folder",
         EngineError::Finished | EngineError::NotComplete => "download-error-not-now",
         EngineError::Settings(_) => "download-error-settings",
-        EngineError::Engine(_) | EngineError::Panicked | EngineError::Stopped => {
-            "download-error-engine"
-        }
+        EngineError::Engine(_)
+        | EngineError::Panicked
+        | EngineError::Stopped
+        | EngineError::Route(_)
+        | EngineError::StreamTimeout
+        | EngineError::StreamClosed => "download-error-engine",
     }
 }
 

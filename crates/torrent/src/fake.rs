@@ -25,11 +25,25 @@
 //! It writes no file of a torrent; on a restart, what it has of one is
 //! what its check finds there: the selected files present at their full
 //! size, or all of them for a finished torrent.
+//!
+//! Streams ([`Engine::stream`]) are real routes on a real loopback
+//! server, on a small runtime of the fake's own, started at the first
+//! stream. Their bytes come from memory: [`FakeEngine::set_data`] gives
+//! a torrent's content, [`FakeEngine::receive`] makes pieces of it
+//! arrive (a read waits until they do), [`FakeEngine::set_peers`] and
+//! [`FakeEngine::set_metadata_pending`] script what
+//! [`crate::StreamHandle::status`] says. Pieces are checked against the
+//! torrent's hashes as the real engine checks them, so content that does
+//! not match cuts the response off.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use domain::download::InfoHash;
 
@@ -41,12 +55,18 @@ use crate::engine::{
 use crate::metainfo::Metainfo;
 use crate::root::{Root, RootSet, Saved, Transfer, relocate, settle_now};
 use crate::seeding::{Clock, Meter, SeedEnd, SeedLimits, SystemClock, seeding_done};
+use crate::streaming::{
+    Backend, Bytes, Cursor, Layout, Ready, StreamHandle, Streams, View, ViewState,
+};
 use crate::subscribers::Subscribers;
 
 /// The in-memory engine.
 pub struct FakeEngine {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     subscribers: Mutex<Subscribers>,
+    streams: Streams,
+    /// The streams' runtime, started at the first stream.
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
 struct Inner {
@@ -73,6 +93,31 @@ struct Torrent {
     /// Scripted rates, before the caps.
     rates: (u64, u64),
     failure: Option<Failure>,
+    /// The torrent's content, for streams.
+    data: Option<Arc<[u8]>>,
+    /// The pieces in, of the whole torrent, for streams.
+    pieces: Vec<bool>,
+    /// Scripted peers.
+    peers: u32,
+    /// Scripted: the metadata is still being fetched.
+    metadata_pending: bool,
+    /// Bumped whenever pieces arrive, for the reads waiting on them.
+    arrivals: Arrivals,
+}
+
+/// The arrivals signal of a torrent's pieces.
+struct Arrivals(watch::Sender<u64>);
+
+impl Default for Arrivals {
+    fn default() -> Self {
+        Self(watch::channel(0).0)
+    }
+}
+
+impl Arrivals {
+    fn bump(&self) {
+        self.0.send_modify(|n| *n = n.wrapping_add(1));
+    }
 }
 
 impl Default for FakeEngine {
@@ -156,7 +201,9 @@ impl FakeEngine {
 
     fn build(roots: Option<RootSet>) -> Self {
         Self {
-            inner: Mutex::new(Inner {
+            streams: Streams::default(),
+            runtime: Mutex::new(None),
+            inner: Arc::new(Mutex::new(Inner {
                 roots,
                 transfer: Transfer::Auto,
                 swarm: Vec::new(),
@@ -165,7 +212,7 @@ impl FakeEngine {
                 clock: Arc::new(SystemClock::new()),
                 fail_next: None,
                 stopped: false,
-            }),
+            })),
             subscribers: Mutex::new(Subscribers::default()),
         }
     }
@@ -215,7 +262,156 @@ impl FakeEngine {
     ///
     /// [`EngineError::NotFound`].
     pub fn complete(&self, torrent: InfoHash) -> Result<(), EngineError> {
+        self.mutate(torrent, |t| {
+            if let Some(saved) = &t.saved {
+                t.pieces = vec![true; piece_count(&saved.metainfo)];
+                t.arrivals.bump();
+            }
+        })?;
         self.set_have(torrent, u64::MAX)
+    }
+
+    /// Gives a torrent its content, for streams: every file's bytes in
+    /// the torrent's order, padding included, [`Metainfo::total_size`]
+    /// in all. Bytes that do not match the torrent's piece hashes are
+    /// never served.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`]; [`EngineError::Mismatch`] when the
+    /// length is not the torrent's.
+    pub fn set_data(
+        &self,
+        torrent: InfoHash,
+        data: impl Into<Arc<[u8]>>,
+    ) -> Result<(), EngineError> {
+        let data = data.into();
+        let mut fits = true;
+        self.mutate(torrent, |t| {
+            fits = t
+                .saved
+                .as_ref()
+                .is_some_and(|s| s.metainfo.total_size == data.len() as u64);
+            if fits {
+                t.data = Some(data);
+                t.arrivals.bump();
+            }
+        })?;
+        if fits {
+            Ok(())
+        } else {
+            Err(EngineError::Mismatch("content length"))
+        }
+    }
+
+    /// Makes the pieces under bytes `range` of file `file` arrive, as
+    /// from peers: reads waiting on them go on, and the download's
+    /// [`Stats::have_bytes`] counts the selected bytes they hold.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`]; [`EngineError::InvalidSelection`] for a
+    /// file that is not there.
+    pub fn receive(
+        &self,
+        torrent: InfoHash,
+        file: usize,
+        range: Range<u64>,
+    ) -> Result<(), EngineError> {
+        let mut found = true;
+        self.mutate(torrent, |t| {
+            let Some(saved) = &t.saved else {
+                found = false;
+                return;
+            };
+            let metainfo = &saved.metainfo;
+            let Some(offset) = file_offset(metainfo, file) else {
+                found = false;
+                return;
+            };
+            let len = metainfo.files[file].length;
+            let (start, end) = (range.start.min(len), range.end.min(len));
+            if t.pieces.is_empty() {
+                t.pieces = vec![false; piece_count(metainfo)];
+            }
+            if start < end {
+                let pl = metainfo.piece_length;
+                let first = (offset + start) / pl;
+                let last = (offset + end - 1) / pl;
+                for piece in first..=last {
+                    if let Some(p) = usize::try_from(piece)
+                        .ok()
+                        .and_then(|i| t.pieces.get_mut(i))
+                    {
+                        *p = true;
+                    }
+                }
+            }
+            let covered = covered_bytes(saved, &t.pieces);
+            t.have = t.have.max(covered).min(t.selected_bytes());
+            t.arrivals.bump();
+        })?;
+        if found {
+            Ok(())
+        } else {
+            Err(EngineError::InvalidSelection)
+        }
+    }
+
+    /// Sets how many peers a download has, as [`Stats::peers`] and
+    /// [`crate::StreamStatus::peers`] report them.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`].
+    pub fn set_peers(&self, torrent: InfoHash, peers: u32) -> Result<(), EngineError> {
+        self.mutate(torrent, |t| t.peers = peers)
+    }
+
+    /// Makes a download's streams say the metadata is still being
+    /// fetched ([`crate::StreamPhase::Metadata`]), or stop saying so.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::NotFound`].
+    pub fn set_metadata_pending(
+        &self,
+        torrent: InfoHash,
+        pending: bool,
+    ) -> Result<(), EngineError> {
+        self.mutate(torrent, |t| t.metadata_pending = pending)
+    }
+
+    /// The streams' runtime, started when first needed.
+    fn stream_runtime(&self) -> Result<tokio::runtime::Handle, EngineError> {
+        let mut runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        if runtime.is_none() {
+            *runtime = Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("teno-fake-stream")
+                    .enable_all()
+                    .build()
+                    .map_err(|e| EngineError::Io("start the stream runtime", e.kind()))?,
+            );
+        }
+        runtime
+            .as_ref()
+            .map(|r| r.handle().clone())
+            .ok_or(EngineError::Stopped)
+    }
+
+    /// Stops the streams and their runtime without waiting.
+    fn stop_streams(&self) {
+        self.streams.shutdown();
+        if let Some(runtime) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            runtime.shutdown_background();
+        }
     }
 
     /// Adds to a download's upload count.
@@ -291,6 +487,42 @@ impl FakeEngine {
             .unwrap_or_else(PoisonError::into_inner)
             .publish(&stats);
     }
+}
+
+/// How many pieces a torrent has.
+fn piece_count(metainfo: &Metainfo) -> usize {
+    usize::try_from(metainfo.total_size.div_ceil(metainfo.piece_length)).unwrap_or(0)
+}
+
+/// Where file `file` starts in the torrent.
+fn file_offset(metainfo: &Metainfo, file: usize) -> Option<u64> {
+    metainfo.files.get(file)?;
+    Some(metainfo.files[..file].iter().map(|f| f.length).sum())
+}
+
+/// The selected bytes under the pieces in `pieces`.
+fn covered_bytes(saved: &Saved, pieces: &[bool]) -> u64 {
+    let pl = saved.metainfo.piece_length;
+    let mut offset = 0u64;
+    let mut covered = 0u64;
+    for f in &saved.metainfo.files {
+        let (start, end) = (offset, offset + f.length);
+        offset = end;
+        if !saved.selected.contains(&f.index) || start == end {
+            continue;
+        }
+        for piece in start / pl..=(end - 1) / pl {
+            let held = usize::try_from(piece)
+                .ok()
+                .and_then(|i| pieces.get(i))
+                .is_some_and(|&h| h);
+            if held {
+                let (ps, pe) = (piece * pl, (piece + 1) * pl);
+                covered += pe.min(end) - ps.max(start);
+            }
+        }
+    }
+    covered
 }
 
 /// The selected bytes a restart's check finds on disk: the selected
@@ -569,6 +801,7 @@ impl Engine for FakeEngine {
     ) -> Result<(), EngineError> {
         {
             let mut inner = self.begin()?;
+            self.streams.close(torrent);
             let gone = inner.torrents.remove(&torrent);
             let mut removed = gone.is_some();
             // Its own root; one the engine no longer knows, only the root
@@ -668,7 +901,7 @@ impl Engine for FakeEngine {
                     uploaded_bytes: t.saved.as_ref().map_or(0, |s| s.uploaded),
                     download_rate: cap(down, caps.download),
                     upload_rate: cap(up, caps.upload),
-                    peers: 0,
+                    peers: t.peers,
                     seeders: 0,
                     seeding_time: t.saved.as_ref().map_or(Duration::ZERO, |s| s.seeding),
                     seed_limits: inner.limits_of(t),
@@ -703,7 +936,32 @@ impl Engine for FakeEngine {
         Ok(())
     }
 
+    fn stream(&self, torrent: InfoHash, file: usize) -> Result<StreamHandle, EngineError> {
+        let layout = {
+            let inner = self.begin()?;
+            let t = inner.torrents.get(&torrent).ok_or(EngineError::NotFound)?;
+            if t.failure.is_some() {
+                return Err(EngineError::Engine(
+                    "a failed download cannot be streamed".to_owned(),
+                ));
+            }
+            let saved = t.saved.as_ref().ok_or(EngineError::NotFound)?;
+            if !saved.selected.contains(&file) {
+                return Err(EngineError::InvalidSelection);
+            }
+            Layout::new(&saved.metainfo, file).ok_or(EngineError::InvalidSelection)?
+        };
+        let runtime = self.stream_runtime()?;
+        let backend = Arc::new(FakeStream {
+            inner: Arc::downgrade(&self.inner),
+            torrent,
+            layout: layout.clone(),
+        });
+        self.streams.open(&runtime, torrent, file, layout, backend)
+    }
+
     fn shutdown(&self) {
+        self.stop_streams();
         {
             let mut inner = self.lock();
             if !inner.stopped {
@@ -721,6 +979,146 @@ impl Engine for FakeEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .close();
+    }
+}
+
+impl Drop for FakeEngine {
+    fn drop(&mut self) {
+        // A runtime must not be dropped inside another one's tasks.
+        self.stop_streams();
+    }
+}
+
+/// A stream of one of the fake's torrents.
+struct FakeStream {
+    inner: Weak<Mutex<Inner>>,
+    torrent: InfoHash,
+    layout: Layout,
+}
+
+impl FakeStream {
+    fn with<T>(
+        inner: &Weak<Mutex<Inner>>,
+        torrent: InfoHash,
+        f: impl FnOnce(&Torrent) -> T,
+    ) -> Option<T> {
+        let inner = inner.upgrade()?;
+        let inner = inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.stopped {
+            return None;
+        }
+        inner.torrents.get(&torrent).map(f)
+    }
+}
+
+impl Backend for FakeStream {
+    fn cursor(&self) -> Box<dyn Cursor> {
+        Box::new(FakeCursor {
+            inner: self.inner.clone(),
+            torrent: self.torrent,
+            first: self.layout.first_piece(),
+            layout: self.layout.clone(),
+        })
+    }
+
+    fn bytes(&self) -> Arc<dyn Bytes> {
+        Arc::new(FakeBytes {
+            inner: self.inner.clone(),
+            torrent: self.torrent,
+        })
+    }
+
+    fn view(&self) -> View {
+        let first = usize::try_from(self.layout.first_piece()).unwrap_or(usize::MAX);
+        let pieces = self.layout.pieces();
+        Self::with(&self.inner, self.torrent, |t| {
+            let state = match t.state() {
+                TorrentState::Failed(f) => ViewState::Failed(f),
+                TorrentState::Finished(_) => ViewState::Finished,
+                _ if t.metadata_pending => ViewState::Metadata,
+                TorrentState::Checking => ViewState::Checking,
+                TorrentState::Paused => ViewState::Paused,
+                TorrentState::Downloading | TorrentState::Seeding => ViewState::Live,
+            };
+            View {
+                have: (0..pieces)
+                    .map(|rel| t.pieces.get(first.saturating_add(rel)).is_some_and(|&h| h))
+                    .collect(),
+                peers: t.peers,
+                download_rate: if state == ViewState::Live {
+                    t.rates.0
+                } else {
+                    0
+                },
+                state,
+            }
+        })
+        .unwrap_or_else(View::gone)
+    }
+
+    fn prefetch(
+        &self,
+        _permits: Arc<tokio::sync::Semaphore>,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+        None
+    }
+}
+
+/// Waits for the scripted pieces.
+struct FakeCursor {
+    inner: Weak<Mutex<Inner>>,
+    torrent: InfoHash,
+    first: u64,
+    layout: Layout,
+}
+
+impl Cursor for FakeCursor {
+    fn ready(&mut self, pos: u64) -> Ready<'_> {
+        let piece = usize::try_from(self.first)
+            .ok()
+            .and_then(|f| f.checked_add(self.layout.piece_at(pos)));
+        Box::pin(async move {
+            let piece = piece.ok_or_else(|| io::Error::other("no such piece"))?;
+            loop {
+                // Subscribed under the lock the pieces change under, so
+                // no arrival is missed.
+                let mut arrived = FakeStream::with(&self.inner, self.torrent, |t| {
+                    let rx = t.arrivals.0.subscribe();
+                    let held = t.is_finished() || t.pieces.get(piece).is_some_and(|&h| h);
+                    (held, rx)
+                })
+                .ok_or_else(|| io::Error::other("the download is gone"))?;
+                if arrived.0 {
+                    return Ok(());
+                }
+                arrived
+                    .1
+                    .changed()
+                    .await
+                    .map_err(|_| io::Error::other("the download is gone"))?;
+            }
+        })
+    }
+}
+
+/// The scripted content.
+struct FakeBytes {
+    inner: Weak<Mutex<Inner>>,
+    torrent: InfoHash,
+}
+
+impl Bytes for FakeBytes {
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        let data = FakeStream::with(&self.inner, self.torrent, |t| t.data.clone())
+            .flatten()
+            .ok_or(io::ErrorKind::NotFound)?;
+        let at = usize::try_from(at).map_err(io::Error::other)?;
+        let src = at
+            .checked_add(buf.len())
+            .and_then(|end| data.get(at..end))
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(src);
+        Ok(())
     }
 }
 

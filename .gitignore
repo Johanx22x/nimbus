@@ -25,6 +25,9 @@ config.toml
 *.epub
 *.pdf
 
+# Proptest failure seeds: the repository does not keep them.
+*.proptest-regressions
+
 # Editors and OS
 .idea/
 .vscode/

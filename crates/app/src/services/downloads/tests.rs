@@ -1811,6 +1811,9 @@ impl Engine for SlowStop {
     fn set_network(&self, settings: NetworkSettings) -> Result<(), EngineError> {
         self.engine.set_network(settings)
     }
+    fn stream(&self, torrent: InfoHash, file: usize) -> Result<torrent::StreamHandle, EngineError> {
+        self.engine.stream(torrent, file)
+    }
     fn shutdown(&self) {
         let _ = self
             .release
