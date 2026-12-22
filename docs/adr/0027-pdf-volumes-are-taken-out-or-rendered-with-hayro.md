@@ -151,6 +151,17 @@ decided, combining extraction and rendering:
   rendering under small limits.
 - What the library decodes inside image filters (JPX, JBIG2, CCITT) is
   bounded only by the declared image size and the library's own checks.
+- Open: the library builds the whole page list while it opens the
+  file, before the page limit can be checked, and nothing bounds it. Page
+  tree nodes that share one array of direct page dictionaries multiply
+  them: a generated 270 KB file made a million pages, about 620 MB, and a
+  few megabytes would exhaust memory. Closing this needs a limit in
+  hayro-syntax's page-tree walk (upstream, or a patched copy) or opening
+  PDFs in a separate process with a memory limit; both are decisions of
+  their own.
+- Memory per open is the file (at most 1 GiB) plus the object streams
+  the library decodes and keeps (within the guard's 4 GiB), and cover
+  thumbnails open up to four books at once.
 
 ## What would reopen it
 
