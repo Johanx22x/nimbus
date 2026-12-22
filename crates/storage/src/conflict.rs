@@ -958,6 +958,44 @@ mod tests {
         );
     }
 
+    /// A rewatch and a held conflict are about the entry the link points
+    /// at: relinking the same entry keeps them, moving the link to
+    /// another entry or the user unlinking it drops them.
+    #[test]
+    fn a_moved_link_drops_the_old_entrys_rewatch_and_conflict() {
+        let (_dir, store, key, work) = setup();
+        let link = |remote: &str| TrackerLink {
+            work,
+            tracker: key.clone(),
+            remote_id: RemoteId::new(remote).unwrap(),
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+        };
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        store
+            .resolve_sync_conflict(&key, work, Keep::Tracker, Timestamp::from_millis(9))
+            .unwrap();
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        store.set_link(link("10")).unwrap();
+        assert_eq!(store.rewatches(&key).unwrap().get(&work), Some(&12));
+        assert_eq!(store.sync_conflicts(&key).unwrap().len(), 1);
+        store.set_link(link("20")).unwrap();
+        assert_eq!(store.rewatches(&key).unwrap().get(&work), None);
+        assert_eq!(store.sync_conflicts(&key).unwrap(), []);
+
+        store
+            .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
+            .unwrap();
+        assert!(store.unlink_by_user(work, &key).unwrap());
+        assert_eq!(store.sync_conflicts(&key).unwrap(), []);
+    }
+
     #[test]
     fn keeping_a_lower_tracker_value_starts_a_rewatch() {
         let (_dir, store, key, work) = setup();

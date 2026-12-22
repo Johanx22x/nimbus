@@ -2385,3 +2385,88 @@ fn keeping_this_device_adds_a_removed_entry_back() {
             .any(|x| x.media.id == RemoteId(10) && x.progress.count == 3)
     );
 }
+
+/// A pass keeps the tracker's cover of each linked entry with its link,
+/// so it stays once the entry leaves the lists, and follows a new cover.
+#[test]
+fn a_pass_keeps_the_entrys_cover_with_the_link() {
+    let f = fixture();
+    let host = "img.example.test";
+    let url = |path: &str| tracker::ImageUrl::parse(&format!("https://{host}/{path}"), &[host]);
+    let mut lantern = fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        1,
+    );
+    lantern.cover = url("cover/10.png");
+    f.fake.put_entry(lantern.clone());
+    let mut e = engine(&f, true);
+    assert!(e.cycle(now()).links_changed);
+    let work = f.store.works(None).unwrap()[0].id;
+    let key = e.key().clone();
+    let kept = |f: &Fixture| f.store.link_covers(&key).unwrap();
+    assert_eq!(kept(&f), [(work, format!("https://{host}/cover/10.png"))]);
+    assert!(!e.cycle(now()).links_changed, "the same cover: no change");
+
+    lantern.cover = url("cover/10b.png");
+    f.fake.put_entry(lantern);
+    assert!(e.cycle(now()).links_changed, "a new cover");
+    assert_eq!(kept(&f), [(work, format!("https://{host}/cover/10b.png"))]);
+
+    f.fake.remove_entry(MediaKind::Manga, RemoteId(10));
+    e.cycle(now());
+    assert_eq!(
+        kept(&f),
+        [(work, format!("https://{host}/cover/10b.png"))],
+        "kept once the entry leaves the lists"
+    );
+}
+
+/// A work the user unlinked stays unlinked: the next pass does not link
+/// it again by its title. Linking it again by hand lifts that, so a
+/// later unlink that was not the user's lets title matching link it.
+#[test]
+fn a_work_the_user_unlinked_is_not_linked_again_by_title() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        1,
+    ));
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let key = e.key().clone();
+    let work = f.store.works(None).unwrap()[0].id;
+    let linked = |f: &Fixture| f.store.link(work, &key).unwrap().map(|l| l.remote_id);
+    assert_eq!(linked(&f), Some(convert::to_domain_remote(RemoteId(10))));
+
+    assert!(f.store.unlink_by_user(work, &key).unwrap());
+    e.cycle(now());
+    assert_eq!(linked(&f), None, "the user's unlink sticks");
+    e.cycle(now());
+    assert_eq!(linked(&f), None, "and keeps sticking");
+
+    f.store
+        .set_link(TrackerLink {
+            work,
+            tracker: key.clone(),
+            remote_id: convert::to_domain_remote(RemoteId(10)),
+            status: None,
+            score: None,
+            remote_progress: None,
+            synced_at: None,
+        })
+        .unwrap();
+    assert!(f.store.auto_link_off(&key).unwrap().is_empty(), "lifted");
+    assert!(f.store.remove_link(work, &key).unwrap());
+    e.cycle(now());
+    assert_eq!(
+        linked(&f),
+        Some(convert::to_domain_remote(RemoteId(10))),
+        "title matching links it again"
+    );
+}

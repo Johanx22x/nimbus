@@ -85,6 +85,7 @@ outside the main workspace with its own lock file:
 | `anime_release` | Anime release names: parse, bounds, the input cap, the title's normal form (`parser`) |
 | `cbz` | A ZIP of images: open, page list, every page (`reader`) |
 | `epub` | An EPUB: package, spine, page markup, every page (`reader`) |
+| `pdf` | A PDF under small limits: the stream guard, parse, page tree, the first page taken out or rendered and decoded (`reader`) |
 | `image_decode` | One image, through the reader's and the app's decoders |
 | `thumb_header` | A thumbnail file's header (`app`, `images::thumbs`) |
 | `tracker_response` | Every read of the tracker adapter, from one canned body |

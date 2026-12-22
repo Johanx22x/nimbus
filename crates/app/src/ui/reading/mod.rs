@@ -291,6 +291,8 @@ struct Session {
     finished: bool,
     /// The mode last remembered for the work.
     mode: Mode,
+    /// The settings' default fit the reader's fits were last read with.
+    default_fit: PageFit,
     _subscriptions: [Subscription; 2],
 }
 
@@ -327,6 +329,8 @@ impl Reading {
         .detach();
         // A window closed without quitting drops the session here.
         cx.on_release(Self::save_now).detach();
+        // A new default fit in Settings reaches the reader open now.
+        cx.observe_global::<Prefs>(Self::prefs_changed).detach();
         Self {
             services,
             images,
@@ -564,6 +568,7 @@ impl Reading {
             index: open.index,
             finished: false,
             mode,
+            default_fit: defaults.fit,
             _subscriptions: [events, changes],
         });
         if full {
@@ -602,6 +607,19 @@ impl Reading {
             }
         }
         cx.notify();
+    }
+
+    /// The settings changed: a new default fit gives the open reader the
+    /// fits a new session would open with.
+    fn prefs_changed(&mut self, cx: &mut Context<Self>) {
+        let settings = Prefs::settings(cx);
+        let fit = settings.reader.fit;
+        let Some(s) = self.session.as_mut().filter(|s| s.default_fit != fit) else {
+            return;
+        };
+        s.default_fit = fit;
+        let fits = layout_of(&settings.reader_layout, fit_of(fit)).fits;
+        s.view.update(cx, |v, cx| v.set_fits(fits, cx));
     }
 
     /// Remembers the mode the reader is in for the work, once it changes.

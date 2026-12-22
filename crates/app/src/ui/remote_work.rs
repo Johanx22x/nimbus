@@ -161,9 +161,9 @@ impl TrackedHost for RemoteWorkView {
                 id: media.id,
             };
             let cover = covers::best(&d.card.cover);
-            self.services.update(cx, |s, _| {
+            self.services.update(cx, |s, cx| {
                 s.note_work(&media);
-                s.note_cover(key, cover);
+                s.note_cover(key, cover, cx);
             });
         }
     }

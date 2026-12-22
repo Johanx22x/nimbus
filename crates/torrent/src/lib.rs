@@ -35,6 +35,7 @@ pub mod seeding;
 pub mod session;
 pub mod stream;
 mod subscribers;
+pub mod trackers;
 
 pub use bencode::DecodeError;
 pub use engine::{

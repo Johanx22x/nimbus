@@ -25,7 +25,9 @@ use torrent::{
     NetworkSettings, RateLimits, Ratio, RemoveData, SeedEnd, SeedLimits, Source, TorrentState,
 };
 
-use common::{B, PIECE, d, enc, fixture, offline, s, tree, v1_single, v2_single, wait_for};
+use common::{
+    B, PIECE, d, enc, fixture, fixture_with, offline, s, tree, v1_single, v2_single, wait_for,
+};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -807,6 +809,74 @@ fn seeding_overrides_and_stop(kind: Kind) {
     }
 }
 
+/// A private torrent (BEP 27) is read as private, reaches the engine as
+/// private, and has no ratio limit by default while the time limit
+/// stays; its own limits and a default of no seeding still apply.
+fn private_torrents_have_no_ratio_limit_by_default(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits::DEFAULT,
+        ..offline()
+    };
+    let engine = open_with(kind, &root, &network, &clock);
+    let private = inspect(&*engine, &fixture_with(46, true).torrent);
+    let public = inspect(&*engine, &fixture(47).torrent);
+    assert!(private.private);
+    assert!(!public.private);
+    let own = SeedLimits {
+        ratio: Some(Ratio::from_hundredths(300)),
+        time: None,
+    };
+    let mut hashes = Vec::new();
+    for (meta, seeding) in [
+        (private.clone(), None),
+        (public, None),
+        (private, Some(own)),
+    ] {
+        if seeding.is_some() {
+            // The same private torrent again, now with its own limits.
+            engine
+                .remove(hashes[0], RemoveData::Delete)
+                .expect("remove");
+        }
+        let all: Vec<usize> = (0..meta.files.len()).collect();
+        hashes.push(
+            engine
+                .add(AddRequest {
+                    seeding,
+                    ..request(meta, &all, true)
+                })
+                .expect("add"),
+        );
+    }
+    let stats = |hash| wait_for(&*engine, hash, SHORT, "listed", |_| true);
+    let p = stats(hashes[2]);
+    assert!(p.private);
+    assert_eq!(p.seed_limits, own, "its own limits win");
+    let q = stats(hashes[1]);
+    assert!(!q.private);
+    assert_eq!(q.seed_limits, SeedLimits::DEFAULT);
+    engine.set_seeding(hashes[2], None).expect("default");
+    let p = wait_for(&*engine, hashes[2], SHORT, "private default", |s| {
+        s.seed_limits.ratio.is_none()
+    });
+    assert_eq!(p.seed_limits.time, SeedLimits::DEFAULT.time);
+
+    // A default of no seeding is not overridden.
+    engine
+        .set_network(NetworkSettings {
+            seeding: SeedLimits::NONE,
+            ..network.clone()
+        })
+        .expect("live");
+    wait_for(&*engine, hashes[2], SHORT, "no seeding", |s| {
+        s.seed_limits == SeedLimits::NONE
+    });
+    engine.shutdown();
+}
+
 /// Rate caps: 0 is no cap, a cap below one block is raised to one, and
 /// caps apply without restarting anything.
 fn rate_limits_are_checked_and_apply_live(kind: Kind) {
@@ -969,7 +1039,47 @@ contract!(
     rate_limits_are_checked_and_apply_live,
     huge_saved_counts_saturate,
     a_finish_saved_late_is_still_final,
+    private_torrents_have_no_ratio_limit_by_default,
 );
+
+/// A private torrent seeds past the default ratio and stops at the
+/// default time instead.
+#[test]
+fn fake_private_torrent_seeds_past_the_ratio_until_the_time() {
+    let temp = tempfile::tempdir().expect("temp");
+    let clock = Arc::new(ManualClock::new());
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let fake = FakeEngine::with_root(&temp.path().join("engine"))
+        .expect("fake")
+        .with_clock(dyn_clock);
+    fake.set_network(NetworkSettings {
+        seeding: SeedLimits::DEFAULT,
+        ..offline()
+    })
+    .expect("settings");
+    let meta = inspect(&fake, &fixture_with(48, true).torrent);
+    let hash = fake.add(request(meta, &[0], false)).expect("add");
+    fake.complete(hash).expect("complete");
+    let size = wait_for(&fake, hash, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    })
+    .selected_bytes;
+    fake.add_uploaded(hash, size * 5).expect("upload");
+    std::thread::sleep(Duration::from_millis(300));
+    let stats = wait_for(&fake, hash, SHORT, "counted", |s| {
+        s.uploaded_bytes == size * 5
+    });
+    assert_eq!(
+        stats.state,
+        TorrentState::Seeding,
+        "ratio 5 does not end it"
+    );
+    clock.advance(SeedLimits::DEFAULT.time.expect("a time limit"));
+    wait_for(&fake, hash, SHORT, "time reached", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Time)
+    });
+    fake.shutdown();
+}
 
 /// The ratio counts uploads over every run, and the fake's rates are
 /// held to the caps (the real engine's caps are in the swarm tests).
@@ -1177,4 +1287,97 @@ fn lan_peers_are_refused_unless_allowed() {
         !calls_peer(false, Duration::from_secs(3)),
         "refused: the peer is never called"
     );
+}
+
+/// Whether a peer at `from` that knows the torrent gets the engine's
+/// handshake back from a listener on every interface of `listen`'s
+/// family, within `within`. librqbit answers a handshake for a torrent
+/// it has and closes the connection otherwise.
+fn answers_inbound(
+    allow_lan: bool,
+    listen: std::net::IpAddr,
+    from: std::net::IpAddr,
+    within: Duration,
+) -> bool {
+    use std::io::{Read as _, Write as _};
+    let temp = tempfile::tempdir().expect("temp");
+    let port = std::net::TcpListener::bind((listen, 0))
+        .and_then(|l| l.local_addr())
+        .expect("a free port")
+        .port();
+    let engine = common::session(
+        &temp.path().join("engine"),
+        NetworkSettings {
+            listen: Listen::On {
+                address: listen,
+                ports: port..=port,
+            },
+            allow_lan,
+            ..offline()
+        },
+    );
+    let meta = inspect(&engine, &fixture(12).torrent);
+    let Some(domain::download::InfoHash::V1(hash)) = meta.info_hashes.v1() else {
+        unreachable!("the fixture is v1")
+    };
+    engine.add(request(meta, &[0], false)).expect("add");
+    let mut hello = vec![19];
+    hello.extend_from_slice(b"BitTorrent protocol");
+    hello.extend_from_slice(&[0; 8]);
+    hello.extend_from_slice(&hash);
+    hello.extend_from_slice(b"-XX0000-000000000000");
+    let end = Instant::now() + within;
+    while Instant::now() < end {
+        if let Ok(mut peer) =
+            std::net::TcpStream::connect_timeout(&SocketAddr::new(from, port), SHORT)
+        {
+            peer.set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("timeout");
+            let mut answer = [0; 68];
+            if peer.write_all(&hello).is_ok()
+                && peer.read_exact(&mut answer).is_ok()
+                && answer[28..48] == hash
+            {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// A listener on every interface takes the LAN rule with it: a peer on
+/// a local address gets no answer unless the LAN is allowed, through an
+/// IPv4 listener, and through the dual-stack one, where an IPv4 peer
+/// arrives as an IPv4-mapped IPv6 address. The same peer is answered
+/// once allowed, so the refusal is the blocklist's doing.
+#[test]
+fn lan_peers_cannot_connect_in_unless_allowed() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    assert!(answers_inbound(true, v4, loopback, SHORT), "allowed, IPv4");
+    assert!(
+        !answers_inbound(false, v4, loopback, Duration::from_secs(3)),
+        "refused, IPv4"
+    );
+    if std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).is_err() {
+        return;
+    }
+    let both = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    assert!(
+        answers_inbound(true, both, loopback, SHORT),
+        "allowed, mapped"
+    );
+    assert!(
+        !answers_inbound(false, both, loopback, Duration::from_secs(3)),
+        "refused, mapped"
+    );
+    let v6_loopback = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    if answers_inbound(true, both, v6_loopback, SHORT) {
+        assert!(
+            !answers_inbound(false, both, v6_loopback, Duration::from_secs(3)),
+            "refused, IPv6"
+        );
+    }
 }

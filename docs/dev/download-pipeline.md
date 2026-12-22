@@ -78,7 +78,9 @@ Everything is validated before the engine uses it.
 
 ## 5. Select
 
-The user chooses files. Readable files the library lacks start selected.
+The user chooses files. Readable files the library lacks start selected;
+RAR, 7z and tar archives count as readable when the system has `bsdtar`
+(ADR 0028).
 
 | Type | Where | Role |
 |---|---|---|
@@ -101,6 +103,7 @@ on every start.
 | `FakeEngine` (feature `test-support`) | `crates/torrent/src/fake.rs` | In-memory engine with a scripted swarm |
 | engine root, `.state/` | `crates/torrent/src/root.rs` | One folder per info hash; our own saved state |
 | LAN blocklist | `crates/torrent/src/lan.rs` | Keeps peers off the local network unless allowed |
+| `trackers`, the tracker hooks | `crates/torrent/src/trackers.rs`, `vendor/librqbit-tracker-comms/` | HTTP announces through our own client, and the LAN rule for tracker addresses (ADR 0029) |
 | `SeedLimits`, `seeding_done` | `crates/torrent/src/seeding.rs` | When seeding stops (ADR 0019) |
 | `DownloadService`, `needs_engine`, `next_state`, `FailureReason` | `crates/app/src/services/downloads.rs` | Engine events into the database; restart and reconcile |
 | `Store::download_*` | `crates/storage/src/download.rs` | The `downloads`, `download_files` and `download_folders` tables (schema V8, anime fields in V9, `schema.rs`) |
@@ -118,6 +121,7 @@ its own copy.
 |---|---|---|
 | `Placement`, `PlacementSetup`, `Placed`, `PlaceError`, `Link` | `crates/app/src/services/placement.rs` | Check, copy (`FICLONE` or bytes), `RENAME_NOREPLACE`; intent then placed records; reconcile; scan; link |
 | `Disk`, `SystemDisk` | `crates/app/src/services/placement.rs` | Free space and block clones, faked in tests |
+| `Repacker`, `Tool`, `Limits`, `sniff`, `Repackers` | `crates/app/src/services/repack.rs`, `repack/tool.rs`, `repack/tar.rs` | RAR, 7z and tar archives repacked as a CBZ through `bsdtar` in a separate process (ADR 0028); `Repackers` gives placement the system's, or a test's |
 | `names::clean` and the work and book names | `crates/app/src/services/placement/names.rs` | Our names for library folders and files |
 | `LibraryCopy` (trait) | `crates/app/src/services/downloads.rs` | Deleting the library copy on removal, implemented by `Placement` |
 | `BookLimits`, `ImageLimits` | `crates/reader/` | The check before placing |
