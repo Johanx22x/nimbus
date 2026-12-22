@@ -2661,8 +2661,18 @@ fn a_bucket_rendered_once_is_found_again_in_the_cache(cx: &mut TestAppContext) {
     assert_eq!(rig.drawn_size(0), base);
     rig.zoom_device(2.0);
     rig.rest(sharp::SHARPEN_DELAY);
-    assert!(rig.drawn_size(0).w > base.w);
+    let two = rig.drawn_size(0);
+    assert!(two.w > base.w);
     assert_eq!(at.lock().unwrap().len(), 1, "rendered once");
+    // Another bucket is a render of its own, and sharper.
+    rig.zoom_device(3.0);
+    rig.rest(sharp::SHARPEN_DELAY);
+    assert!(rig.drawn_size(0).w > two.w);
+    assert_eq!(at.lock().unwrap().len(), 2);
+    rig.zoom_device(2.0);
+    rig.rest(sharp::SHARPEN_DELAY);
+    assert_eq!(rig.drawn_size(0), two);
+    assert_eq!(at.lock().unwrap().len(), 2, "each bucket once");
 }
 
 #[gpui::test]
@@ -2689,4 +2699,69 @@ fn stored_page_images_are_never_rendered_again(cx: &mut TestAppContext) {
     rig.rest(sharp::SHARPEN_DELAY * 2);
     assert!(at.lock().unwrap().is_empty());
     assert_eq!(rig.drawn_size(0), Extent::new(40.0, 60.0));
+}
+
+#[gpui::test]
+fn a_sharper_page_is_kept_while_shown_and_let_go_once_turned(cx: &mut TestAppContext) {
+    let (mut rig, _) = open_pdf(cx);
+    let base = rig.drawn_size(0);
+    rig.zoom_device(2.0);
+    rig.rest(sharp::SHARPEN_DELAY);
+    assert!(rig.drawn_size(0).w > base.w);
+    // Reading on around it keeps it.
+    rig.update(ReaderView::prefetch);
+    assert!(rig.drawn_size(0).w > base.w, "kept while shown");
+    rig.update(ReaderView::next);
+    assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.sharp_bucket(0)), None);
+}
+
+/// A book whose pages fail their first read only.
+struct FailsOnce {
+    inner: FakeBook,
+    failed: std::sync::Mutex<std::collections::HashSet<usize>>,
+}
+
+impl PageSource for FailsOnce {
+    fn pages(&self) -> &[Page] {
+        self.inner.pages()
+    }
+
+    fn read_page(&self, index: usize) -> Result<Vec<u8>, ReaderError> {
+        if self.failed.lock().unwrap().insert(index) {
+            return Err(ReaderError::Io(std::io::Error::other("not yet")));
+        }
+        self.inner.read_page(index)
+    }
+}
+
+#[gpui::test]
+fn trying_a_failed_page_again_can_show_it(cx: &mut TestAppContext) {
+    let source = FailsOnce {
+        inner: FakeBook::new(3),
+        failed: std::sync::Mutex::default(),
+    };
+    let mut rig = open(cx, source, 0, Mode::Single);
+    assert_eq!(rig.state(0).error(), Some(PageError::Unreadable));
+    rig.update(|reader, cx| reader.retry(0, cx));
+    rig.state(0);
+    assert!(rig.state(0).is_ready(), "read anew");
+}
+
+#[gpui::test]
+fn the_device_scale_counts_in_the_size_drawn(cx: &mut TestAppContext) {
+    let (mut rig, _) = open_pdf(cx);
+    let wanted = |rig: &mut Rig<'_>, device: f32| {
+        rig.cx.update(|_, cx| {
+            rig.reader.update(cx, |r, _| {
+                // One image pixel per logical pixel, on a display of
+                // `device` pixels per logical pixel.
+                r.zoom = 1.0;
+                r.device_scale = device;
+                r.sharp_wanted()
+            })
+        })
+    };
+    assert_eq!(wanted(&mut rig, 1.0), []);
+    assert_eq!(wanted(&mut rig, 2.0), [(0, 2)]);
+    assert_eq!(wanted(&mut rig, 4.0), [(0, 4)]);
 }

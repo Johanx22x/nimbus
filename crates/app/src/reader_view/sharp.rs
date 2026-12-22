@@ -274,7 +274,14 @@ mod tests {
             bucket(BASE, Extent::new(440.0, 660.0), 16_384, SHARP_PIXELS),
             None
         );
-        assert_eq!(bucket(Extent::default(), BASE, 16_384, SHARP_PIXELS), None);
+        // A size not known yet, on either side.
+        for unknown in [
+            Extent::default(),
+            Extent::new(0.0, 600.0),
+            Extent::new(400.0, 0.0),
+        ] {
+            assert_eq!(bucket(unknown, BASE, 16_384, SHARP_PIXELS), None);
+        }
     }
 
     #[test]
