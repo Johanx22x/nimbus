@@ -192,6 +192,13 @@ impl UrlTemplate {
         })
     }
 
+    /// The scheme, host and port the template requests, as
+    /// `https://host[:port]`: they never depend on a value.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
     /// The template as given (trimmed), for storing in the configuration.
     /// It may hold a key the user typed in literally: do not log it.
     #[must_use]

@@ -22,6 +22,7 @@
 
 pub mod feed;
 mod limits;
+pub mod link;
 pub mod size;
 pub mod template;
 mod text;
