@@ -22,8 +22,8 @@ pub mod process;
 
 pub use clock::{COVER_SLACK, OVERRUN_SECS, Sample, WatchClock, WatchProgress};
 pub use contract::{
-    Control, EndReason, ExternalTrack, Failure, LoadId, Location, Media, MediaError, Player,
-    PlayerError, PlayerEvent, SeekTo, Snapshot,
+    Control, EndReason, ExternalTrack, Failure, LoadId, Location, MAX_EXTERNAL_TRACKS, Media,
+    MediaError, Player, PlayerError, PlayerEvent, SeekTo, Snapshot,
 };
 pub use fake::{Call, FAKE_TICK, FakeMedia, FakeOutcome, FakePlayer};
 pub use mpv::{MpvPlayer, PUBLISH_EVERY};
