@@ -710,3 +710,64 @@ fn the_keyboard_walks_the_section_in_order(cx: &mut TestAppContext) {
         assert!(check(&prefs), "{selector} is next and Space flips it");
     }
 }
+
+/// The ring a keyboard focus draws lies whole inside the section, at
+/// the narrowest width, around every switch and button.
+#[gpui::test]
+fn the_focus_ring_shows_whole_around_switches_and_buttons(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.cx.simulate_resize(size(px(360.0), px(1200.0)));
+    s.cx.update(|window, _| window.activate_window());
+    let ring_inside = |s: &mut Screen<'_>, selector: &str| {
+        assert!(
+            s.cx.update(|window, _| window.last_input_was_keyboard()),
+            "{selector}: a keyboard focus, which shows the ring"
+        );
+        let section = s.drawn("network").expect("drawn");
+        let b = s
+            .drawn(selector)
+            .unwrap_or_else(|| panic!("{selector} is not drawn"));
+        let ring = crate::ui::FOCUS_RING;
+        assert!(
+            b.left() - ring >= section.left() - px(0.01)
+                && b.right() + ring <= section.right() + px(0.01)
+                && b.top() - ring >= section.top() - px(0.01),
+            "{selector}: the ring of {b:?} leaves {section:?}"
+        );
+    };
+    let ratio = s
+        .network
+        .read_with(s.cx, |n, _| n.field(Number::Ratio).clone());
+    s.cx.update(|window, cx| {
+        window.focus(&gpui::Focusable::focus_handle(ratio.read(cx), cx), cx);
+    });
+    s.cx.simulate_keystrokes("shift-tab");
+    ring_inside(&mut s, "network-folder-change");
+    press(&mut s, "enter");
+    assert!(s.cx.did_prompt_for_paths(), "the ring was on Change…");
+    s.cx.simulate_path_prompt_response(|_| None);
+    s.cx.run_until_parked();
+
+    s.tab(Tab::Connection);
+    s.click("network-listen:false");
+    let port_to = s
+        .network
+        .read_with(s.cx, |n, _| n.field(Number::PortTo).clone());
+    s.cx.update(|window, cx| {
+        window.focus(&gpui::Focusable::focus_handle(port_to.read(cx), cx), cx);
+    });
+    for (selector, flipped) in [
+        ("network-upnp:false", "network-upnp:true"),
+        ("network-dht:false", "network-dht:true"),
+        ("network-trackers:true", "network-trackers:false"),
+        ("network-lan:false", "network-lan:true"),
+    ] {
+        s.cx.simulate_keystrokes("tab");
+        ring_inside(&mut s, selector);
+        press(&mut s, "space");
+        assert!(
+            s.drawn(flipped).is_some(),
+            "the ring was on {selector}: Space flipped it"
+        );
+    }
+}

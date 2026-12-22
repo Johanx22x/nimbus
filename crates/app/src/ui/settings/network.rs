@@ -13,6 +13,8 @@
 //!   is not says why under its field and nothing is applied;
 //! - a rate cap the engine raised (below 16 KiB/s, ADR 0019) is shown,
 //!   and saved, as the engine reports it.
+//! - a change the engine refuses is said once, above the tabs, and
+//!   undone: the saved choices and the fields go back to those in force.
 //!
 //! A new downloads folder takes the downloads started after it; the
 //! service refuses the move while any download still lives in the old
