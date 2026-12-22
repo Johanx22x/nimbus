@@ -737,6 +737,60 @@ fn a_companions_clash_keeps_its_language_and_its_video() {
     }
 }
 
+/// The folder of a video placed before a crash, gone or made a link by
+/// the user since: its companion is left in the engine's copy, and the
+/// rest of the download is still placed, rather than every later run
+/// failing on that folder.
+#[test]
+fn a_companion_whose_videos_folder_went_is_left_and_the_rest_placed() {
+    for replace in [false, true] {
+        let fx = Fx::new();
+        let id = fx.add_anime(
+            20,
+            Some("Example Anime"),
+            None,
+            &[
+                ("Example Anime S2 - 05.mkv", Media::Mkv),
+                ("Example Anime S2 - 05.en.ass", Media::Ass),
+                ("Example Anime - 06.mkv", Media::Mkv),
+            ],
+        );
+        fs::create_dir_all(fx.anime().join("Example Anime")).unwrap();
+        if replace {
+            let elsewhere = fx.dir.path().join("elsewhere");
+            fs::create_dir_all(&elsewhere).unwrap();
+            symlink(&elsewhere, fx.anime().join("Example Anime/Season 02")).unwrap();
+        }
+        // Placed before a crash; its folder is not there any more.
+        let video = Path::new("Example Anime/Season 02/Example Anime - S02E05.mkv");
+        fx.store.download_intend_placement(id, 0, video).unwrap();
+        fx.store
+            .download_mark_file(
+                id,
+                0,
+                domain::download::Placement::Placed(PlacedFile {
+                    path: video.to_owned(),
+                    modified: Timestamp::from_millis(3),
+                    hash: ContentHash::from_bytes([1; 32]),
+                }),
+            )
+            .unwrap();
+        let placed = fx.placement.place(id).unwrap();
+        let files = fx.files(id);
+        assert_eq!(files[1].status, FileStatus::Unreadable, "replace {replace}");
+        assert_eq!(files[2].status, FileStatus::Placed, "replace {replace}");
+        assert_eq!(placed.placed, 2, "replace {replace}");
+        if replace {
+            let elsewhere = fx.dir.path().join("elsewhere");
+            assert_eq!(
+                fs::read_dir(elsewhere).unwrap().count(),
+                0,
+                "never followed"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_video_copied_before_a_crash_is_confirmed_and_its_part_goes() {
     let fx = Fx::new();

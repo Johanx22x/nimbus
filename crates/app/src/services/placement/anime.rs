@@ -39,6 +39,7 @@ use domain::library::{CompanionRole, Number};
 use domain::media;
 use parser::anime;
 use parser::manga::Confidence;
+use rustix::io::Errno;
 
 use super::names::{self, EpisodeNumbers};
 use super::{
@@ -347,7 +348,16 @@ impl Placement {
         if !within_work(&dir_rel, job.work_name) {
             return self.mark_unreadable(id, f.index);
         }
-        let dir = open_rel_dir(job.root, &dir_rel).map_err(errno("open a work folder"))?;
+        let dir = match open_rel_dir(job.root, &dir_rel) {
+            Ok(dir) => dir,
+            // The video's folder went, or something else has its name now,
+            // since the video was placed: the companion stays in the
+            // engine's copy, and the rest is placed.
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => {
+                return self.mark_unreadable(id, f.index);
+            }
+            Err(e) => return Err(errno("open a work folder")(e)),
+        };
         self.place_named(job, f, &source, &dir, &dir_rel, |n| {
             names::attempt(&names::companion(&video_stem, suffix, n), 1, &ext)
         })
