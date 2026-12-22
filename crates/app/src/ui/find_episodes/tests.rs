@@ -86,6 +86,7 @@ fn request(target: RemoteId) -> OpenFindEpisodes {
         episodes: None,
         episode: None,
         unsure: false,
+        auto: None,
         from: None,
     }
 }
@@ -684,4 +685,89 @@ fn a_reading_of_one_episode_names_it() {
         span(SEASON_2, EpisodeRange::single(ep)),
     ]);
     assert_eq!(single(&two, SEASON_1), None);
+}
+
+/// One-click Play for episode 4, English subtitles wanted.
+fn auto_request() -> OpenFindEpisodes {
+    let mut r = request(SEASON_1);
+    r.episode = EpisodeNumber::whole(4);
+    r.auto = Some(crate::feeds::find::anime::play::PlayPrefs::default());
+    r
+}
+
+#[gpui::test]
+fn one_click_play_plays_the_pick_without_showing_the_list(cx: &mut TestAppContext) {
+    globals(cx, "en");
+    let feeds = Feeds::new();
+    let feed = anime_feed(
+        &feeds,
+        &[
+            ("[Example Subs] Example Anime - 04 [720p][Sub EN]", 40),
+            ("[Example Subs] Example Anime - 04 [1080p][Sub EN]", 30),
+            ("[Example Subs] Example Anime - 05 [1080p][Sub EN]", 50),
+        ],
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let p = open_with(auto_request(), backend(&feeds, None, reads), 1280.0, cx);
+    let events = p.events();
+    let [FindEpisodesEvent::Play(pick)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert!(pick.auto, "picked on its own");
+    assert_eq!(pick.picked.feed, feed);
+    assert!(
+        pick.picked.release.item.title.contains("1080p"),
+        "the quality preferred"
+    );
+    assert_eq!(pick.episode, EpisodeNumber::whole(4));
+    assert!(!p.view.read_with(p.cx, |v, _| v.picking()));
+    assert!(!p.view.read_with(p.cx, |v, _| v.request().unsure));
+}
+
+#[gpui::test]
+fn one_click_play_with_nothing_sure_shows_the_list_unsure(cx: &mut TestAppContext) {
+    globals(cx, "en");
+    let feeds = Feeds::new();
+    // Too few seeders.
+    anime_feed(
+        &feeds,
+        &[("[Example Subs] Example Anime - 04 [1080p][Sub EN]", 2)],
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut p = open_with(auto_request(), backend(&feeds, None, reads), 1280.0, cx);
+    assert_eq!(p.events(), vec![FindEpisodesEvent::Choose]);
+    assert!(!p.view.read_with(p.cx, |v, _| v.picking()));
+    assert!(p.view.read_with(p.cx, |v, _| v.request().unsure));
+    p.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(p.drawn("find-ep-unsure"), "No sure match");
+    // Searching again does not pick again.
+    p.view.update(p.cx, FindEpisodes::search);
+    p.settle();
+    assert_eq!(p.events(), vec![FindEpisodesEvent::Choose]);
+}
+
+#[gpui::test]
+fn one_click_play_waits_for_every_feed(cx: &mut TestAppContext) {
+    globals(cx, "en");
+    let feeds = Feeds::new();
+    anime_feed(
+        &feeds,
+        &[("[Example Subs] Example Anime - 04 [1080p][Sub EN]", 30)],
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let p = open_with(auto_request(), backend(&feeds, None, reads), 1280.0, cx);
+    // Picking never happens while a feed is still out.
+    let running = AnimeResults::default();
+    assert!(running.running());
+    let mut r = p.view.read_with(p.cx, |v, _| v.request().clone());
+    assert_eq!(r.auto, None, "taken once the search ended");
+    r.auto = Some(crate::feeds::find::anime::play::PlayPrefs::default());
+    p.view.update(p.cx, |v, cx| {
+        v.request = r;
+        v.results = running;
+        v.settle_auto(cx);
+        assert!(v.picking());
+    });
 }

@@ -1076,6 +1076,7 @@ mod anime {
                 have,
                 reading: None,
                 wanted,
+                auto: false,
             })),
         }
     }
@@ -1391,5 +1392,77 @@ mod anime {
         // No fonts, no row.
         let none = AnimeChoice::download(&single(8), context);
         assert!(!anime_rows(&none).contains(&AnimeRow::Fonts));
+    }
+
+    /// One-click Play's pick, wanting `wanted`.
+    fn auto_request(
+        feed: &crate::feeds::FeedId,
+        m: &Metainfo,
+        wanted: Option<EpisodeNumber>,
+    ) -> OpenFiles {
+        let mut r = request(feed, m, Mode::Play, wanted);
+        if let Some(a) = r.anime.as_mut() {
+            a.auto = true;
+        }
+        r
+    }
+
+    #[gpui::test]
+    fn one_click_play_starts_the_wanted_episode_of_a_batch_unseen(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(2);
+        downloads.publish(&m);
+        let mut d = open(
+            auto_request(&feed, &m, Some(ep(5))),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        assert!(d.view.read_with(d.cx, |v, _| v.unattended()), "reading");
+        d.settle("started", |v| v.started);
+        assert!(d.view.read_with(d.cx, |v, _| v.unattended()), "started");
+        let events = d.events.borrow().clone();
+        let [FilesEvent::Play(started)] = events.as_slice() else {
+            panic!("one play: {events:?}");
+        };
+        assert_eq!(started.files.episode, Some(ep(5)));
+    }
+
+    #[gpui::test]
+    fn one_click_play_shows_the_files_when_the_episode_is_not_there(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(2);
+        downloads.publish(&m);
+        let mut d = open(
+            auto_request(&feed, &m, Some(ep(9))),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.choosing();
+        assert_eq!(d.starts(), 0);
+        assert!(!d.view.read_with(d.cx, |v, _| v.unattended()));
+    }
+
+    #[gpui::test]
+    fn one_click_play_shows_the_notice_the_first_time(cx: &mut TestAppContext) {
+        globals(cx, false);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(2);
+        downloads.publish(&m);
+        let mut d = open(
+            auto_request(&feed, &m, Some(ep(5))),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.settle("the notice", |v| *v.step() == Step::Notice);
+        assert!(!d.view.read_with(d.cx, |v, _| v.unattended()));
+        assert_eq!(d.starts(), 0);
     }
 }

@@ -254,9 +254,13 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find.is_some() {
+        // A one-click Play still picking on its own gives way to what the
+        // user asks for now.
+        if self.find.is_some() && !self.unattended(cx) {
             return;
         }
+        self.close_find(cx);
+        let auto = open.auto.is_some();
         let s = self.services.read(cx);
         let chain = s.catalog().cloned().map(|catalog| {
             let read: super::find_episodes::ChainReader = Arc::new(move |id| {
@@ -275,7 +279,13 @@ impl AppRoot {
             progress: s.anime_progress(),
         };
         self.find_from.clone_from(&open.from);
+        let back = open.from.clone().filter(|_| auto);
         let panel = cx.new(|cx| FindEpisodes::new(open, backend, window, cx));
+        // Picking on its own, it is not shown: focus stays where it was.
+        if let Some(back) = back {
+            window.focus(&back, cx);
+        }
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
             &panel,
             window,
@@ -291,6 +301,13 @@ impl AppRoot {
                         .update(cx, |s, cx| s.show(super::settings::Section::Feeds, cx));
                     this.navigate(Route::Settings, cx);
                     this.leave_find(true, window, cx);
+                }
+                FindEpisodesEvent::Choose => {
+                    if let Some((Finder::Episodes(panel), _)) = &this.find {
+                        let focus = panel.read(cx).query_focus(cx);
+                        window.focus(&focus, cx);
+                    }
+                    cx.notify();
                 }
                 FindEpisodesEvent::Close => this.leave_find(false, window, cx),
             },
@@ -341,6 +358,7 @@ impl AppRoot {
                 have,
                 reading: pick.reading,
                 wanted: pick.episode,
+                auto: pick.auto && mode == Mode::Play,
             })),
         };
         self.show_files(open, backend, window, cx);
@@ -419,6 +437,13 @@ impl AppRoot {
         // The button pressed in the finder, before the dialog takes focus.
         let pressed = window.focused(cx);
         let view = cx.new(|cx| FileSelection::new(open, backend, window, cx));
+        // One-click Play reads the files unseen: focus stays where it was.
+        if view.read(cx).unattended()
+            && let Some(back) = &pressed
+        {
+            window.focus(back, cx);
+        }
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(
             &view,
             window,
@@ -455,6 +480,17 @@ impl AppRoot {
         if let Some((panel, _)) = self.find.take() {
             panel.stop(cx);
             cx.notify();
+        }
+    }
+
+    /// One-click Play is picking a release or reading its files on its
+    /// own: neither dialog is shown.
+    #[must_use]
+    pub fn unattended(&self, cx: &App) -> bool {
+        match (&self.files, &self.find) {
+            (Some((files, _)), _) => files.read(cx).unattended(),
+            (None, Some((Finder::Episodes(panel), _))) => panel.read(cx).picking(),
+            _ => false,
         }
     }
 
@@ -1311,9 +1347,11 @@ impl AppRoot {
         &self,
         d: gpui::Stateful<gpui::Div>,
         theme: &Theme,
+        cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
         let files = self.files.as_ref().map(|(view, _)| view.clone());
-        d.when_some(self.find.clone(), |d, (panel, _)| {
+        let shown = self.find.clone().filter(|_| !self.unattended(cx));
+        d.when_some(shown, |d, (panel, _)| {
             let backdrop = div()
                 .id("find-backdrop")
                 .debug_selector(|| "find-backdrop".into())
@@ -1597,7 +1635,7 @@ impl Render for AppRoot {
                         .child(dialog),
                 )
             })
-            .map(|d| self.dialog_layers(d, &theme))
+            .map(|d| self.dialog_layers(d, &theme, cx))
             .when_some(self.palette.clone(), |d, palette| {
                 d.child(Self::palette_overlay(palette, &theme, window, cx))
             })
@@ -1944,6 +1982,17 @@ mod tests {
         feeds: &crate::feeds::find::tests::Feeds,
         cx: &'a mut TestAppContext,
     ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+        let (root, cx) = root_with_find_episodes_for(feeds, cx, |_| {});
+        cx.run_until_parked();
+        (root, cx)
+    }
+
+    /// [`root_with_find_episodes`] with the request as `asked` changes it.
+    fn root_with_find_episodes_for<'a>(
+        feeds: &crate::feeds::find::tests::Feeds,
+        cx: &'a mut TestAppContext,
+        asked: impl FnOnce(&mut OpenFindEpisodes),
+    ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
         init(cx);
         cx.update(|cx| cx.set_global(feeds.service.clone()));
         let images = cx.new(|_| ImageCache::new(1024 * 1024));
@@ -1967,11 +2016,116 @@ mod tests {
             episodes: Some(12),
             episode: None,
             unsure: false,
+            auto: None,
             from: None,
         };
+        let mut open = open;
+        asked(&mut open);
         cx.update(|window, cx| root.update(cx, |r, cx| r.open_find_episodes(open, window, cx)));
-        cx.run_until_parked();
         (root, cx)
+    }
+
+    /// Draws until `done` holds of the root: the feeds answer on threads
+    /// of their own.
+    fn draw_until(
+        root: &Entity<AppRoot>,
+        cx: &mut gpui::VisualTestContext,
+        done: impl Fn(&AppRoot, &App) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            if root.read_with(cx, |r, cx| done(r, cx)) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "never came");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// One-click Play for episode 4 over a feed holding `release` with
+    /// `seeders`.
+    fn one_click<'a>(
+        release: &str,
+        seeders: u8,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<AppRoot>, &'a mut gpui::VisualTestContext) {
+        use crate::feeds::{
+            FeedMedia,
+            find::tests::{Feeds, PLAIN},
+        };
+        let feeds = Feeds::new();
+        let (_, a) = feeds.add_for("Anime Feed", PLAIN, &[FeedMedia::Anime]);
+        a.put([sources::fake::release("x", release, seeders)]);
+        let (root, cx) = root_with_find_episodes_for(&feeds, cx, |open| {
+            open.episode = domain::episode::EpisodeNumber::whole(4);
+            open.format = Some(tracker::MediaFormat::Tv);
+            open.auto = Some(crate::feeds::find::anime::play::PlayPrefs::default());
+        });
+        // Picking: nothing is shown.
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(root.read_with(cx, AppRoot::unattended));
+        assert!(cx.debug_bounds("find-backdrop").is_none());
+        (root, cx)
+    }
+
+    #[gpui::test]
+    fn one_click_play_shows_nothing_until_it_needs_the_user(cx: &mut TestAppContext) {
+        use crate::ui::find_episodes::{EpisodePick, FindEpisodesEvent};
+        let (root, cx) = one_click("[Example Subs] Example Anime - 04 [1080p][Sub EN]", 30, cx);
+        // With no season chain to read here the match is only likely, so
+        // the dialog picks nothing; it hands on a pick as it would.
+        draw_until(&root, cx, |r, cx| !r.unattended(cx));
+        let panel = root.read_with(cx, |r, _| r.find_episodes().cloned().unwrap());
+        panel.update(cx, |p, cx| {
+            let pick = EpisodePick {
+                picked: p.results().found[0].picked(),
+                reading: None,
+                episode: domain::episode::EpisodeNumber::whole(4),
+                auto: true,
+            };
+            cx.emit(FindEpisodesEvent::Play(Box::new(pick)));
+        });
+        // Picked: its files are read unseen; this root has no download
+        // service, so the reading fails and the dialog shows why.
+        draw_until(&root, cx, |r, _| r.file_selection().is_some());
+        let auto = root.read_with(cx, |r, cx| {
+            r.file_selection()
+                .unwrap()
+                .read(cx)
+                .anime_files()
+                .map(|a| (a.auto, a.wanted))
+        });
+        assert_eq!(auto, Some((true, domain::episode::EpisodeNumber::whole(4))));
+        draw_until(&root, cx, |r, cx| !r.unattended(cx));
+        assert!(cx.debug_bounds("find-backdrop").is_some());
+    }
+
+    #[gpui::test]
+    fn one_click_play_with_nothing_sure_shows_the_list(cx: &mut TestAppContext) {
+        let (root, cx) = one_click("[Example Subs] Example Anime - 04 [1080p][Sub EN]", 1, cx);
+        draw_until(&root, cx, |r, cx| !r.unattended(cx));
+        assert!(root.read_with(cx, |r, _| r.file_selection().is_none()));
+        assert!(cx.debug_bounds("find-backdrop").is_some());
+        assert!(cx.debug_bounds("find-ep-unsure").is_some());
+    }
+
+    #[gpui::test]
+    fn find_episodes_asked_for_replaces_a_one_click_still_picking(cx: &mut TestAppContext) {
+        let (root, cx) = one_click("[Example Subs] Example Anime - 04 [1080p][Sub EN]", 30, cx);
+        let first = root.read_with(cx, |r, _| r.find_episodes().cloned().unwrap());
+        let key = first.read_with(cx, |p, _| p.request().clone());
+        let mut open = key;
+        open.auto = None;
+        cx.update(|window, cx| root.update(cx, |r, cx| r.open_find_episodes(open, window, cx)));
+        let now = root.read_with(cx, |r, _| r.find_episodes().cloned().unwrap());
+        assert_ne!(now.entity_id(), first.entity_id());
+        assert!(!root.read_with(cx, AppRoot::unattended));
     }
 
     #[gpui::test]

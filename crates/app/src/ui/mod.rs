@@ -14,6 +14,7 @@ pub mod discover;
 pub mod downloads;
 pub mod entry;
 pub mod episode_list;
+pub mod episode_rows;
 pub mod feeds;
 pub mod file_selection;
 pub mod find_episodes;

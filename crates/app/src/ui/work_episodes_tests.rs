@@ -1,0 +1,496 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! An anime's Episodes list on its work page (flows G1, G6 and G8): the
+//! tracker's rows with the files on disk and the cached streams, Play
+//! and Find on each row, the resume bar, and the rows following what
+//! plays. Every title and id is fictional; nothing plays for real.
+
+use std::cell::RefCell;
+
+use domain::{
+    download::{
+        AnimeFile, DownloadPurpose, DownloadSource, DownloadTarget, FileRole, InfoHash,
+        NewDownload, NewFile,
+    },
+    episode::{EpisodeNumber, EpisodeRange, PlaybackPosition, Watched},
+    ids::{ChapterId, DownloadId},
+    playback::EpisodeProgress,
+    time::Timestamp,
+};
+
+use super::*;
+use crate::services::{
+    PlayerState, activity,
+    playback::{self, NowPlaying},
+};
+use crate::ui::{episode_list::Play, find_episodes::OpenFindEpisodes};
+
+/// The lists: "Kite Season" (entry 1, 12 episodes, the page saying 9 is
+/// the next to air) with 2 watched.
+fn kite_watched_two() -> RemoteSnapshot {
+    let mut anime = entries::entry(RKind::Anime, 1, "Kite Season", ListStatus::Current, 2);
+    anime.media.episodes = Some(12);
+    RemoteSnapshot {
+        entries: vec![anime],
+        ..RemoteSnapshot::default()
+    }
+}
+
+impl Disk {
+    /// Scans the library again with the anime `title` holding episodes
+    /// `numbers`; returns the work's id.
+    fn place_anime(&self, title: &str, numbers: &[u32]) -> WorkId {
+        use domain::library::{
+            ChapterFile, ContentHash, MediaKind as Kind, Number, ScannedChapter, ScannedLibrary,
+            ScannedVideo, ScannedWork,
+        };
+        let chapters = numbers
+            .iter()
+            .map(|&n| {
+                let mut hash = [0u8; 32];
+                hash[0] = u8::try_from(n).unwrap();
+                ScannedChapter {
+                    volume: None,
+                    number: Number::whole(n),
+                    title: None,
+                    file: ChapterFile {
+                        path: std::path::PathBuf::from(format!("{title}/Episode {n:02}.mkv")),
+                        size: 10,
+                        modified: Timestamp::from_millis(1),
+                        hash: ContentHash::from_bytes(hash),
+                    },
+                    video: Some(ScannedVideo {
+                        season: None,
+                        companions: Vec::new(),
+                    }),
+                }
+            })
+            .collect();
+        self.store
+            .upsert_library(
+                ScannedLibrary {
+                    folder: self.dir.path().join("anime"),
+                    works: vec![ScannedWork {
+                        path: std::path::PathBuf::from(title),
+                        title: title.into(),
+                        kind: Kind::Anime,
+                        chapters,
+                    }],
+                },
+                Timestamp::from_millis(1),
+            )
+            .unwrap();
+        self.store
+            .works(None)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.title == title)
+            .unwrap()
+            .id
+    }
+
+    /// The chapter of episode `n` of `work`.
+    fn episode(&self, work: WorkId, n: u32) -> ChapterId {
+        self.store
+            .chapters(work)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.number.map(domain::library::Number::floor) == Some(n))
+            .unwrap()
+            .id
+    }
+
+    /// Records playback of `chapter` at `pos` of `dur` seconds, watched
+    /// or not.
+    fn played(&self, chapter: ChapterId, pos: u64, dur: u64, watched: bool) {
+        self.store
+            .record_playback(chapter, progress(pos, dur, watched), None)
+            .unwrap();
+    }
+
+    /// A download in the stream cache for entry 1, holding episode `n`
+    /// as its file 0.
+    fn cache(&self, n: u32) -> DownloadId {
+        let new = NewDownload {
+            info_hash: InfoHash::from_bytes(&[u8::try_from(n).unwrap(); 20]).unwrap(),
+            kind: domain::library::MediaKind::Anime,
+            name: format!("Kite Season - {n:02}"),
+            source: DownloadSource::Magnet("magnet:?xt=urn:btih:example".into()),
+            feed: None,
+            release_title: format!("Kite Season - {n:02}"),
+            target: Some(DownloadTarget {
+                tracker: self.key.clone(),
+                remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(1)),
+            }),
+            work: None,
+            work_title: None,
+            added_at: Timestamp::from_millis(1),
+            purpose: DownloadPurpose::Cache,
+        };
+        let episode = EpisodeRange::single(EpisodeNumber::whole(n).unwrap());
+        let files = vec![NewFile {
+            index: 0,
+            rel_path: format!("Kite Season - {n:02}.mkv").into(),
+            size: 100,
+            selected: true,
+            volumes: None,
+            anime: Some(AnimeFile {
+                role: FileRole::Video,
+                companion_of: None,
+                season: None,
+                episodes: Some(episode),
+            }),
+        }];
+        self.store.download_add(&new, files).unwrap().id
+    }
+}
+
+fn progress(pos: u64, dur: u64, watched: bool) -> EpisodeProgress {
+    EpisodeProgress {
+        position: PlaybackPosition::from_millis(pos * 1000, dur * 1000).ok(),
+        played_ms: None,
+        watched: watched.then_some(Watched {
+            at: Timestamp::from_millis(2),
+        }),
+        updated_at: Timestamp::from_millis(2),
+    }
+}
+
+/// "Kite Season" on disk with episodes 3 and 4, linked to entry 1, its
+/// page open at `size`.
+fn kite_on_disk<'a>(
+    cx: &'a mut TestAppContext,
+    disk: &Disk,
+    size: (f32, f32),
+    before: impl FnOnce(&Disk, WorkId),
+) -> (Rig<'a>, WorkId) {
+    let fake = fixtures::fake();
+    let work = disk.place_anime("Kite Season", &[3, 4]);
+    disk.link(work, 1);
+    before(disk, work);
+    let rig = rig_on_disk_at(
+        cx,
+        &fake,
+        disk,
+        kite_watched_two(),
+        WorkKey::Local(work),
+        size,
+    );
+    (rig, work)
+}
+
+/// What the page asked the root for.
+#[derive(Default)]
+struct Requests {
+    finds: Vec<OpenFindEpisodes>,
+    mpv: usize,
+}
+
+impl Rig<'_> {
+    fn listen(&mut self) -> Rc<RefCell<Requests>> {
+        let asked: Rc<RefCell<Requests>> = Rc::default();
+        let (a, b) = (asked.clone(), asked.clone());
+        self.cx.update(|_, cx| {
+            cx.subscribe(&self.view, move |_, open: &OpenFindEpisodes, _| {
+                a.borrow_mut().finds.push(open.clone());
+            })
+            .detach();
+            cx.subscribe(&self.view, move |_, _: &MpvNeeded, _| {
+                b.borrow_mut().mpv += 1;
+            })
+            .detach();
+        });
+        asked
+    }
+
+    fn services(&mut self) -> Entity<Services> {
+        self.view.read_with(self.cx, |v, _| v.services.clone())
+    }
+
+    /// A player is there: playback over a fake player on `disk`'s store.
+    fn player_ready(&mut self, disk: &Disk) {
+        let playback = Arc::new(playback::Playback::new(
+            Arc::new(player::FakePlayer::new()),
+            disk.store.clone(),
+            Arc::new(playback::StoreSink(disk.store.clone())),
+            Arc::new(|| Timestamp::from_millis(1_800_000_000_000)),
+        ));
+        let services = self.services();
+        services.update(self.cx, |s, cx| {
+            s.apply(
+                Event::Player(PlayerState::Ready {
+                    version: player::process::MIN_VERSION,
+                    playback,
+                }),
+                cx,
+            );
+        });
+        self.draw();
+    }
+
+    /// The player reports `now`.
+    fn playing(&mut self, episode: Option<playback::Episode>, at: Option<(f64, f64)>) {
+        let mut snapshot = player::Snapshot::default();
+        if let Some((pos, dur)) = at {
+            snapshot.position = player::ipc::MediaTime::from_secs(pos);
+            snapshot.duration = player::ipc::MediaTime::from_secs(dur);
+        }
+        let services = self.services();
+        services.update(self.cx, |s, cx| {
+            s.apply(
+                Event::NowPlaying(Arc::new(NowPlaying { episode, snapshot })),
+                cx,
+            );
+        });
+        self.draw();
+    }
+}
+
+#[gpui::test]
+fn an_anime_on_disk_lists_every_episode_with_play_and_find(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let (mut rig, work) = kite_on_disk(cx, &disk, (1600.0, 900.0), |_, _| {});
+    let (three, four) = (disk.episode(work, 3), disk.episode(work, 4));
+    let rows = rig.items();
+    assert_eq!(rows.len(), 12, "the tracker's twelve, the files among them");
+    assert_eq!(rig.row(1).state, State::Done);
+    assert_eq!(rig.row(3).state, State::Next);
+    assert_eq!(rig.row(3).watch.play, Some(Play::Chapter(three)));
+    assert_eq!(rig.row(4).watch.play, Some(Play::Chapter(four)));
+    assert!(!rig.row(4).watch.find);
+    assert_eq!(rig.row(5).watch.play, Some(Play::Episode(5)));
+    assert!(rig.row(5).watch.find);
+    assert_eq!(rig.row(9).state, State::NotAired);
+    assert_eq!(rig.row(9).watch.play, None);
+    assert!(rig.has("work-row-play-3") && rig.has("work-row-play-5"));
+    assert!(rig.has("work-row-find-5"));
+    assert!(!rig.has("work-row-find-3"), "on disk: no Find");
+    assert!(!rig.has("work-row-play-9"), "not out yet: no Play");
+    // The leading action column comes before the number.
+    let play = rig.bounds("work-row-play-5").unwrap();
+    let row = rig.bounds("work-row-5").unwrap();
+    assert!(play.left() < row.left() + px(16.0 + 44.0));
+}
+
+#[gpui::test]
+fn play_with_no_mpv_says_mpv_is_needed(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let (mut rig, _) = kite_on_disk(cx, &disk, (1600.0, 900.0), |_, _| {});
+    let asked = rig.listen();
+    assert!(!rig.has("work-play-notice"));
+    rig.click("work-row-play-3");
+    assert_eq!(asked.borrow().mpv, 1);
+    assert!(rig.has("work-play-notice"));
+    assert_eq!(
+        rig.view.read_with(rig.cx, |v, _| v.asked),
+        crate::ui::work::Asked::NoMpv
+    );
+    // Not on disk either: still mpv first, no search.
+    rig.click("work-row-play-5");
+    assert_eq!(asked.borrow().mpv, 2);
+    assert_eq!(asked.borrow().finds.len(), 0);
+}
+
+#[gpui::test]
+fn play_on_disk_goes_to_the_player_which_says_why_it_failed(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let (mut rig, _) = kite_on_disk(cx, &disk, (1600.0, 900.0), |_, _| {});
+    let asked = rig.listen();
+    rig.player_ready(&disk);
+    // A failure from before, of another page, is not this page's.
+    let services = rig.services();
+    services.update(rig.cx, |s, cx| {
+        s.apply(
+            Event::PlayFailed(Arc::new(playback::PlaybackError::NotPlayable)),
+            cx,
+        );
+    });
+    rig.draw();
+    assert!(!rig.has("work-play-notice"));
+    rig.click("work-row-play-3");
+    rig.draw();
+    assert_eq!(asked.borrow().mpv, 0);
+    // The file is not there: the player's service says so.
+    assert!(services.read_with(rig.cx, |s, _| s.play_failed().is_some()));
+    assert!(rig.has("work-play-notice"));
+}
+
+#[gpui::test]
+fn play_on_an_episode_not_on_disk_asks_for_a_pick_and_find_for_the_list(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let (mut rig, _) = kite_on_disk(cx, &disk, (1600.0, 900.0), |_, _| {});
+    let asked = rig.listen();
+    rig.player_ready(&disk);
+    rig.click("work-row-play-5");
+    rig.click("work-row-find-6");
+    let finds = &asked.borrow().finds;
+    assert_eq!(finds.len(), 2);
+    assert_eq!(finds[0].episode, EpisodeNumber::whole(5));
+    let prefs = finds[0].auto.as_ref().expect("one-click Play picks");
+    assert!(!prefs.always_choose);
+    assert_eq!(finds[0].title, "Kite Season");
+    assert_eq!(finds[1].episode, EpisodeNumber::whole(6));
+    assert_eq!(finds[1].auto, None, "Find opens the list");
+    assert!(!finds[1].unsure);
+}
+
+#[gpui::test]
+fn a_partly_watched_episode_shows_its_bar_and_the_header_continues_it(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let (mut rig, _) = kite_on_disk(cx, &disk, (1600.0, 900.0), |disk, work| {
+        disk.played(disk.episode(work, 3), 760, 1420, false);
+    });
+    let three = rig.row(3);
+    assert_eq!(three.watch.resume, Some(535));
+    assert_eq!(three.state, State::Next);
+    assert_eq!(three.note.as_deref(), Some("Next · 12:40"));
+    assert!(rig.has("work-row-resume-3"));
+    assert!(!rig.has("work-row-resume-4"));
+    assert!(rig.has("work-play"));
+    let text = rig.cx.update(|_, cx| {
+        let rows = rig.view.read(cx).rows.as_ref().unwrap().1.clone();
+        header_play(&rows)
+    });
+    assert_eq!(
+        text.map(|(_, h)| h),
+        Some(HeaderPlay {
+            number: 3,
+            resume: Some(760)
+        })
+    );
+}
+
+#[gpui::test]
+fn the_header_plays_the_next_and_find_leads_once_all_is_watched(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let (mut rig, _) = kite_on_disk(cx, &disk, (1600.0, 900.0), |_, _| {});
+    let asked = rig.listen();
+    rig.player_ready(&disk);
+    rig.click("work-play");
+    assert_eq!(asked.borrow().mpv, 0);
+    // Episode 3 is on disk: it went to the player, not to a search.
+    assert_eq!(asked.borrow().finds.len(), 0);
+    assert!(rig.has("work-find-episodes"));
+    // With every aired episode watched, nothing is left to play.
+    let rows: Vec<ListItem> = (1..=3)
+        .map(|n| {
+            ListItem::Row(ListRow {
+                number: Some(n),
+                shown: n.to_string().into(),
+                title: SharedString::default(),
+                date: None,
+                state: if n < 3 { State::Done } else { State::NotAired },
+                note: None,
+                chapter: None,
+                watch: episode_list::Watch::default(),
+            })
+        })
+        .collect();
+    assert_eq!(header_play(&rows), None);
+}
+
+#[gpui::test]
+fn the_rows_follow_playback(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let (mut rig, work) = kite_on_disk(cx, &disk, (1600.0, 900.0), |_, _| {});
+    let four = disk.episode(work, 4);
+    rig.player_ready(&disk);
+    rig.playing(
+        Some(playback::Episode::Chapter(four)),
+        Some((300.0, 1000.0)),
+    );
+    assert_eq!(rig.row(4).watch.resume, Some(300), "the player's position");
+    rig.playing(
+        Some(playback::Episode::Chapter(four)),
+        Some((500.0, 1000.0)),
+    );
+    assert_eq!(rig.row(4).watch.resume, Some(500));
+    // Episode 3 was watched meanwhile; playback ends: the rows are read
+    // again, and the next moves (G6).
+    disk.played(disk.episode(work, 3), 1400, 1420, true);
+    disk.played(four, 500, 1000, false);
+    rig.playing(None, None);
+    assert_eq!(rig.row(3).state, State::Done);
+    assert_eq!(rig.row(4).state, State::Next);
+    assert_eq!(rig.row(4).watch.resume, Some(500), "the saved position");
+}
+
+#[gpui::test]
+fn a_cached_stream_plays_from_the_cache_and_shows_while_it_streams(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let id = RefCell::new(None);
+    let (mut rig, _) = kite_on_disk(cx, &disk, (1600.0, 900.0), |disk, _| {
+        *id.borrow_mut() = Some(disk.cache(6));
+    });
+    let id = id.into_inner().unwrap();
+    let six = rig.row(6);
+    assert_eq!(
+        six.watch.play,
+        Some(Play::Cached {
+            download: id,
+            file: 0
+        })
+    );
+    assert_eq!(six.note.as_deref(), Some("Cached"));
+    assert!(!six.watch.find);
+    // It streams: the service reports what has arrived.
+    let services = rig.services();
+    services.update(rig.cx, |s, cx| {
+        s.apply(
+            Event::Downloads(vec![activity::Download {
+                id: u64::try_from(id.raw()).unwrap(),
+                name: "Kite Season - 06".into(),
+                progress: 0.38,
+                rate: 1,
+                peers: 3,
+                paused: false,
+                eta: None,
+                remote: Some(RemoteKey {
+                    kind: RKind::Anime,
+                    id: tracker::RemoteId(1),
+                }),
+                work: None,
+            }]),
+            cx,
+        );
+    });
+    rig.playing(
+        Some(playback::Episode::Streamed {
+            download: id,
+            file: 0,
+        }),
+        Some((60.0, 1200.0)),
+    );
+    let six = rig.row(6);
+    assert!(six.watch.live);
+    assert_eq!(six.note.as_deref(), Some("Streaming · 38%"));
+    assert_eq!(six.watch.resume, Some(50));
+    assert!(rig.has("work-row-live-6") && !rig.has("work-row-play-6"));
+}
+
+/// The list at `w` px: within the screen, no wider than its maximum,
+/// Play and Find inside it, the dates only when `dated`.
+fn fits(cx: &mut TestAppContext, w: f32, dated: bool) {
+    let disk = Disk::new();
+    let (mut rig, _) = kite_on_disk(cx, &disk, (w, 900.0), |_, _| {});
+    rig.click("work-tab-episodes");
+    let list = rig.bounds("work-list").expect("the list");
+    assert!(list.size.width <= px(episode_list::LIST_MAX), "{list:?}");
+    assert!(list.right() <= rig.right + px(0.5), "{list:?}");
+    assert!(list.left() >= rig.left - px(0.5), "{list:?}");
+    let play = rig.bounds("work-row-play-5").expect("Play");
+    let find = rig.bounds("work-row-find-5").expect("Find");
+    assert!(play.left() >= list.left() && find.right() <= list.right() + px(0.5));
+    assert_eq!(rig.has("work-row-date-5"), dated);
+}
+
+#[gpui::test]
+fn at_360_px_the_dates_go_and_the_rest_fits(cx: &mut TestAppContext) {
+    fits(cx, 360.0, false);
+}
+
+#[gpui::test]
+fn at_2560_px_the_list_keeps_its_width_and_its_dates(cx: &mut TestAppContext) {
+    fits(cx, 2560.0, true);
+}

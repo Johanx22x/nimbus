@@ -137,6 +137,113 @@ pub struct ChapterRow {
     pub progress: Option<domain::progress::ChapterProgress>,
 }
 
+/// Where playback of each of `rows` stopped, by chapter: those of an
+/// anime work that were ever played or marked.
+///
+/// # Errors
+///
+/// Database errors.
+pub fn load_episode_progress(
+    store: &Store,
+    rows: &[ChapterRow],
+) -> storage::Result<BTreeMap<domain::ids::ChapterId, domain::playback::EpisodeProgress>> {
+    let mut out = BTreeMap::new();
+    for r in rows {
+        if let Some(p) = store.episode_progress(r.chapter.id)? {
+            out.insert(r.chapter.id, p);
+        }
+    }
+    Ok(out)
+}
+
+/// An episode in the stream cache, with what goes with it to play it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedEpisode {
+    /// The cached download.
+    pub download: domain::ids::DownloadId,
+    /// The video's index in its torrent.
+    pub file: u32,
+    /// The episode its name gives.
+    pub number: u32,
+    /// Where its playback stopped and whether it was watched.
+    pub playback: Option<domain::playback::EpisodeProgress>,
+    /// The subtitle and audio files beside the video.
+    pub companions: Vec<crate::services::playback::StreamedCompanion>,
+}
+
+/// The episodes kept in the stream cache for the tracker's entry
+/// `remote`: each video selected of its cached downloads whose name
+/// gives one whole episode, with where its playback stopped. A download
+/// that cannot be read is left out.
+#[must_use]
+pub fn load_cached(store: &Store, remote: tracker::RemoteId) -> Vec<CachedEpisode> {
+    use domain::download::{DownloadPurpose, FileRole};
+    use domain::library::CompanionRole;
+    let id = crate::services::convert::to_domain_remote(remote);
+    let downloads = match store.downloads() {
+        Ok(all) => all
+            .into_iter()
+            .filter(|d| d.purpose == DownloadPurpose::Cache)
+            .filter(|d| d.target.as_ref().is_some_and(|t| t.remote_id == id))
+            .map(|d| d.id)
+            .collect::<Vec<_>>(),
+        Err(e) => {
+            tracing::warn!("cannot read the downloads: {e}");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for download in downloads {
+        let files = match store.download_files(download) {
+            Ok(files) => files,
+            Err(e) => {
+                tracing::warn!("cannot read the files of {download}: {e}");
+                continue;
+            }
+        };
+        for f in files.iter().filter(|f| f.selected) {
+            let Some(anime) = f.anime.filter(|a| a.role == FileRole::Video) else {
+                continue;
+            };
+            let Some(range) = anime.episodes.filter(|r| r.is_single()) else {
+                continue;
+            };
+            let n = range.start().number();
+            if domain::library::Number::whole(n.floor()) != Some(n) {
+                continue;
+            }
+            let companions = files
+                .iter()
+                .filter(|c| c.selected)
+                .filter_map(|c| {
+                    let a = c.anime?;
+                    let role = match a.role {
+                        FileRole::Subtitle => CompanionRole::Subtitle,
+                        FileRole::Audio => CompanionRole::Audio,
+                        _ => return None,
+                    };
+                    (a.companion_of == Some(f.index)).then(|| {
+                        crate::services::playback::StreamedCompanion {
+                            file: usize::try_from(c.index).unwrap_or(usize::MAX),
+                            role,
+                            language: None,
+                            label: None,
+                        }
+                    })
+                })
+                .collect();
+            out.push(CachedEpisode {
+                download,
+                file: f.index,
+                number: n.floor(),
+                playback: f.playback,
+                companions,
+            });
+        }
+    }
+    out
+}
+
 /// A work's chapters on disk, in reading order.
 ///
 /// # Errors

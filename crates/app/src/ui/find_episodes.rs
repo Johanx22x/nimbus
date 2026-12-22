@@ -76,7 +76,7 @@ use crate::{
             Picked,
             anime::{
                 self as find, AnimeFound, AnimeResults, AnimeWork, CoverageTag, Covers,
-                EpisodeGroup, Tag,
+                EpisodeGroup, Tag, play::PlayPrefs,
             },
         },
         service::FeedsService,
@@ -128,6 +128,10 @@ pub struct OpenFindEpisodes {
     /// Play found no release to pick on its own: the title says "No sure
     /// match".
     pub unsure: bool,
+    /// One-click Play (ADR 0030): once the search ends, the release
+    /// [`crate::feeds::find::anime::play::pick_for_play`] picks by these preferences is played without
+    /// showing the dialog; when none passes, the dialog shows, unsure.
+    pub auto: Option<PlayPrefs>,
     /// The control that asked, to take focus back when the dialog closes.
     pub from: Option<FocusHandle>,
 }
@@ -161,6 +165,9 @@ pub struct EpisodePick {
     /// The episode wanted: the episode field's, else the one episode of
     /// the page's entry the release covers.
     pub episode: Option<EpisodeNumber>,
+    /// Picked by one-click Play, not by the user: its episode starts with
+    /// no file to choose.
+    pub auto: bool,
 }
 
 /// What the dialog tells its host.
@@ -175,6 +182,8 @@ pub enum FindEpisodesEvent {
     /// Play this release: its episode is chosen next, or played at once
     /// when it holds one video.
     Play(Box<EpisodePick>),
+    /// One-click Play found no release sure enough: show the dialog.
+    Choose,
 }
 
 /// A row of the list.
@@ -453,6 +462,7 @@ impl FindEpisodes {
                 let applied = this.update(cx, |this, cx| {
                     this.results.apply(update);
                     this.regroup();
+                    this.settle_auto(cx);
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -467,6 +477,39 @@ impl FindEpisodes {
             _apply: apply,
         });
         cx.notify();
+    }
+
+    /// One-click Play, once the search has ended: plays the release
+    /// picked, else shows the dialog with "No sure match".
+    fn settle_auto(&mut self, cx: &mut Context<Self>) {
+        if self.results.running() {
+            return;
+        }
+        let Some(prefs) = self.request.auto.take() else {
+            return;
+        };
+        let choice = self.episode.map(|episode| {
+            find::play::pick_for_play(&self.results, &self.on, episode, &prefs, None)
+        });
+        let pick = match choice {
+            Some(find::play::PlayChoice::Pick(p)) => self.pick_of(p.index),
+            _ => None,
+        };
+        if let Some(pick) = pick {
+            cx.emit(FindEpisodesEvent::Play(Box::new(EpisodePick {
+                auto: true,
+                ..pick
+            })));
+        } else {
+            self.request.unsure = true;
+            cx.emit(FindEpisodesEvent::Choose);
+        }
+    }
+
+    /// One-click Play is still picking a release: the dialog is not shown.
+    #[must_use]
+    pub fn picking(&self) -> bool {
+        self.request.auto.is_some()
     }
 
     /// Stops the search under way, as leaving the page does.
@@ -582,6 +625,7 @@ impl FindEpisodes {
             picked: found.picked(),
             reading,
             episode,
+            auto: false,
         })
     }
 

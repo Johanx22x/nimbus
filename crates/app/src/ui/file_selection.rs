@@ -122,6 +122,11 @@ pub struct AnimeFiles {
     pub reading: Option<Coverage<RemoteId>>,
     /// The episode wanted, chosen first to play.
     pub wanted: Option<EpisodeNumber>,
+    /// One-click Play picked the release: when the wanted episode is
+    /// found among its videos it starts at once, and the dialog shows
+    /// only when it needs the user (the notice, a failure, no such
+    /// episode).
+    pub auto: bool,
 }
 
 /// An episode started to play: the download, fetched into the stream
@@ -426,8 +431,14 @@ impl FileSelection {
                         Mode::Download => AnimeChoice::download(&metainfo, context),
                         Mode::Play => AnimeChoice::play(&metainfo, context, a.wanted),
                     };
-                    // One video to play: nothing to choose.
-                    self.auto_play = a.mode == Mode::Play && choice.videos().len() == 1;
+                    // One video to play, or the one-click pick's episode:
+                    // nothing to choose.
+                    let wanted = a.wanted.filter(|_| a.auto).is_some_and(|w| {
+                        choice
+                            .chosen_video()
+                            .is_some_and(|v| v.episode_of(a.episodes.target.id) == Some(w))
+                    });
+                    self.auto_play = a.mode == Mode::Play && (choice.videos().len() == 1 || wanted);
                     self.anime_rows = anime_rows(&choice);
                     self.anime = Some(choice);
                 } else {
@@ -451,6 +462,19 @@ impl FileSelection {
             self.begin(cx);
         }
         cx.notify();
+    }
+
+    /// One-click Play runs on its own: the dialog is not shown while its
+    /// files are read and the episode starts, nor once it started.
+    #[must_use]
+    pub fn unattended(&self) -> bool {
+        let auto = self.open.anime.as_ref().is_some_and(|a| a.auto);
+        let silent = match self.step {
+            Step::Reading => true,
+            Step::Choosing => self.error.is_none() && (self.starting || self.started),
+            _ => false,
+        };
+        auto && silent
     }
 
     /// Where the dialog is, for tests.

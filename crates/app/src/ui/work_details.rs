@@ -2145,6 +2145,8 @@ pub fn episodes_tab<V: TrackedHost>(
             reveal: Rc::clone(&m.reveal),
             settling: false,
             open: None,
+            play: None,
+            find: None,
         },
         m.tracked.nav(),
         cx,
@@ -2201,6 +2203,7 @@ pub fn list_item(r: &Row, kind: RemoteKind, cx: &App) -> episode_list::Item {
         },
         note: None,
         chapter: None,
+        watch: episode_list::Watch::default(),
     })
 }
 
