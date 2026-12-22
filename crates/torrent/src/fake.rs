@@ -330,7 +330,7 @@ impl Inner {
                 .seeding
                 .saturating_add(t.meter.seeded(state == TorrentState::Seeding, now));
             let size = selected_bytes(&saved.metainfo, &saved.selected);
-            let limits = saved.limits.unwrap_or(default);
+            let limits = saved.limits_or(default);
             let end = complete
                 .then(|| seeding_done(&limits, saved.uploaded, size, saved.seeding))
                 .flatten();
@@ -350,8 +350,7 @@ impl Inner {
     fn limits_of(&self, t: &Torrent) -> SeedLimits {
         t.saved
             .as_ref()
-            .and_then(|s| s.limits)
-            .unwrap_or(self.network.seeding)
+            .map_or(self.network.seeding, |s| s.limits_or(self.network.seeding))
     }
 }
 
@@ -574,6 +573,7 @@ impl Engine for FakeEngine {
                     seeders: 0,
                     seeding_time: t.saved.as_ref().map_or(Duration::ZERO, |s| s.seeding),
                     seed_limits: inner.limits_of(t),
+                    private: t.saved.as_ref().is_some_and(|s| s.metainfo.private),
                 }
             })
             .collect()

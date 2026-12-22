@@ -411,6 +411,24 @@ fn numbers_and_reasons_are_said_in_our_words(cx: &mut TestAppContext) {
         "{seeding:?}"
     );
     assert!(seeding.iter().any(|t| t == "0 h of 72 h"), "{seeding:?}");
+    // A private torrent has no ratio limit by default, and says why.
+    let mut private = s.item(st.seeding);
+    let live = private.live.as_mut().expect("seeding live");
+    live.private = true;
+    live.seed_limits = live.seed_limits.default_for(true);
+    let private = s.cx.update(|_, cx| {
+        numbers(&private, cx)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        private
+            .iter()
+            .any(|t| t == "Ratio 0.00, no limit: private torrent"),
+        "{private:?}"
+    );
+    assert!(private.iter().any(|t| t == "0 h of 72 h"), "{private:?}");
     let failed = s.item(st.failed);
     let words = s.cx.update(|_, cx| match failed.note {
         Some(Note::Failed(r)) => r.message(cx.global::<I18n>()),

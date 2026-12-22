@@ -405,11 +405,15 @@ fn numbers(item: &Item, cx: &gpui::App) -> Vec<SharedString> {
             let limits = item.live.map(|l| l.seed_limits);
             let mut args = FluentArgs::new();
             args.set("ratio", format!("{ratio:.2}"));
+            let private = item.live.is_some_and(|l| l.private);
             match limits.and_then(|l| l.ratio) {
                 Some(limit) => {
                     args.set("limit", format!("{:.2}", limit.as_f64()));
                     out.push(cx.t_args("downloads-ratio-limit", &args));
                 }
+                // Says why there is no limit: private torrents have none
+                // by default (SeedLimits::default_for).
+                None if private => out.push(cx.t_args("downloads-ratio-private", &args)),
                 None => out.push(cx.t_args("downloads-ratio", &args)),
             }
             if let Some(live) = item.live {

@@ -808,6 +808,9 @@ pub struct Live {
     pub seeding_time: Duration,
     /// The seeding limits it follows.
     pub seed_limits: SeedLimits,
+    /// Whether the torrent is private (BEP 27), which by default has no
+    /// ratio limit ([`SeedLimits::default_for`]).
+    pub private: bool,
 }
 
 impl From<&Stats> for Live {
@@ -820,6 +823,7 @@ impl From<&Stats> for Live {
             seeders: s.seeders,
             seeding_time: s.seeding_time,
             seed_limits: s.seed_limits,
+            private: s.private,
         }
     }
 }

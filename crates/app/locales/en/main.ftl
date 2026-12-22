@@ -1224,6 +1224,7 @@ downloads-eta-minutes = { $minutes } min left
 downloads-eta-hours = { $hours } h left
 downloads-ratio = Ratio { $ratio }
 downloads-ratio-limit = Ratio { $ratio } of { $limit }
+downloads-ratio-private = Ratio { $ratio }, no limit: private torrent
 downloads-seeding-time = { $hours } h seeded
 downloads-seeding-time-limit = { $hours } h of { $limit } h
 downloads-conflict = Its work is linked to another tracker entry, and the link was left as it is.

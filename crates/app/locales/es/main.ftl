@@ -1232,6 +1232,7 @@ downloads-eta-minutes = quedan { $minutes } min
 downloads-eta-hours = quedan { $hours } h
 downloads-ratio = Ratio { $ratio }
 downloads-ratio-limit = Ratio { $ratio } de { $limit }
+downloads-ratio-private = Ratio { $ratio }, sin límite: torrent privado
 downloads-seeding-time = { $hours } h compartida
 downloads-seeding-time-limit = { $hours } h de { $limit } h
 downloads-conflict = Su obra está vinculada a otra entrada del tracker, y el vínculo se dejó como estaba.

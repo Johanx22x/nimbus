@@ -18,6 +18,12 @@
 //!   ([the engine root](crate#the-engine-root));
 //! - local service discovery off; `UPnP` only with a listener and the
 //!   setting on; no listener unless [`Listen::On`];
+//! - private torrents (BEP 27) as librqbit reads them: no DHT, local
+//!   discovery or peer exchange for them, and only their own first
+//!   tracker. Every add checks that librqbit read the flag as
+//!   [`Metainfo::private`] says, and refuses the torrent otherwise. A
+//!   magnet link has no flag, so its metadata may be looked up on DHT,
+//!   when on, before the flag is known;
 //! - unless [`NetworkSettings::allow_lan`], a blocklist of every local
 //!   and private network ([`domain::net::is_local_ip`]), so peers there
 //!   are neither called nor let in, wherever their address came from:
@@ -966,10 +972,16 @@ async fn add_to_session(
         AddTorrentResponse::AlreadyManaged(..) => return Err(EngineError::AlreadyAdded),
         AddTorrentResponse::ListOnly(_) => return Err(EngineError::Mismatch("add response")),
     };
+    // librqbit keeps a private torrent (BEP 27) off DHT, local service
+    // discovery and peer exchange, and announces it only to its own
+    // trackers, by the flag it read itself: it must be the one we read.
     let checks = handle.info_hash() == id
         && handle.output_folder() == folder.as_path()
         && handle
-            .with_metadata(|m| same_files(&m.info, &saved.metainfo))
+            .with_metadata(|m| {
+                same_files(&m.info, &saved.metainfo)
+                    && m.info.info().private == saved.metainfo.private
+            })
             .unwrap_or(false);
     if !checks {
         let _ = session
@@ -1141,7 +1153,8 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry, default: SeedLimits) -> Stats
         peers: 0,
         seeders: 0,
         seeding_time: saved.map_or(Duration::ZERO, |s| s.seeding),
-        seed_limits: saved.and_then(|s| s.limits).unwrap_or(default),
+        seed_limits: saved.map_or(default, |s| s.limits_or(default)),
+        private: saved.is_some_and(|s| s.metainfo.private),
     };
     if let Some(end) = saved.and_then(|s| s.finished)
         && entry.failure.is_none()
@@ -1235,7 +1248,7 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
         let complete = size > 0 && have >= size;
         let end = (complete && matches!(state, TorrentState::Seeding | TorrentState::Paused))
             .then(|| {
-                let limits = saved.limits.unwrap_or(default);
+                let limits = saved.limits_or(default);
                 seeding_done(&limits, saved.uploaded, size, saved.seeding)
             })
             .flatten();
