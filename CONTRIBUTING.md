@@ -94,6 +94,7 @@ outside the main workspace with its own lock file:
 | `url_template` | A source's URL template and a query: validation, expansion (`sources`) |
 | `stream_request` | A stream server request head and its `Range` against a file length; route names (`torrent`) |
 | `mpv_ipc` | What mpv sends over JSON IPC: framing, replies to every property read, property changes, events (`player`) |
+| `container_sniff` | A video file's first bytes: the Matroska, WebM and MP4 magic check (`domain`) |
 
 They need [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and a
 nightly compiler. With only a stable one, `RUSTC_BOOTSTRAP=1` lets it take
