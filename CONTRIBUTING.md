@@ -82,6 +82,7 @@ outside the main workspace with its own lock file:
 |---|---|
 | `parser_name` | File and folder names (`parser`) |
 | `release_match` | A work's titles, library volumes and release names: parse, score, group, compare (`parser`) |
+| `anime_release` | Anime release names: parse, bounds, the input cap, the title's normal form (`parser`) |
 | `cbz` | A ZIP of images: open, page list, every page (`reader`) |
 | `epub` | An EPUB: package, spine, page markup, every page (`reader`) |
 | `image_decode` | One image, through the reader's and the app's decoders |

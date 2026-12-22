@@ -58,6 +58,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "anime_release"
+path = "fuzz_targets/anime_release.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "cbz"
 path = "fuzz_targets/cbz.rs"
 test = false
