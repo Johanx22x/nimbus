@@ -9,14 +9,19 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use domain::episode::Season;
 use domain::ids::{ChapterId, FolderId, VolumeId, WorkId};
-use domain::library::{Chapter, ChapterFile, LibraryFolder, ScannedLibrary, Volume, Work};
+use domain::library::{
+    Chapter, ChapterExtras, ChapterFile, Companion, HashScheme, LibraryFolder, ScannedChapter,
+    ScannedLibrary, Volume, Work,
+};
+use domain::playback::{MAX_LABEL_LEN, MAX_LANGUAGE_LEN};
 use domain::time::Timestamp;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::codec::{
     blob_to_path, hash_from_blob, normalize_folder, normalize_relative, number_from_sql,
-    number_to_sql, path_to_blob, size_from_sql, size_to_sql,
+    number_to_sql, path_to_blob, size_from_sql, size_to_sql, to_u32,
 };
 use crate::error::{Error, Result};
 use crate::store::Store;
@@ -66,6 +71,144 @@ struct Known {
     modified: i64,
     hash: Vec<u8>,
     missing: bool,
+    /// `hash_scheme`, `season` and the companions, as stored.
+    extras: Extras,
+}
+
+/// What V9 stores of a chapter beyond [`CHAPTER_COLUMNS`]: its hash
+/// scheme, its season and its companions in path order, as SQL values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Extras {
+    pub(crate) scheme: i64,
+    pub(crate) season: Option<i64>,
+    pub(crate) companions: Vec<CompanionRow>,
+}
+
+/// A `chapter_companions` row without its chapter: path, role, language,
+/// label.
+pub(crate) type CompanionRow = (Vec<u8>, String, Option<String>, Option<String>);
+
+impl Extras {
+    /// What a new chapter row holds before [`write_extras`].
+    fn default_whole() -> Self {
+        Self {
+            scheme: HashScheme::Whole.code().into(),
+            season: None,
+            companions: Vec::new(),
+        }
+    }
+
+    /// What a scanned chapter should store.
+    fn of(chapter: &ScannedChapter) -> Self {
+        let Some(video) = &chapter.video else {
+            return Self {
+                scheme: HashScheme::Whole.code().into(),
+                season: None,
+                companions: Vec::new(),
+            };
+        };
+        let mut companions: Vec<CompanionRow> = video
+            .companions
+            .iter()
+            .map(|c| {
+                (
+                    path_to_blob(&c.path),
+                    c.role.as_str().to_owned(),
+                    c.language.clone(),
+                    c.label.clone(),
+                )
+            })
+            .collect();
+        companions.sort();
+        Self {
+            scheme: HashScheme::Partial.code().into(),
+            season: video.season.map(|s| i64::from(s.get())),
+            companions,
+        }
+    }
+}
+
+/// The extras of every chapter of `folder`, by chapter id.
+fn folder_extras(tx: &Transaction<'_>, folder: i64) -> Result<HashMap<i64, Extras>> {
+    let mut out: HashMap<i64, Extras> = HashMap::new();
+    let mut stmt = tx.prepare(
+        "SELECT c.id, c.hash_scheme, c.season FROM chapters c JOIN works w ON w.id = c.work_id
+         WHERE w.folder_id = ?1",
+    )?;
+    for row in stmt.query_map([folder], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+        let (id, scheme, season): (i64, i64, Option<i64>) = row?;
+        out.insert(
+            id,
+            Extras {
+                scheme,
+                season,
+                companions: Vec::new(),
+            },
+        );
+    }
+    let mut stmt = tx.prepare(
+        "SELECT k.chapter_id, k.path, k.role, k.language, k.label
+         FROM chapter_companions k JOIN chapters c ON c.id = k.chapter_id
+         JOIN works w ON w.id = c.work_id
+         WHERE w.folder_id = ?1 ORDER BY k.chapter_id, k.path",
+    )?;
+    for row in stmt.query_map([folder], |r| {
+        Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+    })? {
+        let (id, companion): (i64, CompanionRow) = row?;
+        if let Some(extras) = out.get_mut(&id) {
+            extras.companions.push(companion);
+        }
+    }
+    Ok(out)
+}
+
+/// Stores `extras` for chapter `id`: its scheme and season, and its
+/// companions in place of the ones it had.
+fn write_extras(tx: &Transaction<'_>, id: i64, extras: &Extras) -> Result<()> {
+    tx.execute(
+        "UPDATE chapters SET hash_scheme = ?2, season = ?3 WHERE id = ?1",
+        params![id, extras.scheme, extras.season],
+    )?;
+    tx.execute("DELETE FROM chapter_companions WHERE chapter_id = ?1", [id])?;
+    let mut stmt = tx.prepare(
+        "INSERT INTO chapter_companions (chapter_id, path, role, language, label)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (path, role, language, label) in &extras.companions {
+        stmt.execute(params![id, path, role, language, label])?;
+    }
+    Ok(())
+}
+
+/// Checks a companion and puts its path in its canonical spelling.
+fn normalize_companion(companion: &mut Companion) -> Result<()> {
+    companion.path = normalize_relative(&companion.path)?;
+    if let Some(language) = &companion.language
+        && (language.is_empty()
+            || language.len() > MAX_LANGUAGE_LEN
+            || language.chars().any(domain::text::is_hidden))
+    {
+        return Err(Error::Invalid(format!(
+            "a companion's language has 1 to {MAX_LANGUAGE_LEN} bytes and no hidden characters"
+        )));
+    }
+    if let Some(label) = &companion.label {
+        check_label("companion", label)?;
+    }
+    Ok(())
+}
+
+/// A label shown to the user: 1 to [`MAX_LABEL_LEN`] characters, none of
+/// them hidden (`domain::text::is_hidden`).
+pub(crate) fn check_label(what: &str, label: &str) -> Result<()> {
+    let chars = label.chars().count();
+    if chars == 0 || chars > MAX_LABEL_LEN || label.chars().any(domain::text::is_hidden) {
+        return Err(Error::Invalid(format!(
+            "a {what} label has 1 to {MAX_LABEL_LEN} characters and no hidden characters"
+        )));
+    }
+    Ok(())
 }
 
 const CHAPTER_COLUMNS: &str = "c.id, c.work_id, c.volume_id, c.number, c.title, c.path, c.size, \
@@ -181,6 +324,19 @@ fn normalize(mut scan: ScannedLibrary) -> Result<ScannedLibrary> {
                     chapter.file.path.display()
                 )));
             }
+            if let Some(video) = &mut chapter.video {
+                let mut paths = HashSet::new();
+                for companion in &mut video.companions {
+                    normalize_companion(companion)?;
+                    if !paths.insert(companion.path.clone()) {
+                        return Err(Error::Invalid(format!(
+                            "companion {} appears twice beside {}",
+                            companion.path.display(),
+                            chapter.file.path.display()
+                        )));
+                    }
+                }
+            }
         }
     }
     Ok(scan)
@@ -225,11 +381,13 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
             "SELECT {CHAPTER_COLUMNS} FROM chapters c JOIN works w ON w.id = c.work_id
              WHERE w.folder_id = ?1 ORDER BY c.id"
         );
+        let mut extras = folder_extras(tx, folder)?;
         let mut stmt = tx.prepare(&sql)?;
         stmt.query_map([folder], raw_chapter)?
             .map(|raw| {
                 let (id, work, volume, number, title, path, size, modified, hash, missing) = raw?;
                 Ok(Known {
+                    extras: extras.remove(&id).unwrap_or_else(Extras::default_whole),
                     id,
                     work,
                     volume,
@@ -246,23 +404,41 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
     };
 
     // Distinctive content: non-empty, held by exactly one record and found
-    // in exactly one scanned file. Only it may identify a record.
-    let mut record_hashes: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    // in exactly one scanned file. Only it may identify a record. A hash
+    // names content only under the scheme that took it (ADR 0025).
+    let scheme_of = |chapter: &ScannedChapter| {
+        if chapter.video.is_some() {
+            HashScheme::Partial
+        } else {
+            HashScheme::Whole
+        }
+        .code()
+    };
+    let mut record_hashes: HashMap<(i64, &[u8]), Vec<usize>> = HashMap::new();
     for (i, k) in known.iter().enumerate() {
-        record_hashes.entry(k.hash.as_slice()).or_default().push(i);
+        record_hashes
+            .entry((k.extras.scheme, k.hash.as_slice()))
+            .or_default()
+            .push(i);
     }
-    let mut scanned_hashes: HashMap<&[u8], usize> = HashMap::new();
+    let mut scanned_hashes: HashMap<(i64, &[u8]), usize> = HashMap::new();
     for chapter in scan.works.iter().flat_map(|w| &w.chapters) {
         *scanned_hashes
-            .entry(chapter.file.hash.as_bytes().as_slice())
+            .entry((
+                scheme_of(chapter).into(),
+                chapter.file.hash.as_bytes().as_slice(),
+            ))
             .or_default() += 1;
     }
-    let distinctive = |chapter: &domain::library::ScannedChapter| -> Option<usize> {
-        let hash = chapter.file.hash.as_bytes().as_slice();
-        if chapter.file.size == 0 || scanned_hashes.get(hash) != Some(&1) {
+    let distinctive = |chapter: &ScannedChapter| -> Option<usize> {
+        let key = (
+            i64::from(scheme_of(chapter)),
+            chapter.file.hash.as_bytes().as_slice(),
+        );
+        if chapter.file.size == 0 || scanned_hashes.get(&key) != Some(&1) {
             return None;
         }
-        match record_hashes.get(hash).map(Vec::as_slice) {
+        match record_hashes.get(&key).map(Vec::as_slice) {
             Some(&[only]) => Some(only),
             _ => None,
         }
@@ -433,10 +609,13 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
             let size = size_to_sql(file.size)?;
             let modified = file.modified.as_millis();
             let hash = file.hash.as_bytes().as_slice();
+            let extras = Extras::of(chapter);
 
             if let Some(i) = matches[wi][ci] {
                 let k = &known[i];
-                let same = k.volume == volume
+                let same_extras = k.extras == extras;
+                let same = same_extras
+                    && k.volume == volume
                     && k.number == number
                     && k.title == chapter.title
                     && k.path == file.path
@@ -460,6 +639,9 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
                             hash
                         ],
                     )?;
+                    if !same_extras {
+                        write_extras(tx, k.id, &extras)?;
+                    }
                     if k.path == file.path {
                         report.chapters_changed += 1;
                     } else {
@@ -467,10 +649,10 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
                     }
                 }
             } else {
-                tx.execute(
+                let id: i64 = tx.query_row(
                     "INSERT INTO chapters
                          (work_id, volume_id, number, title, path, size, modified, hash)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id",
                     params![
                         work_id,
                         volume,
@@ -481,7 +663,11 @@ fn merge(tx: &Transaction<'_>, scan: &ScannedLibrary, at: Timestamp) -> Result<S
                         modified,
                         hash
                     ],
+                    |row| row.get(0),
                 )?;
+                if extras != Extras::default_whole() {
+                    write_extras(tx, id, &extras)?;
+                }
                 report.chapters_added += 1;
             }
         }
@@ -658,6 +844,60 @@ impl Store {
                 .optional()?
                 .map(chapter_from_raw)
                 .transpose()
+        })
+    }
+
+    /// How a chapter's hash was taken and, for an episode, its season and
+    /// the subtitle and audio files beside it, by path. `None` if the
+    /// chapter does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Database errors, or [`Error::Invalid`] for a stored value out of range.
+    pub fn chapter_extras(&self, chapter: ChapterId) -> Result<Option<ChapterExtras>> {
+        self.read(|tx| {
+            let row: Option<(i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT hash_scheme, season FROM chapters WHERE id = ?1",
+                    [chapter.raw()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((scheme, season)) = row else {
+                return Ok(None);
+            };
+            let mut stmt = tx.prepare(
+                "SELECT path, role, language, label FROM chapter_companions
+                 WHERE chapter_id = ?1 ORDER BY path",
+            )?;
+            let rows = stmt
+                .query_map([chapter.raw()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<CompanionRow>>>()?;
+            let companions = rows
+                .into_iter()
+                .map(|(path, role, language, label)| {
+                    Ok(Companion {
+                        path: blob_to_path(path),
+                        role: role
+                            .parse()
+                            .map_err(|e: domain::ParseError| Error::Invalid(e.to_string()))?,
+                        language,
+                        label,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Some(ChapterExtras {
+                hash_scheme: u8::try_from(scheme)
+                    .ok()
+                    .and_then(HashScheme::from_code)
+                    .ok_or_else(|| Error::Invalid(format!("stored hash scheme {scheme}")))?,
+                season: season
+                    .map(|s| to_u32(s, "season").map(Season::new))
+                    .transpose()?,
+                companions,
+            }))
         })
     }
 }

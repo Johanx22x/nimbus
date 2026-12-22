@@ -9,7 +9,9 @@ use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use domain::download::{DownloadSource, DownloadTarget, InfoHash, NewDownload, NewFile};
+use domain::download::{
+    DownloadPurpose, DownloadSource, DownloadTarget, InfoHash, NewDownload, NewFile,
+};
 use domain::tracker::{RemoteId, TrackerKey};
 use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
@@ -177,6 +179,7 @@ impl Fx {
             work: None,
             work_title: title.map(str::to_owned),
             added_at: Timestamp::from_millis(1),
+            purpose: DownloadPurpose::Download,
         };
         let list = files
             .iter()
@@ -188,6 +191,7 @@ impl Fx {
                 size: data.len() as u64,
                 selected: true,
                 volumes: None,
+                anime: None,
             })
             .collect();
         let id = self.store.download_add(&new, list).unwrap().id;

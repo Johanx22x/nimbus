@@ -49,6 +49,7 @@
 //! 6. **Everything else.** Unmatched scanned items are new records;
 //!    unmatched records are marked missing, never deleted.
 
+mod cache;
 mod catalog_cache;
 mod codec;
 mod conflict;
@@ -58,6 +59,7 @@ mod error;
 mod library;
 mod lock;
 mod outbox;
+mod playback;
 mod progress;
 mod schema;
 mod search;
