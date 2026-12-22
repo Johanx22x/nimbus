@@ -489,3 +489,29 @@ fn the_chain_gives_the_count_the_lists_do_not() {
         [update(SHOW_ID, 12, Some(ListStatus::Completed))]
     );
 }
+
+#[test]
+fn a_sequel_taken_off_the_lists_since_they_were_read_is_never_added_back() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Anime,
+        SEQUEL_ID,
+        "Kite Season Second Wind",
+        ListStatus::Current,
+        1,
+    ));
+    let eps = scan_show(&f, SHOW, &[14], None);
+    let mut e = linked(&f);
+    // Queued by the lists the last pass read, which still show it.
+    assert!(
+        e.record_playback(eps[0], watched(10), Some(&chain()))
+            .unwrap()
+    );
+    // The user took it off the lists meanwhile: watching it is no add.
+    f.fake.remove_entry(MediaKind::Anime, RemoteId(SEQUEL_ID));
+    let report = e.cycle(now());
+    assert_eq!(pushed(&f), []);
+    assert_eq!(f.fake.listed(MediaKind::Anime, RemoteId(SEQUEL_ID)), None);
+    assert_eq!(report.status.pending, 0, "dropped, not retried");
+    assert_eq!(report.status.conflicts, []);
+}
