@@ -167,8 +167,8 @@ impl std::fmt::Debug for Chapter {
     }
 }
 
-/// The `chapter-list` property: at most [`MAX_LIST_ENTRIES`] chapters.
-/// Entries without a valid time are dropped.
+/// The `chapter-list` property: at most [`MAX_LIST_ENTRIES`] chapters,
+/// by their start. Entries without a valid time are dropped.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChapterList {
     /// The chapters, in mpv's order.
@@ -181,7 +181,7 @@ impl ChapterList {
     pub(crate) fn decode(v: &Value) -> Option<Self> {
         let entries = v.as_array()?;
         let looked_at = entries.len().min(MAX_LIST_ENTRIES);
-        let chapters = entries[..looked_at]
+        let mut chapters: Vec<Chapter> = entries[..looked_at]
             .iter()
             .filter_map(|e| {
                 let e = e.as_object()?;
@@ -191,6 +191,10 @@ impl ChapterList {
                 })
             })
             .collect();
+        // mpv sorts them (checked on 0.42 with a file listing them out of
+        // order); chapter steps rely on it, so a reply that is not sorted
+        // is.
+        chapters.sort_by(|a, b| a.time.as_secs().total_cmp(&b.time.as_secs()));
         Some(Self {
             chapters,
             truncated: entries.len() > looked_at,
