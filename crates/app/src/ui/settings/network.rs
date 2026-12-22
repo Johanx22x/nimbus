@@ -13,7 +13,7 @@
 //!   is not says why under its field and nothing is applied;
 //! - a rate cap the engine raised (below 16 KiB/s, ADR 0019) is shown,
 //!   and saved, as the engine reports it.
-//! - a change the engine refuses is said once, above the tabs, and
+//! - a change the engine refuses is said once, under the tabs, and
 //!   undone: the saved choices and the fields go back to those in force.
 //!
 //! A new downloads folder takes the downloads started after it; the
@@ -354,6 +354,13 @@ const SYSTEM: [&str; 17] = [
     "/var/spool",
 ];
 
+/// Whether `path`, links resolved, is in a folder of the system.
+fn is_system(path: &Path) -> bool {
+    SYSTEM
+        .iter()
+        .any(|s| path.starts_with(s) && !path.starts_with("/run/media"))
+}
+
 /// Checks a folder for downloads: an existing folder, links resolved,
 /// not the root, the home folder or a system folder, and not inside an
 /// engine root, the current one (`engine_root`) or any other (a `.engine`
@@ -386,10 +393,7 @@ pub fn check_folder(
         return Err(FolderProblem::InsideEngine);
     }
     let home = home.map(|h| h.canonicalize().unwrap_or_else(|_| h.to_owned()));
-    let system = SYSTEM
-        .iter()
-        .any(|s| path.starts_with(s) && !path.starts_with("/run/media"));
-    if path.parent().is_none() || home.is_some_and(|h| h == path) || system {
+    if path.parent().is_none() || home.is_some_and(|h| h == path) || is_system(&path) {
         return Err(FolderProblem::System);
     }
     Ok(path)

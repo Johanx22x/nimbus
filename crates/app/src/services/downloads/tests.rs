@@ -1048,6 +1048,31 @@ fn the_service_reports_raised_caps() {
     assert_eq!(fx.launcher.engine().network().rate_limits, raised);
 }
 
+/// A paused or failed download keeps its files in the engine root, with
+/// the engine stopped: the root stays where it is.
+#[test]
+fn a_paused_or_failed_download_holds_the_engine_root() {
+    let fx = Fixture::new();
+    fx.service.reconcile().unwrap();
+    let other = fx.dir.path().join("Other").join(".engine");
+    let id = fx.start(77);
+    fx.service.pause(id).unwrap();
+    assert!(!fx.service.engine_running(), "nothing needs it");
+    assert!(matches!(
+        fx.service.set_engine_root(other.clone()),
+        Err(DownloadError::RootInUse)
+    ));
+    fs::remove_dir_all(fx.root().join(fx.hash(id).to_string())).unwrap();
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Failed);
+    assert!(!fx.service.engine_running());
+    assert!(matches!(
+        fx.service.set_engine_root(other),
+        Err(DownloadError::RootInUse)
+    ));
+    assert_eq!(fx.service.engine_root(), fx.root(), "unchanged");
+}
+
 /// Settings the running engine refused are not the ones the next engine
 /// starts with: that one would fail to start the same way.
 #[test]

@@ -538,6 +538,79 @@ fn folders_are_checked_before_use() {
     assert_eq!(check(&home), Err(FolderProblem::System), "home itself");
     assert_eq!(check(Path::new("/usr/share")), Err(FolderProblem::System));
     assert_eq!(check(Path::new("/proc")), Err(FolderProblem::System));
+    // Another engine root, as one left on a disk used before.
+    let old = home.join("Old").join(".engine").join("abc");
+    std::fs::create_dir_all(&old).unwrap();
+    assert_eq!(check(&old), Err(FolderProblem::InsideEngine));
+    // The current root, whatever its name.
+    let root = home.join("Store");
+    std::fs::create_dir_all(root.join("abc")).unwrap();
+    assert_eq!(
+        check_folder(&root.join("abc"), Some(&root), Some(&home)),
+        Err(FolderProblem::InsideEngine)
+    );
+    for (path, system) in [
+        ("/run/media/someone/Disk", false),
+        ("/run/user/1000", true),
+        ("/var/lib/x", true),
+        ("/var/tmp/x", false),
+        ("/usrlocal", false),
+    ] {
+        assert_eq!(is_system(Path::new(path)), system, "{path}");
+    }
+}
+
+#[gpui::test]
+fn one_apply_runs_at_a_time_and_the_last_change_wins(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.network.update(s.cx, |n, cx| {
+        n.flip(cx, |p| p.dht = true);
+        n.flip(cx, |p| p.trackers = false);
+        n.flip(cx, |p| p.allow_lan = true);
+    });
+    s.cx.run_until_parked();
+    assert_eq!(
+        s.calls(),
+        2,
+        "the first, then the two made meanwhile as one"
+    );
+    let engine = s.control.engine.network();
+    assert!(engine.dht && !engine.trackers && engine.allow_lan);
+    assert_eq!(s.saved().network.engine_settings(), engine);
+}
+
+/// Links are followed before any check: a link is judged by the folder
+/// it leads to.
+#[test]
+fn a_link_is_checked_as_the_folder_it_leads_to() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let engine = home.join("Manga").join(".engine");
+    std::fs::create_dir_all(engine.join("abc")).unwrap();
+    std::fs::create_dir_all(home.join("Books")).unwrap();
+    let check = |p: &Path| check_folder(p, Some(&engine), Some(&home));
+    let link = |name: &str, to: &Path| {
+        let at = home.join(name);
+        symlink(to, &at).unwrap();
+        at
+    };
+    assert_eq!(
+        check(&link("into-engine", &engine.join("abc"))),
+        Err(FolderProblem::InsideEngine)
+    );
+    assert_eq!(
+        check(&link("system", Path::new("/usr/share"))),
+        Err(FolderProblem::System)
+    );
+    assert_eq!(check(&link("home", &home)), Err(FolderProblem::System));
+    // A disk that is away leaves a link to nothing.
+    assert_eq!(
+        check(&link("away", &dir.path().join("unmounted"))),
+        Err(FolderProblem::NotAFolder)
+    );
+    let books = check(&link("books", &home.join("Books"))).unwrap();
+    assert_eq!(books, home.join("Books").canonicalize().unwrap());
 }
 
 #[test]
@@ -565,6 +638,81 @@ fn numbers_read_as_typed() {
     assert_eq!(parse_port("0"), Err("network-error-port"));
     assert_eq!(parse_port("1023"), Err("network-error-port"), "privileged");
     assert_eq!(parse_port("1024"), Ok(1024));
+    assert_eq!(parse_port("65535"), Ok(65535));
+    assert_eq!(parse_port(" 6881 "), Ok(6881), "spaces around");
+    assert_eq!(parse_port("68 81"), Err("network-error-port"));
+    assert_eq!(parse_ratio("100"), Ok(Some(MAX_SEED_RATIO)));
+    assert_eq!(parse_ratio("100.01"), Err("network-error-ratio-high"));
+    assert_eq!(parse_ratio("1."), Ok(Some(100)));
+    assert_eq!(parse_ratio("1.2.3"), Err("network-error-ratio"));
+
+    // Each limit at its highest, and one past it.
+    let texts = |download: &str, hours: &str, from: &str, to: &str| {
+        [
+            download.to_owned(),
+            String::new(),
+            String::new(),
+            hours.to_owned(),
+            from.to_owned(),
+            to.to_owned(),
+        ]
+    };
+    let listening = NetworkPrefs {
+        listen: true,
+        ..NetworkPrefs::default()
+    };
+    let top = read_numbers(
+        &texts(
+            &MAX_RATE_KIB.to_string(),
+            &MAX_SEED_HOURS.to_string(),
+            "7000",
+            "7000",
+        ),
+        listening,
+    )
+    .expect("the highest values, and a range of one port");
+    assert_eq!(
+        (top.download_kib, top.seed_hours, top.ports),
+        (
+            MAX_RATE_KIB,
+            Some(MAX_SEED_HOURS),
+            PortRange {
+                from: 7000,
+                to: 7000
+            }
+        )
+    );
+    let errors = read_numbers(
+        &texts(
+            &(MAX_RATE_KIB + 1).to_string(),
+            &(MAX_SEED_HOURS + 1).to_string(),
+            "7001",
+            "7000",
+        ),
+        listening,
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors[Number::Download.index()],
+        Some("network-error-rate-high")
+    );
+    assert_eq!(
+        errors[Number::Hours.index()],
+        Some("network-error-hours-high")
+    );
+    assert_eq!(
+        errors[Number::PortTo.index()],
+        Some("network-error-port-order")
+    );
+    assert_eq!(
+        errors[Number::PortFrom.index()],
+        None,
+        "said once, under the last"
+    );
+    // A range not in use blocks nothing.
+    let quiet =
+        read_numbers(&texts("", "", "x", "0"), NetworkPrefs::default()).expect("not listening");
+    assert_eq!(quiet.ports, PortRange::DEFAULT);
     assert_eq!(parse_port("65536"), Err("network-error-port"));
     assert_eq!(parse_port(""), Err("network-error-port"));
 }
