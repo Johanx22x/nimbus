@@ -14,8 +14,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use crate::ParseError;
+use crate::episode::{EpisodeRange, Season};
 use crate::ids::{DownloadId, WorkId};
 use crate::library::{ContentHash, MediaKind, Number};
+use crate::playback::EpisodeProgress;
 use crate::time::Timestamp;
 use crate::tracker::{RemoteId, TrackerKey};
 
@@ -415,6 +417,130 @@ impl VolumeRange {
     }
 }
 
+/// Why a download exists (ADR 0026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DownloadPurpose {
+    /// The user downloaded it: its files are placed in the managed
+    /// library folder of its kind.
+    #[default]
+    Download,
+    /// An episode the user played that was not on disk: it stays in the
+    /// engine's stream cache and is never placed, unless promoted to a
+    /// [`DownloadPurpose::Download`]. Anime only.
+    Cache,
+}
+
+impl DownloadPurpose {
+    /// Every purpose.
+    pub const ALL: [Self; 2] = [Self::Download, Self::Cache];
+
+    /// Stable lowercase name, used when the purpose is stored.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Download => "download",
+            Self::Cache => "cache",
+        }
+    }
+}
+
+impl FromStr for DownloadPurpose {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|purpose| purpose.as_str() == s)
+            .ok_or_else(|| ParseError::new("download purpose", s))
+    }
+}
+
+/// What one file of an anime torrent is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileRole {
+    /// An episode, or several.
+    Video,
+    /// External subtitles.
+    Subtitle,
+    /// An external audio track.
+    Audio,
+    /// A font the subtitles use.
+    Font,
+    /// Anything else: never played, never placed as a companion.
+    Other,
+}
+
+impl FileRole {
+    /// Every role.
+    pub const ALL: [Self; 5] = [
+        Self::Video,
+        Self::Subtitle,
+        Self::Audio,
+        Self::Font,
+        Self::Other,
+    ];
+
+    /// Stable lowercase name, used when the role is stored.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Subtitle => "subtitle",
+            Self::Audio => "audio",
+            Self::Font => "font",
+            Self::Other => "other",
+        }
+    }
+
+    /// Whether a file of this role may belong to a video
+    /// ([`AnimeFile::companion_of`]).
+    #[must_use]
+    pub const fn is_companion(self) -> bool {
+        matches!(self, Self::Subtitle | Self::Audio | Self::Font)
+    }
+}
+
+impl FromStr for FileRole {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|role| role.as_str() == s)
+            .ok_or_else(|| ParseError::new("file role", s))
+    }
+}
+
+/// What our parser read of one file of an anime torrent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnimeFile {
+    /// What the file is.
+    pub role: FileRole,
+    /// For a subtitle, audio or font file, the index of the video it
+    /// goes with, in the same torrent.
+    pub companion_of: Option<u32>,
+    /// The season its name gives, if any.
+    pub season: Option<Season>,
+    /// The episodes its name gives, if any.
+    pub episodes: Option<EpisodeRange>,
+}
+
+/// One cached download, as the stream cache's eviction sees it
+/// (ADR 0026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheEntry {
+    /// The download.
+    pub id: DownloadId,
+    /// Bytes it holds on disk, as far as the store knows: what it
+    /// received, at most its selected bytes.
+    pub bytes: u64,
+    /// Whether every video it selected was watched.
+    pub watched: bool,
+    /// When one of its files was last played, or when it was added if
+    /// none was.
+    pub last_played_at: Timestamp,
+}
+
 /// How a download was added.
 #[derive(Clone, PartialEq, Eq)]
 pub enum DownloadSource {
@@ -470,6 +596,8 @@ pub struct NewDownload {
     pub work_title: Option<String>,
     /// When the user started it.
     pub added_at: Timestamp,
+    /// Why it exists; [`DownloadPurpose::Cache`] only for anime.
+    pub purpose: DownloadPurpose,
 }
 
 /// One file of a torrent, as the user selected it.
@@ -483,8 +611,10 @@ pub struct NewFile {
     pub size: u64,
     /// Whether to download it.
     pub selected: bool,
-    /// The volumes our parser read in its name, if any.
+    /// The volumes our parser read in its name, if any; manga only.
     pub volumes: Option<VolumeRange>,
+    /// What it is in an anime torrent; anime only.
+    pub anime: Option<AnimeFile>,
 }
 
 /// A stored download.
@@ -544,6 +674,8 @@ pub struct Download {
     /// tracker it was picked for and left the link as it was; cleared
     /// once the user keeps the link.
     pub link_conflict: bool,
+    /// Why it exists.
+    pub purpose: DownloadPurpose,
 }
 
 impl fmt::Debug for Download {
@@ -574,6 +706,7 @@ impl fmt::Debug for Download {
             .field("seed_until", &self.seed_until)
             .field("delete_library_copy", &self.delete_library_copy)
             .field("link_conflict", &self.link_conflict)
+            .field("purpose", &self.purpose)
             .finish()
     }
 }
@@ -589,8 +722,17 @@ pub struct DownloadFile {
     pub size: u64,
     /// Whether it is downloaded.
     pub selected: bool,
-    /// The volumes our parser read in its name.
+    /// The volumes our parser read in its name; manga only.
     pub volumes: Option<VolumeRange>,
+    /// What it is in an anime torrent; anime only.
+    pub anime: Option<AnimeFile>,
+    /// Where playback of it got to while it is in the engine (a video
+    /// only). It moves to the library chapter when the file is placed and
+    /// linked (`storage::Store::download_set_work`).
+    pub playback: Option<EpisodeProgress>,
+    /// When it was last played, if ever; the stream cache's eviction
+    /// order. Kept after its playback moved to the library.
+    pub last_played_at: Option<Timestamp>,
     /// What became of it.
     pub status: FileStatus,
     /// The path placement is about to create, relative to the managed
@@ -742,6 +884,27 @@ mod tests {
     }
 
     #[test]
+    fn purposes_and_roles_round_trip() {
+        for purpose in DownloadPurpose::ALL {
+            assert_eq!(purpose.as_str().parse::<DownloadPurpose>(), Ok(purpose));
+        }
+        assert!("stream".parse::<DownloadPurpose>().is_err());
+        assert_eq!(DownloadPurpose::default(), DownloadPurpose::Download);
+        for role in FileRole::ALL {
+            assert_eq!(role.as_str().parse::<FileRole>(), Ok(role));
+        }
+        assert!("Video".parse::<FileRole>().is_err());
+        let companions: Vec<_> = FileRole::ALL
+            .into_iter()
+            .filter(|r| r.is_companion())
+            .collect();
+        assert_eq!(
+            companions,
+            [FileRole::Subtitle, FileRole::Audio, FileRole::Font]
+        );
+    }
+
+    #[test]
     fn volume_ranges_never_run_backwards() {
         let n = |v: u32| Number::whole(v).unwrap();
         let range = VolumeRange::new(n(3), n(5)).unwrap();
@@ -787,6 +950,7 @@ mod tests {
             seed_until: None,
             delete_library_copy: false,
             link_conflict: false,
+            purpose: DownloadPurpose::Download,
         };
         let shown = format!("{download:?}");
         assert!(!shown.contains("passkey"), "{shown}");

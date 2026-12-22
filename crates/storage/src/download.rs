@@ -44,16 +44,26 @@
 //!   ([`Store::download_folder_created`]), so removal can tell them from
 //!   the user's: it may delete a work folder only if it is recorded and
 //!   empty.
+//! - A cached download ([`DownloadPurpose::Cache`], anime only) is never
+//!   placed; promoted ([`Store::download_promote`]), it is a download
+//!   like any other, and never goes back to the cache.
+//! - Volumes are a manga file's, roles, seasons, episodes and playback an
+//!   anime file's; a companion names a video of the same download. The
+//!   playback of a file still in the engine moves to its library chapter
+//!   when the download is linked to its work ([`Store::download_set_work`]).
 
 use std::path::{Path, PathBuf};
 
 use domain::download::{
-    Download, DownloadFile, DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash,
-    MAX_ERROR_LEN, MAX_FEED_ID_LEN, MAX_FILES, MAX_MAGNET_LEN, MAX_NAME_LEN, MAX_TORRENT_BYTES,
-    NewDownload, NewFile, PlacedFile, Placement, VolumeRange,
+    AnimeFile, Download, DownloadFile, DownloadPurpose, DownloadSource, DownloadState,
+    DownloadTarget, FileRole, FileStatus, InfoHash, MAX_ERROR_LEN, MAX_FEED_ID_LEN, MAX_FILES,
+    MAX_MAGNET_LEN, MAX_NAME_LEN, MAX_TORRENT_BYTES, NewDownload, NewFile, PlacedFile, Placement,
+    VolumeRange,
 };
+use domain::episode::{EpisodeNumber, EpisodeRange, Season, Watched};
 use domain::ids::{DownloadId, WorkId};
 use domain::library::{MediaKind, Number};
+use domain::playback::EpisodeProgress;
 use domain::time::Timestamp;
 use domain::tracker::{RemoteId, TrackerKey};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
@@ -63,6 +73,7 @@ use crate::codec::{
     size_from_sql, size_to_sql, to_u32,
 };
 use crate::error::{Error, Result};
+use crate::playback::{hand_over_in, position_from_sql, position_to_sql};
 use crate::store::Store;
 use crate::tracker::require_work;
 
@@ -78,7 +89,8 @@ pub struct Added {
 const COLUMNS: &str =
     "id, info_hash, kind, name, magnet, torrent IS NOT NULL, feed_id, release_title,
      tracker, remote_id, work_id, state, error, selected_bytes, downloaded, uploaded, added_at,
-     completed_at, seed_until, delete_library_copy, work_title, library_root, link_conflict";
+     completed_at, seed_until, delete_library_copy, work_title, library_root, link_conflict,
+     purpose";
 
 impl Store {
     /// Adds a download in [`DownloadState::Metadata`] when it came from a
@@ -99,6 +111,9 @@ impl Store {
     /// - [`Error::Invalid`] if a field is empty, too long (other than the
     ///   two texts above) or holds control characters, or the file list
     ///   breaks the rules of [`Store::download_set_files`].
+    /// - [`Error::Invalid`] if a manga download is to be cached, or a file
+    ///   holds fields of the other kind ([`NewFile::volumes`] for anime,
+    ///   [`NewFile::anime`] for manga).
     /// - [`Error::NotFound`] if `new.work` does not exist.
     pub fn download_add(&self, new: &NewDownload, files: Vec<NewFile>) -> Result<Added> {
         let mut new = new.clone();
@@ -131,7 +146,10 @@ impl Store {
                 (None, Some(link.clone()), DownloadState::Metadata)
             }
         };
-        let files = check_files(files)?;
+        if new.purpose == DownloadPurpose::Cache && new.kind != MediaKind::Anime {
+            return Err(Error::Invalid("only anime is cached".into()));
+        }
+        let files = check_files(files, new.kind)?;
         self.write(move |tx| {
             let existing: Option<i64> = tx
                 .query_row(
@@ -155,8 +173,10 @@ impl Store {
             };
             let id: i64 = tx.query_row(
                 "INSERT INTO downloads (info_hash, kind, name, torrent, magnet, feed_id, release_title,
-                                        tracker, remote_id, work_id, state, added_at, work_title)
-                     VALUES (?1, ?12, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13) RETURNING id",
+                                        tracker, remote_id, work_id, state, added_at, work_title,
+                                        purpose)
+                     VALUES (?1, ?12, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?14)
+                     RETURNING id",
                 params![
                     new.info_hash.as_bytes(),
                     new.name,
@@ -171,6 +191,7 @@ impl Store {
                     new.added_at.as_millis(),
                     new.kind.as_str(),
                     new.work_title,
+                    new.purpose.as_str(),
                 ],
                 |r| r.get(0),
             )?;
@@ -260,20 +281,28 @@ impl Store {
     ///
     /// [`Error::Invalid`] if the list has more than [`MAX_FILES`] files,
     /// the same index or path twice, or a path that is absolute, empty or
-    /// holds `..`; if a file of the download was already placed; or if the
-    /// download was removed. [`Error::NotFound`] if it does not exist.
+    /// holds `..`, or fields of the other kind; if a file of the download
+    /// was already placed or played; or if the download was removed.
+    /// [`Error::NotFound`] if it does not exist.
     pub fn download_set_files(&self, id: DownloadId, files: Vec<NewFile>) -> Result<()> {
-        let files = check_files(files)?;
         self.write(move |tx| {
             live_state(tx, id)?;
-            let placed: i64 = tx.query_row(
-                "SELECT count(*) FROM download_files WHERE download_id = ?1 AND status = 'placed'",
+            let files = check_files(files, kind_in(tx, id)?)?;
+            let (placed, with_playback): (i64, i64) = tx.query_row(
+                "SELECT count(*) FILTER (WHERE status = 'placed'),
+                        count(*) FILTER (WHERE position_ms IS NOT NULL OR watched_at IS NOT NULL)
+                 FROM download_files WHERE download_id = ?1",
                 [id.raw()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             if placed > 0 {
                 return Err(Error::Invalid(
                     "the files of a download cannot change once one was placed".into(),
+                ));
+            }
+            if with_playback > 0 {
+                return Err(Error::Invalid(
+                    "the files of a download cannot change once one was played".into(),
                 ));
             }
             tx.execute(
@@ -293,7 +322,9 @@ impl Store {
         self.read(|tx| {
             let mut stmt = tx.prepare(
                 "SELECT file_index, rel_path, size, selected, volume_from, volume_to, status,
-                        intent_path, placed_path, placed_modified, placed_hash
+                        intent_path, placed_path, placed_modified, placed_hash, role,
+                        companion_of, season, episode_from, episode_to, position_ms,
+                        duration_ms, watched_at, last_played_at
                  FROM download_files WHERE download_id = ?1 ORDER BY file_index",
             )?;
             let raws = stmt
@@ -310,6 +341,15 @@ impl Store {
                         placed_path: r.get(8)?,
                         placed_modified: r.get(9)?,
                         placed_hash: r.get(10)?,
+                        role: r.get(11)?,
+                        companion_of: r.get(12)?,
+                        season: r.get(13)?,
+                        episode_from: r.get(14)?,
+                        episode_to: r.get(15)?,
+                        position_ms: r.get(16)?,
+                        duration_ms: r.get(17)?,
+                        watched_at: r.get(18)?,
+                        last_played_at: r.get(19)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -436,13 +476,21 @@ impl Store {
         })
     }
 
-    /// Records the local work a download's files went to.
+    /// Records the local work a download's files went to and, in the same
+    /// transaction, hands the playback of its placed files over to their
+    /// chapters (ADR 0024): each placed file with a position or a watch
+    /// moves them to the chapter of `work` at its placed path, in the
+    /// library folder it was placed into, merged with what the chapter
+    /// has ([`EpisodeProgress::merge`]), so nothing watched is lost or
+    /// lowered. Call it after the scan that made those chapters. A file
+    /// whose chapter is not there keeps its playback for a later call.
+    /// Returns how many files handed theirs over.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] if the download was removed;
     /// [`Error::NotFound`] if it or the work does not exist.
-    pub fn download_set_work(&self, id: DownloadId, work: WorkId) -> Result<()> {
+    pub fn download_set_work(&self, id: DownloadId, work: WorkId) -> Result<usize> {
         self.write(move |tx| {
             live_state(tx, id)?;
             require_work(tx, work)?;
@@ -450,7 +498,150 @@ impl Store {
                 "UPDATE downloads SET work_id = ?2 WHERE id = ?1",
                 params![id.raw(), work.raw()],
             )?;
+            hand_over_in(tx, id, work)
+        })
+    }
+
+    /// Records playback of a video of an anime download, merged with what
+    /// the file has ([`EpisodeProgress::merge`]); `progress.updated_at` is
+    /// also when it was last played, the stream cache's eviction order.
+    /// Returns whether anything changed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the file is not a selected video, or the
+    /// download was removed; [`Error::NotFound`] if the download or the
+    /// file does not exist.
+    pub fn download_record_playback(
+        &self,
+        id: DownloadId,
+        index: u32,
+        progress: EpisodeProgress,
+    ) -> Result<bool> {
+        self.write(move |tx| {
+            live_state(tx, id)?;
+            let row: Option<PlaybackRow> = tx
+                .query_row(
+                    "SELECT role, selected, position_ms, duration_ms, watched_at, last_played_at
+                     FROM download_files WHERE download_id = ?1 AND file_index = ?2",
+                    params![id.raw(), index],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((role, selected, position, duration, watched, played)) = row else {
+                return Err(Error::NotFound {
+                    what: "download file",
+                    id: i64::from(index),
+                });
+            };
+            if role.as_deref() != Some(FileRole::Video.as_str()) || !selected {
+                return Err(Error::Invalid(format!(
+                    "file {index} of {id} is not a selected video"
+                )));
+            }
+            let stored = played.map(|played| {
+                Ok::<_, Error>(EpisodeProgress {
+                    position: position_from_sql(position, duration)?,
+                    watched: watched.map(|at| Watched {
+                        at: Timestamp::from_millis(at),
+                    }),
+                    updated_at: Timestamp::from_millis(played),
+                })
+            });
+            let stored = stored.transpose()?;
+            let merged = stored.map_or(progress, |s| s.merge(progress));
+            if stored == Some(merged) {
+                return Ok(false);
+            }
+            let (position, duration) = position_to_sql(merged.position);
+            tx.execute(
+                "UPDATE download_files SET position_ms = ?3, duration_ms = ?4, watched_at = ?5,
+                     last_played_at = ?6
+                 WHERE download_id = ?1 AND file_index = ?2",
+                params![
+                    id.raw(),
+                    index,
+                    position,
+                    duration,
+                    merged.watched.map(|w| w.at.as_millis()),
+                    merged.updated_at.as_millis()
+                ],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Selects more files of a download, as when the user plays another
+    /// episode of a cached batch: each skipped file of `indices` becomes
+    /// selected and pending, and the selected bytes grow with it. Files
+    /// already selected stay as they are.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the download was removed;
+    /// [`Error::NotFound`] if it or one of the files does not exist.
+    pub fn download_select_files(&self, id: DownloadId, indices: &[u32]) -> Result<()> {
+        let indices = indices.to_vec();
+        self.write(move |tx| {
+            live_state(tx, id)?;
+            for index in indices {
+                let size: Option<(i64, bool)> = tx
+                    .query_row(
+                        "SELECT size, selected FROM download_files
+                         WHERE download_id = ?1 AND file_index = ?2",
+                        params![id.raw(), index],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((size, selected)) = size else {
+                    return Err(Error::NotFound {
+                        what: "download file",
+                        id: i64::from(index),
+                    });
+                };
+                if selected {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE download_files SET selected = 1, status = 'pending'
+                     WHERE download_id = ?1 AND file_index = ?2",
+                    params![id.raw(), index],
+                )?;
+                tx.execute(
+                    "UPDATE downloads SET selected_bytes = selected_bytes + ?2 WHERE id = ?1",
+                    params![id.raw(), size],
+                )?;
+            }
             Ok(())
+        })
+    }
+
+    /// Promotes a cached download to a download (ADR 0026, "Keep"): its
+    /// files may then be placed, with their playback, and it is no longer
+    /// the cache's. Returns whether it was cached; a download stays as it
+    /// is.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the download was removed;
+    /// [`Error::NotFound`] if it does not exist.
+    pub fn download_promote(&self, id: DownloadId) -> Result<bool> {
+        self.write(move |tx| {
+            live_state(tx, id)?;
+            let changed = tx.execute(
+                "UPDATE downloads SET purpose = 'download' WHERE id = ?1 AND purpose = 'cache'",
+                [id.raw()],
+            )?;
+            Ok(changed > 0)
         })
     }
 
@@ -767,10 +958,29 @@ fn check_torrent(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// A file ready to insert: index, path blob, size, selected, volumes.
-type FileRow = (u32, Vec<u8>, i64, bool, Option<(i64, i64)>);
+/// What [`Store::download_record_playback`] reads of a file: role,
+/// selected, position, duration, watched and last played.
+type PlaybackRow = (
+    Option<String>,
+    bool,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
 
-fn check_files(files: Vec<NewFile>) -> Result<Vec<FileRow>> {
+/// A file ready to insert.
+struct FileRow {
+    index: u32,
+    path: Vec<u8>,
+    size: i64,
+    selected: bool,
+    volumes: Option<(i64, i64)>,
+    anime: Option<AnimeFile>,
+}
+
+/// Checks a file list for a download of `kind`.
+fn check_files(files: Vec<NewFile>, kind: MediaKind) -> Result<Vec<FileRow>> {
     if files.len() > MAX_FILES {
         return Err(Error::Invalid(format!(
             "a download has at most {MAX_FILES} files"
@@ -780,6 +990,30 @@ fn check_files(files: Vec<NewFile>) -> Result<Vec<FileRow>> {
     indices.sort_unstable();
     if indices.windows(2).any(|w| w[0] == w[1]) {
         return Err(Error::Invalid("a file index appears twice".into()));
+    }
+    if kind != MediaKind::Manga && files.iter().any(|f| f.volumes.is_some()) {
+        return Err(Error::Invalid("only a manga file has volumes".into()));
+    }
+    if kind != MediaKind::Anime && files.iter().any(|f| f.anime.is_some()) {
+        return Err(Error::Invalid("only an anime file has a role".into()));
+    }
+    let videos: std::collections::HashSet<u32> = files
+        .iter()
+        .filter(|f| f.anime.is_some_and(|a| a.role == FileRole::Video))
+        .map(|f| f.index)
+        .collect();
+    for (f, of) in files
+        .iter()
+        .filter_map(|f| Some((f, f.anime?.companion_of?)))
+    {
+        let role = f.anime.map(|a| a.role);
+        if !role.is_some_and(FileRole::is_companion) || !videos.contains(&of) {
+            return Err(Error::Invalid(format!(
+                "file {} goes with file {of}, which is not a video of the torrent, or is not \
+                 a subtitle, audio or font file",
+                f.index
+            )));
+        }
     }
     let rows = files
         .into_iter()
@@ -791,17 +1025,18 @@ fn check_files(files: Vec<NewFile>) -> Result<Vec<FileRow>> {
                     i64::from(v.to().thousandths()),
                 )
             });
-            Ok((
-                f.index,
-                path_to_blob(&path),
-                size_to_sql(f.size)?,
-                f.selected,
+            Ok(FileRow {
+                index: f.index,
+                path: path_to_blob(&path),
+                size: size_to_sql(f.size)?,
+                selected: f.selected,
                 volumes,
-            ))
+                anime: f.anime,
+            })
         })
         .collect::<Result<Vec<FileRow>>>()?;
     // Compared after normalising, so `a/./b` and `a/b` are the same file.
-    let mut paths: Vec<&[u8]> = rows.iter().map(|r| r.1.as_slice()).collect();
+    let mut paths: Vec<&[u8]> = rows.iter().map(|r| r.path.as_slice()).collect();
     paths.sort_unstable();
     if paths.windows(2).any(|w| w[0] == w[1]) {
         return Err(Error::Invalid("a file path appears twice".into()));
@@ -809,32 +1044,59 @@ fn check_files(files: Vec<NewFile>) -> Result<Vec<FileRow>> {
     Ok(rows)
 }
 
+/// The kind of a download that exists.
+fn kind_in(tx: &Transaction<'_>, id: DownloadId) -> Result<MediaKind> {
+    let kind: String = tx.query_row(
+        "SELECT kind FROM downloads WHERE id = ?1",
+        [id.raw()],
+        |r| r.get(0),
+    )?;
+    kind.parse()
+        .map_err(|e: domain::ParseError| Error::Invalid(e.to_string()))
+}
+
 fn insert_files(tx: &Transaction<'_>, id: DownloadId, files: &[FileRow]) -> Result<()> {
     let mut stmt = tx.prepare(
         "INSERT INTO download_files (download_id, kind, file_index, rel_path, size, selected,
-                                     volume_from, volume_to, status)
-             VALUES (?1, (SELECT kind FROM downloads WHERE id = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                     volume_from, volume_to, status, role, companion_of, season,
+                                     episode_from, episode_to)
+             VALUES (?1, (SELECT kind FROM downloads WHERE id = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                     ?9, ?10, ?11, ?12, ?13)",
     )?;
     let mut selected_bytes: i64 = 0;
-    for (index, path, size, selected, volumes) in files {
-        let status = if *selected {
+    // Videos before their companions, which name them.
+    let mut order: Vec<&FileRow> = files.iter().collect();
+    order.sort_by_key(|f| f.anime.and_then(|a| a.companion_of).is_some());
+    for f in order {
+        let status = if f.selected {
             FileStatus::Pending
         } else {
             FileStatus::Skipped
         };
+        let episodes = f.anime.and_then(|a| a.episodes).map(|e| {
+            (
+                i64::from(e.start().number().thousandths()),
+                i64::from(e.end().number().thousandths()),
+            )
+        });
         stmt.execute(params![
             id.raw(),
-            index,
-            path,
-            size,
-            selected,
-            volumes.map(|v| v.0),
-            volumes.map(|v| v.1),
+            f.index,
+            f.path,
+            f.size,
+            f.selected,
+            f.volumes.map(|v| v.0),
+            f.volumes.map(|v| v.1),
             status.as_str(),
+            f.anime.map(|a| a.role.as_str()),
+            f.anime.and_then(|a| a.companion_of),
+            f.anime.and_then(|a| a.season).map(Season::get),
+            episodes.map(|e| e.0),
+            episodes.map(|e| e.1),
         ])?;
-        if *selected {
+        if f.selected {
             selected_bytes = selected_bytes
-                .checked_add(*size)
+                .checked_add(f.size)
                 .ok_or_else(|| Error::Invalid("the selected files are too large".into()))?;
         }
     }
@@ -926,6 +1188,15 @@ struct RawFile {
     placed_path: Option<Vec<u8>>,
     placed_modified: Option<i64>,
     placed_hash: Option<Vec<u8>>,
+    role: Option<String>,
+    companion_of: Option<i64>,
+    season: Option<i64>,
+    episode_from: Option<i64>,
+    episode_to: Option<i64>,
+    position_ms: Option<i64>,
+    duration_ms: Option<i64>,
+    watched_at: Option<i64>,
+    last_played_at: Option<i64>,
 }
 
 impl RawFile {
@@ -939,6 +1210,38 @@ impl RawFile {
             (None, None, None) => None,
             _ => return Err(Error::Invalid("a stored placement is half recorded".into())),
         };
+        let anime = self
+            .role
+            .map(|role| {
+                Ok::<_, Error>(AnimeFile {
+                    role: role
+                        .parse()
+                        .map_err(|e: domain::ParseError| Error::Invalid(e.to_string()))?,
+                    companion_of: self
+                        .companion_of
+                        .map(|i| to_u32(i, "file index"))
+                        .transpose()?,
+                    season: self
+                        .season
+                        .map(|s| to_u32(s, "season").map(Season::new))
+                        .transpose()?,
+                    episodes: episodes_from_sql(self.episode_from, self.episode_to)?,
+                })
+            })
+            .transpose()?;
+        let playback = match (self.position_ms, self.watched_at, self.last_played_at) {
+            (None, None, _) => None,
+            (position, watched, Some(last_played)) => Some(EpisodeProgress {
+                position: position_from_sql(position, self.duration_ms)?,
+                watched: watched.map(|at| Watched {
+                    at: Timestamp::from_millis(at),
+                }),
+                updated_at: Timestamp::from_millis(last_played),
+            }),
+            (_, _, None) => {
+                return Err(Error::Invalid("stored playback has no time".into()));
+            }
+        };
         Ok(DownloadFile {
             index: to_u32(self.index, "file index")?,
             rel_path: blob_to_path(self.rel_path),
@@ -951,6 +1254,9 @@ impl RawFile {
                 .map_err(|e| Error::Invalid(e.to_string()))?,
             intent: self.intent.map(blob_to_path),
             placed,
+            anime,
+            playback,
+            last_played_at: self.last_played_at.map(Timestamp::from_millis),
         })
     }
 }
@@ -976,6 +1282,25 @@ fn live_state(tx: &Transaction<'_>, id: DownloadId) -> Result<DownloadState> {
         None => Err(not_found(id)),
         Some(DownloadState::Removed) => Err(Error::Invalid(format!("{id} was removed"))),
         Some(state) => Ok(state),
+    }
+}
+
+fn episodes_from_sql(from: Option<i64>, to: Option<i64>) -> Result<Option<EpisodeRange>> {
+    match (from, to) {
+        (None, None) => Ok(None),
+        (Some(from), Some(to)) => {
+            let n = |v| {
+                to_u32(v, "episode")
+                    .map(Number::from_thousandths)
+                    .map(EpisodeNumber::new)
+            };
+            EpisodeRange::new(n(from)?, n(to)?)
+                .map(Some)
+                .ok_or_else(|| Error::Invalid("a stored episode range runs backwards".into()))
+        }
+        _ => Err(Error::Invalid(
+            "a stored episode range is half empty".into(),
+        )),
     }
 }
 
@@ -1017,6 +1342,7 @@ struct RawDownload {
     work_title: Option<String>,
     library_root: Option<Vec<u8>>,
     link_conflict: bool,
+    purpose: String,
 }
 
 fn raw_download(r: &Row<'_>) -> rusqlite::Result<RawDownload> {
@@ -1044,6 +1370,7 @@ fn raw_download(r: &Row<'_>) -> rusqlite::Result<RawDownload> {
         work_title: r.get(20)?,
         library_root: r.get(21)?,
         link_conflict: r.get(22)?,
+        purpose: r.get(23)?,
     })
 }
 
@@ -1081,6 +1408,7 @@ impl RawDownload {
             seed_until: self.seed_until.map(Timestamp::from_millis),
             delete_library_copy: self.delete_library_copy,
             link_conflict: self.link_conflict,
+            purpose: self.purpose.parse().map_err(invalid)?,
         })
     }
 }

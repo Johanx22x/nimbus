@@ -991,6 +991,7 @@ impl Disk {
                         modified: Timestamp::from_millis(1),
                         hash: ContentHash::from_bytes(hash),
                     },
+                    video: None,
                 }
             })
             .collect();

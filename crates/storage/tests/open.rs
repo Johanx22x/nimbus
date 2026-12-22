@@ -37,7 +37,7 @@ fn migrates_an_empty_database_to_the_latest_schema() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let mode: String = conn
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .unwrap();
@@ -53,6 +53,7 @@ fn migrates_an_empty_database_to_the_latest_schema() {
     assert_eq!(
         tables,
         [
+            "chapter_companions",
             "chapter_progress",
             "chapters",
             "download_files",
@@ -65,6 +66,7 @@ fn migrates_an_empty_database_to_the_latest_schema() {
             "remote_lists",
             "sqlite_sequence",
             "sync_conflicts",
+            "track_prefs",
             "tracker_links",
             "tracker_state",
             "volumes",
@@ -212,7 +214,7 @@ fn a_database_from_a_newer_version_is_refused() {
             err,
             Error::TooNew {
                 found: 99,
-                supported: 8,
+                supported: 9,
                 ..
             }
         ),

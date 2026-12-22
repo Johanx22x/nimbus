@@ -6,8 +6,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # ADR-0026: Streams, the stream cache and the loopback stream server
 
 - **Status:** Accepted. Q2 by the owner (design approved on
-  2026-12-22); Q12 and Q14 decided by the maintainer's delegation, 2026-12-22. The server is built (`crates/torrent/src/stream/`); the
-  cache and its settings are not built yet
+  2026-12-22); Q12 and Q14 decided by the maintainer's delegation,
+  2026-12-22. The server is built (`crates/torrent/src/stream/`), and
+  the cache's records (schema V9, `crates/storage/src/cache.rs`); the
+  cache service and its settings are not built yet
 - **Date:** 2026-12-22
 - **Type:** Two-way door: the cache is a setting and a folder of the
   engine; a cached episode can always be promoted to the library or
@@ -72,6 +74,13 @@ and downloading to watch later should go straight to the library.
 - **Schema:** `downloads.purpose` takes `download` or `cache` (the plan's
   `stream` value is replaced by `cache`), with the cache's bookkeeping
   (last played, watched) recorded per cached file.
+  Implementation note (V9): eviction goes by download, since it ends
+  seeding and deletes the engine copy. A cached download counts as
+  watched when every video it selected was, and as played when its
+  last-played file was (else when it was added). Its size is what it
+  received, at most its selected bytes. The schema keeps a cached
+  download's files from being placed, and a download from becoming
+  cached.
 - **Before mpv sees a stream**, the first piece must verify and pass the
   container check (Matroska/WebM or MP4 magic). Other containers are
   "not playable", for streaming and placement alike (Q14).

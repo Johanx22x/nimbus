@@ -17,6 +17,7 @@ pub mod magnet;
 pub mod media;
 pub mod net;
 pub mod outbox;
+pub mod playback;
 pub mod product;
 pub mod progress;
 pub mod text;
