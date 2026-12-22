@@ -957,3 +957,25 @@ fn a_users_unlink_holds_until_the_work_is_linked_again() {
         Err(storage::Error::NotFound { .. })
     ));
 }
+
+/// This device's side of the sync base belongs to the entry it was
+/// taken against: relinking the same entry keeps it, moving the link to
+/// another entry starts without one.
+#[test]
+fn a_link_moved_to_another_entry_forgets_the_device_base() {
+    let f = Fixture::new();
+    f.store.upsert_library(sample(folder()), at(10)).unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let tracker = TrackerKey::new("example").unwrap();
+    link_and_queue(&f, series, "101");
+    f.store
+        .set_device_bases(&tracker, vec![(series, 7)])
+        .unwrap();
+    link_and_queue(&f, series, "101");
+    assert_eq!(
+        f.store.device_bases(&tracker).unwrap().get(&series),
+        Some(&7)
+    );
+    link_and_queue(&f, series, "202");
+    assert_eq!(f.store.device_bases(&tracker).unwrap().get(&series), None);
+}

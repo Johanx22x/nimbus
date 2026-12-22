@@ -289,9 +289,11 @@ impl Store {
     }
 
     /// Creates or replaces the link between `link.work` and `link.tracker`.
-    /// A work has at most one link per tracker. A user's earlier unlink
-    /// ([`Store::unlink_by_user`]) no longer holds once the work is linked
-    /// again.
+    /// A work has at most one link per tracker. Moved to another entry,
+    /// the link keeps nothing of the old one: no cover, device base,
+    /// rewatch or held sync conflict, which were all about that entry. A user's earlier
+    /// unlink ([`Store::unlink_by_user`]) no longer holds once the work is
+    /// linked again.
     ///
     /// # Errors
     ///
@@ -299,6 +301,17 @@ impl Store {
     pub fn set_link(&self, link: TrackerLink) -> Result<()> {
         self.write(move |tx| {
             require_work(tx, link.work)?;
+            // A conflict held for the old entry does not apply to the new.
+            tx.execute(
+                "DELETE FROM sync_conflicts WHERE tracker = ?2 AND work_id = ?1
+                   AND EXISTS (SELECT 1 FROM tracker_links
+                               WHERE work_id = ?1 AND tracker = ?2 AND remote_id != ?3)",
+                params![
+                    link.work.raw(),
+                    link.tracker.as_str(),
+                    link.remote_id.as_str()
+                ],
+            )?;
             tx.execute(
                 "INSERT INTO tracker_links
                      (work_id, tracker, remote_id, status, score, remote_progress, synced_at)
@@ -306,6 +319,10 @@ impl Store {
                  ON CONFLICT (work_id, tracker) DO UPDATE SET
                      cover_url = CASE WHEN remote_id = excluded.remote_id
                                  THEN cover_url END,
+                     device_progress = CASE WHEN remote_id = excluded.remote_id
+                                       THEN device_progress END,
+                     rewatch_from = CASE WHEN remote_id = excluded.remote_id
+                                    THEN rewatch_from END,
                      remote_id = excluded.remote_id,
                      status = excluded.status,
                      score = excluded.score,
@@ -397,7 +414,8 @@ impl Store {
         })
     }
 
-    /// Removes a work's link to a tracker as the user asked, and keeps
+    /// Removes a work's link to a tracker as the user asked, with any
+    /// sync conflict held for it, and keeps
     /// sync from linking the work to that tracker again by its title
     /// ([`Store::auto_link_off`]) until it is linked some other way
     /// ([`Store::set_link`]). Returns whether there was a link.
@@ -411,6 +429,10 @@ impl Store {
             require_work(tx, work)?;
             let removed = tx.execute(
                 "DELETE FROM tracker_links WHERE work_id = ?1 AND tracker = ?2",
+                params![work.raw(), tracker.as_str()],
+            )?;
+            tx.execute(
+                "DELETE FROM sync_conflicts WHERE work_id = ?1 AND tracker = ?2",
                 params![work.raw(), tracker.as_str()],
             )?;
             tx.execute(
