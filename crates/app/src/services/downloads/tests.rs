@@ -1362,3 +1362,38 @@ fn a_slow_engine_stop_holds_up_only_the_next_start() {
         "shutdown waits for the stop"
     );
 }
+
+/// A crash inside the engine's add can leave the torrent's folder,
+/// created empty, with nothing saved: the start finishes all the same.
+#[test]
+fn a_start_cut_short_inside_the_engine_finishes() {
+    let fx = Fixture::new();
+    let m = metainfo(62);
+    let hash = m.info_hashes.primary();
+    fs::create_dir(fx.manga()).unwrap();
+    let mut builder = fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(fx.root()).unwrap();
+    builder.create(fx.root().join(hash.to_string())).unwrap();
+    let added = fx
+        .store
+        .download_add(
+            &NewDownload {
+                info_hash: hash,
+                kind: MediaKind::Manga,
+                name: "Example Manga".into(),
+                source: DownloadSource::Torrent(m.to_torrent()),
+                feed: None,
+                release_title: "Example Manga v01".into(),
+                target: None,
+                work: None,
+                added_at: Timestamp::from_millis(1),
+            },
+            new_files(&m, &[0]).unwrap(),
+        )
+        .unwrap();
+    let fx = fx.restart();
+    let d = fx.stored(added.id);
+    assert_eq!(d.state, DownloadState::Downloading, "{:?}", d.error);
+    assert_eq!(fx.launcher.engine().stats().len(), 1);
+}

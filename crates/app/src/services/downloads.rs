@@ -1025,12 +1025,15 @@ impl DownloadService {
                 self.store.download_set_torrent(id, metainfo.to_torrent())?;
             }
             let engine = self.ensure_engine(inner, after)?;
-            engine.add(AddRequest {
-                metainfo,
-                selected,
-                paused: false,
-                peers: Vec::new(),
-            })?;
+            add_fresh(
+                engine.as_ref(),
+                AddRequest {
+                    metainfo,
+                    selected,
+                    paused: false,
+                    peers: Vec::new(),
+                },
+            )?;
             Ok::<_, DownloadError>(())
         })();
         if let Err(e) = handed {
@@ -1383,7 +1386,7 @@ impl DownloadService {
                 peers: Vec::new(),
             })
         })();
-        let added = request.and_then(|r| match engine.add(r) {
+        let added = request.and_then(|r| match add_fresh(engine, r) {
             Ok(_) | Err(EngineError::AlreadyAdded) => Ok(()),
             Err(e) => Err(DownloadError::Engine(e)),
         });
@@ -1670,6 +1673,22 @@ impl DownloadService {
         if let Some((engine, generation)) = running {
             self.ingest(generation, &engine.stats());
         }
+    }
+}
+
+/// Adds a torrent no download had in the engine. A folder of its name
+/// left by an add that was cut short, with nothing saved, holds only the
+/// engine's own partial copy: it is deleted, and the add tried again.
+fn add_fresh(engine: &dyn Engine, request: AddRequest) -> Result<InfoHash, EngineError> {
+    match engine.add(request.clone()) {
+        Err(EngineError::FolderExists) => {
+            match engine.remove(request.metainfo.info_hashes.primary(), RemoveData::Delete) {
+                Ok(()) | Err(EngineError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+            engine.add(request)
+        }
+        other => other,
     }
 }
 
