@@ -49,6 +49,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "release_match"
+path = "fuzz_targets/release_match.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "cbz"
 path = "fuzz_targets/cbz.rs"
 test = false

@@ -555,6 +555,7 @@ fn the_key_never_shows() {
                     &format!(
                         "<link>{base}/dl/1?apikey={KEY_ENCODED}</link>\
                          <guid>{base}/dl/1?apikey={KEY}</guid>\
+                         <category>Books {KEY}</category>\
                          <torznab:attr name=\"comments\" value=\"{base}/c?apikey={KEY_ENCODED}\"/>"
                     ),
                 )]),
@@ -605,6 +606,7 @@ fn the_key_never_shows() {
     printed.push(format!("{:?}", small.search(&q()).unwrap_err()));
     let r = feed("/items").search(&q()).unwrap();
     assert_eq!(r.releases.len(), 1);
+    assert_eq!(r.releases[0].item.categories, ["Books <redacted>"]);
     printed.push(format!("{r:?}"));
     let ReleaseLink::Torrent(url) = &r.releases[0].link else {
         panic!("same-origin link kept");
@@ -915,4 +917,91 @@ fn requests_to_one_feed_are_spaced_out() {
     other.search(&q()).unwrap();
     assert!(start.elapsed() < Duration::from_millis(300));
     assert_eq!(server.hits(), 4);
+}
+
+#[test]
+fn a_local_feeds_torrent_redirects_elsewhere_follow_the_public_rules() {
+    // A local indexer proxy often redirects a download to whatever the
+    // remote indexer's item said: that is a link from the internet, so
+    // off the feed's own origin it gets the link rules' public request,
+    // never the local network.
+    let lan = Server::start(|_| Reply::ok("application/x-bittorrent", TORRENT));
+    let lan_name = format!("http://localhost:{}/x.torrent", lan.addr.port());
+    let lan_addr = format!("{}/x.torrent", lan.base());
+    let server = Server::start(move |target| match target {
+        "/dl/name" => Reply::redirect(&lan_name),
+        "/dl/addr" => Reply::redirect(&lan_addr),
+        "/dl/ok" => Reply::ok("application/x-bittorrent", TORRENT),
+        "/dl/hop" => Reply::redirect("/dl/ok"),
+        _ => Reply::status(404),
+    });
+    // Plain http allowed on both clients, so only the network decides.
+    let test = TestNet {
+        plain_http: true,
+        ..TestNet::default()
+    };
+    let feed = HttpFeed::with_test_net(
+        config(&format!("{}/rss", server.base()), LOCAL),
+        Limiter::default(),
+        limits(),
+        test,
+    )
+    .unwrap();
+    let get = |path: &str| feed.torrent(&TorrentUrl::new(format!("{}{path}", server.base()), None));
+    assert_eq!(get("/dl/name").unwrap_err(), SearchError::LocalAddress);
+    assert_eq!(get("/dl/addr").unwrap_err(), SearchError::LocalAddress);
+    assert_eq!(lan.hits(), 0, "the other LAN server is never asked");
+    // Redirects on the feed's own origin still go through its own rules.
+    assert_eq!(
+        get("/dl/hop").unwrap(),
+        TorrentFile::Bytes(TORRENT.to_vec())
+    );
+    // A feed search is the user's own address: its redirects keep the
+    // feed's network (see redirects_are_bounded_...).
+}
+
+#[test]
+fn server_text_in_caps_and_types_is_redacted() {
+    let server = Server::start(|target| {
+        if target.starts_with("/api?t=caps") {
+            Reply::ok(
+                "application/xml",
+                format!(
+                    "<caps><server title=\"Example Indexer {KEY}\"/>\
+                     <searching><search available=\"yes\" supportedParams=\"q,{KEY}\"/>\
+                     </searching><categories><category id=\"7000\" name=\"Books {KEY}\">\
+                     <subcat id=\"7030\" name=\"Comics {KEY_ENCODED}\"/></category>\
+                     </categories></caps>"
+                ),
+            )
+        } else {
+            Reply::ok("text/x-fictional-key0042", "x")
+        }
+    });
+    // A key made only of lowercase token characters, so it survives
+    // `shown_type`.
+    let token_key = ApiKey::new("fictional-key0042").unwrap();
+    let mut cfg = config(
+        &format!(
+            "{}/api?t=search&q={{query}}&apikey={{apikey}}",
+            server.base()
+        ),
+        LOCAL,
+    );
+    cfg.kind = FeedKind::Torznab;
+    let feed = HttpFeed::new(cfg.clone(), Limiter::default(), limits()).unwrap();
+    let caps = feed.caps().unwrap().unwrap();
+    let printed = format!("{caps:?}");
+    assert!(!printed.contains("FICTIONAL"), "{printed}");
+    assert!(!printed.contains("0042"), "{printed}");
+    assert_eq!(
+        caps.server_title.as_deref(),
+        Some("Example Indexer <redacted>")
+    );
+
+    cfg.api_key = Some(token_key);
+    let feed = HttpFeed::new(cfg, Limiter::default(), limits()).unwrap();
+    let e = feed.search(&q()).unwrap_err();
+    assert!(matches!(e, SearchError::ContentType(_)), "{e:?}");
+    assert!(!format!("{e} {e:?}").contains("fictional-key0042"), "{e:?}");
 }
