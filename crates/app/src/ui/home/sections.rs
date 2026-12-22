@@ -62,12 +62,22 @@ pub(super) enum PlusOne {
     Done,
 }
 
-/// The "+1" of `key`'s card: `None` when its entry cannot be edited now
-/// (signed out, not listed, hidden, a removal queued, no tracker).
-pub(super) fn plus_one(services: &Services, key: RemoteKey) -> Option<PlusOne> {
+/// The progress one "+1" on a card showing `shown` sets: one past the
+/// larger of the card's count and the entry's, queued edits included.
+/// A linked work's card can show chapters read here that the tracker
+/// has not had yet; counting from the entry alone would lower it.
+fn next_progress(services: &Services, key: RemoteKey, shown: u32) -> Option<u32> {
+    let view = services.entry_view(key)?;
+    Some(view.values.progress.max(shown).saturating_add(1))
+}
+
+/// The "+1" of `key`'s card, showing `shown`: `None` when its entry
+/// cannot be edited now (signed out, not listed, hidden, a removal
+/// queued, no tracker).
+pub(super) fn plus_one(services: &Services, key: RemoteKey, shown: u32) -> Option<PlusOne> {
     services.can_edit(key).ok()?;
     let view = services.entry_view(key)?;
-    let next = EntryChange::Progress(view.values.progress.saturating_add(1));
+    let next = EntryChange::Progress(next_progress(services, key, shown)?);
     Some(
         if domain::entry::check(&next, view.facts, &view.lists, view.format).is_ok() {
             PlusOne::Ready
@@ -77,14 +87,14 @@ pub(super) fn plus_one(services: &Services, key: RemoteKey) -> Option<PlusOne> {
     )
 }
 
-/// Marks one more episode or chapter of `key`: one edit, shown at once.
-/// A refusal at once leaves the card as it was; a later one rolls the
-/// entry back in the services.
-fn add_one(services: &mut Services, key: RemoteKey, cx: &mut Context<Services>) {
-    let Some(view) = services.entry_view(key) else {
+/// Marks one more episode or chapter of `key`, whose card showed
+/// `shown`: one edit, shown at once. A second click before the first is
+/// sent counts on from it. A refusal at once leaves the card as it was;
+/// a later one rolls the entry back in the services.
+fn add_one(services: &mut Services, key: RemoteKey, shown: u32, cx: &mut Context<Services>) {
+    let Some(next) = next_progress(services, key, shown) else {
         return;
     };
-    let next = view.values.progress.saturating_add(1);
     let _ = services.edit_entry(key, &EntryChange::Progress(next), cx);
 }
 
@@ -454,6 +464,7 @@ impl HomeView {
         name: &'static str,
         ix: usize,
         key: RemoteKey,
+        shown: u32,
         state: PlusOne,
         tab: MediaKind,
         group: &SharedString,
@@ -501,11 +512,24 @@ impl HomeView {
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .into_any_element();
         }
+        // A tab stop after its card, shown while it has keyboard focus:
+        // the card itself is reached with Tab, so its "+1" is too. The
+        // ring is the text colour, as the accent one would not show
+        // around an accent pill.
+        let ring = crate::ui::focus_ring(theme)
+            .into_iter()
+            .map(|r| gpui::BoxShadow {
+                color: c.text.into(),
+                ..r
+            })
+            .collect::<Vec<_>>();
         let services = self.services.clone();
-        pill.cursor_pointer()
+        pill.tab_index(0)
+            .focus_visible(move |s| s.opacity(1.0).shadow(ring))
+            .cursor_pointer()
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                services.update(cx, |s, cx| add_one(s, key, cx));
+                services.update(cx, |s, cx| add_one(s, key, shown, cx));
             })
             .into_any_element()
     }
@@ -575,8 +599,10 @@ impl HomeView {
         });
         let plus = item
             .remote
-            .and_then(|key| Some((key, plus_one(self.services.read(cx), key)?)))
-            .map(|(key, state)| self.plus_button(name, ix, key, state, item.tab, &group, cx));
+            .and_then(|key| Some((key, plus_one(self.services.read(cx), key, item.progress)?)))
+            .map(|(key, state)| {
+                self.plus_button(name, ix, key, item.progress, state, item.tab, &group, cx)
+            });
         let cover = div()
             .relative()
             .flex_none()

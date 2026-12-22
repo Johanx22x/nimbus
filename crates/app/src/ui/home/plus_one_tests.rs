@@ -49,6 +49,16 @@ struct Rig<'a> {
 /// Home over the fixture, with "Kite Season" at `kite` episodes, signed
 /// in or not.
 fn rig(cx: &mut TestAppContext, kite: u32, signed_in: bool) -> Rig<'_> {
+    rig_with(cx, kite, signed_in, |_| {})
+}
+
+/// [`rig`], with "Kite Season"'s entry changed by `adjust` first.
+fn rig_with(
+    cx: &mut TestAppContext,
+    kite: u32,
+    signed_in: bool,
+    adjust: impl FnOnce(&mut tracker::ListEntry),
+) -> Rig<'_> {
     init(cx);
     cx.update(|cx| {
         cx.set_global(Upstream {
@@ -57,13 +67,15 @@ fn rig(cx: &mut TestAppContext, kite: u32, signed_in: bool) -> Rig<'_> {
         });
     });
     let f = fixtures::fixture();
-    f.fake.put_entry(fake::entry(
+    let mut entry = fake::entry(
         MediaKind::Anime,
         12,
         "Kite Season",
         ListStatus::Current,
         kite,
-    ));
+    );
+    adjust(&mut entry);
+    f.fake.put_entry(entry);
     let config = Config {
         store: Some(f.store.clone()),
         tracker: Some(f.fake.clone()),
@@ -221,7 +233,7 @@ fn at_the_total_the_button_is_disabled(cx: &mut TestAppContext) {
     assert_eq!(r.anime(), [("Kite Season".to_owned(), 12)]);
     let plus = r
         .services
-        .read_with(r.cx, |s, _| super::sections::plus_one(s, KITE));
+        .read_with(r.cx, |s, _| super::sections::plus_one(s, KITE, 12));
     assert_eq!(plus, Some(super::sections::PlusOne::Done));
     assert!(r.cx.debug_bounds("anime-ip-plus-0").is_none());
     let routes = r.routes();
@@ -259,15 +271,121 @@ fn signed_out_there_is_no_plus_one(cx: &mut TestAppContext) {
     assert_eq!(blocked, Err(EditBlocked::SignedOut));
     let plus = r
         .services
-        .read_with(r.cx, |s, _| super::sections::plus_one(s, KITE));
+        .read_with(r.cx, |s, _| super::sections::plus_one(s, KITE, 3));
     assert_eq!(plus, None, "a card would offer no +1");
-    // Whatever cards Home draws signed out, none offers "+1".
-    for name in ["anime-ip", "manga-ip"] {
-        for ix in 0..12 {
-            let plus = format!("{name}-plus-{ix}");
-            let done = format!("{name}-plus-done-{ix}");
-            assert!(r.cx.debug_bounds(plus.leak()).is_none());
-            assert!(r.cx.debug_bounds(done.leak()).is_none());
+}
+
+#[gpui::test]
+fn a_card_whose_entry_cannot_be_edited_offers_no_plus_one(cx: &mut TestAppContext) {
+    // Not known to be safe to show, with the account's setting unknown:
+    // the card is drawn, its entry is never edited.
+    let r = rig_with(cx, 3, true, |e| e.media.is_adult = None);
+    assert_eq!(r.anime(), [("Kite Season".to_owned(), 3)]);
+    assert!(
+        r.cx.debug_bounds("anime-ip-0").is_some(),
+        "the card is drawn"
+    );
+    let blocked = r.services.read_with(r.cx, |s, _| s.can_edit(KITE));
+    assert_eq!(blocked, Err(EditBlocked::Hidden));
+    assert!(r.cx.debug_bounds("anime-ip-plus-0").is_none());
+    assert!(r.cx.debug_bounds("anime-ip-plus-done-0").is_none());
+}
+
+#[gpui::test]
+fn a_second_click_before_the_first_is_sent_counts_from_the_first(cx: &mut TestAppContext) {
+    let mut r = rig(cx, 3, true);
+    r.click("anime-ip-plus-0");
+    r.click("anime-ip-plus-0");
+    assert_eq!(r.progress(), Some(5), "each click one more");
+    assert_eq!(r.anime(), [("Kite Season".to_owned(), 5)]);
+    r.pump();
+    assert_eq!(
+        r.f.fake
+            .listed(MediaKind::Anime, KITE.id)
+            .map(|e| e.progress.count),
+        Some(5)
+    );
+    let last = r.saves().last().and_then(|w| w.progress);
+    assert_eq!(last, Some(5), "{:?}", r.saves());
+}
+
+#[gpui::test]
+fn the_plus_one_counts_from_the_progress_the_card_shows(cx: &mut TestAppContext) {
+    let mut r = rig(cx, 3, true);
+    let atlas = RemoteKey {
+        kind: MediaKind::Manga,
+        id: RemoteId(10),
+    };
+    // Three chapters read here, not sent yet: the tracker still says 1.
+    let work =
+        r.f.store
+            .works(None)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.title == "Lantern Atlas")
+            .unwrap();
+    let chapters = r.f.store.chapters(work.id).unwrap();
+    let services = r.services.clone();
+    r.cx.update(|_, cx| {
+        for (at, c) in (10..).zip(chapters.iter().take(3)) {
+            let read = domain::progress::ChapterProgress {
+                page: 20,
+                completed: true,
+                updated_at: domain::time::Timestamp::from_millis(at),
+            };
+            services.read(cx).record_progress(c.id, read, cx);
+        }
+    });
+    r.cx.run_until_parked();
+    r.worker.as_mut().unwrap().pump();
+    r.cx.run_until_parked();
+    let shown = r.view.read_with(r.cx, |v, _| {
+        v.manga
+            .iter()
+            .map(|c| (c.item.title.clone(), c.item.progress))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(shown, [("Lantern Atlas".to_owned(), 3)]);
+    let tracker = |r: &Rig<'_>| {
+        r.services
+            .read_with(r.cx, |s, _| s.entry_view(atlas))
+            .map(|v| v.values.progress)
+    };
+    assert_eq!(tracker(&r), Some(1), "the tracker is behind");
+    r.click("manga-ip-plus-0");
+    assert_eq!(
+        tracker(&r),
+        Some(4),
+        "one past the card's 3, not the tracker's 1"
+    );
+}
+
+#[gpui::test]
+fn the_plus_one_is_reached_with_the_keyboard(cx: &mut TestAppContext) {
+    let mut r = rig(cx, 3, true);
+    let routes = r.routes();
+    // Tab through Home, pressing Enter at each stop, until one adds one.
+    let mut reached = false;
+    for _ in 0..80 {
+        // What Tab does in the app's root ([`crate::ui::with_focus_keys`]).
+        r.cx.update(gpui::Window::focus_next);
+        r.cx.run_until_parked();
+        let before = routes.lock().unwrap().len();
+        r.cx.simulate_keystrokes("enter");
+        r.cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        r.cx.run_until_parked();
+        if r.progress() == Some(4) {
+            assert_eq!(
+                routes.lock().unwrap().len(),
+                before,
+                "Enter on the +1 does not open the work"
+            );
+            reached = true;
+            break;
         }
     }
+    assert!(reached, "no tab stop adds one");
+    assert_eq!(r.progress(), Some(4), "one Enter, one more");
 }
