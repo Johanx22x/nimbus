@@ -241,3 +241,19 @@ fn a_screenshot_folder_mpv_cannot_take_reads_as_the_default() {
         Some(PathBuf::from("/srv/shots de días"))
     );
 }
+
+/// A list holding only languages this build does not know (a newer
+/// build's, or a hand edit's) reads as none saved, so the defaults
+/// apply, not as "no preference"; a list saved empty stays empty.
+#[test]
+fn a_list_of_only_unknown_languages_reads_as_none_saved() {
+    let unknown = read(
+        "[player]\nsubtitle_languages = [\"xx-new\", 4]\naudio_languages = [\"zz-new\", \"raw\"]\n",
+    );
+    assert_eq!(unknown.subtitle_languages, None);
+    assert_eq!(unknown.audio_languages, None);
+    assert_eq!(unknown.subtitle_languages("es"), [LATINO, ES, EN]);
+    assert_eq!(unknown.audio_languages(), [JA]);
+    let empty = read("[player]\nsubtitle_languages = []\n");
+    assert_eq!(empty.subtitle_languages, Some(Vec::new()));
+}

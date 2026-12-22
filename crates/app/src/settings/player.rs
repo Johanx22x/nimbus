@@ -323,11 +323,16 @@ mod lang_list {
     }
 
     /// A list of tags; one that is not a list of text reads as none
-    /// saved, and tags this build does not know are left out.
+    /// saved, and tags this build does not know are left out. A list
+    /// with none it knows reads as none saved too, so the defaults
+    /// apply; only a list saved empty is "no preference".
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Lang>>, D::Error> {
         Ok(Lenient::<Vec<Lenient<String>>>::deserialize(d)?
             .0
-            .map(|tags| known_langs(tags.iter().filter_map(|t| t.0.as_deref()))))
+            .and_then(|tags| {
+                let known = known_langs(tags.iter().filter_map(|t| t.0.as_deref()));
+                (tags.is_empty() || !known.is_empty()).then_some(known)
+            }))
     }
 }
 
