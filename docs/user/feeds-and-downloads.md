@@ -120,8 +120,8 @@ minute. You can cancel.
 
 - Each file shows the volume or chapter numbers read from its name, and
   its size.
-- Files the reader can open (`.cbz`, `.zip`, `.epub`, folders of
-  images) that your library lacks start selected. If two files cover
+- Files the reader can open (`.cbz`, `.zip`, `.epub`, `.pdf`, folders
+  of images) that your library lacks start selected. If two files cover
   the same numbers, only the first is selected.
 - Other files are marked **Not readable** and cannot be selected.
 - The bottom of the list shows what is selected and the free space on

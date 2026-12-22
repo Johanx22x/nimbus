@@ -26,6 +26,9 @@ spike has proposed a change that the maintainer has not decided yet.
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
 | image | MIT OR Apache-2.0 | Image decoding (JPEG, PNG, WebP, GIF) | in use (`reader`, app) |
 | fast_image_resize | MIT OR Apache-2.0 | Downscaling pages | in use (`reader`) |
+| hayro (and its own crates: hayro-syntax, hayro-interpret at 0.10.0; hayro-ccitt, hayro-font, hayro-jpeg2000 at 0.6.0; hayro-jbig2 0.5.0; hayro-postscript 0.2.0; hayro-cmap 0.1.2) | MIT OR Apache-2.0 | PDF volumes (ADR 0027): hayro-syntax, through hayro's re-export, reads the file and takes scanned page images out as stored; hayro renders every other page. Default features off, so neither PDFium's standard fonts nor Adobe's CMaps are embedded. Brings vello_cpu, vello_common, peniko, color, glifo, guillotiere, fearless_simd and fearless_simd_macros, skrifa 0.49 and read-fonts 0.46 (all MIT OR Apache-2.0), pic-scale (BSD-3-Clause OR Apache-2.0) and ab_glyph_rasterizer (Apache-2.0) | in use (`reader`) |
+| flate2 | MIT OR Apache-2.0 | Counting what a PDF's Flate streams inflate to before the PDF library reads them, on the zlib-rs backend zip uses (already in the tree through zip) | in use (`reader`) |
+| memchr | Unlicense OR MIT | Finding the streams and the encryption key in a PDF's bytes (already in the tree through hayro-syntax and others) | in use (`reader`) |
 | zip | MIT | CBZ and EPUB archives; writing the generated test CBZ | in use (`reader`; app and `torrent` tests, and the `reader-view` example) |
 | rbook | Apache-2.0 | EPUB package parsing | in use (`reader`) |
 | quick-xml | MIT | Scanning EPUB page markup for images; reading RSS, Atom and Torznab feeds (ADR 0017) | in use (`reader`, `sources`) |
