@@ -274,11 +274,23 @@ fn real_mpv_plays_seeks_lists_tracks_and_reaches_the_end() {
     assert_eq!(rig.run_dirs(), 0);
     rig.player.control(Control::Volume(30.0)).unwrap();
     rig.player.control(Control::Mute(true)).unwrap();
+    rig.player.control(Control::Speed(1.25)).unwrap();
+    // Those are not failures; a control that needs a file is.
+    rig.player.control(Control::Play).unwrap();
+    let failed = rig.wait("failed", |e| matches!(e, PlayerEvent::Failed { .. }));
+    assert_eq!(
+        failed,
+        PlayerEvent::Failed {
+            load: None,
+            what: "play",
+            failure: Failure::NotLoaded
+        }
+    );
     assert_eq!(mpv_children(rig.runtime.path()), Vec::<u32>::new());
     let load = rig.player.open(media).unwrap();
     rig.wait("file-loaded", |e| *e == PlayerEvent::FileLoaded { load });
     rig.state("the kept audio settings", |s| {
-        (s.volume - 30.0).abs() < 0.01 && s.muted
+        (s.volume - 30.0).abs() < 0.01 && s.muted && (s.speed - 1.25).abs() < 0.01
     });
     rig.player.control(Control::Mute(false)).unwrap();
     let s = rig.state("the tracks", |s| {
@@ -409,6 +421,7 @@ fn dropping_the_player_ends_mpv_and_states_come_at_most_four_a_second() {
     assert!((4..=9).contains(&states), "{states}");
     let runtime = rig.runtime.path().to_path_buf();
     assert_eq!(mpv_children(&runtime).len(), 1);
+    assert_eq!(format!("{:?}", rig.player), "MpvPlayer { .. }");
     let Rig {
         player,
         runtime: _keep,

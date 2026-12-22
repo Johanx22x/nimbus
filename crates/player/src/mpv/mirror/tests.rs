@@ -244,12 +244,16 @@ fn a_seek_mpv_makes_breaks_the_step() {
     let start = Instant::now();
     let mut m = loaded(start, 1440.0, Vec::new());
     play(&mut m, start, 0.0, 10.0);
-    m.event(at(start, 10.1), Event::Seek);
-    // The next sample is far ahead: mpv's own seek, not played time.
-    m.event(at(start, 10.2), pos(700.0));
-    m.event(at(start, 10.45), pos(700.25));
-    assert!(m.state.progress.played < Duration::from_secs(11));
+    let before = m.state.progress.played;
+    m.event(at(start, 10.0), Event::Seek);
+    // Half a second later, 1.2 s further: within one step's cap, so only
+    // the seek event keeps it from counting.
+    m.event(at(start, 10.5), pos(11.2));
+    assert_eq!(m.state.progress.played, before);
     assert_eq!(m.state.progress.sought, Duration::ZERO);
+    // Playing on from there counts again.
+    m.event(at(start, 10.75), pos(11.45));
+    assert!(m.state.progress.played > before);
 }
 
 #[test]
