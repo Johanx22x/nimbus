@@ -51,7 +51,7 @@ pub struct TorrentUrl {
 }
 
 impl TorrentUrl {
-    fn new(full: String, key: Option<&ApiKey>) -> Self {
+    pub(crate) fn new(full: String, key: Option<&ApiKey>) -> Self {
         let shown = key.map_or_else(|| full.clone(), |k| redact(&full, k));
         Self {
             full: Zeroizing::new(full),

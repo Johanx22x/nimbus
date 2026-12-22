@@ -27,8 +27,10 @@ use url::Url;
 
 use crate::Limits;
 use crate::feed::{self, FeedError, FeedItem, FeedKind};
-use crate::link::{self, DropCounts, ReleaseLink};
-use crate::net::Client;
+use domain::magnet::Magnet;
+
+use crate::link::{self, DropCounts, ReleaseLink, TorrentUrl};
+use crate::net::{Client, Expect, Fetched};
 pub use crate::net::{MAX_REDIRECTS, Network};
 use crate::template::{ApiKey, Placeholder, TemplateError, TemplateValues, UrlTemplate, redact};
 
@@ -37,6 +39,8 @@ mod tests;
 
 /// Requests in flight at once across every feed, by default.
 pub const DEFAULT_MAX_REQUESTS: usize = 4;
+/// The default [`FetchLimits::max_torrent_bytes`]: 4 MiB.
+pub const DEFAULT_MAX_TORRENT_BYTES: usize = 4 * 1024 * 1024;
 /// Titles a [`TestReport`] shows, at most.
 pub const TEST_SAMPLE: usize = 5;
 
@@ -52,17 +56,21 @@ pub struct FetchLimits {
     /// The parser's bounds; the body is capped at
     /// [`Limits::max_document_bytes`] while it streams.
     pub parse: Limits,
+    /// Largest .torrent file accepted, in bytes.
+    pub max_torrent_bytes: usize,
 }
 
 impl Default for FetchLimits {
     /// Connect 10 s, each read 15 s, the whole answer 30 s; the parser's
-    /// default bounds (8 MiB).
+    /// default bounds (8 MiB); .torrent files up to
+    /// [`DEFAULT_MAX_TORRENT_BYTES`].
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(15),
             total_timeout: Duration::from_secs(30),
             parse: Limits::DEFAULT,
+            max_torrent_bytes: DEFAULT_MAX_TORRENT_BYTES,
         }
     }
 }
@@ -236,6 +244,9 @@ pub enum SearchError {
     /// (its description with the key redacted).
     #[error("{0}")]
     Feed(FeedError),
+    /// A .torrent answer that is not a bencoded dictionary.
+    #[error("the feed's torrent file is not a torrent")]
+    NotATorrent,
     /// The feed's code failed unexpectedly; other feeds are unaffected.
     #[error("the feed failed unexpectedly")]
     Failed,
@@ -262,6 +273,32 @@ pub trait Feed: Send + Sync {
     /// As [`Feed::search`].
     fn test(&self, query: &Query) -> Result<TestReport, SearchError> {
         self.search(query).map(|r| TestReport::from(&r))
+    }
+    /// Fetches the torrent behind a link this feed returned.
+    ///
+    /// # Errors
+    ///
+    /// A [`SearchError`]; [`SearchError::NotATorrent`] when the answer is
+    /// plainly not a .torrent file.
+    fn torrent(&self, url: &TorrentUrl) -> Result<TorrentFile, SearchError>;
+}
+
+/// What a torrent link gave.
+#[derive(Clone, PartialEq, Eq)]
+pub enum TorrentFile {
+    /// The .torrent file's bytes, unchecked beyond their first byte and
+    /// their size: hand them to the torrent crate's metainfo validator.
+    Bytes(Vec<u8>),
+    /// The link redirected to a magnet.
+    Magnet(Magnet),
+}
+
+impl fmt::Debug for TorrentFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes(b) => write!(f, "Bytes({} bytes)", b.len()),
+            Self::Magnet(m) => f.debug_tuple("Magnet").field(m).finish(),
+        }
     }
 }
 
@@ -360,6 +397,9 @@ impl fmt::Debug for FeedConfig {
 pub struct HttpFeed {
     config: FeedConfig,
     client: Client,
+    /// A local feed's client for torrent links on other origins, which
+    /// the link rules allow only as `https` to public hosts.
+    public: Option<Client>,
     limiter: Limiter,
     /// Held for the whole of a request: one at a time per feed.
     turn: Mutex<()>,
@@ -388,7 +428,9 @@ impl HttpFeed {
         limits: FetchLimits,
     ) -> Result<Self, SearchError> {
         let client = Client::new(config.network, limits);
-        Self::with_client(config, limiter, limits, client)
+        let public = matches!(config.network, Network::Local { .. })
+            .then(|| Client::new(Network::Public, limits));
+        Self::with_client(config, limiter, limits, client, public)
     }
 
     #[cfg(test)]
@@ -398,8 +440,10 @@ impl HttpFeed {
         limits: FetchLimits,
         test: crate::net::TestNet,
     ) -> Result<Self, SearchError> {
-        let client = Client::with_test_net(config.network, limits, test);
-        Self::with_client(config, limiter, limits, client)
+        let client = Client::with_test_net(config.network, limits, test.clone());
+        let public = matches!(config.network, Network::Local { .. })
+            .then(|| Client::with_test_net(Network::Public, limits, test));
+        Self::with_client(config, limiter, limits, client, public)
     }
 
     fn with_client(
@@ -407,6 +451,7 @@ impl HttpFeed {
         limiter: Limiter,
         limits: FetchLimits,
         client: Client,
+        public: Option<Client>,
     ) -> Result<Self, SearchError> {
         if config.template.uses(Placeholder::ApiKey) && config.api_key.is_none() {
             return Err(SearchError::Template(TemplateError::MissingApiKey));
@@ -416,6 +461,7 @@ impl HttpFeed {
         Ok(Self {
             config,
             client,
+            public,
             limiter,
             turn: Mutex::new(()),
             parse: limits.parse,
@@ -457,7 +503,10 @@ impl HttpFeed {
         let body = {
             let _turn = self.turn();
             let _slot = self.limiter.acquire();
-            self.client.get(&url)?
+            match self.client.get(&url, Expect::Feed)? {
+                Fetched::Body(body) => body,
+                Fetched::Magnet(_) => return Err(SearchError::Connection),
+            }
         };
         let parsed = feed::parse(&body, &config.id, &self.parse).map_err(|e| match e {
             FeedError::Indexer { code, description } => SearchError::Feed(FeedError::Indexer {
@@ -490,6 +539,29 @@ impl Feed for HttpFeed {
 
     fn search(&self, query: &Query) -> Result<SearchResults, SearchError> {
         self.run(query)
+    }
+
+    fn torrent(&self, url: &TorrentUrl) -> Result<TorrentFile, SearchError> {
+        let url = Url::parse(url.expose()).map_err(|_| SearchError::BadUrl)?;
+        // The feed's own origin goes through the feed's rules; any other
+        // origin is a public https host, as the link rules required.
+        let own = url.origin().ascii_serialization() == self.config.template.origin();
+        let client = match &self.public {
+            Some(public) if !own => public,
+            _ => &self.client,
+        };
+        let fetched = {
+            let _turn = self.turn();
+            let _slot = self.limiter.acquire();
+            client.get(&url, Expect::Torrent)?
+        };
+        match fetched {
+            Fetched::Body(bytes) if bytes.first() == Some(&b'd') => Ok(TorrentFile::Bytes(bytes)),
+            Fetched::Body(_) => Err(SearchError::NotATorrent),
+            Fetched::Magnet(link) => Magnet::parse(&link)
+                .map(TorrentFile::Magnet)
+                .map_err(|_| SearchError::Redirect(RedirectError::Invalid)),
+        }
     }
 }
 

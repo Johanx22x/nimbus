@@ -32,6 +32,7 @@ fn limits() -> FetchLimits {
         read_timeout: Duration::from_secs(2),
         total_timeout: Duration::from_secs(5),
         parse: Limits::DEFAULT,
+        max_torrent_bytes: 1024,
     }
 }
 
@@ -672,6 +673,9 @@ impl Feed for Panics {
     fn search(&self, _: &Query) -> Result<SearchResults, SearchError> {
         panic!("a bug in one feed");
     }
+    fn torrent(&self, _: &TorrentUrl) -> Result<TorrentFile, SearchError> {
+        panic!("a bug in one feed");
+    }
 }
 
 #[test]
@@ -704,4 +708,102 @@ fn search_all_keeps_each_feeds_answer_apart() {
     assert_eq!(results["f-broken"], Err(SearchError::Status(500)));
     assert_eq!(results["f-panics"], Err(SearchError::Failed));
     assert_eq!(results["f-down"], Err(SearchError::Unreachable));
+}
+
+const TORRENT: &[u8] = b"d8:announce0:4:infod4:name4:teste";
+
+#[test]
+fn torrent_files_come_through_the_same_rules() {
+    let server = Server::start(|target| match target {
+        "/dl/ok" => Reply::ok("application/x-bittorrent", TORRENT),
+        "/dl/untyped" => Reply {
+            headers: Vec::new(),
+            ..Reply::ok("", TORRENT)
+        },
+        "/dl/html" => Reply::ok("text/html", "<html>"),
+        "/dl/big" => Reply::ok("application/octet-stream", vec![b'd'; 2048]),
+        "/dl/endless" => Reply {
+            body: Body::Endless,
+            ..Reply::ok("application/x-bittorrent", Vec::new())
+        },
+        "/dl/notbencode" => Reply::ok("application/octet-stream", "<rss/>"),
+        "/dl/magnet" => Reply::redirect(&format!("magnet:?xt=urn:btih:{HASH}&dn=Example")),
+        "/dl/badmagnet" => Reply::redirect("magnet:?xt=urn:btih:nothex"),
+        "/dl/hop" => Reply::redirect("/dl/ok"),
+        "/dl/https" => Reply::redirect("https://127.0.0.1/dl/ok"),
+        _ => Reply::status(404),
+    });
+    let feed = local_feed(&server, "/rss");
+    let get = |path: &str| feed.torrent(&TorrentUrl::new(format!("{}{path}", server.base()), None));
+    assert_eq!(get("/dl/ok").unwrap(), TorrentFile::Bytes(TORRENT.to_vec()));
+    assert_eq!(
+        get("/dl/untyped").unwrap(),
+        TorrentFile::Bytes(TORRENT.to_vec())
+    );
+    assert_eq!(
+        get("/dl/hop").unwrap(),
+        TorrentFile::Bytes(TORRENT.to_vec())
+    );
+    assert_eq!(
+        get("/dl/html").unwrap_err(),
+        SearchError::ContentType("text/html".into())
+    );
+    let too_large = SearchError::TooLarge { limit: 1024 };
+    assert_eq!(get("/dl/big").unwrap_err(), too_large);
+    assert_eq!(get("/dl/endless").unwrap_err(), too_large);
+    assert_eq!(get("/dl/notbencode").unwrap_err(), SearchError::NotATorrent);
+    let TorrentFile::Magnet(m) = get("/dl/magnet").unwrap() else {
+        panic!("a redirect to a magnet is the magnet");
+    };
+    assert_eq!(m.info_hashes().primary().to_string(), HASH);
+    assert_eq!(
+        get("/dl/badmagnet").unwrap_err(),
+        SearchError::Redirect(RedirectError::Invalid)
+    );
+    assert_eq!(
+        get("/dl/https").unwrap_err(),
+        SearchError::Redirect(RedirectError::SchemeChanged)
+    );
+    // A feed's own search never takes a magnet redirect.
+    let search = local_feed(&server, "/dl/magnet");
+    assert_eq!(
+        search.search(&q()).unwrap_err(),
+        SearchError::Redirect(RedirectError::SchemeChanged)
+    );
+}
+
+#[test]
+fn a_local_feeds_links_elsewhere_go_out_as_public_requests() {
+    let server = Server::start(|_| Reply::ok("application/x-bittorrent", TORRENT));
+    let port = server.addr.port();
+    // Under the test switch loopback counts as public, so the feed's own
+    // (local) client would refuse this server and only the public one
+    // reaches it.
+    let test = TestNet {
+        plain_http: true,
+        loopback_is_public: true,
+        hosts: vec![(
+            "files.example.test".into(),
+            vec![IpAddr::from([127, 0, 0, 1])],
+        )],
+    };
+    let feed = HttpFeed::with_test_net(
+        config(
+            "http://192.168.1.20:9117/api?q={query}&apikey={apikey}",
+            LOCAL,
+        ),
+        Limiter::default(),
+        limits(),
+        test,
+    )
+    .unwrap();
+    let elsewhere = TorrentUrl::new(format!("http://files.example.test:{port}/x.torrent"), None);
+    assert_eq!(
+        feed.torrent(&elsewhere).unwrap(),
+        TorrentFile::Bytes(TORRENT.to_vec())
+    );
+    // Other origins never reach the LAN, even from a local feed.
+    let lan = TorrentUrl::new("https://192.168.1.30/x.torrent".into(), None);
+    assert_eq!(feed.torrent(&lan).unwrap_err(), SearchError::LocalAddress);
+    assert_eq!(server.hits(), 1);
 }

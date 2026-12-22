@@ -26,7 +26,9 @@
 //!   redirect and the body;
 //! - the body capped while it streams, whatever `Content-Length` says;
 //! - a `Content-Type` that is plainly not a feed (HTML, JSON, images) is
-//!   refused before the body is read.
+//!   refused before the body is read; a .torrent must come as
+//!   `application/x-bittorrent` or `application/octet-stream`, and a
+//!   redirect to a `magnet:` link is taken as the torrent.
 //!
 //! Errors carry no URL and no text from the server's transport layer, so
 //! none can carry the key.
@@ -346,8 +348,8 @@ impl Client {
     }
 
     /// GETs `url`, following redirects under the rules, and returns the
-    /// body.
-    pub fn get(&self, url: &Url) -> Result<Vec<u8>, SearchError> {
+    /// body, or for [`Expect::Torrent`] the magnet link a redirect led to.
+    pub fn get(&self, url: &Url, expect: Expect) -> Result<Fetched, SearchError> {
         let deadline = Instant::now().checked_add(cap(self.limits.total_timeout));
         let mut current = url.clone();
         let mut redirects = 0;
@@ -364,11 +366,7 @@ impl Client {
                 .config()
                 .timeout_global(Some(left))
                 .build()
-                .header(
-                    "Accept",
-                    "application/rss+xml, application/atom+xml, application/xml;q=0.9, \
-                     text/xml;q=0.9, */*;q=0.1",
-                )
+                .header("Accept", expect.accept())
                 .call()
                 .map_err(map_error)?;
             let status = resp.status().as_u16();
@@ -380,12 +378,20 @@ impl Client {
             };
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 let location = header("location").ok_or(SearchError::Status(status))?;
+                let location = location.trim();
+                if expect == Expect::Torrent
+                    && location
+                        .get(..7)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
+                {
+                    return Ok(Fetched::Magnet(location.to_owned()));
+                }
                 if redirects == MAX_REDIRECTS {
                     return Err(SearchError::Redirect(RedirectError::TooMany));
                 }
                 redirects += 1;
                 let next = current
-                    .join(location.trim())
+                    .join(location)
                     .map_err(|_| SearchError::Redirect(RedirectError::Invalid))?;
                 if next.scheme() != current.scheme() {
                     return Err(SearchError::Redirect(RedirectError::SchemeChanged));
@@ -399,8 +405,11 @@ impl Client {
                 429 => return Err(SearchError::RateLimited),
                 _ => return Err(SearchError::Status(status)),
             }
-            check_content_type(header("content-type").as_deref())?;
-            let limit = self.limits.parse.max_document_bytes;
+            expect.check_content_type(header("content-type").as_deref())?;
+            let limit = match expect {
+                Expect::Feed => self.limits.parse.max_document_bytes,
+                Expect::Torrent => self.limits.max_torrent_bytes,
+            };
             let max = u64::try_from(limit).unwrap_or(u64::MAX);
             let length = header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
             if length.is_some_and(|n| n > max) {
@@ -411,9 +420,83 @@ impl Client {
                 .into_with_config()
                 .limit(max)
                 .read_to_vec()
+                .map(Fetched::Body)
                 .map_err(map_error);
         }
     }
+}
+
+/// What a request is for: it decides the `Accept` header, the types
+/// accepted and the size cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Expect {
+    /// A feed or capabilities document, capped at the parser's limit.
+    Feed,
+    /// A .torrent file, capped at [`FetchLimits::max_torrent_bytes`]; a
+    /// redirect to a `magnet:` link ends the request with that link.
+    Torrent,
+}
+
+impl Expect {
+    fn accept(self) -> &'static str {
+        match self {
+            Self::Feed => {
+                "application/rss+xml, application/atom+xml, application/xml;q=0.9, \
+                 text/xml;q=0.9, */*;q=0.1"
+            }
+            Self::Torrent => "application/x-bittorrent, application/octet-stream;q=0.5",
+        }
+    }
+
+    fn check_content_type(self, value: Option<&str>) -> Result<(), SearchError> {
+        match self {
+            Self::Feed => check_content_type(value),
+            Self::Torrent => check_torrent_type(value),
+        }
+    }
+}
+
+/// What a request brought back.
+#[derive(Debug)]
+pub(crate) enum Fetched {
+    /// The body.
+    Body(Vec<u8>),
+    /// A redirect to this `magnet:` link (only for [`Expect::Torrent`]).
+    Magnet(String),
+}
+
+/// Refuses a .torrent answer whose `Content-Type` is not
+/// `application/x-bittorrent` or `application/octet-stream`; no header
+/// passes.
+fn check_torrent_type(value: Option<&str>) -> Result<(), SearchError> {
+    let essence = essence(value);
+    if essence.is_empty()
+        || essence == "application/x-bittorrent"
+        || essence == "application/octet-stream"
+    {
+        Ok(())
+    } else {
+        Err(SearchError::ContentType(shown_type(&essence)))
+    }
+}
+
+fn essence(value: Option<&str>) -> String {
+    value
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// A type as shown to the user: only token characters, and bounded.
+fn shown_type(essence: &str) -> String {
+    essence
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "/+-.".contains(*c))
+        .take(64)
+        .collect()
 }
 
 /// Refuses a `Content-Type` that is plainly not a feed. No header, XML of
@@ -421,30 +504,17 @@ impl Client {
 /// `application/octet-stream` pass: servers label feeds loosely, and the
 /// parser decides.
 fn check_content_type(value: Option<&str>) -> Result<(), SearchError> {
-    let Some(value) = value else {
-        return Ok(());
-    };
-    let essence = value
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let essence = essence(value);
     let ok = essence.is_empty()
         || essence.ends_with("/xml")
         || essence.ends_with("+xml")
         || essence == "text/plain"
         || essence == "application/octet-stream";
     if ok {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(SearchError::ContentType(shown_type(&essence)))
     }
-    // Shown to the user: only token characters, and bounded.
-    let shown: String = essence
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || "/+-.".contains(*c))
-        .take(64)
-        .collect();
-    Err(SearchError::ContentType(shown))
 }
 
 fn map_error(e: ureq::Error) -> SearchError {
@@ -521,6 +591,26 @@ mod tests {
         };
         assert_eq!(shown.len(), 64);
         assert!(!shown.contains('<'));
+    }
+
+    #[test]
+    fn torrent_content_types() {
+        for ok in [
+            None,
+            Some("application/x-bittorrent"),
+            Some("Application/Octet-Stream; x=1"),
+        ] {
+            assert_eq!(check_torrent_type(ok), Ok(()), "{ok:?}");
+        }
+        for bad in ["text/html", "application/rss+xml", "text/plain"] {
+            assert!(
+                matches!(
+                    check_torrent_type(Some(bad)),
+                    Err(SearchError::ContentType(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

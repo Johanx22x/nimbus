@@ -19,8 +19,8 @@ use domain::download::InfoHash;
 use domain::magnet::Magnet;
 
 use crate::feed::{FeedItem, FeedKind};
-use crate::link::{DropCounts, ReleaseLink};
-use crate::search::{Feed, Query, Release, SearchError, SearchResults, matches_query};
+use crate::link::{DropCounts, ReleaseLink, TorrentUrl};
+use crate::search::{Feed, Query, Release, SearchError, SearchResults, TorrentFile, matches_query};
 
 /// A feed that answers from memory.
 #[derive(Debug)]
@@ -39,6 +39,7 @@ struct State {
     fail_next: VecDeque<SearchError>,
     error: Option<SearchError>,
     delay: Duration,
+    torrents: Vec<(String, TorrentFile)>,
 }
 
 impl FakeFeed {
@@ -87,6 +88,12 @@ impl FakeFeed {
     /// Waits this long before each answer.
     pub fn set_delay(&self, delay: Duration) {
         self.state().delay = delay;
+    }
+
+    /// Answers [`Feed::torrent`] for the link `url` with `file`; other
+    /// links answer HTTP 404.
+    pub fn put_torrent(&self, url: &str, file: TorrentFile) {
+        self.state().torrents.push((url.to_owned(), file));
     }
 
     /// The queries it was asked, in order.
@@ -141,6 +148,29 @@ impl Feed for FakeFeed {
             incomplete: false,
         })
     }
+
+    fn torrent(&self, url: &TorrentUrl) -> Result<TorrentFile, SearchError> {
+        let s = self.state();
+        if let Some(e) = &s.error {
+            return Err(e.clone());
+        }
+        s.torrents
+            .iter()
+            .find(|(u, _)| u == url.expose())
+            .map(|(_, f)| f.clone())
+            .ok_or(SearchError::Status(404))
+    }
+}
+
+/// A fictional release titled `title` whose torrent is at `url`, for feed
+/// `feed`; [`FakeFeed::put_torrent`] gives what `url` answers.
+#[must_use]
+pub fn torrent_release(feed: &str, title: &str, url: &str) -> Release {
+    let mut r = release(feed, title, 0);
+    r.item.magnet = None;
+    r.item.infohash = None;
+    r.link = ReleaseLink::Torrent(TorrentUrl::new(url.to_owned(), None));
+    r
 }
 
 /// A fictional release titled `title`, with a magnet made from `n`, for
@@ -206,5 +236,14 @@ mod tests {
         assert_eq!(report.sample, ["Example Manga v01", "Other Story v01"]);
         assert_eq!(f.queries().len(), 5);
         assert!(!FakeFeed::new("f2", "Off").disabled().enabled());
+
+        let url = "https://files.example.test/v01.torrent";
+        let r = torrent_release("f1", "Example Manga v01", url);
+        let ReleaseLink::Torrent(link) = &r.link else {
+            panic!("a torrent link");
+        };
+        assert_eq!(f.torrent(link).unwrap_err(), SearchError::Status(404));
+        f.put_torrent(url, TorrentFile::Bytes(b"de".to_vec()));
+        assert_eq!(f.torrent(link).unwrap(), TorrentFile::Bytes(b"de".to_vec()));
     }
 }
