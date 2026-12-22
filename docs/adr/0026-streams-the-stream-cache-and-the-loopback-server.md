@@ -179,3 +179,17 @@ and downloading to watch later should go straight to the library.
   the engine runs, an unfinished cached episode is paused: it is fetched
   again only by `DownloadService::play_cached`, and paused again by
   `stop_playing`, which also lets the cap hold once nothing plays it.
+- 2026-12-22, Keep off the locks (M3 PR 20 follow-up): `Engine::move_to`
+  no longer holds the engine's lock for the copy. The torrent leaves
+  librqbit and is `TorrentState::Moving` (in the root it leaves, with
+  the bytes it had) while the copy runs on a blocking thread; calls on
+  it fail with `EngineError::Moving`, everything else answers, and its
+  stream reads wait for the move and read the new folder after.
+  `DownloadService::promote` runs the move outside the service's lock:
+  the row says `moving`, removal is refused, eviction skips it, and the
+  engine is neither stopped as idle nor restarted under it. The move
+  journal names the canonical folder it goes to, beside the kind, and a
+  start settles it only against a root of that kind on that folder;
+  both renames refuse to replace (`RENAME_NOREPLACE`). Files added to a
+  torrent done seeding (`Engine::select`) reopen it, so Play on another
+  episode of a cached batch done seeding fetches it (`play_more`).

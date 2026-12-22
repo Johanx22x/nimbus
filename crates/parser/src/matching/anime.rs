@@ -441,9 +441,6 @@ fn respell(word: &str) -> String {
     if !word.is_ascii() {
         return word.to_owned();
     }
-    if word == "wo" {
-        return "o".to_owned();
-    }
     let bytes = word.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     for (i, &b) in bytes.iter().enumerate() {
@@ -463,7 +460,9 @@ fn respell(word: &str) -> String {
     let out = String::from_utf8(out).unwrap_or_default();
     // Folding can leave a roman numeral (`iiv` is `iv`): read it as the
     // normaliser would, so respelling again changes nothing.
-    super::canonical(out)
+    let out = super::canonical(out);
+    // `wo` is checked after folding, as `wou` folds to it.
+    if out == "wo" { "o".to_owned() } else { out }
 }
 
 fn is_vowel(b: u8) -> bool {

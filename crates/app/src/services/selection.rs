@@ -35,6 +35,8 @@ use torrent::metainfo::Metainfo;
 use super::repack;
 use super::scan::{ARCHIVES, IMAGES};
 
+pub mod anime;
+
 /// What the reader makes of an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

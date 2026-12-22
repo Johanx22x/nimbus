@@ -25,7 +25,7 @@ use storage::Store;
 
 use super::{
     FeedId, FeedMedia,
-    service::{FeedsService, OpenError},
+    service::{FeedsService, OpenError, Searchable},
 };
 use crate::services::match_titles::MatchTitles;
 
@@ -149,9 +149,10 @@ pub struct Found {
 }
 
 /// What [`run`] reports, in order: the feeds first, then each one's
-/// answer as soon as it is in.
+/// answer as soon as it is in. `T` is a release as read and scored:
+/// [`Found`] for manga, [`anime::AnimeFound`] for anime.
 #[derive(Debug)]
-pub enum Update {
+pub enum Update<T = Found> {
     /// The feeds being searched, those that could not be opened already
     /// failed, and how many feeds of the file are searched for the media.
     Feeds {
@@ -165,7 +166,7 @@ pub enum Update {
         /// Its place among the rows.
         index: usize,
         /// Its releases, read and scored, or why it failed.
-        result: Result<Vec<Found>, SearchError>,
+        result: Result<Vec<T>, SearchError>,
     },
 }
 
@@ -183,12 +184,29 @@ pub fn run(
     query: &str,
     work: &Work,
     cancel: &Cancel,
-    mut send: impl FnMut(Update),
+    send: impl FnMut(Update),
 ) {
     if cancel.is_cancelled() {
         return;
     }
-    let searchable = service.searchable(media);
+    search(
+        &service.searchable(media),
+        query,
+        cancel,
+        |feed, r| score(feed, r, work),
+        send,
+    );
+}
+
+/// Searches the feeds of `searchable` for `query`, reads each release
+/// with `score`, and tells `send` as [`run`] does.
+pub(crate) fn search<T>(
+    searchable: &Searchable,
+    query: &str,
+    cancel: &Cancel,
+    score: impl Fn(&FeedId, Release) -> T,
+    mut send: impl FnMut(Update<T>),
+) {
     let rows: Vec<FeedRow> = searchable
         .feeds
         .iter()
@@ -229,12 +247,9 @@ pub fn run(
             return;
         };
         let feed = &searchable.feeds[index].id;
-        let result = outcome.result.map(|r| {
-            r.releases
-                .into_iter()
-                .map(|r| score(feed, r, work))
-                .collect()
-        });
+        let result = outcome
+            .result
+            .map(|r| r.releases.into_iter().map(|r| score(feed, r)).collect());
         send(Update::Answer { index, result });
     });
 }
@@ -402,6 +417,8 @@ pub fn size_text(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
+
+pub mod anime;
 
 #[cfg(test)]
 pub(crate) mod tests;

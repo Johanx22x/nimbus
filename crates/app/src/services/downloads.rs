@@ -818,7 +818,9 @@ fn engine_message_id(e: &EngineError) -> &'static str {
         | EngineError::UnsafeRoot(_)
         | EngineError::NoRoot(_)
         | EngineError::Io(..) => "download-error-folder",
-        EngineError::Finished | EngineError::NotComplete => "download-error-not-now",
+        EngineError::Finished | EngineError::NotComplete | EngineError::Moving => {
+            "download-error-not-now"
+        }
         EngineError::Settings(_) => "download-error-settings",
         EngineError::Engine(_)
         | EngineError::Panicked
@@ -905,6 +907,9 @@ pub struct DownloadRow {
     /// downloads folder is unavailable on a download that needs the
     /// engine, cleared once the engine starts.
     pub held: Option<FailureReason>,
+    /// Being moved into the library (Keep, ADR 0026): its other actions
+    /// are refused until it is in place.
+    pub moving: bool,
 }
 
 impl DownloadRow {
@@ -983,8 +988,11 @@ pub fn next_state(
                 TorrentState::Downloading => D::Downloading,
                 // Done seeding means every selected file was received.
                 TorrentState::Seeding | TorrentState::Finished(_) => D::Placing,
-                // The user's word wins: the engine is aligned to it.
-                TorrentState::Paused | TorrentState::Failed(_) => return None,
+                // The user's word wins: the engine is aligned to it. A
+                // move (Keep) changes where it is, not what it is.
+                TorrentState::Paused | TorrentState::Failed(_) | TorrentState::Moving => {
+                    return None;
+                }
             };
             (next != stored).then_some((next, None))
         }
@@ -1050,6 +1058,7 @@ impl Tracked {
                 download,
                 live: None,
                 held: None,
+                moving: false,
             },
             written: counts,
             latest: counts,
@@ -1111,6 +1120,10 @@ struct Inner {
     cache_cap: u64,
     /// The cached downloads playing now: never evicted.
     playing: BTreeSet<DownloadId>,
+    /// The cached downloads being moved into the library now (Keep),
+    /// outside the lock: never removed or evicted meanwhile, and the
+    /// engine never stopped under them.
+    moving: BTreeSet<DownloadId>,
 }
 
 impl Inner {
@@ -1295,8 +1308,16 @@ impl DownloadService {
             .iter()
             .filter(|(_, t)| t.state() == DownloadState::Paused)
             .filter(|(_, t)| {
-                self.root_for(&t.row.download)
-                    .is_some_and(|root| root.is_dir() && !root.join(t.hash().to_string()).is_dir())
+                let folder = t.hash().to_string();
+                let missing = |root: &Path| root.is_dir() && !root.join(&folder).is_dir();
+                // A cached episode whose Keep was cut short after the
+                // engine moved it is in its library root: the engine's
+                // next start records the Keep (align).
+                let kept = t.row.download.purpose == DownloadPurpose::Cache
+                    && self
+                        .library_root_of(t.row.download.kind)
+                        .is_some_and(|root| root.join(&folder).is_dir());
+                !kept && self.root_for(&t.row.download).is_some_and(|r| missing(&r))
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1597,31 +1618,34 @@ impl DownloadService {
     /// [`DownloadError::NotFound`], [`DownloadError::NotPausable`], or
     /// what the engine or the database failed with.
     pub fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.act(|this, inner, _| {
-            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
-            let state = tracked.state();
-            if !matches!(
-                state,
-                DownloadState::Metadata
-                    | DownloadState::Queued
-                    | DownloadState::Downloading
-                    | DownloadState::Verifying
-            ) {
-                return Err(DownloadError::NotPausable);
-            }
-            let hash = tracked.hash();
-            if let Some(engine) = inner.engine() {
-                match engine.pause(hash) {
-                    Ok(()) => {}
-                    Err(EngineError::NotFound) => {
-                        this.fail(inner, id, &FailureReason::Lost);
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e.into()),
+        self.act(|this, inner, _| this.pause_locked(inner, id))
+    }
+
+    /// [`DownloadService::pause`], under the lock.
+    fn pause_locked(&self, inner: &mut Inner, id: DownloadId) -> Result<(), DownloadError> {
+        let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+        let state = tracked.state();
+        if !matches!(
+            state,
+            DownloadState::Metadata
+                | DownloadState::Queued
+                | DownloadState::Downloading
+                | DownloadState::Verifying
+        ) {
+            return Err(DownloadError::NotPausable);
+        }
+        let hash = tracked.hash();
+        if let Some(engine) = inner.engine() {
+            match engine.pause(hash) {
+                Ok(()) => {}
+                Err(EngineError::NotFound) => {
+                    self.fail(inner, id, &FailureReason::Lost);
+                    return Ok(());
                 }
+                Err(e) => return Err(e.into()),
             }
-            this.set_state(inner, id, DownloadState::Paused, None)
-        })
+        }
+        self.set_state(inner, id, DownloadState::Paused, None)
     }
 
     /// Resumes a paused download, starting the engine if needed.
@@ -1632,26 +1656,34 @@ impl DownloadService {
     /// when the engine reports it failed on start, as with its folder
     /// gone), or what the engine or the database failed with.
     pub fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
-        self.act(|this, inner, after| {
-            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
-            if tracked.state() != DownloadState::Paused {
-                return Err(DownloadError::NotResumable);
+        self.act(|this, inner, after| this.resume_locked(inner, after, id))
+    }
+
+    /// [`DownloadService::resume`], under the lock.
+    fn resume_locked(
+        &self,
+        inner: &mut Inner,
+        after: &mut After,
+        id: DownloadId,
+    ) -> Result<(), DownloadError> {
+        let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+        if tracked.state() != DownloadState::Paused {
+            return Err(DownloadError::NotResumable);
+        }
+        let hash = tracked.hash();
+        let engine = self.ensure_engine(inner, after)?;
+        // Starting the engine may have found it failed.
+        if inner.rows.get(&id).map(Tracked::state) != Some(DownloadState::Paused) {
+            return Err(DownloadError::NotResumable);
+        }
+        match engine.resume(hash) {
+            Ok(()) => self.set_state(inner, id, DownloadState::Downloading, None),
+            Err(EngineError::NotFound) => {
+                self.fail(inner, id, &FailureReason::Lost);
+                Err(DownloadError::NotResumable)
             }
-            let hash = tracked.hash();
-            let engine = this.ensure_engine(inner, after)?;
-            // Starting the engine may have found it failed.
-            if inner.rows.get(&id).map(Tracked::state) != Some(DownloadState::Paused) {
-                return Err(DownloadError::NotResumable);
-            }
-            match engine.resume(hash) {
-                Ok(()) => this.set_state(inner, id, DownloadState::Downloading, None),
-                Err(EngineError::NotFound) => {
-                    this.fail(inner, id, &FailureReason::Lost);
-                    Err(DownloadError::NotResumable)
-                }
-                Err(e) => Err(e.into()),
-            }
-        })
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Stops a seeding download's seeding now (ADR 0019: the user may
@@ -1765,11 +1797,16 @@ impl DownloadService {
     ///
     /// # Errors
     ///
-    /// [`DownloadError::NotFound`], or what the engine or the database
-    /// failed with; the removal is recorded either way and finishes on
-    /// the next start.
+    /// [`DownloadError::NotFound`]; [`EngineError::Moving`] while it is
+    /// being kept ([`DownloadService::promote`]), with nothing recorded;
+    /// or what the engine or the database failed with, the removal
+    /// recorded either way and finished on the next start.
     pub fn remove(&self, id: DownloadId, delete_library_copy: bool) -> Result<(), DownloadError> {
         self.act(|this, inner, after| {
+            // Its torrent is the Keep's until it is in place.
+            if inner.moving.contains(&id) {
+                return Err(EngineError::Moving.into());
+            }
             this.store.download_remove(id, delete_library_copy)?;
             inner.rows.remove(&id);
             let download = this.store.download(id)?.ok_or(DownloadError::NotFound)?;
@@ -1864,7 +1901,14 @@ impl DownloadService {
     #[must_use]
     pub fn rows(&self) -> Vec<DownloadRow> {
         let inner = self.lock();
-        let mut rows: Vec<DownloadRow> = inner.rows.values().map(|t| t.row.clone()).collect();
+        let mut rows: Vec<DownloadRow> = inner
+            .rows
+            .iter()
+            .map(|(id, t)| DownloadRow {
+                moving: inner.moving.contains(id),
+                ..t.row.clone()
+            })
+            .collect();
         rows.sort_by_key(|r| (r.download.added_at, r.download.id));
         rows
     }
@@ -1950,7 +1994,9 @@ impl DownloadService {
             // download of its kind) needs a new start to be seen.
             let present = self.present_roots();
             let missing = |kind| present.get(kind).is_some() && running.roots.get(kind).is_none();
-            if !missing(RootKind::Manga) && !missing(RootKind::Anime) {
+            // Not under a Keep's move: the new root waits for the next start.
+            if !inner.moving.is_empty() || (!missing(RootKind::Manga) && !missing(RootKind::Anime))
+            {
                 return Ok(Arc::clone(&running.engine));
             }
             self.stop(inner);
@@ -2301,7 +2347,18 @@ impl DownloadService {
             s.uploaded_bytes.max(tracked.row.download.uploaded),
         );
         let state = tracked.state();
-        if let Some((next, reason)) = next_state(state, &s.state) {
+        // Numbers taken before files were added to it (another episode
+        // of a cached batch) say it is complete, for the smaller
+        // selection: not a finish.
+        let outdated = s.selected_bytes < tracked.row.download.selected_bytes;
+        let next = next_state(state, &s.state).filter(|(next, _)| {
+            !(outdated
+                && matches!(
+                    next,
+                    DownloadState::Placing | DownloadState::Seeding | DownloadState::Done
+                ))
+        });
+        if let Some((next, reason)) = next {
             if let Some(reason) = reason {
                 // Saved paused, so a later start does not resume it.
                 if let Err(e) = engine.pause(s.info_hash) {
@@ -2494,6 +2551,7 @@ impl DownloadService {
     fn stop_if_idle(&self, inner: &mut Inner) {
         if inner.engine.is_some()
             && inner.inspecting == 0
+            && inner.moving.is_empty()
             && !inner.rows.values().any(|t| needs_engine(t.state()))
         {
             self.stop(inner);
@@ -2597,6 +2655,15 @@ impl DownloadService {
             RootKind::Manga => Some(self.engine_root()),
             RootKind::Anime => self.anime_engine_root.clone(),
             RootKind::Cache => self.cache_root.clone(),
+        }
+    }
+
+    /// The engine root of `kind`'s library, if there is one.
+    fn library_root_of(&self, kind: MediaKind) -> Option<PathBuf> {
+        match RootKind::library(kind) {
+            RootKind::Manga => Some(self.engine_root()),
+            RootKind::Anime => self.anime_engine_root.clone(),
+            RootKind::Cache => None,
         }
     }
 
