@@ -10,13 +10,17 @@ use crate::engine::Stats;
 #[derive(Default)]
 pub(crate) struct Subscribers {
     senders: Vec<async_channel::Sender<Vec<Stats>>>,
+    closed: bool,
 }
 
 impl Subscribers {
-    /// A new receiver.
+    /// A new receiver; one that has already ended once the engine is
+    /// shut down.
     pub fn add(&mut self) -> async_channel::Receiver<Vec<Stats>> {
         let (tx, rx) = async_channel::bounded(1);
-        self.senders.push(tx);
+        if !self.closed {
+            self.senders.push(tx);
+        }
         rx
     }
 
@@ -34,6 +38,7 @@ impl Subscribers {
 
     /// Ends every stream.
     pub fn close(&mut self) {
+        self.closed = true;
         for tx in self.senders.drain(..) {
             tx.close();
         }

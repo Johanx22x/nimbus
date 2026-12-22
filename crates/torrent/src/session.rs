@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -108,6 +109,7 @@ struct Entry {
     saved: Option<Saved>,
     handle: Option<Arc<ManagedTorrent>>,
     failure: Option<Failure>,
+    uploaded: AtomicU64,
 }
 
 impl Session {
@@ -233,6 +235,7 @@ impl Entry {
             saved,
             handle: None,
             failure: Some(failure),
+            uploaded: AtomicU64::new(0),
         }
     }
 }
@@ -293,6 +296,7 @@ impl Engine for Session {
                             saved: Some(saved),
                             handle: Some(handle),
                             failure: None,
+                            uploaded: AtomicU64::new(0),
                         },
                     );
                     Ok(hash)
@@ -348,8 +352,10 @@ impl Engine for Session {
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
             if let Some(handle) = &entry.handle
-                && !handle.is_paused()
-                && !matches!(handle.stats().state, TorrentStatsState::Error)
+                && matches!(
+                    handle.stats().state,
+                    TorrentStatsState::Live | TorrentStatsState::Initializing { .. }
+                )
             {
                 session.pause(handle).await.map_err(engine_error)?;
             }
@@ -380,7 +386,12 @@ impl Engine for Session {
                 ));
             }
             let deferred = is_initializing(handle).then(|| handle.clone());
-            if deferred.is_none() && handle.is_paused() {
+            if deferred.is_some() {
+                // A pause during the check stops the check itself; only a
+                // start runs it again. While a check still runs, librqbit
+                // ignores the start, and the reconcile below applies it.
+                let _ = session.unpause(handle).await;
+            } else if is_stopped(handle) {
                 session.unpause(handle).await.map_err(engine_error)?;
             }
             if let Some(saved) = entry.saved.as_mut() {
@@ -401,23 +412,26 @@ impl Engine for Session {
             if inner.stopped {
                 return Err(EngineError::Stopped);
             }
-            let entry = inner.torrents.remove(&torrent);
-            let mut removed = entry.is_some();
-            if let (
-                Some(Entry {
-                    handle: Some(handle),
-                    ..
-                }),
-                Some(session),
-            ) = (&entry, &inner.session)
-            {
-                // The files are ours to delete, below, by folder.
-                session
-                    .delete(TorrentIdOrHash::Id(handle.id()), false)
-                    .await
-                    .map_err(engine_error)?;
+            // Saved state first, so a crash midway never brings the
+            // torrent back; restored if librqbit refuses the delete.
+            let mut removed = shared.root.forget(torrent)?;
+            let session = inner.session.clone();
+            if let Some(entry) = inner.torrents.get(&torrent) {
+                if let (Some(handle), Some(session)) = (&entry.handle, &session) {
+                    // The files are ours to delete, below, by folder.
+                    if let Err(e) = session
+                        .delete(TorrentIdOrHash::Id(handle.id()), false)
+                        .await
+                    {
+                        if let Some(saved) = &entry.saved {
+                            let _ = shared.root.save(saved);
+                        }
+                        return Err(engine_error(e));
+                    }
+                }
+                inner.torrents.remove(&torrent);
+                removed = true;
             }
-            removed |= shared.root.forget(torrent)?;
             if data == RemoveData::Delete {
                 removed |= shared.root.remove_folder(torrent)?;
             }
@@ -472,9 +486,22 @@ impl Engine for Session {
                 Err(e) => {
                     // Back to the settings that worked.
                     inner.network = previous;
-                    let session = build_session(shared.root.path(), &inner.network).await?;
-                    restore_all(&shared.root, &session, &mut inner).await;
-                    inner.session = Some(session);
+                    match build_session(shared.root.path(), &inner.network).await {
+                        Ok(session) => {
+                            restore_all(&shared.root, &session, &mut inner).await;
+                            inner.session = Some(session);
+                        }
+                        Err(_) => {
+                            // No session at all: every torrent says so,
+                            // rather than showing handles of the old one.
+                            for entry in inner.torrents.values_mut() {
+                                entry.handle = None;
+                                entry.failure = Some(Failure::Engine(
+                                    "the engine could not restart".to_owned(),
+                                ));
+                            }
+                        }
+                    }
                     return Err(e);
                 }
             };
@@ -543,6 +570,16 @@ async fn restore_all(root: &Root, session: &Arc<librqbit::Session>, inner: &mut 
     }
 }
 
+/// Paused in fact. librqbit's own paused flag follows the last start or
+/// pause asked for, which a start during the file check sets without
+/// effect, so the state is what counts.
+fn is_stopped(handle: &ManagedTorrent) -> bool {
+    matches!(handle.stats().state, TorrentStatsState::Paused)
+}
+
+/// How long a deferred start or selection waits for the file check.
+const RECONCILE_WAIT: Duration = Duration::from_hours(1);
+
 fn is_initializing(handle: &ManagedTorrent) -> bool {
     matches!(handle.stats().state, TorrentStatsState::Initializing { .. })
 }
@@ -551,7 +588,10 @@ fn is_initializing(handle: &ManagedTorrent) -> bool {
 /// on disk: once the check is over, bring the torrent in line with what
 /// was saved meanwhile.
 async fn reconcile_after_check(shared: Arc<Shared>, hash: InfoHash, handle: Arc<ManagedTorrent>) {
-    if handle.wait_until_initialized().await.is_err() {
+    // A check paused again never ends: give up rather than wait forever;
+    // the next resume starts a new reconcile.
+    let waited = tokio::time::timeout(RECONCILE_WAIT, handle.wait_until_initialized()).await;
+    if !matches!(waited, Ok(Ok(()))) {
         return;
     }
     let inner = shared.inner.lock().await;
@@ -564,11 +604,13 @@ async fn reconcile_after_check(shared: Arc<Shared>, hash: InfoHash, handle: Arc<
     if !Arc::ptr_eq(current, &handle) {
         return;
     }
-    if handle.only_files().as_deref() != Some(saved.selected.as_slice()) {
+    let mut current_files = handle.only_files().unwrap_or_default();
+    current_files.sort_unstable();
+    if current_files != saved.selected {
         let set: HashSet<usize> = saved.selected.iter().copied().collect();
         let _ = session.update_only_files(&handle, &set).await;
     }
-    if !saved.paused && handle.is_paused() {
+    if !saved.paused && is_stopped(&handle) {
         let _ = session.unpause(&handle).await;
     }
 }
@@ -584,6 +626,7 @@ async fn resume_saved(
             saved: Some(saved),
             handle: Some(handle),
             failure: None,
+            uploaded: AtomicU64::new(0),
         },
         Err(e) => {
             let failure = match e {
@@ -773,7 +816,9 @@ async fn inspect(
                 // With only the given peers to ask, librqbit gives up once
                 // they are all tried; ask them again until the deadline,
                 // as it does by itself with trackers or DHT.
-                Err(_) if retries => tokio::time::sleep(Duration::from_millis(250)).await,
+                Err(e) if retries && peers_ran_out(&e) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
                 Err(e) => return Err(engine_error(e)),
             }
         }
@@ -818,6 +863,13 @@ async fn inspect(
         return Err(EngineError::Mismatch("file list"));
     }
     Ok(metainfo)
+}
+
+/// librqbit 9.1.0's words when every known peer was tried without
+/// getting the metadata; any other error is final.
+fn peers_ran_out(e: &impl std::fmt::Display) -> bool {
+    let text = format!("{e:#}");
+    text.contains("address stream exhausted") || text.contains("no way to discover")
 }
 
 fn clone_add(add: &AddTorrent<'static>) -> AddTorrent<'static> {
@@ -885,7 +937,9 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry) -> Stats {
     };
     let raw: TorrentStats = handle.stats();
     stats.have_bytes = if raw.file_progress.is_empty() {
-        raw.progress_bytes.min(selected)
+        // While checking, librqbit counts the bytes checked so far, of
+        // every file: not progress.
+        0
     } else {
         saved
             .selected
@@ -894,7 +948,11 @@ fn entry_stats(info_hash: InfoHash, entry: &Entry) -> Stats {
             .sum::<u64>()
             .min(selected)
     };
-    stats.uploaded_bytes = raw.uploaded_bytes;
+    // librqbit counts uploads only while live; keep the highest seen.
+    stats.uploaded_bytes = entry
+        .uploaded
+        .fetch_max(raw.uploaded_bytes, Ordering::Relaxed)
+        .max(raw.uploaded_bytes);
     stats.state = match raw.state {
         TorrentStatsState::Initializing { .. } => TorrentState::Checking,
         TorrentStatsState::Paused => TorrentState::Paused,

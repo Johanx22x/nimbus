@@ -147,7 +147,6 @@ fn v2_only_is_refused(kind: Kind) {
         engine.add(request(meta, &[0], true)),
         Err(EngineError::Unsupported("v2-only torrents"))
     );
-    assert!(!temp.path().join("engine").join("x").exists());
     assert_eq!(
         fs::read_dir(temp.path().join("engine"))
             .expect("read")
@@ -276,6 +275,9 @@ fn stats_stream(kind: Kind) {
         std::thread::sleep(Duration::from_millis(20));
     }
     engine.shutdown();
+    assert_eq!(engine.stats().len(), 0);
+    // A stream asked for after shutdown has already ended.
+    assert!(engine.subscribe().recv_blocking().is_err());
     // The stream ends with the engine.
     let end = Instant::now() + SHORT;
     while rx.recv_blocking().is_ok() {
@@ -353,6 +355,9 @@ fn restart_resumes_and_reports(kind: Kind) {
     // Not downloaded again behind the user's back.
     assert!(!root.join(gone.to_string()).exists());
     assert!(engine.resume(gone).is_err());
+    assert!(engine.resume(broken).is_err());
+    // Pausing them is harmless, in both engines.
+    engine.pause(broken).expect("pause broken");
     // A failed one can still be removed.
     engine
         .remove(gone, RemoveData::Delete)
@@ -383,6 +388,22 @@ fn symlinked_folder_is_not_followed(kind: Kind) {
         .remove(hash, RemoveData::Delete)
         .expect("remove link");
     assert!(!root.join(hash.to_string()).exists());
+    assert_eq!(tree(&outside), [outside.join("keep.txt")]);
+
+    // A saved torrent whose folder is swapped for a symlink before a
+    // restart is not resumed into it.
+    let meta = inspect(&*engine, &fixture(8).torrent);
+    engine.add(request(meta, &[0], false)).expect("add");
+    engine.shutdown();
+    drop(engine);
+    let folder = root.join(hash.to_string());
+    fs::remove_dir_all(&folder).expect("remove");
+    std::os::unix::fs::symlink(&outside, &folder).expect("symlink");
+    let engine = open(kind, &root);
+    wait_for(&*engine, hash, SHORT, "refused folder", |s| {
+        s.state == TorrentState::Failed(Failure::FolderMissing)
+    });
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(tree(&outside), [outside.join("keep.txt")]);
 }
 

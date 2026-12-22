@@ -135,6 +135,11 @@ impl Root {
                 "a download's folder is not a folder",
             ));
         }
+        if meta.uid() != rustix::process::getuid().as_raw() || meta.mode() & 0o077 != 0 {
+            return Err(EngineError::UnsafeRoot(
+                "a download's folder is not ours or open to others",
+            ));
+        }
         let canonical = fs::canonicalize(&folder)
             .map_err(|e| EngineError::Io("resolve the download's folder", e.kind()))?;
         if canonical != folder || canonical.parent() != Some(self.path.as_path()) {

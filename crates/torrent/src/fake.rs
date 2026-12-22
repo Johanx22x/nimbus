@@ -285,6 +285,7 @@ impl Engine for FakeEngine {
             if let Some(root) = &inner.root {
                 root.create_folder(hash)?;
                 if let Err(e) = root.save(&saved) {
+                    let _ = root.forget(hash);
                     let _ = root.remove_folder(hash);
                     return Err(e);
                 }
@@ -349,6 +350,9 @@ impl Engine for FakeEngine {
 
     fn stats(&self) -> Vec<Stats> {
         let inner = self.lock();
+        if inner.stopped {
+            return Vec::new();
+        }
         inner
             .torrents
             .iter()
@@ -387,7 +391,11 @@ impl Engine for FakeEngine {
     }
 
     fn network(&self) -> NetworkSettings {
-        self.lock().network.clone()
+        let inner = self.lock();
+        if inner.stopped {
+            return NetworkSettings::default();
+        }
+        inner.network.clone()
     }
 
     fn set_network(&self, settings: NetworkSettings) -> Result<(), EngineError> {
@@ -418,10 +426,12 @@ impl FakeEngine {
                     "a failed download cannot be resumed".to_owned(),
                 ));
             }
-            let saved = t.saved.as_mut().ok_or(EngineError::NotFound)?;
-            saved.paused = paused;
-            let saved = saved.clone();
-            Self::save(&inner, &saved)?;
+            // Unreadable state: nothing to save, as in the real engine.
+            if let Some(saved) = t.saved.as_mut() {
+                saved.paused = paused;
+                let saved = saved.clone();
+                Self::save(&inner, &saved)?;
+            }
         }
         self.notify();
         Ok(())
