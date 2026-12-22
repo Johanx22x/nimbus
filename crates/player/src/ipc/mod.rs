@@ -39,8 +39,9 @@ mod tracks;
 
 pub use client::{Client, EndCause, Ended, Error, EventLoop, ObserverId, Stats, Ticket, connect};
 pub use command::{
-    AddFlag, Command, Cyclable, Demuxer, Demuxers, Direction, EncodeError, HrSeek, LoadMode,
-    SeekPrecision, SeekTarget, Setting, Target, TargetError,
+    AddFlag, Command, Cyclable, Demuxer, Demuxers, Direction, EncodeError, FileOptions, FontsDir,
+    HrSeek, LoadMode, MediaTitle, ScreenshotKind, SeekPrecision, SeekTarget, Setting, Step, Target,
+    TargetError,
 };
 pub use frame::{Frame, LineReader};
 pub use message::{EndReason, Event, MpvError, PlaylistEntryId};

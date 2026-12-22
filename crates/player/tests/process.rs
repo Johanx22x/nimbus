@@ -12,8 +12,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use player::ipc::{
-    AddFlag, Command, Demuxers, EndReason, Event, LoadMode, OptionName, Property, PropertyValue,
-    Scalar, Target,
+    AddFlag, Command, Demuxers, EndReason, Event, FileOptions, LoadMode, MediaTitle, OptionName,
+    Property, PropertyValue, Scalar, Target,
 };
 use player::process::{LaunchOptions, MIN_VERSION, MpvBinary, MpvProcess, Notice, Output};
 
@@ -387,7 +387,10 @@ fn a_session_description_posing_as_media_opens_no_ports() {
                 &Command::LoadFile {
                     target: Target::file(&fake).unwrap(),
                     mode: LoadMode::Replace,
-                    demuxers,
+                    options: FileOptions {
+                        demuxers,
+                        ..FileOptions::new(MediaTitle::new("Example Show").unwrap())
+                    },
                 },
                 WAIT,
             )
@@ -404,7 +407,10 @@ fn a_session_description_posing_as_media_opens_no_ports() {
             &Command::LoadFile {
                 target: Target::file(&real).unwrap(),
                 mode: LoadMode::Replace,
-                demuxers: Demuxers::MATROSKA,
+                options: FileOptions {
+                    demuxers: Demuxers::MATROSKA,
+                    ..FileOptions::new(MediaTitle::new("Example Show").unwrap())
+                },
             },
             WAIT,
         )
