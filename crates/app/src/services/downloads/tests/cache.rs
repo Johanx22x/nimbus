@@ -750,8 +750,10 @@ fn the_anime_root_moves_only_while_nothing_uses_it() {
     );
     assert!(fx.recorder.anime_moved.lock().unwrap().is_empty());
     fx.service.reconcile().unwrap();
-    fx.service.set_anime_engine_root(other.clone()).unwrap();
-    assert_eq!(fx.service.anime_engine_root(), Some(other.clone()));
+    // As Settings -> Network and downloads moves it.
+    let control: &dyn NetworkControl = &*fx.service;
+    control.set_anime_engine_root(other.clone()).unwrap();
+    assert_eq!(control.anime_engine_root(), Some(other.clone()));
     assert_eq!(
         *fx.recorder.anime_moved.lock().unwrap(),
         std::slice::from_ref(&other)
@@ -767,7 +769,7 @@ fn the_anime_root_moves_only_while_nothing_uses_it() {
     assert!(!fx.anime_root().join(fx.hash(id).to_string()).exists());
     assert!(
         matches!(
-            fx.service.set_anime_engine_root(fx.anime_root()),
+            control.set_anime_engine_root(fx.anime_root()),
             Err(DownloadError::RootInUse)
         ),
         "and holds it there"

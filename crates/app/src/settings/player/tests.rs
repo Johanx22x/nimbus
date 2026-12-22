@@ -124,6 +124,14 @@ fn broken_and_newer_values_read_as_their_defaults() {
         read("[player]\nwatched_at = nan\n").watched_at,
         WatchedThreshold::DEFAULT
     );
+    // Not a share at all: the default, not the nearest end.
+    for infinite in ["inf", "-inf"] {
+        assert_eq!(
+            read(&format!("[player]\nwatched_at = {infinite}\n")).watched_at,
+            WatchedThreshold::DEFAULT,
+            "{infinite}"
+        );
+    }
     assert_eq!(
         read("[player]\nwatched_at = 0.7\n").watched_at.permille(),
         700
