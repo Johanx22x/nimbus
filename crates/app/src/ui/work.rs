@@ -995,9 +995,27 @@ impl WorkView {
                 .into_any_element();
         };
         // The page draws its own cover beside the banner: the wash alone.
-        let banner_art =
-            cover::item_banner_wash(&item, &self.images, work_header::banner_corners(), cx);
-        let cover_art = cover::item_cover(&item, &self.images, true, theme.radii.md, cx);
+        // A linked work whose list entry is not held still gets the
+        // tracker's cover, from the page read for it.
+        let page_cover = self
+            .tracked
+            .details()
+            .and_then(|d| crate::services::covers::best(&d.card.cover));
+        let banner_art = cover::item_banner_wash_or(
+            &item,
+            page_cover.as_ref(),
+            &self.images,
+            work_header::banner_corners(),
+            cx,
+        );
+        let cover_art = cover::item_cover_or(
+            &item,
+            page_cover.as_ref(),
+            &self.images,
+            true,
+            theme.radii.md,
+            cx,
+        );
 
         let tabbed = self.tabbed();
         let tab = self.tracked.tab();
