@@ -883,6 +883,61 @@ fn huge_saved_counts_saturate(kind: Kind) {
     assert_eq!(stats.uploaded_bytes, u64::MAX);
 }
 
+/// A torrent finished while its state could not be saved is still saved
+/// as finished later, so the next start does not seed it again.
+fn a_finish_saved_late_is_still_final(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..offline()
+    };
+    let (engine, metas) = complete_torrents(kind, &root, &network, &clock, &[(49, None)]);
+    let hash = metas[0].info_hashes.primary();
+    engine.resume(hash).expect("resume");
+    wait_for(&*engine, hash, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    let state_dir = root.join(".state");
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).expect("chmod");
+    let probe = state_dir.join("probe");
+    if fs::File::create(&probe).is_ok() {
+        // Running as root: the mode does not stop the save.
+        fs::remove_file(probe).expect("rm");
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        return;
+    }
+    assert!(
+        matches!(engine.stop_seeding(hash), Err(EngineError::Io(..))),
+        "the save fails"
+    );
+    wait_for(&*engine, hash, SHORT, "finished anyway", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Stopped)
+    });
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    if matches!(kind, Kind::Session) {
+        // The real engine tries again on its next ticks, not only at
+        // shutdown: a crash now would not seed it again either.
+        let file = state_dir.join(format!("{hash}.state"));
+        let deadline = Instant::now() + SHORT;
+        while !fs::read_to_string(&file)
+            .expect("state")
+            .contains("finished stopped")
+        {
+            assert!(Instant::now() < deadline, "never saved as finished");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    engine.shutdown();
+    drop(engine);
+    let engine = reopen_complete(kind, &root, &network, &clock, hash);
+    wait_for(&*engine, hash, SHORT, "still finished", |s| {
+        s.state == TorrentState::Finished(SeedEnd::Stopped)
+    });
+    assert_eq!(engine.resume(hash), Err(EngineError::Finished));
+}
+
 macro_rules! contract {
     ($($name:ident),* $(,)?) => {
         mod fake {
@@ -910,6 +965,7 @@ contract!(
     seeding_overrides_and_stop,
     rate_limits_are_checked_and_apply_live,
     huge_saved_counts_saturate,
+    a_finish_saved_late_is_still_final,
 );
 
 /// The ratio counts uploads over every run, and the fake's rates are

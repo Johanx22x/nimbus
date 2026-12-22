@@ -143,6 +143,9 @@ struct Entry {
     failure: Option<Failure>,
     meter: Meter,
     run: Run,
+    /// Finished, but the save that says so failed: tried again on every
+    /// tick and at shutdown, so the next start does not seed it again.
+    finish_unsaved: bool,
 }
 
 /// Which librqbit run of a torrent was seen last: librqbit makes a new
@@ -299,6 +302,7 @@ impl Entry {
             failure: Some(failure),
             meter: Meter::default(),
             run: Run::default(),
+            finish_unsaved: false,
         }
     }
 
@@ -309,6 +313,7 @@ impl Entry {
             failure: None,
             meter: Meter::default(),
             run: Run::default(),
+            finish_unsaved: false,
         }
     }
 
@@ -374,6 +379,7 @@ impl Engine for Session {
                             failure: None,
                             meter: Meter::default(),
                             run: Run::default(),
+                            finish_unsaved: false,
                         },
                     );
                     Ok(hash)
@@ -678,10 +684,10 @@ impl Engine for Session {
             if !inner.stopped {
                 // The counts as they are now, for the next start.
                 tick(&shared, &mut inner).await;
+                // Finished ones too: a finish whose save failed gets one
+                // more try.
                 for saved in inner.torrents.values().filter_map(|e| e.saved.as_ref()) {
-                    if saved.finished.is_none() {
-                        let _ = shared.root.save(saved);
-                    }
+                    let _ = shared.root.save(saved);
                 }
             }
             inner.stopped = true;
@@ -791,6 +797,7 @@ async fn resume_saved(
             failure: None,
             meter: Meter::default(),
             run: Run::default(),
+            finish_unsaved: false,
         },
         Err(e) => {
             let failure = match e {
@@ -1176,6 +1183,12 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
     let default = inner.network.seeding;
     let mut done = Vec::new();
     for (hash, entry) in &mut inner.torrents {
+        if entry.finish_unsaved {
+            if let Some(saved) = &entry.saved {
+                entry.finish_unsaved = shared.root.save(saved).is_err();
+            }
+            continue;
+        }
         let (Some(handle), Some(saved)) = (&entry.handle, entry.saved.as_mut()) else {
             continue;
         };
@@ -1234,6 +1247,7 @@ async fn finish(
     saved.finished = Some(end);
     entry.meter.saved(shared.clock.now());
     let saved_ok = shared.root.save(saved);
+    entry.finish_unsaved = saved_ok.is_err();
     if let Some(handle) = entry.handle.take()
         && session
             .delete(TorrentIdOrHash::Id(handle.id()), false)
