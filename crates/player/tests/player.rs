@@ -687,3 +687,28 @@ fn track_choices_made_in_one_episode_do_not_reach_the_next() {
     assert_eq!(s.tracks.selected(TrackKind::Audio).unwrap().id, auto);
     rig.player.shutdown();
 }
+
+#[test]
+fn a_refused_open_stops_what_played() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    let first = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: first }
+    });
+    rig.state("playing", |s| s.load == Some(first) && !s.idle);
+    // A folder is refused before mpv sees it: the first load ends as
+    // replaced, and mpv must not go on playing it with no load to
+    // account for it.
+    let dir = clips.mkv.parent().unwrap();
+    let folder = Media::new(Location::file(dir).unwrap(), Container::Matroska, "x").unwrap();
+    let refused = rig.player.open(folder).unwrap();
+    rig.wait("refused", |e| {
+        matches!(e, PlayerEvent::Ended { load, reason: EndReason::Refused(_), .. } if *load == refused)
+    });
+    rig.state("idle", |s| {
+        s.idle && s.load.is_none() && s.position.is_none()
+    });
+    rig.player.shutdown();
+}

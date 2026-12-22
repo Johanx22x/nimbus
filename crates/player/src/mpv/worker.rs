@@ -298,7 +298,10 @@ impl Worker {
         });
         let (target, fonts_dir) = match checked {
             Ok(checked) => checked,
-            Err(e) => return self.mirror.refused(load, EndReason::Refused(e)),
+            Err(e) => {
+                self.unload();
+                return self.mirror.refused(load, EndReason::Refused(e));
+            }
         };
         if !self.ensure_running() {
             return self.mirror.refused(load, EndReason::Unavailable);
@@ -323,6 +326,9 @@ impl Worker {
         };
         self.mirror.begin(load, media.start);
         let Ok(reply) = self.run_command(&command) else {
+            // mpv refused the load and plays on, or may still take it
+            // after a timeout: the stop queued behind it ends either.
+            self.unload();
             return self.mirror.refused(load, EndReason::Failed);
         };
         let entry = match reply {
@@ -337,6 +343,15 @@ impl Worker {
             .collect();
         let clock = WatchClock::new(media.threshold).with_credit(media.credit);
         self.mirror.loading(load, entry, clock, tracks);
+    }
+
+    /// Unloads whatever mpv plays, when a load that was to replace it
+    /// does not happen: the replaced load has already ended, and mpv
+    /// must not play on with no load to account for it.
+    fn unload(&self) {
+        if self.mpv.is_some() {
+            let _ = self.run_command(&Command::Stop);
+        }
     }
 
     fn stop(&mut self) {
