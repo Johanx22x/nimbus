@@ -20,6 +20,9 @@
 //! fails the next call. The seeding policy runs as in the real engine, on
 //! every [`Engine::stats`] call, by the clock given to
 //! [`FakeEngine::with_clock`]; reported rates are held to the rate caps.
+//! It writes no file of a torrent; on a restart, what it has of one is
+//! what its check finds there: the selected files present at their full
+//! size, or all of them for a finished torrent.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -96,12 +99,17 @@ impl FakeEngine {
                     (Some(_), false) => Some(Failure::FolderMissing),
                     (Some(_), true) => None,
                 };
-                // A finished torrent had all of its files.
-                let have = entry
-                    .saved
-                    .as_ref()
-                    .filter(|s| s.finished.is_some())
-                    .map_or(0, |s| selected_bytes(&s.metainfo, &s.selected));
+                // A finished torrent had all of its files; any other has
+                // what its check finds on disk.
+                let have = match (&entry.saved, &inner.root) {
+                    (Some(saved), _) if saved.finished.is_some() => {
+                        selected_bytes(&saved.metainfo, &saved.selected)
+                    }
+                    (Some(saved), Some(root)) if failure.is_none() => {
+                        on_disk(root, entry.info_hash, saved)
+                    }
+                    _ => 0,
+                };
                 inner.torrents.insert(
                     entry.info_hash,
                     Torrent {
@@ -251,6 +259,24 @@ impl FakeEngine {
             None => Ok(()),
         }
     }
+}
+
+/// The selected bytes a restart's check finds on disk: the selected
+/// files that are there at their full size, as the real engine's check
+/// of the pieces would.
+fn on_disk(root: &Root, hash: InfoHash, saved: &Saved) -> u64 {
+    let folder = root.folder(hash);
+    saved
+        .metainfo
+        .files
+        .iter()
+        .filter(|f| saved.selected.contains(&f.index))
+        .filter(|f| {
+            let path = f.path.iter().fold(folder.clone(), |p, c| p.join(c));
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == f.length)
+        })
+        .map(|f| f.length)
+        .sum()
 }
 
 impl Torrent {

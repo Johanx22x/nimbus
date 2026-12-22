@@ -1042,3 +1042,19 @@ feeds-test-error-unreachable = No se pudo llegar a la fuente.
 feeds-test-error-tls = Falló la conexión segura con la fuente.
 feeds-test-error-connection = Falló la conexión con la fuente.
 feeds-test-error-failed = La fuente falló de forma inesperada.
+
+## Descargas: por qué falló una y por qué no se hizo una acción.
+download-failed-folder-missing = Se borró su carpeta, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.
+download-failed-bad-state = No se pudo leer lo que se guardó de ella. Quítala y añádela de nuevo para empezar otra vez.
+download-failed-lost = El motor de descargas ya no la tenía, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.
+download-failed-no-space = No había espacio libre suficiente en el disco.
+download-failed-engine = El motor de descargas la detuvo: { $reason }
+download-error-no-space = No hay espacio libre suficiente: necesita { $needed } y hay { $available } libres, y deben quedar { $margin } libres.
+download-error-already-added = Este torrent ya está en tus descargas.
+download-error-not-found = Esa descarga ya no existe.
+download-error-feed-gone = La fuente de la que venía se borró o se desactivó, así que no se puede obtener el torrent.
+download-error-not-now = Eso no se puede hacer con la descarga tal como está ahora.
+download-error-other = La descarga no pudo seguir: { $reason }
+download-held-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Seguirá cuando vuelva la carpeta.
+download-error-folder-unavailable = La carpeta de descargas no está, como cuando su disco no está conectado. Conéctalo y vuelve a intentarlo.
+download-failed-files-missing = Se borraron o cambiaron algunos de sus archivos, así que no se volvió a descargar. Quítala, o añádela de nuevo para empezar otra vez.

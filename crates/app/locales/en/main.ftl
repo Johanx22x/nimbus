@@ -1034,3 +1034,19 @@ feeds-test-error-unreachable = The feed could not be reached.
 feeds-test-error-tls = The feed's secure connection failed.
 feeds-test-error-connection = The connection to the feed failed.
 feeds-test-error-failed = The feed failed unexpectedly.
+
+## Downloads: why one failed, and why an action did not happen.
+download-failed-folder-missing = Its folder was deleted, so it was not downloaded again. Remove it, or add it again to start over.
+download-failed-bad-state = What was saved about it could not be read back. Remove it, and add it again to start over.
+download-failed-lost = The download engine no longer had it, so it was not downloaded again. Remove it, or add it again to start over.
+download-failed-no-space = There was not enough free space on the disk.
+download-failed-engine = The download engine stopped it: { $reason }
+download-error-no-space = Not enough free space: it needs { $needed } and { $available } is free, and { $margin } must stay free.
+download-error-already-added = This torrent is already in your downloads.
+download-error-not-found = That download is gone.
+download-error-feed-gone = The feed this came from was deleted or turned off, so the torrent cannot be fetched.
+download-error-not-now = That cannot be done with the download as it is now.
+download-error-other = The download could not go ahead: { $reason }
+download-held-folder-unavailable = The downloads folder is not there, as when its disk is not connected. It goes on once the folder is back.
+download-error-folder-unavailable = The downloads folder is not there, as when its disk is not connected. Connect it and try again.
+download-failed-files-missing = Some of its files were deleted or changed, so it was not downloaded again. Remove it, or add it again to start over.

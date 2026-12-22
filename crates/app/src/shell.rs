@@ -96,44 +96,104 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Request {
     request
 }
 
-/// The HTTP client's crates whose `trace` output holds whole requests:
+/// The HTTP clients' crates whose `trace` output holds whole requests:
 /// ureq logs each URL with its query, and ureq-proto dumps every byte
 /// sent, so a tracker token or a feed key would reach the log of anyone
-/// who runs with `RUST_LOG=trace` to file a bug report.
-const WIRE_TARGETS: [&str; 2] = ["ureq", "ureq_proto"];
+/// who runs with `RUST_LOG=trace` to file a bug report. The download
+/// engine brings its own HTTP stack for trackers (reqwest on hyper, h2
+/// and rustls), whose traces hold tracker URLs, which can carry a
+/// personal key, and the bytes on the wire.
+const WIRE_TARGETS: [&str; 7] = [
+    "ureq",
+    "ureq_proto",
+    "reqwest",
+    "hyper",
+    "hyper_util",
+    "h2",
+    "rustls",
+];
+
+/// The download engine's crates, dropped at every level: librqbit logs
+/// torrent file names up to `error` and tracker URLs at `debug`
+/// (`crates/torrent/src/engine.rs`). The engine reports through its
+/// stats and failures instead. Any other `librqbit_` crate is dropped
+/// too ([`is_engine_target`]).
+const ENGINE_TARGETS: [&str; 11] = [
+    "librqbit",
+    "librqbit_core",
+    "librqbit_dht",
+    "librqbit_tracker_comms",
+    "librqbit_peer_protocol",
+    "librqbit_utp",
+    "librqbit_upnp",
+    "librqbit_lsd",
+    "librqbit_dualstack_sockets",
+    "librqbit_bencode",
+    "librqbit_buffers",
+];
+
+/// Whether `target` is the crate `crate_name` or one of its modules.
+fn in_crate(target: &str, crate_name: &str) -> bool {
+    target
+        .strip_prefix(crate_name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
 
 /// Whether an event comes from one of [`WIRE_TARGETS`] at `trace` level.
 fn is_wire_trace(meta: &tracing::Metadata<'_>) -> bool {
     *meta.level() == tracing::Level::TRACE
-        && WIRE_TARGETS.iter().any(|crate_name| {
-            meta.target()
-                .strip_prefix(crate_name)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
-        })
+        && WIRE_TARGETS
+            .iter()
+            .any(|crate_name| in_crate(meta.target(), crate_name))
 }
 
-/// A filter that drops [`is_wire_trace`] events whatever `RUST_LOG`
-/// asks for.
+/// Whether an event comes from the download engine, at any level.
+fn is_engine_target(meta: &tracing::Metadata<'_>) -> bool {
+    let target = meta.target();
+    target.starts_with("librqbit_")
+        || ENGINE_TARGETS
+            .iter()
+            .any(|crate_name| in_crate(target, crate_name))
+}
+
+/// A filter that drops [`is_wire_trace`] and [`is_engine_target`]
+/// events whatever `RUST_LOG` asks for.
 fn no_wire_trace() -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Metadata<'_>) -> bool>
 {
-    tracing_subscriber::filter::filter_fn(|meta| !is_wire_trace(meta))
+    tracing_subscriber::filter::filter_fn(|meta| !is_wire_trace(meta) && !is_engine_target(meta))
 }
 
 /// Logs to stderr, as `RUST_LOG` says (warnings, and the app's own
-/// information, by default), never the HTTP wire traces.
+/// information, by default), never the HTTP wire traces nor anything
+/// the download engine logs.
 fn init_logging() {
-    use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
+    subscriber(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,app=info")),
+        std::io::stderr,
+        std::io::IsTerminal::is_terminal(&std::io::stderr()),
+    )
+    .init();
+}
+
+/// The app's log subscriber: `filter` as `RUST_LOG` says, then
+/// [`no_wire_trace`] whatever it says. The tests build theirs here too.
+fn subscriber<W>(
+    filter: tracing_subscriber::EnvFilter,
+    writer: W,
+    ansi: bool,
+) -> impl tracing::Subscriber + Send + Sync + 'static
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    use tracing_subscriber::layer::SubscriberExt as _;
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,app=info")),
-        )
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(ansi)
         .finish()
         .with(no_wire_trace())
-        .init();
 }
 
 /// Runs the app. Returns when the last window closes, or at once when
@@ -207,6 +267,10 @@ pub fn run() -> ExitCode {
         let locked = cx.global::<InstanceGuard>().1.is_some();
         let config = services_config(Prefs::settings(cx), locked);
         let services = cx.new(|cx| Services::start(config, cx));
+        if let Some(root) = Prefs::settings(cx).library.engine_root() {
+            let network = Prefs::settings(cx).network.engine_settings();
+            services.update(cx, |s, cx| s.start_downloads(root, network, cx));
+        }
         let options = window_options(Prefs::settings(cx), cx);
         let opening = cx.open_window(options, |window, cx| {
             window.on_window_should_close(cx, |window, cx| {
@@ -503,8 +567,89 @@ mod tests {
 
     #[test]
     fn http_wire_traces_never_reach_the_log() {
+        let log = capture(|| {
+            tracing::trace!(target: "ureq_proto::util", "FICTIONAL-wire-bytes");
+            tracing::trace!(target: "ureq::run", "FICTIONAL-wire-query");
+            tracing::trace!(target: "ureq", "FICTIONAL-wire-root");
+            tracing::debug!(target: "ureq::run", "redacted request line");
+            tracing::trace!(target: "ureq_other::x", "another crate");
+            tracing::trace!(target: "app::x", "our own trace");
+            macro_rules! wire {
+                ($($target:literal),*) => {$(
+                    tracing::trace!(target: $target, "FICTIONAL-engine-wire");
+                    tracing::debug!(target: $target, "engine stack debug");
+                )*};
+            }
+            wire!(
+                "reqwest::connect",
+                "hyper",
+                "hyper_util::client",
+                "h2::codec",
+                "rustls::conn"
+            );
+            tracing::trace!(target: "hyperlocal", "a crate named alike");
+        });
+        assert!(!log.contains("FICTIONAL"), "{log}");
+        for kept in [
+            "redacted request line",
+            "another crate",
+            "our own trace",
+            "engine stack debug",
+            "a crate named alike",
+        ] {
+            assert!(log.contains(kept), "{kept}: {log}");
+        }
+    }
+
+    #[test]
+    fn the_engine_never_reaches_the_log_at_any_level() {
+        macro_rules! every_level {
+            ($($target:literal),*) => {{
+                $(
+                    tracing::error!(target: $target, "FICTIONAL Example Manga v01.cbz");
+                    tracing::warn!(target: $target, "FICTIONAL warning");
+                    tracing::info!(target: $target, "FICTIONAL info");
+                    tracing::debug!(target: $target, "FICTIONAL https://tracker.example.test/a?key=1");
+                    tracing::trace!(target: $target, "FICTIONAL trace");
+                )*
+                [$($target),*]
+            }};
+        }
+        let mut tried = Vec::new();
+        let log = capture(|| {
+            tried.extend(every_level!(
+                "librqbit",
+                "librqbit_core",
+                "librqbit_dht",
+                "librqbit_tracker_comms",
+                "librqbit_peer_protocol",
+                "librqbit_utp",
+                "librqbit_upnp",
+                "librqbit_lsd",
+                "librqbit_dualstack_sockets",
+                "librqbit_bencode",
+                "librqbit_buffers",
+                "librqbit::session",
+                "librqbit::torrent_state::live",
+                "librqbit_future_crate::x"
+            ));
+            tracing::error!(target: "librqbitish", "a crate named alike");
+            tracing::error!(target: "app::services::downloads", "our own error");
+        });
+        for target in ENGINE_TARGETS {
+            assert!(tried.contains(&target), "{target} is tested");
+        }
+        assert!(!log.contains("FICTIONAL"), "{log}");
+        for kept in ["a crate named alike", "our own error"] {
+            assert!(log.contains(kept), "{kept}: {log}");
+        }
+    }
+
+    /// What [`init_logging`]'s subscriber, with `RUST_LOG` asking for
+    /// everything and for the engine and its HTTP stack by name, writes
+    /// while `f` runs.
+    fn capture(f: impl FnOnce()) -> String {
         use std::sync::{Arc, Mutex};
-        use tracing_subscriber::layer::SubscriberExt as _;
 
         #[derive(Clone, Default)]
         struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -519,25 +664,13 @@ mod tests {
         }
         let sink = Sink::default();
         let writer = sink.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new("trace"))
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish()
-            .with(no_wire_trace());
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::trace!(target: "ureq_proto::util", "FICTIONAL-wire-bytes");
-            tracing::trace!(target: "ureq::run", "FICTIONAL-wire-query");
-            tracing::trace!(target: "ureq", "FICTIONAL-wire-root");
-            tracing::debug!(target: "ureq::run", "redacted request line");
-            tracing::trace!(target: "ureq_other::x", "another crate");
-            tracing::trace!(target: "app::x", "our own trace");
-        });
-        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-        assert!(!log.contains("FICTIONAL"), "{log}");
-        for kept in ["redacted request line", "another crate", "our own trace"] {
-            assert!(log.contains(kept), "{kept}: {log}");
-        }
+        let subscriber = subscriber(
+            tracing_subscriber::EnvFilter::new("trace,librqbit=trace,reqwest=trace,ureq=trace"),
+            move || writer.clone(),
+            false,
+        );
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(sink.0.lock().unwrap().clone()).unwrap()
     }
 
     #[test]

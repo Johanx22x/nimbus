@@ -106,8 +106,8 @@ pub enum Event {
     /// The shared connection state changed; read it from
     /// [`super::Services::network`].
     Network,
-    /// The downloads, as the download engine reports them. Nothing sends
-    /// this yet: downloads are a later milestone.
+    /// The downloads on their way, as the download service reports them
+    /// ([`super::downloads`]).
     Downloads(Vec<Download>),
     /// The tracker refused an add: the work is off the lists again. An
     /// [`Event::Remote`] without it comes before.

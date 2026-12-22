@@ -201,9 +201,8 @@ impl SyncActivity {
     }
 }
 
-/// One download, for the activity popover. Nothing produces these yet:
-/// the download engine is a later milestone, and the indicator shows the
-/// state as soon as one is fed in.
+/// One download, for the activity popover, as the download service
+/// ([`super::downloads`]) reports it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Download {
     /// Stable id, for the pause button.

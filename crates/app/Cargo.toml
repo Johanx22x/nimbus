@@ -25,6 +25,9 @@ pixels = { path = "../pixels" }
 reader = { path = "../reader" }
 sources = { path = "../sources" }
 storage = { path = "../storage" }
+# The download engine (librqbit behind the `Engine` trait), started only
+# while downloads exist.
+torrent = { path = "../torrent" }
 tracker = { path = "../tracker" }
 async-channel = "2.5"
 directories = "6"
@@ -55,6 +58,8 @@ zeroize = "1"
 gpui = { version = "=0.3.0", features = ["test-support"] }
 tempfile = "3"
 tracker = { path = "../tracker", features = ["test-support"] }
+# The in-memory engine and feed the download service tests run on.
+torrent = { path = "../torrent", features = ["test-support"] }
 sources = { path = "../sources", features = ["test-support"] }
 fluent-syntax = "0.12"
 # Writes the generated test CBZ; already in the tree through `reader`.
