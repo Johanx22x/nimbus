@@ -8,9 +8,13 @@
 //! group and tags, on top of it (ADR 0021); [`anime`] reads anime release
 //! names: season, episodes, kind, tags, group and CRC32; [`matching`]
 //! scores parsed manga release names against a work's titles and
-//! compares what they cover with the library.
+//! compares what they cover with the library; [`episodes`] turns parsed
+//! anime numbers into the domain's episode types; [`episode_match`]
+//! says which tracker entry and episodes an anime release covers.
 
 pub mod anime;
+pub mod episode_match;
+pub mod episodes;
 pub mod manga;
 pub mod matching;
 pub mod release;
