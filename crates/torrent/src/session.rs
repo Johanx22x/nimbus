@@ -50,7 +50,8 @@
 //! [`SessionConfig::stats_interval`] whether or not anyone subscribed,
 //! and on every [`Engine::stats`] call. A torrent done seeding is taken
 //! out of the librqbit session (its files kept) and saved as finished,
-//! so no later start adds it again.
+//! so no later start adds it again. The loop behind those ticks starts
+//! again after a panic.
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
@@ -122,6 +123,10 @@ struct Shared {
     clock: Arc<dyn Clock>,
     inner: tokio::sync::Mutex<Inner>,
     subscribers: Mutex<Subscribers>,
+    /// Ticks of the tick loop left to panic in, for the test that it
+    /// survives one.
+    #[cfg(test)]
+    panic_ticks: std::sync::atomic::AtomicU32,
 }
 
 struct Inner {
@@ -169,6 +174,8 @@ impl Session {
                 stopped: false,
             }),
             subscribers: Mutex::new(Subscribers::default()),
+            #[cfg(test)]
+            panic_ticks: std::sync::atomic::AtomicU32::new(0),
         });
         let this = Self {
             runtime: Mutex::new(Some(runtime)),
@@ -198,7 +205,7 @@ impl Session {
         })?;
         let shared = this.shared.clone();
         let interval = config.stats_interval.max(Duration::from_millis(50));
-        this.handle.spawn(tick_loop(shared, interval));
+        this.handle.spawn(supervise_ticks(shared, interval));
         Ok(this)
     }
 
@@ -1228,6 +1235,19 @@ fn mib_per_s_to_bytes(mib: f64) -> u64 {
     }
 }
 
+/// Runs [`tick_loop`], and starts it again after a panic, one interval
+/// later: without it, snapshots and the seeding policy would stop for
+/// good, with nothing to say so. Ends with the engine.
+async fn supervise_ticks(shared: Arc<Shared>, every: Duration) {
+    loop {
+        match tokio::spawn(tick_loop(shared.clone(), every)).await {
+            Err(e) if e.is_panic() => tokio::time::sleep(every).await,
+            // Stopped, or the runtime is shutting down.
+            _ => return,
+        }
+    }
+}
+
 async fn tick_loop(shared: Arc<Shared>, every: Duration) {
     let mut interval = tokio::time::interval(every);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1237,6 +1257,13 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
             let mut inner = shared.inner.lock().await;
             if inner.stopped {
                 return;
+            }
+            #[cfg(test)]
+            if shared.panic_ticks.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                shared
+                    .panic_ticks
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("a tick panicked, as the test asked");
             }
             tick(&shared, &mut inner).await;
             let wanted = !shared
@@ -1254,5 +1281,51 @@ async fn tick_loop(shared: Arc<Shared>, every: Duration) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .publish(&stats);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    fn offline() -> NetworkSettings {
+        NetworkSettings {
+            listen: Listen::Off,
+            trackers: false,
+            ..NetworkSettings::default()
+        }
+    }
+
+    /// A panic inside the tick loop does not stop it: snapshots keep
+    /// coming, and the seeding policy keeps running.
+    #[test]
+    fn the_tick_loop_outlives_a_panic() {
+        let temp = tempfile::tempdir().expect("temp");
+        let engine = Session::start(SessionConfig {
+            stats_interval: Duration::from_millis(50),
+            network: offline(),
+            ..SessionConfig::new(temp.path().join("engine"))
+        })
+        .expect("start");
+        let rx = engine.subscribe();
+        rx.recv_blocking().expect("first snapshot");
+        engine.shared.panic_ticks.store(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.shared.panic_ticks.load(Ordering::SeqCst) > 0 {
+            assert!(Instant::now() < deadline, "the loop never ticked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        while rx.try_recv().is_ok() {}
+        let mut got = 0;
+        while got < 2 && Instant::now() < deadline {
+            if rx.try_recv().is_ok() {
+                got += 1;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got, 2, "no snapshots after the panic");
+        engine.shutdown();
     }
 }
