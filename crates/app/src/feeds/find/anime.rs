@@ -30,6 +30,9 @@
 //!   ([`parser::languages`]), with Spanish Castellano and Latino as the
 //!   name says them.
 //!
+//! [`play::pick_for_play`] picks a release on its own for one-click Play
+//! (ADR 0030).
+//!
 //! [`run`] blocks on the keyring and the network: run it off the UI
 //! thread. Everything else is pure.
 
@@ -582,6 +585,8 @@ fn order(covers: &Covers, on: &Episodes) -> (u8, usize, u8, u32, u32) {
         }
     }
 }
+
+pub mod play;
 
 #[cfg(test)]
 mod tests;
