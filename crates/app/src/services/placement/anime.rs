@@ -230,24 +230,30 @@ impl Placement {
         let any_video = files
             .iter()
             .any(|f| f.status == FileStatus::Placed && sort(f) == Sort::Video);
-        let fonts: Vec<&DownloadFile> = files
-            .iter()
-            .filter(|f| f.status == FileStatus::Pending && sort(f) == Sort::Font)
-            .collect();
-        if fonts.is_empty() {
-            return Ok(());
-        }
-        let folder = if any_video {
-            let rel = Path::new(job.work_name).join(names::FONTS);
-            self.dir_at(job.download.kind, job.root, job.work, names::FONTS, &rel)?
-                .map(|fd| (fd, rel))
-        } else {
-            None
-        };
-        for f in fonts {
-            match &folder {
-                Some((fd, rel)) => self.place_font(job, f, fd, rel)?,
-                // No video, or something else holds the name `Fonts`.
+        // Made at the first font that passes, so no folder is made for
+        // fonts that are all refused.
+        let rel = Path::new(job.work_name).join(names::FONTS);
+        let mut folder: Option<Option<OwnedFd>> = None;
+        for f in files.iter().filter(|f| f.status == FileStatus::Pending) {
+            if sort(f) != Sort::Font {
+                continue;
+            }
+            let Some(source) = checked_font(job, f, any_video)? else {
+                self.mark_unreadable(id, f.index)?;
+                continue;
+            };
+            if folder.is_none() {
+                folder =
+                    Some(self.dir_at(job.download.kind, job.root, job.work, names::FONTS, &rel)?);
+            }
+            match folder.as_ref().and_then(Option::as_ref) {
+                Some(dir) => {
+                    let ext = extension(&f.rel_path).unwrap_or_default();
+                    let stem = names::font(&file_name(&f.rel_path));
+                    self.place_open(job, f, &source, dir, &rel, &stem, &ext)?;
+                }
+                // Something else holds the name `Fonts`: fonts go nowhere
+                // else.
                 None => self.mark_unreadable(id, f.index)?,
             }
         }
@@ -345,31 +351,27 @@ impl Placement {
         let stem = names::companion(&video_stem, suffix);
         self.place_open(job, f, &source, &dir, &dir_rel, &stem, &ext)
     }
+}
 
-    /// Places the font `f` in the work's `Fonts` folder `dir` (at `rel`),
-    /// or marks it unreadable.
-    fn place_font(
-        &self,
-        job: &Job<'_>,
-        f: &DownloadFile,
-        dir: &OwnedFd,
-        rel: &Path,
-    ) -> Result<(), PlaceError> {
-        let id = job.download.id;
-        if f.size == 0 || f.size > MAX_FONT_BYTES {
-            return self.mark_unreadable(id, f.index);
-        }
-        let Some(source) = open_regular(&job.engine.join(&f.rel_path), f.size)? else {
-            return self.mark_unreadable(id, f.index);
-        };
-        if !looks_like_font(&head(&source, 4)?) {
-            tracing::info!("a downloaded font is not a font");
-            return self.mark_unreadable(id, f.index);
-        }
-        let ext = extension(&f.rel_path).unwrap_or_default();
-        let stem = names::font(&file_name(&f.rel_path));
-        self.place_open(job, f, &source, dir, rel, &stem, &ext)
+/// The engine's font file `f`, open, when it may be placed: a video
+/// of the download is placed (`any_video`), and it is within
+/// [`MAX_FONT_BYTES`] and starts as a font does.
+fn checked_font(
+    job: &Job<'_>,
+    f: &DownloadFile,
+    any_video: bool,
+) -> Result<Option<File>, PlaceError> {
+    if !any_video || f.size == 0 || f.size > MAX_FONT_BYTES {
+        return Ok(None);
     }
+    let Some(source) = open_regular(&job.engine.join(&f.rel_path), f.size)? else {
+        return Ok(None);
+    };
+    if !looks_like_font(&head(&source, 4)?) {
+        tracing::info!("a downloaded font is not a font");
+        return Ok(None);
+    }
+    Ok(Some(source))
 }
 
 /// Whether `rel` is the work folder `work` or a folder inside it, with
