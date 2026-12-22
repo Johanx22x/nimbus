@@ -1014,6 +1014,12 @@ impl Services {
         self.catalog = Some(catalog);
     }
 
+    /// What plays, as if the player said so.
+    #[cfg(test)]
+    pub(crate) fn set_now_playing(&mut self, now: Option<playback::NowPlaying>) {
+        self.now_playing = now.map(Arc::new);
+    }
+
     /// The episodes of `scope` airing in `window`, earliest first.
     ///
     /// Answers at once from memory and never waits on the network, so a

@@ -36,6 +36,8 @@ struct Counting {
     reads: std::sync::atomic::AtomicUsize,
     /// Strays to report with no service behind.
     strays: std::sync::atomic::AtomicUsize,
+    /// Episodes to report with no service behind.
+    episodes: Mutex<HashMap<DownloadId, Episodes>>,
 }
 
 impl Counting {
@@ -47,6 +49,7 @@ impl Counting {
             calls: Mutex::default(),
             reads: std::sync::atomic::AtomicUsize::default(),
             strays: std::sync::atomic::AtomicUsize::default(),
+            episodes: Mutex::default(),
         })
     }
 
@@ -58,6 +61,7 @@ impl Counting {
             calls: Mutex::default(),
             reads: std::sync::atomic::AtomicUsize::default(),
             strays: std::sync::atomic::AtomicUsize::default(),
+            episodes: Mutex::default(),
         })
     }
 
@@ -130,6 +134,23 @@ impl DownloadControl for Counting {
             Some(s) => s.library_folder(id),
             None => Ok(self.folder.clone()),
         }
+    }
+
+    fn episodes(&self, id: DownloadId) -> Result<Episodes, DownloadError> {
+        match &self.service {
+            Some(s) => s.episodes(id),
+            None => Ok(self
+                .episodes
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .unwrap_or_default()),
+        }
+    }
+
+    fn promote(&self, id: DownloadId) -> Result<(), DownloadError> {
+        self.call(format!("keep {id}"), |s| s.promote(id))
     }
 }
 
@@ -1059,3 +1080,5 @@ fn changes_during_a_read_are_read_once_more(cx: &mut TestAppContext) {
     assert_eq!(s.item(id).state, DownloadState::Seeding, "the latest");
     assert_eq!(s.control.reads.load(SeqCst), reads + 2, "one read more");
 }
+
+mod anime;
