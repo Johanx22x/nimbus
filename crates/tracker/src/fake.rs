@@ -12,7 +12,9 @@
 //! [`FakeTracker::set_offline`] fails every call with a transport error.
 //!
 //! The work page's reads answer from what [`FakeTracker::put_work_page`]
-//! put in, paginated as a tracker would.
+//! put in, paginated as a tracker would. Season chains are walked over
+//! the works [`FakeTracker::put_chain_node`] and
+//! [`FakeTracker::put_seasons`] put in, one call per work read.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -23,11 +25,11 @@ use std::{
 use serde_json::json;
 
 use crate::{
-    AccessToken, AdultContent, Capabilities, CharacterCredit, Credits, EntryDetails, EntryId,
-    EntryUpdate, EntryWrite, EpisodeInfo, Error, Favourite, ListEntry, ListOp, ListOptions,
-    ListStatus, LoginFlow, Media, MediaKind, PageRequest, PlannedMutation, Progress, RemoteId,
-    ResultPage, ScoreFormat, StaffCredit, Title, Tracker, UserId, Viewer, WorkFacts,
-    same_list_name, valid_list_name,
+    AccessToken, AdultContent, Capabilities, ChainNode, ChainWork, CharacterCredit, Credits,
+    EntryDetails, EntryId, EntryUpdate, EntryWrite, EpisodeInfo, Error, Favourite, ListEntry,
+    ListOp, ListOptions, ListStatus, LoginFlow, Media, MediaKind, PageRequest, PlannedMutation,
+    Progress, RemoteId, ResultPage, ScoreFormat, SeasonChain, StaffCredit, Title, Tracker, UserId,
+    Viewer, WorkFacts, same_list_name, valid_list_name,
 };
 
 /// The host the fake's image addresses are on.
@@ -94,6 +96,7 @@ struct State {
     calls: usize,
     next_entry: u64,
     pages: BTreeMap<RemoteId, WorkPage>,
+    chains: BTreeMap<RemoteId, ChainNode>,
     score_format: Option<ScoreFormat>,
     favourites: BTreeMap<(MediaKind, RemoteId), bool>,
     /// The next favourite toggles are undone at once, as by a toggle
@@ -303,6 +306,32 @@ impl FakeTracker {
     /// Sets what the work page's reads answer for `media`.
     pub fn put_work_page(&self, media: RemoteId, page: WorkPage) {
         self.lock().pages.insert(media, page);
+    }
+
+    /// Sets what a read of `node.work` answers in a season chain: the
+    /// work and its direct prequels and sequels, as given (links one way
+    /// only are kept one way, as a tracker may have them).
+    pub fn put_chain_node(&self, node: ChainNode) {
+        self.lock().chains.insert(node.work.id, node);
+    }
+
+    /// Puts in `works` as one chain in order, each the sequel of the one
+    /// before, replacing what [`put_chain_node`](Self::put_chain_node)
+    /// held for them.
+    pub fn put_seasons(&self, works: &[ChainWork]) {
+        let mut s = self.lock();
+        for (i, w) in works.iter().enumerate() {
+            let prequels = i.checked_sub(1).map(|p| works[p].clone());
+            let sequels = works.get(i + 1).cloned();
+            s.chains.insert(
+                w.id,
+                ChainNode {
+                    work: w.clone(),
+                    prequels: prequels.into_iter().collect(),
+                    sequels: sequels.into_iter().collect(),
+                },
+            );
+        }
     }
 
     /// While on, every call fails with [`Error::Transport`].
@@ -554,6 +583,16 @@ impl Tracker for FakeTracker {
     ) -> Result<Vec<EpisodeInfo>, Error> {
         let s = self.call()?;
         Ok(s.pages.get(&id).ok_or(Error::NotFound)?.episodes.clone())
+    }
+
+    fn season_chain(
+        &self,
+        _token: Option<&AccessToken>,
+        id: RemoteId,
+    ) -> Result<SeasonChain, Error> {
+        crate::chain::build(id, |id| {
+            self.call()?.chains.get(&id).cloned().ok_or(Error::NotFound)
+        })
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -967,5 +1006,32 @@ mod tests {
         fake.clear_refusals();
         assert!(fake.update_entry(&token(), &update(1)).is_ok());
         assert_eq!(fake.writes().len(), 2);
+    }
+
+    #[test]
+    fn season_chains_are_walked_one_call_per_work() {
+        use crate::{MediaFormat, ReleaseStatus};
+        let fake = FakeTracker::new(Viewer {
+            id: UserId(7),
+            name: "example-reader".into(),
+            display_adult: None,
+            title_language: None,
+            avatar: None,
+        });
+        let tv = |id, episodes| ChainWork {
+            id: RemoteId(id),
+            format: Some(MediaFormat::Tv),
+            status: Some(ReleaseStatus::Finished),
+            episodes: Some(episodes),
+            season: None,
+            season_year: None,
+        };
+        fake.put_seasons(&[tv(1, 24), tv(2, 12)]);
+        let chain = fake.season_chain(None, RemoteId(2)).unwrap();
+        assert_eq!(fake.calls(), 2);
+        assert_eq!(chain.map_absolute(27), Some((RemoteId(2), 3)));
+        assert_eq!(fake.season_chain(None, RemoteId(3)), Err(Error::NotFound));
+        fake.fail_next(Error::Transport("offline".into()));
+        assert!(fake.season_chain(None, RemoteId(1)).is_err());
     }
 }

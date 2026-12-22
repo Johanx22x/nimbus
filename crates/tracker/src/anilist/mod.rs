@@ -17,6 +17,7 @@
 //!   <https://docs.anilist.co/guide/rate-limiting>
 
 pub mod catalog;
+pub mod chain;
 pub mod details;
 mod edit;
 mod lists;
@@ -122,6 +123,8 @@ pub struct Client {
     /// The names of the adult tags, from the last tag read: a browse that
     /// leaves adult works out refuses them.
     adult_tags: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The season chain's reads, kept for the session.
+    chain_cache: chain::Cache,
 }
 
 impl Client {
@@ -136,6 +139,7 @@ impl Client {
             ),
             clients,
             adult_tags: std::sync::Mutex::default(),
+            chain_cache: chain::Cache::default(),
         }
     }
 
@@ -145,6 +149,7 @@ impl Client {
             http,
             clients: ClientIds::default(),
             adult_tags: std::sync::Mutex::default(),
+            chain_cache: chain::Cache::default(),
         }
     }
 
@@ -877,6 +882,14 @@ impl Tracker for Client {
         self.read_versions(token, kind, ids)
     }
 
+    fn season_chain(
+        &self,
+        token: Option<&AccessToken>,
+        id: RemoteId,
+    ) -> Result<crate::SeasonChain, Error> {
+        self.read_season_chain(token, id)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             custom_lists: true,
@@ -1092,6 +1105,8 @@ fn saved_entry(kind: MediaKind, data: Value) -> Result<ListEntry, Error> {
 
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod chain_tests;
 #[cfg(test)]
 mod details_tests;
 #[cfg(test)]
