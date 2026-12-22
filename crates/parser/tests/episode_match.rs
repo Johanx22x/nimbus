@@ -645,6 +645,72 @@ mod properties {
             prop_assert!(mb.is_none() || ma.is_some());
         }
 
+        /// The same bound where it matters most: regular releases on a
+        /// season of an uncut chain of several seasons, finished or
+        /// airing, so ranges split over seasons and both readings of a
+        /// later season are drawn, not only the rare cases above.
+        #[test]
+        fn a_split_or_ambiguous_reading_stays_inside_every_total(
+            seasons in proptest::collection::vec(
+                (proptest::option::of(1u32..30), prop_oneof![3 => Just(true), 1 => Just(false)]),
+                2..5),
+            pick in 0usize..5,
+            target_total in proptest::option::of(1u32..30),
+            season_range in proptest::option::of((1u32..5, 0u32..2)),
+            start in 1u32..80,
+            len in 0u32..40,
+        ) {
+            let c = chain(
+                &seasons
+                    .iter()
+                    .zip(1u32..)
+                    .map(|(&(count, fin), id)| (id, count, fin))
+                    .collect::<Vec<_>>(),
+            );
+            let id = u32::try_from(pick % seasons.len()).unwrap() + 1;
+            let target = series(id, target_total);
+            let release = AnimeRelease {
+                season: season_range.map(|(s, extra)| season(s, s + extra)),
+                episodes: Some(parsed(n(start, 0), n(start + len, 0))),
+                ..AnimeRelease::default()
+            };
+            let m = match_release(&release, &target, &c);
+            let bound = |entry: u32| -> Option<u32> {
+                let on_chain = c.seasons.iter().find(|s| s.id == entry).and_then(|s| s.episodes);
+                if entry == target.id {
+                    return match (target.episodes, on_chain) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+                on_chain
+            };
+            if m.readings().len() >= 2 {
+                prop_assert_eq!(m.confidence(), Confidence::Ambiguous);
+            }
+            for reading in m.readings() {
+                let Coverage::Episodes(spans) = reading else {
+                    prop_assert!(false, "an extra from a regular release: {:?}", reading);
+                    unreachable!();
+                };
+                prop_assert!(!spans.is_empty());
+                let mut previous: Option<usize> = None;
+                for s in spans {
+                    let at = c.seasons.iter().position(|x| x.id == s.entry).expect("on the chain");
+                    // In chain order, each entry once.
+                    prop_assert!(previous.is_none_or(|p| p < at));
+                    previous = Some(at);
+                    prop_assert!(s.episodes.start().number().floor() >= 1);
+                    if let Some(total) = bound(s.entry) {
+                        prop_assert!(
+                            s.episodes.end().number().floor() <= total,
+                            "{:?} past {} in {:?}", s, total, m
+                        );
+                    }
+                }
+            }
+        }
+
         #[test]
         fn nothing_matches_past_a_known_total(
             seasons in proptest::collection::vec(
