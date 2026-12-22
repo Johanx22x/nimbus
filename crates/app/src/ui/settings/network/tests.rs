@@ -339,6 +339,43 @@ fn a_cap_the_engine_raises_is_shown_and_saved_raised(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_change_the_engine_refuses_is_said_and_the_old_values_kept(cx: &mut TestAppContext) {
+    let mut s = open(cx);
+    s.type_in(Number::Download, "2048", Duration::ZERO);
+    s.settle();
+    assert_eq!(s.calls(), 1);
+    *s.control.refuse.lock().unwrap() = true;
+
+    s.type_in(Number::Download, "512", Duration::ZERO);
+    s.settle();
+    assert_eq!(s.calls(), 2);
+    assert!(s.drawn("network-apply-error").is_some(), "in our words");
+    assert_eq!(s.text(Number::Download), "2048", "the value in force");
+    assert_eq!(s.prefs().download_kib, 2048);
+    assert_eq!(s.saved().network.download_kib, 2048, "not saved");
+
+    s.tab(Tab::Connection);
+    s.click("network-dht:false");
+    assert_eq!(s.calls(), 3);
+    assert!(!s.prefs().dht);
+    assert!(!s.saved().network.dht);
+    assert!(
+        s.drawn("network-dht:false").is_some(),
+        "the switch goes back"
+    );
+
+    *s.control.refuse.lock().unwrap() = false;
+    s.click("network-dht:false");
+    assert!(s.saved().network.dht);
+    assert!(
+        s.drawn("network-apply-error").is_none(),
+        "gone once one works"
+    );
+    s.settle();
+    assert_eq!(s.calls(), 4, "nothing applied twice");
+}
+
+#[gpui::test]
 fn wrong_numbers_are_said_under_their_field_and_not_applied(cx: &mut TestAppContext) {
     let mut s = open(cx);
     s.type_in(Number::Download, "fast", Duration::ZERO);

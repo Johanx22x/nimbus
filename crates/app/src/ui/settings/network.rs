@@ -408,6 +408,9 @@ pub struct NetworkView {
     typing: bool,
     /// Applying failed: the engine did not take the settings.
     apply_error: bool,
+    /// The choices the engine last took: a change it refuses goes back
+    /// to them.
+    applied: NetworkPrefs,
     debounce: Option<Task<()>>,
     /// One apply runs at a time; a change made meanwhile is applied
     /// after it, with the settings as they are then.
@@ -464,6 +467,7 @@ impl NetworkView {
             folder_error: None,
             typing: false,
             apply_error: false,
+            applied: prefs,
             debounce: None,
             applying: None,
             apply_again: false,
@@ -598,7 +602,7 @@ impl NetworkView {
         let Some(control) = self.control(cx) else {
             // No engine yet: it starts with these. The caps are shown as
             // it will raise them.
-            self.adopt(wanted.engine_settings().rate_limits.raised(), wanted, cx);
+            self.applied = self.adopt(wanted.engine_settings().rate_limits.raised(), wanted, cx);
             return;
         };
         if self.applying.is_some() {
@@ -622,29 +626,57 @@ impl NetworkView {
                     this.apply_error = failed;
                     cx.notify();
                 }
-                if !failed {
-                    this.adopt(reported.rate_limits, wanted, cx);
-                }
                 if std::mem::take(&mut this.apply_again) {
+                    // A newer change goes next; it is the one kept or
+                    // undone.
+                    if !failed {
+                        this.applied = this.adopt(reported.rate_limits, wanted, cx);
+                    }
                     this.apply(cx);
+                } else if failed {
+                    this.restore(cx);
+                } else {
+                    this.applied = this.adopt(reported.rate_limits, wanted, cx);
                 }
             });
         }));
     }
 
+    /// The engine refused the change: the saved choices, and every
+    /// field, go back to those it last took.
+    fn restore(&mut self, cx: &mut Context<Self>) {
+        let applied = self.applied;
+        self.debounce = None;
+        Prefs::update(cx, |s| s.network = applied);
+        for which in Number::ALL {
+            self.field(which).clone().update(cx, |f, cx| {
+                f.clear(cx);
+                f.insert(&which.text(&applied), cx);
+            });
+        }
+        self.errors = [None; 6];
+        cx.notify();
+    }
+
     /// Takes the caps the engine reports for `sent`: a raised cap is
     /// saved and shown as raised, unless the field changed meanwhile.
-    fn adopt(&mut self, reported: torrent::RateLimits, sent: NetworkPrefs, cx: &mut Context<Self>) {
+    /// Returns the choices the engine took.
+    fn adopt(
+        &mut self,
+        reported: torrent::RateLimits,
+        sent: NetworkPrefs,
+        cx: &mut Context<Self>,
+    ) -> NetworkPrefs {
         let kib = |cap: Option<std::num::NonZeroU32>| cap.map_or(0, |c| c.get() / 1024);
         let (download, upload) = (kib(reported.download), kib(reported.upload));
-        if (download, upload) == (sent.download_kib, sent.upload_kib) {
-            return;
-        }
         let shown = NetworkPrefs {
             download_kib: download,
             upload_kib: upload,
             ..sent
         };
+        if (download, upload) == (sent.download_kib, sent.upload_kib) {
+            return shown;
+        }
         for which in [Number::Download, Number::Upload] {
             let field = self.field(which).clone();
             let unchanged = field.read(cx).text().trim() == which.text(&sent);
@@ -664,6 +696,7 @@ impl NetworkView {
             });
         }
         cx.notify();
+        shown
     }
 
     /// Opens the system folder picker for a new downloads folder.
