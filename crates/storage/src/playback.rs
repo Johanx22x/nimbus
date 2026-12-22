@@ -8,8 +8,8 @@
 //! Rules kept here, whatever the caller does:
 //!
 //! - Every write merges with what is stored
-//!   ([`EpisodeProgress::merge`]): the newer position wins, and an episode
-//!   watched stays watched. Nothing here makes an episode unwatched;
+//!   ([`EpisodeProgress::merge`]): the newer position wins, the larger
+//!   played time stays, and an episode watched stays watched. Nothing here makes an episode unwatched;
 //!   [`Store::set_progress`] does, on purpose.
 //! - An episode is a chapter of an anime work: its `completed` is
 //!   "watched", so work progress and sync count it as they count
@@ -224,10 +224,18 @@ struct StoredPlayback {
 }
 
 fn chapter_playback(tx: &Transaction<'_>, chapter: ChapterId) -> Result<Option<StoredPlayback>> {
-    type Row = (i64, bool, i64, Option<i64>, Option<i64>, Option<i64>);
+    type Row = (
+        i64,
+        bool,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    );
     let row: Option<Row> = tx
         .query_row(
-            "SELECT page, completed, updated_at, completed_at, position_ms, duration_ms
+            "SELECT page, completed, updated_at, completed_at, position_ms, duration_ms, played_ms
              FROM chapter_progress WHERE chapter_id = ?1",
             [chapter.raw()],
             |r| {
@@ -238,17 +246,19 @@ fn chapter_playback(tx: &Transaction<'_>, chapter: ChapterId) -> Result<Option<S
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((page, completed, updated_at, completed_at, position, duration)) = row else {
+    let Some((page, completed, updated_at, completed_at, position, duration, played)) = row else {
         return Ok(None);
     };
     Ok(Some(StoredPlayback {
         page,
         progress: EpisodeProgress {
             position: position_from_sql(position, duration)?,
+            played_ms: played_from_sql(played)?,
             // A chapter finished before V3 kept no time; its last progress
             // stands in, as the V3 migration did.
             watched: completed.then(|| Watched {
@@ -269,7 +279,7 @@ pub(crate) fn merge_into_chapter(
     let stored = chapter_playback(tx, chapter)?;
     let merged = match &stored {
         Some(s) => s.progress.merge(progress),
-        None => progress,
+        None => progress.clamped(),
     };
     if stored.as_ref().is_some_and(|s| s.progress == merged) {
         return Ok(false);
@@ -277,14 +287,15 @@ pub(crate) fn merge_into_chapter(
     let (position, duration) = position_to_sql(merged.position);
     tx.execute(
         "INSERT INTO chapter_progress (chapter_id, page, completed, updated_at, completed_at,
-                                       position_ms, duration_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                                       position_ms, duration_ms, played_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT (chapter_id) DO UPDATE SET
              completed = excluded.completed,
              updated_at = excluded.updated_at,
              completed_at = excluded.completed_at,
              position_ms = excluded.position_ms,
-             duration_ms = excluded.duration_ms",
+             duration_ms = excluded.duration_ms,
+             played_ms = excluded.played_ms",
         params![
             chapter.raw(),
             stored.map_or(0, |s| s.page),
@@ -292,7 +303,8 @@ pub(crate) fn merge_into_chapter(
             merged.updated_at.as_millis(),
             merged.watched.map(|w| w.at.as_millis()),
             position,
-            duration
+            duration,
+            merged.played_ms
         ],
     )?;
     Ok(true)
@@ -310,7 +322,15 @@ pub(crate) fn hand_over_in(
     download: DownloadId,
     work: WorkId,
 ) -> Result<usize> {
-    type Row = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64);
+    type Row = (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        i64,
+    );
     let rows: Vec<Row> = {
         let mut stmt = tx.prepare(
             "SELECT f.file_index,
@@ -319,7 +339,7 @@ pub(crate) fn hand_over_in(
                      JOIN folders fo ON fo.id = w.folder_id
                      WHERE w.id = ?2 AND fo.path = d.library_root AND c.path = f.placed_path
                      ORDER BY c.missing_since IS NOT NULL, c.id LIMIT 1),
-                    f.position_ms, f.duration_ms, f.watched_at, f.last_played_at
+                    f.position_ms, f.duration_ms, f.played_ms, f.watched_at, f.last_played_at
              FROM download_files f JOIN downloads d ON d.id = f.download_id
              WHERE f.download_id = ?1 AND f.status = 'placed'
                AND (f.position_ms IS NOT NULL OR f.watched_at IS NOT NULL)
@@ -333,17 +353,19 @@ pub(crate) fn hand_over_in(
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?
     };
     let mut moved = 0;
-    for (index, chapter, position, duration, watched, played) in rows {
+    for (index, chapter, position, duration, played_ms, watched, played) in rows {
         let Some(chapter) = chapter else {
             continue;
         };
         let progress = EpisodeProgress {
             position: position_from_sql(position, duration)?,
+            played_ms: played_from_sql(played_ms)?,
             watched: watched.map(|at| Watched {
                 at: Timestamp::from_millis(at),
             }),
@@ -351,7 +373,8 @@ pub(crate) fn hand_over_in(
         };
         merge_into_chapter(tx, ChapterId::from_raw(chapter), progress)?;
         tx.execute(
-            "UPDATE download_files SET position_ms = NULL, duration_ms = NULL, watched_at = NULL
+            "UPDATE download_files SET position_ms = NULL, duration_ms = NULL, played_ms = NULL,
+                                      watched_at = NULL
              WHERE download_id = ?1 AND file_index = ?2",
             params![download.raw(), index],
         )?;
@@ -383,6 +406,16 @@ pub(crate) fn position_from_sql(
         }
         _ => Err(Error::Invalid("a stored position is half recorded".into())),
     }
+}
+
+/// A stored played time, in milliseconds.
+pub(crate) fn played_from_sql(played: Option<i64>) -> Result<Option<u32>> {
+    played
+        .map(|ms| {
+            u32::try_from(ms)
+                .map_err(|_| Error::Invalid(format!("stored played time {ms} is out of range")))
+        })
+        .transpose()
 }
 
 /// The columns of a position: position and duration in milliseconds.

@@ -475,8 +475,11 @@ CREATE TABLE download_folders (
 /// - `chapter_progress.position_ms` and `duration_ms` are where playback
 ///   of an episode stopped and the duration mpv reported, both or
 ///   neither, the position never past the duration, which is at most
-///   48 h (what the player accepts, ADR 0024). `completed` is
-///   "watched" for an episode, `completed_at` when.
+///   48 h (what the player accepts, ADR 0024). `played_ms` is the real
+///   played time the player's watch clock counted, the credit a later
+///   session starts from: never past the duration, and only with one. A
+///   saved position is never credit. `completed` is "watched" for an
+///   episode, `completed_at` when.
 /// - `chapter_companions` lists the external subtitle and audio files
 ///   beside an episode, by path relative to the library folder. They go
 ///   with their chapter.
@@ -489,8 +492,8 @@ CREATE TABLE download_folders (
 ///   `role`, the video a companion goes with (`companion_of`, a `video`
 ///   row of the same download), `season` and `episode_from`/`episode_to`
 ///   (both or neither, in thousandths); and, for a video still in the
-///   engine, where playback got to (`position_ms`, `duration_ms`, as on
-///   `chapter_progress`), when it was watched (`watched_at`) and when it
+///   engine, where playback got to (`position_ms`, `duration_ms` and
+///   `played_ms`, as on `chapter_progress`), when it was watched (`watched_at`) and when it
 ///   was last played (`last_played_at`, the cache's eviction order).
 ///   These are anime-only, and `volume_from`/`volume_to` manga-only: a
 ///   volume an anime row had before this version is dropped, since it
@@ -508,6 +511,9 @@ ALTER TABLE chapter_progress ADD COLUMN duration_ms INTEGER
     CHECK ((duration_ms IS NULL) = (position_ms IS NULL)
            AND (duration_ms IS NULL
                 OR (duration_ms BETWEEN 1 AND 172800000 AND position_ms <= duration_ms)));
+ALTER TABLE chapter_progress ADD COLUMN played_ms INTEGER
+    CHECK (played_ms IS NULL
+           OR (played_ms >= 0 AND duration_ms IS NOT NULL AND played_ms <= duration_ms));
 
 CREATE TABLE chapter_companions (
     chapter_id INTEGER NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
@@ -546,6 +552,9 @@ ALTER TABLE download_files ADD COLUMN duration_ms INTEGER
     CHECK ((duration_ms IS NULL) = (position_ms IS NULL)
            AND (duration_ms IS NULL
                 OR (duration_ms BETWEEN 1 AND 172800000 AND position_ms <= duration_ms)));
+ALTER TABLE download_files ADD COLUMN played_ms INTEGER
+    CHECK (played_ms IS NULL
+           OR (played_ms >= 0 AND duration_ms IS NOT NULL AND played_ms <= duration_ms));
 ALTER TABLE download_files ADD COLUMN watched_at INTEGER
     CHECK (watched_at IS NULL OR role = 'video');
 ALTER TABLE download_files ADD COLUMN last_played_at INTEGER
@@ -1334,6 +1343,21 @@ mod tests {
             "duration_ms BETWEEN",
         );
         refused(&conn, &progress("position_ms = -1"), "position_ms >= 0");
+        // Played time: never negative, never past the duration, and only
+        // with one.
+        refused(&conn, &progress("played_ms = -1"), "played_ms >= 0");
+        refused(
+            &conn,
+            &progress("played_ms = 1440001"),
+            "played_ms <= duration_ms",
+        );
+        refused(
+            &conn,
+            &progress("position_ms = NULL, duration_ms = NULL, played_ms = 1"),
+            "duration_ms IS NOT NULL",
+        );
+        conn.execute_batch(&progress("played_ms = 1440000"))
+            .unwrap();
 
         let companion = |values: &str| format!("INSERT INTO chapter_companions VALUES ({values})");
         refused(&conn, &companion("4, x'6d', 'font', NULL, NULL"), "role IN");
@@ -1557,6 +1581,7 @@ mod tests {
             &anime(", role, position_ms, duration_ms", ", 'video', 1, 2"),
             "last_played_at IS NOT NULL",
         );
+
         refused(
             &conn,
             &anime(", role, watched_at", ", 'video', 1"),
@@ -1577,6 +1602,30 @@ mod tests {
         .unwrap();
         // A file list is replaced whole, videos and companions together.
         conn.execute("DELETE FROM download_files WHERE download_id = 2", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn the_version_9_schema_refuses_played_time_a_file_cannot_have() {
+        let conn = v9_with_episodes();
+        let anime = anime_file;
+        let played = ", role, position_ms, duration_ms, played_ms, last_played_at";
+        refused(
+            &conn,
+            &anime(played, ", 'video', 1, 2, 3, 3"),
+            "played_ms <= duration_ms",
+        );
+        refused(
+            &conn,
+            &anime(played, ", 'video', 1, 2, -1, 3"),
+            "played_ms >= 0",
+        );
+        refused(
+            &conn,
+            &anime(", role, played_ms, last_played_at", ", 'video', 1, 3"),
+            "duration_ms IS NOT NULL",
+        );
+        conn.execute_batch(&anime(played, ", 'video', 1, 2, 2, 3"))
             .unwrap();
     }
 

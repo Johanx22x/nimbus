@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6fac07ac1116499d0bba6f59703fdfc593b3d20c0e670dda5d456a1d8db90021 # shrinks to writes = [Some(EpisodeProgress { position: None, played_ms: Some(0), watched: None, updated_at: Timestamp(1) }), Some(EpisodeProgress { position: Some(PlaybackPosition { position_ms: 0, duration_ms: 1440000 }), played_ms: None, watched: None, updated_at: Timestamp(1) })]
+cc 3f9a47c7514102bb978f5f4c034a259e4943fceb994d5266a3846fcd3f6229b6 # shrinks to chapter = Some(EpisodeProgress { position: None, played_ms: Some(540279), watched: None, updated_at: Timestamp(1) }), file = Some(EpisodeProgress { position: Some(PlaybackPosition { position_ms: 0, duration_ms: 1440000 }), played_ms: None, watched: None, updated_at: Timestamp(1) })

@@ -35,6 +35,7 @@ fn position(position: u64, duration: u64) -> PlaybackPosition {
 fn played(pos: Option<u64>, watched: Option<i64>, when: i64) -> EpisodeProgress {
     EpisodeProgress {
         position: pos.map(|p| position(p, 1_440_000)),
+        played_ms: None,
         watched: watched.map(|w| Watched { at: at(w) }),
         updated_at: at(when),
     }
@@ -487,6 +488,66 @@ fn playback_of_an_episode_merges_and_never_unwatches() {
     assert_eq!(after.position, Some(position(1_400_000, 1_440_000)));
 }
 
+/// [`played`] with `credit` milliseconds of real played time.
+fn credited(pos: u64, credit: u32, when: i64) -> EpisodeProgress {
+    EpisodeProgress {
+        played_ms: Some(credit),
+        ..played(Some(pos), None, when)
+    }
+}
+
+#[test]
+fn played_time_only_grows_and_a_saved_position_is_no_credit() {
+    let f = Fixture::new();
+    let (_, chapters) = scan(&f.store, vec![episode(1, vec![])]);
+    let ep1 = chapters[0].1;
+    f.store
+        .record_playback(ep1, credited(600_000, 590_000, 10), None)
+        .unwrap();
+    // A later session that resumed at 10 minutes and played 30 s more
+    // reports less credit than the first: the larger stays, the newer
+    // position wins.
+    f.store
+        .record_playback(ep1, credited(630_000, 30_000, 20), None)
+        .unwrap();
+    let stored = f.store.episode_progress(ep1).unwrap().unwrap();
+    assert_eq!(stored.played_ms, Some(590_000));
+    assert_eq!(stored.position, Some(position(630_000, 1_440_000)));
+    // A write without played time keeps it, and one past the duration
+    // is held to it.
+    f.store
+        .record_playback(ep1, played(Some(700_000), None, 30), None)
+        .unwrap();
+    assert_eq!(
+        f.store.episode_progress(ep1).unwrap().unwrap().played_ms,
+        Some(590_000)
+    );
+    f.store
+        .record_playback(ep1, credited(1_440_000, 2_000_000, 40), None)
+        .unwrap();
+    assert_eq!(
+        f.store.episode_progress(ep1).unwrap().unwrap().played_ms,
+        Some(1_440_000)
+    );
+    // The same write again changes nothing, though it asked for more.
+    assert!(
+        !f.store
+            .record_playback(ep1, credited(1_440_000, 2_000_000, 40), None)
+            .unwrap()
+            .0
+    );
+    // A first write past the duration is held too.
+    let (_, chapters) = scan(&f.store, vec![episode(1, vec![]), episode(2, vec![])]);
+    let ep2 = chapters[1].1;
+    f.store
+        .record_playback(ep2, credited(1_000, 9_000_000, 50), None)
+        .unwrap();
+    assert_eq!(
+        f.store.episode_progress(ep2).unwrap().unwrap().played_ms,
+        Some(1_440_000)
+    );
+}
+
 #[test]
 fn playback_is_for_episodes_only() {
     let f = Fixture::new();
@@ -615,6 +676,33 @@ fn playback_of_a_file_in_the_engine_is_kept_with_the_file() {
             .download_record_playback(id, 0, played(Some(1), None, 300)),
         Err(Error::Invalid(_))
     ));
+}
+
+#[test]
+fn played_time_of_a_file_in_the_engine_only_grows() {
+    let f = Fixture::new();
+    let id = add(&f.store, 1, DownloadPurpose::Cache);
+    f.store
+        .download_record_playback(id, 0, credited(60_000, 55_000, 200))
+        .unwrap();
+    f.store
+        .download_record_playback(id, 0, credited(70_000, 9_000, 210))
+        .unwrap();
+    let file = &f.store.download_files(id).unwrap()[0];
+    let playback = file.playback.unwrap();
+    assert_eq!(playback.played_ms, Some(55_000));
+    assert_eq!(playback.position, Some(position(70_000, 1_440_000)));
+    f.store
+        .download_record_playback(id, 0, credited(70_000, 5_000_000, 220))
+        .unwrap();
+    assert_eq!(
+        f.store.download_files(id).unwrap()[0]
+            .playback
+            .unwrap()
+            .played_ms,
+        Some(1_440_000),
+        "held to the duration"
+    );
 }
 
 #[test]
@@ -803,6 +891,26 @@ fn placing_a_watched_file_hands_its_playback_to_the_chapter() {
 }
 
 #[test]
+fn placing_a_played_file_hands_its_played_time_over_too() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let id = add(s, 1, DownloadPurpose::Download);
+    s.download_record_playback(id, 0, credited(700_000, 650_000, 220))
+        .unwrap();
+    place_episode(s, id);
+    let (work, chapters) = scan(s, vec![episode(1, vec![])]);
+    let ep1 = chapters[0].1;
+    // The chapter already had a shorter credit from another copy.
+    s.record_playback(ep1, credited(100_000, 90_000, 210), None)
+        .unwrap();
+    assert_eq!(s.download_set_work(id, work).unwrap(), 1);
+    let moved = s.episode_progress(ep1).unwrap().unwrap();
+    assert_eq!(moved.played_ms, Some(650_000));
+    assert_eq!(moved.position, Some(position(700_000, 1_440_000)));
+    assert_eq!(s.download_files(id).unwrap()[0].playback, None, "it moved");
+}
+
+#[test]
 fn a_file_whose_chapter_is_not_there_keeps_its_playback() {
     let f = Fixture::new();
     let s = &f.store;
@@ -938,8 +1046,12 @@ fn any_progress() -> impl Strategy<Value = Option<EpisodeProgress>> {
             proptest::option::of(0..=1_440_000u64),
             proptest::option::of(1..=50i64),
             1..=50i64,
+            proptest::option::of(0..=2_000_000u32),
         )
-            .prop_map(|(position, watched, when)| played(position, watched, when)),
+            .prop_map(|(position, watched, when, credit)| EpisodeProgress {
+                played_ms: credit,
+                ..played(position, watched, when)
+            }),
     )
 }
 
@@ -970,13 +1082,15 @@ proptest! {
         }
         prop_assert_eq!(s.download_set_work(id, work).unwrap(), 1);
         let after = s.episode_progress(ep1).unwrap().unwrap();
-        let expected = chapter.map_or(file, |c| c.merge(file));
+        let expected = chapter.map_or(file, |c| c.merge(file)).clamped();
         prop_assert_eq!(after, expected);
-        // Never lower: watched stays watched, at a time no earlier.
+        // Never lower: watched stays watched, at a time no earlier, and
+        // played time never shrinks.
         for side in chapter.into_iter().chain([file]) {
             if let Some(w) = side.watched {
                 prop_assert!(after.watched.is_some_and(|a| a.at >= w.at));
             }
+            prop_assert!(after.played_ms >= side.clamped().played_ms);
             prop_assert!(after.updated_at >= side.updated_at);
         }
         prop_assert_eq!(after.watched.is_some(), s.work_progress(work).unwrap().chapters_completed == 1);
@@ -1002,7 +1116,11 @@ proptest! {
             s.record_playback(ep1, *w, None).unwrap();
             s.download_record_playback(id, 0, *w).unwrap();
         }
-        let expected = writes.iter().copied().reduce(EpisodeProgress::merge);
+        let expected = writes
+            .iter()
+            .copied()
+            .reduce(EpisodeProgress::merge)
+            .map(EpisodeProgress::clamped);
         prop_assert_eq!(s.episode_progress(ep1).unwrap(), expected);
         prop_assert_eq!(
             s.download_files(id).unwrap()[0].playback,
