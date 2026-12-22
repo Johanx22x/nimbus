@@ -79,7 +79,9 @@ fn reader_defaults_are_saved(cx: &mut TestAppContext) {
     // A fit the reader kept for a mode gives way to a new default.
     cx.update(|_, cx| {
         Prefs::update(cx, |s| {
-            s.reader_layout.fits.insert("single".into(), "original".into());
+            s.reader_layout
+                .fits
+                .insert("single".into(), "original".into());
         });
     });
     click(cx, "settings-fit-width");
