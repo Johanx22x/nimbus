@@ -20,8 +20,8 @@ use domain::magnet::Magnet;
 use torrent::metainfo::MetainfoError;
 use torrent::names::NameError;
 use torrent::{
-    AddRequest, Engine, EngineError, InspectOptions, NetworkSettings, RateLimits, Ratio, SeedEnd,
-    SeedLimits, Session, Source, TorrentState,
+    AddRequest, Engine, EngineError, InspectOptions, NetworkSettings, RateLimits, Ratio, RootKind,
+    SeedEnd, SeedLimits, Session, Source, TorrentState,
 };
 
 use common::{fixture, session, tree, wait_for};
@@ -58,9 +58,13 @@ fn seeder_with(
                 paused: true,
                 peers: Vec::new(),
                 seeding: None,
+                root: RootKind::Manga,
             })
             .expect("add");
-        let folder = engine.root().join(hash.to_string());
+        let folder = engine
+            .root(RootKind::Manga)
+            .expect("root")
+            .join(hash.to_string());
         for (path, bytes) in files {
             let file = path.iter().fold(folder.clone(), |p, c| p.join(c));
             fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
@@ -112,6 +116,7 @@ fn slow_a_magnet_link_downloads_the_selected_volume_and_resumes() {
                 paused: false,
                 peers: vec![seed_addr],
                 seeding: None,
+                root: RootKind::Manga,
             })
             .expect("add");
         let done = wait_for(&leech, hash, WAIT, "download", |s| {
@@ -313,12 +318,16 @@ fn slow_a_volume_after_an_empty_file_counts_in_full() {
             paused: false,
             peers: vec![seed_addr],
             seeding: None,
+            root: RootKind::Manga,
         })
         .expect("add");
     let done = wait_for(&leech, hash, WAIT, "download", |s| {
         s.state == TorrentState::Seeding
     });
-    let folder = leech.root().join(hash.to_string());
+    let folder = leech
+        .root(RootKind::Manga)
+        .expect("root")
+        .join(hash.to_string());
     assert_eq!(
         fs::read(folder.join("Example Manga v02.cbz")).expect("volume"),
         second
@@ -447,6 +456,7 @@ fn download(root: &Path, seed: &Session, network: NetworkSettings, torrent: &[u8
             paused: false,
             peers,
             seeding: Some(SeedLimits::UNLIMITED),
+            root: RootKind::Manga,
         })
         .expect("add");
     // A capped transfer takes its time on top of the usual wait.
@@ -505,6 +515,7 @@ fn slow_a_hybrid_torrent_seeds_restarts_and_downloads_by_magnet() {
             paused: false,
             peers: vec![seed_addr],
             seeding: None,
+            root: RootKind::Manga,
         })
         .expect("add");
     wait_for(&leech, hash, WAIT, "download", |s| {
@@ -564,7 +575,8 @@ fn slow_an_upload_cap_applies_live_and_a_ratio_ends_seeding() {
     });
     assert_eq!(done.peers, 0);
     let file = seed
-        .root()
+        .root(RootKind::Manga)
+        .expect("root")
         .join(hash.to_string())
         .join("Example Manga v10.cbz");
     assert_eq!(fs::read(file).expect("kept"), files[0].1);
@@ -606,7 +618,7 @@ fn slow_uploads_count_across_a_quick_pause() {
     seeder_with(&seed_root, &torrent, &files, &unlimited).shutdown();
     // Ticks only when asked: none runs on its own during the test.
     let seed = Session::start(torrent::SessionConfig {
-        root: seed_root,
+        roots: torrent::Roots::manga(seed_root),
         network: unlimited.clone(),
         stats_interval: Duration::from_secs(3600),
         clock: Arc::new(torrent::SystemClock::new()),

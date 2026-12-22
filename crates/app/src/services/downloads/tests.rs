@@ -18,6 +18,8 @@ use tracker::{MediaKind as RemoteKind, RemoteId};
 
 use super::*;
 
+mod cache;
+
 const PIECE: usize = 16 * 1024;
 
 fn bencode_str(out: &mut Vec<u8>, s: &[u8]) {
@@ -107,6 +109,8 @@ pub(crate) struct FakeLauncher {
     fail_next_call: Mutex<Option<EngineError>>,
     /// Metadata each engine can fetch by magnet link.
     swarm: Mutex<Vec<Metainfo>>,
+    /// Each engine moves between roots by copying, as across disks.
+    copy_moves: std::sync::atomic::AtomicBool,
 }
 
 impl FakeLauncher {
@@ -118,14 +122,18 @@ impl FakeLauncher {
 impl Launch for FakeLauncher {
     fn launch(
         &self,
-        root: &Path,
+        roots: &torrent::Roots,
         network: &NetworkSettings,
     ) -> Result<Arc<dyn Engine>, EngineError> {
         if let Some(e) = self.fail_launch.lock().unwrap().take() {
             return Err(e);
         }
         self.launches.fetch_add(1, Ordering::SeqCst);
-        let engine = Arc::new(FakeEngine::with_root(root)?);
+        let mut engine = FakeEngine::with_roots(roots)?;
+        if self.copy_moves.load(Ordering::SeqCst) {
+            engine = engine.copying_moves();
+        }
+        let engine = Arc::new(engine);
         engine.set_network(network.clone())?;
         for m in self.swarm.lock().unwrap().iter() {
             engine.publish(m.clone());
@@ -164,6 +172,9 @@ pub(crate) struct Fixture {
     pub(crate) clock: Arc<ManualClock>,
     recorder: Arc<Recorder>,
     pub(crate) service: Arc<DownloadService>,
+    /// With anime and cache roots: the cache cap, and the cache root
+    /// within the temporary folder.
+    cache: Option<(u64, &'static str)>,
 }
 
 impl Fixture {
@@ -179,6 +190,15 @@ impl Fixture {
 
     /// With `library` deleting library copies.
     fn on_with(dir: tempfile::TempDir, store: Store, library: Arc<dyn LibraryCopy>) -> Self {
+        Self::build(dir, store, library, None)
+    }
+
+    fn build(
+        dir: tempfile::TempDir,
+        store: Store,
+        library: Arc<dyn LibraryCopy>,
+        cache: Option<(u64, &'static str)>,
+    ) -> Self {
         let root = dir.path().join("Manga").join(".engine");
         let launcher = Arc::new(FakeLauncher {
             launches: AtomicUsize::new(0),
@@ -186,6 +206,7 @@ impl Fixture {
             fail_launch: Mutex::new(None),
             fail_next_call: Mutex::new(None),
             swarm: Mutex::new(Vec::new()),
+            copy_moves: std::sync::atomic::AtomicBool::new(false),
         });
         let clock = ManualClock::new();
         let recorder = Arc::new(Recorder::default());
@@ -197,6 +218,11 @@ impl Fixture {
         setup.library = library;
         setup.clock = Arc::clone(&clock) as Arc<dyn Clock>;
         setup.tracker = Some(TrackerKey::new("example-tracker").unwrap());
+        if let Some((cap, at)) = cache {
+            setup.anime_engine_root = Some(dir.path().join("Anime").join(".engine"));
+            setup.cache_root = Some(dir.path().join(at));
+            setup.cache_cap = cap;
+        }
         let links = Arc::clone(&recorder);
         setup.links_changed = Arc::new(move || {
             links.links.fetch_add(1, Ordering::SeqCst);
@@ -209,6 +235,7 @@ impl Fixture {
             clock,
             recorder,
             service,
+            cache,
         }
     }
 
@@ -216,8 +243,16 @@ impl Fixture {
     /// a new one on the same database and engine root.
     pub(crate) fn restart(self) -> Self {
         self.service.shutdown();
-        let Self { dir, store, .. } = self;
-        let next = Self::on(dir, store);
+        let Self {
+            dir,
+            store,
+            cache,
+            launcher,
+            ..
+        } = self;
+        let next = Self::build(dir, store, Arc::new(NoLibrary), cache);
+        let copy = launcher.copy_moves.load(Ordering::SeqCst);
+        next.launcher.copy_moves.store(copy, Ordering::SeqCst);
         next.service.reconcile().unwrap();
         next
     }
@@ -1753,8 +1788,16 @@ impl Engine for SlowStop {
     fn stop_seeding(&self, torrent: InfoHash) -> Result<(), EngineError> {
         self.engine.stop_seeding(torrent)
     }
-    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
-        self.engine.remove(torrent, data)
+    fn remove(
+        &self,
+        torrent: InfoHash,
+        data: RemoveData,
+        root: torrent::RootKind,
+    ) -> Result<(), EngineError> {
+        self.engine.remove(torrent, data, root)
+    }
+    fn move_to(&self, torrent: InfoHash, to: torrent::RootKind) -> Result<(), EngineError> {
+        self.engine.move_to(torrent, to)
     }
     fn stats(&self) -> Vec<Stats> {
         self.engine.stats()
@@ -1788,7 +1831,11 @@ struct SlowLauncher {
 }
 
 impl Launch for SlowLauncher {
-    fn launch(&self, _: &Path, _: &NetworkSettings) -> Result<Arc<dyn Engine>, EngineError> {
+    fn launch(
+        &self,
+        _: &torrent::Roots,
+        _: &NetworkSettings,
+    ) -> Result<Arc<dyn Engine>, EngineError> {
         let mut last = self.last_stopped.lock().unwrap();
         let before = last.as_ref().is_none_or(|s| s.load(Ordering::SeqCst));
         self.before.lock().unwrap().push(before);
