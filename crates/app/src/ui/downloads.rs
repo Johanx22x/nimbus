@@ -625,7 +625,15 @@ impl RemoveDialog {
                     .gap(theme.spacing.sm)
                     .rounded(theme.radii.sm)
                     .cursor_pointer()
+                    // Without a role GPUI exposes no node; a checkbox
+                    // says whether it is ticked.
+                    .role(gpui::Role::CheckBox)
                     .aria_label(cx.t("downloads-remove-library"))
+                    .aria_toggled(if on {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
                 &theme,
             )
