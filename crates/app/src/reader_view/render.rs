@@ -474,7 +474,10 @@ impl ReaderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleImmersive, _, cx| {
-                this.toggle_immersive(cx);
+                // Only the full reader has bars to hide.
+                if this.presentation == Presentation::Full {
+                    this.toggle_immersive(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CloseReader, _, cx| {
                 // Escape closes an open menu first.
@@ -965,19 +968,26 @@ impl ReaderView {
         .into_any_element()
     }
 
-    /// The scrubber: one segment per run of pages, the current ones in
-    /// the accent, laid in reading order.
+    /// The scrubber: one segment per run of pages, laid in reading order,
+    /// the read ones in the accent, and one thumb over the segments of the
+    /// current view, drawn as a single shape however many pages it holds.
     fn scrubber(&self, cx: &mut Context<Self>) -> gpui::Div {
         let colors = Theme::get(cx).colors;
         let view = self.visible();
         let ranges = scrub_segments(self.count());
-        let last = ranges.len().saturating_sub(1);
+        let len = ranges.len();
+        let last = len.saturating_sub(1);
+        let current: Vec<usize> = ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, pages)| pages.start < view.end && view.start < pages.end)
+            .map(|(n, _)| n)
+            .collect();
         let segments = ranges
             .into_iter()
             .enumerate()
             .map(|(n, pages)| {
                 let read = pages.start < view.end;
-                let current = pages.start < view.end && view.start < pages.end;
                 let first = pages.start;
                 let (start, end) = if self.rtl() {
                     (n == last, n == 0)
@@ -995,13 +1005,10 @@ impl ReaderView {
                     .child(
                         div()
                             .w_full()
-                            .h(if current { px(8.0) } else { px(4.0) })
-                            .when(current, |d| d.rounded(px(4.0)))
+                            .h(px(4.0))
                             .when(start, |d| d.rounded_l(px(2.0)))
                             .when(end, |d| d.rounded_r(px(2.0)))
-                            .bg(if current {
-                                colors.accent_hover
-                            } else if read {
+                            .bg(if read {
                                 colors.accent
                             } else {
                                 colors.border_strong
@@ -1010,11 +1017,38 @@ impl ReaderView {
                     )
             })
             .collect::<Vec<_>>();
+        // The thumb spans the current segments, from the side reading
+        // starts at; it takes no clicks, the segments under it do.
+        let thumb = match (current.first(), current.last()) {
+            (Some(&from), Some(&to)) if len > 0 => {
+                let left = if self.rtl() { len - 1 - to } else { from };
+                #[expect(clippy::cast_precision_loss, reason = "at most 120 segments")]
+                let (left, width) = (
+                    left as f32 / len as f32,
+                    (to - from + 1) as f32 / len as f32,
+                );
+                Some(
+                    div()
+                        .debug_selector(|| "reader-scrub-thumb".into())
+                        .absolute()
+                        .top(px(6.0))
+                        .h(px(8.0))
+                        .left(gpui::relative(left))
+                        .w(gpui::relative(width))
+                        .rounded(px(4.0))
+                        .bg(colors.accent_hover),
+                )
+            }
+            _ => None,
+        };
         div()
+            .debug_selector(|| "reader-scrub".into())
+            .relative()
             .flex()
             .items_center()
             .when(self.rtl(), gpui::Styled::flex_row_reverse)
             .children(segments)
+            .children(thumb)
     }
 
     fn bottom_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
