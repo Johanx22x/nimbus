@@ -30,10 +30,16 @@ with BitTorrent support and progress synced to your tracker account.
   to a screen.
 - **English and Spanish.**
 
+## In progress (M2)
+
+- **Feeds you add** (RSS, Atom, Torznab) and **Find volumes** on a
+  manga's page; picked torrents download into your library and seed for
+  a while. Teno ships no feeds. See
+  [docs/user/feeds-and-downloads.md](docs/user/feeds-and-downloads.md).
+
 ## Planned
 
 - Anime streaming and the player, in later milestones (M3 and M4).
-- User-added feeds and manga volumes from torrents (M2).
 
 The full roadmap is in [docs/process.md](docs/process.md#roadmap).
 

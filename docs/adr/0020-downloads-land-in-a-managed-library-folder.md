@@ -199,3 +199,31 @@ layout into the second, and whether seeding can continue meanwhile.
 - The owner wants downloads in an existing library folder of theirs:
   the same rules, another root.
 - Anime in M3, if its layout must differ from the manga one.
+
+## Implementation notes
+
+- 2026-12-21, placement (`crates/app/src/services/placement.rs`):
+  - After placing, the whole downloads folder is scanned and merged
+    (`worker::scan_folder`), not only the work's folder; unchanged files
+    are not read again, so the cost is a directory walk.
+  - When the work is already linked to another entry of the same
+    tracker, the link is left as it is (`Link::Conflict`). Nothing asks
+    the user yet: that waits for the Downloads screen (M2 plan, PR 16).
+  - Image folders: images are grouped by their folder in the torrent,
+    and each is held to `BookLimits::max_entry_size` and, by its header,
+    to `ImageLimits`.
+  - Names: work folders at most 120 bytes, file and chapter-folder stems
+    at most 230 bytes before the clash suffix and extension; clash
+    suffixes run from ` (2)` to ` (9999)`. Every name is cleaned
+    (`placement/names.rs`), then must pass the torrent crate's own name
+    check, or the fallback name is used. Files are created 0644 and
+    folders 0755.
+  - Free space is also checked when a selection grows
+    (`torrent::Engine::select`), with the same 1 GiB margin.
+- 2026-12-21, not built in M2 so far: the cap on the engine folder (no
+  setting exists), and `library.anime_downloads_folder` (M3). Each
+  download already records its kind.
+- 2026-12-21, changing the downloads folder (Settings → Network and
+  downloads) is refused while a download still uses the current one:
+  the engine root moves only while the engine is stopped and every
+  download is done (`DownloadService::set_engine_root`).

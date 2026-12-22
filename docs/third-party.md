@@ -19,8 +19,8 @@ spike has proposed a change that the maintainer has not decided yet.
 |---|---|---|---|
 | GPUI, gpui_platform | Apache-2.0 | UI framework | in use (app) |
 | GPUI Kit | Apache-2.0 | UI components | planned (S1); evaluated for the app shell and not adopted yet: its styled components would pre-empt the M1 design, and it brings its own i18n and many dependencies |
-| librqbit (and its own crates: librqbit-core, -dht, -bencode, -peer-protocol, -tracker-comms, -utp and others) | Apache-2.0 | BitTorrent engine (`torrent::Session`), version 9.1.0 pinned, with only the `rust-tls` feature: SHA-1 and HTTPS trackers on rustls and aws-lc-rs, no openssl. Brings reqwest, governor, dashmap and axum (through axum-extra) among others; the HTTP API is off | in use (`torrent`) |
-| tokio | MIT | The engine's own runtime, which librqbit needs (already in the tree through it) | in use (`torrent`) |
+| librqbit (and its own crates: librqbit-core, -dht, -bencode, -buffers, -clone-to-owned, -lsd, -peer-protocol, -sha1-wrapper, -tracker-comms and -upnp at 9.1.0; -utp and -dualstack-sockets at 0.7.0) | Apache-2.0 | BitTorrent engine (`torrent::Session`), version 9.1.0 pinned, with only the `rust-tls` feature: SHA-1 and HTTPS trackers on rustls and aws-lc-rs, no openssl. Brings about 80 other crates into the lock file, among them reqwest (with hyper and tokio-socks), governor, dashmap, chrono, bitvec, network-interface and axum (through axum-extra), most MIT or MIT OR Apache-2.0. Others: matchit (MIT AND BSD-3-Clause, through axum); assert_cfg, const_panic and typewit (Zlib, through librqbit-sha1-wrapper); lru-slab (MIT OR Apache-2.0 OR Zlib); hyper-rustls (Apache-2.0 OR ISC OR MIT). The HTTP API is off | in use (`torrent`) |
+| tokio | MIT | The engine's own runtime, which librqbit needs (already in the tree through zbus) | in use (`torrent`) |
 | anitomy-ng | MPL-2.0 | Anime release-name parsing; manga release names use our own parser (`parser::release`, ADR 0021) | planned (M3) |
 | rusqlite, libsqlite3-sys (bundled SQLite) | MIT; SQLite is public domain | Storage (`storage` crate) | in use (M1) |
 | rusqlite_migration | Apache-2.0 | Schema migrations (`storage` crate) | in use (M1) |
@@ -31,10 +31,10 @@ spike has proposed a change that the maintainer has not decided yet.
 | quick-xml | MIT | Scanning EPUB page markup for images; reading RSS, Atom and Torznab feeds (ADR 0017) | in use (`reader`, `sources`) |
 | thiserror | MIT OR Apache-2.0 | Error types | in use (`reader`, `fetch`, `sources`) |
 | libc | MIT OR Apache-2.0 | Opening folder pages without following links or blocking | in use (`reader`) |
-| oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006; feed API keys, ADR 0018 | in use (`tracker`, app) |
-| futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`, app) |
+| oo7 | MIT | Token storage (Secret Service, Secret portal in Flatpak), ADR 0006; feed API keys, ADR 0018, which the app keeps through `tracker::secret` | in use (`tracker`) |
+| futures-lite | Apache-2.0 OR MIT | Runs oo7's async calls to completion | in use (`tracker`) |
 | ureq | MIT OR Apache-2.0 | Blocking HTTPS client for the tracker API, cover images and feeds | in use (`tracker`, `fetch`, `sources`) |
-| url | MIT OR Apache-2.0 | Validating feed URL templates and feed links (already in the tree through ureq) | in use (`sources`) |
+| url | MIT OR Apache-2.0 | Validating feed URL templates and feed links, in the fetcher and in the app's feed editor (already in the tree through ureq) | in use (`sources`, app) |
 | icu_normalizer | Unicode-3.0 | NFKC normalisation, so torrent paths that a file system would merge (case, NFC and NFD, compatibility forms) are refused as collisions; release titles compared with a work's titles (ADR 0021). Already in the tree through url's IDNA support; also NFC for the names placement gives library files (ADR 0020) | in use (`torrent`, `parser`, `app`) |
 | icu_properties | Unicode-3.0 | Unicode general categories, so marks stay in their word when release titles are compared (ADR 0021). Already in the tree through icu_normalizer | in use (`parser`) |
 | rustls | Apache-2.0 OR ISC OR MIT | TLS | in use (`tracker`, `fetch`, `sources`) |
@@ -54,7 +54,7 @@ spike has proposed a change that the maintainer has not decided yet.
 | zbus | MIT | Single instance and link handoff over D-Bus (`org.freedesktop.Application`); reduce-motion preference from the Settings portal | in use (app) |
 | fluent-bundle, unic-langid | Apache-2.0 OR MIT | UI strings (Fluent) and language tags | in use (app) |
 | async-channel | Apache-2.0 OR MIT | Hands D-Bus, socket and worker events to the UI thread; the engine's stats stream | in use (app, `torrent`) |
-| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's owner check (`getuid`) | in use (app, `reader`, `torrent`) |
+| rustix | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Peer uid check on the instance socket (`SO_PEERCRED`); opening folder pages relative to the folder (`openat`); the engine root's owner check (`getuid`); placing and deleting library files without following links (`openat`, `renameat2`, `FICLONE`, `unlinkat`) and the free space (`statvfs`) | in use (app, `reader`, `torrent`) |
 | jiff | Unlicense OR MIT | Local days and times on Home: today, the seven days of "This week", airing times in the system time zone (already in the tree through GPUI); feed dates (RFC 2822, RFC 3339) | in use (app, `sources`) |
 | libmpv | GPL-2.0-or-later (distribution build) | Embedded player | planned (M4) |
 
@@ -80,7 +80,9 @@ crates on crates.io were not evaluated for this pull request: no
 dependency was needed.
 
 The licences above were read from each project's published metadata on
-2026-12-17; `cargo deny` re-checks the exact versions once they are added.
+2026-12-17; the crates librqbit brings were read again from the locked
+versions' metadata on 2026-12-21. `cargo deny` re-checks the exact
+versions once they are added.
 
 ## Icons
 
@@ -118,7 +120,7 @@ the About section's licence list leaves them out
 
 | Component | Licence | Use | Status |
 |---|---|---|---|
-| proptest | MIT OR Apache-2.0 | Property tests | in use (`parser`, `reader`, `sources` tests) |
+| proptest | MIT OR Apache-2.0 | Property tests | in use (`domain`, `parser`, `reader`, `sources`, `torrent` tests) |
 | tempfile | MIT OR Apache-2.0 | Temporary folders and files | in use (app, `fetch`, `reader`, `storage`, `torrent` tests) |
 | fluent-syntax | Apache-2.0 OR MIT | Reads the Fluent files, to check that every locale has the same message ids | in use (app tests) |
 | libfuzzer-sys | (MIT OR Apache-2.0) AND NCSA | Runs the fuzz targets; bundles LLVM's libFuzzer, which is NCSA | in use (`fuzz/`, its own workspace, never built into the app) |
