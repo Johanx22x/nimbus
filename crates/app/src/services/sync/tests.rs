@@ -2601,3 +2601,104 @@ fn reading_right_after_a_relink_is_asked_about_too() {
     assert_eq!(c.len(), 1, "{c:?}");
     assert_eq!((c[0].device.progress, c[0].tracker.progress), (4, 1));
 }
+
+/// The user moves "Lantern Atlas" to entry 20 while a pass is sending its
+/// reading to entry 10: the pass, which read the links before, must not
+/// put the link back on entry 10 as it mirrors the lists.
+#[test]
+fn a_pass_in_flight_keeps_a_link_the_user_moved_meanwhile() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    let (store, key, work) = (f.store.clone(), e.key().clone(), atlas(&f));
+    f.fake.before_next_update(move || {
+        store
+            .set_link(TrackerLink {
+                work,
+                tracker: key,
+                remote_id: convert::to_domain_remote(RemoteId(20)),
+                status: None,
+                score: None,
+                remote_progress: None,
+                synced_at: None,
+            })
+            .unwrap();
+    });
+    e.cycle(now());
+    let link = f.store.link(work, e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_id, convert::to_domain_remote(RemoteId(20)));
+}
+
+/// The user unlinks "Lantern Atlas" while a pass is sending its reading:
+/// the pass does not link it again, and title matching stays off for it.
+#[test]
+fn a_pass_in_flight_keeps_a_users_unlink() {
+    let f = fixture();
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    let chapters = chapters_of(&f.store, "Lantern Atlas");
+    for (at, c) in (10..).zip(chapters.iter().take(3)) {
+        e.record_progress(*c, read(at)).unwrap();
+    }
+    let (store, key, work) = (f.store.clone(), e.key().clone(), atlas(&f));
+    f.fake.before_next_update(move || {
+        assert!(store.unlink_by_user(work, &key).unwrap());
+    });
+    e.cycle(now());
+    assert_eq!(f.store.link(work, e.key()).unwrap(), None, "linked again");
+    assert!(f.store.auto_link_off(e.key()).unwrap().contains(&work));
+}
+
+/// A question the pass finds for "Lantern Atlas" is not kept when the
+/// user moved its link to entry 20 while the pass was sending another
+/// work's reading: it was about entry 10.
+#[test]
+fn a_pass_in_flight_keeps_no_question_about_a_link_moved_meanwhile() {
+    let f = fixture();
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        30,
+        "Salt Road",
+        ListStatus::Current,
+        1,
+    ));
+    let mut e = engine(&f, true);
+    e.cycle(now());
+    for title in ["Lantern Atlas", "Salt Road"] {
+        let chapters = chapters_of(&f.store, title);
+        for (at, c) in (10..).zip(chapters.iter().take(3)) {
+            e.record_progress(*c, read(at)).unwrap();
+        }
+    }
+    // Reset on the tracker: asked about, never sent.
+    f.fake.put_entry(fake::entry(
+        MediaKind::Manga,
+        10,
+        "Lantern Atlas",
+        ListStatus::Current,
+        0,
+    ));
+    let (store, key, work) = (f.store.clone(), e.key().clone(), atlas(&f));
+    f.fake.before_next_update(move || {
+        store
+            .set_link(TrackerLink {
+                work,
+                tracker: key,
+                remote_id: convert::to_domain_remote(RemoteId(20)),
+                status: None,
+                score: None,
+                remote_progress: None,
+                synced_at: None,
+            })
+            .unwrap();
+    });
+    e.cycle(now());
+    assert_eq!(counts_sent_to(&f, 30), [3], "the other work went");
+    assert_eq!(f.store.sync_conflicts(e.key()).unwrap(), []);
+    let link = f.store.link(work, e.key()).unwrap().unwrap();
+    assert_eq!(link.remote_id, convert::to_domain_remote(RemoteId(20)));
+}

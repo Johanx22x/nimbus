@@ -1182,9 +1182,13 @@ impl Engine {
                     Timestamp::from_system_time(now),
                 )?;
             }
-            *link = link_from(*work, key, entry, now);
-            store.set_link(link.clone())?;
-            links_changed = true;
+            // Written only while the link is still on that entry: the
+            // user may have moved or removed it since it was read.
+            let fresh = link_from(*work, key, entry, now);
+            if store.refresh_link(fresh.clone())? {
+                *link = fresh;
+                links_changed = true;
+            }
         }
         let by_work: BTreeMap<WorkId, WorkKey> = links
             .iter()
@@ -1423,13 +1427,21 @@ impl Engine {
 
         // Works waiting for the user, kept for the next start and the
         // indicator. Their links keep the base they were found against.
-        let held: Vec<SyncConflict> = by_work
-            .iter()
-            .filter_map(|(work, wk)| {
-                let c = conflicts.iter().find(|c| c.key == *wk)?;
-                Some(domain_conflict(*work, c))
-            })
-            .collect();
+        // A work the user moved to another entry or unlinked since its
+        // link was read is not asked about: the question was the old
+        // entry's.
+        let mut held: Vec<SyncConflict> = Vec::new();
+        for (work, wk) in &by_work {
+            let Some(c) = conflicts.iter().find(|c| c.key == *wk) else {
+                continue;
+            };
+            let moved = store
+                .link(*work, key)?
+                .is_none_or(|l| l.remote_id != links[work].remote_id);
+            if !moved {
+                held.push(domain_conflict(*work, c));
+            }
+        }
         store.set_sync_conflicts(key, &account, held.clone())?;
 
         // Mirror the tracker's state into the links of linked works.
@@ -1456,6 +1468,9 @@ impl Engine {
                 OutboxTarget::Remote { .. } => None,
             })
             .collect();
+        // The links were read before the pushes: one the user moved or
+        // removed since keeps what the user did, and nothing found for
+        // its old entry is written to it.
         let mut device_now = Vec::new();
         for (work, wk) in &by_work {
             if held.iter().any(|c| c.work == *work) {
@@ -1463,13 +1478,12 @@ impl Engine {
             }
             if let Some(entry) = entries.get(wk) {
                 let fresh = link_from(*work, key, entry, now);
-                if !same_state(&fresh, &links[work]) {
-                    store.set_link(fresh)?;
+                if !same_state(&fresh, &links[work]) && store.refresh_link(fresh.clone())? {
                     links_changed = true;
                 }
                 if !still_queued.contains(work) {
                     let read = counted_read(store, *work, owner.as_ref(), None)?;
-                    device_now.push((*work, read));
+                    device_now.push((*work, fresh.remote_id, read));
                 }
             }
         }

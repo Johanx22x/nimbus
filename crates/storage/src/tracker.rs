@@ -360,6 +360,34 @@ impl Store {
         })
     }
 
+    /// Writes what `link` mirrors of its entry (status, score, progress and
+    /// when it synced) only while the work is still linked to that entry
+    /// on that tracker: a link the user moved or removed meanwhile stays
+    /// as the user left it. Returns whether the link was written.
+    ///
+    /// # Errors
+    ///
+    /// Database errors only.
+    pub fn refresh_link(&self, link: TrackerLink) -> Result<bool> {
+        self.write(move |tx| {
+            let n = tx.execute(
+                "UPDATE tracker_links
+                 SET status = ?4, score = ?5, remote_progress = ?6, synced_at = ?7
+                 WHERE work_id = ?1 AND tracker = ?2 AND remote_id = ?3",
+                params![
+                    link.work.raw(),
+                    link.tracker.as_str(),
+                    link.remote_id.as_str(),
+                    link.status.map(ListStatus::as_str),
+                    link.score.map(Score::points),
+                    link.remote_progress,
+                    link.synced_at.map(Timestamp::as_millis),
+                ],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
     /// Stores the cover image address the tracker gave for each linked
     /// entry: `(work, entry, url)`, each written only while `work` is
     /// still linked to `entry` on `tracker` and only when it changes.

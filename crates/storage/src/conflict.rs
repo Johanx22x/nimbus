@@ -16,7 +16,7 @@ use domain::conflict::{ConflictBase, ConflictSide, Keep, SyncConflict};
 use domain::ids::WorkId;
 use domain::outbox::ProgressUpdate;
 use domain::time::Timestamp;
-use domain::tracker::{AccountId, ListStatus, TrackerKey};
+use domain::tracker::{AccountId, ListStatus, RemoteId, TrackerKey};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::codec::to_u32;
@@ -444,19 +444,24 @@ impl Store {
     }
 
     /// Sets this device's side of the base of linked works, as a pass
-    /// settled them. Works without a link to `tracker` are skipped.
+    /// settled them: `(work, entry, progress)`. Works not linked to that
+    /// entry on `tracker` (any more) are skipped.
     ///
     /// # Errors
     ///
     /// Database errors only.
-    pub fn set_device_bases(&self, tracker: &TrackerKey, bases: Vec<(WorkId, u32)>) -> Result<()> {
+    pub fn set_device_bases(
+        &self,
+        tracker: &TrackerKey,
+        bases: Vec<(WorkId, RemoteId, u32)>,
+    ) -> Result<()> {
         let tracker = tracker.clone();
         self.write(move |tx| {
-            for (work, device) in bases {
+            for (work, remote, device) in bases {
                 tx.execute(
                     "UPDATE tracker_links SET device_progress = ?3
-                     WHERE work_id = ?1 AND tracker = ?2",
-                    params![work.raw(), tracker.as_str(), device],
+                     WHERE work_id = ?1 AND tracker = ?2 AND remote_id = ?4",
+                    params![work.raw(), tracker.as_str(), device, remote.as_str()],
                 )?;
             }
             Ok(())
@@ -718,7 +723,9 @@ mod tests {
     #[test]
     fn the_devices_base_follows_the_answer() {
         let (_dir, store, key, work) = setup();
-        store.set_device_bases(&key, vec![(work, 10)]).unwrap();
+        store
+            .set_device_bases(&key, vec![(work, RemoteId::new("10").unwrap(), 10)])
+            .unwrap();
         assert_eq!(store.device_bases(&key).unwrap().get(&work), Some(&10));
         store
             .set_sync_conflicts(&key, &account("7"), vec![conflict(work)])
@@ -786,7 +793,9 @@ mod tests {
     #[test]
     fn a_removal_overruled_queues_the_devices_values_without_a_base() {
         let (_dir, store, key, work) = setup();
-        store.set_device_bases(&key, vec![(work, 10)]).unwrap();
+        store
+            .set_device_bases(&key, vec![(work, RemoteId::new("10").unwrap(), 10)])
+            .unwrap();
         store
             .set_sync_conflicts(&key, &account("7"), vec![removed(work)])
             .unwrap();

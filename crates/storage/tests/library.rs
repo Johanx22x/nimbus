@@ -969,7 +969,11 @@ fn a_link_moved_to_another_entry_forgets_the_device_base() {
     let tracker = TrackerKey::new("example").unwrap();
     link_and_queue(&f, series, "101");
     f.store
-        .set_device_bases(&tracker, vec![(series, 7)])
+        .set_device_bases(&tracker, vec![(series, RemoteId::new("101").unwrap(), 7)])
+        .unwrap();
+    // A base taken against another entry is not kept.
+    f.store
+        .set_device_bases(&tracker, vec![(series, RemoteId::new("202").unwrap(), 9)])
         .unwrap();
     link_and_queue(&f, series, "101");
     assert_eq!(
