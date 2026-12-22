@@ -106,7 +106,8 @@ fn release_names_against_one_work() {
         case("Example Manga II v01", Partial, Some(Romaji), Weak),
         case("The Example v01", BeforeSubtitle, Some(English), Weak),
         case("サンプル漫画外伝 第1巻", Partial, Some(Native), Weak),
-        case("Example v01", Partial, Some(Romaji), Dropped),
+        // "The Example" before its subtitle, without the article.
+        case("Example v01", BeforeSubtitle, Some(English), Weak),
         case("Examples Manga v01", Partial, Some(Romaji), Dropped),
         case("Sample Manga v01", Partial, Some(Romaji), Dropped),
         case("Another Story v01", Unrelated, None, Dropped),
@@ -150,7 +151,12 @@ fn scores_follow_the_documented_values() {
     assert!(close(score("Manga Example"), 0.9));
     assert!(close(score("Example Manga Gaiden"), 0.6));
     assert!(close(score("The Example"), 0.75));
-    assert!(close(score("Example"), 0.45));
+    assert!(close(score("Example"), 0.75));
+    assert!(close(score("Example Story"), 0.3));
+    assert!(close(score("Example Second Light"), 0.95));
+    assert!(close(score("Example Manga Omake"), 1.0));
+    assert!(close(score("Example Manga Side Story"), 0.75));
+    assert!(close(score("Example Tale: A Subtitle"), 0.75));
 }
 
 #[test]
@@ -665,4 +671,190 @@ mod properties {
             prop_assert_eq!(c.ownership, ownership);
         }
     }
+}
+
+#[test]
+fn kana_middle_dots_separate_words() {
+    let work = Work::new(
+        MediaKind::Manga,
+        Titles {
+            native: Some("サンプル・漫画"),
+            ..Titles::default()
+        },
+    );
+    for name in [
+        "サンプル漫画 第1巻",
+        "サンプル・漫画 第1巻",
+        "サンプル･漫画 第1巻",
+    ] {
+        let m = work.score(&parse(name));
+        assert_eq!(m.title.kind, TitleMatchKind::Exact, "{name}: {m:?}");
+    }
+}
+
+#[test]
+fn marks_stay_inside_their_word() {
+    // Thai tone marks are marks, not letters: they must not split a word
+    // that the script writes without spaces.
+    let work = Work::new(
+        MediaKind::Manga,
+        Titles {
+            native: Some("ไม่มีชื่อ"),
+            ..Titles::default()
+        },
+    );
+    assert_eq!(parser::matching::normalise("ไม่มีชื่อ").split(' ').count(), 1);
+    assert_eq!(
+        work.score(&titled("ไม่มีชื่อ")).title.kind,
+        TitleMatchKind::Exact
+    );
+}
+
+#[test]
+fn accents_fold() {
+    let work = Work::new(
+        MediaKind::Manga,
+        Titles {
+            romaji: Some("Exämple Shōjo"),
+            ..Titles::default()
+        },
+    );
+    for name in [
+        "Example Shojo v01",
+        "EXAMPLE SHOJO v01",
+        "Exa\u{308}mple Sho\u{304}jo v01",
+    ] {
+        let m = work.score(&parse(name));
+        assert_eq!(m.title.kind, TitleMatchKind::Exact, "{name}: {m:?}");
+    }
+}
+
+#[test]
+fn a_leading_article_may_be_left_out() {
+    let work = Work::new(
+        MediaKind::Manga,
+        Titles {
+            english: Some("The Example Manga"),
+            synonyms: &["Blue".to_owned()],
+            ..Titles::default()
+        },
+    );
+    for name in ["Example Manga v01", "The Blue v01"] {
+        let m = work.score(&parse(name));
+        assert_eq!(
+            m.title.kind,
+            TitleMatchKind::WithoutArticle,
+            "{name}: {m:?}"
+        );
+        assert_eq!(m.strength, Strength::Strong, "{name}: {m:?}");
+        assert!(m.score < 1.0);
+    }
+    // Only a leading article, and never the whole title.
+    assert_eq!(
+        work.score(&titled("Example The Manga")).title.kind,
+        TitleMatchKind::Reordered
+    );
+    assert!(work.score(&titled("The")).score < WEAK);
+}
+
+#[test]
+fn a_release_with_a_subtitle_the_work_lacks_is_weak() {
+    let work = Work::new(
+        MediaKind::Manga,
+        Titles {
+            romaji: Some("Example Manga"),
+            ..Titles::default()
+        },
+    );
+    for name in [
+        "Example Manga: Second Light v01",
+        "Example Manga - Second Light v01",
+    ] {
+        let m = work.score(&parse(name));
+        assert_eq!(
+            m.title.kind,
+            TitleMatchKind::BeforeSubtitle,
+            "{name}: {m:?}"
+        );
+        assert_eq!(m.strength, Strength::Weak, "{name}: {m:?}");
+    }
+}
+
+#[test]
+fn extras_of_the_work_are_not_capped() {
+    // Extras words belong to the work, whatever follows them: `Omake`
+    // with or without a number scores the same. Side stories, specials
+    // and one-shots are usually works of their own and stay weak.
+    let work = example_work();
+    for name in [
+        "Example Manga Omake",
+        "Example Manga Extras",
+        "Example Manga Bonus",
+        "サンプル漫画 おまけ",
+    ] {
+        let m = work.score(&parse(name));
+        assert_eq!(m.strength, Strength::Strong, "{name}: {m:?}");
+        assert!(m.has_extras(), "{name}: {m:?}");
+    }
+    for name in [
+        "Example Manga Side Story",
+        "Example Manga Special",
+        "Example Manga One-Shot",
+        "Example Manga Side Story Extras",
+        "サンプル漫画 番外編",
+    ] {
+        let m = work.score(&parse(name));
+        assert_eq!(m.strength, Strength::Weak, "{name}: {m:?}");
+    }
+}
+
+#[test]
+fn a_chapter_only_library_compares_chapters() {
+    let lib = holdings(&[], &[1, 2, 3]);
+    let unmarked = Coverage {
+        unmarked: Some(range(1, 3)),
+        ..Coverage::default()
+    };
+    let c = lib.compare(&unmarked);
+    assert_eq!(
+        (c.ownership, c.unit),
+        (Ownership::Owned, Some(Unit::Chapters))
+    );
+    let both = Coverage {
+        volumes: Some(range(1, 1)),
+        chapters: Some(range(1, 3)),
+        ..Coverage::default()
+    };
+    let c = lib.compare(&both);
+    assert_eq!(
+        (c.ownership, c.unit),
+        (Ownership::Owned, Some(Unit::Chapters))
+    );
+    // A volume-only release still compares volumes: nothing to go on.
+    let c = lib.compare(&volumes(range(1, 1)));
+    assert_eq!((c.ownership, c.unit), (Ownership::New, Some(Unit::Volumes)));
+    // With volumes in the library, the old rule holds.
+    let lib = holdings(&[1], &[1, 2, 3]);
+    assert_eq!(lib.compare(&unmarked).unit, Some(Unit::Volumes));
+    assert_eq!(lib.compare(&both).unit, Some(Unit::Volumes));
+}
+
+#[test]
+fn hand_built_release_titles_are_cut() {
+    let work = example_work();
+    let long = format!("Example Manga{}", " word".repeat(100_000));
+    let start = Instant::now();
+    let m = work.score(&titled(&long));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(m.strength, Strength::Dropped);
+    let title = "Example Manga ".repeat(800);
+    let work = Work::new(
+        MediaKind::Manga,
+        Titles {
+            romaji: Some(&title),
+            ..Titles::default()
+        },
+    );
+    let m = work.score(&parse(&format!("{title} v01")));
+    assert!((0.0..=1.0).contains(&m.score));
 }

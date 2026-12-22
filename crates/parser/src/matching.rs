@@ -12,14 +12,20 @@
 //! # Scoring
 //!
 //! Titles are compared as word tokens after [`normalise`]: NFKC, case
-//! folded, punctuation and separators folded to spaces, apostrophes
+//! folded, accents of Latin, Greek and Cyrillic letters dropped (`ō` is
+//! `o`), punctuation and separators folded to spaces, other marks kept
+//! in their word (Thai tone marks, Brahmic vowel signs), apostrophes
 //! dropped, `&` read as `and`, ordinals (`2nd`), small roman numerals
 //! (`II` to `IX`, without the ambiguous `I`, `V` and `X`) and
 //! zero-padded numbers read as plain numbers, and each Han or kana
 //! character taken as a word of its own, since those scripts use no
-//! spaces. The score against one title is:
+//! spaces (the kana middle dot `・` separates words). The score against
+//! one title is:
 //!
 //! - `1.0` when the token lists are equal ([`TitleMatchKind::Exact`]);
+//! - `0.95` when they are equal once a leading `the` is left out on
+//!   either side (`Example Manga` against `The Example Manga`,
+//!   [`TitleMatchKind::WithoutArticle`]);
 //! - `0.9` when they hold the same words in another order
 //!   ([`TitleMatchKind::Reordered`]);
 //! - otherwise `0.9` times the Jaccard index of the two token multisets
@@ -30,13 +36,18 @@
 //!   is 0.6, a weak match);
 //! - at least `0.75` when the release title equals the part of a work
 //!   title before its subtitle (`Example Manga` against `Example Manga:
-//!   The Sequel`, [`TitleMatchKind::BeforeSubtitle`]): a weak match, never
-//!   a strong one, since the release may be the first series;
-//! - at most `0.75` for the release title without the extra or special
-//!   words that end it (`Example Manga Side Story`, `Example Manga
-//!   Omake`), when that scores better than the whole title
-//!   ([`TitleMatchKind::WithKindWords`]): the release may be extras of
-//!   the work, or a work of its own, so it is a weak match at best.
+//!   The Sequel`), or the other way round (`Example Manga: The Sequel`
+//!   against `Example Manga`), a leading `the` aside
+//!   ([`TitleMatchKind::BeforeSubtitle`]): a weak match, never a strong
+//!   one, since either may be the first series;
+//! - for the release title without the extra or special words that end
+//!   it, when that scores better than the whole title
+//!   ([`TitleMatchKind::WithKindWords`]): its score when those words
+//!   only name the work's own extras (`Example Manga Omake`, the same
+//!   as `Example Manga Omake v02`, whose parser title has no `Omake`),
+//!   and at most `0.75` when one of them names a side story, special or
+//!   one-shot (`Example Manga Side Story`), which is usually a work of
+//!   its own, so a weak match at best.
 //!
 //! The best score over the work's titles is kept. At or above [`STRONG`]
 //! the release is shown as a match, from [`WEAK`] up under "weak
@@ -55,7 +66,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use domain::library::MediaKind;
 use domain::text::{is_invisible, is_modifier};
-use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
 
 use crate::manga::{KINDS, KINDS_JA, Kind, Number, NumberRange};
 use crate::release::{MAX_INPUT, ReleaseName, Tag};
@@ -73,7 +86,19 @@ const REORDERED: f32 = 0.9;
 /// and cap of a release title without its trailing kind words.
 const BEFORE_SUBTITLE: f32 = 0.75;
 
+/// Score of the same words with a leading `the` on one side only.
+const WITHOUT_ARTICLE: f32 = 0.95;
+
+/// Kind words that name the work's own extras, like the extras tags of
+/// [`crate::release`]: a release title that only adds these is the work.
+/// The other kind words (side story, special, one-shot) usually name a
+/// work of their own.
+const EXTRAS_WORDS: &[&str] = &["extras", "extra", "omake", "bonus", "おまけ"];
+
 const NFKC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::new_nfkc();
+const NFKD: DecomposingNormalizerBorrowed<'static> = DecomposingNormalizerBorrowed::new_nfkd();
+const CATEGORY: CodePointMapDataBorrowed<'static, GeneralCategory> =
+    CodePointMapData::<GeneralCategory>::new();
 
 /// A work's titles as the tracker gives them; any may be missing.
 #[derive(Debug, Clone, Copy, Default)]
@@ -108,9 +133,12 @@ pub enum TitleMatchKind {
     Exact,
     /// The same words in another order.
     Reordered,
-    /// The work title before its subtitle.
+    /// The same words, with a leading `the` on one side only.
+    WithoutArticle,
+    /// One title equals the other before its subtitle.
     BeforeSubtitle,
-    /// A work title followed by extra or special words.
+    /// A work title followed by extra or special words: as good as the
+    /// work title for extras, weak at best for the other kinds.
     WithKindWords,
     /// Some words in common.
     Partial,
@@ -228,8 +256,9 @@ struct Prepared {
 pub struct Work {
     kind: MediaKind,
     titles: Vec<Prepared>,
-    /// The extra and special keywords of [`crate::manga`], as tokens.
-    kind_words: Vec<Vec<String>>,
+    /// The extra and special keywords of [`crate::manga`], as tokens,
+    /// each with whether it names the work's own extras.
+    kind_words: Vec<(Vec<String>, bool)>,
 }
 
 impl Work {
@@ -270,7 +299,7 @@ impl Work {
         let kind_words = KINDS
             .iter()
             .chain(KINDS_JA)
-            .map(|(word, _)| tokens(word))
+            .map(|(word, _)| (tokens(word), EXTRAS_WORDS.contains(word)))
             .collect();
         Self {
             kind,
@@ -297,17 +326,21 @@ impl Work {
         if self.kind != MediaKind::Manga {
             return (0.0, none(TitleMatchKind::UnsupportedKind));
         }
-        let release = release.map_or_default(tokens);
-        if release.is_empty() || self.titles.is_empty() {
+        let release = release.map_or_default(|r| cut(r, MAX_INPUT));
+        let words = tokens(release);
+        if words.is_empty() || self.titles.is_empty() {
             return (0.0, none(TitleMatchKind::NoTitle));
         }
-        let bare = self.without_kind_words(&release);
+        let head = subtitle_head(release)
+            .map(tokens)
+            .filter(|h| !h.is_empty() && h.len() < words.len());
+        let bare = self.without_kind_words(&words);
         let mut best = (0.0, none(TitleMatchKind::Unrelated));
         for title in &self.titles {
-            let (mut score, mut kind) = compare(&release, title);
-            if let Some(bare) = bare {
-                let (s, _) = compare(bare, title);
-                let s = s.min(BEFORE_SUBTITLE);
+            let (mut score, mut kind) = compare(&words, head.as_deref(), title);
+            if let Some((bare, capped)) = bare {
+                let (s, _) = compare(bare, None, title);
+                let s = if capped { s.min(BEFORE_SUBTITLE) } else { s };
                 if s > score {
                     (score, kind) = (s, TitleMatchKind::WithKindWords);
                 }
@@ -329,26 +362,33 @@ impl Work {
 
 impl Work {
     /// `release` without the kind words that end it, when it has some and
-    /// other words are left.
-    fn without_kind_words<'r>(&self, release: &'r [String]) -> Option<&'r [String]> {
+    /// other words are left, and whether any of them was other than an
+    /// extras word (so the score is capped).
+    fn without_kind_words<'r>(&self, release: &'r [String]) -> Option<(&'r [String], bool)> {
         let mut end = release.len();
+        let mut capped = false;
         'strip: loop {
-            for word in &self.kind_words {
+            for (word, extras) in &self.kind_words {
                 if !word.is_empty() && end > word.len() && release[..end].ends_with(word) {
                     end -= word.len();
+                    capped |= !extras;
                     continue 'strip;
                 }
             }
             break;
         }
-        (end < release.len()).then(|| &release[..end])
+        (end < release.len()).then(|| (&release[..end], capped))
     }
 }
 
-/// The score of release tokens against one prepared title.
-fn compare(release: &[String], title: &Prepared) -> (f32, TitleMatchKind) {
+/// The score of release tokens, and the tokens before the release's
+/// subtitle when it has one, against one prepared title.
+fn compare(release: &[String], head: Option<&[String]>, title: &Prepared) -> (f32, TitleMatchKind) {
     if release == title.tokens.as_slice() {
         return (1.0, TitleMatchKind::Exact);
+    }
+    if without_article(release) == without_article(&title.tokens) {
+        return (WITHOUT_ARTICLE, TitleMatchKind::WithoutArticle);
     }
     let j = jaccard(release, &title.tokens);
     let (mut score, mut kind) = if j >= 1.0 {
@@ -358,11 +398,24 @@ fn compare(release: &[String], title: &Prepared) -> (f32, TitleMatchKind) {
     } else {
         (0.0, TitleMatchKind::Unrelated)
     };
-    if title.head.as_deref() == Some(release) && score < BEFORE_SUBTITLE {
+    let same = |a: Option<&[String]>, b: &[String]| {
+        a.is_some_and(|a| without_article(a) == without_article(b))
+    };
+    if (same(title.head.as_deref(), release) || same(head, &title.tokens))
+        && score < BEFORE_SUBTITLE
+    {
         score = BEFORE_SUBTITLE;
         kind = TitleMatchKind::BeforeSubtitle;
     }
     (score.clamp(0.0, 1.0), kind)
+}
+
+/// `tokens` without a leading `the`, when other words follow it.
+fn without_article(tokens: &[String]) -> &[String] {
+    match tokens {
+        [first, rest @ ..] if first == "the" && !rest.is_empty() => rest,
+        _ => tokens,
+    }
 }
 
 /// The Jaccard index of two token multisets: shared count over total
@@ -428,6 +481,14 @@ fn tokens(title: &str) -> Vec<String> {
         if is_invisible(c) || is_modifier(c) || is_apostrophe(c) || is_combining(c) {
             continue;
         }
+        if GeneralCategoryGroup::Mark.contains(CATEGORY.get(c)) {
+            // A vowel sign or tone mark is part of the word it is on
+            // (Thai, Lao and Brahmic scripts); one with no word is dropped.
+            if !word.is_empty() {
+                word.push(c);
+            }
+            continue;
+        }
         if is_unspaced_script(c) {
             flush(&mut word, &mut out);
             out.push(c.to_string());
@@ -444,13 +505,20 @@ fn tokens(title: &str) -> Vec<String> {
     out
 }
 
-/// NFKC, case folded (upper then lower case, so `ß` meets `ss`), then
-/// NFKC again.
+/// NFKD, case folded (upper then lower case, so `ß` meets `ss`),
+/// without the accents of [`is_combining`] (so `ō` meets `o`), then NFKC
+/// to put the other marks back together (kana voicing, Hangul).
 fn fold(title: &str) -> String {
     if title.is_ascii() {
         return title.to_ascii_lowercase();
     }
-    let folded = NFKC.normalize(title).to_uppercase().to_lowercase();
+    let folded: String = NFKD
+        .normalize(title)
+        .to_uppercase()
+        .to_lowercase()
+        .chars()
+        .filter(|&c| !is_combining(c))
+        .collect();
     NFKC.normalize(&folded).into_owned()
 }
 
@@ -486,8 +554,9 @@ fn is_apostrophe(c: char) -> bool {
     )
 }
 
-/// Combining marks left over after NFKC (`İ` lowercases to `i` and a
-/// combining dot): dropped, so they do not split the word.
+/// The combining accents of Latin, Greek and Cyrillic letters: dropped,
+/// so accented and plain letters meet, and so the dot that `İ`
+/// lowercases to does not split the word.
 fn is_combining(c: char) -> bool {
     matches!(
         c,
@@ -500,11 +569,13 @@ fn is_combining(c: char) -> bool {
 }
 
 /// Han and kana: scripts written without spaces, so each character is
-/// a token.
+/// a token. The kana punctuation `゠` and `・` is not: it separates words.
 fn is_unspaced_script(c: char) -> bool {
     matches!(
         c,
-        '\u{3040}'..='\u{30ff}'
+        '\u{3040}'..='\u{309f}'
+            | '\u{30a1}'..='\u{30fa}'
+            | '\u{30fc}'..='\u{30ff}'
             | '\u{31f0}'..='\u{31ff}'
             | '\u{3400}'..='\u{4dbf}'
             | '\u{4e00}'..='\u{9fff}'
@@ -599,7 +670,8 @@ pub enum Unit {
     /// Volumes: the release has a volume range, or an unmarked one,
     /// which is taken for volumes.
     Volumes,
-    /// Chapters: the release has a chapter range and no volume range.
+    /// Chapters: the release has a chapter range and no volume range, or
+    /// the library has only chapters (see [`Holdings::compare`]).
     Chapters,
 }
 
@@ -636,15 +708,21 @@ impl Holdings {
     /// Compares the library with what `coverage` covers. A volume range
     /// decides when there is one (`v03 c012` is owned when volume 3 is);
     /// else a chapter range; else an unmarked range, taken for volumes.
+    /// A library with chapters and no volumes is compared by chapter
+    /// whenever the release has a chapter or unmarked range: its volumes
+    /// say nothing about what that library holds.
     #[must_use]
     pub fn compare(&self, coverage: &Coverage) -> Comparison {
-        let (range, unit, have) = if let Some(r) = coverage.volumes {
-            (r, Unit::Volumes, &self.volumes)
-        } else if let Some(r) = coverage.chapters {
-            (r, Unit::Chapters, &self.chapters)
-        } else if let Some(r) = coverage.unmarked {
-            (r, Unit::Volumes, &self.volumes)
-        } else {
+        let by_chapter = self.volumes.is_empty() && !self.chapters.is_empty();
+        let volumes = (Unit::Volumes, &self.volumes);
+        let chapters = (Unit::Chapters, &self.chapters);
+        let picked = match (coverage.volumes, coverage.chapters, coverage.unmarked) {
+            (v, Some(r), _) if v.is_none() || by_chapter => Some((r, chapters)),
+            (Some(r), _, _) => Some((r, volumes)),
+            (None, None, Some(r)) => Some((r, if by_chapter { chapters } else { volumes })),
+            _ => None,
+        };
+        let Some((range, (unit, have))) = picked else {
             return Comparison {
                 ownership: Ownership::Unknown,
                 unit: None,

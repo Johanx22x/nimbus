@@ -113,3 +113,18 @@ maintainer. Its files carry the plain MPL-2.0 header, without the
   words is capped at 0.75. A release that covers volumes is compared
   by volume, else by chapter, else its unmarked numbers are taken for
   volumes.
+- 2026-12-21, matching review: accents of Latin, Greek and Cyrillic
+  letters are folded (NFKD, combining accents dropped, NFKC), so a
+  romaji title with macrons meets a release without them; other marks
+  stay in their word (`icu_properties` general categories), so Thai
+  tone marks no longer split words; the kana middle dot separates
+  words instead of being a token. A leading `the` may be missing on
+  either side (0.95, strong). The subtitle rule works both ways: a
+  release title whose part before its subtitle equals a work title is
+  also weak (0.75), not dropped. Extras words (`extras`, `extra`,
+  `omake`, `bonus`, `おまけ`) at the end of a release title are not
+  capped, as they are not when a number follows them and the parser
+  takes them out of the title; side story, special and one-shot words
+  still cap at 0.75, since those are usually works of their own on the
+  tracker. A library with chapters and no volumes is compared by
+  chapter whenever the release has a chapter or unmarked range.
