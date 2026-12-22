@@ -288,10 +288,17 @@ pub enum TorrentState {
     Seeding,
     /// Stopped by [`Engine::pause`] or added paused.
     Paused,
+    /// Being moved to another root ([`Engine::move_to`]): out of the
+    /// swarm until its files are in place there. Every other call on it
+    /// but [`Engine::stream`] fails with [`EngineError::Moving`]
+    /// meanwhile; its [`Stats::have_bytes`] are those it had when the
+    /// move began.
+    Moving,
     /// Done seeding, for the reason given: no longer in the swarm, its
     /// files left in its folder for the app to place. Final: it is never
-    /// started again, after a restart included; [`Engine::remove`] is
-    /// what is left to do with it.
+    /// started again, after a restart included, unless files are added
+    /// to it ([`Engine::select`]); else [`Engine::remove`] is what is
+    /// left to do with it.
     Finished(SeedEnd),
     /// Stopped by an error.
     Failed(Failure),
@@ -575,10 +582,13 @@ pub enum EngineError {
     /// Something is already where the torrent's folder must be created.
     FolderExists,
     /// The torrent is done seeding ([`TorrentState::Finished`]): it can
-    /// only be removed.
+    /// only be removed, or reopened by files added ([`Engine::select`]).
     Finished,
     /// The call needs every selected file in, and some are not.
     NotComplete,
+    /// The torrent is being moved to another root
+    /// ([`TorrentState::Moving`]): try again once it is in place.
+    Moving,
     /// The disk lacks room for the selected files plus
     /// [`FREE_SPACE_MARGIN`]; nothing was written.
     NoSpace {
@@ -631,6 +641,7 @@ impl fmt::Display for EngineError {
             Self::FolderExists => f.write_str("the download's folder already exists"),
             Self::Finished => f.write_str("the download is finished"),
             Self::NotComplete => f.write_str("the download is not complete"),
+            Self::Moving => f.write_str("the download is being moved"),
             Self::NoSpace { needed, available } => write!(
                 f,
                 "not enough free space: {needed} bytes needed, {available} free, \
@@ -687,18 +698,26 @@ pub trait Engine: Send + Sync {
 
     /// Changes which files are downloaded.
     ///
+    /// Files added to a torrent done seeding ([`TorrentState::Finished`]),
+    /// as another episode of a cached batch, reopen it: no longer
+    /// finished, after a restart included, it is started again from its
+    /// folder, keeping what it has, to fetch them. Its seeding counts
+    /// carry over, so it may finish again as soon as they are in. A
+    /// selection that adds no file leaves a finished torrent as it is.
+    ///
     /// # Errors
     ///
-    /// [`EngineError::NotFound`], [`EngineError::InvalidSelection`],
-    /// [`EngineError::NoSpace`] when the files added to the selection do
-    /// not fit, [`EngineError::Engine`].
+    /// [`EngineError::NotFound`], [`EngineError::Moving`],
+    /// [`EngineError::InvalidSelection`], [`EngineError::NoSpace`] when
+    /// the files added to the selection do not fit, [`EngineError::Engine`].
     fn select(&self, torrent: InfoHash, files: &[usize]) -> Result<(), EngineError>;
 
     /// Stops a torrent, keeping it.
     ///
     /// # Errors
     ///
-    /// [`EngineError::NotFound`], [`EngineError::Engine`].
+    /// [`EngineError::NotFound`], [`EngineError::Moving`],
+    /// [`EngineError::Engine`].
     fn pause(&self, torrent: InfoHash) -> Result<(), EngineError>;
 
     /// Starts a paused torrent.
@@ -706,8 +725,8 @@ pub trait Engine: Send + Sync {
     /// # Errors
     ///
     /// [`EngineError::NotFound`], [`EngineError::Finished`],
-    /// [`EngineError::Engine`] (a failed torrent cannot be resumed;
-    /// remove it).
+    /// [`EngineError::Moving`], [`EngineError::Engine`] (a failed torrent
+    /// cannot be resumed; remove it).
     fn resume(&self, torrent: InfoHash) -> Result<(), EngineError>;
 
     /// Gives a torrent its own seeding limits, or with `None` puts it back
@@ -717,7 +736,8 @@ pub trait Engine: Send + Sync {
     /// # Errors
     ///
     /// [`EngineError::NotFound`], [`EngineError::Finished`],
-    /// [`EngineError::Io`] when the state cannot be saved.
+    /// [`EngineError::Moving`], [`EngineError::Io`] when the state cannot
+    /// be saved.
     fn set_seeding(&self, torrent: InfoHash, limits: Option<SeedLimits>)
     -> Result<(), EngineError>;
 
@@ -728,8 +748,8 @@ pub trait Engine: Send + Sync {
     /// # Errors
     ///
     /// [`EngineError::NotFound`], [`EngineError::NotComplete`] while
-    /// files are still missing (or the torrent failed), [`EngineError::Io`],
-    /// [`EngineError::Engine`].
+    /// files are still missing (or the torrent failed),
+    /// [`EngineError::Moving`], [`EngineError::Io`], [`EngineError::Engine`].
     fn stop_seeding(&self, torrent: InfoHash) -> Result<(), EngineError>;
 
     /// Removes a torrent from the engine and from the saved state, and,
@@ -744,7 +764,8 @@ pub trait Engine: Send + Sync {
     /// # Errors
     ///
     /// [`EngineError::NotFound`] when there was nothing to remove,
-    /// [`EngineError::Io`].
+    /// [`EngineError::Moving`] while it is being moved (nothing is
+    /// touched), [`EngineError::Io`].
     fn remove(
         &self,
         torrent: InfoHash,
@@ -766,10 +787,16 @@ pub trait Engine: Send + Sync {
     /// torrent is always in exactly one root, whole. Moving to the root it
     /// is in does nothing.
     ///
+    /// The copy holds up nothing else: while it runs, the torrent is
+    /// [`TorrentState::Moving`], calls on it fail with
+    /// [`EngineError::Moving`] (its streams wait, and find it again in its
+    /// new folder), and every other call and torrent goes on as usual.
+    ///
     /// # Errors
     ///
-    /// [`EngineError::NotFound`]; [`EngineError::NoRoot`] without a root
-    /// of `to`; [`EngineError::FolderExists`] when something is already
+    /// [`EngineError::NotFound`]; [`EngineError::Moving`] while it is
+    /// being moved already; [`EngineError::NoRoot`] without a root of
+    /// `to`; [`EngineError::FolderExists`] when something is already
     /// where its folder goes; [`EngineError::NoSpace`] for a copy that
     /// does not fit; [`EngineError::Engine`] for a failed torrent, or what
     /// the engine failed with; [`EngineError::Io`], with the torrent left

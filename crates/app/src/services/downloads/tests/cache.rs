@@ -901,13 +901,37 @@ fn play_more_takes_only_a_cached_download_and_its_own_files() {
         fx.service.play_more(download, &[2]),
         Err(DownloadError::InvalidSelection)
     ));
-    // Done seeding, the engine cannot take files into it yet.
+    // Done seeding, it is reopened for the new episode, fetches it, and
+    // seeds again.
     fx.complete(id);
     fx.launcher.engine().stop_seeding(fx.hash(id)).unwrap();
     fx.service.pump_now();
     assert_eq!(fx.stored(id).state, DownloadState::Done);
+    fx.service.play_more(id, &[2]).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    let hash = fx.hash(id);
+    let state = |fx: &Fixture| {
+        fx.launcher
+            .engine()
+            .stats()
+            .into_iter()
+            .find(|s| s.info_hash == hash)
+            .map(|s| s.state)
+    };
+    assert_eq!(state(&fx), Some(torrent::TorrentState::Downloading));
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+    // Failed, it takes none.
+    fx.launcher
+        .engine()
+        .fail(hash, torrent::Failure::FolderMissing)
+        .unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Failed);
     assert!(matches!(
-        fx.service.play_more(id, &[2]),
+        fx.service.play_more(id, &[0]),
         Err(DownloadError::NotResumable)
     ));
 }
@@ -931,4 +955,237 @@ fn play_more_resumes_a_paused_cached_batch() {
         .find(|s| s.info_hash == hash)
         .map(|s| s.state);
     assert_eq!(state, Some(torrent::TorrentState::Downloading));
+}
+
+/// Runs `f` on a thread of its own and waits for it: a call that waits
+/// on a Keep's copy fails the test rather than hanging it.
+fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("{what} waited for the Keep's copy"))
+}
+
+impl Fixture {
+    /// Waits until the engine says `id` is being moved.
+    fn wait_moving(&self, id: DownloadId) {
+        let hash = self.hash(id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self
+            .launcher
+            .engine()
+            .stats()
+            .iter()
+            .any(|s| s.info_hash == hash && s.state == torrent::TorrentState::Moving)
+        {
+            assert!(Instant::now() < deadline, "the Keep never started moving");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A Keep held at its copy, as across disks, holds up nothing: the
+/// rows, the engine's numbers and the cache answer meanwhile, and the
+/// row says it is moving. Removing it is refused and eviction leaves it,
+/// so the copy is never deleted; the Keep then finishes.
+#[test]
+fn a_slow_keep_holds_up_nothing_and_nothing_deletes_it() {
+    let fx = Fixture::with_cache(ROOMY);
+    fx.launcher.copy_moves.store(true, Ordering::SeqCst);
+    private_dir(&fx.anime_root());
+    fx.service.reconcile().unwrap();
+    let id = fx.cache(15);
+    fx.complete(id);
+    fx.played(id, 100, true);
+    let hold = fx.launcher.engine().hold_moves();
+    let keep = {
+        let service = Arc::clone(&fx.service);
+        std::thread::spawn(move || service.promote(id))
+    };
+    fx.wait_moving(id);
+    let service = Arc::clone(&fx.service);
+    let rows = within("the rows", move || {
+        service.pump_now();
+        service.rows()
+    });
+    let row = rows.iter().find(|r| r.download.id == id).unwrap();
+    assert!(row.moving, "the row says it is moving");
+    assert_eq!(row.download.purpose, DownloadPurpose::Cache);
+    let service = Arc::clone(&fx.service);
+    let (removed, cleared, capped) = within("removal and eviction", move || {
+        (
+            service.remove(id, false),
+            service.clear_cache(),
+            service.set_cache_cap(1),
+        )
+    });
+    assert!(
+        matches!(removed, Err(DownloadError::Engine(EngineError::Moving))),
+        "{removed:?}"
+    );
+    assert_eq!(cleared.unwrap(), Evicted::default());
+    assert_eq!(capped.unwrap(), Evicted::default());
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding, "not removed");
+    let service = Arc::clone(&fx.service);
+    within("stopping play", move || service.stop_playing(id)).unwrap();
+    drop(hold);
+    keep.join().unwrap().unwrap();
+    let d = fx.stored(id);
+    assert_eq!(d.purpose, DownloadPurpose::Download);
+    assert_eq!(d.state, DownloadState::Placing);
+    assert!(!fx.service.rows().iter().any(|r| r.moving));
+    let hash = fx.hash(id).to_string();
+    assert!(
+        fx.anime_root()
+            .join(&hash)
+            .join("Example Anime - 01.mkv")
+            .is_file()
+    );
+    assert!(!fx.cache_root().join(&hash).exists());
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+}
+
+/// Keep on an episode done seeding starts the engine for the move, and
+/// nothing stops it before the move is over, though nothing else needs
+/// it meanwhile.
+#[test]
+fn the_engine_runs_until_a_keep_is_over() {
+    let fx = Fixture::with_cache(ROOMY);
+    private_dir(&fx.anime_root());
+    fx.service.reconcile().unwrap();
+    let id = fx.cache(16);
+    fx.complete(id);
+    fx.launcher.engine().stop_seeding(fx.hash(id)).unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Done);
+    assert!(!fx.service.engine_running(), "nothing needs it");
+    fx.launcher.hold_moves.store(true, Ordering::SeqCst);
+    let keep = {
+        let service = Arc::clone(&fx.service);
+        std::thread::spawn(move || service.promote(id))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fx.launcher.held.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no engine started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fx.wait_moving(id);
+    // Calls that stop an idle engine: this one is not idle.
+    let service = Arc::clone(&fx.service);
+    within("eviction", move || service.clear_cache()).unwrap();
+    assert!(fx.service.engine_running());
+    fx.launcher.held.lock().unwrap().clear();
+    keep.join().unwrap().unwrap();
+    let d = fx.stored(id);
+    assert_eq!(d.purpose, DownloadPurpose::Download);
+    assert_eq!(d.state, DownloadState::Placing);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+}
+
+impl Fixture {
+    /// The app started again, before its reconcile has run.
+    fn reopen_unreconciled(self) -> Self {
+        self.service.shutdown();
+        let Self {
+            dir, store, cache, ..
+        } = self;
+        Self::build(dir, store, Arc::new(NoLibrary), cache)
+    }
+}
+
+/// Numbers the engine took before another episode was added reach the
+/// service after: they say the batch is complete, which it no longer
+/// is. They are not taken for a finish, and the batch, fetching again,
+/// never fails as files missing.
+#[test]
+fn numbers_from_before_another_episode_finish_nothing() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.cache(17);
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+    let stale = fx.launcher.engine().stats();
+    fx.service.play_more(id, &[2]).unwrap();
+    let generation = fx.service.lock().generation;
+    fx.service.ingest(generation, &stale);
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+}
+
+/// Play and stop on a cached episode before the start's reconcile has
+/// run find it all the same.
+#[test]
+fn play_hooks_before_the_reconcile_find_the_episode() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.start_anime(18, DownloadPurpose::Cache);
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+    let fx = fx.reopen_unreconciled();
+    fx.service.play_cached(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    let fx = fx.reopen_unreconciled();
+    fx.service.stop_playing(id).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+}
+
+/// A Keep of an unfinished episode cut short after the engine moved it,
+/// before the database heard: on the next start its folder is in the
+/// library root, not missing, and the engine's next start records the
+/// Keep.
+#[test]
+fn a_paused_episode_kept_halfway_is_not_missing() {
+    let fx = Fixture::with_cache(ROOMY);
+    private_dir(&fx.anime_root());
+    let id = fx.start_anime(19, DownloadPurpose::Cache);
+    fx.launcher
+        .engine()
+        .move_to(fx.hash(id), RootKind::Anime)
+        .unwrap();
+    fx.service.pause(id).unwrap();
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Cache);
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+    fx.service.resume(id).unwrap();
+    let d = fx.stored(id);
+    assert_eq!(d.purpose, DownloadPurpose::Download);
+    assert_eq!(d.state, DownloadState::Downloading);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+}
+
+/// A Keep the engine fails before the move leaves the episode cached;
+/// one it fails after the move, its state not saved in the library root
+/// yet, is a Keep all the same, and the next start finishes it.
+#[test]
+fn a_keep_failed_before_its_move_stays_cached_and_after_it_is_kept() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Fixture::with_cache(ROOMY);
+    private_dir(&fx.anime_root());
+    fx.service.reconcile().unwrap();
+    let id = fx.cache(20);
+    fx.complete(id);
+    fx.launcher.engine().fail_next(EngineError::Io(
+        "move the download's folder",
+        std::io::ErrorKind::PermissionDenied,
+    ));
+    assert!(matches!(
+        fx.service.promote(id),
+        Err(DownloadError::Engine(EngineError::Io(..)))
+    ));
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Cache);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Cache));
+
+    let state = fx.anime_root().join(".state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+    let kept = fx.service.promote(id);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    kept.unwrap();
+    assert_eq!(fx.stored(id).purpose, DownloadPurpose::Download);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+    let fx = fx.restart();
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Anime));
+    assert!(state.join(format!("{}.state", fx.hash(id))).is_file());
 }

@@ -22,6 +22,8 @@
 //! fails the next call. The seeding policy runs as in the real engine, on
 //! every [`Engine::stats`] call, by the clock given to
 //! [`FakeEngine::with_clock`]; reported rates are held to the rate caps.
+//! [`FakeEngine::hold_moves`] holds a move's copy, as a slow disk would,
+//! with the torrent [`TorrentState::Moving`] and the engine answering.
 //! It writes no file of a torrent; on a restart, what it has of one is
 //! what its check finds there: the selected files present at their full
 //! size, or all of them for a finished torrent.
@@ -40,7 +42,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -78,6 +80,8 @@ struct Inner {
     clock: Arc<dyn Clock>,
     fail_next: Option<EngineError>,
     stopped: bool,
+    /// Moves wait here before they copy ([`FakeEngine::hold_moves`]).
+    move_gate: Option<Arc<Gate>>,
 }
 
 #[derive(Default)]
@@ -103,6 +107,51 @@ struct Torrent {
     metadata_pending: bool,
     /// Bumped whenever pieces arrive, for the reads waiting on them.
     arrivals: Arrivals,
+    /// Being moved to another root: its files are not to be touched.
+    moving: bool,
+}
+
+/// A gate a move waits at, open once its [`MoveHold`] goes.
+#[derive(Default)]
+pub(crate) struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Gate {
+    /// Waits until the gate is open.
+    pub(crate) fn wait(&self) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*open {
+            open = self
+                .opened
+                .wait(open)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.opened.notify_all();
+    }
+}
+
+/// Holds the moves that start from now on before their copy, until it is
+/// dropped ([`FakeEngine::hold_moves`]).
+pub struct MoveHold(Arc<Gate>);
+
+impl MoveHold {
+    /// A hold, and the gate it holds closed.
+    pub(crate) fn new() -> (Self, Arc<Gate>) {
+        let gate = Arc::new(Gate::default());
+        (Self(Arc::clone(&gate)), gate)
+    }
+}
+
+impl Drop for MoveHold {
+    fn drop(&mut self) {
+        self.0.open();
+    }
 }
 
 /// The arrivals signal of a torrent's pieces.
@@ -212,6 +261,7 @@ impl FakeEngine {
                 clock: Arc::new(SystemClock::new()),
                 fail_next: None,
                 stopped: false,
+                move_gate: None,
             })),
             subscribers: Mutex::new(Subscribers::default()),
         }
@@ -223,6 +273,16 @@ impl FakeEngine {
     pub fn copying_moves(self) -> Self {
         self.lock().transfer = Transfer::Copy;
         self
+    }
+
+    /// Holds every move that starts from now on before it copies, as a
+    /// slow disk would, until the hold is dropped: the torrent is
+    /// [`TorrentState::Moving`] meanwhile, and every other call answers.
+    #[must_use]
+    pub fn hold_moves(&self) -> MoveHold {
+        let (hold, gate) = MoveHold::new();
+        self.lock().move_gate = Some(gate);
+        hold
     }
 
     /// Counts seeding time by `clock` from now on.
@@ -564,6 +624,9 @@ impl Torrent {
     }
 
     fn state(&self) -> TorrentState {
+        if self.moving {
+            return TorrentState::Moving;
+        }
         let paused = self.saved.as_ref().is_some_and(|s| s.paused);
         match (&self.failure, self.saved.as_ref().and_then(|s| s.finished)) {
             (Some(f), _) => TorrentState::Failed(f.clone()),
@@ -582,7 +645,7 @@ impl Inner {
         let now = self.clock.now();
         let default = self.network.seeding;
         for t in self.torrents.values_mut() {
-            if t.failure.is_some() || t.is_finished() {
+            if t.failure.is_some() || t.is_finished() || t.moving {
                 continue;
             }
             let state = t.state();
@@ -717,13 +780,21 @@ impl Engine for FakeEngine {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
-            let saved = t.saved.as_mut().ok_or(EngineError::NotFound)?;
-            if saved.finished.is_some() {
-                return Err(EngineError::Finished);
+            if t.moving {
+                return Err(EngineError::Moving);
             }
+            let saved = t.saved.as_mut().ok_or(EngineError::NotFound)?;
             let selected = check_selection(&saved.metainfo, files)?;
+            if saved.finished.is_some() && selected.iter().all(|i| saved.selected.contains(i)) {
+                // Every file it was given is in: only files added reopen it.
+                return Ok(());
+            }
             if let Some(root) = &t.root {
                 root.check_space(added_bytes(&saved.metainfo, &saved.selected, &selected))?;
+            }
+            if saved.finished.take().is_some() {
+                // Reopened, and started, to fetch the files added.
+                saved.paused = false;
             }
             saved.selected = selected;
             let saved = saved.clone();
@@ -754,6 +825,9 @@ impl Engine for FakeEngine {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if t.moving {
+                return Err(EngineError::Moving);
+            }
             let saved = t.saved.as_mut().ok_or(EngineError::NotFound)?;
             if saved.finished.is_some() {
                 return Err(EngineError::Finished);
@@ -776,6 +850,9 @@ impl Engine for FakeEngine {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if t.moving {
+                return Err(EngineError::Moving);
+            }
             if t.is_finished() {
                 return Ok(());
             }
@@ -801,6 +878,9 @@ impl Engine for FakeEngine {
     ) -> Result<(), EngineError> {
         {
             let mut inner = self.begin()?;
+            if inner.torrents.get(&torrent).is_some_and(|t| t.moving) {
+                return Err(EngineError::Moving);
+            }
             self.streams.close(torrent);
             let gone = inner.torrents.remove(&torrent);
             let mut removed = gone.is_some();
@@ -827,7 +907,9 @@ impl Engine for FakeEngine {
     }
 
     fn move_to(&self, torrent: InfoHash, to: RootKind) -> Result<(), EngineError> {
-        {
+        // Marked as moving under the lock, copied without it, as the real
+        // engine does, so a slow copy holds up no other call.
+        let (from, dest, saved, transfer, gate) = {
             let mut inner = self.begin()?;
             inner.tick();
             let dest = match &inner.roots {
@@ -835,10 +917,14 @@ impl Engine for FakeEngine {
                 None => None,
             };
             let transfer = inner.transfer;
+            let gate = inner.move_gate.clone();
             let t = inner
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if t.moving {
+                return Err(EngineError::Moving);
+            }
             let (Some(from), Some(dest)) = (t.root.clone(), dest) else {
                 // Without roots there is nothing on disk to move.
                 t.kind = to;
@@ -856,20 +942,34 @@ impl Engine for FakeEngine {
                 ));
             }
             let saved = t.saved.clone().ok_or(EngineError::NotFound)?;
-            let result = match relocate(&from, &dest, to, &saved, transfer) {
-                Ok(()) => Ok(()),
-                Err(m) if m.committed => {
-                    let _ = settle_now(&from, &dest, torrent);
-                    Err(m.error)
-                }
-                Err(m) => return Err(m.error),
-            };
-            t.kind = to;
-            t.root = Some(dest);
-            drop(inner);
-            self.notify();
-            result
+            t.moving = true;
+            (from, dest, saved, transfer, gate)
+        };
+        self.notify();
+        if let Some(gate) = gate {
+            gate.wait();
         }
+        let moved = relocate(&from, &dest, to, &saved, transfer);
+        let committed = match &moved {
+            Ok(()) => true,
+            Err(m) if m.committed => {
+                let _ = settle_now(&from, &dest, torrent);
+                true
+            }
+            Err(_) => false,
+        };
+        {
+            let mut inner = self.lock();
+            if let Some(t) = inner.torrents.get_mut(&torrent) {
+                t.moving = false;
+                if committed {
+                    t.kind = to;
+                    t.root = Some(dest);
+                }
+            }
+        }
+        self.notify();
+        moved.map_err(|m| m.error)
     }
 
     fn stats(&self) -> Vec<Stats> {
@@ -967,7 +1067,8 @@ impl Engine for FakeEngine {
             if !inner.stopped {
                 // The counts as they are now, as the real engine saves them.
                 inner.tick();
-                for t in inner.torrents.values() {
+                // Not one being moved: the move saves it where it lands.
+                for t in inner.torrents.values().filter(|t| !t.moving) {
                     if let Some(saved) = &t.saved {
                         let _ = t.save(saved);
                     }
@@ -1036,7 +1137,7 @@ impl Backend for FakeStream {
                 TorrentState::Failed(f) => ViewState::Failed(f),
                 TorrentState::Finished(_) => ViewState::Finished,
                 _ if t.metadata_pending => ViewState::Metadata,
-                TorrentState::Checking => ViewState::Checking,
+                TorrentState::Checking | TorrentState::Moving => ViewState::Checking,
                 TorrentState::Paused => ViewState::Paused,
                 TorrentState::Downloading | TorrentState::Seeding => ViewState::Live,
             };
@@ -1132,6 +1233,9 @@ impl FakeEngine {
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
+            if t.moving {
+                return Err(EngineError::Moving);
+            }
             if t.is_finished() {
                 // Nothing to stop; nothing to start again.
                 return if paused {
