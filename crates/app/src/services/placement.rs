@@ -1194,6 +1194,20 @@ impl Hooks for Placement {
         folders.downloads = downloads;
         folders.engine_root = engine_root.to_path_buf();
     }
+
+    /// New anime placements go to the folder the anime engine root now
+    /// sits in, as [`Hooks::root_moved`].
+    fn anime_root_moved(&self, engine_root: &Path) {
+        let _busy = self.lock();
+        let downloads = engine_root
+            .parent()
+            .map_or_else(|| engine_root.to_path_buf(), Path::to_path_buf);
+        let mut folders = self.folders.write().unwrap_or_else(PoisonError::into_inner);
+        folders.anime = Some(AnimeFolders {
+            downloads,
+            engine_root: engine_root.to_path_buf(),
+        });
+    }
 }
 
 fn now() -> Timestamp {

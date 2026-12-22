@@ -159,6 +159,7 @@ struct Recorder {
     complete: Mutex<Vec<DownloadId>>,
     lists: Mutex<Vec<Vec<activity::Download>>>,
     moved: Mutex<Vec<PathBuf>>,
+    anime_moved: Mutex<Vec<PathBuf>>,
     /// Calls of the service's `links_changed`.
     links: AtomicUsize,
 }
@@ -170,6 +171,13 @@ impl Hooks for Recorder {
 
     fn root_moved(&self, engine_root: &Path) {
         self.moved.lock().unwrap().push(engine_root.to_path_buf());
+    }
+
+    fn anime_root_moved(&self, engine_root: &Path) {
+        self.anime_moved
+            .lock()
+            .unwrap()
+            .push(engine_root.to_path_buf());
     }
 }
 

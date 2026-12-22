@@ -735,6 +735,46 @@ fn download_of_an_episode_goes_to_the_anime_root() {
     assert!(!fx.cache_root().join(fx.hash(id).to_string()).exists());
 }
 
+/// A new anime folder takes the anime downloads started after it, under
+/// the manga root's rule, and placement is told; the manga root stays.
+#[test]
+fn the_anime_root_moves_only_while_nothing_uses_it() {
+    let fx = Fixture::with_cache(ROOMY);
+    let other = fx.dir.path().join("Shows").join(".engine");
+    assert!(
+        matches!(
+            fx.service.set_anime_engine_root(other.clone()),
+            Err(DownloadError::RootInUse)
+        ),
+        "not before the downloads are loaded"
+    );
+    assert!(fx.recorder.anime_moved.lock().unwrap().is_empty());
+    fx.service.reconcile().unwrap();
+    fx.service.set_anime_engine_root(other.clone()).unwrap();
+    assert_eq!(fx.service.anime_engine_root(), Some(other.clone()));
+    assert_eq!(
+        *fx.recorder.anime_moved.lock().unwrap(),
+        std::slice::from_ref(&other)
+    );
+    assert!(fx.recorder.moved.lock().unwrap().is_empty());
+    assert_eq!(fx.service.engine_root(), fx.root(), "manga unchanged");
+
+    let id = fx.start_anime(6, DownloadPurpose::Download);
+    assert!(
+        other.join(fx.hash(id).to_string()).is_dir(),
+        "the new download is in the new root"
+    );
+    assert!(!fx.anime_root().join(fx.hash(id).to_string()).exists());
+    assert!(
+        matches!(
+            fx.service.set_anime_engine_root(fx.anime_root()),
+            Err(DownloadError::RootInUse)
+        ),
+        "and holds it there"
+    );
+    assert_eq!(fx.service.anime_engine_root(), Some(other));
+}
+
 /// The cache holds episodes only: a manga start into it is refused,
 /// and so are anime roles on a manga download.
 #[test]
