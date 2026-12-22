@@ -96,9 +96,34 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Request {
     request
 }
 
-/// Runs the app. Returns when the last window closes, or at once when
-/// another instance took over.
-pub fn run() -> ExitCode {
+/// The HTTP client's crates whose `trace` output holds whole requests:
+/// ureq logs each URL with its query, and ureq-proto dumps every byte
+/// sent, so a tracker token or a feed key would reach the log of anyone
+/// who runs with `RUST_LOG=trace` to file a bug report.
+const WIRE_TARGETS: [&str; 2] = ["ureq", "ureq_proto"];
+
+/// Whether an event comes from one of [`WIRE_TARGETS`] at `trace` level.
+fn is_wire_trace(meta: &tracing::Metadata<'_>) -> bool {
+    *meta.level() == tracing::Level::TRACE
+        && WIRE_TARGETS.iter().any(|crate_name| {
+            meta.target()
+                .strip_prefix(crate_name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
+}
+
+/// A filter that drops [`is_wire_trace`] events whatever `RUST_LOG`
+/// asks for.
+fn no_wire_trace() -> tracing_subscriber::filter::FilterFn<impl Fn(&tracing::Metadata<'_>) -> bool>
+{
+    tracing_subscriber::filter::filter_fn(|meta| !is_wire_trace(meta))
+}
+
+/// Logs to stderr, as `RUST_LOG` says (warnings, and the app's own
+/// information, by default), never the HTTP wire traces.
+fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -106,7 +131,15 @@ pub fn run() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .finish()
+        .with(no_wire_trace())
         .init();
+}
+
+/// Runs the app. Returns when the last window closes, or at once when
+/// another instance took over.
+pub fn run() -> ExitCode {
+    init_logging();
 
     let request = parse_args(std::env::args().skip(1));
     // Before any thread starts: creating the platform takes the activation
@@ -464,6 +497,45 @@ fn geometry(bounds: WindowBounds) -> WindowGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_wire_traces_never_reach_the_log() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("trace"))
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish()
+            .with(no_wire_trace());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "ureq_proto::util", "FICTIONAL-wire-bytes");
+            tracing::trace!(target: "ureq::run", "FICTIONAL-wire-query");
+            tracing::trace!(target: "ureq", "FICTIONAL-wire-root");
+            tracing::debug!(target: "ureq::run", "redacted request line");
+            tracing::trace!(target: "ureq_other::x", "another crate");
+            tracing::trace!(target: "app::x", "our own trace");
+        });
+        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("FICTIONAL"), "{log}");
+        for kept in ["redacted request line", "another crate", "our own trace"] {
+            assert!(log.contains(kept), "{kept}: {log}");
+        }
+    }
 
     #[test]
     fn a_held_writer_lock_refuses_the_launch_after_waiting() {
