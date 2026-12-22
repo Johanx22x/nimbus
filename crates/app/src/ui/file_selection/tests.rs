@@ -1392,4 +1392,34 @@ mod anime {
         let none = AnimeChoice::download(&single(8), context);
         assert!(!anime_rows(&none).contains(&AnimeRow::Fonts));
     }
+
+    #[gpui::test]
+    fn focus_stays_on_the_episode_chosen_to_play_when_its_row_moves(cx: &mut TestAppContext) {
+        globals(cx, true);
+        let feeds = Feeds::new();
+        let (feed, _) = feeds.add("Feed A", PLAIN);
+        let downloads = Downloads::new();
+        let m = batch(9);
+        downloads.publish(&m);
+        let mut d = open(
+            request(&feed, &m, Mode::Play, Some(ep(5))),
+            backend(&feeds, &downloads, roomy),
+            cx,
+        );
+        d.choosing();
+        // Episode 6 is row 5, after the fonts under episode 5. Choosing it
+        // moves the fonts under it, and it up to row 4: focus goes with
+        // it, not to the fonts row, which takes none.
+        assert_eq!(rows(&mut d)[5], AnimeRow::Video(2));
+        d.click("files-row-5");
+        assert_eq!(chosen_videos(&mut d), [false, false, true]);
+        assert_eq!(rows(&mut d)[4], AnimeRow::Video(2));
+        let at = d.cx.update(|window, cx| d.view.read(cx).focused(window));
+        assert_eq!(at, Some(4));
+        // And Tab goes on from there.
+        d.cx.simulate_keystrokes("shift-tab");
+        d.cx.run_until_parked();
+        let at = d.cx.update(|window, cx| d.view.read(cx).focused(window));
+        assert_eq!(at, Some(1));
+    }
 }

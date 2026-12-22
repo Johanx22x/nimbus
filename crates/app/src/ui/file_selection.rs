@@ -536,6 +536,17 @@ impl FileSelection {
                 && choice.toggle(v)
             {
                 self.anime_rows = anime_rows(choice);
+                // To play, the fonts row follows the chosen video, so the
+                // video's row can move: focus, kept by row, goes with it.
+                if let Some(now) = self
+                    .anime_rows
+                    .iter()
+                    .position(|r| *r == AnimeRow::Video(v))
+                    && now != ix
+                {
+                    let handle = self.handle(now, cx);
+                    self.pending_focus = Some(handle);
+                }
                 self.error = None;
                 cx.notify();
             }
