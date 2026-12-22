@@ -1,5 +1,10 @@
 //! Reading the pages of a PDF document.
 
+// Modified for Teno: the page-tree walk and the brute-force page search
+// are bounded by `PageLimits` and fail instead of building an unbounded
+// page list. See TENO-PATCH.md.
+
+use crate::LoadPdfError;
 use crate::content::{TypedIter, UntypedIter};
 use crate::object::Array;
 use crate::object::Dict;
@@ -38,6 +43,33 @@ impl PagesContext<'_> {
     }
 }
 
+/// Bounds on the page tree while a document is opened. Shared arrays of
+/// kids can make a small file describe millions of pages, and the whole
+/// page list is built when the document is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageLimits {
+    /// Pages the document may have; one more fails the open with
+    /// [`LoadPdfError::TooManyPages`].
+    pub max_pages: usize,
+    /// Intermediate (`/Type /Pages`) nodes the walk may enter.
+    pub max_nodes: usize,
+    /// Entries of `/Kids` arrays the walk may look at in all, counted every
+    /// time an array is walked, so nodes sharing one array cannot multiply
+    /// the work.
+    pub max_kids: usize,
+}
+
+impl Default for PageLimits {
+    /// 5,000 pages, 100,000 nodes and 1,000,000 kids.
+    fn default() -> Self {
+        Self {
+            max_pages: 5_000,
+            max_nodes: 100_000,
+            max_kids: 1_000_000,
+        }
+    }
+}
+
 /// A structure holding the pages of a PDF document.
 pub struct Pages<'a> {
     pages: Vec<Page<'a>>,
@@ -49,30 +81,40 @@ impl<'a> Pages<'a> {
         pages_dict: &Dict<'a>,
         ctx: &ReaderContext<'a>,
         xref: &'a XRef,
-    ) -> Option<Self> {
+        limits: &PageLimits,
+    ) -> Result<Option<Self>, LoadPdfError> {
         let mut pages = vec![];
         let pages_ctx = PagesContext::new();
-        resolve_pages(pages_dict, &mut pages, pages_ctx, ctx)?;
+        if resolve_pages(pages_dict, &mut pages, pages_ctx, ctx, limits)?.is_none() {
+            return Ok(None);
+        }
 
-        Some(Self { pages, xref })
+        Ok(Some(Self { pages, xref }))
     }
 
-    pub(crate) fn new_brute_force(ctx: &ReaderContext<'a>, xref: &'a XRef) -> Option<Self> {
+    pub(crate) fn new_brute_force(
+        ctx: &ReaderContext<'a>,
+        xref: &'a XRef,
+        limits: &PageLimits,
+    ) -> Result<Option<Self>, LoadPdfError> {
         let mut pages = vec![];
 
         for object in xref.objects() {
             if let Some(dict) = object.into_dict()
                 && let Some(page) = Page::new(&dict, &PagesContext::new(), ctx, true)
             {
+                if pages.len() >= limits.max_pages {
+                    return Err(LoadPdfError::TooManyPages);
+                }
                 pages.push(page);
             }
         }
 
         if pages.is_empty() {
-            return None;
+            return Ok(None);
         }
 
-        Some(Self { pages, xref })
+        Ok(Some(Self { pages, xref }))
     }
 
     /// Return the xref table (of the document the pages belong to).
@@ -115,14 +157,20 @@ fn resolve_pages<'a>(
     entries: &mut Vec<Page<'a>>,
     ctx: PagesContext<'a>,
     reader_ctx: &ReaderContext<'a>,
-) -> Option<()> {
+    limits: &PageLimits,
+) -> Result<Option<()>, LoadPdfError> {
     let mut visited = FxHashSet::default();
+    let mut nodes = 0_usize;
+    let mut kids = 0_usize;
 
     if let Some(id) = pages_dict.obj_id() {
         visited.insert(id);
     }
 
-    let mut stack = vec![PageTreeFrame::new(pages_dict, ctx)?];
+    let Some(root) = PageTreeFrame::new(pages_dict, ctx) else {
+        return Ok(None);
+    };
+    let mut stack = vec![root];
 
     while let Some(frame) = stack.last_mut() {
         let Some(kid) = frame.kids.next() else {
@@ -130,6 +178,11 @@ fn resolve_pages<'a>(
 
             continue;
         };
+
+        kids += 1;
+        if kids > limits.max_kids {
+            return Err(LoadPdfError::PageTreeTooLarge);
+        }
 
         let dict = match kid {
             MaybeRef::Ref(id) => {
@@ -150,6 +203,10 @@ fn resolve_pages<'a>(
 
         match dict.get::<Name<'_>>(TYPE).as_deref() {
             Some(PAGES) => {
+                nodes += 1;
+                if nodes > limits.max_nodes {
+                    return Err(LoadPdfError::PageTreeTooLarge);
+                }
                 if let Some(child) = PageTreeFrame::new(&dict, frame.ctx.clone()) {
                     stack.push(child);
                 }
@@ -157,13 +214,16 @@ fn resolve_pages<'a>(
             // Lenient: treat a missing or unknown `Type` as a page (corpus 0083781).
             _ => {
                 if let Some(page) = Page::new(&dict, &frame.ctx, reader_ctx, false) {
+                    if entries.len() >= limits.max_pages {
+                        return Err(LoadPdfError::TooManyPages);
+                    }
                     entries.push(page);
                 }
             }
         }
     }
 
-    Some(())
+    Ok(Some(()))
 }
 
 /// The rotation of the page.
@@ -476,7 +536,8 @@ pub const A4: Rect = Rect {
 };
 
 pub(crate) mod cached {
-    use crate::page::Pages;
+    use crate::LoadPdfError;
+    use crate::page::{PageLimits, Pages};
     use crate::reader::ReaderContext;
     use crate::xref::XRef;
     use core::ops::Deref;
@@ -495,7 +556,7 @@ pub(crate) mod cached {
     }
 
     impl CachedPages {
-        pub(crate) fn new(xref: Arc<XRef>) -> Option<Self> {
+        pub(crate) fn new(xref: Arc<XRef>, limits: &PageLimits) -> Result<Self, LoadPdfError> {
             // SAFETY:
             // - The XRef's location is stable in memory:
             //   - We wrapped it in a `Arc` (or `Rc` in `no_std`), which implements `StableDeref`.
@@ -506,12 +567,20 @@ pub(crate) mod cached {
             let xref_reference: &'static XRef = unsafe { core::mem::transmute(xref.deref()) };
 
             let ctx = ReaderContext::new(xref_reference, false);
-            let pages = xref_reference
+            // A page tree past the limits fails the open: it does not fall
+            // back to the brute-force search.
+            let tree = xref_reference
                 .get_with(xref.trailer_data().pages_ref, &ctx)
-                .and_then(|p| Pages::new(&p, &ctx, xref_reference))
-                .or_else(|| Pages::new_brute_force(&ctx, xref_reference))?;
+                .map(|p| Pages::new(&p, &ctx, xref_reference, limits))
+                .transpose()?
+                .flatten();
+            let pages = match tree {
+                Some(pages) => pages,
+                None => Pages::new_brute_force(&ctx, xref_reference, limits)?
+                    .ok_or(LoadPdfError::Invalid)?,
+            };
 
-            Some(Self { pages, _xref: xref })
+            Ok(Self { pages, _xref: xref })
         }
 
         pub(crate) fn get(&self) -> &Pages<'_> {

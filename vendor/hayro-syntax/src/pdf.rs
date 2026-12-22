@@ -1,7 +1,10 @@
+// Modified for Teno: the page-tree walk is bounded (`PageLimits`,
+// `Pdf::new_with_limits`, two `LoadPdfError` variants). See TENO-PATCH.md.
+
 use crate::PdfData;
 use crate::object::Object;
-use crate::page::Pages;
 use crate::page::cached::CachedPages;
+use crate::page::{PageLimits, Pages};
 use crate::reader::Reader;
 use crate::sync::Arc;
 use crate::xref::{XRef, XRefError, fallback, root_xref};
@@ -24,6 +27,10 @@ pub enum LoadPdfError {
     Decryption(DecryptionError),
     /// The PDF was invalid or could not be parsed due to some other unknown reason.
     Invalid,
+    /// The page tree holds more pages than [`PageLimits::max_pages`].
+    TooManyPages,
+    /// The page tree has more nodes or kids than [`PageLimits`] allows.
+    PageTreeTooLarge,
 }
 
 impl core::fmt::Display for LoadPdfError {
@@ -31,6 +38,8 @@ impl core::fmt::Display for LoadPdfError {
         match self {
             Self::Decryption(_) => write!(f, "failed to decrypt PDF"),
             Self::Invalid => write!(f, "invalid PDF"),
+            Self::TooManyPages => write!(f, "too many pages"),
+            Self::PageTreeTooLarge => write!(f, "page tree too large"),
         }
     }
 }
@@ -39,7 +48,7 @@ impl core::error::Error for LoadPdfError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Decryption(e) => Some(e),
-            Self::Invalid => None,
+            Self::Invalid | Self::TooManyPages | Self::PageTreeTooLarge => None,
         }
     }
 }
@@ -56,7 +65,18 @@ impl Pdf {
         data: impl Into<PdfData>,
         password: &str,
     ) -> Result<Self, LoadPdfError> {
-        let data = data.into();
+        Self::load(data.into(), password, PageLimits::default())
+    }
+
+    /// Try to read the given PDF file, its page tree held to `limits`.
+    pub fn new_with_limits(
+        data: impl Into<PdfData>,
+        limits: PageLimits,
+    ) -> Result<Self, LoadPdfError> {
+        Self::load(data.into(), "", limits)
+    }
+
+    fn load(data: PdfData, password: &str, limits: PageLimits) -> Result<Self, LoadPdfError> {
         let password = password.as_bytes();
         let version = find_version(data.as_ref()).unwrap_or(PdfVersion::Pdf10);
         let xref = match root_xref(data.clone(), password) {
@@ -70,7 +90,7 @@ impl Pdf {
         };
         let xref = Arc::new(xref);
 
-        let pages = CachedPages::new(xref.clone()).ok_or(LoadPdfError::Invalid)?;
+        let pages = CachedPages::new(xref.clone(), &limits)?;
 
         Ok(Self {
             xref,

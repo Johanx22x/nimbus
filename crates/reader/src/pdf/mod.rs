@@ -37,6 +37,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use hayro::hayro_syntax::page::PageLimits;
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use image::ExtendedColorType;
 use image::ImageEncoder as _;
@@ -153,11 +154,26 @@ impl PdfSource {
             return Err(ReaderError::Protected);
         }
         guard::check_streams(&data, &pdf_limits)?;
-        let pdf = catch_unwind(AssertUnwindSafe(|| Pdf::new(data)))
+        // The library builds the whole page list while it opens the file;
+        // our patched copy stops the walk at the page limit and at its own
+        // node and kid limits (vendor/hayro-syntax/TENO-PATCH.md).
+        let page_limits = PageLimits {
+            max_pages: pdf_limits.max_pages,
+            ..PageLimits::default()
+        };
+        let pdf = catch_unwind(AssertUnwindSafe(|| Pdf::new_with_limits(data, page_limits)))
             .map_err(|_| ReaderError::MalformedPdf("the PDF library failed".into()))?
             .map_err(|e| match e {
                 LoadPdfError::Decryption(_) => ReaderError::Protected,
                 LoadPdfError::Invalid => ReaderError::MalformedPdf("not a readable PDF".into()),
+                // The walk stops at the first page past the limit.
+                LoadPdfError::TooManyPages => ReaderError::TooManyPages {
+                    count: pdf_limits.max_pages.saturating_add(1),
+                    limit: pdf_limits.max_pages,
+                },
+                LoadPdfError::PageTreeTooLarge => {
+                    ReaderError::MalformedPdf("the page tree is too large".into())
+                }
             })?;
         let count = catch_unwind(AssertUnwindSafe(|| pdf.pages().len()))
             .map_err(|_| ReaderError::MalformedPdf("the page tree is broken".into()))?;

@@ -158,10 +158,33 @@ decided, combining extraction and rendering:
   few megabytes would exhaust memory. Closing this needs a limit in
   hayro-syntax's page-tree walk (upstream, or a patched copy) or opening
   PDFs in a separate process with a memory limit; both are decisions of
-  their own.
+  their own. Closed on 2026-12-22 by a patched copy: see
+  "Implementation note".
 - Memory per open is the file (at most 1 GiB) plus the object streams
   the library decodes and keeps (within the guard's 4 GiB), and cover
   thumbnails open up to four books at once.
+
+## Implementation note
+
+- 2026-12-22, page-tree limit (`vendor/hayro-syntax/TENO-PATCH.md`):
+  the open High above is fixed. hayro-syntax 0.10.0 is vendored and
+  patched, as librqbit-tracker-comms is (ADR 0029), rather than opening
+  PDFs in a child process with a memory limit, which would need its own
+  protocol for pages. The walk that lists pages while the file opens
+  takes `PageLimits` (`Pdf::new_with_limits`): it fails once it would
+  keep more than `PdfLimits::max_pages` pages, enter more than 100,000
+  `/Pages` nodes or look at more than 1,000,000 `/Kids` entries, each
+  time a shared array is walked counting again; the search for pages
+  in a file without a usable page tree stops at the page limit too, and
+  a walk that fails on a limit does not fall back to it. Without limits
+  passed, the library's defaults (5,000 pages) apply. Too many pages is
+  `ReaderError::TooManyPages`, a tree too large `MalformedPdf`. A
+  generated 3 KB file of ten levels of ten shared kids (ten billion
+  pages listed upstream) is refused in under 0.1 s, and a 256 MiB object
+  stream of `<<>>` at the page limit; the memory left is the file and
+  the object stream the library decodes, as above. hayro-syntax is
+  built optimised in debug builds too (it skips every element of an
+  array it reads). Offering the limit upstream waits for the owner.
 
 ## What would reopen it
 

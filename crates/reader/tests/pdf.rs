@@ -671,3 +671,157 @@ fn an_inline_image_is_held_to_the_stream_cap() {
     let book = PdfSource::from_bytes(bytes, limits(4 << 20)).unwrap();
     assert!(book.read_page(0).is_ok());
 }
+
+/// A page tree `depth` levels deep where every level is one array of
+/// `width` direct dictionaries, all of them pointing at the next level's
+/// array: `width ^ depth` leaves from a file of a few kilobytes. The
+/// leaves are `leaf`.
+fn shared_kids(width: usize, depth: usize, leaf: &str) -> Vec<u8> {
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids 3 0 R /Count 1 >>".to_vec(),
+    ];
+    for level in 0..depth {
+        let item = if level + 1 == depth {
+            leaf.to_owned()
+        } else {
+            format!("<< /Type /Pages /Kids {} 0 R >>", objects.len() + 2)
+        };
+        objects.push(format!("[{}]", vec![item; width].join(" ")).into_bytes());
+    }
+    raw(&objects)
+}
+
+#[test]
+fn page_tree_nodes_sharing_one_array_are_refused_before_they_multiply() {
+    // The shape works: three levels of two are eight pages.
+    let page = "<< /Type /Page /MediaBox [0 0 1 1] >>";
+    assert_eq!(open(shared_kids(2, 3, page)).unwrap().len(), 8);
+    assert!(matches!(
+        open(shared_kids(2, 3, "0")),
+        Err(ReaderError::NoPages)
+    ));
+
+    // Ten levels of ten: ten billion pages upstream would try to list.
+    let bytes = shared_kids(10, 10, page);
+    assert!(bytes.len() < 4_096, "{} bytes", bytes.len());
+    let started = Instant::now();
+    assert!(matches!(
+        open(bytes),
+        Err(ReaderError::TooManyPages {
+            count: 5_001,
+            limit: 5_000
+        })
+    ));
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+
+    // Leaves that are not pages: the node and kid limits stop the walk.
+    let bytes = shared_kids(10, 10, "0");
+    let started = Instant::now();
+    assert!(matches!(open(bytes), Err(ReaderError::MalformedPdf(_))));
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+/// A PDF whose page tree's kids are object 4, stored in an object stream
+/// (object 3) as an array of `kid` `times` over; the cross-reference is a
+/// stream (object 5). Written in place, so a large array is in memory once.
+fn kids_in_an_object_stream(kid: &[u8], times: usize) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let header = b"4 0 ";
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (id, body) in [
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids 4 0 R /Count 1 >>".to_vec()),
+    ] {
+        offsets.push(out.len());
+        let _ = writeln!(out, "{id} 0 obj");
+        out.extend_from_slice(&body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    offsets.push(out.len());
+    let _ = write!(
+        out,
+        "3 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n",
+        header.len(),
+        header.len() + 2 + kid.len() * times
+    );
+    out.reserve(kid.len() * times + 1024);
+    out.extend_from_slice(header);
+    out.push(b'[');
+    for _ in 0..times {
+        out.extend_from_slice(kid);
+    }
+    out.push(b']');
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+    let xref = out.len();
+    // Type, field 2 (4 bytes), field 3 (2 bytes), for objects 0 to 5.
+    let mut entries = vec![0, 0, 0, 0, 0, 0xff, 0xff];
+    for &offset in &offsets {
+        entries.push(1);
+        entries.extend_from_slice(&u32::try_from(offset).unwrap().to_be_bytes());
+        entries.extend_from_slice(&[0, 0]);
+    }
+    entries.extend_from_slice(&[2, 0, 0, 0, 3, 0, 0]);
+    entries.push(1);
+    entries.extend_from_slice(&u32::try_from(xref).unwrap().to_be_bytes());
+    entries.extend_from_slice(&[0, 0]);
+    let _ = write!(
+        out,
+        "5 0 obj\n<< /Type /XRef /Size 6 /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n",
+        entries.len()
+    );
+    out.extend_from_slice(&entries);
+    let _ = write!(out, "\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n");
+    out
+}
+
+#[test]
+fn an_object_stream_of_empty_dictionaries_is_refused_at_the_page_limit() {
+    // The shape works: two empty dictionaries are two pages.
+    let book = open(kids_in_an_object_stream(b"<<>> ", 2)).unwrap();
+    assert_eq!(book.len(), 2);
+
+    // 256 MiB of `<<>>`, 64M pages upstream would list, held as stored so
+    // the test spends no time compressing it.
+    let bytes = kids_in_an_object_stream(b"<<>>", (256 << 20) / 4 - 16);
+    let started = Instant::now();
+    assert!(matches!(
+        open(bytes),
+        Err(ReaderError::TooManyPages {
+            count: 5_001,
+            limit: 5_000
+        })
+    ));
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+}
+
+#[test]
+fn pages_found_without_a_page_tree_are_limited_too() {
+    // No page tree: the library looks through every object for pages.
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 99 0 R >>".to_vec(),
+        stream("", b""),
+    ];
+    for _ in 0..6 {
+        objects.push(b"<< /Type /Page /MediaBox [0 0 1 1] /Contents 2 0 R >>".to_vec());
+    }
+    assert_eq!(open(raw(&objects)).unwrap().len(), 6);
+    let few = with_pdf(PdfLimits {
+        max_pages: 5,
+        ..PdfLimits::default()
+    });
+    assert!(matches!(
+        PdfSource::from_bytes(raw(&objects), few),
+        Err(ReaderError::TooManyPages { count: 6, limit: 5 })
+    ));
+}
+
+#[test]
+fn a_normal_two_hundred_page_volume_still_opens() {
+    let pages: Vec<PdfPage> = (0..200).map(|_| PdfPage::Vector).collect();
+    let book = open(pdf(&pages, PdfOptions::default())).unwrap();
+    assert_eq!(book.len(), 200);
+    assert!(book.read_page(199).is_ok());
+}
