@@ -21,7 +21,9 @@
 //!   one (DNS rebinding) cannot slip through. One address of the wrong
 //!   kind refuses the whole answer;
 //! - redirects are followed by hand, at most [`MAX_REDIRECTS`], each
-//!   under the same rules and none to another scheme;
+//!   under the same rules and none to another scheme; for a local feed's
+//!   torrent link, a redirect off the feed's origin follows the public
+//!   rules instead ([`Client::get_or_elsewhere`]);
 //! - connect, per-read and total timeouts, the total covering every
 //!   redirect and the body;
 //! - the body capped while it streams, whatever `Content-Length` says;
@@ -350,9 +352,33 @@ impl Client {
     /// GETs `url`, following redirects under the rules, and returns the
     /// body, or for [`Expect::Torrent`] the magnet link a redirect led to.
     pub fn get(&self, url: &Url, expect: Expect) -> Result<Fetched, SearchError> {
+        self.get_or_elsewhere(url, expect, None)
+    }
+
+    /// As [`Client::get`], but a redirect off `url`'s origin is followed
+    /// by `elsewhere` (with its rules) instead, sharing the redirect count
+    /// and the total timeout. A local feed's torrent links take this
+    /// path: its own origin is the user's, while where a download
+    /// redirects to is whatever the remote item said.
+    pub fn get_or_elsewhere(
+        &self,
+        url: &Url,
+        expect: Expect,
+        elsewhere: Option<&Self>,
+    ) -> Result<Fetched, SearchError> {
         let deadline = Instant::now().checked_add(cap(self.limits.total_timeout));
-        let mut current = url.clone();
-        let mut redirects = 0;
+        self.follow(url.clone(), expect, deadline, 0, elsewhere)
+    }
+
+    fn follow(
+        &self,
+        mut current: Url,
+        expect: Expect,
+        deadline: Option<Instant>,
+        mut redirects: u32,
+        elsewhere: Option<&Self>,
+    ) -> Result<Fetched, SearchError> {
+        let origin = current.origin();
         loop {
             self.rules.check_url(&current)?;
             let left =
@@ -395,6 +421,11 @@ impl Client {
                     .map_err(|_| SearchError::Redirect(RedirectError::Invalid))?;
                 if next.scheme() != current.scheme() {
                     return Err(SearchError::Redirect(RedirectError::SchemeChanged));
+                }
+                if let Some(other) = elsewhere
+                    && next.origin() != origin
+                {
+                    return other.follow(next, expect, deadline, redirects, None);
                 }
                 current = next;
                 continue;

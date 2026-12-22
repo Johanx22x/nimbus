@@ -633,12 +633,16 @@ impl Feed for HttpFeed {
         let url = Url::parse(url.expose()).map_err(|_| SearchError::BadUrl)?;
         // The feed's own origin goes through the feed's rules; any other
         // origin is a public https host, as the link rules required.
+        // A redirect off the feed's own origin is a link from elsewhere
+        // too: it goes out under the public rules as well.
         let own = url.origin().ascii_serialization() == self.config.template.origin();
-        let client = match &self.public {
-            Some(public) if !own => public,
-            _ => &self.client,
-        };
-        let fetched = self.in_turn(|| client.get(&url, Expect::Torrent))?;
+        let fetched = self.in_turn(|| match &self.public {
+            Some(public) if !own => public.get(&url, Expect::Torrent),
+            public => self
+                .client
+                .get_or_elsewhere(&url, Expect::Torrent, public.as_ref()),
+        });
+        let fetched = fetched?;
         match fetched {
             Fetched::Body(bytes) if bytes.first() == Some(&b'd') => Ok(TorrentFile::Bytes(bytes)),
             Fetched::Body(_) => Err(SearchError::NotATorrent),

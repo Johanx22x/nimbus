@@ -916,3 +916,44 @@ fn requests_to_one_feed_are_spaced_out() {
     assert!(start.elapsed() < Duration::from_millis(300));
     assert_eq!(server.hits(), 4);
 }
+
+#[test]
+fn a_local_feeds_torrent_redirects_elsewhere_follow_the_public_rules() {
+    // A local indexer proxy often redirects a download to whatever the
+    // remote indexer's item said: that is a link from the internet, so
+    // off the feed's own origin it gets the link rules' public request,
+    // never the local network.
+    let lan = Server::start(|_| Reply::ok("application/x-bittorrent", TORRENT));
+    let lan_name = format!("http://localhost:{}/x.torrent", lan.addr.port());
+    let lan_addr = format!("{}/x.torrent", lan.base());
+    let server = Server::start(move |target| match target {
+        "/dl/name" => Reply::redirect(&lan_name),
+        "/dl/addr" => Reply::redirect(&lan_addr),
+        "/dl/ok" => Reply::ok("application/x-bittorrent", TORRENT),
+        "/dl/hop" => Reply::redirect("/dl/ok"),
+        _ => Reply::status(404),
+    });
+    // Plain http allowed on both clients, so only the network decides.
+    let test = TestNet {
+        plain_http: true,
+        ..TestNet::default()
+    };
+    let feed = HttpFeed::with_test_net(
+        config(&format!("{}/rss", server.base()), LOCAL),
+        Limiter::default(),
+        limits(),
+        test,
+    )
+    .unwrap();
+    let get = |path: &str| feed.torrent(&TorrentUrl::new(format!("{}{path}", server.base()), None));
+    assert_eq!(get("/dl/name").unwrap_err(), SearchError::LocalAddress);
+    assert_eq!(get("/dl/addr").unwrap_err(), SearchError::LocalAddress);
+    assert_eq!(lan.hits(), 0, "the other LAN server is never asked");
+    // Redirects on the feed's own origin still go through its own rules.
+    assert_eq!(
+        get("/dl/hop").unwrap(),
+        TorrentFile::Bytes(TORRENT.to_vec())
+    );
+    // A feed search is the user's own address: its redirects keep the
+    // feed's network (see redirects_are_bounded_...).
+}
