@@ -8,6 +8,8 @@
 
 use std::time::SystemTime;
 
+use domain::entry::EntryChange;
+
 use fluent_bundle::FluentArgs;
 use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
@@ -15,12 +17,16 @@ use gpui::{
     prelude::FluentBuilder as _, px, relative,
 };
 use jiff::tz::TimeZone;
+use tracker::sync::WorkKey as RemoteKey;
 
 use super::{HomeView, clock, shade, weekday};
 use crate::{
     i18n::Translate,
     nav::{MediaKind, Route},
-    services::home::{self, AiringCard, ProgressCard, When},
+    services::{
+        Services,
+        home::{self, AiringCard, ProgressCard, When},
+    },
     theme::Theme,
     ui::{
         Navigate, cover, cover_row,
@@ -46,6 +52,41 @@ const GRID_GAP_Y: Pixels = px(14.0);
 const PAIR_GAP: Pixels = px(40.0);
 /// The narrowest an in-progress card gets beside the other grid.
 const GRID_MIN: Pixels = px(84.0);
+
+/// What the "+1" on an in-progress card can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlusOne {
+    /// One more episode or chapter can be marked.
+    Ready,
+    /// The progress is at the work's known length.
+    Done,
+}
+
+/// The "+1" of `key`'s card: `None` when its entry cannot be edited now
+/// (signed out, not listed, hidden, a removal queued, no tracker).
+pub(super) fn plus_one(services: &Services, key: RemoteKey) -> Option<PlusOne> {
+    services.can_edit(key).ok()?;
+    let view = services.entry_view(key)?;
+    let next = EntryChange::Progress(view.values.progress.saturating_add(1));
+    Some(
+        if domain::entry::check(&next, view.facts, &view.lists, view.format).is_ok() {
+            PlusOne::Ready
+        } else {
+            PlusOne::Done
+        },
+    )
+}
+
+/// Marks one more episode or chapter of `key`: one edit, shown at once.
+/// A refusal at once leaves the card as it was; a later one rolls the
+/// entry back in the services.
+fn add_one(services: &mut Services, key: RemoteKey, cx: &mut Context<Services>) {
+    let Some(view) = services.entry_view(key) else {
+        return;
+    };
+    let next = view.values.progress.saturating_add(1);
+    let _ = services.edit_entry(key, &EntryChange::Progress(next), cx);
+}
 
 /// Whether the two in-progress grids fit side by side in `width`: six
 /// cards of 84 px each. Narrower, they stack.
@@ -404,6 +445,71 @@ impl HomeView {
         }
     }
 
+    /// The "+1" pill in the cover's top right corner, shown on hover:
+    /// a click marks one more episode or chapter; at the work's length
+    /// it is dimmed and says why.
+    #[allow(clippy::too_many_arguments)] // The card's place, its work and its look.
+    fn plus_button(
+        &self,
+        name: &'static str,
+        ix: usize,
+        key: RemoteKey,
+        state: PlusOne,
+        tab: MediaKind,
+        group: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let c = theme.colors;
+        let ready = state == PlusOne::Ready;
+        let tip = match (ready, tab) {
+            (true, MediaKind::Anime) => "home-plus-one-anime",
+            (true, MediaKind::Manga) => "home-plus-one-manga",
+            (false, MediaKind::Anime) => "home-plus-one-done-anime",
+            (false, MediaKind::Manga) => "home-plus-one-done-manga",
+        };
+        let pill = div()
+            .id(("ip-plus", ix))
+            .debug_selector(move || {
+                if ready {
+                    format!("{name}-plus-{ix}")
+                } else {
+                    format!("{name}-plus-done-{ix}")
+                }
+            })
+            .absolute()
+            .top(px(6.0))
+            .right(px(6.0))
+            .h(px(24.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .bg(if ready { c.accent } else { c.overlay })
+            .text_size(theme.text.caption)
+            .font_weight(theme.weights.bold)
+            .text_color(if ready { c.on_accent } else { c.text_muted })
+            .opacity(0.0)
+            .group_hover(group.clone(), move |s| {
+                s.opacity(if ready { 1.0 } else { 0.6 })
+            })
+            .tooltip(crate::ui::activity::tooltip(cx.t(tip)))
+            .child(cx.t("home-plus-one"));
+        if !ready {
+            // Dimmed, and a click on it does not open the work either.
+            return pill
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .into_any_element();
+        }
+        let services = self.services.clone();
+        pill.cursor_pointer()
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                services.update(cx, |s, cx| add_one(s, key, cx));
+            })
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_lines)] // The card's layout tree, top to bottom.
     fn progress_card(
         &self,
@@ -467,6 +573,10 @@ impl HomeView {
                 }))
                 .child(icon(Icon::Play, 14.0, c.on_accent))
         });
+        let plus = item
+            .remote
+            .and_then(|key| Some((key, plus_one(self.services.read(cx), key)?)))
+            .map(|(key, state)| self.plus_button(name, ix, key, state, item.tab, &group, cx));
         let cover = div()
             .relative()
             .flex_none()
@@ -502,7 +612,8 @@ impl HomeView {
                     .child(count),
             )
             .when_some(fraction, |d, f| d.child(cover_bar(f, &theme)))
-            .children(play_button);
+            .children(play_button)
+            .children(plus);
         crate::ui::focusable(
             div()
                 .id((name, ix))

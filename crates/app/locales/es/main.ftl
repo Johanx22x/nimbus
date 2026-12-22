@@ -597,6 +597,11 @@ home-progress-new = { $count ->
     [one] 1 nuevo
    *[other] { $count } nuevos
 }
+home-plus-one = +1
+home-plus-one-anime = Un episodio más visto
+home-plus-one-manga = Un capítulo más leído
+home-plus-one-done-anime = Todos los episodios están vistos
+home-plus-one-done-manga = Todos los capítulos están leídos
 home-section-airing = En emisión
 home-section-anime-progress = Anime en curso
 home-section-manga-progress = Manga en curso
