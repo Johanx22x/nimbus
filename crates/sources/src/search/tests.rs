@@ -957,3 +957,49 @@ fn a_local_feeds_torrent_redirects_elsewhere_follow_the_public_rules() {
     // A feed search is the user's own address: its redirects keep the
     // feed's network (see redirects_are_bounded_...).
 }
+
+#[test]
+fn server_text_in_caps_and_types_is_redacted() {
+    let server = Server::start(|target| {
+        if target.starts_with("/api?t=caps") {
+            Reply::ok(
+                "application/xml",
+                format!(
+                    "<caps><server title=\"Example Indexer {KEY}\"/>\
+                     <searching><search available=\"yes\" supportedParams=\"q,{KEY}\"/>\
+                     </searching><categories><category id=\"7000\" name=\"Books {KEY}\">\
+                     <subcat id=\"7030\" name=\"Comics {KEY_ENCODED}\"/></category>\
+                     </categories></caps>"
+                ),
+            )
+        } else {
+            Reply::ok("text/x-fictional-key0042", "x")
+        }
+    });
+    // A key made only of lowercase token characters, so it survives
+    // `shown_type`.
+    let token_key = ApiKey::new("fictional-key0042").unwrap();
+    let mut cfg = config(
+        &format!(
+            "{}/api?t=search&q={{query}}&apikey={{apikey}}",
+            server.base()
+        ),
+        LOCAL,
+    );
+    cfg.kind = FeedKind::Torznab;
+    let feed = HttpFeed::new(cfg.clone(), Limiter::default(), limits()).unwrap();
+    let caps = feed.caps().unwrap().unwrap();
+    let printed = format!("{caps:?}");
+    assert!(!printed.contains("FICTIONAL"), "{printed}");
+    assert!(!printed.contains("0042"), "{printed}");
+    assert_eq!(
+        caps.server_title.as_deref(),
+        Some("Example Indexer <redacted>")
+    );
+
+    cfg.api_key = Some(token_key);
+    let feed = HttpFeed::new(cfg, Limiter::default(), limits()).unwrap();
+    let e = feed.search(&q()).unwrap_err();
+    assert!(matches!(e, SearchError::ContentType(_)), "{e:?}");
+    assert!(!format!("{e} {e:?}").contains("fictional-key0042"), "{e:?}");
+}

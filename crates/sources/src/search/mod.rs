@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use crate::Limits;
-use crate::feed::{self, Caps, FeedError, FeedItem, FeedKind};
+use crate::feed::{self, Caps, CapsCategory, FeedError, FeedItem, FeedKind};
 use domain::magnet::Magnet;
 
 use crate::link::{self, DropCounts, ReleaseLink, TorrentUrl};
@@ -541,7 +541,8 @@ impl HttpFeed {
             .expand(&values)
             .map_err(SearchError::Template)?;
         let url = Url::parse(expanded.expose()).map_err(|_| SearchError::BadUrl)?;
-        let body = match self.in_turn(|| self.client.get(&url, Expect::Feed))? {
+        let fetched = self.in_turn(|| self.client.get(&url, Expect::Feed));
+        let body = match fetched.map_err(|e| self.scrub_error(e))? {
             Fetched::Body(body) => body,
             Fetched::Magnet(_) => return Err(SearchError::Connection),
         };
@@ -585,12 +586,62 @@ impl HttpFeed {
 
     fn fetch_caps(&self) -> Result<Caps, SearchError> {
         let url = self.caps_url()?;
-        let body = match self.in_turn(|| self.client.get(&url, Expect::Feed))? {
+        let key = self.config.api_key.as_ref();
+        let fetched = self.in_turn(|| self.client.get(&url, Expect::Feed));
+        let body = match fetched.map_err(|e| self.scrub_error(e))? {
             Fetched::Body(body) => body,
             Fetched::Magnet(_) => return Err(SearchError::Connection),
         };
         feed::parse_caps(&body, &self.parse)
-            .map_err(|e| feed_error(e, self.config.api_key.as_ref()))
+            .map(|caps| scrub_caps(caps, key))
+            .map_err(|e| feed_error(e, key))
+    }
+
+    /// `e` with the key taken out of the server's text it may carry (a
+    /// `Content-Type`, lower-cased).
+    fn scrub_error(&self, e: SearchError) -> SearchError {
+        match e {
+            SearchError::ContentType(shown) => {
+                SearchError::ContentType(scrub_folded(&shown, self.config.api_key.as_ref()))
+            }
+            other => other,
+        }
+    }
+}
+
+/// A capabilities answer with `key` redacted from its text; modes and
+/// parameters come lower-cased, so the key is also looked for that way.
+fn scrub_caps(mut caps: Caps, key: Option<&ApiKey>) -> Caps {
+    fn categories(list: &mut [CapsCategory], key: Option<&ApiKey>) {
+        for c in list {
+            c.name = scrub_folded(&c.name, key);
+            categories(&mut c.subcategories, key);
+        }
+    }
+    if key.is_none() {
+        return caps;
+    }
+    caps.server_title = caps.server_title.map(|t| scrub_folded(&t, key));
+    for search in &mut caps.searches {
+        search.mode = scrub_folded(&search.mode, key);
+        for p in &mut search.params {
+            *p = scrub_folded(p, key);
+        }
+    }
+    categories(&mut caps.categories, key);
+    caps
+}
+
+/// [`scrub`], then the same for the key in lower case, for text the
+/// parser or the client lower-cased.
+fn scrub_folded(text: &str, key: Option<&ApiKey>) -> String {
+    let Some(k) = key else {
+        return text.to_owned();
+    };
+    let once = redact(text, k);
+    match ApiKey::new(&k.expose().to_ascii_lowercase()) {
+        Ok(lower) => redact(&once, &lower),
+        Err(_) => once,
     }
 }
 
@@ -642,7 +693,7 @@ impl Feed for HttpFeed {
                 .client
                 .get_or_elsewhere(&url, Expect::Torrent, public.as_ref()),
         });
-        let fetched = fetched?;
+        let fetched = fetched.map_err(|e| self.scrub_error(e))?;
         match fetched {
             Fetched::Body(bytes) if bytes.first() == Some(&b'd') => Ok(TorrentFile::Bytes(bytes)),
             Fetched::Body(_) => Err(SearchError::NotATorrent),
