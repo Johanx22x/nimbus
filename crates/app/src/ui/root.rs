@@ -347,7 +347,7 @@ impl AppRoot {
     }
 
     /// An episode started into the stream cache from "Find episodes":
-    /// the dialogs close, and the playback service streams it from here.
+    /// the dialogs close, and the playback service streams it.
     pub fn play_started(
         &mut self,
         started: PlayStarted,
@@ -355,6 +355,11 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.leave_find(false, window, cx);
+        let (companions, title) = (started.companions(), started.title(cx));
+        let (download, file) = (started.download, started.files.video);
+        self.services.update(cx, |s, cx| {
+            s.play_stream(download, file, companions, title, cx);
+        });
         self.play_started = Some(started);
         cx.notify();
     }
@@ -2052,6 +2057,9 @@ mod tests {
             assert!(r.file_selection().is_none() && r.find_episodes().is_none());
             assert_eq!(r.last_play_started(), Some(&started));
         });
+        // It went to the player: this root has none, so it says so.
+        let failed = root.read_with(cx, |r, cx| r.services.read(cx).play_failed().is_some());
+        assert!(failed, "the stream was handed to the playback service");
     }
 
     #[gpui::test]

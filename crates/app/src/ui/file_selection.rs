@@ -138,6 +138,39 @@ pub struct PlayStarted {
     pub release_title: String,
 }
 
+impl PlayStarted {
+    /// What the player shows it as: the work and the episode
+    /// ("Example Anime · Episode 4"), else the release's title.
+    #[must_use]
+    pub fn title(&self, cx: &App) -> String {
+        let episode = self.files.episode.map(|n| {
+            let mut a = fluent_bundle::FluentArgs::new();
+            a.set("number", n.to_string());
+            cx.t_args("find-ep-episode", &a).to_string()
+        });
+        match (&self.work_title, episode) {
+            (Some(work), Some(episode)) => format!("{work} · {episode}"),
+            (Some(work), None) => work.clone(),
+            (None, _) => self.release_title.clone(),
+        }
+    }
+
+    /// Its companions as the player takes them.
+    #[must_use]
+    pub fn companions(&self) -> Vec<crate::services::playback::StreamedCompanion> {
+        self.files
+            .companions
+            .iter()
+            .map(|c| crate::services::playback::StreamedCompanion {
+                file: c.file,
+                role: c.role,
+                language: c.tag.clone(),
+                label: c.label.clone(),
+            })
+            .collect()
+    }
+}
+
 /// A row of an anime torrent's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnimeRow {

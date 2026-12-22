@@ -1235,6 +1235,8 @@ mod anime {
         assert_eq!(started.files.companions, Vec::new());
         assert_eq!(started.files.fonts, [5, 6]);
         assert_eq!(started.work_title.as_deref(), Some("Example Anime"));
+        let title = d.cx.update(|_, cx| started.title(cx));
+        assert_eq!(title, "Example Anime · Episode 6");
         let stored = downloads.store.download(started.download).unwrap().unwrap();
         assert_eq!(stored.purpose, DownloadPurpose::Cache);
         let files = downloads.store.download_files(started.download).unwrap();
@@ -1267,6 +1269,20 @@ mod anime {
         };
         assert_eq!(started.files.video, 0);
         assert_eq!(started.files.episode, Some(ep(4)));
+        let played = started.companions();
+        assert_eq!(played.len(), 1);
+        assert_eq!(played[0].file, 1);
+        assert_eq!(played[0].role, domain::library::CompanionRole::Subtitle);
+        assert_eq!(played[0].language.as_deref(), Some("en"));
+        assert_eq!(played[0].label, None);
+        // With no work title the release names it; with no episode, the
+        // work alone.
+        let mut plain = (**started).clone();
+        plain.work_title = None;
+        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), plain.release_title);
+        plain.work_title = Some("Example Anime".into());
+        plain.files.episode = None;
+        assert_eq!(d.cx.update(|_, cx| plain.title(cx)), "Example Anime");
         assert_eq!(
             started
                 .files
