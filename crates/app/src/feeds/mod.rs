@@ -2,20 +2,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Feeds the user adds (ADR 0018): the `feeds.toml` file ([`config`]),
-//! the checks on URL templates ([`template`]) and the API keys in the
-//! keyring ([`keys`]).
+//! the checks on URL templates ([`template`]), the API keys in the
+//! keyring ([`keys`]), and the three wired to the fetcher ([`service`]).
 //!
 //! The app ships no feed, suggests none and names none (ADR 0004): every
 //! feed here is one the user typed in.
 
 pub mod config;
 pub mod keys;
+pub mod service;
 pub mod template;
 
 pub use config::{
     Feed, FeedDraft, FeedError, FeedId, FeedKind, FeedMedia, FeedsStore, FileState, SaveError,
 };
 pub use keys::{ApiKey, FeedKeys, KeyError, REDACTED, SecretUrl, parse_key, redact};
+pub use service::{FeedsService, KeyEdit};
 pub use template::{Placeholder, TemplateError, Transport, UrlTemplate};
 
 /// Why [`delete_feed`] did not finish.
