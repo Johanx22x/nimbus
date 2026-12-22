@@ -249,24 +249,7 @@ impl Root {
         if !torrent.exists() {
             write_atomic(&dir, &torrent, &saved.metainfo.to_torrent())?;
         }
-        let mut text = String::new();
-        text.push_str(STATE_HEADER);
-        text.push('\n');
-        text.push_str("selected");
-        for i in &saved.selected {
-            text.push(' ');
-            text.push_str(&i.to_string());
-        }
-        text.push('\n');
-        text.push_str(if saved.paused {
-            "paused 1\n"
-        } else {
-            "paused 0\n"
-        });
-        let _ = writeln!(text, "uploaded {}", saved.uploaded);
-        let _ = writeln!(text, "seeding {}", saved.seeding.as_secs());
-        let _ = writeln!(text, "limits {}", limits_text(saved.limits));
-        let _ = writeln!(text, "finished {}", finished_text(saved.finished));
+        let text = state_text(saved);
         write_atomic(&dir, &dir.join(format!("{hash}.state")), text.as_bytes())
     }
 
@@ -320,67 +303,101 @@ impl Root {
     fn read_saved(&self, hash: InfoHash) -> Option<Saved> {
         let dir = self.state_dir();
         let text = read_capped(&dir.join(format!("{hash}.state")), MAX_STATE_BYTES)?;
-        let text = String::from_utf8(text).ok()?;
         let bytes = read_capped(
             &dir.join(format!("{hash}.torrent")),
-            u64::try_from(Limits::DEFAULT.max_bytes).ok()? + 64 * 1024,
+            u64::try_from(SAVED_TORRENT_LIMITS.max_bytes).ok()?,
         )?;
-        // Read back as untrusted as the first time.
-        let metainfo = Metainfo::from_torrent_with(
-            &bytes,
-            &Limits {
-                max_bytes: Limits::DEFAULT.max_bytes + 64 * 1024,
-                ..Limits::DEFAULT
-            },
-        )
-        .ok()?;
+        let metainfo = read_torrent(&bytes)?;
         if metainfo.info_hashes.primary() != hash {
             return None;
         }
-        let mut lines = text.lines();
-        let v1 = match lines.next()? {
-            STATE_HEADER => false,
-            STATE_HEADER_V1 => true,
-            _ => return None,
-        };
-        let selected: Vec<usize> = lines
-            .next()?
-            .strip_prefix("selected")?
-            .split_ascii_whitespace()
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .ok()?;
-        let paused = match lines.next()? {
-            "paused 0" => false,
-            "paused 1" => true,
-            _ => return None,
-        };
-        let (uploaded, seeding, limits, finished) = if v1 {
-            (0, Duration::ZERO, None, None)
-        } else {
-            let uploaded = lines.next()?.strip_prefix("uploaded ")?.parse().ok()?;
-            let seeding = lines.next()?.strip_prefix("seeding ")?.parse().ok()?;
-            let limits = parse_limits(lines.next()?.strip_prefix("limits ")?).ok()?;
-            let finished = parse_finished(lines.next()?.strip_prefix("finished ")?).ok()?;
-            (uploaded, Duration::from_secs(seeding), limits, finished)
-        };
-        if lines.next().is_some() {
-            return None;
-        }
-        let checked = crate::engine::check_selection(&metainfo, &selected).ok()?;
-        if checked != selected {
-            return None;
-        }
-        Some(Saved {
-            metainfo,
-            selected,
-            paused,
-            uploaded,
-            seeding,
-            limits,
-            finished,
-        })
+        parse_state(&text, metainfo)
     }
+}
+
+/// The caps a saved .torrent is read back under: the defaults, with room
+/// for the trackers [`Metainfo::to_torrent`] adds.
+const SAVED_TORRENT_LIMITS: Limits = Limits {
+    max_bytes: Limits::DEFAULT.max_bytes + 64 * 1024,
+    ..Limits::DEFAULT
+};
+
+/// A saved .torrent, read back as untrusted as the first time.
+pub(crate) fn read_torrent(bytes: &[u8]) -> Option<Metainfo> {
+    Metainfo::from_torrent_with(bytes, &SAVED_TORRENT_LIMITS).ok()
+}
+
+/// The state file [`Root::save`] writes for `saved`.
+pub(crate) fn state_text(saved: &Saved) -> String {
+    let mut text = String::new();
+    text.push_str(STATE_HEADER);
+    text.push('\n');
+    text.push_str("selected");
+    for i in &saved.selected {
+        text.push(' ');
+        text.push_str(&i.to_string());
+    }
+    text.push('\n');
+    text.push_str(if saved.paused {
+        "paused 1\n"
+    } else {
+        "paused 0\n"
+    });
+    let _ = writeln!(text, "uploaded {}", saved.uploaded);
+    let _ = writeln!(text, "seeding {}", saved.seeding.as_secs());
+    let _ = writeln!(text, "limits {}", limits_text(saved.limits));
+    let _ = writeln!(text, "finished {}", finished_text(saved.finished));
+    text
+}
+
+/// A state file read back for `metainfo`, in format 1 or 2; `None` when
+/// anything in it is odd, since it is not guessed at. The selection must
+/// be one [`crate::engine::check_selection`] accepts as it stands.
+pub(crate) fn parse_state(text: &[u8], metainfo: Metainfo) -> Option<Saved> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut lines = text.lines();
+    let v1 = match lines.next()? {
+        STATE_HEADER => false,
+        STATE_HEADER_V1 => true,
+        _ => return None,
+    };
+    let selected: Vec<usize> = lines
+        .next()?
+        .strip_prefix("selected")?
+        .split_ascii_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let paused = match lines.next()? {
+        "paused 0" => false,
+        "paused 1" => true,
+        _ => return None,
+    };
+    let (uploaded, seeding, limits, finished) = if v1 {
+        (0, Duration::ZERO, None, None)
+    } else {
+        let uploaded = lines.next()?.strip_prefix("uploaded ")?.parse().ok()?;
+        let seeding = lines.next()?.strip_prefix("seeding ")?.parse().ok()?;
+        let limits = parse_limits(lines.next()?.strip_prefix("limits ")?).ok()?;
+        let finished = parse_finished(lines.next()?.strip_prefix("finished ")?).ok()?;
+        (uploaded, Duration::from_secs(seeding), limits, finished)
+    };
+    if lines.next().is_some() {
+        return None;
+    }
+    let checked = crate::engine::check_selection(&metainfo, &selected).ok()?;
+    if checked != selected {
+        return None;
+    }
+    Some(Saved {
+        metainfo,
+        selected,
+        paused,
+        uploaded,
+        seeding,
+        limits,
+        finished,
+    })
 }
 
 /// `default`, or `<ratio in hundredths or -> <seconds or ->`.

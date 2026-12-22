@@ -41,3 +41,40 @@ pub use engine::{
 };
 pub use seeding::{Clock, Ratio, SeedEnd, SeedLimits, SystemClock, seeding_done};
 pub use session::{Session, SessionConfig};
+
+/// Entry points for the fuzz targets (`fuzz/`), built only under
+/// `cargo fuzz`, which sets `--cfg fuzzing`. Not an API.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    use crate::metainfo::Metainfo;
+
+    /// What a state file read back to.
+    #[derive(Debug)]
+    pub struct State {
+        /// The saved .torrent, validated.
+        pub metainfo: Metainfo,
+        /// The selected files.
+        pub selected: Vec<usize>,
+        /// Whether the state written back for it, with its .torrent as
+        /// [`Metainfo::to_torrent`] saves it, reads back the same, as the
+        /// next start reads it.
+        pub round_trips: bool,
+    }
+
+    /// A saved .torrent and its state file, read as the engine reads them
+    /// on start (the info hash in the file names aside).
+    #[must_use]
+    pub fn read_state(torrent: &[u8], state: &[u8]) -> Option<State> {
+        let metainfo = crate::root::read_torrent(torrent)?;
+        let saved = crate::root::parse_state(state, metainfo)?;
+        let round_trips = crate::root::read_torrent(&saved.metainfo.to_torrent())
+            .and_then(|m| crate::root::parse_state(crate::root::state_text(&saved).as_bytes(), m))
+            .is_some_and(|again| again == saved);
+        Some(State {
+            metainfo: saved.metainfo,
+            selected: saved.selected,
+            round_trips,
+        })
+    }
+}
