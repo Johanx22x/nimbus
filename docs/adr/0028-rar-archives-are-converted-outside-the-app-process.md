@@ -187,3 +187,11 @@ are C, and a crafted file can aim at them.
   `bsdtar`; they skip, saying so, when `bsdtar` or bubblewrap is
   missing. A shell script stands in for `bsdtar` to test the deadline,
   bad output, the environment and the path checks.
+- 2026-12-22 (`m2/polish-c`): the cancel on removal is asked on every
+  entry of both runs; the store is read for it at most every tenth of a
+  second (`repack::throttled`), the first entry always. A run blocked
+  inside one entry, as a large entry of a solid archive being
+  decompressed, stops at the next entry or at the deadline. Running
+  without a sandbox is logged at warn level, once a session (the tool
+  found is kept), with why bubblewrap is not used; Settings → Library
+  then says "Archives are repacked without a sandbox".

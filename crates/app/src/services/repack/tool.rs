@@ -98,6 +98,7 @@ impl Tool {
         let Some(program) = program else {
             return Err(first.unwrap_or(ToolError::Missing));
         };
+        let mut why = None;
         for candidate in BWRAP {
             match Self::sandboxed(&program, Path::new(candidate)) {
                 Ok(tool) => {
@@ -105,10 +106,16 @@ impl Tool {
                     return Ok(tool);
                 }
                 Err(ToolError::Missing) => {}
-                Err(e) => tracing::debug!("bubblewrap is not used: {e}"),
+                Err(e) => {
+                    why.get_or_insert(e);
+                }
             }
         }
-        tracing::debug!("archives are read by bsdtar without a sandbox");
+        // Found once a session (`Repacker::system` keeps it), so said once.
+        tracing::warn!(
+            "archives are repacked by bsdtar without a sandbox: {}",
+            sandbox_reason(why)
+        );
         Ok(Self {
             program,
             sandbox: None,
@@ -248,6 +255,19 @@ impl Tool {
         };
         super::prepare(&mut command);
         command
+    }
+}
+
+/// Why bubblewrap is not used, from the first candidate's error
+/// (`None`: none is installed).
+pub(super) fn sandbox_reason(error: Option<ToolError>) -> &'static str {
+    match error {
+        None | Some(ToolError::Missing) => "bubblewrap is not installed",
+        Some(ToolError::NotExecutable) => "bubblewrap is not an executable file",
+        Some(ToolError::Unsafe) => {
+            "bubblewrap, or a folder it is in, can be changed by other users"
+        }
+        Some(ToolError::SandboxFailed) => "bubblewrap could not run bsdtar",
     }
 }
 

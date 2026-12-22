@@ -442,6 +442,7 @@ language-en = English
 language-es = Español
 settings-tracker = Tracker
 settings-library = Carpetas de la biblioteca
+settings-repack-unsandboxed = Los archivos comprimidos se reempaquetan sin aislamiento
 settings-reader = Lector
 settings-player = Reproductor
 settings-feeds = Fuentes

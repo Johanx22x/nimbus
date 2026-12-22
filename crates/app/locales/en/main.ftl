@@ -439,6 +439,7 @@ language-en = English
 language-es = Español
 settings-tracker = Tracker
 settings-library = Library folders
+settings-repack-unsandboxed = Archives are repacked without a sandbox
 settings-reader = Reader
 settings-player = Player
 settings-feeds = Feeds
