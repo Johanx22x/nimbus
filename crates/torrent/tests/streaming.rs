@@ -23,8 +23,8 @@ use torrent::fake::FakeEngine;
 use torrent::metainfo::Metainfo;
 use torrent::{
     AddRequest, Cancel, Engine, EngineError, InspectOptions, NetworkSettings, RateLimits,
-    RemoveData, RootKind, Roots, Session, SessionConfig, Source, StreamHandle, StreamPhase,
-    TorrentState,
+    RemoveData, RootKind, Roots, SeedLimits, Session, SessionConfig, Source, StreamHandle,
+    StreamPhase, TorrentState,
 };
 
 use common::{PIECE, noise, offline, session, v1_multi, wait_for};
@@ -378,11 +378,18 @@ fn fake_container_check_and_errors() {
     assert_eq!(fake.stream(hash, 1).unwrap_err(), EngineError::Stopped);
 }
 
-/// A seeder of `torrent` with `files` written in its folder.
+/// A seeder of `torrent` with `files` written in its folder. It seeds
+/// without limit: on the default ratio of 1 it would be done seeding,
+/// and out of the swarm, once it had sent the whole torrent once
+/// (ADR 0019).
 fn seeder(root: &Path, torrent: &[u8], files: &[(&str, &[u8])]) -> Session {
+    let network = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..NetworkSettings::local_only()
+    };
     let hash;
     {
-        let engine = session(root, NetworkSettings::local_only());
+        let engine = session(root, network.clone());
         let meta = engine
             .inspect(
                 Source::from_torrent(torrent).expect("valid"),
@@ -403,7 +410,7 @@ fn seeder(root: &Path, torrent: &[u8], files: &[(&str, &[u8])]) -> Session {
         }
         engine.shutdown();
     }
-    let engine = session(root, NetworkSettings::local_only());
+    let engine = session(root, network);
     engine.resume(hash).expect("resume");
     wait_for(&engine, hash, WAIT, "seeder seeding", |s| {
         s.state == TorrentState::Seeding
@@ -441,8 +448,7 @@ fn leecher(base: &Path, network: NetworkSettings) -> Session {
 fn slow_stream_from_a_seeder_in_the_cache_and_the_library() {
     let temp = tempfile::tempdir().expect("temp");
     let leech = leecher(&temp.path().join("leecher"), NetworkSettings::local_only());
-    // One batch and seeder each: a seeder does not take back a peer whose
-    // torrent was removed and added again at once.
+    // One batch and seeder each.
     for (seed_no, root, files) in [
         (10, RootKind::Cache, vec![1]),
         (20, RootKind::Anime, vec![0, 1]),
@@ -683,4 +689,26 @@ fn a_read_waits_out_a_move_and_reads_from_the_new_folder() {
     assert_range(&stream, &batch.video, 100_000, 120_000);
     drop(stream);
     engine.shutdown();
+}
+
+/// A torrent removed and added again at once, as an evicted episode
+/// played again, comes back from the same seeder.
+#[test]
+fn a_torrent_added_again_at_once_comes_back_from_the_same_seeder() {
+    let temp = tempfile::tempdir().expect("temp");
+    let leech = leecher(&temp.path().join("leecher"), NetworkSettings::local_only());
+    let batch = Batch::new(40, 1024 * 1024 + 99);
+    let seed = seed_batch(&temp.path().join("seeder"), &batch);
+    let peer = seed.listen_addr().expect("seeder listens");
+    for _ in 0..2 {
+        let mut add = request(batch.metainfo(), &[1], RootKind::Cache);
+        add.peers = vec![peer];
+        let hash = leech.add(add).expect("add");
+        wait_for(&leech, hash, WAIT, "fetched", torrent::Stats::is_finished);
+        leech
+            .remove(hash, RemoveData::Delete, RootKind::Cache)
+            .expect("remove");
+    }
+    seed.shutdown();
+    leech.shutdown();
 }
