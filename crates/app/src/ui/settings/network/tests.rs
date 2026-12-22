@@ -211,6 +211,15 @@ impl Screen<'_> {
     fn error(&mut self, which: Number) -> Option<&'static str> {
         self.network.read_with(self.cx, |n, _| n.error(which))
     }
+
+    /// The text of the line under the ports, marks of direction left out.
+    fn ports_line(&mut self) -> Option<String> {
+        let prefs = self.prefs();
+        self.network.read_with(self.cx, |n, cx| {
+            n.ports_line(&prefs, cx)
+                .map(|(_, text, _)| text.replace(['\u{2068}', '\u{2069}'], ""))
+        })
+    }
 }
 
 #[gpui::test]
@@ -512,6 +521,10 @@ fn wrong_numbers_are_said_under_their_field_and_not_applied(cx: &mut TestAppCont
     s.type_in(Number::PortFrom, "70000", Duration::ZERO);
     assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
     assert!(s.drawn("network-port-from-error").is_some());
+    // A typo over a good saved range: the saved one stays in use, so
+    // the line names no other ports.
+    let line = s.ports_line().expect("a line under the ports");
+    assert!(!line.contains("6881"), "{line}");
     s.type_in(Number::PortFrom, "80", Duration::ZERO);
     assert_eq!(
         s.error(Number::PortFrom),
@@ -1131,6 +1144,9 @@ fn a_broken_saved_range_shows_as_saved_with_its_error(cx: &mut TestAppContext) {
     assert_eq!(s.text(Number::PortTo), "6889");
     assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
     assert!(s.drawn("network-port-from-error").is_some());
+    // The engine listens on the default range meanwhile, and says so.
+    let line = s.ports_line().expect("a line under the ports");
+    assert!(line.contains("6881–6889"), "{line}");
     // Another switch is saved; the range is kept as it was.
     s.click("network-dht:false");
     let saved = s.saved().network;
@@ -1147,6 +1163,7 @@ fn a_broken_saved_range_shows_as_saved_with_its_error(cx: &mut TestAppContext) {
     s.type_in(Number::PortFrom, "6881", Duration::ZERO);
     assert_eq!(s.error(Number::PortFrom), None);
     s.settle();
+    assert_eq!(s.ports_line(), None);
     assert_eq!(
         s.saved().network.ports,
         PortRange {
