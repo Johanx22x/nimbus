@@ -1073,6 +1073,7 @@ download-error-bad-torrent = El torrent está dañado, o no es el que se pidió.
 download-error-invalid-selection = Elige al menos un archivo para descargar.
 download-error-feed = La fuente no pudo dar el archivo torrent.
 download-error-store = La base de datos de la biblioteca no pudo guardar la descarga.
+download-error-private-mismatch = El motor de descargas leyó mal si este torrent es privado, así que no se inició: un torrent privado debe quedar fuera de DHT y del intercambio de pares.
 download-error-unsupported = Este tipo de torrent no se puede descargar.
 download-error-no-peers = No hay a quién pedirle este torrent: no indica ningún tracker, y buscar pares sin uno (DHT) está desactivado.
 download-error-metadata-timeout = Los datos del torrent no llegaron en un minuto. Vuelve a intentarlo más tarde.

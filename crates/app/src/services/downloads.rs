@@ -783,6 +783,7 @@ impl DownloadError {
 fn engine_message_id(e: &EngineError) -> &'static str {
     match e {
         EngineError::Metainfo(_) | EngineError::Mismatch(_) => "download-error-bad-torrent",
+        EngineError::PrivateMismatch => "download-error-private-mismatch",
         EngineError::Unsupported(_) => "download-error-unsupported",
         EngineError::NoPeerSource => "download-error-no-peers",
         EngineError::MetadataTimeout => "download-error-metadata-timeout",

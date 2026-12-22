@@ -972,24 +972,51 @@ async fn add_to_session(
         AddTorrentResponse::AlreadyManaged(..) => return Err(EngineError::AlreadyAdded),
         AddTorrentResponse::ListOnly(_) => return Err(EngineError::Mismatch("add response")),
     };
-    // librqbit keeps a private torrent (BEP 27) off DHT, local service
-    // discovery and peer exchange, and announces it only to its own
-    // trackers, by the flag it read itself: it must be the one we read.
-    let checks = handle.info_hash() == id
-        && handle.output_folder() == folder.as_path()
-        && handle
+    let checked = added_as_saved(
+        handle.info_hash() == id,
+        handle.output_folder() == folder.as_path(),
+        handle
             .with_metadata(|m| {
-                same_files(&m.info, &saved.metainfo)
-                    && m.info.info().private == saved.metainfo.private
+                (
+                    same_files(&m.info, &saved.metainfo),
+                    m.info.info().private == saved.metainfo.private,
+                )
             })
-            .unwrap_or(false);
-    if !checks {
+            .ok(),
+    );
+    if let Err(e) = checked {
         let _ = session
             .delete(TorrentIdOrHash::Id(handle.id()), false)
             .await;
-        return Err(EngineError::Mismatch("file list"));
+        return Err(e);
     }
     Ok(handle)
+}
+
+/// Whether the torrent the engine added is the one saved: the same info
+/// hash and folder, and, once its metadata is there, the same files and
+/// private flag (`files_private`). Each mismatch names what differs.
+fn added_as_saved(
+    hash: bool,
+    folder: bool,
+    files_private: Option<(bool, bool)>,
+) -> Result<(), EngineError> {
+    if !hash {
+        return Err(EngineError::Mismatch("info hash"));
+    }
+    if !folder {
+        return Err(EngineError::Mismatch("folder"));
+    }
+    match files_private {
+        None => Err(EngineError::Mismatch("metadata")),
+        Some((false, _)) => Err(EngineError::Mismatch("file list")),
+        // librqbit keeps a private torrent (BEP 27) off DHT, local
+        // service discovery and peer exchange, and announces it only to
+        // its own trackers, by the flag it read itself: it must be the
+        // one we read.
+        Some((true, false)) => Err(EngineError::PrivateMismatch),
+        Some((true, true)) => Ok(()),
+    }
 }
 
 async fn inspect(
@@ -1376,6 +1403,37 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
+
+    /// An added torrent that is not the saved one says what differs: a
+    /// private flag read otherwise is its own error, not the file list.
+    #[test]
+    fn an_added_torrent_names_what_differs_from_the_saved_one() {
+        assert_eq!(added_as_saved(true, true, Some((true, true))), Ok(()));
+        assert_eq!(
+            added_as_saved(true, true, Some((true, false))),
+            Err(EngineError::PrivateMismatch)
+        );
+        assert_eq!(
+            added_as_saved(true, true, Some((false, true))),
+            Err(EngineError::Mismatch("file list"))
+        );
+        assert_eq!(
+            added_as_saved(true, true, Some((false, false))),
+            Err(EngineError::Mismatch("file list"))
+        );
+        assert_eq!(
+            added_as_saved(true, true, None),
+            Err(EngineError::Mismatch("metadata"))
+        );
+        assert_eq!(
+            added_as_saved(true, false, Some((true, true))),
+            Err(EngineError::Mismatch("folder"))
+        );
+        assert_eq!(
+            added_as_saved(false, true, Some((true, true))),
+            Err(EngineError::Mismatch("info hash"))
+        );
+    }
 
     fn offline() -> NetworkSettings {
         NetworkSettings {

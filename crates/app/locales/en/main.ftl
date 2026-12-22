@@ -1065,6 +1065,7 @@ download-error-bad-torrent = The torrent is damaged, or not the one that was ask
 download-error-invalid-selection = Choose at least one file to download.
 download-error-feed = The feed could not give the torrent file.
 download-error-store = The library database could not save the download.
+download-error-private-mismatch = The download engine read wrongly whether this torrent is private, so it was not started: a private torrent must stay off DHT and peer exchange.
 download-error-unsupported = This kind of torrent cannot be downloaded.
 download-error-no-peers = There is no one to ask for this torrent: it names no tracker, and finding peers without one (DHT) is off.
 download-error-metadata-timeout = The torrent's details did not arrive within a minute. Try again later.
