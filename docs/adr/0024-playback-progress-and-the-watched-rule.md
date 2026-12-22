@@ -99,7 +99,10 @@ rewatch and conflicts.
   the linked entry or a later season, and is otherwise clamped to the
   count. A file naming a season is sent only when every episode of the
   work that names a season names the same one, since release seasons
-  need not be the tracker's. Another entry is updated through the
+  need not be the tracker's. Past the count with no chain known
+  (offline, or not read yet), nothing is queued for that episode:
+  clamped onto the linked entry it could complete an entry whose last
+  episode was never watched. Another entry is updated through the
   local work linked to it, else by its id, and only when the last lists
   show it on a list. Planning becomes Current on the first watched
   episode, and reaching the known count sets Completed (Planning,

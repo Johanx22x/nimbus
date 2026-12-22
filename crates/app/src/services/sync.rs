@@ -224,9 +224,9 @@ fn counted_read(
 /// The progress of `work` that counts as `owner`'s on its linked entry,
 /// whose episodes are `total` if known: [`counted_read`] for manga; for
 /// anime, the highest watched episode that is the linked entry's by
-/// [`watched::Placement::entry_of`] without a season chain, leaving out
-/// episodes past `total`: those are a sequel's, or not real, and are
-/// sent, clamped or mapped, only as they are watched
+/// [`watched::Placement::entry_of`] without a season chain, which leaves
+/// out episodes past `total`: those are a sequel's, or not real, and are
+/// sent, mapped through the chain, only as they are watched
 /// ([`record_playback`]).
 fn counted_progress(
     store: &Store,
@@ -244,13 +244,11 @@ fn counted_progress(
         own_season: own_season(store, work)?,
         seasons: None,
     };
-    let within = |n: u32| total.filter(|t| *t > 0).is_none_or(|t| n <= t);
     Ok(store
         .watched_episodes(work, owner.and_then(|o| o.since))?
         .iter()
         .filter_map(|e| placement.entry_of(e.season.map(Season::get), episode_number(e)))
         .map(|((), n)| n)
-        .filter(|n| within(*n))
         .max()
         .unwrap_or(0))
 }
@@ -1916,8 +1914,9 @@ fn update_for(
 /// watched: the lists as the last pass read them, for an entry no local
 /// work is linked to and for episode counts, and the season chain of the
 /// work's entry when the app has read it, for episodes numbered from the
-/// show's first season on. Without either, an episode is the linked
-/// entry's, clamped to the count the link's lists give, if any.
+/// show's first season on. Without a chain, an episode past the linked
+/// entry's known count is queued for nobody: it waits until it is
+/// watched again with the chain known.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WatchContext<'a> {
     /// The lists last read. Used only when they are the account's the

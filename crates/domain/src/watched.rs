@@ -12,7 +12,9 @@
 //!    is mapped through the season chain by the rules of
 //!    [`crate::absolute`] (ADR 0023), and goes to the entry it lands in
 //!    when that is the linked entry or a later season; otherwise it stays
-//!    the linked entry's, and the update is clamped to its count. A file
+//!    the linked entry's, and the update is clamped to its count. Without
+//!    a chain (offline, or not read yet) it goes nowhere: it may be a
+//!    sequel's, and clamped onto the linked entry it would complete it. A file
 //!    that names a season is only taken when that season is the work's
 //!    own, the one every episode of the work that names a season names:
 //!    a release's season numbers need not be the tracker's, so a work
@@ -57,17 +59,22 @@ pub struct Placement<'a, Id> {
 
 impl<Id: Clone + PartialEq> Placement<'_, Id> {
     /// The entry episode `episode` of the work is, and its number there;
-    /// `None` when it cannot be told: episode 0, or a season that is not
-    /// the work's own. See the [module](self).
+    /// `None` when it cannot be told: episode 0, a season that is not
+    /// the work's own, or a number past the linked entry's known count
+    /// with no season chain to place it. See the [module](self).
     #[must_use]
     pub fn entry_of(&self, season: Option<u32>, episode: u32) -> Option<(Id, u32)> {
         if episode == 0 || season.is_some_and(|s| Some(s) != self.own_season) {
             return None;
         }
         let past_linked = self.linked_total.is_some_and(|t| t > 0 && episode > t);
-        if past_linked
-            && let Some(seasons) = self.seasons
-            && let Some((id, within)) = absolute::map_absolute(seasons.iter().cloned(), episode)
+        if !past_linked {
+            return Some((self.linked.clone(), episode));
+        }
+        // Past the linked entry's count, whose it is waits for a chain:
+        // clamped onto the linked entry, it could complete it.
+        let seasons = self.seasons?;
+        if let Some((id, within)) = absolute::map_absolute(seasons.iter().cloned(), episode)
             && self.is_linked_or_later(seasons, &id)
         {
             return Some((id, within));
@@ -283,8 +290,6 @@ mod tests {
         // Past the last season, or without a chain.
         let p = placement(20, Some(12), Some(&chain));
         assert_eq!(p.entry_of(None, 40), Some((20, 40)));
-        let p = placement(10, Some(24), None);
-        assert_eq!(p.entry_of(None, 30), Some((10, 30)));
         // A linked entry that is not one of the seasons.
         let p = placement(99, Some(1), Some(&chain));
         assert_eq!(p.entry_of(None, 2), Some((99, 2)));
@@ -294,6 +299,16 @@ mod tests {
         assert_eq!(p.entry_of(None, 30), Some((10, 30)));
         let p = placement(10, Some(0), Some(&chain));
         assert_eq!(p.entry_of(None, 30), Some((10, 30)));
+    }
+
+    #[test]
+    fn a_number_past_the_linked_entry_waits_for_a_chain() {
+        // Offline, or the chain not read yet: whose 30 is cannot be told,
+        // and clamping it onto the linked entry would complete it.
+        let p = placement(10, Some(24), None);
+        assert_eq!(p.entry_of(None, 30), None);
+        assert_eq!(p.entry_of(None, 25), None);
+        assert_eq!(p.entry_of(None, 24), Some((10, 24)), "its last is its own");
     }
 
     #[test]

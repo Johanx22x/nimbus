@@ -263,26 +263,34 @@ fn updates_queued_offline_coalesce_into_one_and_go_out_in_order() {
 }
 
 #[test]
-fn an_episode_past_the_known_total_is_clamped_and_completes_the_entry() {
+fn an_episode_past_the_known_total_waits_for_the_chain_and_never_completes_the_entry() {
     let f = fixture();
     let eps = scan_show(&f, SHOW, &[11, 14], None);
     let mut e = linked(&f);
     assert!(e.record_playback(eps[0], watched(10), None).unwrap());
-    assert!(e.record_playback(eps[1], watched(20), None).unwrap());
+    // Without the chain, 14 of a 12-episode entry cannot be placed: it
+    // may be the sequel's second. Clamped, it would complete the entry.
+    assert!(!e.record_playback(eps[1], watched(20), None).unwrap());
     let rows = f.store.outbox_dequeue(e.key(), 10).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].update.chapters, 12, "never past the 12 it has");
+    assert_eq!((rows[0].update.chapters, rows[0].update.status), (11, None));
     let report = e.cycle(now());
-    assert_eq!(
-        pushed(&f),
-        [update(SHOW_ID, 12, Some(ListStatus::Completed))]
-    );
-    // The completed entry is left alone after that.
+    assert_eq!(pushed(&f), [update(SHOW_ID, 11, None)]);
     assert_eq!(report.status.conflicts, []);
-    let more = scan_show(&f, SHOW, &[11, 14, 15], None);
-    assert!(!e.record_playback(more[2], watched(30), None).unwrap());
+    // Nor does a pass take 14 for the linked entry's.
     e.cycle(now());
     assert_eq!(pushed(&f).len(), 1);
+    // Its own last episode still completes it.
+    let more = scan_show(&f, SHOW, &[11, 12, 14], None);
+    assert!(e.record_playback(more[1], watched(30), None).unwrap());
+    e.cycle(now());
+    assert_eq!(
+        pushed(&f),
+        [
+            update(SHOW_ID, 11, None),
+            update(SHOW_ID, 12, Some(ListStatus::Completed)),
+        ]
+    );
 }
 
 #[test]
