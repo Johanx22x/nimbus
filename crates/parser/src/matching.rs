@@ -474,7 +474,16 @@ fn tokens(title: &str) -> Vec<String> {
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut Vec<String>| {
         if !word.is_empty() {
-            out.push(canonical(std::mem::take(word)));
+            let word = std::mem::take(word);
+            // Dropping a character between two marks can leave them out
+            // of canonical order; NFKC puts them back, so that a second
+            // pass gives the same tokens.
+            let word = if word.is_ascii() {
+                word
+            } else {
+                NFKC.normalize(&word).into_owned()
+            };
+            out.push(canonical(word));
         }
     };
     for c in folded.chars() {
@@ -505,19 +514,26 @@ fn tokens(title: &str) -> Vec<String> {
     out
 }
 
-/// NFKD, case folded (upper then lower case, so `ß` meets `ss`),
+/// NFKD, case folded (lower, upper, then lower case, so `ß` and `ẞ`
+/// meet `ss`),
 /// without the accents of [`is_combining`] (so `ō` meets `o`), then NFKC
 /// to put the other marks back together (kana voicing, Hangul).
 fn fold(title: &str) -> String {
     if title.is_ascii() {
         return title.to_ascii_lowercase();
     }
+    // Lower case first too: `ẞ` lowercases to `ß`, which only upper then
+    // lower case turns into `ss`, so a second pass would differ. Final
+    // sigma depends on its neighbours, which a pass may change: it is
+    // folded to `σ`, as Unicode case folding does.
     let folded: String = NFKD
         .normalize(title)
+        .to_lowercase()
         .to_uppercase()
         .to_lowercase()
         .chars()
         .filter(|&c| !is_combining(c))
+        .map(|c| if c == 'ς' { 'σ' } else { c })
         .collect();
     NFKC.normalize(&folded).into_owned()
 }
@@ -832,6 +848,10 @@ mod tests {
     fn tokens_fold_scripts_and_marks() {
         assert_eq!(toks("Ｅｘａｍｐｌｅ"), ["example"]);
         assert_eq!(toks("STRASSE straße"), ["strasse", "strasse"]);
+        assert_eq!(toks("STRAẞE"), ["strasse"]);
+        assert_eq!(toks("ΛΟΓΟΣ λογος λογοσ"), ["λογοσ", "λογοσ", "λογοσ"]);
+        // Marks around a dropped apostrophe come out in canonical order.
+        assert_eq!(toks("a\u{1e01b}'\u{c55}"), toks("a\u{c55}\u{1e01b}"));
         assert_eq!(toks("İsim"), ["isim"]);
         assert_eq!(toks("サンプル漫画"), ["サ", "ン", "プ", "ル", "漫", "画"]);
         assert_eq!(toks("ｻﾝﾌﾟﾙ"), ["サ", "ン", "プ", "ル"]);

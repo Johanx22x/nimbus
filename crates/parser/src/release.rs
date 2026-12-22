@@ -238,7 +238,7 @@ fn tag_run_before(chars: &[char], bracketed: &[bool], words: &[Word], at: usize)
 }
 
 /// `name` cut to at most `max` bytes, at a character boundary.
-fn cut(name: &str, max: usize) -> &str {
+pub(crate) fn cut(name: &str, max: usize) -> &str {
     if name.len() <= max {
         return name;
     }
@@ -255,7 +255,7 @@ fn cut(name: &str, max: usize) -> &str {
 /// fillers, tag characters) removed; and full-width ASCII and
 /// underscores mapped as [`manga`] maps them, so bracket positions agree
 /// with its own.
-fn sanitise(name: &str) -> Vec<char> {
+pub(crate) fn sanitise(name: &str) -> Vec<char> {
     name.chars()
         .filter(|&c| !is_invisible(c) && !is_modifier(c))
         .map(|c| match c {
@@ -270,13 +270,13 @@ fn sanitise(name: &str) -> Vec<char> {
 /// A top-level bracketed part: the indices of its opening and closing
 /// characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Span {
-    open: usize,
-    close: usize,
+pub(crate) struct Span {
+    pub(crate) open: usize,
+    pub(crate) close: usize,
 }
 
 impl Span {
-    fn inner(self) -> std::ops::Range<usize> {
+    pub(crate) fn inner(self) -> std::ops::Range<usize> {
         self.open + 1..self.close
     }
 }
@@ -295,7 +295,7 @@ fn closing(c: char) -> Option<char> {
 /// The top-level bracketed parts, in order. When any bracket is left
 /// unclosed or closed by the wrong character, there are none: like
 /// [`manga`], the name is then read as plain text.
-fn brackets(chars: &[char]) -> Vec<Span> {
+pub(crate) fn brackets(chars: &[char]) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut stack: Vec<(char, usize)> = Vec::new();
     for (i, &c) in chars.iter().enumerate() {
@@ -375,7 +375,7 @@ fn tag_of(lower: &str) -> Option<Tag> {
 }
 
 /// Whitespace collapsed and trimmed; None when nothing is left.
-fn clean(chars: &[char]) -> Option<String> {
+pub(crate) fn clean(chars: &[char]) -> Option<String> {
     let text: String = chars.iter().collect();
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     (!joined.is_empty()).then_some(joined)
