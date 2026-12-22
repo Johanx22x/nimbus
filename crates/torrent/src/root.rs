@@ -37,7 +37,7 @@ use domain::download::InfoHash;
 use std::time::Duration;
 
 use crate::engine::{EngineError, FREE_SPACE_MARGIN};
-use crate::metainfo::{Limits, Metainfo};
+use crate::metainfo::Metainfo;
 use crate::seeding::{Ratio, SeedEnd, SeedLimits};
 
 /// The hidden folder holding the saved state. Hex names never start with
@@ -305,7 +305,7 @@ impl Root {
         let text = read_capped(&dir.join(format!("{hash}.state")), MAX_STATE_BYTES)?;
         let bytes = read_capped(
             &dir.join(format!("{hash}.torrent")),
-            u64::try_from(SAVED_TORRENT_LIMITS.max_bytes).ok()?,
+            u64::try_from(Metainfo::SAVED_LIMITS.max_bytes).ok()?,
         )?;
         let metainfo = read_torrent(&bytes)?;
         if metainfo.info_hashes.primary() != hash {
@@ -315,17 +315,10 @@ impl Root {
     }
 }
 
-/// The caps a saved .torrent is read back under: the defaults, with room
-/// for the trackers [`Metainfo::to_torrent`] adds.
-const SAVED_TORRENT_LIMITS: Limits = Limits {
-    max_bytes: Limits::DEFAULT.max_bytes + 64 * 1024,
-    ..Limits::DEFAULT
-};
-
 /// A saved .torrent, read back as untrusted as the first time, but
 /// without the `piece layers` [`Metainfo::to_torrent`] does not keep.
 pub(crate) fn read_torrent(bytes: &[u8]) -> Option<Metainfo> {
-    Metainfo::from_saved_with(bytes, &SAVED_TORRENT_LIMITS).ok()
+    Metainfo::from_saved(bytes).ok()
 }
 
 /// The state file [`Root::save`] writes for `saved`.

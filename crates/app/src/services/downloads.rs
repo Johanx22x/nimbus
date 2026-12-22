@@ -1643,7 +1643,8 @@ impl DownloadService {
                 .store
                 .download_torrent(id)?
                 .ok_or(EngineError::NotFound)?;
-            let metainfo = Metainfo::from_torrent(&bytes).map_err(EngineError::from)?;
+            // Written by `Metainfo::to_torrent`, which keeps no `piece layers`.
+            let metainfo = Metainfo::from_saved(&bytes).map_err(EngineError::from)?;
             let selected = self
                 .store
                 .download_files(id)?
