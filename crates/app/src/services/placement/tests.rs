@@ -19,6 +19,8 @@ use zip::write::{SimpleFileOptions, ZipWriter};
 use super::*;
 use crate::services::repack::tests as repack_tests;
 
+mod anime;
+
 /// A disk with as much room as a test says, cloning blocks or not.
 struct TestDisk {
     free: AtomicU64,
@@ -144,6 +146,7 @@ impl Fx {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
         fs::create_dir_all(dir.path().join("Manga/.engine")).unwrap();
+        fs::create_dir_all(dir.path().join("Anime/.engine")).unwrap();
         let disk = Arc::new(TestDisk {
             free: AtomicU64::new(u64::MAX / 2),
             clones: AtomicBool::new(true),
@@ -254,6 +257,11 @@ impl Fx {
 
     /// Every entry under the downloads folder but the engine's, relative.
     fn library(&self) -> Vec<String> {
+        Self::entries(&self.manga())
+    }
+
+    /// Every file under `root` but the engine's, relative, in byte order.
+    fn entries(root: &Path) -> Vec<String> {
         fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -265,7 +273,8 @@ impl Fx {
                 if rel == ".engine" {
                     continue;
                 }
-                if path.is_dir() {
+                // A link is listed, never followed.
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
                     walk(root, &path, out);
                 } else {
                     out.push(rel);
@@ -273,7 +282,7 @@ impl Fx {
             }
         }
         let mut out = Vec::new();
-        walk(&self.manga(), &self.manga(), &mut out);
+        walk(root, root, &mut out);
         out.sort();
         out
     }
