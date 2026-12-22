@@ -107,7 +107,9 @@ are C, and a crafted file can aim at them.
   user namespaces), `--die-with-parent`, `--new-session`, `--cap-drop
   ALL`, `--clearenv`, `/usr` read only and the host's `/bin`, `/lib`,
   `/lib64` links or folders as they are, and the archive alone, read
-  only, at `/archive`: no home, no other file of the user's. Otherwise
+  only, at `/archive`: no home, no other file of the user's; the
+  sandbox's own root is remounted read only, so nothing in it can be
+  written. The trial run is killed after ten seconds, like any run. Otherwise
   it runs without a sandbox. Which one is logged at debug level.
 - **Deadline and stop.** Each run has five minutes, then is killed
   (SIGKILL). It is killed too when removing the download cancels it, or

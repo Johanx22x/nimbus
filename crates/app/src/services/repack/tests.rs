@@ -510,7 +510,7 @@ fn a_cancel_stops_the_run() {
 }
 
 /// A stand-in for `bsdtar` in its own folder: a shell script.
-fn stub(dir: &Path, script: &str) -> PathBuf {
+pub(crate) fn stub(dir: &Path, script: &str) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir(&bin).unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -524,7 +524,7 @@ fn stub(dir: &Path, script: &str) -> PathBuf {
 
 /// A folder for stubs whose parents others cannot write: the system
 /// temporary folder may be shared.
-fn stub_dir() -> tempfile::TempDir {
+pub(crate) fn stub_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     dir
@@ -645,6 +645,20 @@ fn a_sandbox_that_cannot_run_is_reported() {
 }
 
 #[test]
+fn a_sandbox_check_that_never_ends_is_killed() {
+    let Some(tool) = bsdtar() else { return };
+    let dir = stub_dir();
+    // Holds its output open and would exit cleanly, but much too late.
+    let hanging = stub(dir.path(), "exec sleep 30");
+    let started = Instant::now();
+    assert_eq!(
+        Tool::sandboxed_within(&tool.program, &hanging, Duration::from_millis(300)),
+        Err(ToolError::SandboxFailed)
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
 fn the_sandbox_sees_only_the_system_and_the_archive() {
     let Some(tool) = sandboxed() else { return };
     // A shell in the same sandbox, in place of the tool.
@@ -657,7 +671,8 @@ fn the_sandbox_sees_only_the_system_and_the_archive() {
     let other = write_fixture(dir.path(), "other.cbr", b"other");
     let home = std::env::var_os("HOME").unwrap_or_default();
     let script = format!(
-        "cat /archive; test -e '{}' && echo saw-other; test -e '{}' && echo saw-home; ls /",
+        "cat /archive; test -e '{}' && echo saw-other; test -e '{}' && echo saw-home; \
+         touch /x && echo saw-writable-root; ls /",
         other.display(),
         home.to_string_lossy()
     );

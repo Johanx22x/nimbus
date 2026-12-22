@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Where `bsdtar` is looked for, in order. Only system folders: a folder
 /// on `PATH` the user can write would let anything they run replace it.
@@ -140,6 +140,15 @@ impl Tool {
     /// [`ToolError`]; [`ToolError::SandboxFailed`] when the check run
     /// fails, as where user namespaces are off.
     pub fn sandboxed(program: &Path, bwrap: &Path) -> Result<Self, ToolError> {
+        Self::sandboxed_within(program, bwrap, PROBE_TIMEOUT)
+    }
+
+    /// [`Tool::sandboxed`], its check run given `timeout`.
+    pub(super) fn sandboxed_within(
+        program: &Path,
+        bwrap: &Path,
+        timeout: Duration,
+    ) -> Result<Self, ToolError> {
         let tool = Self {
             program: checked(program)?,
             sandbox: Some(Sandbox {
@@ -147,7 +156,7 @@ impl Tool {
                 roots: system_roots(),
             }),
         };
-        if tool.probe() {
+        if tool.probe(timeout) {
             Ok(tool)
         } else {
             Err(ToolError::SandboxFailed)
@@ -161,8 +170,10 @@ impl Tool {
     }
 
     /// Runs `program --version` the way archives are read, and says
-    /// whether it exited cleanly within [`PROBE_TIMEOUT`].
-    fn probe(&self) -> bool {
+    /// whether it exited cleanly within `timeout`. The watchdog kills it
+    /// at the deadline, so a check run that never closes its output
+    /// cannot hold the caller.
+    fn probe(&self, timeout: Duration) -> bool {
         let mut command = self.wrapped(None, &[OsString::from("--version")]);
         command
             .stdin(Stdio::null())
@@ -171,25 +182,14 @@ impl Tool {
         let Ok(mut child) = command.spawn() else {
             return false;
         };
-        let mut out = Vec::new();
+        let watch = super::Watchdog::start(&child, timeout);
         if let Some(stdout) = child.stdout.take() {
-            // Bounded, and the pipe closes when the child exits.
-            let _ = stdout.take(4096).read_to_end(&mut out);
+            // Bounded; the pipe closes when the child exits or is killed.
+            let _ = stdout.take(4096).read_to_end(&mut Vec::new());
         }
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-            }
-        }
+        let fired = watch.stop();
+        let exited = super::wait_briefly(&mut child);
+        fired.is_none() && exited.is_some_and(|status| status.success())
     }
 
     /// The command that reads `archive` and writes its pax stream to the
@@ -238,8 +238,9 @@ impl Tool {
                 if let Some(archive) = archive {
                     command.arg("--ro-bind").arg(archive).arg(SANDBOX_ARCHIVE);
                 }
+                // Nothing in it is writable, not even its own root.
                 command
-                    .args(["--chdir", "/", "--"])
+                    .args(["--remount-ro", "/", "--chdir", "/", "--"])
                     .arg(&self.program)
                     .args(args);
                 command
