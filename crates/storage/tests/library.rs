@@ -969,7 +969,11 @@ fn a_link_moved_to_another_entry_forgets_the_device_base() {
     let tracker = TrackerKey::new("example").unwrap();
     link_and_queue(&f, series, "101");
     f.store
-        .set_device_bases(&tracker, vec![(series, 7)])
+        .set_device_bases(&tracker, vec![(series, RemoteId::new("101").unwrap(), 7)])
+        .unwrap();
+    // A base taken against another entry is not kept.
+    f.store
+        .set_device_bases(&tracker, vec![(series, RemoteId::new("202").unwrap(), 9)])
         .unwrap();
     link_and_queue(&f, series, "101");
     assert_eq!(
@@ -978,4 +982,39 @@ fn a_link_moved_to_another_entry_forgets_the_device_base() {
     );
     link_and_queue(&f, series, "202");
     assert_eq!(f.store.device_bases(&tracker).unwrap().get(&series), None);
+}
+
+/// A pass writes what a link mirrors only while the work is still linked
+/// to the entry it read: a link moved or removed since stays as it is.
+#[test]
+fn refreshing_a_link_never_moves_or_restores_it() {
+    let f = Fixture::new();
+    f.store.upsert_library(sample(folder()), at(10)).unwrap();
+    let series = f.store.works(None).unwrap()[0].id;
+    let tracker = TrackerKey::new("example").unwrap();
+    link_and_queue(&f, series, "101");
+    let mirrored = |remote: &str| TrackerLink {
+        work: series,
+        tracker: tracker.clone(),
+        remote_id: RemoteId::new(remote).unwrap(),
+        status: Some(domain::tracker::ListStatus::Current),
+        score: Some(domain::tracker::Score::new(70).unwrap()),
+        remote_progress: Some(4),
+        synced_at: Some(at(20)),
+    };
+    assert!(f.store.refresh_link(mirrored("101")).unwrap());
+    assert_eq!(
+        f.store.link(series, &tracker).unwrap(),
+        Some(mirrored("101"))
+    );
+    assert_eq!(f.store.outbox_dequeue(&tracker, 10).unwrap().len(), 1);
+
+    assert!(!f.store.refresh_link(mirrored("202")).unwrap(), "moved");
+    assert_eq!(
+        f.store.link(series, &tracker).unwrap(),
+        Some(mirrored("101"))
+    );
+    assert!(f.store.remove_link(series, &tracker).unwrap());
+    assert!(!f.store.refresh_link(mirrored("101")).unwrap(), "removed");
+    assert_eq!(f.store.link(series, &tracker).unwrap(), None);
 }

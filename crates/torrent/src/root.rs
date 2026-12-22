@@ -77,6 +77,12 @@ impl Saved {
             .unwrap_or_else(|| default.default_for(self.metainfo.private))
     }
 
+    /// Whether it has no ratio limit only because it is private: it
+    /// follows `default`, which [`SeedLimits::waives_ratio`] for it.
+    pub fn ratio_waived(&self, default: SeedLimits) -> bool {
+        self.limits.is_none() && default.waives_ratio(self.metainfo.private)
+    }
+
     /// A torrent just added: nothing uploaded or seeded yet.
     pub fn new(
         metainfo: Metainfo,

@@ -574,6 +574,10 @@ impl Engine for FakeEngine {
                     seeding_time: t.saved.as_ref().map_or(Duration::ZERO, |s| s.seeding),
                     seed_limits: inner.limits_of(t),
                     private: t.saved.as_ref().is_some_and(|s| s.metainfo.private),
+                    ratio_waived: t
+                        .saved
+                        .as_ref()
+                        .is_some_and(|s| s.ratio_waived(inner.network.seeding)),
                 }
             })
             .collect()
