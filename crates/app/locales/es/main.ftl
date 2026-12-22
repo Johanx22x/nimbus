@@ -1263,6 +1263,7 @@ files-back = Volver
 files-all = Elegir todos
 files-none = No elegir ninguno
 files-not-readable = No se puede leer
+files-needs-bsdtar = Necesita bsdtar
 files-selected = { $count ->
     [one] 1 archivo, { $size }
    *[other] { $count } archivos, { $size }

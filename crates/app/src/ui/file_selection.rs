@@ -65,7 +65,7 @@ use crate::{
     scroll::{SmoothScrollHandle, smooth_scroll},
     services::{
         downloads::{DownloadError, DownloadService, Pick, StartRequest, fetch_source, size_text},
-        selection::Choice,
+        selection::{Choice, Kind},
     },
     theme::Theme,
 };
@@ -109,6 +109,9 @@ pub struct Backend {
     pub folder: Option<PathBuf>,
     /// Reads the free space on a folder's disk; blocks.
     pub free_space: fn(&Path) -> Option<u64>,
+    /// Whether RAR, 7z and tar archives can be repacked, as the system
+    /// has `bsdtar` (ADR 0027); blocks.
+    pub repacks: fn() -> bool,
 }
 
 impl Backend {
@@ -124,6 +127,7 @@ impl Backend {
             downloads,
             folder,
             free_space: crate::services::downloads::free_space,
+            repacks: crate::services::repack::Repacker::available,
         }
     }
 }
@@ -260,8 +264,11 @@ impl FileSelection {
         let downloads = self.backend.downloads.clone();
         let picked = self.open.picked.clone();
         let cancel = self.cancel.clone();
-        let read = cx
-            .background_spawn(async move { read(&feeds, downloads.as_deref(), &picked, &cancel) });
+        let repacks = self.backend.repacks;
+        let read = cx.background_spawn(async move {
+            read(&feeds, downloads.as_deref(), &picked, &cancel)
+                .map(|(source, metainfo)| (source, metainfo, repacks()))
+        });
         self.read_task = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| this.loaded(result, cx));
@@ -283,10 +290,14 @@ impl FileSelection {
         }));
     }
 
-    fn loaded(&mut self, result: Result<(Source, Metainfo), ReadError>, cx: &mut Context<Self>) {
+    fn loaded(
+        &mut self,
+        result: Result<(Source, Metainfo, bool), ReadError>,
+        cx: &mut Context<Self>,
+    ) {
         match result {
-            Ok((source, metainfo)) => {
-                self.choice = Some(Choice::new(&metainfo, &self.open.have));
+            Ok((source, metainfo, repacks)) => {
+                self.choice = Some(Choice::new(&metainfo, &self.open.have, repacks));
                 self.source = Some(source);
                 self.metainfo = Some(metainfo);
                 self.step = Step::Choosing;
@@ -766,7 +777,9 @@ impl FileSelection {
             facts.push(coverage_text(&entry.coverage, entry.comparison.unit, cx).to_string());
         }
         facts.push(size_text(entry.size));
-        let badge = if !readable {
+        let badge = if entry.kind == Kind::NeedsBsdtar {
+            Some((cx.t("files-needs-bsdtar"), c.error))
+        } else if !readable {
             Some((cx.t("files-not-readable"), c.error))
         } else if entry.owned() {
             Some((cx.t("find-owned"), c.text_muted))

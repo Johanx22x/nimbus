@@ -1255,6 +1255,7 @@ files-back = Back
 files-all = Select all
 files-none = Select none
 files-not-readable = Not readable
+files-needs-bsdtar = Needs bsdtar
 files-selected = { $count ->
     [one] 1 file, { $size }
    *[other] { $count } files, { $size }
