@@ -14,7 +14,8 @@
 //!    likely, never ambiguous;
 //! 4. it is regular episodes, unless the page's entry is itself an
 //!    extra (a film, an OVA), when it must be that entry's;
-//! 5. its name does not end in a container M3 does not play;
+//! 5. its name does not end in a container M3 does not play (those the
+//!    file selection lists as not playable);
 //! 6. it has at least [`PlayPrefs::min_seeders`] seeders;
 //! 7. when the user lists subtitle languages, it says one of them
 //!    (as subtitles, or with no role, which in anime names is nearly
@@ -44,15 +45,10 @@ use parser::{
 };
 
 use super::{AnimeFound, AnimeResults, Tag};
-use crate::services::anime::Episodes;
+use crate::services::{anime::Episodes, selection::anime::OTHER_VIDEOS};
 
 /// Fewest seeders a release picked on its own has, by default.
 pub const DEFAULT_MIN_SEEDERS: u32 = 5;
-
-/// Containers a release name may end in that M3 does not play.
-const NOT_PLAYABLE: &[&str] = &[
-    ".avi", ".ts", ".m2ts", ".ogm", ".wmv", ".flv", ".mov", ".rmvb", ".mpg", ".vob",
-];
 
 /// How Play picks a release: Settings → Player. The default lists
 /// English subtitles; [`PlayPrefs::for_ui_language`] follows the UI
@@ -224,7 +220,10 @@ fn check(
         return Err(NeedsChoice::NotRegular);
     }
     let title = found.release.item.title.trim_end().to_ascii_lowercase();
-    if NOT_PLAYABLE.iter().any(|ext| title.ends_with(ext)) {
+    let not_played = title
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| OTHER_VIDEOS.contains(&ext));
+    if not_played {
         return Err(NeedsChoice::NotPlayable);
     }
     if found.release.item.seeders.unwrap_or(0) < prefs.min_seeders {

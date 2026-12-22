@@ -68,7 +68,7 @@ use crate::services::{
 };
 
 /// Video containers M3 does not play (M3 plan, Q14).
-const OTHER_VIDEOS: &[&str] = &[
+pub(crate) const OTHER_VIDEOS: &[&str] = &[
     "avi", "ts", "m2ts", "mts", "ogm", "ogv", "wmv", "flv", "mov", "mpg", "mpeg", "vob", "rmvb",
     "3gp", "divx",
 ];

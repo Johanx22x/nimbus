@@ -206,6 +206,15 @@ fn anything_in_doubt_opens_the_list() {
     assert_eq!(pick(&few, &wish, None), Err(NeedsChoice::FewSeeders));
     let avi = [("[A] Example Anime - 03 [1080p][Sub EN].avi", 50)];
     assert_eq!(pick(&avi, &wish, None), Err(NeedsChoice::NotPlayable));
+    // Every container the file selection refuses is refused here too.
+    for ext in ["mpeg", "divx", "ogv", "3gp", "mts", "m2ts"] {
+        let title = format!("[A] Example Anime - 03 [1080p][Sub EN].{ext}");
+        assert_eq!(
+            pick(&[(&title, 50)], &wish, None),
+            Err(NeedsChoice::NotPlayable),
+            "{ext}"
+        );
+    }
     let french = [("[A] Example Anime - 03 [1080p][Sub FR]", 50)];
     assert_eq!(pick(&french, &wish, None), Err(NeedsChoice::NoLanguage));
     // The reason is the furthest any release got.
@@ -328,6 +337,115 @@ proptest! {
                     prop_assert!(mine <= theirs, "{:?} before {:?}", mine, theirs);
                 }
             }
+        }
+    }
+}
+
+/// A title for the hostile property below: another show, a near title,
+/// or the work's own.
+fn show() -> impl Strategy<Value = &'static str> {
+    prop_oneof![
+        Just("Example Anime"),
+        Just("Example Anime"),
+        Just("Example Animal"),
+        Just("Other Story"),
+    ]
+}
+
+/// What the name says it holds, as a marker after the number.
+fn marker() -> impl Strategy<Value = &'static str> {
+    prop_oneof![
+        Just(""),
+        Just(""),
+        Just(" OVA"),
+        Just(" Special"),
+        Just(" SP"),
+        Just(" Movie"),
+        Just(" NCOP"),
+        Just(" Preview"),
+        Just(" Recap"),
+    ]
+}
+
+/// How the name ends.
+fn ending() -> impl Strategy<Value = &'static str> {
+    prop_oneof![
+        Just(""),
+        Just(""),
+        Just(".mkv"),
+        Just(".avi"),
+        Just(".AVI "),
+        Just(".ts"),
+        Just(".wmv"),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Whatever the feeds return, a pick for a series page is never a
+    /// weak title, a match that is not exact, too few seeders, a
+    /// container M3 does not play, or anything but a regular episode
+    /// holding the wanted one on the page's entry. Checked against the
+    /// release itself, not the filters' own code.
+    #[test]
+    fn nothing_in_doubt_is_ever_picked(
+        items in proptest::collection::vec(
+            (
+                show(),
+                proptest::option::of(1u32..4),
+                prop_oneof![1u32..4, 1u32..30],
+                marker(),
+                ending(),
+                proptest::option::of(0u32..12),
+                lang(),
+            ),
+            0..10,
+        ),
+        min_seeders in 0u32..8,
+        page in prop_oneof![Just(SEASON_1), Just(SEASON_2)],
+        wanted in 1u32..4,
+    ) {
+        let work = AnimeWork::new(&titles("Example Anime"), on(page));
+        let feed = FeedId::parse("feed").unwrap();
+        let mut r = AnimeResults::default();
+        for (show, season, n, marker, ending, seeders, l) in &items {
+            let s = season.map_or_default(|s| format!("S{s} "));
+            let title = format!("[G] {show} {s}- {n:02}{marker} [1080p][{}]{ending}", sub_tag(*l));
+            let mut item = release("x", &title, 1);
+            item.item.seeders = *seeders;
+            r.found.push(score(&feed, item, &work));
+            r.chosen.push(0);
+        }
+        let prefs = PlayPrefs { min_seeders, ..prefs(&[]) };
+        let on = on(page);
+        if let PlayChoice::Pick(p) = pick_for_play(&r, &on, ep(wanted), &prefs, None) {
+            let f = &r.found[p.index];
+            let title = &f.release.item.title;
+            prop_assert_eq!(f.strength, Strength::Strong, "{}", title);
+            prop_assert!(f.title.strength == Strength::Strong, "{}", title);
+            prop_assert_eq!(f.episodes.confidence(), Confidence::Exact, "{}", title);
+            prop_assert_eq!(f.episodes.readings().len(), 1, "{}", title);
+            prop_assert!(f.release.item.seeders.unwrap_or(0) >= min_seeders, "{}", title);
+            let end = title.trim_end();
+            prop_assert!(
+                ["avi", "ts", "wmv"].iter().all(|ext| !end.rsplit_once('.')
+                    .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))),
+                "{}", title
+            );
+            prop_assert!(matches!(f.name.kind, parser::anime::Kind::Regular), "{}", title);
+            for extra in [" OVA", " Special", " SP ", " Movie", " NCOP", " Preview", " Recap"] {
+                prop_assert!(!title.contains(extra), "{}", title);
+            }
+            prop_assert!(title.starts_with("[G] Example Anime "), "{}", title);
+            let Some(Coverage::Episodes(spans)) = f.episodes.best() else {
+                prop_assert!(false, "an extra picked: {}", title);
+                unreachable!();
+            };
+            prop_assert!(
+                spans.iter().any(|s| s.entry == on.target.id && s.episodes.contains(ep(wanted))),
+                "{}", title
+            );
         }
     }
 }
