@@ -1,0 +1,108 @@
+<!--
+SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+# ADR-0026: Streams, the stream cache and the loopback stream server
+
+- **Status:** Accepted (owner's answer to M3 Q2, design approved on
+  2026-12-22). The server is built (`crates/torrent/src/stream/`); the
+  cache and its settings are not built yet
+- **Date:** 2026-12-22
+- **Type:** Two-way door: the cache is a setting and a folder of the
+  engine; a cached episode can always be promoted to the library or
+  removed
+
+## Context
+
+An episode not on disk can be played while its torrent downloads:
+librqbit 9.1.0 gives a seekable stream per file and prioritises a 32 MiB
+window ahead of each stream's read position. mpv reads the stream over
+HTTP from a server of ours (spike S3). M2 downloads always go to the
+managed library folder (ADR 0020) and seed (ADR 0019). The owner wants
+two flows: playing an episode should not fill the library unless asked,
+and downloading to watch later should go straight to the library.
+
+## Criteria
+
+1. "Play" and "Download" each do one obvious thing; the user's setting
+   decides what playing keeps.
+2. Nothing is fetched in the background that the user did not ask for.
+3. Cached episodes are bounded in size and removed in a sensible order,
+   never the one playing.
+4. Keeping a cached episode never downloads it again, and keeps its
+   position and watched state.
+5. Other programs and web pages on the machine cannot read a stream.
+
+## Alternatives
+
+- **A stream is a download that starts early, always placed in the
+  library** (the plan's first recommendation): one lifecycle, but every
+  episode played fills `~/Anime`.
+- **Temporary only:** deleted after watching unless kept.
+- **Ask at the end of every stream:** a decision per episode.
+- **Two actions with a cache, the setting choosing what Play keeps**
+  (chosen by the owner).
+- **Doing nothing:** download first, then play.
+
+## Decision
+
+- **Two actions.** **Play** on an episode not on disk streams it into
+  the **cache**, by default. **Download** sends it to `~/Anime`
+  (ADR 0020) and never goes through the cache.
+- **Setting "When I play an episode that isn't downloaded":** keep it in
+  the cache (default), always save it to the library, or ask at the
+  end.
+- **The cache** lives in the engine's anime folder. Its size cap is a
+  setting, 20 GB by default. Over the cap, watched episodes go first,
+  then the oldest; the one playing is never evicted. Settings
+  show its size and a "Clear cache" action.
+- **Keep** (in the Now playing bar and on the Downloads screen) promotes
+  a cached episode to the library by placement, without fetching it
+  again. **Download** on a cached episode promotes it the same way.
+  Position and watched state move with it (ADR 0024).
+- A cached episode plays again from the cache, offline included.
+- **Play on a batch** fetches only the chosen video and its subtitles,
+  audio and fonts, never the rest of the torrent.
+- **Cached torrents seed** under ADR 0019, as downloads do; eviction ends
+  seeding and deletes the engine copy.
+- **An unfinished stream** stays partial in the cache and is fetched
+  only when it is played again: no background download, after a restart
+  included.
+- **Schema:** `downloads.purpose` takes `download` or `cache` (the plan's
+  `stream` value is replaced by `cache`), with the cache's bookkeeping
+  (last played, watched) recorded per cached file.
+- **Before mpv sees a stream**, the first piece must verify and pass the
+  container check (Matroska/WebM or MP4 magic). Other containers are
+  "not playable" (open question Q14, recommended).
+- **The loopback server** (`torrent::stream::Server`, ported from S3):
+  127.0.0.1 only, on a port the kernel picks. Each route is
+  `/<token>/<name>`, the token 128 bits from the OS random source and the
+  name ours, matched byte for byte in constant time (404). `Host` must be
+  `127.0.0.1:<port>` (403). Strict HTTP/1.1, GET and HEAD only, one
+  request per connection, one byte range (206 or 416). `Content-Type`
+  from our name's extension with `nosniff`, no CORS headers. Heads at
+  most 16 KiB within 2 s, at most 64 pending; at most 4 streaming
+  responses, a slot taken only after the token and `Host` match; every
+  write under a 30 s timeout and raced against shutdown and route
+  removal, which cut responses off. The URL never appears in `Debug`,
+  logs or mpv's title. Fuzzed (`stream_request`).
+
+## Consequences
+
+- A user who only plays episodes never sees `~/Anime` fill up; one who
+  downloads sees no cache.
+- The cache is engine state: it is not scanned and not part of the
+  library until promoted.
+- Schema V9 differs from the plan's draft: `purpose` is
+  `download | cache`, plus cache bookkeeping.
+- Seeding defaults for anime are open (Q12, recommended: the same
+  policy as manga).
+
+## What would reopen it
+
+- librqbit gaining a tunable look-ahead window, or seeks on a real swarm
+  missing their budget.
+- Background downloads in a later milestone, which would change "only
+  when played again".
+- The owner's answers to Q12 or Q14.

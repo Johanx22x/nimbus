@@ -1,0 +1,84 @@
+<!--
+SPDX-FileCopyrightText: 2026 The Teno contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+-->
+
+# ADR-0024: Playback progress and when an episode counts as watched
+
+- **Status:** Accepted for the watched rule and what goes to the tracker
+  (owner's answers to M3 Q3 and Q4, 2026-12-22). Resume is Proposed,
+  pending open question Q10
+- **Date:** 2026-12-22
+- **Type:** Two-way door: the threshold is a setting; only "never lower
+  the tracker" shapes what is sent
+
+## Context
+
+For manga, a chapter is read when its last page is shown, and sync sends
+the highest completed chapter, never lowering the tracker. For video,
+the end of the file is often credits and a preview the viewer skips, and
+mpv reports position and duration for media that may be hostile: a file
+can claim any duration. The tracker's progress for anime is a count of
+episodes (`Progress.count`), and sync already handles anime counts,
+rewatch and conflicts.
+
+## Criteria
+
+1. Closing during the credits still counts the episode.
+2. A bogus file cannot mark an episode watched at once.
+3. One rule for what goes to the tracker across media.
+4. The tracker never goes down, and never past what the entry has.
+5. The position survives quitting and crashes, with a small loss.
+
+## Alternatives
+
+- **Threshold:** 85% of the duration or end of file (chosen, Q3 (a));
+  the last chapter named as an ending, else 90% (relies on media text);
+  end of file only (misses those who close in the credits).
+- **Watching ahead** (tracker at 2, watching 5): send the highest
+  watched, never lower (chosen, Q4 (a)); ask before a jump (one more
+  dialog); send only progress + 1 (the tracker drifts from what was
+  watched).
+- **Doing nothing:** the user updates the tracker by hand.
+
+## Decision
+
+- **Watched** is reached at a share of the duration, 85% by default and
+  a setting from 50% to 100%, or at end of file, whichever comes first.
+  It needs a duration of at least 60 s from mpv, and the threshold
+  reached by playback or by a seek the user made, never by a position
+  mpv reports on its own. Durations of 48 h or more are refused by the
+  IPC layer.
+- **What is sent:** the highest watched episode, as for manga, through
+  the existing outbox: for the local work if there is one, else for the
+  remote target of the tracker entry the download was picked for. The
+  tracker is never lowered; a conflict goes to the existing conflicts
+  screen; rewatch uses `rewatch_from`. An episode number beyond the
+  entry's known total is never sent. A work on no list syncs nothing
+  (ADR 0020).
+- **Position** is saved off the UI thread every 10 s, and on pause, on
+  seek, at end of file and on quit (within 200 ms). For a library file
+  it is kept with the chapter's progress; for a file still in the engine
+  (a download or a cached stream, ADR 0026) with the download's file
+  row, and it moves to the chapter on placement or promotion with its
+  watched time.
+- **Proposed, pending Q10 (resume):** the next play of the same file
+  resumes when the saved position is past 30 s and before the watched
+  threshold, with "Start over" in the Now playing bar for 10 s.
+
+## Consequences
+
+- An episode counts as watched as soon as the threshold is passed, so
+  the list's watched fill and the next-episode tick move during the
+  credits.
+- The tracker update is one change and no dialog, as for manga.
+- A crash loses at most 10 s of position.
+- Schema V9 adds the position and duration columns (M3 plan, data
+  model).
+
+## What would reopen it
+
+- The owner's answer to Q10.
+- Users finding 85% too early on long specials or films: the setting
+  covers it, a per-kind default would reopen this.
+- A tracker that counts partial episodes.
