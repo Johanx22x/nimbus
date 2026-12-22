@@ -127,6 +127,15 @@ fn real_mpv_starts_locked_down_and_stops_cleanly() {
     eprintln!("ready and verified in {:?}", started.elapsed());
     let pid = process.pid();
 
+    // No core dumps, soft or hard.
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let core = limits
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))
+        .unwrap();
+    let values: Vec<&str> = core.split_whitespace().skip(4).take(2).collect();
+    assert_eq!(values, ["0", "0"], "{core}");
+
     // The environment it was started with: the allowlist only.
     let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
     let mut names: Vec<String> = environ
