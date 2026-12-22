@@ -58,14 +58,16 @@ pub struct Lang {
 impl Lang {
     /// `language` with no variant.
     #[must_use]
-    pub fn plain(language: Language) -> Self {
+    pub const fn plain(language: Language) -> Self {
         Self {
             language,
             variant: None,
         }
     }
 
-    const fn with(language: Language, variant: Variant) -> Self {
+    /// `language` in `variant`.
+    #[must_use]
+    pub const fn with(language: Language, variant: Variant) -> Self {
         Self {
             language,
             variant: Some(variant),
@@ -132,15 +134,15 @@ const ROLE_WORDS: &[(&str, Role)] = &[
 
 /// Language words, in lowercase: they count wherever a language counts.
 const WORDS: &[(&str, Lang)] = &[
-    ("english", Lang::plain_const(Language::English)),
-    ("ingles", Lang::plain_const(Language::English)),
-    ("inglés", Lang::plain_const(Language::English)),
-    ("japanese", Lang::plain_const(Language::Japanese)),
-    ("japones", Lang::plain_const(Language::Japanese)),
-    ("japonés", Lang::plain_const(Language::Japanese)),
-    ("spanish", Lang::plain_const(Language::Spanish)),
-    ("español", Lang::plain_const(Language::Spanish)),
-    ("espanol", Lang::plain_const(Language::Spanish)),
+    ("english", Lang::plain(Language::English)),
+    ("ingles", Lang::plain(Language::English)),
+    ("inglés", Lang::plain(Language::English)),
+    ("japanese", Lang::plain(Language::Japanese)),
+    ("japones", Lang::plain(Language::Japanese)),
+    ("japonés", Lang::plain(Language::Japanese)),
+    ("spanish", Lang::plain(Language::Spanish)),
+    ("español", Lang::plain(Language::Spanish)),
+    ("espanol", Lang::plain(Language::Spanish)),
     (
         "castellano",
         Lang::with(Language::Spanish, Variant::Castellano),
@@ -151,16 +153,16 @@ const WORDS: &[(&str, Lang)] = &[
         "latinoamericano",
         Lang::with(Language::Spanish, Variant::Latino),
     ),
-    ("french", Lang::plain_const(Language::French)),
-    ("français", Lang::plain_const(Language::French)),
-    ("francais", Lang::plain_const(Language::French)),
-    ("german", Lang::plain_const(Language::German)),
-    ("deutsch", Lang::plain_const(Language::German)),
-    ("italian", Lang::plain_const(Language::Italian)),
-    ("italiano", Lang::plain_const(Language::Italian)),
-    ("portuguese", Lang::plain_const(Language::Portuguese)),
-    ("português", Lang::plain_const(Language::Portuguese)),
-    ("portugues", Lang::plain_const(Language::Portuguese)),
+    ("french", Lang::plain(Language::French)),
+    ("français", Lang::plain(Language::French)),
+    ("francais", Lang::plain(Language::French)),
+    ("german", Lang::plain(Language::German)),
+    ("deutsch", Lang::plain(Language::German)),
+    ("italian", Lang::plain(Language::Italian)),
+    ("italiano", Lang::plain(Language::Italian)),
+    ("portuguese", Lang::plain(Language::Portuguese)),
+    ("português", Lang::plain(Language::Portuguese)),
+    ("portugues", Lang::plain(Language::Portuguese)),
     (
         "brasileiro",
         Lang::with(Language::Portuguese, Variant::Brazilian),
@@ -169,58 +171,59 @@ const WORDS: &[(&str, Lang)] = &[
         "brazilian",
         Lang::with(Language::Portuguese, Variant::Brazilian),
     ),
-    ("chinese", Lang::plain_const(Language::Chinese)),
-    ("korean", Lang::plain_const(Language::Korean)),
+    ("chinese", Lang::plain(Language::Chinese)),
+    ("korean", Lang::plain(Language::Korean)),
 ];
 
 /// Language codes, in lowercase, with a region where one is written
 /// (`es-419`): they count where a code counts.
 const CODES: &[(&str, Lang)] = &[
-    ("en", Lang::plain_const(Language::English)),
-    ("eng", Lang::plain_const(Language::English)),
-    ("en-us", Lang::plain_const(Language::English)),
-    ("en-gb", Lang::plain_const(Language::English)),
-    ("jp", Lang::plain_const(Language::Japanese)),
-    ("jpn", Lang::plain_const(Language::Japanese)),
-    ("ja", Lang::plain_const(Language::Japanese)),
-    ("jap", Lang::plain_const(Language::Japanese)),
-    ("es", Lang::plain_const(Language::Spanish)),
-    ("esp", Lang::plain_const(Language::Spanish)),
-    ("spa", Lang::plain_const(Language::Spanish)),
+    ("en", Lang::plain(Language::English)),
+    ("eng", Lang::plain(Language::English)),
+    ("en-us", Lang::plain(Language::English)),
+    ("en-gb", Lang::plain(Language::English)),
+    ("jp", Lang::plain(Language::Japanese)),
+    ("jpn", Lang::plain(Language::Japanese)),
+    ("ja", Lang::plain(Language::Japanese)),
+    ("jap", Lang::plain(Language::Japanese)),
+    ("es", Lang::plain(Language::Spanish)),
+    ("esp", Lang::plain(Language::Spanish)),
+    ("spa", Lang::plain(Language::Spanish)),
     ("es-es", Lang::with(Language::Spanish, Variant::Castellano)),
     ("es-419", Lang::with(Language::Spanish, Variant::Latino)),
     ("es-la", Lang::with(Language::Spanish, Variant::Latino)),
     ("es-mx", Lang::with(Language::Spanish, Variant::Latino)),
     ("lat", Lang::with(Language::Spanish, Variant::Latino)),
-    ("fr", Lang::plain_const(Language::French)),
-    ("fre", Lang::plain_const(Language::French)),
-    ("fra", Lang::plain_const(Language::French)),
-    ("de", Lang::plain_const(Language::German)),
-    ("ger", Lang::plain_const(Language::German)),
-    ("deu", Lang::plain_const(Language::German)),
-    ("it", Lang::plain_const(Language::Italian)),
-    ("ita", Lang::plain_const(Language::Italian)),
-    ("pt", Lang::plain_const(Language::Portuguese)),
-    ("por", Lang::plain_const(Language::Portuguese)),
+    ("fr", Lang::plain(Language::French)),
+    ("fre", Lang::plain(Language::French)),
+    ("fra", Lang::plain(Language::French)),
+    ("de", Lang::plain(Language::German)),
+    ("ger", Lang::plain(Language::German)),
+    ("deu", Lang::plain(Language::German)),
+    ("it", Lang::plain(Language::Italian)),
+    ("ita", Lang::plain(Language::Italian)),
+    ("pt", Lang::plain(Language::Portuguese)),
+    ("por", Lang::plain(Language::Portuguese)),
     (
         "pt-br",
         Lang::with(Language::Portuguese, Variant::Brazilian),
     ),
     ("ptbr", Lang::with(Language::Portuguese, Variant::Brazilian)),
-    ("pt-pt", Lang::plain_const(Language::Portuguese)),
-    ("zh", Lang::plain_const(Language::Chinese)),
-    ("chi", Lang::plain_const(Language::Chinese)),
-    ("zho", Lang::plain_const(Language::Chinese)),
-    ("ko", Lang::plain_const(Language::Korean)),
-    ("kor", Lang::plain_const(Language::Korean)),
+    ("pt-pt", Lang::plain(Language::Portuguese)),
+    ("zh", Lang::plain(Language::Chinese)),
+    ("chi", Lang::plain(Language::Chinese)),
+    ("zho", Lang::plain(Language::Chinese)),
+    ("ko", Lang::plain(Language::Korean)),
+    ("kor", Lang::plain(Language::Korean)),
 ];
 
 impl Lang {
-    const fn plain_const(language: Language) -> Self {
-        Self {
-            language,
-            variant: None,
-        }
+    /// Whether a release in `self` is what a user asking for `wanted`
+    /// gets: the same language, and the same variant when `wanted` names
+    /// one (plain `ES` takes any Spanish; `ES Latino` only Latino).
+    #[must_use]
+    pub fn satisfies(self, wanted: Self) -> bool {
+        self.language == wanted.language && wanted.variant.is_none_or(|v| self.variant == Some(v))
     }
 }
 
@@ -465,11 +468,11 @@ mod tests {
 
     use super::*;
 
-    const ES: Lang = Lang::plain_const(Language::Spanish);
+    const ES: Lang = Lang::plain(Language::Spanish);
     const LATINO: Lang = Lang::with(Language::Spanish, Variant::Latino);
     const CASTELLANO: Lang = Lang::with(Language::Spanish, Variant::Castellano);
-    const EN: Lang = Lang::plain_const(Language::English);
-    const JP: Lang = Lang::plain_const(Language::Japanese);
+    const EN: Lang = Lang::plain(Language::English);
+    const JP: Lang = Lang::plain(Language::Japanese);
     const BR: Lang = Lang::with(Language::Portuguese, Variant::Brazilian);
 
     #[test]
@@ -559,6 +562,14 @@ mod tests {
         assert_eq!((l.subtitles, l.audio), (vec![], vec![LATINO]));
         let l = read("Example Anime - 05 [Sub][EN]");
         assert_eq!(l.unsaid, [EN]);
+    }
+
+    #[test]
+    fn a_plain_wish_takes_any_variant_and_a_variant_only_itself() {
+        assert!(LATINO.satisfies(ES) && CASTELLANO.satisfies(ES) && ES.satisfies(ES));
+        assert!(LATINO.satisfies(LATINO));
+        assert!(!ES.satisfies(LATINO) && !CASTELLANO.satisfies(LATINO));
+        assert!(!EN.satisfies(ES) && !BR.satisfies(ES));
     }
 
     #[test]
