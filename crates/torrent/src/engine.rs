@@ -96,6 +96,11 @@ impl Default for InspectOptions {
 /// The metadata wait of the M2 plan (flow F3).
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Space left free on the disk after the selected files, beyond their
+/// own size (M2 plan, "Disk" in the threat model): [`Engine::add`] and a
+/// larger [`Engine::select`] are refused without it.
+pub const FREE_SPACE_MARGIN: u64 = 1024 * 1024 * 1024;
+
 /// A flag that cancels a wait. Clones share it.
 #[derive(Debug, Clone, Default)]
 pub struct Cancel(Arc<AtomicBool>);
@@ -345,6 +350,14 @@ pub enum EngineError {
     InvalidSelection,
     /// Something is already where the torrent's folder must be created.
     FolderExists,
+    /// The disk lacks room for the selected files plus
+    /// [`FREE_SPACE_MARGIN`]; nothing was written.
+    NoSpace {
+        /// Bytes the selection needs, without the margin.
+        needed: u64,
+        /// Bytes free when it was checked.
+        available: u64,
+    },
     /// The engine root is not a folder of ours, closed to others.
     UnsafeRoot(&'static str),
     /// A folder or state file could not be read or written.
@@ -375,6 +388,11 @@ impl fmt::Display for EngineError {
             Self::NotFound => f.write_str("no such download"),
             Self::InvalidSelection => f.write_str("invalid file selection"),
             Self::FolderExists => f.write_str("the download's folder already exists"),
+            Self::NoSpace { needed, available } => write!(
+                f,
+                "not enough free space: {needed} bytes needed, {available} free, \
+                 and {FREE_SPACE_MARGIN} must stay free"
+            ),
             Self::UnsafeRoot(why) => write!(f, "unsafe download folder: {why}"),
             Self::Io(what, kind) => write!(f, "could not {what}: {kind}"),
             Self::Settings(what) => write!(f, "invalid network setting: {what}"),
@@ -415,7 +433,8 @@ pub trait Engine: Send + Sync {
     ///
     /// [`EngineError::AlreadyAdded`], [`EngineError::InvalidSelection`],
     /// [`EngineError::FolderExists`] when a folder of that name is
-    /// already there, [`EngineError::Io`], [`EngineError::Engine`].
+    /// already there, [`EngineError::NoSpace`], [`EngineError::Io`],
+    /// [`EngineError::Engine`].
     fn add(&self, request: AddRequest) -> Result<InfoHash, EngineError>;
 
     /// Changes which files are downloaded.
@@ -423,7 +442,8 @@ pub trait Engine: Send + Sync {
     /// # Errors
     ///
     /// [`EngineError::NotFound`], [`EngineError::InvalidSelection`],
-    /// [`EngineError::Engine`].
+    /// [`EngineError::NoSpace`] when the files added to the selection do
+    /// not fit, [`EngineError::Engine`].
     fn select(&self, torrent: InfoHash, files: &[usize]) -> Result<(), EngineError>;
 
     /// Stops a torrent, keeping it.
@@ -525,6 +545,12 @@ pub(crate) fn check_selection(
         return Err(EngineError::InvalidSelection);
     }
     Ok(out)
+}
+
+/// The bytes `new` selects that `old` did not.
+pub(crate) fn added_bytes(metainfo: &Metainfo, old: &[usize], new: &[usize]) -> u64 {
+    let fresh: Vec<usize> = new.iter().copied().filter(|i| !old.contains(i)).collect();
+    selected_bytes(metainfo, &fresh)
 }
 
 /// The total size of the selected files.

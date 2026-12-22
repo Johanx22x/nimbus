@@ -26,7 +26,7 @@ use domain::download::InfoHash;
 
 use crate::engine::{
     AddRequest, Engine, EngineError, Failure, InspectOptions, NetworkSettings, RemoveData, Source,
-    Stats, TorrentState, check_selection, has_peer_source, revalidate, selected_bytes,
+    Stats, TorrentState, added_bytes, check_selection, has_peer_source, revalidate, selected_bytes,
 };
 use crate::metainfo::Metainfo;
 use crate::root::{Root, Saved};
@@ -283,6 +283,7 @@ impl Engine for FakeEngine {
                 paused: request.paused,
             };
             if let Some(root) = &inner.root {
+                root.check_space(selected_bytes(&saved.metainfo, &saved.selected))?;
                 root.create_folder(hash)?;
                 if let Err(e) = root.save(&saved) {
                     let _ = root.forget(hash);
@@ -307,12 +308,17 @@ impl Engine for FakeEngine {
     fn select(&self, torrent: InfoHash, files: &[usize]) -> Result<(), EngineError> {
         {
             let mut inner = self.begin()?;
+            let root = inner.root.clone();
             let t = inner
                 .torrents
                 .get_mut(&torrent)
                 .ok_or(EngineError::NotFound)?;
             let saved = t.saved.as_mut().ok_or(EngineError::NotFound)?;
-            saved.selected = check_selection(&saved.metainfo, files)?;
+            let selected = check_selection(&saved.metainfo, files)?;
+            if let Some(root) = &root {
+                root.check_space(added_bytes(&saved.metainfo, &saved.selected, &selected))?;
+            }
+            saved.selected = selected;
             let saved = saved.clone();
             let selected = t.selected_bytes();
             t.have = t.have.min(selected);

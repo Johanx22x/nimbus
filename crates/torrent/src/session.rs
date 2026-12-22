@@ -53,8 +53,8 @@ use domain::download::InfoHash;
 
 use crate::engine::{
     AddRequest, Engine, EngineError, Failure, InspectOptions, Listen, NetworkSettings, RemoveData,
-    Source, Stats, TorrentState, check_selection, engine_message, has_peer_source, revalidate,
-    selected_bytes,
+    Source, Stats, TorrentState, added_bytes, check_selection, engine_message, has_peer_source,
+    revalidate, selected_bytes,
 };
 use crate::metainfo::Metainfo;
 use crate::root::{Root, Saved};
@@ -270,6 +270,9 @@ impl Engine for Session {
                 return Err(EngineError::AlreadyAdded);
             }
             let selected = check_selection(&metainfo, &request.selected)?;
+            shared
+                .root
+                .check_space(selected_bytes(&metainfo, &selected))?;
             shared.root.create_folder(hash)?;
             let saved = Saved {
                 metainfo,
@@ -321,6 +324,9 @@ impl Engine for Session {
                 .ok_or(EngineError::NotFound)?;
             let saved = entry.saved.as_mut().ok_or(EngineError::NotFound)?;
             let selected = check_selection(&saved.metainfo, &files)?;
+            shared
+                .root
+                .check_space(added_bytes(&saved.metainfo, &saved.selected, &selected))?;
             let mut deferred = None;
             if let Some(handle) = &entry.handle {
                 if is_initializing(handle) {

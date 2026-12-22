@@ -33,7 +33,7 @@ mod subscribers;
 
 pub use bencode::DecodeError;
 pub use engine::{
-    AddRequest, Cancel, Engine, EngineError, Failure, InspectOptions, Listen, NetworkSettings,
-    RateLimits, RemoveData, Source, Stats, TorrentState,
+    AddRequest, Cancel, Engine, EngineError, FREE_SPACE_MARGIN, Failure, InspectOptions, Listen,
+    NetworkSettings, RateLimits, RemoveData, Source, Stats, TorrentState,
 };
 pub use session::{Session, SessionConfig};

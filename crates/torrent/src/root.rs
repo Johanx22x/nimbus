@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use domain::download::InfoHash;
 
-use crate::engine::EngineError;
+use crate::engine::{EngineError, FREE_SPACE_MARGIN};
 use crate::metainfo::{Limits, Metainfo};
 
 /// The hidden folder holding the saved state. Hex names never start with
@@ -167,6 +167,23 @@ impl Root {
         };
         result.map_err(|e| EngineError::Io("delete the download's folder", e.kind()))?;
         Ok(true)
+    }
+
+    /// Bytes free for us on the root's file system.
+    pub fn free_bytes(&self) -> Result<u64, EngineError> {
+        let stat = rustix::fs::statvfs(&self.path)
+            .map_err(|e| EngineError::Io("read the free space", io::Error::from(e).kind()))?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+
+    /// Refuses to go on unless `needed` bytes plus
+    /// [`FREE_SPACE_MARGIN`] are free.
+    pub fn check_space(&self, needed: u64) -> Result<(), EngineError> {
+        let available = self.free_bytes()?;
+        if needed.saturating_add(FREE_SPACE_MARGIN) > available {
+            return Err(EngineError::NoSpace { needed, available });
+        }
+        Ok(())
     }
 
     /// Saves a torrent's state: the metainfo once, the state file each

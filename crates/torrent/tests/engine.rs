@@ -441,6 +441,69 @@ fn altered_metainfo_is_refused(kind: Kind) {
     );
 }
 
+/// A selection that would leave less than the margin free is refused,
+/// on add and when a selection grows, before anything is written.
+fn no_space_is_refused(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let engine = open(kind, &root);
+    let stat = rustix::fs::statvfs(temp.path()).expect("statvfs");
+    let free = stat.f_bavail * stat.f_frsize;
+    // More than is free, yet within the validator's 256 GiB cap.
+    let huge = free + 2 * torrent::FREE_SPACE_MARGIN;
+    let cap = torrent::metainfo::Limits::DEFAULT.max_total_size - 1024;
+    assert!(
+        huge <= cap,
+        "this test needs a temp folder with less than 254 GiB free; set TMPDIR"
+    );
+    let piece = 64 * 1024 * 1024;
+    let total = huge + 10;
+    let pieces = usize::try_from(total.div_ceil(piece)).expect("fits") * 20;
+    let file = |path: &str, length: u64| {
+        d(vec![
+            ("length", B::I(i64::try_from(length).expect("fits"))),
+            ("path", B::L(vec![s(path)])),
+        ])
+    };
+    let bytes = enc(&d(vec![(
+        "info",
+        d(vec![
+            (
+                "files",
+                B::L(vec![
+                    file("Example Manga v01.cbz", 10),
+                    file("Example Manga v02.cbz", huge),
+                ]),
+            ),
+            ("name", s("Example Manga")),
+            ("piece length", B::I(i64::try_from(piece).expect("fits"))),
+            ("pieces", B::S(vec![0; pieces])),
+        ]),
+    )]));
+    let meta = inspect(&*engine, &bytes);
+    let hash = meta.info_hashes.primary();
+    let refused = engine.add(request(meta.clone(), &[1], true));
+    assert!(
+        matches!(refused, Err(EngineError::NoSpace { needed, .. }) if needed == huge),
+        "{refused:?}"
+    );
+    assert!(!root.join(hash.to_string()).exists(), "no folder");
+    assert_eq!(fs::read_dir(root.join(".state")).expect("read").count(), 0);
+
+    engine
+        .add(request(meta, &[0], true))
+        .expect("the small file fits");
+    let grown = engine.select(hash, &[0, 1]);
+    assert!(
+        matches!(grown, Err(EngineError::NoSpace { needed, .. }) if needed == huge),
+        "{grown:?}"
+    );
+    // The old selection stands.
+    wait_for(&*engine, hash, SHORT, "unchanged", |s| {
+        s.selected_bytes == 10
+    });
+}
+
 fn unsafe_roots_are_refused(kind: Kind) {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("engine");
@@ -476,6 +539,7 @@ contract!(
     restart_resumes_and_reports,
     symlinked_folder_is_not_followed,
     altered_metainfo_is_refused,
+    no_space_is_refused,
     unsafe_roots_are_refused,
 );
 
