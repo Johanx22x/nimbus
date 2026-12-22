@@ -710,6 +710,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_rename_relabels_the_key_and_keeps_it() {
+        let rig = fake_service();
+        let saved = rig
+            .service
+            .save(None, &draft(KEYED), KeyEdit::Set(key()))
+            .unwrap();
+        let mut renamed = draft(KEYED);
+        renamed.name = "Renamed".into();
+        rig.service
+            .save(Some(&saved.id), &renamed, KeyEdit::Keep)
+            .unwrap();
+        assert_eq!(rig.keyring.stored(), [KEY]);
+        assert!(
+            rig.keyring
+                .labels()
+                .iter()
+                .any(|l| l.ends_with("feed key: Renamed")),
+            "{:?}",
+            rig.keyring.labels()
+        );
+    }
+
+    #[test]
     fn a_delete_that_cannot_write_keeps_the_feed_in_memory() {
         use std::os::unix::fs::PermissionsExt as _;
         let rig = fake_service();
