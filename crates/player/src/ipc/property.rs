@@ -64,8 +64,8 @@ impl OptionName {
     /// (`http-header-fields`, `http-proxy`, `referrer`, the raw `*-o`
     /// option lists, `script-opts`) or name other files and URLs to
     /// open (`playlist`, `external-files`, `sub-files`, `audio-files`,
-    /// `cover-art-files`, `stream-record`).
-    pub const DENIED: [&'static str; 13] = [
+    /// `cover-art-files`).
+    pub const DENIED: [&'static str; 12] = [
         "http-header-fields",
         "http-proxy",
         "referrer",
@@ -78,7 +78,6 @@ impl OptionName {
         "sub-files",
         "audio-files",
         "cover-art-files",
-        "stream-record",
     ];
 
     /// `name` as an option name.
