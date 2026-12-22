@@ -44,7 +44,7 @@ use crate::{
     images::ImageCache,
     nav::WorkKey,
     prefs::Prefs,
-    reader_view::{Book, Fit, Layout, Mode, Presentation, ReaderEvent, ReaderView},
+    reader_view::{Book, DOCK_DEFAULT, Fit, Layout, Mode, Presentation, ReaderEvent, ReaderView},
     services::{
         Services, library,
         model::{self, ChapterRow},
@@ -183,6 +183,7 @@ pub fn layout_of(stored: &ReaderLayout, default: Fit) -> Layout {
     Layout {
         fits,
         immersive: stored.immersive,
+        dock_width: stored.dock_width.unwrap_or(DOCK_DEFAULT),
     }
 }
 
@@ -200,6 +201,9 @@ pub fn store_layout(layout: Layout, default: Fit, stored: &mut ReaderLayout) {
         }
     }
     stored.immersive = layout.immersive;
+    #[allow(clippy::float_cmp)]
+    let width = (layout.dock_width != DOCK_DEFAULT).then_some(layout.dock_width);
+    stored.dock_width = width;
 }
 
 /// The stored mode for the reader's.

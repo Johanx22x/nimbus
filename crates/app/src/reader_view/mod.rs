@@ -58,9 +58,10 @@ use gpui::{
 use reader::{Direction, PageSource};
 
 pub use layout::{
-    CORNER_MARGIN, Corner, DOCK_DEFAULT, DOCK_MAX, DOCK_MIN, Extent, Fit, MAIN_MIN, Mode,
-    Presentation, SCRUB_SEGMENTS, UNKNOWN_PAGE, WHEEL_TURN_PX, clamp_dock, contain, corner_origin,
-    nearest_corner, next_view, page_box, previous_view, scrub_segments, spread_boxes, view_at,
+    CORNER_MARGIN, Corner, DOCK_DEFAULT, DOCK_MAX_SHARE, DOCK_MIN, DOCK_STEP, Extent, Fit,
+    MAIN_MIN, Mode, Presentation, SCRUB_SEGMENTS, UNKNOWN_PAGE, WHEEL_TURN_PX, clamp_dock, contain,
+    corner_origin, dock_max, nearest_corner, next_view, page_box, previous_view, scrub_segments,
+    spread_boxes, view_at,
 };
 pub use pages::{PageError, PageImage, PageState, TEXTURE_LIMIT};
 pub use strip::{Anchor, Strip};
@@ -243,12 +244,24 @@ pub enum Edge {
 /// How the user left the reader's layout, kept between sessions. The host
 /// saves it on [`ReaderEvent::LayoutChanged`] and hands it to the next
 /// reader with [`ReaderView::set_layout`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     /// The fit picked for each layout mode, by [`mode_index`].
     pub fits: [Fit; 3],
     /// The full reader hides its bars.
     pub immersive: bool,
+    /// The docked reader's width asked for ([`ReaderView::dock_width`]).
+    pub dock_width: f32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            fits: [Fit::default(); 3],
+            immersive: false,
+            dock_width: DOCK_DEFAULT,
+        }
+    }
 }
 
 /// Where `mode`'s entry is in [`Layout::fits`].
@@ -375,8 +388,12 @@ pub struct ReaderView {
     device_scale: f32,
 
     dock_width: f32,
-    /// A dock resize in progress: pointer x and width when it began.
-    resizing: Option<(f32, f32)>,
+    /// A dock resize in progress: pointer x, the width drawn and the
+    /// width asked for when it began.
+    resizing: Option<(f32, f32, f32)>,
+    /// The dock's resize handle, which the arrow keys resize while it has
+    /// focus.
+    dock_handle_focus: FocusHandle,
 
     corner: Corner,
     drag: Option<Drag>,
@@ -470,6 +487,7 @@ impl ReaderView {
             device_scale: 1.0,
             dock_width: DOCK_DEFAULT,
             resizing: None,
+            dock_handle_focus: cx.focus_handle(),
             corner: Corner::default(),
             drag: None,
             mini_area: ((0.0, 0.0), Extent::default()),
@@ -759,6 +777,7 @@ impl ReaderView {
         Layout {
             fits: self.fits,
             immersive: self.immersive,
+            dock_width: self.dock_width,
         }
     }
 
@@ -767,6 +786,7 @@ impl ReaderView {
         self.fits = layout.fits;
         self.zoom = 1.0;
         self.immersive = layout.immersive;
+        self.dock_width = clamp_dock(layout.dock_width, f32::INFINITY);
         self.controls = false;
         cx.notify();
     }
@@ -1736,9 +1756,30 @@ impl ReaderView {
         }
     }
 
+    /// Resizes the dock by `by` pixels from the width drawn, within its
+    /// range, and keeps it: the dock handle's arrow keys.
+    fn resize_dock_by(&mut self, by: f32, cx: &mut Context<Self>) {
+        let drawn = clamp_dock(self.dock_width, self.window_width);
+        let width = clamp_dock(drawn + by, self.window_width);
+        #[allow(clippy::float_cmp)]
+        if width != self.dock_width {
+            self.dock_width = width;
+            cx.emit(ReaderEvent::LayoutChanged);
+            cx.notify();
+        }
+    }
+
+    /// Puts the dock's default width back and keeps it.
+    fn reset_dock(&mut self, cx: &mut Context<Self>) {
+        self.dock_width = DOCK_DEFAULT;
+        cx.emit(ReaderEvent::LayoutChanged);
+        cx.notify();
+    }
+
     /// Starts a dock resize at pointer `x`.
     fn start_resize(&mut self, x: f32) {
-        self.resizing = Some((x, clamp_dock(self.dock_width, self.window_width)));
+        let drawn = clamp_dock(self.dock_width, self.window_width);
+        self.resizing = Some((x, drawn, self.dock_width));
     }
 
     /// Starts panning a page larger than the stage, if it is.
@@ -1751,7 +1792,7 @@ impl ReaderView {
 
     /// Moves the pointer during a dock resize, a card drag or a pan.
     fn pointer_moved(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        if let Some((start, width)) = self.resizing {
+        if let Some((start, width, _)) = self.resizing {
             // The panel sits on the right: moving left widens it.
             self.dock_width = clamp_dock(width + start - x, self.window_width);
             cx.notify();
@@ -1782,7 +1823,12 @@ impl ReaderView {
     /// Ends a dock resize, a pan or a card drag; a dragged card snaps to
     /// the nearest corner.
     fn pointer_released(&mut self, cx: &mut Context<Self>) {
-        self.resizing = None;
+        if let Some((_, _, asked)) = self.resizing.take() {
+            #[allow(clippy::float_cmp)]
+            if asked != self.dock_width {
+                cx.emit(ReaderEvent::LayoutChanged);
+            }
+        }
         self.pan = None;
         if let Some(drag) = self.drag.take()
             && drag.moved

@@ -12,10 +12,10 @@ use gpui::{
 };
 
 use super::{
-    CloseReader, Edge, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, Mode, NextPage, PageError,
-    PageImage, PageState, PanDown, PanUp, Presentation, PreviousPage, ReaderView, TURN_SLIDE,
-    ToggleImmersive, TurnLeft, TurnRight, ZoomIn, ZoomOut, ZoomReset, bars_animation, clamp_dock,
-    scrub_segments, snap_animation, turn_animation,
+    CloseReader, DOCK_STEP, Edge, Extent, FirstPage, Fit, KEY_CONTEXT, LastPage, Mode, NextPage,
+    PageError, PageImage, PageState, PanDown, PanUp, Presentation, PreviousPage, ReaderView,
+    TURN_SLIDE, ToggleImmersive, TurnLeft, TurnRight, ZoomIn, ZoomOut, ZoomReset, bars_animation,
+    clamp_dock, scrub_segments, snap_animation, turn_animation,
 };
 use crate::{
     i18n::Translate,
@@ -433,8 +433,22 @@ impl ReaderView {
         element
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &TurnLeft, _, cx| this.arrow(true, cx)))
-            .on_action(cx.listener(|this, _: &TurnRight, _, cx| this.arrow(false, cx)))
+            // On the dock's focused handle the arrows, Home and End
+            // resize the dock; the panel sits on the right, so left widens.
+            .on_action(cx.listener(|this, _: &TurnLeft, window, cx| {
+                if this.dock_handle_focus.is_focused(window) {
+                    this.resize_dock_by(DOCK_STEP, cx);
+                } else {
+                    this.arrow(true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TurnRight, window, cx| {
+                if this.dock_handle_focus.is_focused(window) {
+                    this.resize_dock_by(-DOCK_STEP, cx);
+                } else {
+                    this.arrow(false, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &PanUp, _, cx| this.arrow_vertical(false, cx)))
             .on_action(cx.listener(|this, _: &PanDown, _, cx| this.arrow_vertical(true, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_in(cx)))
@@ -442,10 +456,20 @@ impl ReaderView {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.reset_zoom(cx)))
             .on_action(cx.listener(|this, _: &NextPage, _, cx| this.page_key(true, cx)))
             .on_action(cx.listener(|this, _: &PreviousPage, _, cx| this.page_key(false, cx)))
-            .on_action(cx.listener(|this, _: &FirstPage, _, cx| this.go_to(0, cx)))
-            .on_action(cx.listener(|this, _: &LastPage, _, cx| {
-                let last = this.count().saturating_sub(1);
-                this.go_to(last, cx);
+            .on_action(cx.listener(|this, _: &FirstPage, window, cx| {
+                if this.dock_handle_focus.is_focused(window) {
+                    this.resize_dock_by(-f32::INFINITY, cx);
+                } else {
+                    this.go_to(0, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LastPage, window, cx| {
+                if this.dock_handle_focus.is_focused(window) {
+                    this.resize_dock_by(f32::INFINITY, cx);
+                } else {
+                    let last = this.count().saturating_sub(1);
+                    this.go_to(last, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleImmersive, _, cx| {
                 this.toggle_immersive(cx);
@@ -1192,7 +1216,7 @@ impl ReaderView {
                     .child(self.page_label(cx)),
             )
             .child(self.turn_icon(false, cx));
-        self.panel(cx)
+        self.panel(false, cx)
             .child(header)
             .child(stage)
             .child(footer)
@@ -1240,7 +1264,7 @@ impl ReaderView {
 
     /// The column the docked and mini readers draw in, with their keys,
     /// wheel and focus.
-    fn panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn panel(&self, keyed: bool, cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx);
         let panel = div()
             .size_full()
@@ -1254,42 +1278,76 @@ impl ReaderView {
                     window.focus(&this.focus, cx);
                 }),
             );
-        Self::wheeled(self.keyed(panel, cx), cx)
+        if keyed {
+            Self::wheeled(self.keyed(panel, cx), cx)
+        } else {
+            panel
+        }
+    }
+
+    /// The dock's left edge, dragged to resize it: a line shows while the
+    /// pointer is over it, it is dragged, or it has focus, when the arrow
+    /// keys, Home and End resize it ([`Self::keyed`]). A double click puts
+    /// the default width back.
+    fn dock_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx).clone();
+        let c = theme.colors;
+        let resizing = self.resizing.is_some();
+        div()
+            .id("dock-resize")
+            .debug_selector(|| "dock-resize".into())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-4.0))
+            .w(px(8.0))
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .track_focus(&self.dock_handle_focus)
+            .tab_index(0)
+            .group("dock-resize")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.dock_handle_focus, cx);
+                    if event.click_count == 2 {
+                        this.resizing = None;
+                        this.reset_dock(cx);
+                    } else {
+                        this.start_resize(event.position.x.as_f32());
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "dock-resize-line".into())
+                    .w(px(2.0))
+                    .h_full()
+                    .rounded(px(1.0))
+                    .when(resizing, |d| d.bg(c.accent))
+                    .group_hover("dock-resize", |s| s.bg(c.border_strong)),
+            )
+            .focus_visible(move |s| s.bg(with_alpha(c.accent, 0.35)))
     }
 
     fn render_docked(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         let panel = self.docked_panel(cx);
-        let resizing = self.resizing.is_some();
         let entrance = (self.presentation_serial > 0)
             .then(|| bars_animation(cx))
             .flatten();
+        // The keys hold over the handle too: it takes only its own.
         let body = div()
             .size_full()
             .relative()
             .border_l_1()
             .border_color(theme.colors.border)
             .child(panel)
-            .child(
-                div()
-                    .id("dock-resize")
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(-3.0))
-                    .w(px(6.0))
-                    .cursor_col_resize()
-                    .when(resizing, |this| this.bg(theme.colors.accent))
-                    .hover(|style| style.bg(theme.colors.border_strong))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.start_resize(event.position.x.as_f32());
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
-            );
+            .child(self.dock_handle(cx));
+        let body = Self::wheeled(self.keyed(body, cx), cx);
         match entrance {
             // Slides in 40 px from the right as it fades in.
             Some(animation) => body
@@ -1449,7 +1507,7 @@ impl ReaderView {
         let controls = self.mini_controls(window, cx);
         let footer = self.mini_footer(cx);
         let panel = self
-            .panel(cx)
+            .panel(true, cx)
             .child(stage.relative().child(controls))
             .child(footer);
         let card = div()

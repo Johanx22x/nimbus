@@ -8,8 +8,9 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use domain::ids::ChapterId;
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, Modifiers, MouseButton, ParentElement, Render,
-    ScrollDelta, ScrollEvent, Styled, TestAppContext, VisualTestContext, Window, div, point, px,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
+    ParentElement, Render, ScrollDelta, ScrollEvent, Styled, TestAppContext, VisualTestContext,
+    Window, div, point, px,
 };
 use reader::{Direction, Page, PageSource, ReaderError};
 
@@ -107,7 +108,17 @@ impl Render for Host {
         let reader = self.reader.clone();
         match self.reader.read(cx).presentation() {
             Presentation::Full => div().size_full().child(reader),
-            Presentation::Docked => div().size_full().flex().child(div().flex_1()).child(reader),
+            Presentation::Docked => div()
+                .size_full()
+                .flex()
+                .child(
+                    div()
+                        .debug_selector(|| "host-main".into())
+                        .flex_1()
+                        .min_w_0()
+                        .h_full(),
+                )
+                .child(reader),
             Presentation::Mini => div()
                 .size_full()
                 .relative()
@@ -578,16 +589,33 @@ fn the_dock_resizes_within_its_range(cx: &mut TestAppContext) {
     rig.mouse_move(edge - 50.0, 300.0);
     let dock = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.dock_width());
     assert!((dock(&mut rig) - (DOCK_DEFAULT + 50.0)).abs() < 0.5);
-    rig.mouse_move(edge - 500.0, 300.0);
-    assert!((dock(&mut rig) - DOCK_MAX).abs() < f32::EPSILON);
+    assert_eq!(rig.count(ReaderEvent::LayoutChanged), 0, "kept mid-drag");
+    rig.mouse_move(10.0, 300.0);
+    assert!((dock(&mut rig) - dock_max(width)).abs() < 0.5);
+    assert!(
+        dock_max(width) >= width * DOCK_MAX_SHARE - 10.0,
+        "wider than before"
+    );
+    // The screen beside it gives way and never goes under it.
+    let main = rig.cx.debug_bounds("host-main").expect("the screen");
+    let panel = rig.cx.debug_bounds("reader-dock").expect("the dock");
+    assert!(
+        main.right() <= panel.left() + px(0.5),
+        "{main:?} under {panel:?}"
+    );
+    assert!((panel.size.width.as_f32() - dock_max(width)).abs() < 0.5);
     rig.mouse_move(width - 10.0, 300.0);
     assert!((dock(&mut rig) - DOCK_MIN).abs() < f32::EPSILON);
     rig.mouse_up(width - 10.0, 300.0);
+    assert_eq!(rig.count(ReaderEvent::LayoutChanged), 1, "kept on release");
     rig.mouse_move(edge - 300.0, 300.0);
     assert!(
         (dock(&mut rig) - DOCK_MIN).abs() < f32::EPSILON,
         "resized after release"
     );
+    let main = rig.cx.debug_bounds("host-main").expect("the screen");
+    let panel = rig.cx.debug_bounds("reader-dock").expect("the dock");
+    assert!((main.size.width + panel.size.width - px(width)).abs() < px(0.5));
 
     // Docked, the reader shows one page at a time and still turns.
     rig.keys("pagedown");
@@ -596,6 +624,49 @@ fn the_dock_resizes_within_its_range(cx: &mut TestAppContext) {
     rig.update(|reader, cx| reader.set_presentation(Presentation::Full, cx));
     assert_eq!(rig.count(ReaderEvent::Expand), 1);
     assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.visible()), 1..3);
+}
+
+#[gpui::test]
+fn the_dock_handle_takes_the_keyboard_and_a_double_click(cx: &mut TestAppContext) {
+    let mut rig = open(cx, FakeBook::new(4), 0, Mode::Single);
+    rig.update(|reader, cx| reader.set_presentation(Presentation::Docked, cx));
+    rig.cx.executor().advance_clock(BARS_FADE * 2);
+    rig.draw();
+    let dock = |rig: &mut Rig<'_>| rig.reader.read_with(rig.cx, |r, _| r.dock_width());
+    let handle = rig.cx.debug_bounds("dock-resize").expect("the handle");
+    // A press focuses it.
+    rig.mouse_down(handle.center().x.as_f32(), 300.0);
+    rig.mouse_up(handle.center().x.as_f32(), 300.0);
+    rig.keys("left left");
+    assert!((dock(&mut rig) - (DOCK_DEFAULT + 2.0 * DOCK_STEP)).abs() < 0.5);
+    assert_eq!(rig.page(), 0, "the arrows turned the page");
+    rig.keys("right");
+    assert!((dock(&mut rig) - (DOCK_DEFAULT + DOCK_STEP)).abs() < 0.5);
+    rig.keys("end");
+    let (width, _) = rig.viewport();
+    assert!((dock(&mut rig) - dock_max(width)).abs() < 0.5);
+    rig.keys("home");
+    assert!((dock(&mut rig) - DOCK_MIN).abs() < 0.5);
+    // At its narrowest, its controls still fit inside it.
+    let panel = rig.cx.debug_bounds("reader-dock").expect("the dock");
+    for name in ["expand", "mini", "close", "zoom-out", "fit", "zoom-in"] {
+        let b = rig
+            .cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert!(
+            b.left() >= panel.left() && b.right() <= panel.right(),
+            "{name}: {b:?} outside {panel:?}"
+        );
+    }
+    let kept = rig.count(ReaderEvent::LayoutChanged);
+    assert!(kept >= 4, "{kept}");
+    assert!((rig.reader.read_with(rig.cx, |r, _| r.layout().dock_width) - DOCK_MIN).abs() < 0.5);
+    // A double click puts the default back.
+    let handle = rig.cx.debug_bounds("dock-resize").expect("the handle");
+    double_click(&mut rig, handle.center().x.as_f32(), 300.0);
+    assert!((dock(&mut rig) - DOCK_DEFAULT).abs() < 0.5);
+    assert_eq!(rig.count(ReaderEvent::LayoutChanged), kept + 1);
 }
 
 #[gpui::test]

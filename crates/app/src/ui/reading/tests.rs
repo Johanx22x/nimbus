@@ -679,6 +679,35 @@ fn the_reader_layout_is_kept_for_the_next_session(cx: &mut TestAppContext) {
         Some("width"),
         "{stored:?}"
     );
+    // The dock's width, dragged.
+    app.present(Presentation::Docked);
+    app.cx.executor().advance_clock(Duration::from_secs(1));
+    app.draw();
+    let handle = app.cx.debug_bounds("dock-resize").expect("the handle");
+    let (x, y) = (handle.center().x, handle.center().y);
+    app.cx.simulate_mouse_down(
+        gpui::point(x, y),
+        gpui::MouseButton::Left,
+        Modifiers::none(),
+    );
+    app.cx.simulate_mouse_move(
+        gpui::point(x - gpui::px(100.0), y),
+        Some(gpui::MouseButton::Left),
+        Modifiers::none(),
+    );
+    app.cx.simulate_mouse_up(
+        gpui::point(x - gpui::px(100.0), y),
+        gpui::MouseButton::Left,
+        Modifiers::none(),
+    );
+    app.draw();
+    let width = view.read_with(app.cx, |v, _| v.dock_width());
+    assert!((width - (DOCK_DEFAULT + 100.0)).abs() < 0.5, "{width}");
+    let stored = app
+        .cx
+        .update(|_, cx| Prefs::settings(cx).reader_layout.clone());
+    assert_eq!(stored.dock_width, Some(width));
+    app.present(Presentation::Full);
     app.keys("escape");
     assert!(app.view().is_none(), "the reader stayed open");
     app.continue_reading();
@@ -688,6 +717,7 @@ fn the_reader_layout_is_kept_for_the_next_session(cx: &mut TestAppContext) {
         "the next session forgot"
     );
     assert_eq!(view.read_with(app.cx, |v, _| v.fit()), Fit::Width);
+    assert!((view.read_with(app.cx, |v, _| v.dock_width()) - width).abs() < 0.5);
 }
 
 #[test]

@@ -252,24 +252,35 @@ pub fn corner_origin(corner: Corner, card: Extent, area: Extent) -> (f32, f32) {
 }
 
 /// The narrowest the docked reader gets.
-pub const DOCK_MIN: f32 = 360.0;
-/// The widest the docked reader gets.
-pub const DOCK_MAX: f32 = 520.0;
-/// The docked reader's width before it is resized.
+pub const DOCK_MIN: f32 = 320.0;
+/// The widest the docked reader gets, as a share of the window.
+pub const DOCK_MAX_SHARE: f32 = 0.75;
+/// The docked reader's width before it is resized, and after its handle
+/// is double-clicked.
 pub const DOCK_DEFAULT: f32 = 420.0;
+/// How far an arrow key on the dock's handle resizes it.
+pub const DOCK_STEP: f32 = 16.0;
 
 /// The narrowest the rest of the app (the sidebar and the screen) gets
 /// beside the dock in a window wide enough for the full sidebar: room for
 /// one cover card, see [`crate::ui::layout::MAIN_MIN`].
 pub const MAIN_MIN: f32 = crate::ui::layout::MAIN_MIN;
 
-/// A dock width kept within [`DOCK_MIN`] and [`DOCK_MAX`], and narrow
-/// enough to leave the app the room it needs beside it in a `window`
-/// that wide ([`crate::ui::layout::main_min`]).
+/// The widest the docked reader gets in a `window` that wide: at most
+/// [`DOCK_MAX_SHARE`] of it, and narrow enough to leave the app the room
+/// it needs beside it ([`crate::ui::layout::main_min`]).
+#[must_use]
+pub fn dock_max(window: f32) -> f32 {
+    let room = (window - crate::ui::layout::main_min(window)).max(0.0);
+    (window * DOCK_MAX_SHARE).min(room)
+}
+
+/// A dock width kept within [`DOCK_MIN`] and [`dock_max`] in a `window`
+/// that wide; a window too narrow for [`DOCK_MIN`] gets what room it has.
 #[must_use]
 pub fn clamp_dock(width: f32, window: f32) -> f32 {
-    let room = (window - crate::ui::layout::main_min(window)).max(0.0);
-    width.clamp(DOCK_MIN.min(room), DOCK_MAX.min(room))
+    let max = dock_max(window);
+    width.clamp(DOCK_MIN.min(max), max)
 }
 
 /// Touchpad travel that turns one page, in logical pixels.
@@ -449,8 +460,13 @@ mod tests {
     #[test]
     fn the_dock_stays_within_its_range_and_the_window() {
         assert_eq!(clamp_dock(100.0, 1920.0), DOCK_MIN);
-        assert_eq!(clamp_dock(900.0, 1920.0), DOCK_MAX);
         assert_eq!(clamp_dock(400.0, 1920.0), 400.0);
+        // Wide windows: three quarters of the window at most.
+        assert_eq!(clamp_dock(5000.0, 2560.0), 1920.0);
+        assert_eq!(clamp_dock(5000.0, 1920.0), 1440.0);
+        // Then the room the app needs beside it binds.
+        assert_eq!(clamp_dock(5000.0, 1280.0), 1280.0 - MAIN_MIN);
+        assert_eq!(clamp_dock(f32::INFINITY, f32::INFINITY), f32::INFINITY);
         // A narrow window keeps room for the app beside the dock.
         assert_eq!(clamp_dock(600.0, 900.0), 900.0 - MAIN_MIN);
         // Under 820 px the sidebar keeps its icons alone, 164 px less.

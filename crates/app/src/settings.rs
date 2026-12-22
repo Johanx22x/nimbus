@@ -433,6 +433,26 @@ pub struct ReaderLayout {
     /// The full reader hides its bars.
     #[serde(deserialize_with = "lenient_off")]
     pub immersive: bool,
+    /// The docked reader's width in logical pixels, as last dragged;
+    /// `None` for the default. The window narrows it as it must.
+    #[serde(
+        deserialize_with = "lenient_width",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dock_width: Option<f32>,
+}
+
+/// A width in logical pixels as saved; anything but a positive number
+/// reads as none.
+fn lenient_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+    Ok(match Stored::deserialize(d)? {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to a window's width first"
+        )]
+        Stored::Number(n) if n.is_finite() && n > 0.0 => Some(n.min(100_000.0) as f32),
+        _ => None,
+    })
 }
 
 /// A section of Home. The settings file names sections by
