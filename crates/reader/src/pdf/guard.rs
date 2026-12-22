@@ -160,7 +160,7 @@ fn candidates(
 /// repair could still read it, unchecked. `found` is sorted by keyword.
 fn explained(data: &[u8], found: &[Candidate]) -> Result<(), ReaderError> {
     for at in memmem::find_iter(data, b"stream") {
-        if data[..at].ends_with(b"end") {
+        if data[..at].ends_with(b"end") || !opens_data(data, at) {
             continue;
         }
         if found.binary_search_by_key(&at, |c| c.keyword).is_ok() {
@@ -175,22 +175,38 @@ fn explained(data: &[u8], found: &[Candidate]) -> Result<(), ReaderError> {
     Ok(())
 }
 
+/// Whether the `stream` keyword at `at` is followed as the library needs
+/// it to start data: spaces or tabs, then an end of line.
+fn opens_data(data: &[u8], at: usize) -> bool {
+    data[at + 6..]
+        .iter()
+        .find(|&&b| b != b' ' && b != b'\t')
+        .is_some_and(|&b| b == b'\n' || b == b'\r')
+}
+
+/// How far back a comment line before a `stream` keyword is looked for;
+/// a line longer than this counts as one.
+const LINE_SEARCH: usize = 64 * 1024;
+
 /// Whether the bytes before `at` may end a dictionary followed by white
-/// space and comments: the last other byte is a `>`, or its line holds a
-/// `%`.
+/// space and comments: the last other bytes are `>>`, or their line holds
+/// a `%` (or is too long to look through).
 fn after_dictionary(data: &[u8], at: usize) -> bool {
     let before = &data[..at];
     let Some(last) = before.iter().rposition(|&b| !is_white(b)) else {
         return false;
     };
-    if before[last] == b'>' {
+    if before[..=last].ends_with(b">>") {
         return true;
     }
-    let line = before[..=last]
+    let from = (last + 1).saturating_sub(LINE_SEARCH);
+    match before[from..=last]
         .iter()
         .rposition(|&b| b == b'\n' || b == b'\r')
-        .map_or(0, |eol| eol + 1);
-    before[line..=last].contains(&b'%')
+    {
+        Some(eol) => before[from + eol + 1..=last].contains(&b'%'),
+        None => from > 0 || before[..=last].contains(&b'%'),
+    }
 }
 
 /// Decodes the stream of `candidate` as the library would, returning the
@@ -808,8 +824,10 @@ mod tests {
         let mut bare = b">>stream\n".repeat(200_000);
         bare.extend(std::iter::repeat_n(b'x', 1 << 20));
         assert!(matches!(quick(&bare), Err(ReaderError::MalformedPdf(_))));
-        // Streams with nothing to end them: the library cannot read them.
-        let mut open = b"1 0 obj << /Length 5 >>stream\n".repeat(200_000);
+        // Streams with nothing to end them, after one that ends: the
+        // library cannot read them, and they are not searched for an end.
+        let mut open = stream("", b"done");
+        open.extend(b"1 0 obj << /Length 5 >>stream\n".repeat(200_000));
         open.extend(std::iter::repeat_n(b'x', 1 << 20));
         assert!(quick(&open).is_ok());
         // Streams whose lengths are references and whose data all runs
@@ -1008,9 +1026,43 @@ mod tests {
 
     #[test]
     fn endstream_and_words_in_data_are_not_streams() {
-        let mut data = stream("", b"a stream of words");
-        data.extend_from_slice(b"stream without a dictionary");
+        let mut data = b"%PDF-1.7\r".to_vec();
+        data.extend_from_slice(&stream("", b"a stream of words"));
+        data.extend_from_slice(b"stream without a dictionary\n");
+        data.extend_from_slice(b"word\nstream\n");
+        // Neither is a keyword the library would start data after.
+        data.extend_from_slice(b"<< >>streamline\n<< >>stream x\n");
         assert!(check_streams(&data, &small()).is_ok());
+        // A comment on the line before may hide the end of a dictionary.
+        data.extend_from_slice(b"<< >> %\r\nstream\r\n");
+        assert!(check_streams(&data, &small()).is_err());
+    }
+
+    #[test]
+    fn a_long_line_before_a_stream_keyword_is_looked_through_once() {
+        // Words without an end of line: looking for a comment on each
+        // one's line must not go back to the start of the file each time.
+        let mut data = vec![b'x'; LINE_SEARCH + 1];
+        data.extend_from_slice(b" stream\n");
+        assert!(check_streams(&data, &small()).is_err());
+        let line = b"words stream \r".repeat(100_000);
+        let started = std::time::Instant::now();
+        assert!(check_streams(&line, &small()).is_ok());
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_number_of_streams_is_limited() {
+        let one = stream("", b"data");
+        let limits = PdfLimits {
+            max_streams: 2,
+            ..small()
+        };
+        assert!(check_streams(&one.repeat(2), &limits).is_ok());
+        assert!(matches!(
+            check_streams(&one.repeat(3), &limits),
+            Err(ReaderError::MalformedPdf(_))
+        ));
     }
 
     #[test]
