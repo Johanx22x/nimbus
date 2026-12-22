@@ -679,9 +679,10 @@ fn without_block_clones_a_copy_is_placed() {
 
 /// A source that ends before its recorded size (cut short while it was
 /// copied) is never placed: the copy would be recorded with the wrong
-/// size, and taken for the user's file ever after.
+/// size, and taken for the user's file ever after. Nor is a file of
+/// another size than the one recorded.
 #[test]
-fn a_copy_cut_short_is_never_placed() {
+fn a_copy_of_another_size_is_never_placed() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
     fs::write(&source, [7; 10]).unwrap();
@@ -691,6 +692,25 @@ fn a_copy_cut_short_is_never_placed() {
         let put = put(&file, 20, &out, "placed", ".part", clone);
         assert!(put.is_err(), "clone {clone}: {put:?}");
         assert!(!dir.path().join("placed").exists(), "clone {clone}");
+        assert!(!dir.path().join(".part").exists(), "clone {clone}");
+    }
+    // Grown past its size: a copy takes only its size, and a clone, which
+    // takes the whole file, is refused.
+    fs::write(&source, [7; 30]).unwrap();
+    for clone in [false, true] {
+        let _ = fs::remove_file(dir.path().join("placed"));
+        let file = fs::File::open(&source).unwrap();
+        match put(&file, 20, &out, "placed", ".part", clone) {
+            Ok(Some(_)) => assert_eq!(
+                fs::read(dir.path().join("placed")).unwrap(),
+                [7; 20],
+                "clone {clone}"
+            ),
+            other => assert!(
+                other.is_err() && !dir.path().join("placed").exists(),
+                "clone {clone}: {other:?}"
+            ),
+        }
         assert!(!dir.path().join(".part").exists(), "clone {clone}");
     }
 }
