@@ -1071,3 +1071,54 @@ fn changes_during_a_read_are_read_once_more(cx: &mut TestAppContext) {
     assert_eq!(s.item(id).state, DownloadState::Seeding, "the latest");
     assert_eq!(s.control.reads.load(SeqCst), reads + 2, "one read more");
 }
+
+/// The role, label and toggled state of the node of the last
+/// accessibility tree whose element is `id`.
+fn a11y_toggle(s: &mut Screen<'_>, id: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    s.cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let json =
+        s.cx.update(|window, _| window.debug_a11y_tree_json())
+            .expect("a tree was built");
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let element = format!("Name({id:?})");
+    tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|n| n["element_id"].as_str() == Some(element.as_str()))
+        .map(|n| {
+            (
+                n["aria"]["role"].as_str().unwrap_or_default().to_owned(),
+                n["aria"]["label"].as_str().map(str::to_owned),
+                n["aria"]["toggled"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_library_copy_box_is_a_checkbox_for_a_screen_reader(cx: &mut TestAppContext) {
+    use crate::i18n::Translate as _;
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    s.cx.simulate_accessibility_activation();
+    s.click(sel("remove", st.done));
+    let label =
+        s.cx.update(|_, cx| cx.t("downloads-remove-library").to_string());
+    assert_eq!(
+        a11y_toggle(&mut s, "downloads-remove-library"),
+        [(
+            "CheckBox".to_owned(),
+            Some(label.clone()),
+            Some("False".to_owned())
+        )]
+    );
+    s.click("downloads-remove-library");
+    assert_eq!(
+        a11y_toggle(&mut s, "downloads-remove-library"),
+        [("CheckBox".to_owned(), Some(label), Some("True".to_owned()))],
+        "ticked"
+    );
+}

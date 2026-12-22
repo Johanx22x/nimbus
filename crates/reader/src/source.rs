@@ -59,6 +59,16 @@ pub trait PageSource: Send + Sync {
         self.read_page(index)
     }
 
+    /// Whether page `index` was drawn from vector content when it was
+    /// last read, so that [`PageSource::read_page_at`] gives it sharper
+    /// at a larger size. Answers from what is known without reading:
+    /// false until the page has been read, and always for sources that
+    /// return stored images.
+    fn renders_page(&self, index: usize) -> bool {
+        let _ = index;
+        false
+    }
+
     /// Tells the source which pages the reader still wants. A source that
     /// renders pages drops work it has not started for the others once
     /// asked for them before this call; they fail with
