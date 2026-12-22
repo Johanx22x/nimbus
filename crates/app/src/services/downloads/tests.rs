@@ -1188,3 +1188,51 @@ fn a_complete_download_the_engine_starts_downloading_again_fails() {
     assert_eq!(d.state, DownloadState::Failed);
     assert_eq!(reason(&d), Some(FailureReason::FilesMissing));
 }
+
+/// What the service logs while `f` runs on this thread, at every level.
+fn logged(f: impl FnOnce()) -> String {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("trace"))
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish()
+        .with(tracing_subscriber::filter::LevelFilter::TRACE);
+    tracing::subscriber::with_default(subscriber, f);
+    String::from_utf8(sink.0.lock().unwrap().clone()).unwrap()
+}
+
+/// The engine's own words can quote a torrent's file names or a
+/// tracker's address: they stay out of the log.
+#[test]
+fn the_engines_own_words_never_reach_the_log() {
+    let words = "FICTIONAL /srv/example/Example Manga v01.cbz https://tracker.example.test/a?key=1";
+    let fx = Fixture::new();
+    let id = fx.start(60);
+    fx.service.shutdown();
+    let Fixture { dir, store, .. } = fx;
+    let fx = Fixture::on(dir, store);
+    *fx.launcher.fail_launch.lock().unwrap() = Some(EngineError::Engine(words.into()));
+    let log = logged(|| fx.service.reconcile().unwrap());
+    assert!(log.contains("cannot start the download engine"), "{log}");
+
+    fx.store.download_remove(id, false).unwrap();
+    *fx.launcher.fail_next_call.lock().unwrap() = Some(EngineError::Engine(words.into()));
+    let log = log + &logged(|| fx.service.reconcile().unwrap());
+    assert!(log.contains("cannot remove"), "{log}");
+    assert!(!log.contains("FICTIONAL"), "{log}");
+}

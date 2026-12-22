@@ -800,7 +800,7 @@ impl DownloadService {
                 && match self.ensure_engine(&mut inner, &mut after) {
                     Ok(_) => true,
                     Err(e) => {
-                        tracing::warn!("cannot start the download engine: {e}");
+                        tracing::warn!("cannot start the download engine: {}", log_text(&e));
                         false
                     }
                 };
@@ -808,7 +808,7 @@ impl DownloadService {
             if engine || !self.engine_root.is_dir() {
                 for download in &removed {
                     if let Err(e) = self.clean_up(&mut inner, &mut after, download) {
-                        tracing::warn!("cannot finish removing {}: {e}", download.id);
+                        tracing::warn!("cannot finish removing {}: {}", download.id, log_text(&e));
                     }
                 }
             }
@@ -1314,12 +1314,12 @@ impl DownloadService {
                         && engine_runs
                         && let Err(e) = engine.pause(hash)
                     {
-                        tracing::warn!("cannot pause {id} in the engine: {e}");
+                        tracing::warn!("cannot pause {id} in the engine: {}", engine_log(&e));
                     } else if wanted
                         && s.state == TorrentState::Paused
                         && let Err(e) = engine.resume(hash)
                     {
-                        tracing::warn!("cannot resume {id} in the engine: {e}");
+                        tracing::warn!("cannot resume {id} in the engine: {}", engine_log(&e));
                     }
                     self.apply(inner, after, id, s, engine);
                 }
@@ -1338,7 +1338,7 @@ impl DownloadService {
                 // engine's own copy.
                 tracing::warn!("removing a torrent no download names from the engine");
                 if let Err(e) = engine.remove(*hash, RemoveData::Delete) {
-                    tracing::warn!("cannot remove it: {e}");
+                    tracing::warn!("cannot remove it: {}", engine_log(&e));
                 }
             }
         }
@@ -1459,7 +1459,7 @@ impl DownloadService {
             if let Some(reason) = reason {
                 // Saved paused, so a later start does not resume it.
                 if let Err(e) = engine.pause(s.info_hash) {
-                    tracing::debug!("cannot pause the failed {id}: {e}");
+                    tracing::debug!("cannot pause the failed {id}: {}", engine_log(&e));
                 }
                 self.fail(inner, id, &reason);
                 return true;
@@ -1644,6 +1644,24 @@ impl DownloadService {
         if let Some((engine, generation)) = running {
             self.ingest(generation, &engine.stats());
         }
+    }
+}
+
+/// An engine error fit for the log: the engine's own words, which can
+/// quote a torrent's file names, its folder or a tracker's address with
+/// a personal key, are left out (they are for the UI only).
+fn engine_log(e: &EngineError) -> String {
+    match e {
+        EngineError::Engine(_) => "the engine refused or failed the call".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// A [`DownloadError`] fit for the log, as [`engine_log`].
+fn log_text(e: &DownloadError) -> String {
+    match e {
+        DownloadError::Engine(e) => engine_log(e),
+        other => other.to_string(),
     }
 }
 
