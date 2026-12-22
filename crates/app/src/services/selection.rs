@@ -5,7 +5,7 @@
 //! the download starts (flow F3), without the screen.
 //!
 //! Each entry is one thing the library can hold: an archive the reader
-//! opens (`.cbz`, `.zip`, `.epub`), a folder of page images taken
+//! opens (`.cbz`, `.zip`, `.epub`, `.pdf`), a folder of page images taken
 //! whole, or a file it cannot read. Unreadable files are listed, marked,
 //! and never selected: ADR 0020 keeps them out of the library, so
 //! downloading them would only fill the disk. Hidden files (a leading
@@ -331,6 +331,14 @@ mod tests {
             Some(Number::whole(2))
         );
         assert_eq!(c.entries()[5].name, "Extras/cover.cbz");
+    }
+
+    #[test]
+    fn a_pdf_volume_is_readable_and_chosen() {
+        let m = metainfo(&[("Example Manga v05.pdf", 50), ("Example Manga v06.PDF", 60)]);
+        let c = Choice::new(&m, &have(&[5]));
+        assert!(c.entries().iter().all(|e| e.kind == Kind::Archive));
+        assert_eq!(c.files(), [1]);
     }
 
     #[test]

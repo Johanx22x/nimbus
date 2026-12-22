@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Page providers for CBZ, EPUB and folders: decoding and prefetch. No UI.
+//! Page providers for CBZ, EPUB, PDF and folders: decoding and prefetch.
+//! No UI.
 //!
 //! A book is opened as a [`PageSource`], which lists its pages in reading
 //! order and reads the bytes of one page. [`decode`] turns those bytes into
@@ -9,8 +10,8 @@
 //! prefetch around the page on screen.
 //!
 //! Every file is untrusted: archives and folders are checked against
-//! [`BookLimits`] and images against [`ImageLimits`], and every failure is a
-//! typed [`ReaderError`].
+//! [`BookLimits`] (PDFs against [`PdfLimits`] within it) and images against
+//! [`ImageLimits`], and every failure is a typed [`ReaderError`].
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -33,6 +34,7 @@ mod folder;
 mod limits;
 mod loader;
 mod natural;
+mod pdf;
 mod source;
 
 use std::fs::File;
@@ -45,9 +47,10 @@ pub use decode::{DecodedPage, TargetSize, decode};
 pub use epub::EpubSource;
 pub use error::{DecodeError, ReaderError};
 pub use folder::FolderSource;
-pub use limits::{BookLimits, ImageLimits};
+pub use limits::{BookLimits, ImageLimits, PdfLimits};
 pub use loader::{LoaderConfig, PageLoader, ReadyCallback};
 pub use natural::natural_cmp;
+pub use pdf::{MAX_RENDERS, MAX_RENDERS_IN_ALL, PdfSource, is_pdf};
 pub use source::{Direction, Page, PageSource};
 
 /// Opens a regular file for reading without following a link at the
@@ -68,24 +71,31 @@ pub fn open_file(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-/// Opens a folder, CBZ/ZIP or EPUB, choosing by what `path` is.
+/// Opens a folder, CBZ/ZIP, EPUB or PDF, choosing by what `path` is.
 ///
-/// A folder is read as a folder of images. A file is read as an EPUB when
-/// it starts with the EPUB `mimetype` entry or ends in `.epub`, and as a
-/// ZIP of images otherwise. A link is never followed, and anything that
-/// is neither a folder nor a regular file is refused.
+/// A folder is read as a folder of images. A file is read as a PDF when
+/// its first kilobyte holds the PDF header or it ends in `.pdf`; as an
+/// EPUB when it starts with the EPUB `mimetype` entry or ends in `.epub`;
+/// and as a ZIP of images otherwise. A link is never followed, and
+/// anything that is neither a folder nor a regular file is refused.
 ///
 /// # Errors
 ///
-/// [`ReaderError::MalformedArchive`] for a file that is not a ZIP archive,
-/// and any error of the source it opens as.
+/// [`ReaderError::MalformedArchive`] for a file that is neither a ZIP
+/// archive nor a PDF, and any error of the source it opens as.
 pub fn open(path: &Path, limits: BookLimits) -> Result<Box<dyn PageSource>, ReaderError> {
     // `symlink_metadata` does not follow a link, unlike `is_dir`.
     if std::fs::symlink_metadata(path)?.is_dir() {
         return Ok(Box::new(open_folder(path, limits, || {})?));
     }
-    let mut head = Vec::with_capacity(58);
-    open_file(path)?.take(58).read_to_end(&mut head)?;
+    let mut head = Vec::with_capacity(1024);
+    open_file(path)?.take(1024).read_to_end(&mut head)?;
+    let pdf_extension = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+    if !head.starts_with(b"PK\x03\x04") && (pdf_extension || is_pdf(&head)) {
+        return Ok(Box::new(PdfSource::open(path, limits)?));
+    }
     if !head.starts_with(b"PK\x03\x04") {
         return Err(ReaderError::MalformedArchive("not a ZIP archive".into()));
     }

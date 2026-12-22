@@ -129,6 +129,56 @@ pub enum ReaderError {
         name: String,
     },
 
+    /// The PDF is encrypted: opening it would need a password.
+    #[error("the PDF is password-protected")]
+    Protected,
+
+    /// The file is not a PDF the library can read, or its structure is
+    /// broken past repair.
+    #[error("malformed PDF: {0}")]
+    MalformedPdf(String),
+
+    /// The file is larger than the reader takes.
+    #[error("file is {size} bytes (limit {limit})")]
+    FileTooLarge {
+        /// The file's size.
+        size: u64,
+        /// The configured limit.
+        limit: u64,
+    },
+
+    /// The book has more pages than allowed.
+    #[error("too many pages: {count} (limit {limit})")]
+    TooManyPages {
+        /// Pages found.
+        count: usize,
+        /// The configured limit.
+        limit: usize,
+    },
+
+    /// A compressed stream expands past the limits: a decompression bomb.
+    #[error("a compressed stream expands past {limit} bytes")]
+    DecompressionBomb {
+        /// The limit that was hit, per stream or for the whole file.
+        limit: u64,
+    },
+
+    /// Rendering a page took longer than allowed.
+    #[error("page {index} took longer than {limit_ms} ms to render")]
+    RenderTimeout {
+        /// The page index.
+        index: usize,
+        /// The configured time limit.
+        limit_ms: u64,
+    },
+
+    /// The page was no longer wanted before it was ready.
+    #[error("page {index} is no longer wanted")]
+    Cancelled {
+        /// The page index.
+        index: usize,
+    },
+
     /// A page image could not be decoded.
     #[error("page {index}: {source}")]
     Decode {
