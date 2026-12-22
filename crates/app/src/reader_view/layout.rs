@@ -23,13 +23,20 @@ pub enum Mode {
 /// How a page is scaled to its stage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Fit {
+    /// The whole view inside the stage: as large as fits both ways.
+    #[default]
+    Page,
     /// As wide as the stage; taller pages scroll.
     Width,
-    /// As tall as the stage.
-    #[default]
+    /// As tall as the stage; wider views pan.
     Height,
     /// One image pixel per logical pixel.
     Original,
+}
+
+impl Fit {
+    /// Every fit, in the order menus list them.
+    pub const ALL: [Self; 4] = [Self::Page, Self::Width, Self::Height, Self::Original];
 }
 
 /// Where the reader is drawn.
@@ -147,10 +154,44 @@ pub fn page_box(fit: Fit, stage: Extent, columns: usize, image: Extent) -> Exten
         UNKNOWN_PAGE
     };
     match fit {
+        Fit::Page => contain(Extent::new(column, stage.h), image),
         Fit::Width => Extent::new(column, column * image.h / image.w),
         Fit::Height => Extent::new(stage.h * image.w / image.h, stage.h),
         Fit::Original => image,
     }
+}
+
+/// The boxes the pages of one view are drawn in, side by side: every page
+/// as tall as the others, so that a spread reads as one picture, and
+/// together as large as `fit` asks. [`Fit::Original`] draws each page at
+/// its own size.
+#[must_use]
+pub fn spread_boxes(fit: Fit, stage: Extent, images: &[Extent]) -> Vec<Extent> {
+    let images: Vec<Extent> = images
+        .iter()
+        .map(|i| {
+            if i.w > 0.0 && i.h > 0.0 {
+                *i
+            } else {
+                UNKNOWN_PAGE
+            }
+        })
+        .collect();
+    // The view's width for each pixel of its height.
+    let aspect: f32 = images.iter().map(|i| i.w / i.h).sum();
+    if aspect <= 0.0 {
+        return images;
+    }
+    let height = match fit {
+        Fit::Original => return images,
+        Fit::Height => stage.h,
+        Fit::Width => stage.w / aspect,
+        Fit::Page => stage.h.min(stage.w / aspect),
+    };
+    images
+        .iter()
+        .map(|i| Extent::new(height * i.w / i.h, height))
+        .collect()
 }
 
 /// The largest size `image` fits in `stage` without cropping: the docked
@@ -210,25 +251,92 @@ pub fn corner_origin(corner: Corner, card: Extent, area: Extent) -> (f32, f32) {
     }
 }
 
+/// Height of the mini card's footer.
+pub const MINI_FOOTER: f32 = 52.0;
+
+/// The mini card's page area is this many times as tall as it is wide.
+pub const MINI_ASPECT: f32 = 1.5;
+
+/// The narrowest the mini card gets.
+pub const MINI_MIN: f32 = 200.0;
+
+/// The widest the mini card gets, room allowing.
+pub const MINI_MAX: f32 = 720.0;
+
+/// A size the mini card's menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MiniSize {
+    /// The card's first size.
+    Small,
+    /// Between the two.
+    Medium,
+    /// Large enough to read a page.
+    Large,
+}
+
+impl MiniSize {
+    /// Every size, smallest first.
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    /// The card's width at this size.
+    #[must_use]
+    pub const fn width(self) -> f32 {
+        match self {
+            Self::Small => 230.0,
+            Self::Medium => 320.0,
+            Self::Large => 440.0,
+        }
+    }
+}
+
+/// The mini card `width` wide: its page area keeps [`MINI_ASPECT`], with
+/// the footer under it.
+#[must_use]
+pub const fn mini_card(width: f32) -> Extent {
+    Extent::new(width, width * MINI_ASPECT + MINI_FOOTER)
+}
+
+/// A mini card width kept within [`MINI_MIN`] and [`MINI_MAX`], and small
+/// enough for the card to fit `area` inside its margins; an area too
+/// small for [`MINI_MIN`] gets what fits.
+#[must_use]
+pub fn clamp_mini(width: f32, area: Extent) -> f32 {
+    let wide = area.w - 2.0 * CORNER_MARGIN;
+    let tall = (area.h - 2.0 * CORNER_MARGIN - MINI_FOOTER) / MINI_ASPECT;
+    let max = MINI_MAX.min(wide).min(tall).max(0.0);
+    width.clamp(MINI_MIN.min(max), max)
+}
+
 /// The narrowest the docked reader gets.
-pub const DOCK_MIN: f32 = 360.0;
-/// The widest the docked reader gets.
-pub const DOCK_MAX: f32 = 520.0;
-/// The docked reader's width before it is resized.
+pub const DOCK_MIN: f32 = 320.0;
+/// The widest the docked reader gets, as a share of the window.
+pub const DOCK_MAX_SHARE: f32 = 0.75;
+/// The docked reader's width before it is resized, and after its handle
+/// is double-clicked.
 pub const DOCK_DEFAULT: f32 = 420.0;
+/// How far an arrow key on the dock's handle resizes it.
+pub const DOCK_STEP: f32 = 16.0;
 
 /// The narrowest the rest of the app (the sidebar and the screen) gets
 /// beside the dock in a window wide enough for the full sidebar: room for
 /// one cover card, see [`crate::ui::layout::MAIN_MIN`].
 pub const MAIN_MIN: f32 = crate::ui::layout::MAIN_MIN;
 
-/// A dock width kept within [`DOCK_MIN`] and [`DOCK_MAX`], and narrow
-/// enough to leave the app the room it needs beside it in a `window`
-/// that wide ([`crate::ui::layout::main_min`]).
+/// The widest the docked reader gets in a `window` that wide: at most
+/// [`DOCK_MAX_SHARE`] of it, and narrow enough to leave the app the room
+/// it needs beside it ([`crate::ui::layout::main_min`]).
+#[must_use]
+pub fn dock_max(window: f32) -> f32 {
+    let room = (window - crate::ui::layout::main_min(window)).max(0.0);
+    (window * DOCK_MAX_SHARE).min(room)
+}
+
+/// A dock width kept within [`DOCK_MIN`] and [`dock_max`] in a `window`
+/// that wide; a window too narrow for [`DOCK_MIN`] gets what room it has.
 #[must_use]
 pub fn clamp_dock(width: f32, window: f32) -> f32 {
-    let room = (window - crate::ui::layout::main_min(window)).max(0.0);
-    width.clamp(DOCK_MIN.min(room), DOCK_MAX.min(room))
+    let max = dock_max(window);
+    width.clamp(DOCK_MIN.min(max), max)
 }
 
 /// Touchpad travel that turns one page, in logical pixels.
@@ -345,6 +453,10 @@ mod tests {
             Extent::new(400.0, 800.0)
         );
         assert_eq!(page_box(Fit::Original, stage, 1, page), page);
+        assert_eq!(
+            page_box(Fit::Page, stage, 1, page),
+            Extent::new(400.0, 800.0)
+        );
         assert_eq!(contain(stage, page), Extent::new(400.0, 800.0));
         assert_eq!(
             contain(stage, Extent::new(2000.0, 1000.0)),
@@ -353,6 +465,31 @@ mod tests {
         // A page with no size yet gets paper proportions.
         let unknown = page_box(Fit::Height, stage, 1, Extent::default());
         assert!((unknown.w - 800.0 * 1000.0 / 1414.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_spread_fits_the_stage_at_one_height() {
+        let stage = Extent::new(1000.0, 800.0);
+        // A narrow page and a wider one.
+        let pages = [Extent::new(500.0, 1000.0), Extent::new(800.0, 1000.0)];
+        for fit in [Fit::Page, Fit::Width, Fit::Height] {
+            let boxes = spread_boxes(fit, stage, &pages);
+            assert!((boxes[0].h - boxes[1].h).abs() < 0.01, "{fit:?}: {boxes:?}");
+        }
+        let page = spread_boxes(Fit::Page, stage, &pages);
+        let width: f32 = page.iter().map(|b| b.w).sum();
+        assert!(width <= stage.w + 0.01 && page[0].h <= stage.h + 0.01);
+        // Wide pages: the width binds, not the height.
+        assert!((width - stage.w).abs() < 0.01, "{page:?}");
+        // On a wide stage the height binds.
+        let wide = spread_boxes(Fit::Page, Extent::new(3000.0, 800.0), &pages);
+        assert!((wide[0].h - 800.0).abs() < 0.01);
+        let width = spread_boxes(Fit::Width, stage, &pages);
+        assert!((width.iter().map(|b| b.w).sum::<f32>() - 1000.0).abs() < 0.01);
+        assert_eq!(spread_boxes(Fit::Original, stage, &pages), pages);
+        // Pages with no size yet get paper proportions.
+        let unknown = spread_boxes(Fit::Page, stage, &[Extent::default()]);
+        assert!((unknown[0].h - 800.0).abs() < 0.01);
     }
 
     #[test]
@@ -377,10 +514,34 @@ mod tests {
     }
 
     #[test]
+    fn the_mini_card_keeps_its_page_shape_and_fits_its_area() {
+        let card = mini_card(MiniSize::Small.width());
+        assert_eq!(card, Extent::new(230.0, 230.0 * 1.5 + MINI_FOOTER));
+        let area = Extent::new(1920.0, 1080.0);
+        assert_eq!(clamp_mini(100.0, area), MINI_MIN);
+        assert_eq!(clamp_mini(320.0, area), 320.0);
+        // A tall card stops at the area's height.
+        let tall = clamp_mini(5000.0, area);
+        assert!((mini_card(tall).h - (1080.0 - 2.0 * CORNER_MARGIN)).abs() < 0.01);
+        assert!(tall < MINI_MAX);
+        // A wide, short area: still inside it.
+        let small = Extent::new(300.0, 2000.0);
+        assert_eq!(clamp_mini(5000.0, small), 300.0 - 2.0 * CORNER_MARGIN);
+        assert_eq!(clamp_mini(5000.0, Extent::default()), 0.0);
+        let sizes = MiniSize::ALL.map(MiniSize::width);
+        assert!(sizes.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
     fn the_dock_stays_within_its_range_and_the_window() {
         assert_eq!(clamp_dock(100.0, 1920.0), DOCK_MIN);
-        assert_eq!(clamp_dock(900.0, 1920.0), DOCK_MAX);
         assert_eq!(clamp_dock(400.0, 1920.0), 400.0);
+        // Wide windows: three quarters of the window at most.
+        assert_eq!(clamp_dock(5000.0, 2560.0), 1920.0);
+        assert_eq!(clamp_dock(5000.0, 1920.0), 1440.0);
+        // Then the room the app needs beside it binds.
+        assert_eq!(clamp_dock(5000.0, 1280.0), 1280.0 - MAIN_MIN);
+        assert_eq!(clamp_dock(f32::INFINITY, f32::INFINITY), f32::INFINITY);
         // A narrow window keeps room for the app beside the dock.
         assert_eq!(clamp_dock(600.0, 900.0), 900.0 - MAIN_MIN);
         // Under 820 px the sidebar keeps its icons alone, 164 px less.
