@@ -49,13 +49,15 @@ Checked on crates.io and docs.rs on 2026-12-22.
 - **Extraction only** (lopdf 0.41 or hayro-syntax): fast and lossless
   for scans, but vector pages and JPX/JBIG2/CCITT scans would show
   nothing. Fails 3.
-- **pdfium or MuPDF bindings.** The reference renderers, but C or C++
-  libraries (fails 1), with MuPDF under the AGPL.
+- **Bindings to a C or C++ PDF renderer.** The most complete renderers,
+  but native libraries (fails 1), one of the two common ones under the
+  AGPL.
 - **pdf-render, zenpdf.** Forks of hayro's ideas with fewer users; the
   owner ruled them out.
 - **hayro 0.10.0** (MIT OR Apache-2.0; pure Rust; the crate forbids
   unsafe code): a CPU rasteriser on vello_cpu that its author tests
-  against over 1500 files from the pdf.js and PDFBox suites. Its parser,
+  against over 1500 files from the test suites of two widely used
+  open-source PDF readers. Its parser,
   hayro-syntax 0.10.0, is a crate of its own, re-exported by hayro, and
   reads streams, images and page trees, so extraction needs no second
   parser.
@@ -80,8 +82,8 @@ decided, combining extraction and rendering:
   `PageSource::read_page_at` renders at a size the caller asks for, for
   a sharper zoom; the reader view does not call it yet.
 - **No embedded fonts or CMaps.** hayro's default features embed the
-  standard 14 fonts (from PDFium, BSD-3-Clause) and Adobe's CMaps
-  (BSD-3-Clause). They are off: text in a font the file does not embed
+  standard 14 fonts (taken from another PDF renderer, BSD-3-Clause) and
+  the predefined CJK CMaps (BSD-3-Clause). They are off: text in a font the file does not embed
   is not drawn. Manga text is part of the page images; turning them on
   later is a feature flag and two notice rows.
 - **Our bounds around the library**, which has none for decompression
