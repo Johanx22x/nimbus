@@ -3,4 +3,7 @@
 
 //! Video player control: mpv over JSON IPC, later embedded.
 //!
-//! Empty until its milestone; see the roadmap in docs/process.md.
+//! [`ipc`] speaks mpv's JSON IPC protocol over any byte stream. Starting
+//! the mpv process and choosing the channel come later.
+
+pub mod ipc;

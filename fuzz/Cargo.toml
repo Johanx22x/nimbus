@@ -23,6 +23,7 @@ app = { path = "../crates/app" }
 domain = { path = "../crates/domain" }
 fetch = { path = "../crates/fetch" }
 parser = { path = "../crates/parser" }
+player = { path = "../crates/player" }
 reader = { path = "../crates/reader" }
 sources = { path = "../crates/sources" }
 tracker = { path = "../crates/tracker" }
@@ -114,6 +115,13 @@ bench = false
 [[bin]]
 name = "url_template"
 path = "fuzz_targets/url_template.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mpv_ipc"
+path = "fuzz_targets/mpv_ipc.rs"
 test = false
 doc = false
 bench = false

@@ -91,6 +91,7 @@ outside the main workspace with its own lock file:
 | `fetch_url` | Image URLs and redirects against the allowlist, the cache index |
 | `feed` | A torrent feed or capabilities document, under small limits (`sources`) |
 | `url_template` | A source's URL template and a query: validation, expansion (`sources`) |
+| `mpv_ipc` | What mpv sends over JSON IPC: framing, replies to every property read, property changes, events (`player`) |
 
 They need [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and a
 nightly compiler. With only a stable one, `RUSTC_BOOTSTRAP=1` lets it take
