@@ -16,7 +16,7 @@ use super::mirror::{Mirror, Out};
 use super::{Inbox, PUBLISH_EVERY, Shared};
 use crate::clock::WatchClock;
 use crate::contract::{
-    Control, EndReason, ExternalTrack, Failure, LoadId, Location, Media, PlayerEvent,
+    Control, EndReason, ExternalTrack, Failure, LoadId, Location, Media, PlayerEvent, Snapshot,
 };
 use crate::ipc::{
     self, AddFlag, Command, Demuxers, Event, FileOptions, FontsDir, HrSeek, LoadMode, Property,
@@ -157,11 +157,7 @@ impl Worker {
     fn send_out(&mut self) {
         for out in self.mirror.take_out() {
             match out {
-                Out::Flush => {
-                    if self.mirror.dirty {
-                        self.publish();
-                    }
-                }
+                Out::State(state) => self.publish_state(*state),
                 Out::Event(event) => self.emit(event),
             }
         }
@@ -174,14 +170,19 @@ impl Worker {
     }
 
     fn publish(&mut self) {
-        let state = self.mirror.state.clone();
+        self.publish_state(self.mirror.state.clone());
+    }
+
+    /// Publishes `state`, which may be older than the mirror's: then the
+    /// mirror's is still to publish.
+    fn publish_state(&mut self, state: Snapshot) {
+        self.mirror.dirty = state != self.mirror.state;
         *self
             .shared
             .snapshot
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = state.clone();
         self.emit(PlayerEvent::State(Box::new(state)));
-        self.mirror.dirty = false;
         self.last_publish = Some(Instant::now());
     }
 
