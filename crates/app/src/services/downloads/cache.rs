@@ -113,15 +113,16 @@ impl DownloadService {
     /// Play on another episode of a cached batch: its files (`files`,
     /// indices into the torrent, the video and its companions) are
     /// added to the cached download, which fetches them from where it
-    /// is, never as a second download of the same torrent.
+    /// is, never as a second download of the same torrent. One done
+    /// seeding is reopened for them ([`Engine::select`]).
     ///
     /// # Errors
     ///
     /// [`DownloadError::NotFound`]; [`DownloadError::InvalidSelection`]
     /// for a download that is not cached or a file it does not have;
-    /// [`DownloadError::NotResumable`] for one failed or done seeding
-    /// (the engine cannot take files into a finished torrent yet); what
-    /// the engine or the database failed with.
+    /// [`DownloadError::NotResumable`] for one failed, or still on its
+    /// way in (metadata, queued, verifying); what the engine or the
+    /// database failed with.
     pub fn play_more(&self, id: DownloadId, files: &[usize]) -> Result<(), DownloadError> {
         self.act(|this, inner, after| {
             let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
@@ -130,9 +131,14 @@ impl DownloadService {
                 return Err(DownloadError::InvalidSelection);
             }
             let state = tracked.state();
+            // Done seeding, it keeps its files, and the engine reopens it
+            // for the new ones.
             if !matches!(
                 state,
-                DownloadState::Downloading | DownloadState::Paused | DownloadState::Seeding
+                DownloadState::Downloading
+                    | DownloadState::Paused
+                    | DownloadState::Seeding
+                    | DownloadState::Done
             ) {
                 return Err(DownloadError::NotResumable);
             }

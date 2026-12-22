@@ -901,13 +901,37 @@ fn play_more_takes_only_a_cached_download_and_its_own_files() {
         fx.service.play_more(download, &[2]),
         Err(DownloadError::InvalidSelection)
     ));
-    // Done seeding, the engine cannot take files into it yet.
+    // Done seeding, it is reopened for the new episode, fetches it, and
+    // seeds again.
     fx.complete(id);
     fx.launcher.engine().stop_seeding(fx.hash(id)).unwrap();
     fx.service.pump_now();
     assert_eq!(fx.stored(id).state, DownloadState::Done);
+    fx.service.play_more(id, &[2]).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    let hash = fx.hash(id);
+    let state = |fx: &Fixture| {
+        fx.launcher
+            .engine()
+            .stats()
+            .into_iter()
+            .find(|s| s.info_hash == hash)
+            .map(|s| s.state)
+    };
+    assert_eq!(state(&fx), Some(torrent::TorrentState::Downloading));
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    fx.complete(id);
+    assert_eq!(fx.stored(id).state, DownloadState::Seeding);
+    // Failed, it takes none.
+    fx.launcher
+        .engine()
+        .fail(hash, torrent::Failure::FolderMissing)
+        .unwrap();
+    fx.service.pump_now();
+    assert_eq!(fx.stored(id).state, DownloadState::Failed);
     assert!(matches!(
-        fx.service.play_more(id, &[2]),
+        fx.service.play_more(id, &[0]),
         Err(DownloadError::NotResumable)
     ));
 }
