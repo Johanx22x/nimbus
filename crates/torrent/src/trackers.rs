@@ -304,13 +304,18 @@ pub(crate) fn register(
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
     use std::thread;
 
     /// A one-thread HTTP server on 127.0.0.1 that reads each request's
     /// head and answers it with `reply`.
     fn server(reply: impl Fn(&mut TcpStream) + Send + 'static) -> SocketAddr {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        server_on(Ipv4Addr::LOCALHOST.into(), reply)
+    }
+
+    /// [`server`], on `ip`.
+    fn server_on(ip: IpAddr, reply: impl Fn(&mut TcpStream) + Send + 'static) -> SocketAddr {
+        let listener = TcpListener::bind((ip, 0)).expect("bind");
         let addr = listener.local_addr().expect("addr");
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -365,6 +370,19 @@ mod tests {
     }
 
     #[test]
+    fn numeric_hosts_the_rule_allows_are_reached() {
+        let lan = Announcer::new(true, quick()).expect("client");
+        let v4 = server(|s| ok(s, ANSWER));
+        let v6 = server_on(Ipv6Addr::LOCALHOST.into(), |s| ok(s, ANSWER));
+        for target in [
+            format!("http://{v4}/a"),
+            format!("http://[::1]:{}/a", v6.port()),
+        ] {
+            assert_eq!(run(lan.get(url(&target))).expect(&target), ANSWER);
+        }
+    }
+
+    #[test]
     fn local_addresses_are_refused_without_a_request_unless_lan_is_allowed() {
         let (tx, rx) = std::sync::mpsc::channel();
         let addr = server(move |s| {
@@ -383,6 +401,16 @@ mod tests {
             "http://224.0.0.1/a".to_owned(),
             "http://[fe80::1]/a".to_owned(),
             "http://[fd00::1]/a".to_owned(),
+            // NAT64 and 6to4 forms of a loopback address.
+            "http://[64:ff9b::7f00:1]/a".to_owned(),
+            "http://[2002:7f00:1::]/a".to_owned(),
+            // Numeric forms the URL parser reads as 127.0.0.1, so they
+            // reach the check as an address, never as a name.
+            format!("http://127.1:{}/a", addr.port()),
+            format!("http://2130706433:{}/a", addr.port()),
+            format!("http://0x7f.1:{}/a", addr.port()),
+            format!("http://0177.0.0.1:{}/a", addr.port()),
+            format!("http://127.0.0.1.:{}/a", addr.port()),
         ] {
             let e = run(public.get(url(&host))).expect_err(&host);
             assert_eq!(e.to_string(), "tracker address refused", "{host}");
@@ -617,6 +645,22 @@ mod tests {
         drop(public_session);
         assert!(!hooks.udp_target_allowed(public, addr("192.0.2.1:6969")));
         assert!(hooks.udp_target_allowed(lan, addr("192.0.2.1:6969")));
+        // The next session's registration drops the dead one's entry.
+        let next_session: Arc<dyn Any + Send + Sync> = Arc::new(());
+        hooks.insert(
+            new_peer_id(),
+            Arc::downgrade(&next_session),
+            Announcer::new(false, quick()).expect("client"),
+        );
+        let kept = hooks
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|r| r.peer_id)
+            .collect::<Vec<_>>();
+        assert_eq!(kept.len(), 2);
+        assert!(!kept.contains(&public));
     }
 
     #[test]
