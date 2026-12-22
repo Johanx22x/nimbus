@@ -136,3 +136,13 @@ maintainer. Its files carry the plain MPL-2.0 header, without the
   form dropped. "Find volumes" searches
   with one title at a time (the main one, editable, the others a pick
   away) and scores every result against the whole list.
+- 2026-12-22, languages (`crates/parser/src/release.rs`): a release name
+  also gives the languages it says it is in (`ReleaseName::languages`),
+  for the picker to show as data next to each release. A language word
+  (`English`, `Japanese`, `Raw`, `Spanish`, `Español`, …) counts in any
+  bracket, and outside brackets only after the title, as tag words do. A
+  short code (`EN`, `JP`, `ES`, `FR`, …) counts only in a bracket of
+  generic words, since two letters are often plain words (`de`, `it`).
+  Nothing is read from the group's bracket, and nothing is guessed: no
+  word, no language. Such a bracket is generic, so `[English]` is no
+  longer taken for a group. Languages never change a score.

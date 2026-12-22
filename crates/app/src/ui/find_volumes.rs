@@ -48,12 +48,15 @@ use gpui::{
 use parser::{
     manga::{Kind, NumberRange},
     matching::{Coverage, Holdings, Ownership, Unit},
+    release::Language,
 };
 use storage::Store;
 use tracker::secret::Unavailable;
 
 use super::{
-    ButtonKind, FocusNext, FocusPrevious, action_button, button,
+    ButtonKind, FocusNext, FocusPrevious, action_button,
+    activity::tooltip,
+    button,
     entry::dialog::dialog_width,
     feeds::{key_problem, search_problem, tag},
     icons::{Icon, icon, icon_button},
@@ -81,12 +84,12 @@ pub const PANEL_MAX: f32 = 760.0;
 pub const MAX_QUERY: usize = 256;
 
 /// A row of the list, its gap below included, when the buttons sit
-/// beside the text.
-pub const ROW_WIDE: f32 = 80.0;
+/// beside the text: what it covers, the release's name and its facts.
+pub const ROW_WIDE: f32 = 104.0;
 
 /// A row when the panel is too narrow for that: the buttons go under
 /// the text.
-pub const ROW_NARROW: f32 = 124.0;
+pub const ROW_NARROW: f32 = 148.0;
 
 /// Below this width of the list, the buttons go under the text.
 const NARROW_BELOW: f32 = 460.0;
@@ -570,36 +573,24 @@ impl FindVolumes {
         self.shown = now;
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn header(cx: &mut Context<Self>) -> gpui::Div {
         let theme = Theme::get(cx).clone();
-        let c = theme.colors;
         div()
             .flex_none()
             .px(px(SIDE))
             .flex()
             .items_start()
             .gap(theme.spacing.md)
+            // The work's title is in the query field already: no line
+            // under the heading repeats it.
             .child(
                 div()
+                    .debug_selector(|| "find-title".into())
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .debug_selector(|| "find-title".into())
-                            .text_size(theme.text.title)
-                            .font_weight(theme.weights.bold)
-                            .child(cx.t("find-title")),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.text.caption)
-                            .text_color(c.text_muted)
-                            .truncate()
-                            .child(SharedString::from(self.request.title.clone())),
-                    ),
+                    .text_size(theme.text.title)
+                    .font_weight(theme.weights.bold)
+                    .child(cx.t("find-title")),
             )
             .child(
                 icon_button("find-close", Icon::Close, cx.t("find-close"), 34.0, cx)
@@ -711,7 +702,15 @@ impl FindVolumes {
         let rows = self.rows();
         let theme = Theme::get(cx).clone();
         let row_h = px(if self.narrow { ROW_NARROW } else { ROW_WIDE });
-        let shell = div().h(row_h).pb(px(ROW_GAP)).flex().flex_col();
+        // Every row spans the list, whatever its text: the buttons line up
+        // on the right edge.
+        let shell = div()
+            .debug_selector(move || format!("find-row-{ix}"))
+            .w_full()
+            .h(row_h)
+            .pb(px(ROW_GAP))
+            .flex()
+            .flex_col();
         let (Some(&row), Some(_)) = (rows.get(ix), groups.first()) else {
             return shell.into_any_element();
         };
@@ -730,8 +729,12 @@ impl FindVolumes {
                     .py(theme.spacing.sm)
                     .rounded(theme.radii.lg)
                     .overflow_hidden()
-                    .when(!item, |d| d.bg(c.surface_raised))
-                    .when(item, |d| d.border_1().border_color(c.border)),
+                    // A border on both, so their contents line up.
+                    .border_1()
+                    .when(!item, |d| {
+                        d.bg(c.surface_raised).border_color(c.surface_raised)
+                    })
+                    .when(item, |d| d.border_color(c.border)),
             )
             .into_any_element()
     }
@@ -741,14 +744,16 @@ impl FindVolumes {
         let text = text.flex_1().min_w_0().flex().flex_col().gap(px(4.0));
         if self.narrow {
             div()
+                .w_full()
                 .flex()
                 .flex_col()
                 .justify_center()
                 .gap(px(8.0))
-                .child(text)
-                .child(buttons)
+                .child(text.w_full())
+                .child(div().w_full().flex().justify_end().child(buttons))
         } else {
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .gap(px(12.0))
@@ -768,7 +773,15 @@ impl FindVolumes {
         let best = group.best();
         let open = self.expanded.contains(&group.coverage);
         let coverage = group.coverage;
-        let head = group_head(gi, group, cx);
+        let found = &self.results.found[best];
+        let head = group_head(gi, group, &found.name.languages, cx);
+        let name = release_line(
+            ("find-release", gi),
+            format!("find-release-{gi}"),
+            found,
+            cx,
+        );
+        let facts = facts(found, now, cx);
         let me = cx.entity().downgrade();
         let more = group.items.len() > 1;
         let expand = more.then(|| {
@@ -808,9 +821,7 @@ impl FindVolumes {
                         .track_focus(&pick_focus),
                     ),
             );
-        let text = div()
-            .child(head)
-            .child(facts(&self.results.found[best], now, cx));
+        let text = div().child(head).child(name).child(facts);
         self.layout(text, buttons)
             .debug_selector(move || format!("find-group-{gi}"))
     }
@@ -826,31 +837,43 @@ impl FindVolumes {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let theme = Theme::get(cx).clone();
-        let c = theme.colors;
         let me = cx.entity().downgrade();
         let focus = self.handle(Control::PickItem(index), cx);
         let found = &self.results.found[index];
-        let text = div()
-            .child(
-                div()
-                    .text_size(theme.text.caption)
-                    .text_color(c.text)
-                    .truncate()
-                    .child(SharedString::from(found.release.item.title.clone())),
-            )
-            .child(facts(found, now, cx));
-        let buttons = div().flex().flex_none().child(
-            button(
-                SharedString::from(format!("find-pick-{gi}-{ii}")),
-                cx.t("find-pick"),
-                false,
-                cx,
-                move |_, _, cx| {
-                    let _ = me.update(cx, |this, cx| this.pick(index, cx));
-                },
-            )
-            .track_focus(&focus),
+        let name = release_line(
+            SharedString::from(format!("find-item-release-{gi}-{ii}")),
+            format!("find-item-release-{gi}-{ii}"),
+            found,
+            cx,
         );
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(theme.spacing.sm)
+            .min_w_0()
+            .children(language_chips(
+                &found.name.languages,
+                &format!("find-item-lang-{gi}-{ii}"),
+                cx,
+            ))
+            .child(name.flex_1().min_w_0());
+        let text = div().child(head).child(facts(found, now, cx));
+        let buttons = div()
+            .debug_selector(move || format!("find-pick-{gi}-{ii}"))
+            .flex()
+            .flex_none()
+            .child(
+                button(
+                    SharedString::from(format!("find-pick-{gi}-{ii}")),
+                    cx.t("find-pick"),
+                    false,
+                    cx,
+                    move |_, _, cx| {
+                        let _ = me.update(cx, |this, cx| this.pick(index, cx));
+                    },
+                )
+                .track_focus(&focus),
+            );
         self.layout(text, buttons)
             .debug_selector(move || format!("find-item-{gi}-{ii}"))
     }
@@ -915,9 +938,10 @@ impl FindVolumes {
     }
 }
 
-/// A group's first line: what it covers, what the library has of it, and
-/// its kind when it is not a regular release.
-fn group_head(gi: usize, group: &Group, cx: &App) -> gpui::Div {
+/// A group's first line: what it covers, what the library has of it, its
+/// kind when it is not a regular release, and the languages its best
+/// release says it is in.
+fn group_head(gi: usize, group: &Group, languages: &[Language], cx: &App) -> gpui::Div {
     let theme = Theme::get(cx);
     let c = theme.colors;
     let mut head = div()
@@ -940,15 +964,97 @@ fn group_head(gi: usize, group: &Group, cx: &App) -> gpui::Div {
                 .child(tag(text, color, cx)),
         );
     }
-    match group.coverage.kind {
+    let head = match group.coverage.kind {
         Kind::Regular => head,
         Kind::Extra => head.child(tag(cx.t("find-kind-extra"), c.text_sub, cx)),
         Kind::Special => head.child(tag(cx.t("find-kind-special"), c.text_sub, cx)),
+    };
+    head.children(language_chips(languages, &format!("find-lang-{gi}"), cx))
+}
+
+/// The release's name as the feed gave it, on one line: cut with an
+/// ellipsis when it does not fit, whole in its tooltip.
+fn release_line(
+    id: impl Into<gpui::ElementId>,
+    selector: String,
+    found: &Found,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let theme = Theme::get(cx);
+    let text = release_text(found);
+    div()
+        .id(id)
+        .debug_selector(move || selector)
+        .text_size(theme.text.caption)
+        .text_color(theme.colors.text_sub)
+        .truncate()
+        .tooltip(tooltip(text.clone()))
+        .child(text)
+}
+
+/// A release's name made safe for one line.
+#[must_use]
+pub fn release_text(found: &Found) -> SharedString {
+    domain::text::single_line(&found.release.item.title).into()
+}
+
+/// A chip for each language a release says it is in; none when it says
+/// none. The first carries `selector`.
+fn language_chips(languages: &[Language], selector: &str, cx: &App) -> Vec<gpui::Div> {
+    let c = Theme::get(cx).colors;
+    languages
+        .iter()
+        .enumerate()
+        .map(|(i, &language)| {
+            let chip = tag(language_text(language, cx), c.text_sub, cx);
+            if i == 0 {
+                let selector = selector.to_owned();
+                chip.debug_selector(move || selector)
+            } else {
+                chip
+            }
+        })
+        .collect()
+}
+
+/// A language's chip text: "EN", "JP", "Raw".
+#[must_use]
+pub fn language_text(language: Language, cx: &App) -> SharedString {
+    cx.t(match language {
+        Language::English => "find-lang-english",
+        Language::Japanese => "find-lang-japanese",
+        Language::Raw => "find-lang-raw",
+        Language::Spanish => "find-lang-spanish",
+        Language::French => "find-lang-french",
+        Language::German => "find-lang-german",
+        Language::Italian => "find-lang-italian",
+        Language::Portuguese => "find-lang-portuguese",
+        Language::Chinese => "find-lang-chinese",
+        Language::Korean => "find-lang-korean",
+    })
+}
+
+/// How long ago a release was published, in the largest whole unit:
+/// "today", "3 days ago", "8 months ago", "10 years ago". A date ahead of
+/// `now` (a feed's clock) reads as today.
+#[must_use]
+pub fn age(at: SystemTime, now: SystemTime, cx: &App) -> SharedString {
+    let days = now.duration_since(at).unwrap_or_default().as_secs() / 86_400;
+    let n = |d: u64| {
+        let mut a = FluentArgs::new();
+        a.set("count", usize::try_from(d).unwrap_or(usize::MAX));
+        a
+    };
+    match days {
+        0 => cx.t("find-age-today"),
+        1..30 => cx.t_args("find-age-days", &n(days)),
+        30..365 => cx.t_args("find-age-months", &n((days / 30).min(11))),
+        _ => cx.t_args("find-age-years", &n(days / 365)),
     }
 }
 
-/// The facts of a release: size, seeders and peers when the feed gives
-/// them, age and feed.
+/// The facts of a release: size, seeders and leechers when the feed
+/// gives them, and how long ago it was published.
 fn facts(found: &Found, now: SystemTime, cx: &App) -> gpui::Div {
     let theme = Theme::get(cx);
     let item = &found.release.item;
@@ -956,18 +1062,24 @@ fn facts(found: &Found, now: SystemTime, cx: &App) -> gpui::Div {
     if let Some(size) = item.size {
         parts.push(find::size_text(size));
     }
-    match (item.seeders, item.leechers) {
-        (Some(s), Some(l)) => parts.push(format!("↑ {s}  ↓ {l}")),
-        (Some(s), None) => parts.push(format!("↑ {s}")),
-        (None, Some(l)) => parts.push(format!("↓ {l}")),
-        (None, None) => {}
+    let count = |key: &str, n: u32| {
+        let mut a = FluentArgs::new();
+        a.set("count", n);
+        cx.t_args(key, &a).to_string()
+    };
+    if let Some(s) = item.seeders {
+        parts.push(count("find-seeders", s));
+    }
+    if let Some(l) = item.leechers {
+        parts.push(count("find-leechers", l));
     }
     if let Some(at) = item.published {
-        parts.push(super::activity::ago(SystemTime::from(at), now, cx).to_string());
+        parts.push(age(SystemTime::from(at), now, cx).to_string());
     }
     div()
         .text_size(theme.text.small)
         .text_color(theme.colors.text_muted)
+        .truncate()
         .child(parts.join(" · "))
 }
 
@@ -1101,7 +1213,7 @@ impl Render for FindVolumes {
             .shadow(theme.shadows.dialog.clone())
             .overflow_hidden()
             .occlude()
-            .child(self.header(cx))
+            .child(Self::header(cx))
             .child(self.query_row(cx))
             .child(
                 div()

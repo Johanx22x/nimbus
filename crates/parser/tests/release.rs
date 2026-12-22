@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use parser::manga::{Confidence, Kind, Number, NumberRange, Parsed, parse_name};
-use parser::release::{MAX_GROUP, MAX_INPUT, ReleaseName, Tag, parse};
+use parser::release::{Language, MAX_GROUP, MAX_INPUT, ReleaseName, Tag, parse};
 
 fn n(whole: u32) -> Number {
     Number::whole(whole)
@@ -304,6 +304,7 @@ fn a_full_release_name() {
             kind: Kind::Regular,
             tags: vec![Tag::Digital],
             group: Some("Group A".to_owned()),
+            languages: Vec::new(),
         }
     );
 }
@@ -471,4 +472,60 @@ mod properties {
             prop_assert!(start.elapsed() < Duration::from_millis(20));
         }
     }
+}
+
+#[test]
+fn languages_come_from_words_and_codes_in_the_name() {
+    use Language::{
+        Chinese, English, French, German, Italian, Japanese, Korean, Portuguese, Raw, Spanish,
+    };
+    let cases: &[(&str, &[Language])] = &[
+        ("[Group A] Sample Title v01 [English]", &[English]),
+        ("Sample Title v01 [EN]", &[English]),
+        ("Sample Title v01 (Digital, Eng)", &[English]),
+        ("Sample Title v01-05 English", &[English]),
+        ("Sample Title v01 [JP]", &[Japanese]),
+        ("Sample Title v01 (Japanese)", &[Japanese]),
+        ("[Raw] Sample Title v01", &[Raw]),
+        ("Sample Title v01 RAW", &[Raw]),
+        ("Sample Title v01 [Raw] [JPN]", &[Japanese, Raw]),
+        ("Sample Title v01 [ES]", &[Spanish]),
+        ("Sample Title v01 (Español)", &[Spanish]),
+        ("Sample Title v01 [Spanish]", &[Spanish]),
+        ("Sample Title v01 [FR]", &[French]),
+        ("Sample Title v01 (Français)", &[French]),
+        ("Sample Title v01 [DE]", &[German]),
+        ("Sample Title v01 [ITA]", &[Italian]),
+        ("Sample Title v01 [PT]", &[Portuguese]),
+        ("Sample Title v01 [ZH]", &[Chinese]),
+        ("Sample Title v01 [KOR]", &[Korean]),
+        ("Sample Title v01 [EN] [ES]", &[English, Spanish]),
+        ("Sample Title v01 [EN] (English)", &[English]),
+        // Nothing said: nothing known.
+        ("[Group A] Sample Title v01 (Digital)", &[]),
+        ("Sample Title v01", &[]),
+        // Before the number, a language word is the title's.
+        ("English Lessons v01", &[]),
+        ("The Raw Deal c05", &[]),
+        // A code counts only in a bracket of generic words.
+        ("Sample Title v01 en", &[]),
+        ("Sample Title v01 (Edition de luxe)", &[]),
+        ("Sample Title v01 (It Begins)", &[]),
+        // The group is opaque: what it says is not read.
+        ("[Group EN] Sample Title v01", &[]),
+        ("Sample Title v01 [English Group A]", &[]),
+    ];
+    for (name, want) in cases {
+        assert_eq!(parse(name).languages, *want, "{name}");
+    }
+}
+
+#[test]
+fn a_language_bracket_is_not_a_group() {
+    let name = parse("Sample Title v01 [English]");
+    assert_eq!(name.group, None);
+    assert_eq!(name.title.as_deref(), Some("Sample Title"));
+    let both = parse("[Group A] Sample Title v01 [EN]");
+    assert_eq!(both.group.as_deref(), Some("Group A"));
+    assert_eq!(both.languages, [Language::English]);
 }

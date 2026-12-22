@@ -1108,6 +1108,37 @@ find-no-number = Sin tomo ni capítulo
 find-new = Nuevo
 find-partly-new = { $owned } de { $total } en disco
 find-owned = En disco
+find-age-today = hoy
+find-age-days = { $count ->
+    [one] hace 1 día
+   *[other] hace { $count } días
+}
+find-age-months = { $count ->
+    [one] hace 1 mes
+   *[other] hace { $count } meses
+}
+find-age-years = { $count ->
+    [one] hace 1 año
+   *[other] hace { $count } años
+}
+find-seeders = { $count ->
+    [one] 1 semilla
+   *[other] { $count } semillas
+}
+find-leechers = { $count ->
+    [one] 1 descargando
+   *[other] { $count } descargando
+}
+find-lang-english = EN
+find-lang-japanese = JP
+find-lang-raw = Raw
+find-lang-spanish = ES
+find-lang-french = FR
+find-lang-german = DE
+find-lang-italian = IT
+find-lang-portuguese = PT
+find-lang-chinese = ZH
+find-lang-korean = KO
 
 download-error-root-in-use = Hay descargas que aún usan la carpeta actual. Termínalas o quítalas antes.
 
