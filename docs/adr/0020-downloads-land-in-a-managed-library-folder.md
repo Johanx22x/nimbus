@@ -233,3 +233,25 @@ layout into the second, and whether seeding can continue meanwhile.
   a `.cbz`. A repacked file's size is its own, so removal checks a file
   whose extension changed by its time and hash only, and a crash
   leftover is confirmed by repacking the engine's file again.
+- 2026-12-22, anime placement (M3 plan, PR 19;
+  `crates/app/src/services/placement/anime.rs`): anime goes to the
+  anime folder by these same rules, with these differences.
+  - Only videos whose first bytes are Matroska, `WebM` or MP4 are
+    placed, with the container's extension; companions only beside a
+    placed video, within the scanner's caps and told by their first
+    bytes; fonts only in `<work>/Fonts/`. Every anime file is a copy, so
+    removal and the crash check compare its size as for a book.
+  - Names: `<work>/Season 02/<work> - S02E05.mkv`, ranges as
+    `S01E01-E02`; an episode with no season, from its name, its record
+    or a torrent folder, goes in the work folder as `<work> - E05.mkv`
+    rather than in a season guessed; season 0 and every extra (special,
+    OVA, film, creditless opening) go to `Specials/`. A version is never
+    kept; the original stem is kept after ` - ` when the numbers are
+    unsure. Numbers come from the file's record when it has episodes
+    (our parser's, or a match made on them), else from the file name.
+  - A companion is named `<video stem>.<label>.<language>.<ext>`, with
+    the video's placed stem (clash suffix included), so the scanner
+    pairs it back by its stem.
+  - A cached download is never placed; kept, it is placed as any
+    download, and the playback of its videos moves to the chapters the
+    scan made (`Store::download_set_work`).
