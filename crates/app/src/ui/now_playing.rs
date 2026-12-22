@@ -231,16 +231,6 @@ impl NowPlayingBar {
         self.column = width;
     }
 
-    /// Whether the bar shows: mpv has a file loaded, or a stream is on
-    /// its way to it.
-    #[must_use]
-    pub fn shown(&self, cx: &App) -> bool {
-        self.services
-            .read(cx)
-            .now_playing()
-            .is_some_and(|n| (n.episode.is_some() && n.snapshot.loaded) || n.loading.is_some())
-    }
-
     /// The end of an episode with one after it: "Next: Episode 5" and a
     /// count of the seconds left, Cancel and Play now.
     fn countdown(now: &NowPlaying, when: Instant, cx: &mut Context<Self>) -> gpui::Div {

@@ -606,3 +606,44 @@ fn the_next_episode_is_named(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// Two ranges joined where the first does not start at 0 span from the
+/// first's start to the second's end.
+#[test]
+fn joined_spans_keep_their_start() {
+    let s = status(
+        StreamPhase::Buffering,
+        vec![300_000..400_000, 400_200..450_000],
+    );
+    assert_eq!(downloaded_spans(&s), vec![(300_000, 150_000)]);
+}
+
+/// A track is named by its language and title, either one, or its
+/// number.
+#[gpui::test]
+fn tracks_are_named(cx: &mut TestAppContext) {
+    init(cx);
+    cx.update(|cx| {
+        assert_eq!(
+            track_label(Some("ja"), Some("Stereo"), 1, cx).as_ref(),
+            "JA · Stereo"
+        );
+        assert_eq!(track_label(Some("en"), None, 2, cx).as_ref(), "EN");
+        assert_eq!(
+            track_label(None, Some("Commentary"), 3, cx).as_ref(),
+            "Commentary"
+        );
+        assert_eq!(
+            track_label(None, None, 4, cx).replace(['\u{2068}', '\u{2069}'], ""),
+            "Track 4"
+        );
+    });
+}
+
+/// Seconds of a media time, rounded down, never negative.
+#[test]
+fn media_times_in_whole_seconds() {
+    assert_eq!(secs_of(MediaTime::from_secs(760.9).unwrap()), 760);
+    assert_eq!(secs_of(MediaTime::ZERO), 0);
+    assert_eq!(secs_of(MediaTime::from_secs(2.0).unwrap()), 2);
+}

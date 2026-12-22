@@ -13,7 +13,7 @@ use domain::playback::EpisodeProgress;
 use domain::time::Timestamp;
 use player::{Call, FakeMedia, FakePlayer, LoadId, Player as _};
 use sha1::{Digest as _, Sha1};
-use torrent::Cancel;
+use torrent::{Cancel, EngineError};
 
 use super::*;
 use crate::services::playback::{Episode, Playback, PlaybackError, StoreSink, StreamedCompanion};
@@ -381,7 +381,13 @@ fn cancel_gives_up_a_stream_still_loading() {
         }
         s.playback.cancel_loading();
         let err = played.join().unwrap().expect_err("cancelled");
-        assert!(matches!(err, PlaybackError::Stream(_)), "{err}");
+        assert!(
+            matches!(
+                err,
+                PlaybackError::Stream(DownloadError::Engine(EngineError::Cancelled))
+            ),
+            "cancelled, not timed out: {err}"
+        );
     });
     assert!(s.playback.loading().is_none());
     assert!(s.player.calls().is_empty(), "mpv never opened");
