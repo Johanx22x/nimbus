@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Anime release names: every line is parsed, and what comes back is
-//! checked for order, bounds and visible text. The cap must be a cut:
-//! anything past it changes nothing.
+//! checked for order, bounds and visible text; its audio and subtitle
+//! languages are read too. The cap must be a cut: anything past it
+//! changes nothing.
 
 #![no_main]
 
 use domain::text::looks_blank;
 use libfuzzer_sys::fuzz_target;
 use parser::anime::{MAX_GROUP, MAX_INPUT, MAX_UNKNOWN, MAX_UNKNOWN_LEN, parse};
+use parser::languages;
 use parser::matching::normalise;
 
 fn visible(text: &str) -> bool {
@@ -48,12 +50,19 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         assert_eq!(parse(name), r, "parsing is not deterministic");
+        let said = languages::read(name);
+        for list in [&said.audio, &said.subtitles, &said.unsaid] {
+            for (i, a) in list.iter().enumerate() {
+                assert!(!list[i + 1..].contains(a), "a language listed twice");
+            }
+        }
         if name.len() > MAX_INPUT {
             let mut end = MAX_INPUT;
             while !name.is_char_boundary(end) {
                 end -= 1;
             }
             assert_eq!(parse(&name[..end]), r, "the cap is not a cut");
+            assert_eq!(languages::read(&name[..end]), said, "the cap is not a cut");
         }
     }
 });

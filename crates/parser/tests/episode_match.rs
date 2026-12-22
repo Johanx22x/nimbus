@@ -996,6 +996,39 @@ mod holdings {
     }
 
     #[test]
+    fn counts_say_how_much_of_a_coverage_is_had_and_watched() {
+        use parser::episode_match::{Counts, counts};
+        let h = vec![(1, held(&["4", "5", "6.5"], 3))];
+        let c = |cov| counts(&cov, &h);
+        assert_eq!(
+            c(episodes(&[(1, 1, 6)])),
+            Counts {
+                total: 6,
+                have: 5,
+                watched: 3
+            }
+        );
+        assert_eq!(c(episodes(&[(1, 1, 6)])).status(), Status::PartlyNew);
+        assert_eq!(
+            c(episodes(&[(1, 5, 7), (2, 1, 2)])),
+            Counts {
+                total: 5,
+                have: 1,
+                watched: 0
+            }
+        );
+        // Every status agrees with its counts.
+        for cov in [
+            episodes(&[(1, 1, 3)]),
+            episodes(&[(1, 1, 5)]),
+            episodes(&[(1, 7, 9)]),
+        ] {
+            assert_eq!(status(&cov, &h), counts(&cov, &h).status());
+        }
+        assert_eq!(Counts::default().status(), Status::Unknown);
+    }
+
+    #[test]
     fn regular_episodes_compare_with_library_and_progress() {
         let h = vec![(1, held(&["4", "5", "6.5"], 3))];
         assert_eq!(status(&episodes(&[(1, 1, 3)]), &h), Status::Watched);

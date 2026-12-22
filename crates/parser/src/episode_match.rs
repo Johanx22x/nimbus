@@ -428,9 +428,18 @@ pub enum Status {
 /// counts them. Interstitials and prologues sit beside the regular
 /// episodes, which the progress counts, so they count only as owned.
 /// Linear in the holdings and the episodes the library has inside the
-/// coverage, not in the coverage's length.
+/// coverage, not in the coverage's length. The same as
+/// [`counts`]`(..).status()`.
 #[must_use]
 pub fn status<Id: PartialEq>(coverage: &Coverage<Id>, holdings: &[(Id, EntryHoldings)]) -> Status {
+    counts(coverage, holdings).status()
+}
+
+/// What [`status`] counts of `coverage`: its whole episodes, how many
+/// the user has (in the library or watched), and how many are watched,
+/// by the rules of [`status`]. All zero for a coverage with no numbers.
+#[must_use]
+pub fn counts<Id: PartialEq>(coverage: &Coverage<Id>, holdings: &[(Id, EntryHoldings)]) -> Counts {
     let empty = EntryHoldings::default();
     let of = |id: &Id| {
         holdings
@@ -438,7 +447,7 @@ pub fn status<Id: PartialEq>(coverage: &Coverage<Id>, holdings: &[(Id, EntryHold
             .find(|(entry, _)| entry == id)
             .map_or(&empty, |(_, h)| h)
     };
-    let mut tally = Tally::default();
+    let mut tally = Counts::default();
     match coverage {
         Coverage::Episodes(spans) => {
             for span in spans {
@@ -447,7 +456,7 @@ pub fn status<Id: PartialEq>(coverage: &Coverage<Id>, holdings: &[(Id, EntryHold
         }
         Coverage::Extra(extra) => {
             let Some(range) = extra.episodes else {
-                return Status::Unknown;
+                return Counts::default();
             };
             let own_numbers = matches!(
                 extra.kind,
@@ -462,7 +471,7 @@ pub fn status<Id: PartialEq>(coverage: &Coverage<Id>, holdings: &[(Id, EntryHold
             }
         }
     }
-    tally.status()
+    tally
 }
 
 /// Whether `n` is a whole episode number.
@@ -470,15 +479,19 @@ fn is_whole(n: EpisodeNumber) -> bool {
     n.number().thousandths().is_multiple_of(1000)
 }
 
-/// What [`status`] counts: whole episodes covered, had, and watched.
-#[derive(Default)]
-struct Tally {
-    total: u64,
-    have: u64,
-    watched: u64,
+/// What [`counts`] gives: the episodes a coverage holds, had, and
+/// watched. `watched <= have <= total`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Counts {
+    /// The episodes covered: whole ones, or one interstitial.
+    pub total: u64,
+    /// Those in the library or watched.
+    pub have: u64,
+    /// Those watched.
+    pub watched: u64,
 }
 
-impl Tally {
+impl Counts {
     /// Adds the whole episodes of `range` in an entry with holdings `h`;
     /// the progress counts only when `progress` is set.
     fn add(&mut self, h: &EntryHoldings, range: EpisodeRange, progress: bool) {
@@ -506,7 +519,9 @@ impl Tally {
         self.have += seen + u64::try_from(owned).unwrap_or(u64::MAX);
     }
 
-    fn status(&self) -> Status {
+    /// The status these counts make.
+    #[must_use]
+    pub fn status(self) -> Status {
         if self.total == 0 {
             Status::Unknown
         } else if self.watched == self.total {
