@@ -43,7 +43,7 @@ fn events(mirror: &mut Mirror) -> Vec<PlayerEvent> {
         .into_iter()
         .filter_map(|o| match o {
             Out::Event(e) => Some(e),
-            Out::Flush => None,
+            Out::State(_) => None,
         })
         .collect()
 }
@@ -364,7 +364,10 @@ fn end_file_ends_only_its_own_load() {
         assert!(m.current.is_some());
         m.event(start, end(ENTRY));
         let out = m.take_out();
-        assert_eq!(out[0], Out::Flush);
+        assert!(
+            matches!(&out[0], Out::State(s) if s.load.is_none()),
+            "{out:?}"
+        );
         assert!(matches!(
             out[1],
             Out::Event(PlayerEvent::Ended { load: LOAD, reason: r, .. }) if r == want
@@ -426,7 +429,17 @@ fn refusals_and_the_process_going_away() {
     m.gone(EndReason::Exited, exit.clone());
     let out = m.take_out();
     assert_eq!(out.last(), Some(&Out::Event(exit)));
-    assert!(out.contains(&Out::Flush));
+    // A state before each event: the first still running, the one
+    // before the exit not.
+    let states: Vec<bool> = out
+        .iter()
+        .filter_map(|o| match o {
+            Out::State(s) => Some(s.running),
+            Out::Event(_) => None,
+        })
+        .collect();
+    assert_eq!(states, [true, false]);
+    assert!(matches!(&out[2], Out::State(s) if !s.running));
     assert!(matches!(
         out[1],
         Out::Event(PlayerEvent::Ended {

@@ -327,6 +327,7 @@ impl Inner {
     }
 
     fn publish(&mut self) {
+        self.snapshot.chapter = current_chapter(&self.snapshot);
         let snapshot = Box::new(self.snapshot.clone());
         self.emit(PlayerEvent::State(snapshot));
     }
@@ -363,7 +364,9 @@ impl Inner {
         let Some(load) = self.snapshot.load else {
             return;
         };
+        // mpv's `keep-open` pauses on the last frame.
         self.snapshot.eof = true;
+        self.snapshot.paused = true;
         if let Some(current) = &mut self.current {
             current.clock.end_of_file();
         }
@@ -427,7 +430,12 @@ impl Inner {
         add_external(&mut tracks, TrackKind::Sub, &media.subtitles);
         add_external(&mut tracks, TrackKind::Audio, &media.audio);
         self.snapshot.tracks = tracks;
-        self.snapshot.chapters = script.chapters;
+        // mpv lists chapters by their start, whatever the file's order.
+        let mut chapters = script.chapters;
+        chapters
+            .chapters
+            .sort_by(|a, b| a.time.as_secs().total_cmp(&b.time.as_secs()));
+        self.snapshot.chapters = chapters;
         self.current = Some(Current {
             load,
             clock: WatchClock::new(media.threshold).with_credit(media.credit),
@@ -472,7 +480,13 @@ impl Inner {
             Control::Volume(v) => self.snapshot.volume = v,
             Control::Mute(m) => self.snapshot.muted = m,
             Control::AudioTrack(t) => select(&mut self.snapshot.tracks, TrackKind::Audio, t),
-            Control::SubtitleTrack(t) => select(&mut self.snapshot.tracks, TrackKind::Sub, t),
+            Control::SubtitleTrack(t) => {
+                select(&mut self.snapshot.tracks, TrackKind::Sub, t);
+                // The refresh seek in place that follows a switch.
+                if let Some(load) = self.snapshot.load {
+                    self.emit(PlayerEvent::PlaybackRestart { load });
+                }
+            }
             Control::SubtitleVisible(_)
             | Control::SubtitleDelay(_)
             | Control::Screenshot(_)
@@ -504,6 +518,18 @@ impl Inner {
             self.end_reached();
         }
     }
+}
+
+/// The chapter playback is in, as mpv's `chapter` reports it: the last
+/// one starting at or before the position, none before the first.
+fn current_chapter(snapshot: &Snapshot) -> Option<u16> {
+    let pos = snapshot.position?.as_secs();
+    let i = snapshot
+        .chapters
+        .chapters
+        .iter()
+        .rposition(|c| c.time.as_secs() <= pos)?;
+    u16::try_from(i).ok()
 }
 
 fn select(tracks: &mut TrackList, kind: TrackKind, selection: TrackSelection) {

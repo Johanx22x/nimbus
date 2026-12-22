@@ -1392,6 +1392,34 @@ fn chapters_without_a_valid_time_are_dropped() {
 }
 
 #[test]
+fn chapters_come_sorted_by_their_start() {
+    let data = json!([
+        {"title": "Late", "time": 30.0},
+        {"title": "Early", "time": 5.0},
+        {"title": "Same", "time": 30.0},
+    ])
+    .to_string();
+    let Some(PropertyValue::Chapters(list)) = value_of(Property::ChapterList, &data) else {
+        panic!("no chapters");
+    };
+    let order: Vec<_> = list
+        .chapters
+        .iter()
+        .map(|c| (c.title.as_deref(), c.time.as_secs()))
+        .collect();
+    assert!(!list.truncated);
+    // Stable: equal starts keep mpv's order.
+    assert_eq!(
+        order,
+        [
+            (Some("Early"), 5.0),
+            (Some("Late"), 30.0),
+            (Some("Same"), 30.0)
+        ]
+    );
+}
+
+#[test]
 fn broken_utf8_loses_only_the_bad_bytes() {
     let mut line = b"{\"request_id\":1,\"error\":\"success\",\"data\":[{\"id\":1,\"type\":\"sub\",\"title\":\"Ex\xffample\"}]}\n".to_vec();
     line.extend_from_slice(b"{\"event\":\"seek\"}\n");

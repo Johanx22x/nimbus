@@ -20,8 +20,11 @@ use crate::ipc::{
 /// What the worker sends, in order.
 #[derive(Debug, PartialEq)]
 pub(super) enum Out {
-    /// Publish the state now if it changed, whatever the rate.
-    Flush,
+    /// Publish this state now, whatever the rate: the state as it was
+    /// when it was queued, so the one before [`PlayerEvent::Ended`]
+    /// still shows mpv running and the one before
+    /// [`PlayerEvent::Exited`] does not.
+    State(Box<Snapshot>),
     /// An event.
     Event(PlayerEvent),
 }
@@ -117,7 +120,7 @@ impl Mirror {
         };
         self.state.new_load(None);
         self.dirty = true;
-        self.out.push(Out::Flush);
+        self.flush();
         self.emit(PlayerEvent::Ended {
             load: current.load,
             reason,
@@ -132,8 +135,12 @@ impl Mirror {
         self.state.running = false;
         self.state.idle = true;
         self.dirty = true;
-        self.out.push(Out::Flush);
+        self.flush();
         self.emit(exit);
+    }
+
+    fn flush(&mut self) {
+        self.out.push(Out::State(Box::new(self.state.clone())));
     }
 
     // Events from mpv.
