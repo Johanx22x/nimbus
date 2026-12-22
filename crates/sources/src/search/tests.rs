@@ -555,6 +555,7 @@ fn the_key_never_shows() {
                     &format!(
                         "<link>{base}/dl/1?apikey={KEY_ENCODED}</link>\
                          <guid>{base}/dl/1?apikey={KEY}</guid>\
+                         <category>Books {KEY}</category>\
                          <torznab:attr name=\"comments\" value=\"{base}/c?apikey={KEY_ENCODED}\"/>"
                     ),
                 )]),
@@ -605,6 +606,7 @@ fn the_key_never_shows() {
     printed.push(format!("{:?}", small.search(&q()).unwrap_err()));
     let r = feed("/items").search(&q()).unwrap();
     assert_eq!(r.releases.len(), 1);
+    assert_eq!(r.releases[0].item.categories, ["Books <redacted>"]);
     printed.push(format!("{r:?}"));
     let ReleaseLink::Torrent(url) = &r.releases[0].link else {
         panic!("same-origin link kept");
