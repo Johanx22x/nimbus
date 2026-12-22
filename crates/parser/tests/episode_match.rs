@@ -971,7 +971,7 @@ mod holdings {
     }
 
     #[test]
-    fn extras_are_owned_or_new_never_watched() {
+    fn extras_beside_regular_episodes_are_owned_or_new() {
         let h = vec![(1, held(&["12.5", "0"], 24))];
         let extra = |kind, episodes| {
             Coverage::Extra(Extra {
@@ -1004,6 +1004,50 @@ mod holdings {
             status(&extra(ExtraKind::Ova, Some(range(1, 2))), &ova),
             Status::Owned
         );
+    }
+
+    #[test]
+    fn an_extra_of_its_own_entry_counts_that_entrys_progress() {
+        // The progress of an OVA, special or film entry counts its own
+        // episodes, so a release matched to it is watched up to there,
+        // as the same entry's unmarked releases are.
+        let h = vec![(7, held(&[], 2))];
+        let ova = |start, end| {
+            Coverage::Extra(Extra {
+                entry: 7,
+                kind: ExtraKind::Ova,
+                episodes: Some(range(start, end)),
+            })
+        };
+        assert_eq!(status(&ova(2, 2), &h), Status::Watched);
+        assert_eq!(status(&ova(1, 2), &h), Status::Watched);
+        assert_eq!(status(&ova(2, 3), &h), Status::PartlyNew);
+        assert_eq!(status(&ova(3, 3), &h), Status::New);
+        let m = run(
+            "Example Anime OVA - 02",
+            &extra_entry(7, EntryKind::Ova, Some(3)),
+            &Chain::unknown(),
+        );
+        let unmarked = run(
+            "Example Anime - 02",
+            &extra_entry(7, EntryKind::Ova, Some(3)),
+            &Chain::unknown(),
+        );
+        assert_eq!(status(m.best().unwrap(), &h), Status::Watched);
+        assert_eq!(status(unmarked.best().unwrap(), &h), Status::Watched);
+        // Beside regular episodes, the progress says nothing.
+        let beside = Coverage::Extra(Extra {
+            entry: 7,
+            kind: ExtraKind::Interstitial,
+            episodes: Some(EpisodeRange::single("1.5".parse().unwrap())),
+        });
+        assert_eq!(status(&beside, &h), Status::New);
+    }
+
+    #[test]
+    fn no_spans_have_nothing_to_compare() {
+        let h = vec![(1, held(&["1"], 5))];
+        assert_eq!(status(&Coverage::Episodes(Vec::new()), &h), Status::Unknown);
     }
 
     #[test]

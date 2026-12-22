@@ -401,15 +401,18 @@ pub enum Status {
     Owned,
     /// All of it is watched.
     Watched,
-    /// It has no numbers to compare: an unnumbered film.
+    /// It has no numbers to compare: an unnumbered film, or no spans.
     Unknown,
 }
 
 /// Compares `coverage` with `holdings`, each entry's at most once; an
-/// entry not listed has nothing. Regular episodes count as watched up
-/// to the tracker's progress; extras only as owned, since progress
-/// counts regular episodes. Linear in the holdings and the episodes the
-/// library has inside the coverage, not in the coverage's length.
+/// entry not listed has nothing. Episodes count as watched up to the
+/// tracker's progress of their entry: regular episodes, and the specials,
+/// OVAs, films and recaps of an entry of their kind, whose progress
+/// counts them. Interstitials and prologues sit beside the regular
+/// episodes, which the progress counts, so they count only as owned.
+/// Linear in the holdings and the episodes the library has inside the
+/// coverage, not in the coverage's length.
 #[must_use]
 pub fn status<Id: PartialEq>(coverage: &Coverage<Id>, holdings: &[(Id, EntryHoldings)]) -> Status {
     let empty = EntryHoldings::default();
@@ -419,62 +422,86 @@ pub fn status<Id: PartialEq>(coverage: &Coverage<Id>, holdings: &[(Id, EntryHold
             .find(|(entry, _)| entry == id)
             .map_or(&empty, |(_, h)| h)
     };
-    let (mut total, mut have, mut watched) = (0u64, 0u64, 0u64);
+    let mut tally = Tally::default();
     match coverage {
         Coverage::Episodes(spans) => {
             for span in spans {
-                let h = of(&span.entry);
-                let (lo, hi) = (
-                    span.episodes.start().number().floor(),
-                    span.episodes.end().number().floor(),
-                );
-                total += u64::from(hi - lo) + 1;
-                let seen = if h.watched < lo {
-                    0
-                } else {
-                    u64::from(h.watched.min(hi) - lo) + 1
-                };
-                watched += seen;
-                // Owned episodes past the progress add to what is had.
-                let from = h.watched.max(lo.saturating_sub(1)).saturating_add(1);
-                let owned = match (EpisodeNumber::whole(from), EpisodeNumber::whole(hi)) {
-                    (Some(a), Some(b)) if from <= hi => h
-                        .owned
-                        .range(a..=b)
-                        .filter(|n| n.number().thousandths() % 1000 == 0)
-                        .count(),
-                    _ => 0,
-                };
-                have += seen + u64::try_from(owned).unwrap_or(u64::MAX);
+                tally.add(of(&span.entry), span.episodes, true);
             }
         }
         Coverage::Extra(extra) => {
             let Some(range) = extra.episodes else {
                 return Status::Unknown;
             };
-            let owned = &of(&extra.entry).owned;
-            if range.is_single() {
-                total = 1;
-                have = u64::from(owned.contains(&range.start()));
+            let own_numbers = matches!(
+                extra.kind,
+                ExtraKind::Special | ExtraKind::Ova | ExtraKind::Movie | ExtraKind::Recap
+            );
+            let h = of(&extra.entry);
+            if range.is_single() && !is_whole(range.start()) {
+                tally.total = 1;
+                tally.have = u64::from(h.owned.contains(&range.start()));
             } else {
-                let (lo, hi) = (range.start().number().floor(), range.end().number().floor());
-                total = u64::from(hi - lo) + 1;
-                let have_extras = owned
-                    .range(range.start()..=range.end())
-                    .filter(|n| n.number().thousandths() % 1000 == 0)
-                    .count();
-                have = u64::try_from(have_extras).unwrap_or(u64::MAX);
+                tally.add(h, range, own_numbers);
             }
         }
     }
-    if watched == total {
-        Status::Watched
-    } else if have >= total {
-        Status::Owned
-    } else if have > 0 {
-        Status::PartlyNew
-    } else {
-        Status::New
+    tally.status()
+}
+
+/// Whether `n` is a whole episode number.
+fn is_whole(n: EpisodeNumber) -> bool {
+    n.number().thousandths().is_multiple_of(1000)
+}
+
+/// What [`status`] counts: whole episodes covered, had, and watched.
+#[derive(Default)]
+struct Tally {
+    total: u64,
+    have: u64,
+    watched: u64,
+}
+
+impl Tally {
+    /// Adds the whole episodes of `range` in an entry with holdings `h`;
+    /// the progress counts only when `progress` is set.
+    fn add(&mut self, h: &EntryHoldings, range: EpisodeRange, progress: bool) {
+        let (lo, hi) = (range.start().number().floor(), range.end().number().floor());
+        let watched = if progress { h.watched } else { 0 };
+        self.total += u64::from(hi - lo) + 1;
+        // The progress covers episodes 1 to `watched`, never episode 0.
+        let first = lo.max(1);
+        let seen = if watched < first {
+            0
+        } else {
+            u64::from(watched.min(hi) - first) + 1
+        };
+        self.watched += seen;
+        // Owned episodes the progress does not cover add to what is had.
+        let owned = h
+            .owned
+            .range(range.start()..=range.end())
+            .filter(|n| is_whole(**n))
+            .filter(|n| {
+                let n = n.number().floor();
+                n == 0 || n > watched
+            })
+            .count();
+        self.have += seen + u64::try_from(owned).unwrap_or(u64::MAX);
+    }
+
+    fn status(&self) -> Status {
+        if self.total == 0 {
+            Status::Unknown
+        } else if self.watched == self.total {
+            Status::Watched
+        } else if self.have >= self.total {
+            Status::Owned
+        } else if self.have > 0 {
+            Status::PartlyNew
+        } else {
+            Status::New
+        }
     }
 }
 
