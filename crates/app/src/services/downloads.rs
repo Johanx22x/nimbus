@@ -94,8 +94,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use domain::download::{
-    Download, DownloadPurpose, DownloadSource, DownloadState, DownloadTarget, FileStatus, InfoHash,
-    NewDownload, NewFile, VolumeRange,
+    AnimeFile, Download, DownloadPurpose, DownloadSource, DownloadState, DownloadTarget,
+    FileStatus, InfoHash, NewDownload, NewFile, VolumeRange,
 };
 use domain::ids::{DownloadId, WorkId};
 use domain::library::{MediaKind, Number};
@@ -493,6 +493,13 @@ pub struct StartRequest {
     pub feed: Option<String>,
     /// The feed item's title.
     pub release_title: String,
+    /// Why it is fetched: a download for the library, or an episode
+    /// played that is not on disk, into the stream cache (ADR 0026).
+    pub purpose: DownloadPurpose,
+    /// What the anime file selection found for each file, by index:
+    /// role, the video a companion goes with, season and episodes.
+    /// Placement names the files from it (ADR 0020); empty for manga.
+    pub anime: BTreeMap<usize, AnimeFile>,
 }
 
 /// The torrent link of a release the user picked, with the id of the
@@ -1211,6 +1218,7 @@ impl DownloadService {
             // Read under the lock, so a start or a removal running at
             // the same time is not undone by an older list.
             let removed = self.load(&mut inner)?;
+            self.park_unfinished_cache(&mut inner);
             self.check_paused_folders(&mut inner);
             self.check_complete_files(&mut inner);
             let wanted =
@@ -1351,6 +1359,8 @@ impl DownloadService {
             work_title,
             feed,
             release_title,
+            purpose,
+            anime,
         } = request;
         if !metainfo.info_hashes.contains(source.info_hash()) {
             return Err(DownloadError::Mismatch);
@@ -1362,10 +1372,18 @@ impl DownloadService {
         }
         let mut files = new_files(&metainfo, &selected)?;
         let kind = work.map_or(MediaKind::Manga, |w| convert::to_local_kind(w.kind));
-        if kind != MediaKind::Manga {
+        if kind == MediaKind::Manga {
+            if purpose == DownloadPurpose::Cache || !anime.is_empty() {
+                // The cache holds episodes only (ADR 0026).
+                return Err(DownloadError::InvalidSelection);
+            }
+        } else {
             // Volumes are a manga reading of a name (schema V9).
             for file in &mut files {
                 file.volumes = None;
+                file.anime = usize::try_from(file.index)
+                    .ok()
+                    .and_then(|i| anime.get(&i).copied());
             }
         }
         let hash = metainfo.info_hashes.primary();
@@ -1392,7 +1410,7 @@ impl DownloadService {
                 .map(|t| domain::text::single_line(&t))
                 .filter(|t| !domain::text::looks_blank(t)),
             added_at: self.clock.wall(),
-            purpose: DownloadPurpose::Download,
+            purpose,
         };
         let mut after = After::default();
         let result = {
@@ -1422,7 +1440,15 @@ impl DownloadService {
             return Err(DownloadError::AlreadyAdded(id));
         }
         let stored = self.store.downloads()?;
-        self.ready_root(inner, &stored)?;
+        let root = match new.purpose {
+            DownloadPurpose::Cache => RootKind::Cache,
+            DownloadPurpose::Download => RootKind::library(new.kind),
+        };
+        match root {
+            RootKind::Manga => self.ready_root(inner, &stored)?,
+            RootKind::Anime => self.ready_library_root(inner, RootKind::Anime)?,
+            RootKind::Cache => {}
+        }
         // A removed download of the same torrent shares its engine
         // folder: its removal finishes first (ADR 0020).
         let pending: Vec<Download> = stored
@@ -1444,6 +1470,15 @@ impl DownloadService {
                 self.store.download_set_torrent(id, metainfo.to_torrent())?;
             }
             let engine = self.ensure_engine(inner, after)?;
+            let has_root = inner
+                .engine
+                .as_ref()
+                .is_some_and(|r| r.roots.get(root).is_some());
+            if !has_root {
+                // The engine started without it: a cache folder it
+                // refused, or a library disk that is away.
+                return Err(DownloadError::FolderUnavailable);
+            }
             add_fresh(
                 engine.as_ref(),
                 AddRequest {
@@ -1453,7 +1488,7 @@ impl DownloadService {
                     peers: Vec::new(),
                     // The engine's default, whatever it is at the time.
                     seeding: None,
-                    root: RootKind::library(new.kind),
+                    root,
                 },
             )?;
             Ok::<_, DownloadError>(())

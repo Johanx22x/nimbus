@@ -48,6 +48,8 @@ pub struct Evicted {
 
 impl DownloadService {
     /// Sets the stream cache's cap, bytes, and evicts what no longer fits.
+    /// Not held to a range: Settings gives it
+    /// [`crate::settings::StreamCacheSettings::cap_bytes`], held there.
     ///
     /// # Errors
     ///
@@ -55,6 +57,140 @@ impl DownloadService {
     pub fn set_cache_cap(&self, bytes: u64) -> Result<Evicted, DownloadError> {
         self.lock().cache_cap = bytes;
         self.enforce_cache()
+    }
+
+    /// A cached episode starts playing: it is never evicted while it
+    /// plays, and one left unfinished is fetched again (ADR 0026: an
+    /// unfinished stream is fetched only when it is played again).
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`], or what resuming failed with.
+    pub fn play_cached(&self, id: DownloadId) -> Result<(), DownloadError> {
+        let state = {
+            let inner = self.lock();
+            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+            if tracked.row.download.purpose != DownloadPurpose::Cache {
+                return Ok(());
+            }
+            tracked.state()
+        };
+        self.set_playing(id, true);
+        if state == DownloadState::Paused {
+            self.resume(id)?;
+        }
+        Ok(())
+    }
+
+    /// A cached episode stops playing: one still coming is paused, so
+    /// nothing is fetched in the background, and the cap holds again.
+    ///
+    /// # Errors
+    ///
+    /// What pausing or the eviction failed with. A download no longer
+    /// there is not an error: eviction or a removal came first.
+    pub fn stop_playing(&self, id: DownloadId) -> Result<Evicted, DownloadError> {
+        self.set_playing(id, false);
+        let coming = {
+            let inner = self.lock();
+            inner.rows.get(&id).is_some_and(|t| {
+                t.row.download.purpose == DownloadPurpose::Cache && coming(t.state())
+            })
+        };
+        if coming {
+            match self.pause(id) {
+                Ok(()) | Err(DownloadError::NotFound | DownloadError::NotPausable) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.enforce_cache()
+    }
+
+    /// Play on another episode of a cached batch: its files (`files`,
+    /// indices into the torrent, the video and its companions) are
+    /// added to the cached download, which fetches them from where it
+    /// is, never as a second download of the same torrent.
+    ///
+    /// # Errors
+    ///
+    /// [`DownloadError::NotFound`]; [`DownloadError::InvalidSelection`]
+    /// for a download that is not cached or a file it does not have;
+    /// [`DownloadError::NotResumable`] for one failed or done seeding
+    /// (the engine cannot take files into a finished torrent yet); what
+    /// the engine or the database failed with.
+    pub fn play_more(&self, id: DownloadId, files: &[usize]) -> Result<(), DownloadError> {
+        self.act(|this, inner, after| {
+            let tracked = inner.rows.get(&id).ok_or(DownloadError::NotFound)?;
+            let download = tracked.row.download.clone();
+            if download.purpose != DownloadPurpose::Cache {
+                return Err(DownloadError::InvalidSelection);
+            }
+            let state = tracked.state();
+            if !matches!(
+                state,
+                DownloadState::Downloading | DownloadState::Paused | DownloadState::Seeding
+            ) {
+                return Err(DownloadError::NotResumable);
+            }
+            let indices: Vec<u32> = files
+                .iter()
+                .map(|&i| u32::try_from(i).map_err(|_| DownloadError::InvalidSelection))
+                .collect::<Result<_, _>>()?;
+            // A file the torrent does not have: the engine refuses it.
+            let stored = this.store.download_files(id)?;
+            if indices
+                .iter()
+                .all(|i| stored.iter().any(|f| f.index == *i && f.selected))
+            {
+                return Ok(());
+            }
+            let engine = this.ensure_engine(inner, after)?;
+            let mut selected: Vec<usize> = stored
+                .iter()
+                .filter(|f| f.selected)
+                .filter_map(|f| usize::try_from(f.index).ok())
+                .chain(files.iter().copied())
+                .collect();
+            selected.sort_unstable();
+            selected.dedup();
+            // The engine first: refused there, nothing is recorded.
+            engine.select(download.info_hash, &selected)?;
+            this.store.download_select_files(id, &indices)?;
+            if state == DownloadState::Paused {
+                engine.resume(download.info_hash)?;
+            }
+            // Coming again: not complete until the new files are in.
+            this.set_state(inner, id, DownloadState::Downloading, None)
+        })
+    }
+
+    /// On start, a cached episode left unfinished waits to be played
+    /// again rather than being fetched in the background (ADR 0026).
+    /// Only before the engine runs: one already running was started for
+    /// a play under way, which [`DownloadService::stop_playing`] pauses.
+    pub(super) fn park_unfinished_cache(&self, inner: &mut Inner) {
+        if inner.engine.is_some() {
+            return;
+        }
+        let parked: Vec<DownloadId> = inner
+            .rows
+            .iter()
+            .filter(|(id, t)| {
+                t.row.download.purpose == DownloadPurpose::Cache && !inner.playing.contains(id)
+            })
+            .filter(|(_, t)| {
+                matches!(
+                    t.state(),
+                    DownloadState::Downloading | DownloadState::Verifying
+                )
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in parked {
+            if let Err(e) = self.set_state(inner, id, DownloadState::Paused, None) {
+                tracing::warn!("cannot hold {id} until it is played: {e}");
+            }
+        }
     }
 
     /// Marks a cached download as playing, or no longer: one playing is
@@ -230,7 +366,11 @@ impl DownloadService {
     /// kind, as [`DownloadService::start`] makes the manga one: with any
     /// other download of that kind recorded, a missing root is a disk
     /// that is away.
-    fn ready_library_root(&self, inner: &mut Inner, kind: RootKind) -> Result<(), DownloadError> {
+    pub(super) fn ready_library_root(
+        &self,
+        inner: &mut Inner,
+        kind: RootKind,
+    ) -> Result<(), DownloadError> {
         let root = match kind {
             RootKind::Manga => Some(self.engine_root()),
             RootKind::Anime => self.anime_engine_root.clone(),
@@ -256,4 +396,15 @@ impl DownloadService {
         }
         super::create_root(&root)
     }
+}
+
+/// Whether a download in `state` is still fetching, or about to.
+fn coming(state: DownloadState) -> bool {
+    matches!(
+        state,
+        DownloadState::Metadata
+            | DownloadState::Queued
+            | DownloadState::Downloading
+            | DownloadState::Verifying
+    )
 }
