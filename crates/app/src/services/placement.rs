@@ -22,19 +22,24 @@
 //!   started; a book after the work and the numbers our parser reads
 //!   (`names`). Nothing the torrent names becomes a path unless it is
 //!   cleaned first, and then only as the tail of one of our names.
-//! - **Never over anything.** The file is hard-linked to the engine's
-//!   copy, which keeps seeding and is never moved; where a hard link is
-//!   not possible (another file system), it is copied: a temporary file
-//!   created new, written, synced, then renamed without replacing
-//!   (`RENAME_NOREPLACE`), and the folder synced. A name that is taken,
+//! - **Never over anything, never shared with the engine.** The file is
+//!   a copy of the engine's, which keeps seeding and is never moved: a
+//!   temporary file created new, filled with a clone of the engine's
+//!   blocks (`FICLONE`, no second copy on disk where the file system
+//!   shares blocks) or else with a copy of its bytes, synced, then
+//!   renamed without replacing (`RENAME_NOREPLACE`), and the folder
+//!   synced. Never a hard link: librqbit opens each file of a torrent
+//!   read and write on every start, sets its length and writes again any
+//!   piece that fails its hash, so through a shared inode the engine
+//!   would change the library's file, and its time. A name that is taken,
 //!   on disk or by any download's record, gets ` (2)`, ` (3)` and so on.
 //!   A work folder that is there is used as it is; one placement creates
 //!   is recorded right after.
 //! - **Intent first.** Each file's path is recorded before the file is
 //!   made, and confirmed after. A crash in between is settled on the
 //!   next run, before anything else ([`Placement::place`]): a file at
-//!   the intended path that is the engine's copy (same inode, or same
-//!   size and content) is confirmed; anything else is left alone, as the
+//!   the intended path that is the engine's copy (same size and
+//!   content) is confirmed; anything else is left alone, as the
 //!   user's, and the intent dropped.
 //! - **Again is harmless.** Placement runs once per completion and once
 //!   per start while the download is placing; a placed file is never
@@ -55,7 +60,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::SystemTime;
@@ -81,7 +86,7 @@ const BOOKS: &[&str] = &["cbz", "zip", "epub"];
 /// scanner's list, less what the image checks cannot read.
 const IMAGES: &[&str] = &["jpg", "jpeg", "png", "webp"];
 
-/// The free space on a disk, and whether it takes hard links. The real
+/// The free space on a disk, and whether to clone blocks. The real
 /// one is [`SystemDisk`]; tests give their own.
 pub trait Disk: Send + Sync {
     /// Bytes free for us on the file system of `folder`.
@@ -91,8 +96,9 @@ pub trait Disk: Send + Sync {
     /// What reading it failed with.
     fn free_bytes(&self, folder: &Path) -> io::Result<u64>;
 
-    /// Whether to try a hard link before copying.
-    fn hard_links(&self) -> bool {
+    /// Whether to try a clone of the engine's blocks (`FICLONE`) before
+    /// copying its bytes.
+    fn clones(&self) -> bool {
         true
     }
 }
@@ -119,7 +125,7 @@ pub struct PlacementSetup {
     pub downloads_folder: PathBuf,
     /// The engine root, one folder per info hash inside.
     pub engine_root: PathBuf,
-    /// Free space and hard links.
+    /// Free space and block clones.
     pub disk: Arc<dyn Disk>,
     /// See [`Scanned`].
     pub scanned: Scanned,
@@ -711,8 +717,7 @@ impl Placement {
                 Err(e) => return Err(e.into()),
             }
             let part = part_name(id, f.index);
-            let Some(hash) = put(&source, f.size, dir, &name, &part, self.disk.hard_links())?
-            else {
+            let Some(hash) = put(&source, f.size, dir, &name, &part, self.disk.clones())? else {
                 continue;
             };
             let modified =
@@ -1017,10 +1022,8 @@ fn hash_path(path: &Path) -> io::Result<ContentHash> {
 }
 
 /// Whether the file at `placed` is the engine's copy at `source`, of
-/// `size` bytes: the same inode (a hard link), or the same size and
-/// content (a copy). Its digest when it is.
+/// `size` bytes: the same size and content. Its digest when it is.
 fn ours(source: &Path, size: u64, placed: &Path) -> io::Result<Option<ContentHash>> {
-    use std::os::unix::fs::MetadataExt as _;
     let found = match std::fs::symlink_metadata(placed) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(None),
@@ -1034,9 +1037,6 @@ fn ours(source: &Path, size: u64, placed: &Path) -> io::Result<Option<ContentHas
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if (found.dev(), found.ino()) == (engine.dev(), engine.ino()) {
-        return hash_path(source).map(Some);
-    }
     if found.len() != size || engine.len() != size {
         return Ok(None);
     }
@@ -1057,17 +1057,18 @@ fn still_placed(root: &Path, f: &DownloadFile, placed: &PlacedFile) -> bool {
         && hash_path(&path).is_ok_and(|h| h == placed.hash)
 }
 
-/// Makes `name` in `dir` the engine's file `source` of `size` bytes,
-/// never over anything: a hard link when `link` and the file system
-/// allow it, else a copy through the temporary `part`. Returns its digest,
-/// or `None` when the name was taken meanwhile.
+/// Makes `name` in `dir` a copy of the engine's file `source` of `size`
+/// bytes, never over anything, through the temporary `part`: its blocks
+/// cloned when `clone` and the file system allow it, else its bytes
+/// copied. Returns its digest, or `None` when the name was taken
+/// meanwhile.
 fn put(
     source: &Path,
     size: u64,
     dir: &OwnedFd,
     name: &str,
     part: &str,
-    link: bool,
+    clone: bool,
 ) -> Result<Option<ContentHash>, PlaceError> {
     let file = reader::open_file(source).map_err(io_error("open a downloaded file"))?;
     let meta = rustix::fs::fstat(&file).map_err(errno("read a downloaded file"))?;
@@ -1076,26 +1077,6 @@ fn put(
             "read a downloaded file",
             io::ErrorKind::InvalidData,
         ));
-    }
-    if link {
-        match rustix::fs::linkat(rustix::fs::CWD, source, dir, name, AtFlags::empty()) {
-            Ok(()) => {
-                let placed = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(errno("read a placed file"))?;
-                if (placed.st_dev, placed.st_ino) != (meta.st_dev, meta.st_ino) {
-                    // Swapped since; not ours to touch.
-                    return Ok(None);
-                }
-                no_exec(dir, name, placed.st_mode)?;
-                rustix::fs::fsync(dir).map_err(errno("sync a work folder"))?;
-                return digest(file, None)
-                    .map(Some)
-                    .map_err(io_error("read a downloaded file"));
-            }
-            Err(Errno::EXIST) => return Ok(None),
-            Err(Errno::XDEV | Errno::PERM | Errno::NOTSUP | Errno::MLINK | Errno::ACCESS) => {}
-            Err(e) => return Err(errno("link a downloaded file")(e)),
-        }
     }
     let _ = rustix::fs::unlinkat(dir, part, AtFlags::empty());
     let out = rustix::fs::openat(
@@ -1106,7 +1087,21 @@ fn put(
     )
     .map_err(errno("create a file in the library"))?;
     let mut out = File::from(out);
-    let copied = digest(file.take(size), Some(&mut out)).and_then(|hash| {
+    // A clone shares the engine's blocks but not its inode: what the
+    // engine writes later is its own (copy on write).
+    let cloned = clone && rustix::fs::ioctl_ficlone(&out, &file).is_ok();
+    let copied = if cloned {
+        digest(file.take(size), None).and_then(|hash| {
+            if out.metadata()?.len() != size {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(hash)
+        })
+    } else {
+        out.set_len(0)
+            .and_then(|()| digest(file.take(size), Some(&mut out)))
+    }
+    .and_then(|hash| {
         out.sync_all()?;
         Ok(hash)
     });
@@ -1145,18 +1140,4 @@ fn put(
     }
     rustix::fs::fsync(dir).map_err(errno("sync a work folder"))?;
     Ok(Some(hash))
-}
-
-/// Takes the executable bits off a placed file.
-fn no_exec(dir: &OwnedFd, name: &str, mode: u32) -> Result<(), PlaceError> {
-    if mode & 0o111 == 0 {
-        return Ok(());
-    }
-    rustix::fs::chmodat(
-        dir.as_fd(),
-        name,
-        Mode::from_raw_mode((mode & 0o7777) & !0o111),
-        AtFlags::empty(),
-    )
-    .map_err(errno("set a placed file's mode"))
 }

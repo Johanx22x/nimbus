@@ -43,7 +43,21 @@ layout into the second, and whether seeding can continue meanwhile.
   [ADR 0019](0019-seeding-stops-at-a-ratio-or-a-time.md)).
 - **Hard link into the library, seed from the engine folder; copy when
   the two are on different file systems.** One copy on the same file
-  system; the engine's folder stays intact.
+  system; the engine's folder stays intact. Chosen first, then dropped
+  in review (2026-12-21): librqbit 9.1.0, with fast resume off as Teno
+  runs it, opens every selected file read and write on each start,
+  sets its length (which changes its modification time) and writes
+  again any piece that fails its hash (`torrent_state/initializing.rs`,
+  `storage/filesystem/fs.rs`). Through a shared inode the engine would
+  change the library's file: an edit the user made in place undone,
+  and every placed file failing the "still as placed" check after a
+  restart, so "also delete files" deleted nothing (fails 1 in spirit:
+  the library file is shared with the engine).
+- **Copy into the library, as a block clone where the file system
+  shares blocks (`FICLONE`: Btrfs, XFS), else a full copy; seed from
+  the engine folder.** Its own inode, so nothing the engine does
+  reaches it; one copy of the data on a file system that clones
+  (chosen).
 - **Ask the engine to relocate storage.** librqbit 9.1.0 documents no
   such operation for a running torrent; not verified further.
 - **Doing nothing:** the user moves files by hand.
@@ -68,16 +82,16 @@ layout into the second, and whether seeding can continue meanwhile.
 - **The folder may hold the user's own files**, so Teno only ever
   touches files it placed itself, by these rules:
   - **Never overwrite.** A file is placed with an operation that fails
-    when the target exists: a hard link, or for a copy a temp file
-    created new (`O_EXCL`) then renamed without replacing
+    when the target exists: a temp file created new (`O_EXCL`),
+    filled with a clone of the engine's blocks or a copy of its bytes,
+    then renamed without replacing
     (`renameat2` with `RENAME_NOREPLACE`, or a hard link of the temp
     file). On a clash the name gets ` (2)`, ` (3)` and so on; an
     existing file is never moved, renamed or truncated. Work folders
     are created if missing and reused if present. A folder Teno created
     (`mkdir` succeeded, so it was not there) is recorded in
     `download_folders` right after; one that was already there never is.
-  - **Record what will be placed, then what was.** Before linking or
-    copying, the path is recorded as the file's intent
+  - **Record what will be placed, then what was.** Before copying, the path is recorded as the file's intent
     (`download_files.intent_path`). After the placement succeeds, the
     intent becomes the record: `placed_path`, relative to its root, with
     the placed file's modification time and content hash (the scanner's
@@ -85,11 +99,11 @@ layout into the second, and whether seeding can continue meanwhile.
     ones included, may hold the same intended or placed path (a unique
     index). A placed file's record never changes, and stays until its
     download is removed. Nothing else is ever Teno's.
-  - **A crash between linking and recording** leaves a file in the
+  - **A crash between copying and recording** leaves a file in the
     library with only its intent recorded. On the next start, before
     anything else is placed, each intent is reconciled: if a file at
-    that path is the engine's copy (same device and inode for a hard
-    link; same size and content hash for a copy), it is confirmed as
+    that path is the engine's copy (same size and content hash), it is
+    confirmed as
     placed; otherwise the intent is dropped and the file, if any, left
     alone as the user's. A crash after `mkdir` and before recording the
     folder leaves at worst an empty folder Teno will not remove, never a
@@ -99,8 +113,11 @@ layout into the second, and whether seeding can continue meanwhile.
     folder's other contents, and only a file that is still the one
     placed: its size, modification time and content hash all match
     what was recorded at placement. The device and inode are not
-    enough, since an edit in place keeps the inode of a hard link. A
-    file the user replaced or edited is left. A file with only an
+    enough, since an edit in place keeps the inode. The file is opened
+    and checked through folders opened without following a link, and
+    unlinked only if its name still holds the file checked; a work
+    folder replaced by a link is never followed. A file the user
+    replaced or edited is left. A file with only an
     intent is deleted only if it passes the reconciliation check above.
     A work folder is removed only if it is then empty and recorded in
     `download_folders`.
@@ -118,16 +135,16 @@ layout into the second, and whether seeding can continue meanwhile.
 - **Placement after verification:** each selected, readable file
   (`.cbz`, `.zip`, `.epub`) is opened with the reader's `BookLimits`
   (directory read, page count, no extraction). If it passes, it is
-  hard-linked to `<downloads>/<work folder>/<name>`, where `<work
+  copied (above) to `<downloads>/<work folder>/<name>`, where `<work
   folder>` is the tracker work's title in the user's title form,
   sanitised (no separators, control characters, leading dots, reserved
   names; at most 120 bytes), and `<name>` is `<work folder> v<NN>.<ext>`
   or `c<NNN>` from our parser, with the original stem kept only after
   sanitising, as a suffix, when our numbers are unsure. A clash adds
-  ` (2)`. Cross-device: copy to a temp name, fsync, rename without
-  replacing (above).
+  ` (2)`. The copy is a clone or a full copy to a temp name, fsync,
+  rename without replacing (above).
 - **Image folders** inside a torrent are placed as folders the same way
-  (hard link per image file).
+  (one copy per image file).
 - **Link to the tracker:** after the rescan of that work folder, the
   work is linked to the entry it was downloaded for (`Store::set_link`),
   unless already linked to another; on conflict the user is asked.
@@ -151,7 +168,7 @@ layout into the second, and whether seeding can continue meanwhile.
   service finishes deleting the removed row's engine folder before it
   starts the new download.
 - **Engine cleanup:** when seeding ends, the engine folder is deleted;
-  the hard-linked library file is unaffected.
+  the library's copy is unaffected.
 
 ## Consequences
 
@@ -171,8 +188,9 @@ layout into the second, and whether seeding can continue meanwhile.
   Teno's files in it are told apart only by the database, not by name.
 - A user who reorganises the managed folder by hand breaks nothing: the
   scanner's content hashes keep progress (M1 behaviour).
-- On different file systems a seeding volume takes twice its size until
-  seeding ends.
+- On a file system that cannot clone blocks (ext4, or the engine root
+  on another file system) a seeding volume takes twice its size until
+  seeding ends; the free-space check already counts the full size.
 - Formats the reader cannot open stay in the engine folder, marked "not
   readable", and go when the download is removed.
 

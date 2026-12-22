@@ -16,10 +16,10 @@ use zip::write::{SimpleFileOptions, ZipWriter};
 
 use super::*;
 
-/// A disk with as much room as a test says, taking hard links or not.
+/// A disk with as much room as a test says, cloning blocks or not.
 struct TestDisk {
     free: AtomicU64,
-    links: AtomicBool,
+    clones: AtomicBool,
 }
 
 impl Disk for TestDisk {
@@ -27,8 +27,8 @@ impl Disk for TestDisk {
         Ok(self.free.load(Ordering::SeqCst))
     }
 
-    fn hard_links(&self) -> bool {
-        self.links.load(Ordering::SeqCst)
+    fn clones(&self) -> bool {
+        self.clones.load(Ordering::SeqCst)
     }
 }
 
@@ -121,7 +121,7 @@ impl Fx {
         fs::create_dir_all(dir.path().join("Manga/.engine")).unwrap();
         let disk = Arc::new(TestDisk {
             free: AtomicU64::new(u64::MAX / 2),
-            links: AtomicBool::new(true),
+            clones: AtomicBool::new(true),
         });
         let scans = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&scans);
@@ -281,14 +281,16 @@ fn readable_books_are_placed_scanned_and_linked() {
             FileStatus::Unreadable
         ]
     );
-    // Hard-linked: one inode, so seeding goes on from the same bytes.
+    // A copy (a clone where the file system can): never the engine's
+    // inode, which the engine opens for writing on every start.
     let engine = fx.engine_folder(id).join("Example Manga v01.cbz");
     let library = fx.placed_path(id, 0);
     let (a, b) = (
         fs::metadata(&engine).unwrap(),
         fs::metadata(&library).unwrap(),
     );
-    assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+    assert_ne!((a.dev(), a.ino()), (b.dev(), b.ino()));
+    assert_eq!(fs::read(&engine).unwrap(), fs::read(&library).unwrap());
     assert_eq!(
         files[0].placed.as_ref().unwrap().hash,
         hash_path(&engine).unwrap(),
@@ -353,7 +355,7 @@ fn only_a_placing_download_is_placed() {
 }
 
 #[test]
-fn a_hard_link_made_before_a_crash_is_confirmed() {
+fn a_file_matching_the_engines_made_before_a_crash_is_confirmed() {
     let fx = Fx::new();
     let id = fx.add(
         4,
@@ -361,7 +363,8 @@ fn a_hard_link_made_before_a_crash_is_confirmed() {
         None,
         &[("v01.cbz", Content::Cbz(2))],
     );
-    // The intent was recorded and the link made; then the app stopped.
+    // The intent was recorded and the file made (here a hard link, the
+    // same bytes as any copy); then the app stopped.
     fs::create_dir(fx.manga().join("Example Manga")).unwrap();
     let intent = Path::new("Example Manga/Example Manga v01.cbz");
     fx.store.download_intend_placement(id, 0, intent).unwrap();
@@ -380,7 +383,7 @@ fn a_hard_link_made_before_a_crash_is_confirmed() {
 #[test]
 fn a_copy_renamed_before_a_crash_is_confirmed_and_its_leftovers_go() {
     let fx = Fx::new();
-    fx.disk.links.store(false, Ordering::SeqCst);
+    fx.disk.clones.store(false, Ordering::SeqCst);
     let id = fx.add(
         5,
         Some("Example Manga"),
@@ -408,7 +411,7 @@ fn a_copy_renamed_before_a_crash_is_confirmed_and_its_leftovers_go() {
 #[test]
 fn an_intent_with_no_file_is_placed_again() {
     let fx = Fx::new();
-    fx.disk.links.store(false, Ordering::SeqCst);
+    fx.disk.clones.store(false, Ordering::SeqCst);
     let id = fx.add(
         6,
         Some("Example Manga"),
@@ -573,9 +576,9 @@ fn no_space_holds_placement_before_anything_is_written() {
 }
 
 #[test]
-fn across_file_systems_a_copy_is_placed() {
+fn without_block_clones_a_copy_is_placed() {
     let fx = Fx::new();
-    fx.disk.links.store(false, Ordering::SeqCst);
+    fx.disk.clones.store(false, Ordering::SeqCst);
     let id = fx.add(
         12,
         Some("Example Manga"),
@@ -601,7 +604,7 @@ fn across_file_systems_a_copy_is_placed() {
 }
 
 #[test]
-fn a_linked_file_loses_its_executable_bits() {
+fn a_placed_file_is_never_executable() {
     let fx = Fx::new();
     let id = fx.add(
         13,
@@ -741,7 +744,7 @@ fn a_work_already_linked_to_the_entry_is_placed_into() {
 #[test]
 fn removal_deletes_only_what_is_still_as_placed() {
     let fx = Fx::new();
-    fx.disk.links.store(false, Ordering::SeqCst);
+    fx.disk.clones.store(false, Ordering::SeqCst);
     let id = fx.add(
         18,
         Some("Example Manga"),
@@ -900,4 +903,45 @@ fn removal_reads_the_folder_a_download_was_placed_into() {
         users.exists(),
         "the same name under the new setting is not ours"
     );
+}
+
+/// What librqbit 9.1.0 does to every selected file of a torrent it adds,
+/// on each start (fastresume is off): opens it read and write, sets its
+/// length, and writes again any piece that fails its hash.
+fn engine_restart(file: &Path, rewrite: &[u8]) {
+    use std::os::unix::fs::FileExt as _;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(file)
+        .unwrap();
+    let len = f.metadata().unwrap().len();
+    // Long enough for a coarse clock to tell the times apart.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    f.set_len(len).unwrap();
+    f.write_all_at(rewrite, 0).unwrap();
+}
+
+#[test]
+fn the_engine_restarting_never_changes_the_library_copy() {
+    let fx = Fx::new();
+    let id = fx.add(
+        30,
+        Some("Example Manga"),
+        None,
+        &[("v01.cbz", Content::Cbz(2))],
+    );
+    fx.placement.place(id).unwrap();
+    let placed = fx.placed_path(id, 0);
+    let before = fs::read(&placed).unwrap();
+    engine_restart(&fx.engine_folder(id).join("v01.cbz"), b"PK!!");
+    assert_eq!(
+        fs::read(&placed).unwrap(),
+        before,
+        "the engine wrote into it"
+    );
+    // Still as placed, so removal with the library copy deletes it.
+    let download = fx.removed(id);
+    assert!(fx.placement.delete(&download));
+    assert!(!placed.exists(), "still as placed, so deleted");
 }

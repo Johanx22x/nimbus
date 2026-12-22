@@ -25,12 +25,11 @@
 //!   folder, and the placed files if the user asked, are deleted; then
 //!   [`Store::download_purge`] drops it.
 //! - Placement records its intent first: the path it is about to
-//!   create ([`Store::download_intend_placement`]), then links or copies
-//!   the file, then confirms ([`Store::download_mark_file`]). A crash in
-//!   between leaves the intent, which the next start reconciles: a file at
-//!   that path that is the engine's copy (same device and inode for a
-//!   link, same size and content hash for a copy) is confirmed, otherwise
-//!   the intent is dropped and the file left alone.
+//!   create ([`Store::download_intend_placement`]), then copies the file,
+//!   then confirms ([`Store::download_mark_file`]). A crash in between
+//!   leaves the intent, which the next start reconciles: a file at that
+//!   path that is the engine's copy (same size and content hash) is
+//!   confirmed, otherwise the intent is dropped and the file left alone.
 //! - A file that was placed keeps its record, unchanged, until its
 //!   download is removed: its status cannot change and the file list can
 //!   no longer be replaced. The schema enforces it as well.
