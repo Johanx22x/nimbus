@@ -11,7 +11,8 @@
 //! each feed's answer, or its error, back on its own.
 //!
 //! Every call blocks: run it on a worker thread. One feed runs one
-//! request at a time, and all feeds share a [`Limiter`] that bounds how
+//! request at a time, starting at least [`FetchLimits::min_interval`]
+//! after the last, and all feeds share a [`Limiter`] that bounds how
 //! many requests are in flight at once, so a search across many feeds
 //! stays polite to each server and to the user's connection.
 //!
@@ -20,8 +21,8 @@
 //! is kept, and no type here prints a URL with its query.
 
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use url::Url;
 
@@ -39,6 +40,8 @@ mod tests;
 
 /// Requests in flight at once across every feed, by default.
 pub const DEFAULT_MAX_REQUESTS: usize = 4;
+/// The default [`FetchLimits::min_interval`]: 2 s.
+pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_secs(2);
 /// The default [`FetchLimits::max_torrent_bytes`]: 4 MiB.
 pub const DEFAULT_MAX_TORRENT_BYTES: usize = 4 * 1024 * 1024;
 /// Titles a [`TestReport`] shows, at most.
@@ -58,12 +61,16 @@ pub struct FetchLimits {
     pub parse: Limits,
     /// Largest .torrent file accepted, in bytes.
     pub max_torrent_bytes: usize,
+    /// The shortest time between the starts of two requests to one feed
+    /// (searches, caps and torrent files alike).
+    pub min_interval: Duration,
 }
 
 impl Default for FetchLimits {
     /// Connect 10 s, each read 15 s, the whole answer 30 s; the parser's
     /// default bounds (8 MiB); .torrent files up to
-    /// [`DEFAULT_MAX_TORRENT_BYTES`].
+    /// [`DEFAULT_MAX_TORRENT_BYTES`]; [`DEFAULT_MIN_INTERVAL`] between
+    /// requests to one feed.
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(10),
@@ -71,6 +78,7 @@ impl Default for FetchLimits {
             total_timeout: Duration::from_secs(30),
             parse: Limits::DEFAULT,
             max_torrent_bytes: DEFAULT_MAX_TORRENT_BYTES,
+            min_interval: DEFAULT_MIN_INTERVAL,
         }
     }
 }
@@ -421,8 +429,10 @@ pub struct HttpFeed {
     /// the link rules allow only as `https` to public hosts.
     public: Option<Client>,
     limiter: Limiter,
-    /// Held for the whole of a request: one at a time per feed.
-    turn: Mutex<()>,
+    /// Held for the whole of a request: one at a time per feed. Holds
+    /// when the last one started.
+    turn: Mutex<Option<Instant>>,
+    min_interval: Duration,
     parse: Limits,
 }
 
@@ -483,7 +493,8 @@ impl HttpFeed {
             client,
             public,
             limiter,
-            turn: Mutex::new(()),
+            turn: Mutex::new(None),
+            min_interval: limits.min_interval,
             parse: limits.parse,
         })
     }
@@ -494,8 +505,18 @@ impl HttpFeed {
         &self.config
     }
 
-    fn turn(&self) -> MutexGuard<'_, ()> {
-        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Runs one request in this feed's turn: after the previous one is
+    /// done and at least [`FetchLimits::min_interval`] after it started,
+    /// and within the shared [`Limiter`], which is not held while
+    /// waiting out the interval.
+    fn in_turn<T>(&self, request: impl FnOnce() -> T) -> T {
+        let mut last = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(wait) = last.and_then(|t| self.min_interval.checked_sub(t.elapsed())) {
+            std::thread::sleep(wait);
+        }
+        let _slot = self.limiter.acquire();
+        *last = Some(Instant::now());
+        request()
     }
 
     fn run(&self, query: &Query) -> Result<SearchResults, SearchError> {
@@ -520,13 +541,9 @@ impl HttpFeed {
             .expand(&values)
             .map_err(SearchError::Template)?;
         let url = Url::parse(expanded.expose()).map_err(|_| SearchError::BadUrl)?;
-        let body = {
-            let _turn = self.turn();
-            let _slot = self.limiter.acquire();
-            match self.client.get(&url, Expect::Feed)? {
-                Fetched::Body(body) => body,
-                Fetched::Magnet(_) => return Err(SearchError::Connection),
-            }
+        let body = match self.in_turn(|| self.client.get(&url, Expect::Feed))? {
+            Fetched::Body(body) => body,
+            Fetched::Magnet(_) => return Err(SearchError::Connection),
         };
         let parsed = feed::parse(&body, &config.id, &self.parse).map_err(|e| feed_error(e, key))?;
         Ok(keep(
@@ -568,13 +585,9 @@ impl HttpFeed {
 
     fn fetch_caps(&self) -> Result<Caps, SearchError> {
         let url = self.caps_url()?;
-        let body = {
-            let _turn = self.turn();
-            let _slot = self.limiter.acquire();
-            match self.client.get(&url, Expect::Feed)? {
-                Fetched::Body(body) => body,
-                Fetched::Magnet(_) => return Err(SearchError::Connection),
-            }
+        let body = match self.in_turn(|| self.client.get(&url, Expect::Feed))? {
+            Fetched::Body(body) => body,
+            Fetched::Magnet(_) => return Err(SearchError::Connection),
         };
         feed::parse_caps(&body, &self.parse)
             .map_err(|e| feed_error(e, self.config.api_key.as_ref()))
@@ -625,11 +638,7 @@ impl Feed for HttpFeed {
             Some(public) if !own => public,
             _ => &self.client,
         };
-        let fetched = {
-            let _turn = self.turn();
-            let _slot = self.limiter.acquire();
-            client.get(&url, Expect::Torrent)?
-        };
+        let fetched = self.in_turn(|| client.get(&url, Expect::Torrent))?;
         match fetched {
             Fetched::Body(bytes) if bytes.first() == Some(&b'd') => Ok(TorrentFile::Bytes(bytes)),
             Fetched::Body(_) => Err(SearchError::NotATorrent),

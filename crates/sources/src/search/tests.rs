@@ -33,6 +33,7 @@ fn limits() -> FetchLimits {
         total_timeout: Duration::from_secs(5),
         parse: Limits::DEFAULT,
         max_torrent_bytes: 1024,
+        min_interval: Duration::ZERO,
     }
 }
 
@@ -870,4 +871,48 @@ fn a_torznab_feeds_test_reads_its_capabilities() {
     .unwrap();
     assert_eq!(rss_feed.test(&q()).unwrap().caps, None);
     assert_eq!(server.hits(), before + 1);
+}
+
+#[test]
+fn requests_to_one_feed_are_spaced_out() {
+    let server = Server::start(|target| {
+        if target.starts_with("/dl") {
+            Reply::ok("application/x-bittorrent", TORRENT)
+        } else {
+            Reply::ok(RSS, rss(&[]))
+        }
+    });
+    let spaced = FetchLimits {
+        min_interval: Duration::from_millis(300),
+        ..limits()
+    };
+    let feed = |path: &str| {
+        HttpFeed::new(
+            config(&format!("{}{path}", server.base()), LOCAL),
+            Limiter::default(),
+            spaced,
+        )
+        .unwrap()
+    };
+    let one = feed("/a");
+    let start = Instant::now();
+    one.search(&q()).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "the first is not delayed"
+    );
+    one.search(&q()).unwrap();
+    let link = TorrentUrl::new(format!("{}/dl/1", server.base()), None);
+    one.torrent(&link).unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_millis(600),
+        "{:?}",
+        start.elapsed()
+    );
+    // Another feed has its own interval.
+    let other = feed("/b");
+    let start = Instant::now();
+    other.search(&q()).unwrap();
+    assert!(start.elapsed() < Duration::from_millis(300));
+    assert_eq!(server.hits(), 4);
 }
