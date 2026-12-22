@@ -62,6 +62,12 @@ pub mod fuzzing {
         pub round_trips: bool,
     }
 
+    /// A .torrent read back as the engine reads the one it saved.
+    #[must_use]
+    pub fn read_saved_torrent(bytes: &[u8]) -> Option<Metainfo> {
+        crate::root::read_torrent(bytes)
+    }
+
     /// A saved .torrent and its state file, read as the engine reads them
     /// on start (the info hash in the file names aside).
     #[must_use]

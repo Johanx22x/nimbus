@@ -322,9 +322,10 @@ const SAVED_TORRENT_LIMITS: Limits = Limits {
     ..Limits::DEFAULT
 };
 
-/// A saved .torrent, read back as untrusted as the first time.
+/// A saved .torrent, read back as untrusted as the first time, but
+/// without the `piece layers` [`Metainfo::to_torrent`] does not keep.
 pub(crate) fn read_torrent(bytes: &[u8]) -> Option<Metainfo> {
-    Metainfo::from_torrent_with(bytes, &SAVED_TORRENT_LIMITS).ok()
+    Metainfo::from_saved_with(bytes, &SAVED_TORRENT_LIMITS).ok()
 }
 
 /// The state file [`Root::save`] writes for `saved`.
@@ -581,6 +582,46 @@ mod tests {
             assert_eq!(loaded.len(), 1);
             assert_eq!(loaded[0].saved.as_ref(), Some(&saved));
         }
+    }
+
+    /// A hybrid torrent with a file larger than a piece: its `piece
+    /// layers` are not part of what [`Metainfo::to_torrent`] saves.
+    fn hybrid_metainfo() -> Metainfo {
+        let leaf = |len: &str, root: u8| {
+            let mut out = format!("d0:d6:lengthi{len}e11:pieces root32:").into_bytes();
+            out.extend_from_slice(&[root; 32]);
+            out.extend_from_slice(b"ee");
+            out
+        };
+        let mut info = b"d9:file treed5:a.cbz".to_vec();
+        info.extend(leaf("49152", 1));
+        info.extend_from_slice(b"5:b.cbz");
+        info.extend(leaf("20", 2));
+        info.extend_from_slice(
+            b"e5:filesld6:lengthi49152e4:pathl5:a.cbzeed6:lengthi20e4:pathl5:b.cbzeee\
+12:meta versioni2e4:name13:Example Manga12:piece lengthi16384e6:pieces80:",
+        );
+        info.extend_from_slice(&[7; 80]);
+        info.push(b'e');
+        let mut bytes = b"d4:info".to_vec();
+        bytes.extend(info);
+        bytes.extend_from_slice(b"12:piece layersd32:");
+        bytes.extend_from_slice(&[1; 32]);
+        bytes.extend_from_slice(b"96:");
+        bytes.extend_from_slice(&[0; 96]);
+        bytes.extend_from_slice(b"ee");
+        Metainfo::from_torrent(&bytes).expect("valid")
+    }
+
+    #[test]
+    fn a_torrent_saved_without_its_piece_layers_reads_back() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = Root::open(&temp.path().join("engine")).expect("root");
+        let saved = Saved::new(hybrid_metainfo(), vec![0, 1], false, None);
+        root.create_folder(saved.metainfo.info_hashes.primary())
+            .expect("folder");
+        root.save(&saved).expect("save");
+        assert_eq!(root.load().expect("load")[0].saved.as_ref(), Some(&saved));
     }
 
     #[test]

@@ -198,6 +198,22 @@ impl Metainfo {
     ///
     /// See [`MetainfoError`].
     pub fn from_torrent_with(bytes: &[u8], limits: &Limits) -> Result<Self, MetainfoError> {
+        Self::parse_torrent(bytes, limits, true)
+    }
+
+    /// Validates a .torrent this crate saved from [`Metainfo::to_torrent`].
+    /// Checked as [`Metainfo::from_torrent_with`] checks a file, except
+    /// that `piece layers` may be missing: they are not saved, and come
+    /// from peers, as for fetched metadata.
+    pub(crate) fn from_saved_with(bytes: &[u8], limits: &Limits) -> Result<Self, MetainfoError> {
+        Self::parse_torrent(bytes, limits, false)
+    }
+
+    fn parse_torrent(
+        bytes: &[u8],
+        limits: &Limits,
+        require_layers: bool,
+    ) -> Result<Self, MetainfoError> {
         if bytes.len() > limits.max_bytes {
             return Err(MetainfoError::TooLarge);
         }
@@ -210,7 +226,8 @@ impl Metainfo {
         let mut metainfo = validate_info(info, limits)?;
         if let Some(layers) = root.get("piece layers") {
             check_piece_layers(layers, info, metainfo.piece_length)?;
-        } else if metainfo.info_hashes.v2().is_some()
+        } else if require_layers
+            && metainfo.info_hashes.v2().is_some()
             && metainfo
                 .files
                 .iter()
@@ -256,7 +273,9 @@ impl Metainfo {
 
     /// A minimal .torrent for the engine: the trackers that passed, then
     /// the info dictionary as received. Nothing else from the original
-    /// file is kept.
+    /// file is kept, `piece layers` included: a v2 torrent with a file
+    /// larger than a piece then fails [`Metainfo::from_torrent`], and is
+    /// read back as the engine's saved state is.
     #[must_use]
     pub fn to_torrent(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.info.len() + 64);
