@@ -229,6 +229,10 @@ pub struct WorkView {
     key: Option<WorkKey>,
     back_label: SharedString,
     chapters: Vec<ChapterRow>,
+    /// The local work `chapters` were read for: a page on a tracker entry
+    /// whose link moves to another work, or goes, drops them at once
+    /// rather than list the old work's until the new read lands.
+    chapters_of: Option<domain::ids::WorkId>,
     /// The chapters of a local work are being read: the list shows a
     /// skeleton, not "nothing to show".
     loading: bool,
@@ -259,10 +263,22 @@ impl TrackedHost for WorkView {
         &mut self.tracked
     }
 
-    fn tracked_changed(&mut self, part: Option<Part>, _: &mut Context<Self>) {
+    fn tracked_changed(&mut self, part: Option<Part>, cx: &mut Context<Self>) {
         // The page or its schedule: the list's rows may change.
         if matches!(part, None | Some(Part::Episodes)) {
             self.rows = None;
+        }
+        // Its cover, for the screens that have no list entry to take it
+        // from, as a download's row.
+        if part.is_none()
+            && let remote_work::PageState::Ready(d) = self.tracked.state()
+        {
+            let key = tracker::sync::WorkKey {
+                kind: d.card.media.kind,
+                id: d.card.media.id,
+            };
+            let cover = crate::services::covers::best(&d.card.cover);
+            self.services.update(cx, |s, _| s.note_cover(key, cover));
         }
     }
 }
@@ -319,6 +335,7 @@ impl WorkView {
             key: None,
             back_label: SharedString::default(),
             chapters: Vec::new(),
+            chapters_of: None,
             loading: false,
             by_volume: true,
             item: None,
@@ -444,8 +461,14 @@ impl WorkView {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let (Some(id), Some(store)) = (self.local_id(), self.services.read(cx).store().cloned())
-        else {
+        let local = self.local_id();
+        if local != self.chapters_of {
+            self.chapters_of = local;
+            self.chapters.clear();
+            self.rows = None;
+            self.load = None;
+        }
+        let (Some(id), Some(store)) = (local, self.services.read(cx).store().cloned()) else {
             self.loading = false;
             return;
         };
@@ -1262,6 +1285,36 @@ mod tests {
         assert_eq!(items[5].row().unwrap().note.as_deref(), Some("On disk"));
     }
 
+    /// The stored work titled `title`.
+    fn titled(store: &storage::Store, title: &str) -> domain::ids::WorkId {
+        store
+            .works(None)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.title == title)
+            .unwrap()
+            .id
+    }
+
+    /// Links `work` to the tracker's entry 10, as placement does.
+    fn link(
+        store: &storage::Store,
+        tracker: &domain::tracker::TrackerKey,
+        work: domain::ids::WorkId,
+    ) {
+        store
+            .set_link(domain::tracker::TrackerLink {
+                work,
+                tracker: tracker.clone(),
+                remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(10)),
+                status: None,
+                score: None,
+                remote_progress: None,
+                synced_at: None,
+            })
+            .unwrap();
+    }
+
     /// A page open on a tracker entry with nothing on disk lists the
     /// chapters of the local work a placed download linked to it, as soon
     /// as the library says it changed: no navigation.
@@ -1320,25 +1373,8 @@ mod tests {
 
         // Placement links the work on disk to the entry, then reports the
         // library read again.
-        let work = f
-            .store
-            .works(None)
-            .unwrap()
-            .into_iter()
-            .find(|w| w.title == "Lantern Atlas")
-            .unwrap()
-            .id;
-        f.store
-            .set_link(domain::tracker::TrackerLink {
-                work,
-                tracker: key.clone(),
-                remote_id: crate::services::convert::to_domain_remote(tracker::RemoteId(10)),
-                status: None,
-                score: None,
-                remote_progress: None,
-                synced_at: None,
-            })
-            .unwrap();
+        let work = titled(&f.store, "Lantern Atlas");
+        link(&f.store, &key, work);
         services.update(cx, |s, cx| s.apply(local(&f.store), cx));
         cx.run_until_parked();
         assert_eq!(view.read_with(cx, |v, _| v.chapters().len()), 4);
@@ -1347,6 +1383,28 @@ mod tests {
         });
         let rows = items(&view, cx);
         assert_eq!(rows.iter().filter(|i| i.row().is_some()).count(), 4);
+
+        // The link moves to another work: the old work's chapters go at
+        // once, and the new one's take their place.
+        let other = titled(&f.store, "Salt Road");
+        assert!(f.store.remove_link(work, &key).unwrap());
+        link(&f.store, &key, other);
+        services.update(cx, |s, cx| s.apply(local(&f.store), cx));
+        assert!(
+            view.read_with(cx, |v, _| v.chapters().is_empty()),
+            "the old work's chapters are not listed under the new one"
+        );
+        cx.run_until_parked();
+        let works: Vec<_> = view.read_with(cx, |v, _| {
+            v.chapters().iter().map(|r| r.chapter.work).collect()
+        });
+        assert_eq!(works, vec![other; 4]);
+
+        // Unlinked: nothing on disk for the entry any more.
+        assert!(f.store.remove_link(other, &key).unwrap());
+        services.update(cx, |s, cx| s.apply(local(&f.store), cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.chapters().is_empty()));
     }
 
     #[gpui::test]
