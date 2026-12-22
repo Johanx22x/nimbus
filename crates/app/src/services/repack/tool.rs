@@ -72,8 +72,9 @@ pub(super) struct Sandbox {
 }
 
 impl Tool {
-    /// The system's `bsdtar`, from [`BSDTAR`], in bubblewrap when the
-    /// system has it and a check run works; else without.
+    /// The system's `bsdtar`, from `/usr/bin`, `/bin` or `/usr/local/bin`,
+    /// in bubblewrap when the system has it and a check run works; else
+    /// without.
     ///
     /// # Errors
     ///
