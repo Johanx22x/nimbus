@@ -91,7 +91,15 @@ struct Screen<'a> {
 }
 
 fn open(cx: &mut TestAppContext) -> Screen<'_> {
+    open_saved(cx, None)
+}
+
+/// The section over a `settings.toml` that holds `saved`, if given.
+fn open_saved<'a>(cx: &'a mut TestAppContext, saved: Option<&str>) -> Screen<'a> {
     let dir = tempfile::tempdir().unwrap();
+    if let Some(saved) = saved {
+        std::fs::write(dir.path().join("settings.toml"), saved).unwrap();
+    }
     let store = SettingsStore::load(dir.path().join("settings.toml"));
     cx.update(|cx| {
         cx.set_global(Prefs::new(store));
@@ -524,6 +532,7 @@ fn wrong_numbers_are_said_under_their_field_and_not_applied(cx: &mut TestAppCont
             from: 9000,
             to: 9010
         }
+        .into()
     );
 }
 
@@ -869,6 +878,7 @@ fn numbers_read_as_typed() {
                 from: 7000,
                 to: 7000
             }
+            .into()
         )
     );
     let errors = read_numbers(
@@ -901,7 +911,7 @@ fn numbers_read_as_typed() {
     // A range not in use blocks nothing.
     let quiet =
         read_numbers(&texts("", "", "x", "0"), NetworkPrefs::default()).expect("not listening");
-    assert_eq!(quiet.ports, PortRange::DEFAULT);
+    assert_eq!(quiet.ports, PortRange::DEFAULT.into());
     assert_eq!(parse_port("65536"), Err("network-error-port"));
     assert_eq!(parse_port(""), Err("network-error-port"));
 }
@@ -1107,4 +1117,79 @@ fn the_focus_ring_shows_whole_around_switches_and_buttons(cx: &mut TestAppContex
             "the ring was on {selector}: Space flipped it"
         );
     }
+}
+
+#[gpui::test]
+fn a_broken_saved_range_shows_as_saved_with_its_error(cx: &mut TestAppContext) {
+    let mut s = open_saved(
+        cx,
+        Some("[network]\nlisten = true\nports = { from = 70000, to = 6889 }\n"),
+    );
+    s.tab(Tab::Connection);
+    // The saved value, not the default range the engine uses meanwhile.
+    assert_eq!(s.text(Number::PortFrom), "70000");
+    assert_eq!(s.text(Number::PortTo), "6889");
+    assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
+    assert!(s.drawn("network-port-from-error").is_some());
+    // Another switch is saved; the range is kept as it was.
+    s.click("network-dht:false");
+    let saved = s.saved().network;
+    assert!(saved.dht);
+    assert_eq!(
+        saved.ports,
+        crate::settings::SavedPorts::Unreadable {
+            from: Some(70_000),
+            to: Some(6889)
+        }
+    );
+    assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
+    // A range typed in its place is the one saved.
+    s.type_in(Number::PortFrom, "6881", Duration::ZERO);
+    assert_eq!(s.error(Number::PortFrom), None);
+    s.settle();
+    assert_eq!(
+        s.saved().network.ports,
+        PortRange {
+            from: 6881,
+            to: 6889
+        }
+        .into()
+    );
+}
+
+#[gpui::test]
+fn a_saved_range_in_the_wrong_order_shows_with_its_error(cx: &mut TestAppContext) {
+    let mut s = open_saved(
+        cx,
+        Some("[network]\nlisten = true\nports = { from = 9000, to = 10 }\n"),
+    );
+    s.tab(Tab::Connection);
+    assert_eq!(s.text(Number::PortFrom), "9000");
+    assert_eq!(s.text(Number::PortTo), "10");
+    assert_eq!(s.error(Number::PortTo), Some("network-error-port"));
+    assert_eq!(s.calls(), 0, "opening applies nothing");
+}
+
+#[gpui::test]
+fn a_broken_saved_range_says_nothing_while_not_listening(cx: &mut TestAppContext) {
+    let mut s = open_saved(
+        cx,
+        Some("[network]\nports = { from = -1, to = \"high\" }\n"),
+    );
+    assert!(Number::ALL.iter().all(|w| s.error(*w).is_none()));
+    s.tab(Tab::Connection);
+    s.click("network-listen:false");
+    // Shown once it is used: as saved, an end that is not a number empty.
+    assert_eq!(s.text(Number::PortFrom), "-1");
+    assert_eq!(s.text(Number::PortTo), "");
+    assert_eq!(s.error(Number::PortFrom), Some("network-error-port"));
+    assert_eq!(s.error(Number::PortTo), Some("network-error-port"));
+    assert!(s.saved().network.listen);
+    assert_eq!(
+        s.saved().network.ports,
+        crate::settings::SavedPorts::Unreadable {
+            from: Some(-1),
+            to: None
+        }
+    );
 }

@@ -144,8 +144,17 @@ impl Number {
             Self::Upload => cap(prefs.upload_kib),
             Self::Ratio => prefs.seed_ratio.map_or_else(String::new, ratio_text),
             Self::Hours => limit(prefs.seed_hours),
-            Self::PortFrom => prefs.ports.from.to_string(),
-            Self::PortTo => prefs.ports.to.to_string(),
+            // As saved, even when broken: it shows with its error.
+            Self::PortFrom => prefs
+                .ports
+                .ends()
+                .0
+                .map_or_else(String::new, |p| p.to_string()),
+            Self::PortTo => prefs
+                .ports
+                .ends()
+                .1
+                .map_or_else(String::new, |p| p.to_string()),
         }
     }
 }
@@ -282,7 +291,7 @@ pub fn read_numbers(
         let from = parse_port(text(Number::PortFrom));
         let to = parse_port(text(Number::PortTo));
         match (from, to) {
-            (Ok(from), Ok(to)) if from <= to => out.ports = PortRange { from, to },
+            (Ok(from), Ok(to)) if from <= to => out.ports = PortRange { from, to }.into(),
             (Ok(_), Ok(_)) => errors[Number::PortTo.index()] = Some("network-error-port-order"),
             (from, to) => {
                 errors[Number::PortFrom.index()] = from.err();
@@ -598,12 +607,17 @@ impl NetworkView {
             FieldEvent::Cancel => {}
         })
         .detach();
+        // A broken saved range shows with its error from the start, and
+        // stays saved as it is until a range is typed.
+        let errors = read_numbers(&Number::ALL.map(|w| w.text(&prefs)), prefs)
+            .err()
+            .unwrap_or([None; 6]);
         Self {
             services,
             control: None,
             tab: Tab::default(),
             fields,
-            errors: [None; 6],
+            errors,
             path_field,
             folder_error: None,
             typing: false,
@@ -830,7 +844,10 @@ impl NetworkView {
                 f.insert(&which.text(&applied), cx);
             });
         }
-        self.errors = [None; 6];
+        // A broken range taken back still says what is wrong with it.
+        self.errors = read_numbers(&Number::ALL.map(|w| w.text(&applied)), applied)
+            .err()
+            .unwrap_or([None; 6]);
         cx.notify();
     }
 
