@@ -132,7 +132,9 @@ fn lenient_cap<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> 
 /// `[network]`; Settings → Network and downloads edits them (M2 plan,
 /// PR 17). Each default is the engine's own safe one
 /// ([`torrent::NetworkSettings::default`]); a value a hand edit broke
-/// reads as its default, never as a broken file.
+/// reads as its default, never as a broken file, but for the port
+/// range, which is kept as saved ([`SavedPorts`]) for the user to see
+/// and fix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[allow(
@@ -155,9 +157,9 @@ pub struct NetworkPrefs {
     /// free port of [`NetworkPrefs::ports`].
     #[serde(deserialize_with = "lenient_off")]
     pub listen: bool,
-    /// The ports to listen on, while [`NetworkPrefs::listen`].
-    #[serde(deserialize_with = "lenient_ports")]
-    pub ports: PortRange,
+    /// The ports to listen on, while [`NetworkPrefs::listen`], as saved:
+    /// a broken range is kept as it is, never replaced unasked.
+    pub ports: SavedPorts,
     /// Ask the router to forward the port (`UPnP`), while listening.
     #[serde(deserialize_with = "lenient_off")]
     pub upnp: bool,
@@ -212,6 +214,95 @@ impl Default for PortRange {
     }
 }
 
+/// The listening ports as saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedPorts {
+    /// Two ports, valid or not ([`PortRange::is_valid`]).
+    Range(PortRange),
+    /// What a hand edit left that is not two ports: each end the whole
+    /// number it is (outside 0 to 65535), or `None` when it is not one
+    /// or is missing. Saved back as it is, but for ends that are not
+    /// numbers, which are left out.
+    Unreadable {
+        /// The first port, as saved.
+        from: Option<i64>,
+        /// The last port, as saved.
+        to: Option<i64>,
+    },
+}
+
+impl SavedPorts {
+    /// The range the engine can use, if this is one.
+    #[must_use]
+    pub fn usable(self) -> Option<PortRange> {
+        match self {
+            Self::Range(range) if range.is_valid() => Some(range),
+            _ => None,
+        }
+    }
+
+    /// Both ends as saved, when they are whole numbers.
+    #[must_use]
+    pub fn ends(self) -> (Option<i64>, Option<i64>) {
+        match self {
+            Self::Range(range) => (Some(range.from.into()), Some(range.to.into())),
+            Self::Unreadable { from, to } => (from, to),
+        }
+    }
+}
+
+impl Default for SavedPorts {
+    fn default() -> Self {
+        Self::Range(PortRange::DEFAULT)
+    }
+}
+
+impl From<PortRange> for SavedPorts {
+    fn from(range: PortRange) -> Self {
+        Self::Range(range)
+    }
+}
+
+/// The saved form of [`SavedPorts`]: a table of two whole numbers.
+#[derive(Serialize)]
+struct PortsTable {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<i64>,
+}
+
+impl Serialize for SavedPorts {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let (from, to) = self.ends();
+        PortsTable { from, to }.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedPorts {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Ends {
+            #[serde(default)]
+            from: Option<Lenient<i64>>,
+            #[serde(default)]
+            to: Option<Lenient<i64>>,
+        }
+        let Some(ends) = Lenient::<Ends>::deserialize(d)?.0 else {
+            return Ok(Self::Unreadable {
+                from: None,
+                to: None,
+            });
+        };
+        let (from, to) = (ends.from.and_then(|e| e.0), ends.to.and_then(|e| e.0));
+        let port = |v: Option<i64>| v.and_then(|v| u16::try_from(v).ok());
+        Ok(match (port(from), port(to)) {
+            (Some(from), Some(to)) => Self::Range(PortRange { from, to }),
+            _ => Self::Unreadable { from, to },
+        })
+    }
+}
+
 /// The highest rate cap, KiB/s: the engine counts bytes per second in a
 /// `u32`.
 pub const MAX_RATE_KIB: u32 = u32::MAX / 1024;
@@ -229,7 +320,7 @@ impl Default for NetworkPrefs {
             dht: engine.dht,
             trackers: engine.trackers,
             listen: false,
-            ports: PortRange::DEFAULT,
+            ports: SavedPorts::default(),
             upnp: engine.upnp,
             download_kib: 0,
             upload_kib: 0,
@@ -273,11 +364,7 @@ impl NetworkPrefs {
     /// [`Self::engine_settings`] on a system with IPv6 or without.
     #[must_use]
     pub fn engine_settings_with(&self, ipv6: bool) -> torrent::NetworkSettings {
-        let ports = if self.ports.is_valid() {
-            self.ports
-        } else {
-            PortRange::DEFAULT
-        };
+        let ports = self.ports.usable().unwrap_or(PortRange::DEFAULT);
         let bytes = |kib: u32| kib.min(MAX_RATE_KIB) * 1024;
         torrent::NetworkSettings {
             listen: if self.listen {
@@ -337,11 +424,6 @@ fn lenient_off<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error>
 /// as on.
 fn lenient_on<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(Lenient::deserialize(d)?.0.unwrap_or(true))
-}
-
-/// A port range; one that is not two ports reads as the default range.
-fn lenient_ports<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PortRange, D::Error> {
-    Ok(Lenient::deserialize(d)?.0.unwrap_or_default())
 }
 
 /// A rate cap as saved; anything but a whole number reads as no cap.
@@ -1260,7 +1342,8 @@ mod tests {
             ports: PortRange {
                 from: 50_000,
                 to: 50_010,
-            },
+            }
+            .into(),
             upnp: true,
             download_kib: 2048,
             upload_kib: 4,
@@ -1345,20 +1428,55 @@ mod tests {
     fn broken_switches_and_ports_keep_the_rest_of_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
-        for network in [
-            "listen = \"yes\"\ndht = 1\ntrackers = [true]\nupnp = { on = true }\nallow_lan = \"no\"\n",
-            "ports = { from = 70000, to = 6889 }\n",
-            "ports = { from = -1, to = \"high\" }\n",
-            "ports = 6881\n",
+        let unreadable = |from, to| SavedPorts::Unreadable { from, to };
+        for (network, ports) in [
+            (
+                "listen = \"yes\"\ndht = 1\ntrackers = [true]\nupnp = { on = true }\nallow_lan = \"no\"\n",
+                SavedPorts::default(),
+            ),
+            (
+                "ports = { from = 70000, to = 6889 }\n",
+                unreadable(Some(70_000), Some(6889)),
+            ),
+            (
+                "ports = { from = -1, to = \"high\" }\n",
+                unreadable(Some(-1), None),
+            ),
+            ("ports = { from = 7000 }\n", unreadable(Some(7000), None)),
+            ("ports = 6881\n", unreadable(None, None)),
         ] {
             fs::write(&path, format!("language = \"en\"\n[network]\n{network}")).unwrap();
-            let store = SettingsStore::load(path.clone());
+            let mut store = SettingsStore::load(path.clone());
             assert_eq!(
                 store.get().language.as_deref(),
                 Some("en"),
                 "the file parsed: {network}"
             );
-            assert_eq!(store.get().network, NetworkPrefs::default(), "{network}");
+            let expected = NetworkPrefs {
+                ports,
+                ..NetworkPrefs::default()
+            };
+            assert_eq!(store.get().network, expected, "{network}");
+            // Kept as it is, not replaced by the default, when the file
+            // is written again for another change.
+            store.update(|s| s.network.dht = true);
+            store.save().unwrap();
+            assert_eq!(
+                SettingsStore::load(path.clone()).get().network.ports,
+                ports,
+                "{network}"
+            );
+            // The engine listens on the default range meanwhile.
+            let engine = NetworkPrefs {
+                listen: true,
+                ports,
+                ..NetworkPrefs::default()
+            }
+            .engine_settings();
+            assert!(matches!(
+                engine.listen,
+                torrent::Listen::On { ref ports, .. } if *ports == (6881..=6889)
+            ));
         }
     }
 
@@ -1366,10 +1484,10 @@ mod tests {
     fn ports_below_1024_are_not_used() {
         let low = NetworkPrefs {
             listen: true,
-            ports: PortRange { from: 80, to: 90 },
+            ports: PortRange { from: 80, to: 90 }.into(),
             ..NetworkPrefs::default()
         };
-        assert!(!low.ports.is_valid());
+        assert_eq!(low.ports.usable(), None);
         assert!(matches!(
             low.engine_settings().listen,
             torrent::Listen::On { ref ports, .. } if *ports == (6881..=6889)

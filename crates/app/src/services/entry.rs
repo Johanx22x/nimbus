@@ -599,11 +599,22 @@ impl Services {
     }
 
     /// Writes `url` as the cover kept with the link of each local work
-    /// linked to `key` that does not keep it yet, off the UI thread.
+    /// linked to `key` that does not keep it yet, off the UI thread. The
+    /// lists' cover of the entry wins: with one, a pass keeps that, and
+    /// a page's own pick, which may differ, is not written over it, so
+    /// visits and passes do not keep rewriting it.
     fn keep_link_cover(&self, key: WorkKey, url: &tracker::ImageUrl, cx: &gpui::App) {
         let (Some(store), Some(tracker)) = (self.store.clone(), self.tracker_key.clone()) else {
             return;
         };
+        let listed_cover = self
+            .remote
+            .entries
+            .iter()
+            .any(|e| e.media.kind == key.kind && e.media.id == key.id && e.cover.is_some());
+        if listed_cover {
+            return;
+        }
         let remote = convert::to_domain_remote(key.id);
         let covers: Vec<_> = self
             .local()

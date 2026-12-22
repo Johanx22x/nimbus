@@ -366,3 +366,59 @@ fn without_a_tracker_there_is_no_saved_data_to_show(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("settings-cache").is_none());
 }
+
+#[gpui::test]
+fn library_says_in_one_line_when_archives_are_repacked_without_a_sandbox(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    view.update(cx, |v, cx| {
+        v.set_unsandboxed_check(|| true);
+        v.show(Section::Library, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-repack-unsandboxed").is_some());
+    let text = cx.update(|_, cx| cx.t("settings-repack-unsandboxed"));
+    assert_eq!(text.as_ref(), "Archives are repacked without a sandbox");
+}
+
+#[gpui::test]
+fn library_says_nothing_of_the_sandbox_when_there_is_one(cx: &mut TestAppContext) {
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    view.update(cx, |v, cx| {
+        v.set_unsandboxed_check(|| false);
+        v.show(Section::Library, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-section").is_some());
+    assert!(cx.debug_bounds("settings-repack-unsandboxed").is_none());
+}
+
+#[gpui::test]
+fn the_sandbox_is_asked_about_once(cx: &mut TestAppContext) {
+    static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    init(cx);
+    let services = cx.new(|_| Services::detached());
+    let (view, cx) = open(&services, cx);
+    view.update(cx, |v, cx| {
+        v.set_unsandboxed_check(|| {
+            ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        });
+        v.show(Section::Library, cx);
+        // Asked again before the first answer came: still once.
+        v.check_sandbox(cx);
+        v.check_sandbox(cx);
+    });
+    for _ in 0..3 {
+        cx.run_until_parked();
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    cx.run_until_parked();
+    assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

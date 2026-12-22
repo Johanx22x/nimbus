@@ -151,7 +151,12 @@ fn page_of<T: Clone>(all: &[T], at: PageRequest) -> Result<Credits<T>, Error> {
 pub struct FakeTracker {
     viewer: Mutex<Viewer>,
     state: Mutex<State>,
+    /// Run as the next update starts, outside the state's lock.
+    before_update: Mutex<Option<BeforeUpdate>>,
 }
+
+/// What [`FakeTracker::before_next_update`] runs.
+type BeforeUpdate = Box<dyn FnOnce() + Send>;
 
 impl FakeTracker {
     /// A tracker whose only account is `viewer`, with empty lists. Every
@@ -164,6 +169,7 @@ impl FakeTracker {
                 next_entry: 1,
                 ..State::default()
             }),
+            before_update: Mutex::new(None),
         }
     }
 
@@ -339,6 +345,15 @@ impl FakeTracker {
         self.lock().offline = offline;
     }
 
+    /// Runs `f` as the next update starts, before it is made: something
+    /// the user does while a write is on its way.
+    pub fn before_next_update(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .before_update
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(f));
+    }
+
     /// Every write accepted so far.
     #[must_use]
     pub fn writes(&self) -> Vec<FakeWrite> {
@@ -496,6 +511,14 @@ impl Tracker for FakeTracker {
     }
 
     fn update_entry(&self, _token: &AccessToken, update: &EntryUpdate) -> Result<ListEntry, Error> {
+        let before = self
+            .before_update
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(f) = before {
+            f();
+        }
         let mut s = self.call()?;
         if let Some(e) = s.refused.get(&update.media) {
             return Err(e.clone());

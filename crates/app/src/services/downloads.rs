@@ -806,6 +806,7 @@ impl DownloadError {
 fn engine_message_id(e: &EngineError) -> &'static str {
     match e {
         EngineError::Metainfo(_) | EngineError::Mismatch(_) => "download-error-bad-torrent",
+        EngineError::PrivateMismatch => "download-error-private-mismatch",
         EngineError::Unsupported(_) | EngineError::NotPlayable => "download-error-unsupported",
         EngineError::NoPeerSource => "download-error-no-peers",
         EngineError::MetadataTimeout => "download-error-metadata-timeout",
@@ -878,6 +879,9 @@ pub struct Live {
     /// Whether the torrent is private (BEP 27), which by default has no
     /// ratio limit ([`SeedLimits::default_for`]).
     pub private: bool,
+    /// It has no ratio limit only because it is private
+    /// ([`torrent::Stats::ratio_waived`]).
+    pub ratio_waived: bool,
 }
 
 impl From<&Stats> for Live {
@@ -891,6 +895,7 @@ impl From<&Stats> for Live {
             seeding_time: s.seeding_time,
             seed_limits: s.seed_limits,
             private: s.private,
+            ratio_waived: s.ratio_waived,
         }
     }
 }
@@ -1745,7 +1750,10 @@ impl DownloadService {
     /// which sync then does not undo by matching titles
     /// ([`storage::Store::unlink_by_user`]). Then the conflict is no longer shown, and the library is read
     /// again when the link changed. A new link starts with no tracker
-    /// state: the next sync mirrors the entry into it.
+    /// state, and what was queued for the old entry is dropped: the next
+    /// sync treats the work as linked just now (ADR 0016), so its reading
+    /// catches up an untouched planned entry by itself and is asked about
+    /// over any other.
     ///
     /// # Errors
     ///
