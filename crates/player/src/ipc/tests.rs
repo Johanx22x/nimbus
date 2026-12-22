@@ -443,7 +443,7 @@ fn media_titles_are_never_empty_and_never_shown() {
     let t = MediaTitle::new("Example\nShow - 01").unwrap();
     assert_eq!(t.as_str(), "Example Show - 01");
     let shown = format!("{t:?}");
-    assert!(!shown.contains("Example"), "{shown}");
+    assert_eq!(shown, "MediaTitle(<17 bytes>)");
     let long = "é".repeat(400);
     assert!(MediaTitle::new(&long).unwrap().as_str().len() <= MAX_TEXT_BYTES);
 }
@@ -744,6 +744,10 @@ fn a_loadfile_reply_carries_the_new_entry() {
     assert_eq!(
         got,
         [Some(PropertyValue::Entry(PlaylistEntryId(4))), None, None]
+    );
+    assert_eq!(
+        format!("{:?}", PropertyValue::Entry(PlaylistEntryId(4))),
+        "Entry(PlaylistEntryId(4))"
     );
     // Other commands ignore the data.
     assert_eq!(stop.wait(WAIT).unwrap(), None);

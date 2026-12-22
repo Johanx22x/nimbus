@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The Teno contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The worker thread behind [`super::MpvPlayer`].
+//! The worker thread behind [`super::MpvPlayer`]: the process, the
+//! commands, and publishing. What the state means is [`Mirror`]'s.
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -11,16 +12,15 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Sender, TrySendError};
 
+use super::mirror::{Mirror, Out};
 use super::{Inbox, PUBLISH_EVERY, Shared};
-use crate::clock::{Sample, WatchClock};
+use crate::clock::WatchClock;
 use crate::contract::{
-    Control, EndReason, ExternalTrack, Failure, LoadId, Location, Media, PlayerEvent, SeekTo,
-    Snapshot, chapter_target,
+    Control, EndReason, ExternalTrack, Failure, LoadId, Location, Media, PlayerEvent,
 };
 use crate::ipc::{
-    self, AddFlag, Command, Demuxers, EndReason as MpvEnd, Event, FileOptions, FontsDir, HrSeek,
-    LoadMode, MediaTime, PlaylistEntryId, Property, PropertyValue, SeekPrecision, SeekTarget,
-    Setting, Step, Target, TargetError,
+    self, AddFlag, Command, Demuxers, Event, FileOptions, FontsDir, HrSeek, LoadMode, Property,
+    PropertyValue, SeekPrecision, SeekTarget, Setting, Target, TargetError,
 };
 use crate::process::{Exit, LaunchOptions, MpvBinary, MpvProcess, Notice};
 
@@ -54,14 +54,6 @@ struct Running {
     generation: u64,
 }
 
-struct Current {
-    load: LoadId,
-    entry: Option<PlaylistEntryId>,
-    clock: WatchClock,
-    /// External tracks, added once the file has loaded.
-    tracks: Vec<(bool, ExternalTrack)>,
-}
-
 /// Volume, mute and speed, kept across loads and processes.
 #[derive(Default)]
 struct Prefs {
@@ -79,9 +71,7 @@ pub(super) struct Worker {
     events: Sender<PlayerEvent>,
     mpv: Option<Running>,
     generation: u64,
-    current: Option<Current>,
-    state: Snapshot,
-    dirty: bool,
+    mirror: Mirror,
     last_publish: Option<Instant>,
     prefs: Prefs,
 }
@@ -104,9 +94,7 @@ impl Worker {
             events,
             mpv: None,
             generation: 0,
-            current: None,
-            state: Snapshot::default(),
-            dirty: false,
+            mirror: Mirror::new(),
             last_publish: None,
             prefs: Prefs::default(),
         }
@@ -117,7 +105,7 @@ impl Worker {
             if self.shared.closing.load(Ordering::Relaxed) {
                 break;
             }
-            let wait = if self.dirty {
+            let wait = if self.mirror.dirty {
                 self.last_publish.map_or(Duration::ZERO, |t| {
                     PUBLISH_EVERY.saturating_sub(t.elapsed())
                 })
@@ -129,7 +117,8 @@ impl Worker {
                 Ok(item) => self.handle(item),
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if self.dirty
+            self.send_out();
+            if self.mirror.dirty
                 && self
                     .last_publish
                     .is_none_or(|t| t.elapsed() >= PUBLISH_EVERY)
@@ -138,6 +127,7 @@ impl Worker {
             }
         }
         self.quit();
+        self.send_out();
     }
 
     fn handle(&mut self, item: Inbox) {
@@ -164,6 +154,19 @@ impl Worker {
 
     // Publishing.
 
+    fn send_out(&mut self) {
+        for out in self.mirror.take_out() {
+            match out {
+                Out::Flush => {
+                    if self.mirror.dirty {
+                        self.publish();
+                    }
+                }
+                Out::Event(event) => self.emit(event),
+            }
+        }
+    }
+
     fn emit(&self, event: PlayerEvent) {
         match self.events.try_send(event) {
             Ok(()) | Err(TrySendError::Closed(_)) => {}
@@ -174,26 +177,21 @@ impl Worker {
     }
 
     fn publish(&mut self) {
+        let state = self.mirror.state.clone();
         *self
             .shared
             .snapshot
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = self.state.clone();
-        self.emit(PlayerEvent::State(Box::new(self.state.clone())));
-        self.dirty = false;
+            .unwrap_or_else(PoisonError::into_inner) = state.clone();
+        self.emit(PlayerEvent::State(Box::new(state)));
+        self.mirror.dirty = false;
         self.last_publish = Some(Instant::now());
     }
 
-    /// Publishes a pending state before an event that ends something.
-    fn flush(&mut self) {
-        if self.dirty {
-            self.publish();
-        }
-    }
-
-    fn fail(&self, what: &'static str, failure: Failure) {
-        self.emit(PlayerEvent::Failed {
-            load: self.current.as_ref().map(|c| c.load),
+    fn fail(&mut self, what: &'static str, failure: Failure) {
+        let load = self.mirror.load();
+        self.mirror.emit(PlayerEvent::Failed {
+            load,
             what,
             failure,
         });
@@ -201,21 +199,15 @@ impl Worker {
 
     // The process.
 
-    fn client(&self) -> Option<&ipc::Client> {
-        self.mpv.as_ref().map(|m| m.process.client())
-    }
-
     /// Sends `command` and waits for mpv to accept it.
     fn run_command(&self, command: &Command) -> Result<Option<PropertyValue>, Failure> {
-        let client = self.client().ok_or(Failure::Gone)?;
-        client
+        let running = self.mpv.as_ref().ok_or(Failure::Gone)?;
+        running
+            .process
+            .client()
             .send(command)
             .and_then(|ticket| ticket.wait(REPLY))
-            .map_err(|e| match e {
-                ipc::Error::Mpv(e) => Failure::Refused(e),
-                ipc::Error::Timeout | ipc::Error::Busy => Failure::Timeout,
-                _ => Failure::Gone,
-            })
+            .map_err(|e| failure(&e))
     }
 
     /// Starts mpv if it is not running.
@@ -261,8 +253,8 @@ impl Worker {
         for setting in prefs.into_iter().flatten() {
             let _ = self.run_command(&Command::Set(setting));
         }
-        self.state.running = true;
-        self.dirty = true;
+        self.mirror.state.running = true;
+        self.mirror.dirty = true;
         true
     }
 
@@ -270,77 +262,46 @@ impl Worker {
     fn exited(&mut self, exit: Exit) {
         // Dropping the process removes its run folder.
         self.mpv = None;
-        self.finish(EndReason::Exited);
-        self.state.new_load(None);
-        self.state.running = false;
-        self.state.idle = true;
-        self.dirty = true;
-        self.flush();
-        self.emit(PlayerEvent::Exited {
-            requested: false,
-            killed: exit.killed,
-            signal: exit.signal(),
-        });
+        self.mirror.gone(
+            EndReason::Exited,
+            PlayerEvent::Exited {
+                requested: false,
+                killed: exit.killed,
+                signal: exit.signal(),
+            },
+        );
     }
 
     fn quit(&mut self) {
-        self.finish(EndReason::Quit);
         let Some(running) = self.mpv.take() else {
+            self.mirror.finish(EndReason::Quit);
             return;
         };
         let exit = running.process.shutdown();
-        self.state.new_load(None);
-        self.state.running = false;
-        self.state.idle = true;
-        self.dirty = true;
-        self.flush();
-        self.emit(PlayerEvent::Exited {
-            requested: true,
-            killed: exit.killed,
-            signal: exit.signal(),
-        });
+        self.mirror.gone(
+            EndReason::Quit,
+            PlayerEvent::Exited {
+                requested: true,
+                killed: exit.killed,
+                signal: exit.signal(),
+            },
+        );
     }
 
     // Loads.
 
-    /// Ends the current load, if any.
-    fn finish(&mut self, reason: EndReason) {
-        let Some(current) = self.current.take() else {
-            return;
-        };
-        self.state.new_load(None);
-        self.dirty = true;
-        self.flush();
-        self.emit(PlayerEvent::Ended {
-            load: current.load,
-            reason,
-            progress: current.clock.progress(),
-        });
-    }
-
-    /// A load that never reached mpv.
-    fn refuse(&self, load: LoadId, reason: EndReason) {
-        self.emit(PlayerEvent::Ended {
-            load,
-            reason,
-            progress: crate::clock::WatchProgress::default(),
-        });
-    }
-
     fn open(&mut self, load: LoadId, media: &Media) {
-        self.finish(EndReason::Replaced);
+        self.mirror.finish(EndReason::Replaced);
         let checked = resolve(&media.location).and_then(|target| {
             let fonts = media.fonts_dir.as_deref().map(FontsDir::new).transpose()?;
             Ok((target, fonts))
         });
         let (target, fonts_dir) = match checked {
             Ok(checked) => checked,
-            Err(e) => return self.refuse(load, EndReason::Refused(e)),
+            Err(e) => return self.mirror.refused(load, EndReason::Refused(e)),
         };
         if !self.ensure_running() {
-            self.state.running = false;
-            self.dirty = true;
-            return self.refuse(load, EndReason::Unavailable);
+            return self.mirror.refused(load, EndReason::Unavailable);
         }
         let options = FileOptions {
             title: media.title.clone(),
@@ -360,210 +321,70 @@ impl Worker {
             mode: LoadMode::Replace,
             options,
         };
-        self.state.new_load(Some(load));
-        self.state.idle = false;
-        self.state.position = media.start;
-        self.dirty = true;
+        self.mirror.begin(load, media.start);
+        let Ok(reply) = self.run_command(&command) else {
+            return self.mirror.refused(load, EndReason::Failed);
+        };
+        let entry = match reply {
+            Some(PropertyValue::Entry(entry)) => Some(entry),
+            _ => None,
+        };
         let tracks = media
             .subtitles
             .iter()
             .map(|t| (true, t.clone()))
             .chain(media.audio.iter().map(|t| (false, t.clone())))
             .collect();
-        let Ok(reply) = self.run_command(&command) else {
-            self.state.new_load(None);
-            return self.refuse(load, EndReason::Failed);
-        };
-        let entry = match reply {
-            Some(PropertyValue::Entry(entry)) => Some(entry),
-            _ => None,
-        };
-        self.current = Some(Current {
-            load,
-            entry,
-            clock: WatchClock::new(media.threshold).with_credit(media.credit),
-            tracks,
-        });
+        let clock = WatchClock::new(media.threshold).with_credit(media.credit);
+        self.mirror.loading(load, entry, clock, tracks);
     }
 
     fn stop(&mut self) {
-        if self.current.is_some() {
+        if self.mirror.current.is_some() {
             let _ = self.run_command(&Command::Stop);
-            self.finish(EndReason::Stopped);
+            self.mirror.finish(EndReason::Stopped);
         }
     }
-
-    fn file_loaded(&mut self) {
-        let Some(current) = &mut self.current else {
-            return;
-        };
-        if self.state.loaded {
-            return;
-        }
-        let load = current.load;
-        let tracks = std::mem::take(&mut current.tracks);
-        self.state.loaded = true;
-        self.dirty = true;
-        for (sub, track) in tracks {
-            let what = if sub { "sub-add" } else { "audio-add" };
-            let target = match resolve(&track.location) {
-                Ok(target) => target,
-                Err(e) => {
-                    self.fail(what, Failure::BadLocation(e));
-                    continue;
-                }
-            };
-            let flag = if track.select {
-                AddFlag::Select
-            } else {
-                AddFlag::Auto
-            };
-            let (title, lang) = (track.title, track.lang);
-            let command = if sub {
-                Command::SubAdd {
-                    target,
-                    flag,
-                    title,
-                    lang,
-                }
-            } else {
-                Command::AudioAdd {
-                    target,
-                    flag,
-                    title,
-                    lang,
-                }
-            };
-            if let Err(failure) = self.run_command(&command) {
-                self.fail(what, failure);
-            }
-        }
-        self.emit(PlayerEvent::FileLoaded { load });
-    }
-
-    // Events from mpv.
 
     fn event(&mut self, event: Event) {
-        match event {
-            Event::FileLoaded => self.file_loaded(),
-            Event::PlaybackRestart => {
-                if let Some(current) = &self.current
-                    && self.state.loaded
-                {
-                    self.emit(PlayerEvent::PlaybackRestart { load: current.load });
-                }
+        if let Some((load, tracks)) = self.mirror.event(Instant::now(), event) {
+            for (sub, track) in tracks {
+                self.add_track(sub, track);
             }
-            Event::Seek => {
-                if let Some(current) = &mut self.current {
-                    current.clock.interrupt();
-                }
-            }
-            Event::EndFile { reason, entry, .. } => {
-                let ours = self
-                    .current
-                    .as_ref()
-                    .is_some_and(|c| c.entry.is_none() || c.entry == entry);
-                if ours {
-                    self.finish(match reason {
-                        MpvEnd::Error => EndReason::Failed,
-                        MpvEnd::Quit => EndReason::Quit,
-                        _ => EndReason::Stopped,
-                    });
-                }
-            }
-            Event::PropertyChange {
-                property, value, ..
-            } => self.property(property, value.as_ref()),
-            _ => {}
+            self.mirror.emit(PlayerEvent::FileLoaded { load });
         }
     }
 
-    fn property(&mut self, property: Property, value: Option<&PropertyValue>) {
-        if property != Property::TimePos {
-            // Time the clock up to now with the state before the change.
-            self.sample();
-        }
-        let was_eof = self.state.eof;
-        let s = &mut self.state;
-        match (property, value) {
-            (Property::TimePos, v) => s.position = time(v),
-            (Property::Duration, v) => s.duration = time(v),
-            (Property::Pause, v) => s.paused = flag(v),
-            (Property::PausedForCache, v) => s.buffering = flag(v),
-            (Property::Seeking, v) => s.seeking = flag(v),
-            (Property::IdleActive, v) => s.idle = flag(v),
-            (Property::EofReached, v) => s.eof = flag(v),
-            (Property::TrackList, Some(PropertyValue::Tracks(t))) => s.tracks.clone_from(t),
-            (Property::TrackList, _) => s.tracks = ipc::TrackList::default(),
-            (Property::ChapterList, Some(PropertyValue::Chapters(c))) => s.chapters.clone_from(c),
-            (Property::ChapterList, _) => s.chapters = ipc::ChapterList::default(),
-            (Property::Chapter, Some(PropertyValue::Chapter(c))) => s.chapter = *c,
-            (Property::Chapter, _) => s.chapter = None,
-            (Property::Speed, Some(PropertyValue::Number(n))) => s.speed = *n,
-            (Property::Volume, Some(PropertyValue::Number(n))) => s.volume = *n,
-            (Property::Mute, v) => s.muted = flag(v),
-            (Property::MediaTitle, Some(PropertyValue::Text(t))) => s.title.clone_from(t),
-            (Property::MediaTitle, _) => s.title = None,
-            _ => return,
-        }
-        self.dirty = true;
-        if self.current.is_none() {
-            return;
-        }
-        if self.state.eof && !was_eof && self.state.loaded {
-            if let Some(current) = &mut self.current {
-                current.clock.end_of_file();
-            }
-            self.after_clock();
-            if let Some(load) = self.state.load {
-                self.emit(PlayerEvent::EndReached { load });
-            }
-        }
-        self.sample();
-    }
-
-    // The watch clock.
-
-    fn sample(&mut self) {
-        let sample = Sample {
-            position: self.state.position,
-            duration: self.state.duration,
-            playing: self.state.playing(),
-            speed: self.state.speed,
+    fn add_track(&mut self, sub: bool, track: ExternalTrack) {
+        let what = if sub { "sub-add" } else { "audio-add" };
+        let target = match resolve(&track.location) {
+            Ok(target) => target,
+            Err(e) => return self.fail(what, Failure::BadLocation(e)),
         };
-        if let Some(current) = &mut self.current {
-            current.clock.sample(Instant::now(), &sample);
-        }
-        self.after_clock();
-    }
-
-    fn after_clock(&mut self) {
-        let Some(current) = &self.current else {
-            return;
+        let flag = if track.select {
+            AddFlag::Select
+        } else {
+            AddFlag::Auto
         };
-        let progress = current.clock.progress();
-        let newly = progress.watched && !self.state.progress.watched;
-        if progress != self.state.progress {
-            self.state.progress = progress;
-            self.dirty = true;
+        let (title, lang) = (track.title, track.lang);
+        let command = if sub {
+            Command::SubAdd {
+                target,
+                flag,
+                title,
+                lang,
+            }
+        } else {
+            Command::AudioAdd {
+                target,
+                flag,
+                title,
+                lang,
+            }
+        };
+        if let Err(failure) = self.run_command(&command) {
+            self.fail(what, failure);
         }
-        if newly {
-            self.emit(PlayerEvent::Watched {
-                load: current.load,
-                progress,
-            });
-        }
-    }
-
-    fn user_seek(&mut self, to: f64) {
-        let mut to = to.max(0.0);
-        if let Some(d) = self.state.duration {
-            to = to.min(d.as_secs());
-        }
-        if let (Some(current), Some(to)) = (&mut self.current, MediaTime::from_secs(to)) {
-            current.clock.user_seek(to);
-        }
-        self.after_clock();
     }
 
     // Controls.
@@ -575,43 +396,37 @@ impl Worker {
             Control::Speed(s) => self.prefs.speed = Some(s),
             _ => {}
         }
-        if self.mpv.is_none() || (control.needs_file() && !self.state.loaded) {
+        if self.mpv.is_none() || (control.needs_file() && !self.mirror.state.loaded) {
             if control.needs_file() {
                 self.fail(control.name(), Failure::NotLoaded);
             }
             return;
         }
-        self.sample();
-        let position = self.state.position.map_or(0.0, MediaTime::as_secs);
-        let target = match control {
-            Control::Seek { to, .. } => Some(match to {
-                SeekTo::Absolute(t) => t.as_secs(),
-                SeekTo::Relative(d) => position + d,
-            }),
-            Control::Chapter(step) => chapter_target(&self.state, step),
-            _ => None,
-        };
+        self.mirror.sample(Instant::now());
+        let target = self.mirror.seek_target(control);
         if let Err(failure) = self.run_command(&control.command()) {
-            self.fail(control.name(), failure);
-            return;
+            return self.fail(control.name(), failure);
         }
-        match control {
-            Control::Seek { .. } | Control::Chapter(Step::Next) => {
-                if let Some(to) = target {
-                    self.user_seek(to);
-                }
-            }
-            Control::SubtitleTrack(_) => {
-                // A track switched to mid-file can show nothing until
-                // the next seek (spike S2, finding 14): refresh in place.
-                let refresh = Command::Seek {
-                    to: SeekTarget::Relative(0.0),
-                    precision: SeekPrecision::Exact,
-                };
-                let _ = self.run_command(&refresh);
-            }
-            _ => {}
+        if let Some(to) = target {
+            self.mirror.user_seek(to);
         }
+        if let Control::SubtitleTrack(_) = control {
+            // A track switched to mid-file can show nothing until the
+            // next seek (spike S2, finding 14): refresh in place.
+            let refresh = Command::Seek {
+                to: SeekTarget::Relative(0.0),
+                precision: SeekPrecision::Exact,
+            };
+            let _ = self.run_command(&refresh);
+        }
+    }
+}
+
+fn failure(e: &ipc::Error) -> Failure {
+    match e {
+        ipc::Error::Mpv(e) => Failure::Refused(*e),
+        ipc::Error::Timeout | ipc::Error::Busy => Failure::Timeout,
+        _ => Failure::Gone,
     }
 }
 
@@ -622,13 +437,20 @@ fn resolve(location: &Location) -> Result<Target, TargetError> {
     }
 }
 
-fn time(v: Option<&PropertyValue>) -> Option<MediaTime> {
-    match v {
-        Some(PropertyValue::Time(t)) => Some(*t),
-        _ => None,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::MpvError;
 
-fn flag(v: Option<&PropertyValue>) -> bool {
-    matches!(v, Some(PropertyValue::Flag(true)))
+    #[test]
+    fn ipc_errors_map_to_failures() {
+        assert_eq!(
+            failure(&ipc::Error::Mpv(MpvError::CommandFailed)),
+            Failure::Refused(MpvError::CommandFailed)
+        );
+        assert_eq!(failure(&ipc::Error::Timeout), Failure::Timeout);
+        assert_eq!(failure(&ipc::Error::Busy), Failure::Timeout);
+        assert_eq!(failure(&ipc::Error::Closed), Failure::Gone);
+        assert_eq!(failure(&ipc::Error::Rejected), Failure::Gone);
+    }
 }

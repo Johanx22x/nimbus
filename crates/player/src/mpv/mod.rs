@@ -13,6 +13,7 @@
 //! process's notices (forwarded by a small thread per process), and
 //! publishes the coalesced state at most every [`PUBLISH_EVERY`].
 
+mod mirror;
 mod worker;
 
 use std::io;

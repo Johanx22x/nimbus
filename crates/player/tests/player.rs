@@ -195,13 +195,13 @@ impl Rig {
 
     /// The run folders mpv processes have now.
     fn run_dirs(&self) -> usize {
-        let dir = self
-            .runtime
-            .path()
-            .join(domain::product::BINARY)
-            .join("player");
-        fs::read_dir(dir).map_or(0, Iterator::count)
+        run_dirs(self.runtime.path())
     }
+}
+
+/// The run folders under `runtime`.
+fn run_dirs(runtime: &Path) -> usize {
+    fs::read_dir(runtime.join(domain::product::BINARY).join("player")).map_or(0, Iterator::count)
 }
 
 fn t(secs: f64) -> MediaTime {
@@ -255,6 +255,7 @@ fn mkv(clips: &Clips) -> Media {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one session, step by step")]
 fn real_mpv_plays_seeks_lists_tracks_and_reaches_the_end() {
     let (Some(clips), Some(rig)) = (clips(), rig()) else {
         return;
@@ -268,10 +269,18 @@ fn real_mpv_plays_seeks_lists_tracks_and_reaches_the_end() {
         )
         .unwrap()
         .start_at(t(2.0));
-    // Nothing runs before the first open.
+    // Nothing runs before the first open; audio settings made before it
+    // are kept for it.
     assert_eq!(rig.run_dirs(), 0);
+    rig.player.control(Control::Volume(30.0)).unwrap();
+    rig.player.control(Control::Mute(true)).unwrap();
+    assert_eq!(mpv_children(rig.runtime.path()), Vec::<u32>::new());
     let load = rig.player.open(media).unwrap();
     rig.wait("file-loaded", |e| *e == PlayerEvent::FileLoaded { load });
+    rig.state("the kept audio settings", |s| {
+        (s.volume - 30.0).abs() < 0.01 && s.muted
+    });
+    rig.player.control(Control::Mute(false)).unwrap();
     let s = rig.state("the tracks", |s| {
         s.tracks.of_kind(TrackKind::Sub).count() == 1 && s.title.is_some() && s.duration.is_some()
     });
@@ -286,6 +295,7 @@ fn real_mpv_plays_seeks_lists_tracks_and_reaches_the_end() {
     assert_eq!(audio[0].lang.as_deref(), Some("jpn"));
     assert_eq!(audio[1].lang.as_deref(), Some("eng"));
     let sub = s.tracks.of_kind(TrackKind::Sub).next().unwrap();
+    let sub_id = sub.id;
     assert!(sub.external && sub.selected);
     assert_eq!(sub.title.as_deref(), Some("Example Subs"));
     assert_eq!(s.chapters.chapters.len(), 2);
@@ -299,7 +309,35 @@ fn real_mpv_plays_seeks_lists_tracks_and_reaches_the_end() {
     let s = rig.state("the chapter", |s| {
         near(s.position, 8.0) && s.chapter == Some(1)
     });
-    assert!(s.progress.sought >= Duration::from_secs(5));
+    assert!(
+        s.progress.sought >= Duration::from_secs(5),
+        "{:?}",
+        s.progress
+    );
+    // A relative seek forward counts as sought.
+    let before = rig.player.snapshot().progress.sought;
+    rig.player
+        .control(Control::Seek {
+            to: SeekTo::Relative(3.0),
+            precision: SeekPrecision::Keyframes,
+        })
+        .unwrap();
+    let s = rig.state("the relative seek", |s| s.progress.sought > before);
+    let gained = s.progress.sought.checked_sub(before).unwrap();
+    assert!(
+        gained > Duration::from_millis(2500) && gained < Duration::from_millis(3500),
+        "{gained:?}"
+    );
+    assert_eq!(rig.player.snapshot().load, Some(load));
+    // A subtitle switch refreshes with a seek in place.
+    rig.player
+        .control(Control::SubtitleTrack(player::ipc::TrackSelection::Id(
+            sub_id,
+        )))
+        .unwrap();
+    rig.wait("the refresh", |e| {
+        *e == PlayerEvent::PlaybackRestart { load }
+    });
     rig.player.control(Control::Pause).unwrap();
     rig.state("paused", |s| s.paused);
     rig.player.control(Control::Volume(40.0)).unwrap();
@@ -345,7 +383,43 @@ fn real_mpv_plays_seeks_lists_tracks_and_reaches_the_end() {
         PlayerEvent::Ended { load: l, reason: EndReason::Stopped, .. } if l == load
     ));
     rig.state("idle", |s| s.idle && !s.loaded && s.load.is_none());
+    assert_eq!(rig.player.dropped_events(), 0);
     rig.player.shutdown();
+    assert_eq!(mpv_children(rig.runtime.path()), Vec::<u32>::new());
+    assert_eq!(run_dirs(rig.runtime.path()), 0);
+}
+
+#[test]
+fn dropping_the_player_ends_mpv_and_states_come_at_most_four_a_second() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    let load = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| *e == PlayerEvent::FileLoaded { load });
+    while rig.events.try_recv().is_ok() {}
+    // Playing for two seconds changes the position every frame.
+    let started = Instant::now();
+    let mut states = 0;
+    while started.elapsed() < Duration::from_secs(2) {
+        if let Ok(PlayerEvent::State(_)) = rig.events.try_recv() {
+            states += 1;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!((4..=9).contains(&states), "{states}");
+    let runtime = rig.runtime.path().to_path_buf();
+    assert_eq!(mpv_children(&runtime).len(), 1);
+    let Rig {
+        player,
+        runtime: _keep,
+        ..
+    } = rig;
+    drop(player);
+    let deadline = Instant::now() + WAIT;
+    while !mpv_children(&runtime).is_empty() {
+        assert!(Instant::now() < deadline, "mpv outlived its player");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -380,6 +454,17 @@ fn real_mpv_is_reused_restarted_after_a_kill_and_quits() {
         s.title.as_deref() == Some("Example Show - 02")
     });
     assert_eq!(mpv_children(rig.runtime.path()), pids);
+    // The MP4 has no chapters: mpv refuses a chapter step.
+    rig.player.control(Control::Chapter(Step::Next)).unwrap();
+    let failed = rig.wait("refused", |e| matches!(e, PlayerEvent::Failed { .. }));
+    assert_eq!(
+        failed,
+        PlayerEvent::Failed {
+            load: Some(second),
+            what: "chapter",
+            failure: Failure::Refused(player::ipc::MpvError::CommandFailed)
+        }
+    );
 
     // Killed from outside: the load ends, the run folder goes.
     let status = Process::new("kill")
@@ -514,5 +599,42 @@ fn real_mpv_refuses_what_fails_its_checks() {
             "volume"
         )))
     );
+    rig.player.shutdown();
+}
+
+#[test]
+fn a_quick_replacement_gets_its_own_load_events_and_tracks() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    // Started once, so both opens below reach a running mpv back to back.
+    let warm = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: warm }
+    });
+    let first = rig.player.open(mkv(&clips)).unwrap();
+    let mp4 = Media::new(
+        Location::file(&clips.mp4).unwrap(),
+        Container::Mp4,
+        "Example Show - 02",
+    )
+    .unwrap()
+    .subtitle(ExternalTrack::new(Location::file(&clips.srt).unwrap()).selected(true))
+    .unwrap();
+    let second = rig.player.open(mp4).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: second }
+    });
+    let s = rig.state("the mp4 with its subtitles", |s| {
+        s.title.as_deref() == Some("Example Show - 02")
+            && s.tracks.of_kind(TrackKind::Sub).count() == 1
+    });
+    assert_eq!(s.load, Some(second));
+    assert_eq!(s.tracks.of_kind(TrackKind::Audio).count(), 1);
+    // The subtitles went to the second file. (The race where the first
+    // file's late `file-loaded` is taken for the second is rare against a
+    // real mpv; the mirror's unit tests cover it.)
+    assert!(s.tracks.of_kind(TrackKind::Sub).next().unwrap().external);
+    let _ = first;
     rig.player.shutdown();
 }

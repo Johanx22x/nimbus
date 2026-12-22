@@ -400,3 +400,32 @@ proptest! {
         prop_assert!(clock.is_watched(), "{:?}", clock.progress());
     }
 }
+
+#[test]
+fn boundaries_of_the_overrun_and_the_minimum() {
+    let start = Instant::now();
+    let mut clock = WatchClock::new(WatchedThreshold::DEFAULT);
+    // Exactly the overrun past the end is still taken.
+    assert!(clock.sample(start, &sample(205.0, 200.0, false)));
+    // Exactly the 60 s minimum can be watched.
+    let mut clock = WatchClock::new(WatchedThreshold::DEFAULT);
+    clock.sample(start, &sample(0.0, 60.0, false));
+    clock.user_seek(t(55.0));
+    assert!(clock.is_watched());
+}
+
+#[test]
+fn one_step_credits_up_to_twice_its_wall_time() {
+    let start = Instant::now();
+    let mut clock = WatchClock::new(WatchedThreshold::DEFAULT);
+    // Ten seconds "playing" with the position stuck, then a 3 s jump in
+    // one second: the budget allows it, the step cap does not.
+    let mut wall = 0.0;
+    while wall <= 10.0 {
+        clock.sample(at(start, wall), &sample(100.0, EPISODE, true));
+        wall += 0.25;
+    }
+    clock.sample(at(start, wall + 0.75), &sample(103.0, EPISODE, true));
+    let played = clock.played().as_secs_f64();
+    assert!((played - 2.5).abs() < 1e-6, "{played}");
+}
