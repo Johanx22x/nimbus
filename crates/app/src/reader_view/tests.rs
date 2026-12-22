@@ -2193,3 +2193,65 @@ fn the_strip_zooms_around_the_pointer_from_narrower_than_the_stage(cx: &mut Test
     let at = after.left().as_f32() + after.size.width.as_f32() * fraction;
     assert!((at - x).abs() < 1.0, "{at} vs {x}");
 }
+
+/// Where the scrubber's one thumb is along its track, as shares of the
+/// track's width from the left: its start and its width.
+fn thumb(rig: &mut Rig<'_>) -> (f32, f32) {
+    let track = rig.cx.debug_bounds("reader-scrub").expect("the scrubber");
+    let thumb = rig
+        .cx
+        .debug_bounds("reader-scrub-thumb")
+        .expect("one thumb for the view");
+    let w = track.size.width.as_f32();
+    (
+        (thumb.left() - track.left()).as_f32() / w,
+        thumb.size.width.as_f32() / w,
+    )
+}
+
+#[gpui::test]
+fn a_spread_has_one_thumb_on_the_scrubber(cx: &mut TestAppContext) {
+    for rtl in [true, false] {
+        let mut source = FakeBook::new(9);
+        if !rtl {
+            source.direction = Some(Direction::LeftToRight);
+        }
+        let mut rig = open(cx, source, 1, Mode::Spread);
+        assert_eq!(rig.reader.read_with(rig.cx, |r, _| r.visible()), 1..3);
+        // One shape over both pages, from the side reading starts at.
+        let (start, width) = thumb(&mut rig);
+        let expected = if rtl { 6.0 / 9.0 } else { 1.0 / 9.0 };
+        assert!((start - expected).abs() < 0.01, "rtl {rtl}: {start}");
+        assert!((width - 2.0 / 9.0).abs() < 0.01, "rtl {rtl}: {width}");
+        // The cover and the last page stand alone: a thumb of one page.
+        rig.keys("home");
+        let (start, width) = thumb(&mut rig);
+        let expected = if rtl { 8.0 / 9.0 } else { 0.0 };
+        assert!((start - expected).abs() < 0.01, "rtl {rtl}: {start}");
+        assert!((width - 1.0 / 9.0).abs() < 0.01, "rtl {rtl}: {width}");
+        rig.keys("end");
+        let view = rig.reader.read_with(rig.cx, |r, _| r.visible());
+        let (start, width) = thumb(&mut rig);
+        #[expect(clippy::cast_precision_loss, reason = "a handful of pages")]
+        let (first, len) = (view.start as f32, view.len() as f32);
+        let expected = if rtl { 9.0 - first - len } else { first } / 9.0;
+        assert!((start - expected).abs() < 0.01, "rtl {rtl}: {start}");
+        assert!((width - len / 9.0).abs() < 0.01, "rtl {rtl}: {width}");
+    }
+}
+
+#[gpui::test]
+fn a_long_book_has_one_thumb_where_a_spread_crosses_segments(cx: &mut TestAppContext) {
+    // 188 pages on 120 segments: some stand for one page, some for two.
+    let count = 188;
+    let segments = scrub_segments(count);
+    let mut rig = open(cx, FakeBook::new(count), 19, Mode::Spread);
+    let view = rig.reader.read_with(rig.cx, |r, _| r.visible());
+    let current: Vec<usize> = (0..segments.len())
+        .filter(|&n| segments[n].start < view.end && view.start < segments[n].end)
+        .collect();
+    let (_, width) = thumb(&mut rig);
+    #[expect(clippy::cast_precision_loss, reason = "a handful of segments")]
+    let expected = current.len() as f32 / segments.len() as f32;
+    assert!((width - expected).abs() < 0.005, "{width} vs {expected}");
+}
