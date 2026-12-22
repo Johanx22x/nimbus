@@ -681,6 +681,12 @@ pub struct DownloadsView {
     error: Option<SharedString>,
     /// Actions running, one per download at most.
     running: HashMap<DownloadId, Task<()>>,
+    /// Reads started so far.
+    reads: u64,
+    /// Downloads whose action was answered, with the reads started by
+    /// then: their rows are stale until a later read is in, so their
+    /// buttons wait for it.
+    settling: HashMap<DownloadId, u64>,
     list: UniformListScrollHandle,
     smooth: SmoothScrollHandle,
     focus: FocusHandle,
@@ -722,6 +728,8 @@ impl DownloadsView {
             again: false,
             error: None,
             running: HashMap::new(),
+            reads: 0,
+            settling: HashMap::new(),
             list,
             smooth,
             focus: cx.focus_handle(),
@@ -833,11 +841,14 @@ impl DownloadsView {
             }
             return;
         };
+        self.reads += 1;
+        let read_no = self.reads;
         let read = cx.background_spawn(async move { (control.rows(), control.engine_failed()) });
         self.loading = Some(cx.spawn(async move |this, cx| {
             let (rows, failed) = read.await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = None;
+                this.settling.retain(|_, before| *before >= read_no);
                 this.take(&rows, failed, cx);
                 if std::mem::take(&mut this.again) {
                     this.reload(cx);
@@ -888,13 +899,13 @@ impl DownloadsView {
         self.run(id, act, false, cx);
     }
 
-    /// Calls the service for `act`, once: a second press while it runs
-    /// does nothing.
+    /// Calls the service for `act`, once: a second press while it runs,
+    /// or before its row is read again, does nothing.
     fn run(&mut self, id: DownloadId, act: Act, delete: bool, cx: &mut Context<Self>) {
         let Some(control) = self.control(cx) else {
             return;
         };
-        if self.running.contains_key(&id) {
+        if self.running.contains_key(&id) || self.settling.contains_key(&id) {
             return;
         }
         let call = cx.background_spawn(async move {
@@ -913,6 +924,7 @@ impl DownloadsView {
             let answer: Result<Option<PathBuf>, _> = call.await;
             let _ = this.update(cx, |this, cx| {
                 this.running.remove(&id);
+                this.settling.insert(id, this.reads);
                 match answer {
                     Ok(folder) => {
                         this.error = None;
@@ -946,7 +958,11 @@ impl DownloadsView {
                 let opener = this.opener.take();
                 match *event {
                     RemoveEvent::Cancel => {
-                        let back = opener.unwrap_or_else(|| this.focus.clone());
+                        // Back to its button, wherever its row went; to
+                        // the list if the row went away meanwhile.
+                        let back = opener
+                            .filter(|h| this.controls.values().any(|c| c == h))
+                            .unwrap_or_else(|| this.focus.clone());
                         window.focus(&back, cx);
                     }
                     RemoveEvent::Confirm {

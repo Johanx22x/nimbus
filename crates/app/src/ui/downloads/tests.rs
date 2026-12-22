@@ -33,6 +33,7 @@ struct Counting {
     rows: Mutex<Vec<DownloadRow>>,
     folder: Option<PathBuf>,
     calls: Mutex<Vec<String>>,
+    reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Counting {
@@ -42,6 +43,7 @@ impl Counting {
             rows: Mutex::default(),
             folder: None,
             calls: Mutex::default(),
+            reads: std::sync::atomic::AtomicUsize::default(),
         })
     }
 
@@ -51,6 +53,7 @@ impl Counting {
             rows: Mutex::new(rows),
             folder,
             calls: Mutex::default(),
+            reads: std::sync::atomic::AtomicUsize::default(),
         })
     }
 
@@ -70,6 +73,7 @@ impl Counting {
 
 impl DownloadControl for Counting {
     fn rows(&self) -> Vec<DownloadRow> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.service
             .as_ref()
             .map_or_else(|| self.rows.lock().unwrap().clone(), |s| s.rows())
@@ -789,4 +793,102 @@ fn the_dialog_holds_tab_closes_on_escape_and_gives_focus_back(cx: &mut TestAppCo
     s.press("enter");
     assert_eq!(s.calls().last(), Some(&format!("remove {id} true")));
     assert!(s.drawn("downloads-remove-dialog").is_none());
+}
+
+/// Cancel gives focus back to the Remove button of the same download,
+/// wherever its row went meanwhile; if its row went away, to the list.
+#[gpui::test]
+fn cancel_gives_focus_back_to_the_same_row_after_a_reorder(cx: &mut TestAppContext) {
+    let rows = vec![
+        placed(1, DownloadState::Done),
+        placed(2, DownloadState::Done),
+    ];
+    let mut s = open(Counting::of_rows(rows, None), 1280.0, cx);
+    let id = DownloadId::from_raw(2);
+    s.click(sel("remove", id));
+    // Download 1 fails meanwhile: it moves to the top, 2 stays second,
+    // and a new one comes first in the list.
+    {
+        let mut rows = s.control.rows.lock().unwrap();
+        rows[0].download.state = DownloadState::Failed;
+        rows[0].download.error = Some("lost".into());
+        rows.insert(0, placed(3, DownloadState::Failed));
+        rows[0].download.error = Some("lost".into());
+    }
+    s.changed();
+    let order: Vec<i64> = s
+        .view
+        .read_with(s.cx, |v, _| v.shown().iter().map(|i| i.id.raw()).collect());
+    assert_eq!(order, [3, 1, 2]);
+    s.press("escape");
+    assert!(s.on_row(Control::Button(id, Act::Remove)), "same row");
+
+    // Its row goes while the dialog is open.
+    s.press("enter");
+    assert!(s.view.read_with(s.cx, |v, _| v.dialog().is_some()));
+    s.control
+        .rows
+        .lock()
+        .unwrap()
+        .retain(|r| r.download.id != id);
+    s.changed();
+    s.press("escape");
+    let view = s.view.clone();
+    assert!(
+        s.cx.update(|window, cx| view.read(cx).focus.is_focused(window)),
+        "on the list, not on a button no longer drawn"
+    );
+}
+
+/// A second press that comes after the first is answered but before the
+/// rows are read again acts on a button that is no longer right: it is
+/// held until the fresh rows are in.
+#[gpui::test]
+fn a_press_on_a_row_not_yet_read_again_does_nothing(cx: &mut TestAppContext) {
+    let st = states();
+    let mut s = open(Counting::over(&st.fx.service), 1280.0, cx);
+    let view = s.view.clone();
+    let id = st.downloading;
+    s.cx.update(|window, cx| view.update(cx, |v, cx| v.act(id, Act::Pause, window, cx)));
+    // Run until the action is answered, and not further.
+    while s.view.read_with(s.cx, |v, _| v.running.contains_key(&id)) {
+        assert!(s.cx.executor().tick(), "the action runs");
+    }
+    assert_eq!(
+        s.item(id).state,
+        DownloadState::Downloading,
+        "not read again yet"
+    );
+    s.cx.update(|window, cx| view.update(cx, |v, cx| v.act(id, Act::Pause, window, cx)));
+    s.cx.run_until_parked();
+    assert_eq!(s.calls(), [format!("pause {id}")], "one pause");
+    assert!(
+        s.view.read_with(s.cx, |v, _| v.error().is_none()),
+        "no refusal to show"
+    );
+    assert_eq!(s.item(id).state, DownloadState::Paused);
+    // Once read again, the row's button works.
+    s.click(sel("resume", id));
+    assert_eq!(s.calls().len(), 2);
+}
+
+/// Two changes while a read runs give one more read, of the latest rows.
+#[gpui::test]
+fn changes_during_a_read_are_read_once_more(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut s = open(Counting::of_rows(many(1), None), 1280.0, cx);
+    let id = DownloadId::from_raw(1);
+    let reads = s.control.reads.load(SeqCst);
+    s.services.update(s.cx, |_, cx| cx.emit(Changed::Status));
+    // Run until that read took its rows, and not further.
+    while s.control.reads.load(SeqCst) == reads {
+        assert!(s.cx.executor().tick(), "the read runs");
+    }
+    for state in [DownloadState::Downloading, DownloadState::Seeding] {
+        s.control.rows.lock().unwrap()[0].download.state = state;
+        s.services.update(s.cx, |_, cx| cx.emit(Changed::Status));
+    }
+    s.cx.run_until_parked();
+    assert_eq!(s.item(id).state, DownloadState::Seeding, "the latest");
+    assert_eq!(s.control.reads.load(SeqCst), reads + 2, "one read more");
 }
