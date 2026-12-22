@@ -314,7 +314,9 @@ fn add_select_pause_resume_remove(kind: Kind) {
     engine.pause(hash).expect("pause twice is fine");
 
     // Removing keeps the folder unless asked.
-    engine.remove(hash, RemoveData::Keep).expect("remove");
+    engine
+        .remove(hash, RemoveData::Keep, RootKind::Manga)
+        .expect("remove");
     assert_eq!(engine.stats().len(), 0);
     assert!(folder.is_dir());
     // A leftover folder blocks a new add until it is deleted.
@@ -323,11 +325,11 @@ fn add_select_pause_resume_remove(kind: Kind) {
         Err(EngineError::FolderExists)
     );
     engine
-        .remove(hash, RemoveData::Delete)
+        .remove(hash, RemoveData::Delete, RootKind::Manga)
         .expect("delete the leftover");
     assert!(!folder.exists());
     assert_eq!(
-        engine.remove(hash, RemoveData::Delete),
+        engine.remove(hash, RemoveData::Delete, RootKind::Manga),
         Err(EngineError::NotFound)
     );
     for call in [
@@ -341,7 +343,9 @@ fn add_select_pause_resume_remove(kind: Kind) {
     // Removed with its data in one go.
     engine.add(request(meta, &[0], false)).expect("add again");
     assert!(folder.is_dir());
-    engine.remove(hash, RemoveData::Delete).expect("remove");
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Manga)
+        .expect("remove");
     assert!(!folder.exists());
     assert_eq!(fs::read_dir(root.join(".state")).expect("read").count(), 0);
 }
@@ -450,10 +454,10 @@ fn restart_resumes_and_reports(kind: Kind) {
     engine.pause(broken).expect("pause broken");
     // A failed one can still be removed.
     engine
-        .remove(gone, RemoveData::Delete)
+        .remove(gone, RemoveData::Delete, RootKind::Manga)
         .expect("remove gone");
     engine
-        .remove(broken, RemoveData::Delete)
+        .remove(broken, RemoveData::Delete, RootKind::Manga)
         .expect("remove broken");
     assert_eq!(engine.stats().len(), 1);
 }
@@ -475,7 +479,7 @@ fn symlinked_folder_is_not_followed(kind: Kind) {
         Err(EngineError::FolderExists)
     );
     engine
-        .remove(hash, RemoveData::Delete)
+        .remove(hash, RemoveData::Delete, RootKind::Manga)
         .expect("remove link");
     assert!(!root.join(hash.to_string()).exists());
     assert_eq!(tree(&outside), [outside.join("keep.txt")]);
@@ -695,7 +699,9 @@ fn seeding_ends_by_time_and_survives_restarts(kind: Kind) {
     });
     assert_eq!(stats.have_bytes, stats.selected_bytes);
     assert_eq!(engine.resume(hash), Err(EngineError::Finished));
-    engine.remove(hash, RemoveData::Delete).expect("remove");
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Manga)
+        .expect("remove");
     assert!(!folder.exists());
     assert_eq!(engine.stats().len(), 0);
 }
@@ -807,7 +813,9 @@ fn seeding_overrides_and_stop(kind: Kind) {
     });
     assert!(root2.join(other.to_string()).is_dir(), "files kept");
     for hash in [a, b, c, partial] {
-        engine.remove(hash, RemoveData::Delete).expect("remove");
+        engine
+            .remove(hash, RemoveData::Delete, RootKind::Manga)
+            .expect("remove");
     }
 }
 
@@ -840,7 +848,7 @@ fn private_torrents_have_no_ratio_limit_by_default(kind: Kind) {
         if seeding.is_some() {
             // The same private torrent again, now with its own limits.
             engine
-                .remove(hashes[0], RemoveData::Delete)
+                .remove(hashes[0], RemoveData::Delete, RootKind::Manga)
                 .expect("remove");
         }
         let all: Vec<usize> = (0..meta.files.len()).collect();
@@ -1271,6 +1279,61 @@ fn the_cache_is_swept_and_moves_are_settled_on_start(kind: Kind) {
     assert!(manga.join("stray.cbz").exists());
 }
 
+/// A torrent the engine no longer has is looked for only in the root
+/// named: a folder of its name in another root, a library root above
+/// all, is not that root's to lose (ADR 0026).
+fn a_leftover_goes_only_from_the_root_named(kind: Kind) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let temp = tempfile::tempdir().expect("temp");
+    let roots = all_roots(temp.path());
+    let engine = open_roots(kind, &roots, false);
+    let meta = inspect(&*engine, &fixture(41).torrent);
+    let hash = meta.info_hashes.primary();
+    let leftover = |path: &Option<std::path::PathBuf>| {
+        let folder = path.as_ref().expect("root").join(hash.to_string());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&folder)
+            .expect("mkdir");
+        fs::write(folder.join("Example Anime - 01.mkv"), b"fictional").expect("write");
+        folder
+    };
+    let (anime, cache) = (leftover(&roots.anime), leftover(&roots.cache));
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Cache)
+        .expect("the cache's leftover");
+    assert!(!cache.exists());
+    assert_eq!(
+        fs::read(anime.join("Example Anime - 01.mkv")).expect("kept"),
+        b"fictional"
+    );
+    // An add to the cache that finds its folder taken, as an add cut
+    // short leaves it, deletes that one only.
+    let cache = leftover(&roots.cache);
+    assert_eq!(
+        engine.add(AddRequest {
+            root: RootKind::Cache,
+            ..request(meta.clone(), &[0], true)
+        }),
+        Err(EngineError::FolderExists)
+    );
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Cache)
+        .expect("the cache's leftover");
+    assert!(!cache.exists());
+    assert!(anime.is_dir());
+    // Named, the anime root's goes too.
+    engine
+        .remove(hash, RemoveData::Delete, RootKind::Anime)
+        .expect("the anime leftover");
+    assert!(!anime.exists());
+    assert_eq!(
+        engine.remove(hash, RemoveData::Delete, RootKind::Manga),
+        Err(EngineError::NotFound)
+    );
+    engine.shutdown();
+}
+
 macro_rules! contract {
     ($($name:ident),* $(,)?) => {
         mod fake {
@@ -1303,6 +1366,7 @@ contract!(
     a_cached_torrent_moves_to_the_library_and_seeds_there,
     the_cache_is_swept_and_moves_are_settled_on_start,
     private_torrents_have_no_ratio_limit_by_default,
+    a_leftover_goes_only_from_the_root_named,
 );
 
 /// A private torrent seeds past the default ratio and stops at the

@@ -718,15 +718,24 @@ pub trait Engine: Send + Sync {
     fn stop_seeding(&self, torrent: InfoHash) -> Result<(), EngineError>;
 
     /// Removes a torrent from the engine and from the saved state, and,
-    /// with [`RemoveData::Delete`], its folder. With `Delete`, a folder
-    /// left behind by an earlier run is deleted even when the torrent is
-    /// no longer in the engine.
+    /// with [`RemoveData::Delete`], its folder. A torrent the engine has
+    /// is removed from the root it is in. One it no longer has is looked
+    /// for only in `root`, the root the caller's records put it in: there
+    /// its saved state is dropped and, with `Delete`, a folder an earlier
+    /// run left behind is deleted. No other root is touched, so a
+    /// library root's leftovers are never deleted for another root's
+    /// torrent (ADR 0026).
     ///
     /// # Errors
     ///
     /// [`EngineError::NotFound`] when there was nothing to remove,
     /// [`EngineError::Io`].
-    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError>;
+    fn remove(
+        &self,
+        torrent: InfoHash,
+        data: RemoveData,
+        root: RootKind,
+    ) -> Result<(), EngineError>;
 
     /// Moves a torrent and its files to the root `to`, as "Keep" moves a
     /// cached episode into the anime root (ADR 0026), without fetching

@@ -1788,8 +1788,13 @@ impl Engine for SlowStop {
     fn stop_seeding(&self, torrent: InfoHash) -> Result<(), EngineError> {
         self.engine.stop_seeding(torrent)
     }
-    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
-        self.engine.remove(torrent, data)
+    fn remove(
+        &self,
+        torrent: InfoHash,
+        data: RemoveData,
+        root: torrent::RootKind,
+    ) -> Result<(), EngineError> {
+        self.engine.remove(torrent, data, root)
     }
     fn move_to(&self, torrent: InfoHash, to: torrent::RootKind) -> Result<(), EngineError> {
         self.engine.move_to(torrent, to)

@@ -1000,7 +1000,13 @@ fn folder_inside(root: &Path, relative: &Path) -> Option<PathBuf> {
 }
 
 fn remove_engine_copy(inner: &mut Inner, engine: &dyn Engine, id: DownloadId, hash: InfoHash) {
-    match engine.remove(hash, RemoveData::Delete) {
+    // A done download is always a library one; a row gone meanwhile was
+    // one of the manga root, the only root before the stream cache.
+    let root = inner
+        .rows
+        .get(&id)
+        .map_or(RootKind::Manga, |t| root_kind(&t.row.download));
+    match engine.remove(hash, RemoveData::Delete, root) {
         Ok(()) | Err(EngineError::NotFound) => {
             inner.removals.remove(&hash);
         }
@@ -1771,7 +1777,7 @@ impl DownloadService {
             return Ok(());
         }
         let engine = self.ensure_engine(inner, after)?;
-        match engine.remove(download.info_hash, RemoveData::Delete) {
+        match engine.remove(download.info_hash, RemoveData::Delete, root_kind(download)) {
             Ok(()) | Err(EngineError::NotFound) => {}
             Err(e) => return Err(e.into()),
         }
@@ -2061,7 +2067,7 @@ impl DownloadService {
                 // The cache is the engine's alone, never the library: an
                 // episode no download names is deleted (ADR 0026).
                 tracing::info!("deleting a cached torrent no download names");
-                if let Err(e) = engine.remove(*hash, RemoveData::Delete) {
+                if let Err(e) = engine.remove(*hash, RemoveData::Delete, RootKind::Cache) {
                     tracing::warn!("cannot delete it: {}", engine_log(&e));
                 }
                 continue;
@@ -2618,7 +2624,10 @@ fn root_kind(download: &Download) -> RootKind {
 fn add_fresh(engine: &dyn Engine, request: AddRequest) -> Result<InfoHash, EngineError> {
     match engine.add(request.clone()) {
         Err(EngineError::FolderExists) => {
-            match engine.remove(request.metainfo.info_hashes.primary(), RemoveData::Delete) {
+            // Only in the root it goes to: another root's folder of
+            // that name is not this add's to delete.
+            let hash = request.metainfo.info_hashes.primary();
+            match engine.remove(hash, RemoveData::Delete, request.root) {
                 Ok(()) | Err(EngineError::NotFound) => {}
                 Err(e) => return Err(e),
             }

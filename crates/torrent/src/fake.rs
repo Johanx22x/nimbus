@@ -561,16 +561,21 @@ impl Engine for FakeEngine {
         Ok(())
     }
 
-    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
+    fn remove(
+        &self,
+        torrent: InfoHash,
+        data: RemoveData,
+        root: RootKind,
+    ) -> Result<(), EngineError> {
         {
             let mut inner = self.begin()?;
             let gone = inner.torrents.remove(&torrent);
             let mut removed = gone.is_some();
-            // Its own root; one the engine no longer knows may have left
-            // something in any of them.
-            let roots = match (gone.and_then(|t| t.root), &inner.roots) {
-                (Some(root), _) => vec![root],
-                (None, Some(roots)) => roots.each(),
+            // Its own root; one the engine no longer knows, only the root
+            // the caller names, and nothing when the engine lacks it.
+            let roots: Vec<Root> = match (gone.and_then(|t| t.root), &inner.roots) {
+                (Some(own), _) => vec![own],
+                (None, Some(roots)) => roots.get(root).ok().cloned().into_iter().collect(),
                 (None, None) => Vec::new(),
             };
             for root in &roots {

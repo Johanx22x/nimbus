@@ -598,18 +598,23 @@ impl Engine for Session {
         })
     }
 
-    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
+    fn remove(
+        &self,
+        torrent: InfoHash,
+        data: RemoveData,
+        root: RootKind,
+    ) -> Result<(), EngineError> {
         self.with_session(move |shared| async move {
             let mut inner = shared.inner.lock().await;
             if inner.stopped {
                 return Err(EngineError::Stopped);
             }
-            // Its own root; one the engine no longer knows may have left
-            // something in any of them.
-            let roots = inner
-                .torrents
-                .get(&torrent)
-                .map_or_else(|| shared.roots.each(), |e| vec![e.root.clone()]);
+            // Its own root; one the engine no longer knows, only the root
+            // the caller names, and nothing when the engine lacks it.
+            let roots: Vec<Root> = match inner.torrents.get(&torrent) {
+                Some(entry) => vec![entry.root.clone()],
+                None => shared.roots.get(root).ok().cloned().into_iter().collect(),
+            };
             // Saved state first, so a crash midway never brings the
             // torrent back; restored if librqbit refuses the delete.
             let mut removed = false;
