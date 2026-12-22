@@ -15,7 +15,8 @@
 //! in memory. Both keep each torrent in its own folder under one of their
 //! roots (ADR 0020), as below. [`seeding`] decides when a finished
 //! download stops seeding (ADR 0019). [`stream`] is the loopback HTTP
-//! server mpv reads streams from.
+//! server mpv reads streams from, and [`streaming`] how a torrent's file
+//! is served there ([`Engine::stream`]).
 //!
 //! # The engine roots
 //!
@@ -42,6 +43,7 @@ mod root;
 pub mod seeding;
 pub mod session;
 pub mod stream;
+pub mod streaming;
 mod subscribers;
 pub mod trackers;
 
@@ -53,6 +55,7 @@ pub use engine::{
 };
 pub use seeding::{Clock, Ratio, SeedEnd, SeedLimits, SystemClock, seeding_done};
 pub use session::{Session, SessionConfig};
+pub use streaming::{StreamHandle, StreamPhase, StreamStatus};
 
 /// Entry points for the fuzz targets (`fuzz/`), built only under
 /// `cargo fuzz`, which sets `--cfg fuzzing`. Not an API.
