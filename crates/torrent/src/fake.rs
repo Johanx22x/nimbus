@@ -299,7 +299,9 @@ impl Inner {
                 continue;
             };
             saved.uploaded = saved.uploaded.saturating_add(t.meter.uploaded(raw));
-            saved.seeding += t.meter.seeded(state == TorrentState::Seeding, now);
+            saved.seeding = saved
+                .seeding
+                .saturating_add(t.meter.seeded(state == TorrentState::Seeding, now));
             let size = selected_bytes(&saved.metainfo, &saved.selected);
             let limits = saved.limits.unwrap_or(default);
             let end = complete

@@ -1150,7 +1150,9 @@ async fn tick(shared: &Shared, inner: &mut Inner) {
             .uploaded
             .saturating_add(entry.meter.uploaded(raw.uploaded_bytes));
         let (state, have) = read_live(&raw, saved);
-        saved.seeding += entry.meter.seeded(state == TorrentState::Seeding, now);
+        saved.seeding = saved
+            .seeding
+            .saturating_add(entry.meter.seeded(state == TorrentState::Seeding, now));
         let size = selected_bytes(&saved.metainfo, &saved.selected);
         let complete = size > 0 && have >= size;
         let end = (complete && matches!(state, TorrentState::Seeding | TorrentState::Paused))

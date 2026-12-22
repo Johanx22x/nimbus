@@ -839,6 +839,50 @@ fn rate_limits_are_checked_and_apply_live(kind: Kind) {
     });
 }
 
+/// Saved counts at their largest, as a damaged or hostile state file may
+/// hold, saturate instead of overflowing on the next tick.
+fn huge_saved_counts_saturate(kind: Kind) {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("engine");
+    let clock = Arc::new(ManualClock::new());
+    let network = NetworkSettings {
+        seeding: SeedLimits::UNLIMITED,
+        ..offline()
+    };
+    let (engine, metas) = complete_torrents(kind, &root, &network, &clock, &[(48, None)]);
+    let hash = metas[0].info_hashes.primary();
+    engine.shutdown();
+    drop(engine);
+    let state_file = root.join(".state").join(format!("{hash}.state"));
+    let text = fs::read_to_string(&state_file).expect("state");
+    let text: String = text
+        .lines()
+        .map(|line| match line.split_once(' ') {
+            Some(("uploaded" | "seeding", _)) => {
+                format!("{} {}\n", line.split(' ').next().expect("key"), u64::MAX)
+            }
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    fs::write(&state_file, text).expect("write");
+
+    let engine = reopen_complete(kind, &root, &network, &clock, hash);
+    engine.resume(hash).expect("resume");
+    wait_for(&*engine, hash, SHORT, "seeding", |s| {
+        s.state == TorrentState::Seeding
+    });
+    clock.advance(HOUR);
+    std::thread::sleep(Duration::from_millis(200));
+    clock.advance(HOUR);
+    // Each call ticks: one that overflowed would fail here.
+    engine.pause(hash).expect("pause");
+    let stats = wait_for(&*engine, hash, SHORT, "paused", |s| {
+        s.state == TorrentState::Paused
+    });
+    assert!(stats.seeding_time >= Duration::from_secs(u64::MAX));
+    assert_eq!(stats.uploaded_bytes, u64::MAX);
+}
+
 macro_rules! contract {
     ($($name:ident),* $(,)?) => {
         mod fake {
@@ -865,6 +909,7 @@ contract!(
     seeding_ends_by_time_and_survives_restarts,
     seeding_overrides_and_stop,
     rate_limits_are_checked_and_apply_live,
+    huge_saved_counts_saturate,
 );
 
 /// The ratio counts uploads over every run, and the fake's rates are
