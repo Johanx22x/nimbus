@@ -35,7 +35,7 @@ const NFKC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::
 /// or `None` when nothing is left of it.
 ///
 /// In order: Unicode NFC; control, invisible and reordering characters
-/// dropped; path separators, characters that look like or normalise to
+/// dropped, and NFC again for what they kept apart; path separators, characters that look like or normalise to
 /// one, and characters file systems reserve turned into spaces (a colon
 /// into ` - `); characters that normalise to dots written as those dots;
 /// runs of white space made one space; leading dots, dashes and spaces
@@ -75,6 +75,9 @@ pub fn clean(raw: &str, max_bytes: usize) -> Option<String> {
             }
         }
     }
+    // What was dropped may have kept a letter from its accent: composed
+    // again, so the name is NFC and cleaning it again changes nothing.
+    let out = NFC.normalize(&out);
     let joined = out
         .split(' ')
         .filter(|w| !w.is_empty())
@@ -274,6 +277,18 @@ mod tests {
         // A cut that leaves a trailing space trims it.
         let spaced = format!("{} b", "a".repeat(119));
         assert_eq!(clean(&spaced, 120).unwrap(), "a".repeat(119));
+    }
+
+    #[test]
+    fn a_dropped_character_does_not_keep_an_accent_apart() {
+        // Found by the placement_name fuzz target: a NUL between a letter
+        // and its combining accent kept NFC from composing them, and the
+        // name, once the NUL was dropped, was not NFC.
+        for raw in ["e\0\u{301}", "Cafe\u{200b}\u{301}", "e\u{202e}\u{301}"] {
+            let name = clean(raw, 120).unwrap();
+            assert!(name.ends_with('\u{e9}'), "{raw:?} gave {name:?}");
+            assert_eq!(clean(&name, 120), Some(name.clone()));
+        }
     }
 
     #[test]
