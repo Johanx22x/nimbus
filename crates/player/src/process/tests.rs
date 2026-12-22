@@ -727,7 +727,9 @@ fn the_child_gets_the_socket_the_allowlist_and_the_flags() {
     // nothing of the test process reached the child.
     assert!(rest.contains("STDIN-IS-SOCKET"), "{rest}");
     let (fds, rest) = rest.split_once("STDIN-IS-SOCKET").unwrap();
-    let fds: Vec<u32> = fds.lines().filter_map(|l| l.parse().ok()).collect();
+    // The glob lists them as text: 10 comes before 2.
+    let mut fds: Vec<u32> = fds.lines().filter_map(|l| l.parse().ok()).collect();
+    fds.sort_unstable();
     assert!(fds.starts_with(&[0, 1, 2]), "{fds:?}");
     // What the test process itself was handed without close-on-exec
     // (a jobserver pipe under cargo, a shell's redirections) passes on:
