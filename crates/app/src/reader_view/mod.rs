@@ -695,7 +695,8 @@ impl ReaderView {
             .zoom_steps()
             .into_iter()
             .find(|p| *p > now + 0.5)
-            .unwrap_or(MAX_ZOOM * 100.0);
+            .unwrap_or(MAX_ZOOM * 100.0)
+            .max(now);
         self.zoom_to(self.zoom * next / now.max(f32::EPSILON), None, cx);
     }
 
@@ -707,7 +708,8 @@ impl ReaderView {
             .into_iter()
             .rev()
             .find(|p| *p < now - 0.5)
-            .unwrap_or(MIN_ZOOM * 100.0);
+            .unwrap_or(MIN_ZOOM * 100.0)
+            .min(now);
         self.zoom_to(self.zoom * next / now.max(f32::EPSILON), None, cx);
     }
 
@@ -1382,6 +1384,12 @@ impl ReaderView {
     fn stage_measured(&mut self, origin: (f32, f32), size: Extent, cx: &mut Context<Self>) {
         self.stage_origin = origin;
         self.stage = size;
+        if size.w > 0.0 && size.h > 0.0 {
+            // The zoom is on top of the fit, which grows and shrinks with
+            // the stage: kept within the zoom's limits of the page's pixels.
+            let (low, high) = self.zoom_range();
+            self.zoom = self.zoom.clamp(low, high);
+        }
         self.clamp_scroll();
         self.prefetch(cx);
         if self.first_stage.is_none() && size.w > 0.0 && size.h > 0.0 {

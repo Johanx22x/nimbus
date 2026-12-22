@@ -2128,3 +2128,31 @@ fn h_only_hides_the_bars_of_the_full_reader(cx: &mut TestAppContext) {
     rig.keys("h");
     assert!(rig.reader.read_with(rig.cx, |r, _| r.immersive()));
 }
+
+#[gpui::test]
+fn a_larger_window_keeps_the_zoom_within_its_limit(cx: &mut TestAppContext) {
+    let mut rig = open(cx, zoomable(4), 0, Mode::Single);
+    rig.cx.simulate_resize(gpui::size(px(900.0), px(500.0)));
+    rig.draw();
+    for _ in 0..30 {
+        rig.keys("ctrl-=");
+    }
+    assert!((percent(&mut rig) - MAX_ZOOM * 100.0).abs() < 0.5);
+    // The fit grows with the window; the zoom on top of it may not take
+    // the page past the most it is zoomed to.
+    rig.cx.simulate_resize(gpui::size(px(1800.0), px(1400.0)));
+    rig.draw();
+    assert!(
+        percent(&mut rig) <= MAX_ZOOM * 100.0 + 0.5,
+        "{}",
+        percent(&mut rig)
+    );
+    // And zooming in never zooms out.
+    let before = percent(&mut rig);
+    rig.keys("ctrl-=");
+    assert!(percent(&mut rig) >= before - 0.5, "{}", percent(&mut rig));
+    rig.keys("ctrl-0");
+    let fit = percent(&mut rig);
+    rig.keys("ctrl--");
+    assert!(percent(&mut rig) < fit);
+}
