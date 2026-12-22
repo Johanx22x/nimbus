@@ -8,9 +8,10 @@
 //! off the UI thread, through [`NetworkControl`]:
 //!
 //! - a switch applies on the click;
-//! - a typed number applies once typing pauses ([`DEBOUNCE`]) or on
-//!   Enter, and only when every number on the screen is valid; one that
-//!   is not says why under its field and nothing is applied;
+//! - a typed number applies once typing pauses ([`DEBOUNCE`]), on
+//!   Enter, when its field loses focus or when the section goes, and
+//!   only when every number on the screen is valid; one that is not says
+//!   why under its field and nothing is applied;
 //! - a rate cap the engine raised (below 16 KiB/s, ADR 0019) is shown,
 //!   and saved, as the engine reports it.
 //! - a change the engine refuses is said once, under the tabs, and
@@ -29,9 +30,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
-    PathPromptOptions, Render, SharedString, Styled, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement, PathPromptOptions, Render, SharedString, Styled, Subscription, Task, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 
 use super::{panel, row};
@@ -309,6 +310,11 @@ pub enum FolderProblem {
     InsideEngine,
     /// The root, the home folder itself, or a folder of the system.
     System,
+    /// A folder the system empties: in memory (tmpfs, ramfs), or one
+    /// for temporary files.
+    Volatile,
+    /// Not one we can write to.
+    NotWritable,
     /// Downloads still live in the current folder.
     InUse,
     /// The system has no folder picker; type the path instead.
@@ -325,6 +331,8 @@ impl FolderProblem {
             Self::NotUtf8 => "folders-error-not-utf8",
             Self::InsideEngine => "network-folder-error-engine",
             Self::System => "network-folder-error-system",
+            Self::Volatile => "network-folder-error-volatile",
+            Self::NotWritable => "network-folder-error-not-writable",
             Self::InUse => "network-folder-error-in-use",
             Self::NoPicker => "folders-error-no-picker",
             Self::Failed => "network-folder-error-failed",
@@ -361,10 +369,124 @@ fn is_system(path: &Path) -> bool {
         .any(|s| path.starts_with(s) && !path.starts_with("/run/media"))
 }
 
+/// Folders for temporary files, which the system clears on its own
+/// (at boot, or after some days): never a downloads folder, whatever
+/// disk they are on.
+const TEMPORARY: [&str; 2] = ["/tmp", "/var/tmp"];
+
+/// Where files do not last: the mounts held in memory and the folders
+/// for temporary files. Paths are compared as given; pass them with
+/// links resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Volatile {
+    /// Every mount point, and whether its file system is in memory, in
+    /// the order the system lists them: a later mount on the same point
+    /// hides an earlier one.
+    mounts: Vec<(PathBuf, bool)>,
+    temporary: Vec<PathBuf>,
+}
+
+impl Volatile {
+    /// Nothing is volatile: for tests, whose folders live in the
+    /// system's temporary folder.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// This system's mounts, from `/proc/self/mountinfo`, and its
+    /// folders for temporary files. Without the mount table only the
+    /// folders are known.
+    #[must_use]
+    pub fn system() -> Self {
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        Self::from_mountinfo(&table, TEMPORARY.iter().map(PathBuf::from).collect())
+    }
+
+    /// The mounts a `mountinfo` table lists, and the folders for
+    /// temporary files `temporary`. A line that does not read is
+    /// skipped.
+    #[must_use]
+    pub fn from_mountinfo(table: &str, temporary: Vec<PathBuf>) -> Self {
+        let mounts = table
+            .lines()
+            .filter_map(|line| {
+                // id parent major:minor root mount-point options
+                // [optional fields…] - type source super-options
+                let mut fields = line.split(' ');
+                let point = fields.nth(4)?;
+                let mut rest = fields.skip_while(|f| *f != "-");
+                rest.next()?;
+                let kind = rest.next()?;
+                Some((
+                    PathBuf::from(unescape(point)),
+                    matches!(kind, "tmpfs" | "ramfs"),
+                ))
+            })
+            .collect();
+        Self { mounts, temporary }
+    }
+
+    /// Whether `path` is in memory or in a folder for temporary files.
+    #[must_use]
+    pub fn contains(&self, path: &Path) -> bool {
+        if self.temporary.iter().any(|t| path.starts_with(t)) {
+            return true;
+        }
+        let mut best: Option<(usize, bool)> = None;
+        for (point, memory) in &self.mounts {
+            if path.starts_with(point) {
+                let depth = point.components().count();
+                if best.is_none_or(|(d, _)| depth >= d) {
+                    best = Some((depth, *memory));
+                }
+            }
+        }
+        best.is_some_and(|(_, memory)| memory)
+    }
+}
+
+/// A mount point as `mountinfo` writes it: space, tab, newline and
+/// backslash as three octal digits after a backslash.
+fn unescape(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let octal = bytes
+            .get(i + 1..i + 4)
+            .filter(|d| bytes[i] == b'\\' && d.iter().all(|b| (b'0'..=b'7').contains(b)))
+            .map(|d| d.iter().fold(0u32, |n, b| n * 8 + u32::from(b - b'0')))
+            .and_then(|n| u8::try_from(n).ok());
+        if let Some(b) = octal {
+            out.push(b);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether we may make files in `path`: write and search permission,
+/// as the kernel grants them to us, a read-only mount included.
+fn writable(path: &Path) -> bool {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    accessat(
+        CWD,
+        path,
+        Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    )
+    .is_ok()
+}
+
 /// Checks a folder for downloads: an existing folder, links resolved,
-/// not the root, the home folder or a system folder, and not inside an
+/// not the root, the home folder or a system folder, not inside an
 /// engine root, the current one (`engine_root`) or any other (a `.engine`
-/// folder).
+/// folder), not where files do not last (`volatile`), and one we can
+/// write to.
 ///
 /// # Errors
 ///
@@ -373,6 +495,7 @@ pub fn check_folder(
     path: &Path,
     engine_root: Option<&Path>,
     home: Option<&Path>,
+    volatile: &Volatile,
 ) -> Result<PathBuf, FolderProblem> {
     if !path.is_absolute() {
         return Err(FolderProblem::NotAbsolute);
@@ -395,6 +518,12 @@ pub fn check_folder(
     let home = home.map(|h| h.canonicalize().unwrap_or_else(|_| h.to_owned()));
     if path.parent().is_none() || home.is_some_and(|h| h == path) || is_system(&path) {
         return Err(FolderProblem::System);
+    }
+    if volatile.contains(&path) {
+        return Err(FolderProblem::Volatile);
+    }
+    if !writable(&path) {
+        return Err(FolderProblem::NotWritable);
     }
     Ok(path)
 }
@@ -424,6 +553,10 @@ pub struct NetworkView {
     apply_again: bool,
     picking: Option<Task<()>>,
     moving: Option<Task<()>>,
+    /// Set by tests: where files do not last, instead of this system's.
+    volatile: Option<Volatile>,
+    /// A number field losing focus applies what was typed in it.
+    blur_watch: Vec<Subscription>,
     /// Frames drawn, for tests.
     #[cfg(test)]
     pub(crate) frames: usize,
@@ -451,6 +584,8 @@ impl NetworkView {
             .detach();
             field
         });
+        // A number typed just before the section goes is not lost.
+        cx.on_release(Self::commit_now).detach();
         let path_field =
             cx.new(|cx| TextField::new(cx.t("folders-path-placeholder"), MAX_PATH_CHARS, cx));
         cx.subscribe(&path_field, |this, _, event, cx| match event {
@@ -479,9 +614,17 @@ impl NetworkView {
             apply_again: false,
             picking: None,
             moving: None,
+            volatile: None,
+            blur_watch: Vec::new(),
             #[cfg(test)]
             frames: 0,
         }
+    }
+
+    /// Takes `volatile` as where files do not last, instead of reading
+    /// this system's mounts.
+    pub fn set_volatile(&mut self, volatile: Volatile) {
+        self.volatile = Some(volatile);
     }
 
     /// Applies to `control` instead of the services' download service.
@@ -579,6 +722,33 @@ impl NetworkView {
                     cx.notify();
                 }
             }
+        }
+    }
+
+    /// The section goes with a number still waiting for typing to
+    /// pause: saved now, if every number is valid, and sent to the
+    /// engine. Nothing is left to show a refusal, so one is only logged;
+    /// the engine starts with the saved choices next time.
+    fn commit_now(&mut self, cx: &mut gpui::App) {
+        if self.debounce.take().is_none() {
+            return;
+        }
+        let current = Prefs::settings(cx).network;
+        let Ok(next) = read_numbers(&self.texts(cx), current) else {
+            return;
+        };
+        if next == current {
+            return;
+        }
+        Prefs::update(cx, |s| s.network = next);
+        if let Some(control) = self.control(cx) {
+            let settings = next.engine_settings();
+            cx.background_spawn(async move {
+                if let Err(e) = control.set_network(settings) {
+                    tracing::warn!("cannot apply the network settings: {}", log_text(&e));
+                }
+            })
+            .detach();
         }
     }
 
@@ -760,7 +930,8 @@ impl NetworkView {
             .map(|c| c.engine_root())
             .or_else(|| library.engine_root());
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let folder = match check_folder(path, current_root.as_deref(), home.as_deref()) {
+        let volatile = self.volatile.clone().unwrap_or_else(Volatile::system);
+        let folder = match check_folder(path, current_root.as_deref(), home.as_deref(), &volatile) {
             Ok(folder) => folder,
             Err(e) => {
                 self.folder_error = Some(e);
@@ -1128,10 +1299,25 @@ fn block(
 }
 
 impl Render for NetworkView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.frames += 1;
+        }
+        if self.blur_watch.is_empty() {
+            self.blur_watch = self
+                .fields
+                .clone()
+                .iter()
+                .map(|field| {
+                    let focus = field.focus_handle(cx);
+                    cx.on_blur(&focus, window, |this, _, cx| {
+                        if this.debounce.is_some() {
+                            this.commit(cx);
+                        }
+                    })
+                })
+                .collect();
         }
         let theme = Theme::get(cx).clone();
         let me = cx.entity().downgrade();
