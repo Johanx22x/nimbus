@@ -9,6 +9,7 @@ use std::fmt;
 pub mod conflict;
 pub mod download;
 pub mod entry;
+pub mod episode;
 pub mod ids;
 pub mod library;
 pub mod magnet;
