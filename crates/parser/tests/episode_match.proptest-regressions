@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc ad0e0fe435f6549689b3a33fc6d1f33d26ccf9b619144945dbfee5ebafb90dd7 # shrinks to seasons = [], cut_before = false, pick = 0, target_total = Some(1), season_range = None, start = 0, len = 0, decimal = 500, kind = Ona, target_kind = Series, batch = true, numbered = false
-cc 8319d167289661f1489530e7907f1c50eaca2dcfdc2868de2392be80e8ba5c7a # shrinks to seasons = [(None, false), (Some(1), false)], cut_before = false, pick = 1, target_total = None, season_range = None, start = 0, len = 2, decimal = 0, kind = Regular, target_kind = Series, batch = false, numbered = true

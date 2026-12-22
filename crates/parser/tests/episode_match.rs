@@ -865,6 +865,25 @@ fn a_season_range_from_season_0_is_not_on_the_chain() {
     assert_eq!(m.reasons(), &[Reason::SeasonNotInChain]);
 }
 
+#[test]
+fn a_target_with_no_count_is_bounded_by_its_chain_season() {
+    // Found by the totals property: the target gives no count, its
+    // airing season on the chain plans 1.
+    let c = chain(&[(1, None, false), (2, Some(1), false)]);
+    let m = run("Example Anime - 01-02", &series(2, None), &c);
+    // Its own reading first, cut at 1; the first season, airing too,
+    // takes the absolute reading.
+    assert_eq!(m.confidence(), Confidence::Ambiguous);
+    assert_eq!(
+        spans(&m),
+        vec![
+            vec![(2, Some(2), "1".to_owned())],
+            vec![(1, Some(1), "1-2".to_owned())]
+        ]
+    );
+    assert!(has(&m, Reason::ClampedToTotal));
+}
+
 mod holdings {
     use std::collections::BTreeSet;
 
