@@ -149,6 +149,12 @@ impl Client {
         if let Some(node) = cached {
             return Ok(node);
         }
+        // The query's id is a 32-bit `Int`: a larger one, which only a
+        // broken or hostile answer names, would fail the whole chain as a
+        // server error. No such work can be read, so it is not there.
+        if i32::try_from(id.0).is_err() {
+            return Err(Error::NotFound);
+        }
         let d: MediaData = self.run(SEASON_CHAIN, &json!({ "id": id.0 }), token)?;
         let node = node_of(id, d.media.ok_or(Error::NotFound)?);
         let mut cache = self

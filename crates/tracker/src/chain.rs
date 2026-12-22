@@ -269,7 +269,9 @@ impl<F: FnMut(RemoteId) -> Result<ChainNode, Error>> Walk<'_, F> {
                 }
                 self.seen.insert(w.id);
                 let Some(n) = self.read(w.id)? else {
-                    cut |= self.budget == 0;
+                    // Out of reads, or gone: it may have been the bridge,
+                    // so what lies past it is not known.
+                    cut = true;
                     self.extras.push(w);
                     continue;
                 };
@@ -393,6 +395,24 @@ mod tests {
                 MediaFormat::Tv,
                 ReleaseStatus::Finished,
                 Some(episodes),
+                year,
+            )
+        }
+
+        /// Sets when `id` started.
+        fn when(&mut self, id: u64, season: Option<Season>, year: Option<u16>) -> &mut Self {
+            let w = self.works.get_mut(&id).unwrap();
+            w.season = season;
+            w.season_year = year;
+            self
+        }
+
+        fn special(&mut self, id: u64, year: u16) -> &mut Self {
+            self.work(
+                id,
+                MediaFormat::Special,
+                ReleaseStatus::Finished,
+                Some(1),
                 year,
             )
         }
@@ -783,5 +803,175 @@ mod tests {
         assert_eq!(path(&c), vec![(1, true), (10, false), (2, true)]);
         assert_eq!(c.map_absolute(25), Some((RemoteId(2), 1)));
         assert_eq!(c.to_absolute(RemoteId(10), 1), None);
+    }
+
+    #[test]
+    fn a_missing_bridge_cuts_that_side() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030).tv(2, 12, 2032);
+        g.work(
+            10,
+            MediaFormat::Movie,
+            ReleaseStatus::Finished,
+            Some(1),
+            2031,
+        );
+        g.link(1, 10).link(10, 2);
+        // The film between the seasons cannot be read: season 2 might not
+        // be the first, so nothing maps.
+        let c = build(RemoteId(2), |id| {
+            if id == RemoteId(10) {
+                Err(Error::NotFound)
+            } else {
+                g.node(id.0)
+            }
+        })
+        .unwrap();
+        assert_eq!(path(&c), vec![(2, true)]);
+        assert!(c.cut_before);
+        assert_eq!(c.map_absolute(1), None);
+    }
+
+    #[test]
+    fn running_out_of_reads_among_bridges_cuts_that_side() {
+        let reads = u64::try_from(MAX_CHAIN_READS).unwrap();
+        for (specials, cut) in [(reads - 1, false), (reads, true)] {
+            let mut g = Graph::default();
+            g.tv(1, 12, 2030);
+            for id in 0..specials {
+                g.special(100 + id, 2031).link(1, 100 + id);
+            }
+            let c = g.chain(1);
+            assert_eq!(c.cut_after, cut, "{specials}");
+            assert_eq!(c.extras.len(), usize::try_from(specials).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_season_set_aside_and_later_taken_is_not_an_extra() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030).tv(2, 12, 2031).tv(3, 12, 2032);
+        // Season 1 names both later seasons as sequels.
+        g.link(1, 2).link(1, 3).link(2, 3);
+        let c = g.chain(1);
+        assert_eq!(path(&c), vec![(1, true), (2, true), (3, true)]);
+        assert_eq!(extras(&c), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_work_beside_two_seasons_is_listed_once_and_read_once() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030).tv(2, 12, 2031).special(10, 2031);
+        g.link(1, 2).link(1, 10).link(2, 10);
+        // Named twice by the same season, too.
+        g.sequels.entry(2).or_default().push(10);
+        let c = g.chain(1);
+        assert_eq!(path(&c), vec![(1, true), (2, true)]);
+        assert_eq!(extras(&c), vec![10]);
+        assert_eq!(g.reads, vec![1, 2, 10]);
+    }
+
+    #[test]
+    fn only_the_first_neighbours_of_a_read_are_considered() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030);
+        let n = u64::try_from(MAX_NEIGHBOURS).unwrap() + 8;
+        // The last sequel named is the earliest, but past the limit.
+        for id in 0..n {
+            g.tv(100 + id, 12, 2100 - u16::try_from(id).unwrap())
+                .link(1, 100 + id);
+        }
+        let c = g.chain(1);
+        let last_kept = 100 + u64::try_from(MAX_NEIGHBOURS).unwrap() - 1;
+        assert_eq!(path(&c), vec![(1, true), (last_kept, true)]);
+        assert_eq!(c.extras.len(), MAX_NEIGHBOURS - 1);
+    }
+
+    #[test]
+    fn within_a_year_the_seasons_order_the_sequels() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030)
+            .tv(2, 12, 2031)
+            .tv(3, 12, 2031)
+            .tv(4, 12, 2031);
+        g.when(2, Some(Season::Fall), Some(2031))
+            .when(3, Some(Season::Winter), Some(2031))
+            .when(4, Some(Season::Summer), Some(2031));
+        g.link(1, 2).link(1, 3).link(1, 4);
+        assert_eq!(path(&g.chain(1)), vec![(1, true), (3, true)]);
+        // Going back, the latest: Fall before Summer.
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030).tv(2, 12, 2030).tv(5, 12, 2031);
+        g.when(1, Some(Season::Fall), Some(2030))
+            .when(2, Some(Season::Summer), Some(2030));
+        g.link(1, 5).link(2, 5);
+        assert_eq!(path(&g.chain(5)), vec![(1, true), (5, true)]);
+    }
+
+    #[test]
+    fn going_back_an_undated_prequel_comes_last() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030).tv(2, 12, 2031).tv(3, 12, 2032);
+        g.when(1, None, None);
+        g.link(1, 3).link(2, 3);
+        let c = g.chain(3);
+        assert_eq!(path(&c), vec![(2, true), (3, true)]);
+        assert_eq!(extras(&c), vec![1]);
+    }
+
+    #[test]
+    fn a_bridge_found_ends_the_search_for_one() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030).tv(2, 12, 2032).tv(3, 12, 2034);
+        g.work(
+            10,
+            MediaFormat::Movie,
+            ReleaseStatus::Finished,
+            Some(1),
+            2031,
+        )
+        .special(11, 2033);
+        // Both lead to a season; the earlier one is the bridge, and the
+        // other is not read.
+        g.link(1, 10).link(1, 11).link(10, 2).link(11, 3);
+        let c = g.chain(1);
+        assert_eq!(path(&c), vec![(1, true), (10, false), (2, true)]);
+        assert_eq!(extras(&c), vec![11]);
+        assert_eq!(g.reads, vec![1, 10, 2]);
+    }
+
+    #[test]
+    fn a_bridge_named_both_ways_is_read_once() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030).tv(2, 12, 2032);
+        g.work(
+            10,
+            MediaFormat::Movie,
+            ReleaseStatus::Finished,
+            Some(1),
+            2031,
+        );
+        g.link(1, 10).link(10, 2);
+        // Season 2 also names the film as its sequel.
+        g.sequels.entry(2).or_default().push(10);
+        let c = g.chain(2);
+        assert_eq!(path(&c), vec![(1, true), (10, false), (2, true)]);
+        assert_eq!(g.reads, vec![2, 10, 1]);
+    }
+
+    #[test]
+    fn short_tv_seasons_count() {
+        let mut g = Graph::default();
+        g.tv(1, 12, 2030).work(
+            2,
+            MediaFormat::TvShort,
+            ReleaseStatus::Finished,
+            Some(24),
+            2031,
+        );
+        g.link(1, 2);
+        let c = g.chain(1);
+        assert_eq!(path(&c), vec![(1, true), (2, true)]);
+        assert_eq!(c.map_absolute(13), Some((RemoteId(2), 1)));
     }
 }

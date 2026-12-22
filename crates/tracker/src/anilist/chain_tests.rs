@@ -196,3 +196,25 @@ fn the_cache_starts_over_when_full() {
     assert_eq!(cache.len(), 1);
     assert!(cache.contains_key(&RemoteId(1)));
 }
+
+#[test]
+fn an_id_the_query_cannot_take_is_not_read_and_cuts_that_side() {
+    let huge = u64::try_from(i32::MAX).unwrap() + 1;
+    let server = FakeServer::respond_with(move |req| match asked_id(&req.body) {
+        1 => {
+            let mut media = tv(1, 12);
+            media["relations"] =
+                json!({ "edges": [{ "relationType": "SEQUEL", "node": tv(huge, 12) }] });
+            Canned::json(200, &json!({ "data": { "Media": media } }).to_string())
+        }
+        _ => Canned::json(400, r#"{"errors":[{"message":"bad id","status":400}]}"#),
+    });
+    let c = client_for(&server);
+    let chain = c.season_chain(None, RemoteId(1)).unwrap();
+    let path: Vec<u64> = chain.entries.iter().map(|e| e.work.id.0).collect();
+    assert_eq!(path, vec![1, huge]);
+    assert!(chain.cut_after);
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(c.season_chain(None, RemoteId(huge)), Err(Error::NotFound));
+    assert_eq!(server.requests().len(), 1);
+}
