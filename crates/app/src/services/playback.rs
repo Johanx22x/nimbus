@@ -369,7 +369,24 @@ pub struct Playback {
     /// The streams of what plays, kept open while it plays, with the
     /// download they serve.
     open: Mutex<Option<(DownloadId, Vec<StreamHandle>)>>,
-    streams: Option<Arc<dyn Streams>>,
+    streams: Mutex<Option<Arc<dyn Streams>>>,
+}
+
+impl std::fmt::Debug for Playback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Playback")
+            .field("playing", &self.playing())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What plays, as the Now playing bar shows it.
+#[derive(Debug, Clone)]
+pub struct NowPlaying {
+    /// The episode, while one plays.
+    pub episode: Option<Episode>,
+    /// The player's state.
+    pub snapshot: Snapshot,
 }
 
 impl Playback {
@@ -388,15 +405,88 @@ impl Playback {
             now,
             playing: Mutex::new(None),
             open: Mutex::new(None),
-            streams: None,
+            streams: Mutex::new(None),
         }
     }
 
     /// Streams downloads through `streams` too.
     #[must_use]
-    pub fn with_streams(mut self, streams: Arc<dyn Streams>) -> Self {
-        self.streams = Some(streams);
+    pub fn with_streams(self, streams: Arc<dyn Streams>) -> Self {
+        self.set_streams(streams);
         self
+    }
+
+    /// Streams downloads through `streams` from now on: the download
+    /// service may start after playback does.
+    pub fn set_streams(&self, streams: Arc<dyn Streams>) {
+        *self.streams.lock().unwrap_or_else(PoisonError::into_inner) = Some(streams);
+    }
+
+    fn streams(&self) -> Option<Arc<dyn Streams>> {
+        self.streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Follows the player's events on a thread of its own until Teno
+    /// quits the player ([`Playback::quit`]) or the player closes them:
+    /// each is handled, and `report` hears what plays after each state
+    /// and each end.
+    ///
+    /// # Errors
+    ///
+    /// When the thread cannot be started.
+    pub fn follow(
+        self: &Arc<Self>,
+        report: impl Fn(NowPlaying) + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let this = Arc::clone(self);
+        let events = self.player.events();
+        std::thread::Builder::new()
+            .name("playback".into())
+            .spawn(move || {
+                while let Ok(event) = events.recv_blocking() {
+                    this.handle(&event);
+                    let snapshot = match &event {
+                        PlayerEvent::State(snapshot) => Some((**snapshot).clone()),
+                        PlayerEvent::Ended { .. } | PlayerEvent::Exited { .. } => {
+                            Some(this.player.snapshot())
+                        }
+                        _ => None,
+                    };
+                    if let Some(snapshot) = snapshot {
+                        report(NowPlaying {
+                            episode: this.playing(),
+                            snapshot,
+                        });
+                    }
+                    if matches!(
+                        event,
+                        PlayerEvent::Exited {
+                            requested: true,
+                            ..
+                        }
+                    ) {
+                        break;
+                    }
+                }
+            })
+    }
+
+    /// Quits the player as Teno exits: what plays is saved as it ends,
+    /// and the thread of [`Playback::follow`] ends with it.
+    pub fn quit(&self) {
+        if let Err(e) = self.player.quit() {
+            tracing::warn!("the player did not quit: {e}");
+        }
+    }
+
+    /// Stops what plays; its position is saved as the load ends.
+    pub fn stop(&self) {
+        if let Err(e) = self.player.stop() {
+            tracing::warn!("the player did not stop: {e}");
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Playing>> {
@@ -478,8 +568,7 @@ impl Playback {
         cancel: &Cancel,
     ) -> Result<LoadId, PlaybackError> {
         let streams = self
-            .streams
-            .clone()
+            .streams()
             .ok_or(PlaybackError::Stream(DownloadError::NotFound))?;
         let index = u32::try_from(file).map_err(|_| PlaybackError::NotFound)?;
         let before = self
@@ -560,7 +649,7 @@ impl Playback {
             Ok(load) => load,
             Err(e) => {
                 tracing::warn!("the player refused an episode: {e}");
-                if let (Some(s), Some((download, _))) = (&self.streams, &streams) {
+                if let (Some(s), Some((download, _))) = (self.streams(), &streams) {
                     s.stop(*download);
                 }
                 return Err(PlaybackError::Player);
@@ -698,7 +787,7 @@ impl Playback {
     fn close(&self, streams: Option<(DownloadId, Vec<StreamHandle>)>) {
         if let Some((download, handles)) = streams {
             drop(handles);
-            if let Some(s) = &self.streams {
+            if let Some(s) = self.streams() {
                 s.stop(download);
             }
         }
