@@ -321,7 +321,9 @@ fn samples(
 /// Checks what rendering the page would decode: every image it can reach
 /// is held to `limits` by its declared size, and every inline image's
 /// data to `stream_cap` once decompressed. At most `max_objects` objects
-/// are looked at; a page that reaches more is refused.
+/// are looked at; a page that reaches more is refused. The walk keeps its
+/// own list of what is left to look at instead of recursing, so a long
+/// chain of references cannot overflow the thread's stack.
 ///
 /// # Errors
 ///
@@ -340,6 +342,7 @@ pub(crate) fn preflight(
         max_objects,
         seen: HashSet::new(),
         visited: 0,
+        pending: Vec::new(),
     };
     if let Some(content) = page.page_stream() {
         walk.inline_images(content)?;
@@ -354,9 +357,9 @@ pub(crate) fn preflight(
         &resources.shadings,
         &resources.color_spaces,
     ] {
-        walk.dict(dict, false)?;
+        walk.pending.push((Object::Dict(dict.clone()), false));
     }
-    Ok(())
+    walk.run()
 }
 
 struct Walk<'l, 'a> {
@@ -368,6 +371,8 @@ struct Walk<'l, 'a> {
     /// once, and reference cycles end.
     seen: HashSet<ObjectIdentifier>,
     visited: usize,
+    /// Objects still to look at, and whether each is drawn as content.
+    pending: Vec<(Object<'a>, bool)>,
 }
 
 impl<'a> Walk<'_, 'a> {
@@ -396,21 +401,24 @@ impl<'a> Walk<'_, 'a> {
         }
     }
 
-    fn object(&mut self, object: Object<'a>, content: bool) -> Result<(), ReaderError> {
-        match object {
-            Object::Dict(dict) => self.dict(&dict, content),
-            Object::Array(array) => {
-                self.count()?;
-                for item in array.raw_iter() {
-                    if let Some(object) = self.resolve(item) {
-                        self.object(object, content)?;
+    /// Looks at everything pending, and at what it leads to.
+    fn run(&mut self) -> Result<(), ReaderError> {
+        while let Some((object, content)) = self.pending.pop() {
+            match object {
+                Object::Dict(dict) => self.dict(&dict, content)?,
+                Object::Array(array) => {
+                    self.count()?;
+                    for item in array.raw_iter() {
+                        if let Some(object) = self.resolve(item) {
+                            self.pending.push((object, content));
+                        }
                     }
                 }
-                Ok(())
+                Object::Stream(stream) => self.stream(&stream, content)?,
+                _ => {}
             }
-            Object::Stream(stream) => self.stream(&stream, content),
-            _ => Ok(()),
         }
+        Ok(())
     }
 
     fn dict(&mut self, dict: &Dict<'a>, content: bool) -> Result<(), ReaderError> {
@@ -426,7 +434,7 @@ impl<'a> Walk<'_, 'a> {
             // Glyph procedures of Type 3 fonts are content streams.
             let content = content || &*key == b"CharProcs";
             if let Some(object) = self.resolve(value) {
-                self.object(object, content)?;
+                self.pending.push((object, content));
             }
         }
         Ok(())

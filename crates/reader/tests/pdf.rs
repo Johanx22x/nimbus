@@ -8,7 +8,7 @@ mod common;
 
 use std::time::Instant;
 
-use common::pdf::{PdfOptions, PdfPage, pdf, stream, zlib};
+use common::pdf::{PdfOptions, PdfPage, pdf, raw, stream, zlib};
 use common::{jpeg, pattern_rgb};
 use reader::{
     BookLimits, DecodeError, ImageLimits, PageSource, PdfLimits, PdfSource, ReaderError,
@@ -377,4 +377,36 @@ fn measure_a_scanned_volume() {
         page.width,
         page.height,
     );
+}
+
+#[test]
+fn a_long_chain_of_references_does_not_overflow_the_render_stack() {
+    // A vector page whose resources lead through 9,990 dictionaries, one
+    // inside the next: checking them must not recurse once per object,
+    // or the render thread's stack overflows and the process aborts.
+    let links = 9_990;
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 36 54] \
+          /Resources << /ExtGState 5 0 R >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream("", b"0 0 10 10 re f"),
+    ];
+    for i in 0..links {
+        objects.push(format!("<< /Next {} 0 R >>", 6 + i).into_bytes());
+    }
+    objects.push(b"<< >>".to_vec());
+    let book = open(raw(&objects)).unwrap();
+    assert!(book.read_page(0).is_ok());
+    // Past the object limit the page fails, still without overflowing.
+    let limits = with_pdf(PdfLimits {
+        max_page_objects: 100,
+        ..PdfLimits::default()
+    });
+    let book = PdfSource::from_bytes(raw(&objects), limits).unwrap();
+    assert!(matches!(
+        book.read_page(0),
+        Err(ReaderError::MalformedPdf(_))
+    ));
 }
