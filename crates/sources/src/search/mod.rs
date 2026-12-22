@@ -26,7 +26,7 @@ use std::time::Duration;
 use url::Url;
 
 use crate::Limits;
-use crate::feed::{self, FeedError, FeedItem, FeedKind};
+use crate::feed::{self, Caps, FeedError, FeedItem, FeedKind};
 use domain::magnet::Magnet;
 
 use crate::link::{self, DropCounts, ReleaseLink, TorrentUrl};
@@ -145,6 +145,10 @@ pub struct TestReport {
     pub incomplete: bool,
     /// The first titles kept, at most [`TEST_SAMPLE`].
     pub sample: Vec<String>,
+    /// For a Torznab feed, what its capabilities request (`t=caps`)
+    /// gave; `None` for other feeds. A failure here does not fail the
+    /// test: some indexers search fine without answering it.
+    pub caps: Option<Result<Caps, SearchError>>,
 }
 
 impl From<&SearchResults> for TestReport {
@@ -162,6 +166,7 @@ impl From<&SearchResults> for TestReport {
                 .take(TEST_SAMPLE)
                 .map(|r| r.item.title.clone())
                 .collect(),
+            caps: None,
         }
     }
 }
@@ -266,13 +271,23 @@ pub trait Feed: Send + Sync {
     ///
     /// A [`SearchError`]; it concerns this feed only.
     fn search(&self, query: &Query) -> Result<SearchResults, SearchError>;
-    /// Runs one query and sums up what came back, for the feed editor.
+    /// For a Torznab feed, its capabilities (`t=caps`): search modes and
+    /// categories, so the editor offers the indexer's own. `None` for
+    /// other feeds.
+    fn caps(&self) -> Option<Result<Caps, SearchError>> {
+        None
+    }
+    /// Runs one query, and [`Feed::caps`], and sums up what came back,
+    /// for the feed editor.
     ///
     /// # Errors
     ///
     /// As [`Feed::search`].
     fn test(&self, query: &Query) -> Result<TestReport, SearchError> {
-        self.search(query).map(|r| TestReport::from(&r))
+        let caps = self.caps();
+        let mut report = TestReport::from(&self.search(query)?);
+        report.caps = caps;
+        Ok(report)
     }
     /// Fetches the torrent behind a link this feed returned.
     ///
@@ -375,6 +390,10 @@ pub struct FeedConfig {
     pub categories: Vec<u32>,
     /// Which addresses it may reach; see [`Network::of`].
     pub network: Network,
+    /// What the user said it is. Only [`FeedKind::Torznab`] changes
+    /// anything: it has [`Feed::caps`]. Answers are read whatever their
+    /// format.
+    pub kind: FeedKind,
     /// Whether [`search_all`] queries it.
     pub enabled: bool,
 }
@@ -388,6 +407,7 @@ impl fmt::Debug for FeedConfig {
             .field("api_key", &self.api_key)
             .field("categories", &self.categories)
             .field("network", &self.network)
+            .field("kind", &self.kind)
             .field("enabled", &self.enabled)
             .finish()
     }
@@ -508,13 +528,7 @@ impl HttpFeed {
                 Fetched::Magnet(_) => return Err(SearchError::Connection),
             }
         };
-        let parsed = feed::parse(&body, &config.id, &self.parse).map_err(|e| match e {
-            FeedError::Indexer { code, description } => SearchError::Feed(FeedError::Indexer {
-                code: scrub(&code, key),
-                description: scrub(&description, key),
-            }),
-            other => SearchError::Feed(other),
-        })?;
+        let parsed = feed::parse(&body, &config.id, &self.parse).map_err(|e| feed_error(e, key))?;
         Ok(keep(
             parsed,
             &url,
@@ -524,7 +538,68 @@ impl HttpFeed {
     }
 }
 
+impl HttpFeed {
+    /// The capabilities URL: the template's path with `t=caps` and only
+    /// the key parameters of its query. Like the expanded URL it holds the
+    /// key; it is never shown.
+    fn caps_url(&self) -> Result<Url, SearchError> {
+        let values = TemplateValues {
+            api_key: self.config.api_key.as_ref(),
+            ..TemplateValues::default()
+        };
+        let expanded = self
+            .config
+            .template
+            .expand(&values)
+            .map_err(SearchError::Template)?;
+        let mut url = Url::parse(expanded.expose()).map_err(|_| SearchError::BadUrl)?;
+        let keys: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(k, _)| KEY_PARAMS.iter().any(|p| k.eq_ignore_ascii_case(p)))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        url.set_fragment(None);
+        url.set_query(None);
+        url.query_pairs_mut()
+            .append_pair("t", "caps")
+            .extend_pairs(keys.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        Ok(url)
+    }
+
+    fn fetch_caps(&self) -> Result<Caps, SearchError> {
+        let url = self.caps_url()?;
+        let body = {
+            let _turn = self.turn();
+            let _slot = self.limiter.acquire();
+            match self.client.get(&url, Expect::Feed)? {
+                Fetched::Body(body) => body,
+                Fetched::Magnet(_) => return Err(SearchError::Connection),
+            }
+        };
+        feed::parse_caps(&body, &self.parse)
+            .map_err(|e| feed_error(e, self.config.api_key.as_ref()))
+    }
+}
+
+/// Query parameter names that carry a key, kept in the caps URL.
+const KEY_PARAMS: [&str; 4] = ["apikey", "api_key", "api-key", "passkey"];
+
+/// A parser error as a search error, an indexer's text redacted.
+fn feed_error(e: FeedError, key: Option<&ApiKey>) -> SearchError {
+    match e {
+        FeedError::Indexer { code, description } => SearchError::Feed(FeedError::Indexer {
+            code: scrub(&code, key),
+            description: scrub(&description, key),
+        }),
+        other => SearchError::Feed(other),
+    }
+}
+
 impl Feed for HttpFeed {
+    fn caps(&self) -> Option<Result<Caps, SearchError>> {
+        (self.config.kind == FeedKind::Torznab).then(|| self.fetch_caps())
+    }
+
     fn id(&self) -> &str {
         &self.config.id
     }

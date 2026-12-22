@@ -44,6 +44,7 @@ fn config(template: &str, network: Network) -> FeedConfig {
         api_key: Some(key()),
         categories: Vec::new(),
         network,
+        kind: FeedKind::Rss,
         enabled: true,
     }
 }
@@ -806,4 +807,67 @@ fn a_local_feeds_links_elsewhere_go_out_as_public_requests() {
     let lan = TorrentUrl::new("https://192.168.1.30/x.torrent".into(), None);
     assert_eq!(feed.torrent(&lan).unwrap_err(), SearchError::LocalAddress);
     assert_eq!(server.hits(), 1);
+}
+
+const CAPS: &str = "<caps><server title=\"Example Indexer\"/>\
+    <searching><search available=\"yes\" supportedParams=\"q\"/></searching>\
+    <categories><category id=\"7000\" name=\"Books\">\
+    <subcat id=\"7030\" name=\"Comics\"/></category></categories></caps>";
+
+#[test]
+fn a_torznab_feeds_test_reads_its_capabilities() {
+    let server = Server::start(|target| {
+        if target.starts_with("/api?t=caps") {
+            Reply::ok("application/xml", CAPS)
+        } else if target.contains("?t=search") {
+            Reply::ok(
+                RSS,
+                rss(&[item(
+                    "Example Manga v01",
+                    &format!("<link>magnet:?xt=urn:btih:{HASH}</link>"),
+                )]),
+            )
+        } else {
+            Reply::status(404)
+        }
+    });
+    let template = |path: &str| {
+        format!(
+            "{}{path}?t=search&q={{query}}&cat={{category}}&apikey={{apikey}}#x",
+            server.base()
+        )
+    };
+    let mut cfg = config(&template("/api"), LOCAL);
+    cfg.kind = FeedKind::Torznab;
+    let feed = HttpFeed::new(cfg.clone(), Limiter::default(), limits()).unwrap();
+    let report = feed.test(&q()).unwrap();
+    assert_eq!(report.kept, 1);
+    let caps = report.caps.unwrap().unwrap();
+    assert_eq!(caps.server_title.as_deref(), Some("Example Indexer"));
+    assert_eq!(caps.categories[0].subcategories[0].id, 7030);
+    // Only the key goes with t=caps.
+    let requests = server.requests();
+    assert!(
+        requests[0].starts_with(&format!("GET /api?t=caps&apikey={KEY_ENCODED} ")),
+        "{}",
+        requests[0]
+    );
+
+    // A caps failure is reported, and the search still runs.
+    cfg.template = UrlTemplate::parse(&template("/nocaps")).unwrap();
+    let broken = HttpFeed::new(cfg, Limiter::default(), limits()).unwrap();
+    let report = broken.test(&q()).unwrap();
+    assert_eq!(report.kept, 1);
+    assert_eq!(report.caps, Some(Err(SearchError::Status(404))));
+
+    // Other feeds send no caps request.
+    let before = server.hits();
+    let rss_feed = HttpFeed::new(
+        config(&template("/api"), LOCAL),
+        Limiter::default(),
+        limits(),
+    )
+    .unwrap();
+    assert_eq!(rss_feed.test(&q()).unwrap().caps, None);
+    assert_eq!(server.hits(), before + 1);
 }

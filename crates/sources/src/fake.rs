@@ -18,7 +18,7 @@ use std::time::Duration;
 use domain::download::InfoHash;
 use domain::magnet::Magnet;
 
-use crate::feed::{FeedItem, FeedKind};
+use crate::feed::{Caps, FeedItem, FeedKind};
 use crate::link::{DropCounts, ReleaseLink, TorrentUrl};
 use crate::search::{Feed, Query, Release, SearchError, SearchResults, TorrentFile, matches_query};
 
@@ -40,6 +40,7 @@ struct State {
     error: Option<SearchError>,
     delay: Duration,
     torrents: Vec<(String, TorrentFile)>,
+    caps: Option<Result<Caps, SearchError>>,
 }
 
 impl FakeFeed {
@@ -96,6 +97,12 @@ impl FakeFeed {
         self.state().torrents.push((url.to_owned(), file));
     }
 
+    /// What [`Feed::caps`] answers (`None`, the default, for a feed that
+    /// is not Torznab).
+    pub fn set_caps(&self, caps: Option<Result<Caps, SearchError>>) {
+        self.state().caps = caps;
+    }
+
     /// The queries it was asked, in order.
     #[must_use]
     pub fn queries(&self) -> Vec<Query> {
@@ -147,6 +154,10 @@ impl Feed for FakeFeed {
             truncated: false,
             incomplete: false,
         })
+    }
+
+    fn caps(&self) -> Option<Result<Caps, SearchError>> {
+        self.state().caps.clone()
     }
 
     fn torrent(&self, url: &TorrentUrl) -> Result<TorrentFile, SearchError> {
@@ -234,7 +245,13 @@ mod tests {
         let report = f.test(&Query::text("v01")).unwrap();
         assert_eq!(report.kept, 2);
         assert_eq!(report.sample, ["Example Manga v01", "Other Story v01"]);
-        assert_eq!(f.queries().len(), 5);
+        assert_eq!(report.caps, None);
+        f.set_caps(Some(Ok(Caps::default())));
+        assert_eq!(
+            f.test(&Query::text("")).unwrap().caps,
+            Some(Ok(Caps::default()))
+        );
+        assert_eq!(f.queries().len(), 6);
         assert!(!FakeFeed::new("f2", "Off").disabled().enabled());
 
         let url = "https://files.example.test/v01.torrent";
