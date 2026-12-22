@@ -1,0 +1,955 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The real [`Engine`], on librqbit 9.1.0 (spike S3, docs/spikes/s3.md).
+//!
+//! librqbit runs on a tokio runtime of its own, on two worker threads
+//! named `teno-engine`, so it never shares a thread with the UI. Every
+//! call into it runs as a task on that runtime: a librqbit panic (spike
+//! S3 found one on a zero piece length) ends that task, not the app, and
+//! comes back as [`EngineError::Panicked`].
+//!
+//! What it is told, always:
+//!
+//! - one empty folder per torrent, named by its info hash, as its
+//!   `output_folder`, with `only_files` set to the selection;
+//! - no session persistence, no DHT persistence, no fast-resume files:
+//!   nothing is written outside the root, which keeps our own saved state
+//!   ([the engine root](crate#the-engine-root));
+//! - local service discovery off; `UPnP` only with a listener and the
+//!   setting on; no listener unless [`Listen::On`].
+//!
+//! **The UDP socket.** librqbit 9.1.0 creates its UDP tracker client
+//! (`[::]:0`, every interface) whenever a session starts, with trackers
+//! disabled and no listener alike, and has no option to leave it out
+//! (spike S3, finding 7). It only accepts answers to its own transaction
+//! ids. It closes with the session: [`Engine::shutdown`] or dropping the
+//! [`Session`]. The app should start the engine only while there are
+//! downloads, as the M2 plan's start-up budget already asks, so the
+//! socket exists only then. Reported upstream is deferred (S3, "Still to
+//! do"); the M2 security audit revisits it.
+//!
+//! Rate limits in [`NetworkSettings`] are stored and not applied yet
+//! (M2 plan, PR 10).
+
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use librqbit::api::TorrentIdOrHash;
+use librqbit::dht::Id20;
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
+    ListenerOptions, ManagedTorrent, SessionOptions, TorrentStats, TorrentStatsState,
+    ValidatedTorrentMetaV1Info,
+};
+use tokio::runtime::{Handle, Runtime};
+
+use domain::download::InfoHash;
+
+use crate::engine::{
+    AddRequest, Engine, EngineError, Failure, InspectOptions, Listen, NetworkSettings, RemoveData,
+    Source, Stats, TorrentState, check_selection, engine_message, has_peer_source, revalidate,
+    selected_bytes,
+};
+use crate::metainfo::Metainfo;
+use crate::root::{Root, Saved};
+use crate::subscribers::Subscribers;
+
+/// How a [`Session`] starts.
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// The engine root, `<downloads>/.engine` by ADR 0020. Created 0700
+    /// when missing; refused when it is not ours or open to others.
+    pub root: PathBuf,
+    /// The network settings.
+    pub network: NetworkSettings,
+    /// How often [`Engine::subscribe`] streams get a snapshot. The M2
+    /// plan caps UI updates at 1 Hz; tests go faster.
+    pub stats_interval: Duration,
+}
+
+impl SessionConfig {
+    /// A config with the default settings and a one-second stats interval.
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            network: NetworkSettings::default(),
+            stats_interval: Duration::from_secs(1),
+        }
+    }
+}
+
+/// The librqbit engine.
+pub struct Session {
+    runtime: Mutex<Option<Runtime>>,
+    handle: Handle,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    root: Root,
+    inner: tokio::sync::Mutex<Inner>,
+    subscribers: Mutex<Subscribers>,
+}
+
+struct Inner {
+    session: Option<Arc<librqbit::Session>>,
+    network: NetworkSettings,
+    torrents: BTreeMap<InfoHash, Entry>,
+    stopped: bool,
+}
+
+struct Entry {
+    saved: Option<Saved>,
+    handle: Option<Arc<ManagedTorrent>>,
+    failure: Option<Failure>,
+}
+
+impl Session {
+    /// Starts the engine and resumes every saved torrent whose folder is
+    /// still there. A torrent whose folder is gone is listed as
+    /// [`Failure::FolderMissing`] and not started; one whose state cannot
+    /// be read back, as [`Failure::BadState`].
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnsafeRoot`], [`EngineError::Io`],
+    /// [`EngineError::Settings`], or [`EngineError::Engine`] when the
+    /// session cannot start (a port already taken, say).
+    pub fn start(config: SessionConfig) -> Result<Self, EngineError> {
+        config.network.check()?;
+        let root = Root::open(&config.root)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("teno-engine")
+            .enable_all()
+            .build()
+            .map_err(|e| EngineError::Io("start the engine runtime", e.kind()))?;
+        let handle = runtime.handle().clone();
+        let shared = Arc::new(Shared {
+            root,
+            inner: tokio::sync::Mutex::new(Inner {
+                session: None,
+                network: config.network,
+                torrents: BTreeMap::new(),
+                stopped: false,
+            }),
+            subscribers: Mutex::new(Subscribers::default()),
+        });
+        let this = Self {
+            runtime: Mutex::new(Some(runtime)),
+            handle,
+            shared,
+        };
+        let shared = this.shared.clone();
+        this.block(async move {
+            let mut inner = shared.inner.lock().await;
+            let session = build_session(shared.root.path(), &inner.network).await?;
+            inner.session = Some(session.clone());
+            for loaded in shared.root.load()? {
+                let entry = match loaded.saved {
+                    None => Entry::failed(None, Failure::BadState),
+                    Some(saved) if !loaded.folder_ok => {
+                        Entry::failed(Some(saved), Failure::FolderMissing)
+                    }
+                    Some(saved) => {
+                        resume_saved(&shared.root, &session, &inner.network, saved).await
+                    }
+                };
+                inner.torrents.insert(loaded.info_hash, entry);
+            }
+            Ok(())
+        })?;
+        let shared = this.shared.clone();
+        let interval = config.stats_interval.max(Duration::from_millis(50));
+        this.handle.spawn(stats_loop(shared, interval));
+        Ok(this)
+    }
+
+    /// The canonical engine root.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        self.shared.root.path()
+    }
+
+    /// Where librqbit listens for peers, when it does.
+    #[must_use]
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        let shared = self.shared.clone();
+        self.block(async move {
+            let inner = shared.inner.lock().await;
+            Ok(inner.session.as_ref().and_then(|s| s.listen_addr()))
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Runs `fut` on the engine's runtime and waits for it, from any
+    /// thread. A panic inside is contained and reported.
+    fn block<T, F>(&self, fut: F) -> Result<T, EngineError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, EngineError>> + Send + 'static,
+    {
+        if self
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
+            return Err(EngineError::Stopped);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let task = self.handle.spawn(fut);
+        self.handle.spawn(async move {
+            let _ = tx.send(task.await);
+        });
+        match rx.recv() {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(EngineError::Panicked),
+            Err(_) => Err(EngineError::Stopped),
+        }
+    }
+
+    fn with_session<T, F, Fut>(&self, f: F) -> Result<T, EngineError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Shared>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, EngineError>> + Send + 'static,
+    {
+        let shared = self.shared.clone();
+        self.block(f(shared))
+    }
+}
+
+impl Entry {
+    fn failed(saved: Option<Saved>, failure: Failure) -> Self {
+        Self {
+            saved,
+            handle: None,
+            failure: Some(failure),
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl Engine for Session {
+    fn inspect(&self, source: Source, options: &InspectOptions) -> Result<Metainfo, EngineError> {
+        let options = options.clone();
+        self.with_session(move |shared| async move {
+            let (session, network) = {
+                let inner = shared.inner.lock().await;
+                (inner.live_session()?, inner.network.clone())
+            };
+            inspect(session, network, source, options).await
+        })
+    }
+
+    fn add(&self, request: AddRequest) -> Result<InfoHash, EngineError> {
+        self.with_session(move |shared| async move {
+            let mut inner = shared.inner.lock().await;
+            let session = inner.live_session()?;
+            let metainfo = request.metainfo;
+            let hash = metainfo.info_hashes.primary();
+            v1_hash(&metainfo)?;
+            revalidate(&metainfo)?;
+            if inner.torrents.contains_key(&hash) {
+                return Err(EngineError::AlreadyAdded);
+            }
+            let selected = check_selection(&metainfo, &request.selected)?;
+            shared.root.create_folder(hash)?;
+            let saved = Saved {
+                metainfo,
+                selected,
+                paused: request.paused,
+            };
+            let added = async {
+                shared.root.save(&saved)?;
+                add_to_session(
+                    &shared.root,
+                    &session,
+                    &inner.network,
+                    &saved,
+                    request.peers,
+                )
+                .await
+            }
+            .await;
+            match added {
+                Ok(handle) => {
+                    inner.torrents.insert(
+                        hash,
+                        Entry {
+                            saved: Some(saved),
+                            handle: Some(handle),
+                            failure: None,
+                        },
+                    );
+                    Ok(hash)
+                }
+                Err(e) => {
+                    let _ = shared.root.forget(hash);
+                    let _ = shared.root.remove_folder(hash);
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    fn select(&self, torrent: InfoHash, files: &[usize]) -> Result<(), EngineError> {
+        let files = files.to_vec();
+        self.with_session(move |shared| async move {
+            let mut inner = shared.inner.lock().await;
+            let session = inner.live_session()?;
+            let entry = inner
+                .torrents
+                .get_mut(&torrent)
+                .ok_or(EngineError::NotFound)?;
+            let saved = entry.saved.as_mut().ok_or(EngineError::NotFound)?;
+            let selected = check_selection(&saved.metainfo, &files)?;
+            let mut deferred = None;
+            if let Some(handle) = &entry.handle {
+                if is_initializing(handle) {
+                    deferred = Some(handle.clone());
+                } else {
+                    let set: HashSet<usize> = selected.iter().copied().collect();
+                    session
+                        .update_only_files(handle, &set)
+                        .await
+                        .map_err(engine_error)?;
+                }
+            }
+            saved.selected = selected;
+            shared.root.save(saved)?;
+            drop(inner);
+            if let Some(handle) = deferred {
+                tokio::spawn(reconcile_after_check(shared.clone(), torrent, handle));
+            }
+            Ok(())
+        })
+    }
+
+    fn pause(&self, torrent: InfoHash) -> Result<(), EngineError> {
+        self.with_session(move |shared| async move {
+            let mut inner = shared.inner.lock().await;
+            let session = inner.live_session()?;
+            let entry = inner
+                .torrents
+                .get_mut(&torrent)
+                .ok_or(EngineError::NotFound)?;
+            if let Some(handle) = &entry.handle
+                && !handle.is_paused()
+                && !matches!(handle.stats().state, TorrentStatsState::Error)
+            {
+                session.pause(handle).await.map_err(engine_error)?;
+            }
+            if let Some(saved) = entry.saved.as_mut() {
+                saved.paused = true;
+                shared.root.save(saved)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn resume(&self, torrent: InfoHash) -> Result<(), EngineError> {
+        self.with_session(move |shared| async move {
+            let mut inner = shared.inner.lock().await;
+            let session = inner.live_session()?;
+            let entry = inner
+                .torrents
+                .get_mut(&torrent)
+                .ok_or(EngineError::NotFound)?;
+            let Some(handle) = &entry.handle else {
+                return Err(EngineError::Engine(
+                    "a failed download cannot be resumed".to_owned(),
+                ));
+            };
+            if let TorrentStatsState::Error = handle.stats().state {
+                return Err(EngineError::Engine(
+                    "a failed download cannot be resumed".to_owned(),
+                ));
+            }
+            let deferred = is_initializing(handle).then(|| handle.clone());
+            if deferred.is_none() && handle.is_paused() {
+                session.unpause(handle).await.map_err(engine_error)?;
+            }
+            if let Some(saved) = entry.saved.as_mut() {
+                saved.paused = false;
+                shared.root.save(saved)?;
+            }
+            drop(inner);
+            if let Some(handle) = deferred {
+                tokio::spawn(reconcile_after_check(shared.clone(), torrent, handle));
+            }
+            Ok(())
+        })
+    }
+
+    fn remove(&self, torrent: InfoHash, data: RemoveData) -> Result<(), EngineError> {
+        self.with_session(move |shared| async move {
+            let mut inner = shared.inner.lock().await;
+            if inner.stopped {
+                return Err(EngineError::Stopped);
+            }
+            let entry = inner.torrents.remove(&torrent);
+            let mut removed = entry.is_some();
+            if let (
+                Some(Entry {
+                    handle: Some(handle),
+                    ..
+                }),
+                Some(session),
+            ) = (&entry, &inner.session)
+            {
+                // The files are ours to delete, below, by folder.
+                session
+                    .delete(TorrentIdOrHash::Id(handle.id()), false)
+                    .await
+                    .map_err(engine_error)?;
+            }
+            removed |= shared.root.forget(torrent)?;
+            if data == RemoveData::Delete {
+                removed |= shared.root.remove_folder(torrent)?;
+            }
+            if removed {
+                Ok(())
+            } else {
+                Err(EngineError::NotFound)
+            }
+        })
+    }
+
+    fn stats(&self) -> Vec<Stats> {
+        self.with_session(|shared| async move { Ok(snapshot(&*shared.inner.lock().await)) })
+            .unwrap_or_default()
+    }
+
+    fn subscribe(&self) -> async_channel::Receiver<Vec<Stats>> {
+        let rx = self
+            .shared
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add();
+        // The first snapshot at once, not at the next tick.
+        let stats = self.stats();
+        self.shared
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish(&stats);
+        rx
+    }
+
+    fn network(&self) -> NetworkSettings {
+        self.with_session(|shared| async move { Ok(shared.inner.lock().await.network.clone()) })
+            .unwrap_or_default()
+    }
+
+    fn set_network(&self, settings: NetworkSettings) -> Result<(), EngineError> {
+        settings.check()?;
+        self.with_session(move |shared| async move {
+            let mut inner = shared.inner.lock().await;
+            if inner.stopped {
+                return Err(EngineError::Stopped);
+            }
+            if let Some(old) = inner.session.take() {
+                old.stop().await;
+            }
+            let previous = std::mem::replace(&mut inner.network, settings);
+            let session = match build_session(shared.root.path(), &inner.network).await {
+                Ok(session) => session,
+                Err(e) => {
+                    // Back to the settings that worked.
+                    inner.network = previous;
+                    let session = build_session(shared.root.path(), &inner.network).await?;
+                    restore_all(&shared.root, &session, &mut inner).await;
+                    inner.session = Some(session);
+                    return Err(e);
+                }
+            };
+            restore_all(&shared.root, &session, &mut inner).await;
+            inner.session = Some(session);
+            Ok(())
+        })
+    }
+
+    fn shutdown(&self) {
+        let Some(runtime) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let shared = self.shared.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        runtime.spawn(async move {
+            let mut inner = shared.inner.lock().await;
+            inner.stopped = true;
+            if let Some(session) = inner.session.take() {
+                session.stop().await;
+            }
+            inner.torrents.clear();
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(10));
+        self.shared
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .close();
+        if Handle::try_current().is_ok() {
+            runtime.shutdown_background();
+        } else {
+            runtime.shutdown_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+impl Inner {
+    fn live_session(&self) -> Result<Arc<librqbit::Session>, EngineError> {
+        if self.stopped {
+            return Err(EngineError::Stopped);
+        }
+        self.session.clone().ok_or(EngineError::Stopped)
+    }
+}
+
+/// Re-adds every torrent after the session was rebuilt.
+async fn restore_all(root: &Root, session: &Arc<librqbit::Session>, inner: &mut Inner) {
+    let network = inner.network.clone();
+    for (hash, entry) in &mut inner.torrents {
+        entry.handle = None;
+        let Some(saved) = entry.saved.clone() else {
+            continue;
+        };
+        *entry = if root.verify_folder(*hash).is_ok() {
+            resume_saved(root, session, &network, saved).await
+        } else {
+            Entry::failed(Some(saved), Failure::FolderMissing)
+        };
+    }
+}
+
+fn is_initializing(handle: &ManagedTorrent) -> bool {
+    matches!(handle.stats().state, TorrentStatsState::Initializing { .. })
+}
+
+/// librqbit ignores a start or a new selection while it checks the files
+/// on disk: once the check is over, bring the torrent in line with what
+/// was saved meanwhile.
+async fn reconcile_after_check(shared: Arc<Shared>, hash: InfoHash, handle: Arc<ManagedTorrent>) {
+    if handle.wait_until_initialized().await.is_err() {
+        return;
+    }
+    let inner = shared.inner.lock().await;
+    let (Ok(session), Some(entry)) = (inner.live_session(), inner.torrents.get(&hash)) else {
+        return;
+    };
+    let (Some(current), Some(saved)) = (&entry.handle, &entry.saved) else {
+        return;
+    };
+    if !Arc::ptr_eq(current, &handle) {
+        return;
+    }
+    if handle.only_files().as_deref() != Some(saved.selected.as_slice()) {
+        let set: HashSet<usize> = saved.selected.iter().copied().collect();
+        let _ = session.update_only_files(&handle, &set).await;
+    }
+    if !saved.paused && handle.is_paused() {
+        let _ = session.unpause(&handle).await;
+    }
+}
+
+async fn resume_saved(
+    root: &Root,
+    session: &Arc<librqbit::Session>,
+    network: &NetworkSettings,
+    saved: Saved,
+) -> Entry {
+    match add_to_session(root, session, network, &saved, Vec::new()).await {
+        Ok(handle) => Entry {
+            saved: Some(saved),
+            handle: Some(handle),
+            failure: None,
+        },
+        Err(e) => {
+            let failure = match e {
+                EngineError::Engine(msg) => Failure::Engine(msg),
+                other => Failure::Engine(other.to_string()),
+            };
+            Entry::failed(Some(saved), failure)
+        }
+    }
+}
+
+async fn build_session(
+    root: &Path,
+    network: &NetworkSettings,
+) -> Result<Arc<librqbit::Session>, EngineError> {
+    let mut last = EngineError::Settings("listen ports");
+    // A port found free can be taken before librqbit binds it: try again.
+    for attempt in 0..4 {
+        let listen = match &network.listen {
+            Listen::Off => None,
+            Listen::On { address, ports } => Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::new(*address, free_port(*address, ports, attempt)?),
+                enable_upnp_port_forwarding: network.upnp,
+                ipv4_only: address.is_ipv4(),
+                ..ListenerOptions::default()
+            }),
+        };
+        let ipv4_only = matches!(
+            network.listen,
+            Listen::On {
+                address: IpAddr::V4(_),
+                ..
+            }
+        );
+        let options = SessionOptions {
+            dht: network.dht.then_some(DhtSessionConfig {
+                bootstrap_addrs: None,
+                port: None,
+                persistence: None,
+            }),
+            disable_trackers: !network.trackers,
+            fastresume: false,
+            persistence: None,
+            listen,
+            disable_local_service_discovery: true,
+            ipv4_only,
+            ..SessionOptions::default()
+        };
+        let session = librqbit::Session::new_with_opts(root.to_owned(), options);
+        match tokio::spawn(session).await {
+            Ok(Ok(session)) => return Ok(session),
+            Ok(Err(e)) => last = engine_error(e),
+            Err(_) => last = EngineError::Panicked,
+        }
+        if matches!(network.listen, Listen::Off) {
+            break;
+        }
+    }
+    Err(last)
+}
+
+/// The first port of `ports` that binds now, skipping `skip` of them; a
+/// `0..=0` range lets the system pick.
+fn free_port(
+    address: IpAddr,
+    ports: &std::ops::RangeInclusive<u16>,
+    skip: usize,
+) -> Result<u16, EngineError> {
+    if *ports == (0..=0) {
+        let probe = TcpListener::bind((address, 0))
+            .map_err(|e| EngineError::Io("find a free port", e.kind()))?;
+        return probe
+            .local_addr()
+            .map(|a| a.port())
+            .map_err(|e| EngineError::Io("find a free port", e.kind()));
+    }
+    ports
+        .clone()
+        .filter(|&port| TcpListener::bind((address, port)).is_ok())
+        .nth(skip)
+        .ok_or(EngineError::Settings("no free port in the listen range"))
+}
+
+fn v1_hash(metainfo: &Metainfo) -> Result<Id20, EngineError> {
+    match metainfo.info_hashes.v1() {
+        Some(InfoHash::V1(hash)) => Ok(Id20::new(hash)),
+        _ => Err(EngineError::Unsupported("v2-only torrents")),
+    }
+}
+
+async fn add_to_session(
+    root: &Root,
+    session: &Arc<librqbit::Session>,
+    network: &NetworkSettings,
+    saved: &Saved,
+    peers: Vec<SocketAddr>,
+) -> Result<Arc<ManagedTorrent>, EngineError> {
+    let id = v1_hash(&saved.metainfo)?;
+    let hash = saved.metainfo.info_hashes.primary();
+    let folder = root.verify_folder(hash)?;
+    let folder_str = folder
+        .to_str()
+        .ok_or(EngineError::UnsafeRoot("the folder's path is not UTF-8"))?
+        .to_owned();
+    let options = AddTorrentOptions {
+        paused: saved.paused,
+        only_files: Some(saved.selected.clone()),
+        // The folder is ours and was created empty; resuming needs this
+        // to reuse what is already on disk.
+        overwrite: true,
+        output_folder: Some(folder_str),
+        disable_trackers: !network.trackers,
+        initial_peers: (!peers.is_empty()).then_some(peers),
+        ..AddTorrentOptions::default()
+    };
+    let torrent = AddTorrent::TorrentFileBytes(saved.metainfo.to_torrent().into());
+    let session_for_task = session.clone();
+    let response = tokio::spawn(async move {
+        session_for_task
+            .add_torrent(torrent, Some(options))
+            .await
+            .map_err(engine_error)
+    })
+    .await
+    .map_err(|_| EngineError::Panicked)??;
+    let handle = match response {
+        AddTorrentResponse::Added(_, handle) => handle,
+        AddTorrentResponse::AlreadyManaged(..) => return Err(EngineError::AlreadyAdded),
+        AddTorrentResponse::ListOnly(_) => return Err(EngineError::Mismatch("add response")),
+    };
+    let checks = handle.info_hash() == id
+        && handle.output_folder() == folder.as_path()
+        && handle
+            .with_metadata(|m| same_files(&m.info, &saved.metainfo))
+            .unwrap_or(false);
+    if !checks {
+        let _ = session
+            .delete(TorrentIdOrHash::Id(handle.id()), false)
+            .await;
+        return Err(EngineError::Mismatch("file list"));
+    }
+    Ok(handle)
+}
+
+async fn inspect(
+    session: Arc<librqbit::Session>,
+    network: NetworkSettings,
+    source: Source,
+    options: InspectOptions,
+) -> Result<Metainfo, EngineError> {
+    let (add, expected) = match &source {
+        Source::Torrent(metainfo) => {
+            v1_hash(metainfo)?;
+            revalidate(metainfo)?;
+            (
+                AddTorrent::TorrentFileBytes(metainfo.to_torrent().into()),
+                metainfo.info_hashes,
+            )
+        }
+        Source::Magnet(magnet) => {
+            if magnet.info_hashes().v1().is_none() {
+                return Err(EngineError::Unsupported("v2-only magnet links"));
+            }
+            if !has_peer_source(magnet, &network, &options) {
+                return Err(EngineError::NoPeerSource);
+            }
+            (AddTorrent::from_url(magnet.to_link()), magnet.info_hashes())
+        }
+    };
+    let disable_trackers = !network.trackers;
+    let peers = options.peers.clone();
+    let add_options = move || AddTorrentOptions {
+        list_only: true,
+        disable_trackers,
+        initial_peers: (!peers.is_empty()).then(|| peers.clone()),
+        ..AddTorrentOptions::default()
+    };
+    let retries = matches!(source, Source::Magnet(_));
+    let task = tokio::spawn(async move {
+        loop {
+            let attempt = session
+                .add_torrent(clone_add(&add), Some(add_options()))
+                .await;
+            match attempt {
+                Ok(response) => return Ok(response),
+                // With only the given peers to ask, librqbit gives up once
+                // they are all tried; ask them again until the deadline,
+                // as it does by itself with trackers or DHT.
+                Err(_) if retries => tokio::time::sleep(Duration::from_millis(250)).await,
+                Err(e) => return Err(engine_error(e)),
+            }
+        }
+    });
+    let abort = task.abort_handle();
+    let deadline = tokio::time::sleep(options.timeout);
+    tokio::pin!(deadline);
+    tokio::pin!(task);
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let response = loop {
+        tokio::select! {
+            joined = &mut task => break joined.map_err(|_| EngineError::Panicked)??,
+            () = &mut deadline => {
+                abort.abort();
+                return Err(EngineError::MetadataTimeout);
+            }
+            _ = tick.tick() => {
+                if options.cancel.is_cancelled() {
+                    abort.abort();
+                    return Err(EngineError::Cancelled);
+                }
+            }
+        }
+    };
+    let AddTorrentResponse::ListOnly(list) = response else {
+        return Err(EngineError::Mismatch("list response"));
+    };
+    let metainfo = match source {
+        Source::Torrent(metainfo) => metainfo,
+        Source::Magnet(magnet) => {
+            // Fetched metadata is as untrusted as a file: validated by our
+            // own pass, then held to the magnet's hashes.
+            let mut metainfo = Metainfo::from_torrent(&list.torrent_bytes[..])?;
+            metainfo.trackers = magnet.trackers().to_vec();
+            metainfo
+        }
+    };
+    if !metainfo.info_hashes.matches(&expected) || v1_hash(&metainfo)? != list.info_hash {
+        return Err(EngineError::Mismatch("info hash"));
+    }
+    if !same_files(&list.info, &metainfo) {
+        return Err(EngineError::Mismatch("file list"));
+    }
+    Ok(metainfo)
+}
+
+fn clone_add(add: &AddTorrent<'static>) -> AddTorrent<'static> {
+    match add {
+        AddTorrent::Url(url) => AddTorrent::Url(url.clone()),
+        AddTorrent::TorrentFileBytes(bytes) => AddTorrent::TorrentFileBytes(bytes.clone()),
+    }
+}
+
+/// Whether librqbit reads the same files as our validator: same count,
+/// order, sizes, padding and path bytes. Our names are the checked ones,
+/// so this is what keeps librqbit's paths inside the torrent's folder.
+fn same_files<B: AsRef<[u8]>>(info: &ValidatedTorrentMetaV1Info<B>, metainfo: &Metainfo) -> bool {
+    let mut ours = metainfo.files.iter();
+    for theirs in info.iter_file_details() {
+        let Some(file) = ours.next() else {
+            return false;
+        };
+        let attrs = theirs.attrs();
+        if theirs.len != file.length || attrs.padding != file.pad || attrs.symlink {
+            return false;
+        }
+        if !theirs
+            .filename
+            .iter_components_bytes()
+            .map(<[u8]>::to_vec)
+            .eq(file.path.iter().map(|c| c.as_bytes().to_vec()))
+        {
+            return false;
+        }
+    }
+    ours.next().is_none()
+}
+
+fn engine_error(e: impl std::fmt::Display) -> EngineError {
+    EngineError::Engine(engine_message(&format!("{e:#}")))
+}
+
+fn snapshot(inner: &Inner) -> Vec<Stats> {
+    inner
+        .torrents
+        .iter()
+        .map(|(hash, entry)| entry_stats(*hash, entry))
+        .collect()
+}
+
+fn entry_stats(info_hash: InfoHash, entry: &Entry) -> Stats {
+    let selected = entry
+        .saved
+        .as_ref()
+        .map_or(0, |s| selected_bytes(&s.metainfo, &s.selected));
+    let mut stats = Stats {
+        info_hash,
+        state: TorrentState::Failed(entry.failure.clone().unwrap_or(Failure::BadState)),
+        selected_bytes: selected,
+        have_bytes: 0,
+        uploaded_bytes: 0,
+        download_rate: 0,
+        upload_rate: 0,
+        peers: 0,
+        seeders: 0,
+    };
+    let (Some(handle), Some(saved)) = (&entry.handle, &entry.saved) else {
+        return stats;
+    };
+    let raw: TorrentStats = handle.stats();
+    stats.have_bytes = if raw.file_progress.is_empty() {
+        raw.progress_bytes.min(selected)
+    } else {
+        saved
+            .selected
+            .iter()
+            .filter_map(|&i| raw.file_progress.get(i))
+            .sum::<u64>()
+            .min(selected)
+    };
+    stats.uploaded_bytes = raw.uploaded_bytes;
+    stats.state = match raw.state {
+        TorrentStatsState::Initializing { .. } => TorrentState::Checking,
+        TorrentStatsState::Paused => TorrentState::Paused,
+        TorrentStatsState::Live if raw.finished => TorrentState::Seeding,
+        TorrentStatsState::Live => TorrentState::Downloading,
+        TorrentStatsState::Error => TorrentState::Failed(Failure::Engine(engine_message(
+            raw.error.as_deref().unwrap_or("unknown error"),
+        ))),
+    };
+    if let Some(live) = &raw.live {
+        stats.download_rate = mib_per_s_to_bytes(live.download_speed.mbps);
+        stats.upload_rate = mib_per_s_to_bytes(live.upload_speed.mbps);
+        stats.peers = live.snapshot.peer_stats.live;
+        stats.seeders = live.snapshot.peer_stats.live_seeders;
+    }
+    stats
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a rate shown to the user; negative or huge values clamp"
+)]
+fn mib_per_s_to_bytes(mib: f64) -> u64 {
+    if mib.is_finite() && mib > 0.0 {
+        (mib * 1024.0 * 1024.0) as u64
+    } else {
+        0
+    }
+}
+
+async fn stats_loop(shared: Arc<Shared>, every: Duration) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let wanted = !shared
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if !wanted {
+            continue;
+        }
+        let stats = {
+            let inner = shared.inner.lock().await;
+            if inner.stopped {
+                return;
+            }
+            snapshot(&inner)
+        };
+        shared
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish(&stats);
+    }
+}

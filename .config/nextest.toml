@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 The Teno contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Tests named `slow_` (the torrent crate's local swarm) run in every run,
+# but each must finish within 30 s: past that it fails rather than hangs.
+[[profile.default.overrides]]
+filter = 'test(/^slow_/)'
+slow-timeout = { period = "30s", terminate-after = 1 }

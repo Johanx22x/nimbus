@@ -22,9 +22,30 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 # the tree; sha1 is its RustCrypto sibling on the same digest crate.
 sha1 = "0.11"
 sha2 = "0.11"
+# The BitTorrent engine (spike S3, docs/spikes/s3.md). "rust-tls" gives it
+# its SHA-1 backend and rustls for HTTP trackers, both on aws-lc-rs, which
+# the tree already has; "default-tls" would pull openssl through
+# crypto-hash. The HTTP API features stay off.
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
+# The engine's own runtime, on its own threads.
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
+# Stats pushed to the UI: blocking or async receivers. Already in the tree.
+async-channel = "2.5"
+# The engine root must be ours: owner uid and mode checked (S3 finding 15).
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
+
+[features]
+# An in-memory engine for other crates' tests (`fake`). Never on in
+# release builds.
+test-support = []
 
 [dev-dependencies]
 proptest = "1.12.0"
+tempfile = "3.27"
+# The generated, fictional CBZ the local swarm tests share.
+zip = { version = "9", default-features = false }
+# The integration tests run the fake through the same contract.
+torrent = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true
