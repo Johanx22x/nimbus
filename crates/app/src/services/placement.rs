@@ -1493,18 +1493,22 @@ fn put(
         // A clone shares the engine's blocks but not its inode: what the
         // engine writes later is its own (copy on write).
         let cloned = clone && rustix::fs::ioctl_ficlone(&*out, file).is_ok();
+        // Every byte of `size` read, and the file made of that size: a
+        // source cut short while it is read is never placed, since its
+        // record would hold another size than the copy's.
+        let mut read = Counted {
+            inner: file.take(size),
+            count: 0,
+        };
         if cloned {
-            digest(file.take(size), None).and_then(|hash| {
-                if out.metadata()?.len() != size {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                Ok(hash)
-            })
+            digest(&mut read, None)
         } else {
-            out.set_len(0)
-                .and_then(|()| digest(file.take(size), Some(out)))
+            out.set_len(0).and_then(|()| digest(&mut read, Some(out)))
         }
         .and_then(|hash| {
+            if read.count != size || out.metadata()?.len() != size {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
             out.sync_all()?;
             Ok(Some(hash))
         })
@@ -1514,6 +1518,20 @@ fn put(
         Filled::Placed(hash) => Some(hash),
         Filled::Taken | Filled::Refused => None,
     })
+}
+
+/// A reader that counts the bytes it gave.
+struct Counted<R> {
+    inner: R,
+    count: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count += n as u64;
+        Ok(n)
+    }
 }
 
 /// What [`put_with`] did.

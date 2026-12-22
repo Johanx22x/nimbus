@@ -677,6 +677,24 @@ fn without_block_clones_a_copy_is_placed() {
     );
 }
 
+/// A source that ends before its recorded size (cut short while it was
+/// copied) is never placed: the copy would be recorded with the wrong
+/// size, and taken for the user's file ever after.
+#[test]
+fn a_copy_cut_short_is_never_placed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::write(&source, [7; 10]).unwrap();
+    let out = open_dir(dir.path()).unwrap();
+    for clone in [false, true] {
+        let file = fs::File::open(&source).unwrap();
+        let put = put(&file, 20, &out, "placed", ".part", clone);
+        assert!(put.is_err(), "clone {clone}: {put:?}");
+        assert!(!dir.path().join("placed").exists(), "clone {clone}");
+        assert!(!dir.path().join(".part").exists(), "clone {clone}");
+    }
+}
+
 #[test]
 fn a_placed_file_is_never_executable() {
     let fx = Fx::new();
