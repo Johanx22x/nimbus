@@ -653,6 +653,36 @@ mod tests {
         );
     }
 
+    /// A clash suffix is not read as a number: `Example Anime - E05 (2)`
+    /// is still episode 5, so a second copy never syncs another episode.
+    #[test]
+    fn clashing_episode_names_read_back_as_the_same_numbers() {
+        use anime::Kind::{Ova, Regular};
+        let cases = [
+            numbers(Regular, Some(2), Some((5000, 5000)), true),
+            numbers(Regular, None, Some((7000, 7000)), true),
+            numbers(Regular, Some(1), Some((1000, 2000)), true),
+            numbers(Regular, Some(0), Some((3000, 3000)), true),
+            numbers(Ova, None, Some((1000, 1000)), true),
+        ];
+        for work in ["Example Anime", "Example Anime 2"] {
+            for numbers in cases {
+                let placed = episode(work, &numbers, "x.mkv");
+                for n in [2, 3, 12, MAX_SUFFIX] {
+                    let name = attempt(&placed.stem, n, "mkv");
+                    let read = anime::parse(&name);
+                    let (season, episodes) = parser::episodes::file_numbers(&read);
+                    assert_eq!(read.kind, numbers.kind, "{name}");
+                    assert_eq!(episodes, numbers.episodes, "{name}");
+                    if numbers.kind == Regular {
+                        assert_eq!(season, numbers.season, "{name}");
+                    }
+                    assert_eq!(read.title.as_deref(), Some(work), "{name}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn episode_names_read_back_as_the_same_numbers() {
         use anime::Kind::{Ova, Regular, Special};
