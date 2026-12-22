@@ -4,8 +4,11 @@
 //! Matching parsed release names to one tracker work (ADR 0021).
 //!
 //! [`Work::new`] normalises a work's titles once; [`Work::score`] then
-//! scores each parsed [`ReleaseName`] against them and says why, as a
-//! [`Match`]. [`group_by_coverage`] groups matches by what they cover, for
+//! scores each parsed manga [`ReleaseName`] against them and says why, as
+//! a [`Match`], and [`Work::score_anime`] scores each parsed anime
+//! [`crate::anime::AnimeRelease`] title, as an [`AnimeMatch`], with the
+//! same rules and the anime ones under "Anime titles" below.
+//! [`group_by_coverage`] groups matches by what they cover, for
 //! the release picker, and [`Holdings::compare`] says which of a
 //! release's volumes or chapters the library already has.
 //!
@@ -54,13 +57,29 @@
 //! matches", below it dropped. The user always picks: nothing is
 //! downloaded on a score alone.
 //!
+//! # Anime titles
+//!
+//! An anime work's titles also get the forms [`Work::score_anime`] needs:
+//! each title without the season, part, year and kind words at its end
+//! (kept as [`TitleHints`], see [`title_hints`]), and that base respelled
+//! ([`romanise`]). On top of the scores above, equal bases score `0.95`
+//! ([`TitleMatchKind::WithoutMarkers`]), equal respelled bases `0.9`
+//! ([`TitleMatchKind::Romanised`]), and a base equal to the other title
+//! before its subtitle `0.85` when both name the same season, else
+//! `0.75`; titles whose hints name different entries are capped at
+//! `0.75` ([`TitleMatchKind::OtherEntry`]). The release's season hint is
+//! kept for the episode matcher ([`AnimeMatch::season_hint`]): the title
+//! scores the show, its numbers and the season chain place the episode.
+//!
 //! # Cost
 //!
 //! A work's titles are normalised once. Scoring and grouping 500 release
 //! names against a work with 4 titles took 0.7 to 0.9 ms in a release
 //! build on 2026-12-21, against a 5 ms budget: the ignored `timing` test
 //! in `tests/matching.rs` measures it and checks the budget when run in a
-//! release build.
+//! release build. Parsing and scoring 500 anime release names against 10
+//! titles took 5 ms on 2026-12-22 on a loaded machine, against the M3
+//! budget of 10 ms (`anime_timing` in `tests/anime_matching.rs`).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -72,6 +91,10 @@ use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
 
 use crate::manga::{KINDS, KINDS_JA, Kind, Number, NumberRange};
 use crate::release::{MAX_INPUT, ReleaseName, Tag};
+
+mod anime;
+
+pub use anime::{AnimeMatch, HintSource, Marker, SeasonHint, TitleHints, romanise, title_hints};
 
 /// Lowest score shown as a match.
 pub const STRONG: f32 = 0.8;
@@ -140,13 +163,23 @@ pub enum TitleMatchKind {
     /// A work title followed by extra or special words: as good as the
     /// work title for extras, weak at best for the other kinds.
     WithKindWords,
+    /// Anime: the same words once season, part, year and kind words are
+    /// set aside (`Example Anime` against `Example Anime 2nd Season`).
+    WithoutMarkers,
+    /// Anime: the same words spelled another way (long vowels, `wo` and
+    /// `o`, words joined or split).
+    Romanised,
+    /// Anime: titles that would match, but whose season, part, year or
+    /// kind words name different entries; weak at best.
+    OtherEntry,
     /// Some words in common.
     Partial,
     /// No word in common.
     Unrelated,
     /// The release name has no title, or the work has none.
     NoTitle,
-    /// The work is not manga: M2 matches manga releases only.
+    /// The release is not of the work's kind: a manga release against an
+    /// anime work, or the other way round.
     UnsupportedKind,
 }
 
@@ -249,6 +282,8 @@ struct Prepared {
     tokens: Vec<String>,
     /// The tokens before a subtitle separator, when the title has one.
     head: Option<Vec<String>>,
+    /// The anime forms of the title, for an anime work only.
+    anime: Option<anime::Form>,
 }
 
 /// A work's titles, normalised once for scoring many releases.
@@ -290,10 +325,13 @@ impl Work {
             let head = subtitle_head(title)
                 .map(tokens)
                 .filter(|h| !h.is_empty() && h.len() < words.len());
+            let anime =
+                (kind == MediaKind::Anime).then(|| anime::Form::new(&words, head.as_deref()));
             prepared.push(Prepared {
                 source,
                 tokens: words,
                 head,
+                anime,
             });
         }
         let kind_words = KINDS
@@ -384,13 +422,24 @@ impl Work {
 /// The score of release tokens, and the tokens before the release's
 /// subtitle when it has one, against one prepared title.
 fn compare(release: &[String], head: Option<&[String]>, title: &Prepared) -> (f32, TitleMatchKind) {
-    if release == title.tokens.as_slice() {
+    compare_tokens(release, head, &title.tokens, title.head.as_deref())
+}
+
+/// The score of `release` tokens against `title` tokens, each with the
+/// tokens before its subtitle when it has one. Symmetric in its sides.
+fn compare_tokens(
+    release: &[String],
+    head: Option<&[String]>,
+    title: &[String],
+    title_head: Option<&[String]>,
+) -> (f32, TitleMatchKind) {
+    if release == title {
         return (1.0, TitleMatchKind::Exact);
     }
-    if without_article(release) == without_article(&title.tokens) {
+    if without_article(release) == without_article(title) {
         return (WITHOUT_ARTICLE, TitleMatchKind::WithoutArticle);
     }
-    let j = jaccard(release, &title.tokens);
+    let j = jaccard(release, title);
     let (mut score, mut kind) = if j >= 1.0 {
         (REORDERED, TitleMatchKind::Reordered)
     } else if j > 0.0 {
@@ -401,9 +450,7 @@ fn compare(release: &[String], head: Option<&[String]>, title: &Prepared) -> (f3
     let same = |a: Option<&[String]>, b: &[String]| {
         a.is_some_and(|a| without_article(a) == without_article(b))
     };
-    if (same(title.head.as_deref(), release) || same(head, &title.tokens))
-        && score < BEFORE_SUBTITLE
-    {
+    if (same(title_head, release) || same(head, title)) && score < BEFORE_SUBTITLE {
         score = BEFORE_SUBTITLE;
         kind = TitleMatchKind::BeforeSubtitle;
     }
