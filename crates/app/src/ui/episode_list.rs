@@ -622,8 +622,10 @@ pub fn draw<V: TrackedHost>(l: &List, nav: &EpisodeNav, cx: &mut Context<V>) -> 
         settling: l.settling,
         view_h: l.view_h,
         view,
+        drawn: (from, to),
+        len,
         #[cfg(test)]
-        log: (Rc::clone(&nav.frames), from, to),
+        log: Rc::clone(&nav.frames),
     };
     let body = div()
         .debug_selector(|| "work-list-rows".into())
@@ -696,6 +698,13 @@ fn rows_near(nav: &EpisodeNav, l: &List, next: Option<usize>, len: usize) -> (us
     }
 }
 
+/// The rows of `len`, placed from `top` down, that `view` shows.
+fn rows_in_view(top: f32, view: Bounds<Pixels>, len: usize) -> (usize, usize) {
+    let first = ((view.top().as_f32() - top) / ROW_H).floor();
+    let last = ((view.bottom().as_f32() - top) / ROW_H).ceil();
+    (clamp_ix(first, len), clamp_ix(last, len))
+}
+
 /// `at`, a row count worked out in floats, as an index within `len`.
 fn clamp_ix(at: f32, len: usize) -> usize {
     #[expect(
@@ -748,8 +757,12 @@ struct Measure {
     /// built it: drawn again when the page's viewport turns out another.
     view_h: Pixels,
     view: EntityId,
+    /// The rows the frame drew, of `len`: drawn again when the page
+    /// shows others (see `rows_in_view`).
+    drawn: (usize, usize),
+    len: usize,
     #[cfg(test)]
-    log: (FrameLog, usize, usize),
+    log: FrameLog,
 }
 
 impl Element for Measure {
@@ -786,22 +799,33 @@ impl Element for Measure {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         (): &mut (),
-        _: &mut Window,
-        cx: &mut App,
+        window: &mut Window,
+        _: &mut App,
     ) {
         // The tier and the rows drawn go by the viewport's height, known
         // from the frame before: after a resize, build again for the new.
-        let h = self.handle.bounds().size.height;
-        if h > px(0.0) && (h - self.view_h).abs() > px(0.5) {
-            cx.notify(self.view);
+        // And the rows were picked from the page's offset as the view was
+        // built; the page may have placed them elsewhere since (clamped
+        // to a list that shrank, or moved before its prepaint): when it
+        // shows rows this frame did not draw, draw them on the next.
+        // A notify while drawing only marks the view: the next frame has
+        // to be asked for.
+        let view = self.handle.bounds();
+        let h = view.size.height;
+        let (from, to) = self.drawn;
+        let (seen_from, seen_to) = rows_in_view(bounds.top().as_f32(), view, self.len);
+        let resized = h > px(0.0) && (h - self.view_h).abs() > px(0.5);
+        let gap = h > px(0.0) && seen_from < seen_to && (from > seen_from || to < seen_to);
+        if resized || gap {
+            let id = self.view;
+            window.on_next_frame(move |_, cx| cx.notify(id));
         }
         let offset = self.handle.offset().y.as_f32();
         let last = self.at.replace(Some((bounds.top().as_f32(), offset)));
         #[cfg(test)]
         self.log
-            .0
             .borrow_mut()
-            .push((bounds.top().as_f32(), self.log.1, self.log.2));
+            .push((bounds.top().as_f32(), from, to));
         if self.settling && last.is_some_and(|(_, o)| (o - offset).abs() > 0.5) {
             self.reveal.set(false);
         }
