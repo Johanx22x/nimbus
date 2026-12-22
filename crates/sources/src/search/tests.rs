@@ -1125,6 +1125,11 @@ fn a_stopped_waiter_passes_a_freed_slot_on() {
             tx.send(got).unwrap();
         });
         wait_for_waiters(&limiter, 2);
+        // Counted just before it sleeps: a waiter not yet asleep when the
+        // slot is freed wakes by itself, and the test would pass without
+        // the hand-off. The pause only makes it test something; with the
+        // hand-off it passes either way.
+        std::thread::sleep(Duration::from_millis(50));
         drop(held);
         assert!(!first.join().unwrap(), "the stopped waiter took no slot");
         let got = rx.recv_timeout(Duration::from_secs(20));
