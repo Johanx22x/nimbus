@@ -154,6 +154,19 @@ fn slow_a_magnet_link_downloads_the_selected_volume_and_resumes() {
 /// A fake HTTP tracker on 127.0.0.1 that answers every announce with
 /// `peer`, sending each request's first line to `seen`.
 fn http_tracker(peer: SocketAddr, seen: mpsc::Sender<String>) -> SocketAddr {
+    let SocketAddr::V4(v4) = peer else {
+        panic!("an IPv4 seeder")
+    };
+    let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+    body.extend_from_slice(&v4.ip().octets());
+    body.extend_from_slice(&v4.port().to_be_bytes());
+    body.push(b'e');
+    http_tracker_answering(body, seen)
+}
+
+/// A fake HTTP tracker on 127.0.0.1 that answers every announce with
+/// `body`, sending each request's first line to `seen`.
+fn http_tracker_answering(body: Vec<u8>, seen: mpsc::Sender<String>) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
@@ -167,14 +180,6 @@ fn http_tracker(peer: SocketAddr, seen: mpsc::Sender<String>) -> SocketAddr {
                 line.clear();
             }
             let _ = seen.send(first);
-            let SocketAddr::V4(v4) = peer else {
-                panic!("an IPv4 seeder")
-            };
-            let mut compact = v4.ip().octets().to_vec();
-            compact.extend_from_slice(&v4.port().to_be_bytes());
-            let mut body = b"d8:intervali1800e5:peers6:".to_vec();
-            body.extend_from_slice(&compact);
-            body.push(b'e');
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -228,6 +233,43 @@ fn slow_a_magnet_link_finds_its_seeder_through_an_http_tracker() {
     assert!(first.contains("&peer_id=-rQ9100-"), "{first}");
     leech.shutdown();
     seed.shutdown();
+}
+
+/// A tracker answering an interval of 0 is announced to again only a
+/// minute later: the patched tracker crate's floor (ADR 0029), without
+/// which the engine would announce in a loop.
+#[test]
+fn slow_a_tracker_asking_for_no_interval_is_not_announced_to_in_a_loop() {
+    let temp = tempfile::tempdir().expect("temp");
+    let (tx, announces) = mpsc::channel();
+    let tracker = http_tracker_answering(b"d8:intervali0e5:peers0:e".to_vec(), tx);
+    torrent::trackers::resolve_tracker_name_for_tests(
+        "eager-tracker.example.test",
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let magnet = Magnet::parse(&format!(
+        "magnet:?xt=urn:btih:{}&tr=http%3A%2F%2Feager-tracker.example.test%3A{}%2Fannounce",
+        "ab".repeat(20),
+        tracker.port()
+    ))
+    .expect("magnet");
+    let leech = session(
+        &temp.path().join("leecher"),
+        NetworkSettings {
+            trackers: true,
+            ..NetworkSettings::local_only()
+        },
+    );
+    let options = InspectOptions {
+        timeout: Duration::from_secs(4),
+        ..InspectOptions::default()
+    };
+    assert!(leech.inspect(Source::Magnet(magnet), &options).is_err());
+    leech.shutdown();
+    let first = announces.recv_timeout(WAIT).expect("an announce");
+    assert!(first.starts_with("GET /announce?info_hash="), "{first}");
+    let again = announces.try_iter().count();
+    assert_eq!(again, 0, "announced {again} more times in 4 s");
 }
 
 /// A download whose last selected file shares a piece with an empty file
