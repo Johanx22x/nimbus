@@ -99,7 +99,8 @@ on every start.
 | `NetworkSettings`, `Listen`, `RateLimits` | `crates/torrent/src/engine.rs` | Network settings, from `NetworkPrefs` (`crates/app/src/settings.rs`) |
 | `Session` | `crates/torrent/src/session.rs` | The real engine, on librqbit 9.1.0 and its own tokio runtime |
 | `FakeEngine` (feature `test-support`) | `crates/torrent/src/fake.rs` | In-memory engine with a scripted swarm |
-| engine root, `.state/` | `crates/torrent/src/root.rs` | One folder per info hash; our own saved state |
+| `RootKind`, `Roots`, `Engine::move_to` | `crates/torrent/src/engine.rs` | The engine's roots: manga, anime and the stream cache (ADR 0026); moving a torrent between them |
+| engine roots, `.state/`, move journal | `crates/torrent/src/root.rs` | One folder per info hash; our own saved state per root; journalled, verified moves and their recovery; the cache root's sweep |
 | LAN blocklist | `crates/torrent/src/lan.rs` | Keeps peers off the local network unless allowed |
 | `trackers`, the tracker hooks | `crates/torrent/src/trackers.rs`, `vendor/librqbit-tracker-comms/` | HTTP announces through our own client, and the LAN rule for tracker addresses (ADR 0029) |
 | `SeedLimits`, `seeding_done` | `crates/torrent/src/seeding.rs` | When seeding stops (ADR 0019) |
@@ -108,6 +109,7 @@ on every start.
 | `Download`, `DownloadFile`, `DownloadState`, `FileStatus` | `crates/domain/src/download.rs` (`DownloadId` in `ids.rs`) | The stored rows and their states |
 | `DownloadPurpose`, `FileRole`, `AnimeFile`, `CacheEntry` | `crates/domain/src/download.rs` | Download or cached stream (ADR 0026); what an anime torrent's files are |
 | `Store::cache_*`, `Store::download_promote` | `crates/storage/src/cache.rs`, `download.rs` | The stream cache's size and eviction order; Keep |
+| `DownloadService::enforce_cache`, `clear_cache`, `promote`, `set_playing` | `crates/app/src/services/downloads/cache.rs` | Eviction to the cap, Clear cache, Keep; `[stream_cache]` in `settings.rs` |
 
 ## 7. Placement, library, scan, link
 
