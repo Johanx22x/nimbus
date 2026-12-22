@@ -19,15 +19,15 @@
 //!   at most [`MAX_SUBTITLE_BYTES`], whose first 4 KiB look like that
 //!   format) and audio (`.mka`, at most [`MAX_AUDIO_BYTES`], sniffed as
 //!   Matroska). Each is paired with one video of the nearest folder at or
-//!   above it that holds videos ([`pair`]). Font files (`.ttf`, `.otf`,
+//!   above it that holds videos (`pair`). Font files (`.ttf`, `.otf`,
 //!   `.ttc`), loose or in a fonts folder, are left as they are: the
 //!   player is pointed at them when it plays, they are not recorded.
-//! - **Identity**: the partial hash of ADR 0025 ([`partial_hash`],
+//! - **Identity**: the partial hash of ADR 0025 (`partial_hash`,
 //!   `hash_scheme = 2`), read again only when the size, the modification
 //!   time or the stored scheme changed.
 //!
 //! Never read: links of any kind, special files, hidden entries, files a
-//! download is still writing ([`is_partial`]), folders more than
+//! download is still writing (`is_partial`), folders more than
 //! [`MAX_DEPTH`] below the series folder, and entries past
 //! [`MAX_SERIES_ENTRIES`] in one series.
 
@@ -697,7 +697,7 @@ pub(crate) fn episodes(
 /// The episode a companion goes with, its language and its label.
 type Pairing = (usize, (Option<String>, Option<String>));
 
-/// Pairs each companion of `role` with its episode ([`pair`]) and records
+/// Pairs each companion of `role` with its episode (`pair`) and records
 /// the ones that pass their check, up to [`MAX_COMPANIONS`] per episode.
 fn attach(list: &mut [Episode], found: Vec<Found>, role: CompanionRole, skipped: &mut usize) {
     let targets = Targets::new(
