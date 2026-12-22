@@ -223,6 +223,8 @@ fn names_that_climb_or_hide_are_left_out() {
     assert!(!usable_name(b"../001.png"));
     assert!(!usable_name(b"a/../../001.png"));
     assert!(!usable_name(b"/abs/001.png"));
+    assert!(!usable_name(b"\\abs\\001.png"));
+    assert!(!usable_name(b"a\0b/001.png"));
     assert!(!usable_name(b"a\\..\\001.png"));
     assert!(!usable_name(b".hidden.png"));
     assert!(!usable_name(b"__MACOSX/001.png"));
@@ -319,6 +321,119 @@ fn the_stream_reader_holds_every_bound() {
     let pax = pax_record("path", &[b'n'; 9]);
     let pax_long = tar_of(&[(b"x", &pax, b'x'), (b"a", b"", b'0')]);
     assert_eq!(entries(&pax_long, &limits), Err(RepackError::NameTooLong));
+    // Each bound itself is allowed.
+    let at_bounds = tar_of(&[(b"12345678", &[1; 10], b'0'), (b"b", &[1; 5], b'0')]);
+    assert_eq!(
+        entries(&at_bounds, &limits),
+        Ok(vec![
+            (b"12345678".to_vec(), 10, true),
+            (b"b".to_vec(), 5, true)
+        ])
+    );
+}
+
+/// A reader that fails once, with `kind`, when it reaches byte `at`.
+struct Hiccup {
+    data: Cursor<Vec<u8>>,
+    at: u64,
+    kind: io::ErrorKind,
+    done: bool,
+}
+
+impl io::Read for Hiccup {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let pos = self.data.position();
+        if !self.done && pos >= self.at {
+            self.done = true;
+            return Err(self.kind.into());
+        }
+        let most = if self.done {
+            buf.len()
+        } else {
+            usize::try_from(self.at - pos).unwrap().min(buf.len())
+        };
+        io::Read::read(&mut self.data, &mut buf[..most])
+    }
+}
+
+/// The data of the one entry of the stream `r` gives.
+fn only_data(r: impl io::Read) -> Result<Vec<u8>, RepackError> {
+    let mut stream = Stream::new(r, &Limits::default());
+    stream.next_entry()?.unwrap();
+    let mut head = [0; 12];
+    let got = stream.read_head(&mut head)?;
+    let mut out = head[..got].to_vec();
+    stream.copy_data(&mut out)?;
+    assert_eq!(stream.next_entry()?, None);
+    Ok(out)
+}
+
+#[test]
+fn the_stream_reader_retries_an_interrupted_read_and_refuses_a_failed_one() {
+    let data: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+    let bytes = tar_of(&[(b"a.png", &data, b'0')]);
+    // In the header, in the head of the data, in the rest of it.
+    for at in [100, 512 + 4, 512 + 1500] {
+        let hiccup = |kind| Hiccup {
+            data: Cursor::new(bytes.clone()),
+            at,
+            kind,
+            done: false,
+        };
+        assert_eq!(
+            only_data(hiccup(io::ErrorKind::Interrupted)).as_ref(),
+            Ok(&data),
+            "{at}"
+        );
+        assert_eq!(
+            only_data(hiccup(io::ErrorKind::Other)),
+            Err(RepackError::Malformed),
+            "{at}"
+        );
+    }
+}
+
+/// Pax data of exactly `total` bytes: one record no one reads.
+fn pax_of_size(total: usize) -> Vec<u8> {
+    let mut n = total - 16;
+    loop {
+        let data = pax_record("comment", &vec![b'c'; n]);
+        match data.len().cmp(&total) {
+            std::cmp::Ordering::Equal => return data,
+            std::cmp::Ordering::Less => n += 1,
+            std::cmp::Ordering::Greater => n -= 1,
+        }
+    }
+}
+
+#[test]
+fn extended_headers_are_bounded_and_not_counted_as_entries() {
+    let limits = Limits {
+        max_entries: 2,
+        ..Limits::default()
+    };
+    let most = pax_of_size(64 * 1024);
+    let small = pax_record("comment", b"x");
+    let bytes = tar_of(&[
+        (b"PaxHeader", &most, b'x'),
+        (b"a.png", b"", b'0'),
+        (b"GlobalHead", &most, b'g'),
+        (b"GlobalHead", &small, b'g'),
+        (b"PaxHeader", &small, b'x'),
+        (b"b.png", b"", b'0'),
+    ]);
+    assert_eq!(
+        entries(&bytes, &limits),
+        Ok(vec![
+            (b"a.png".to_vec(), 0, true),
+            (b"b.png".to_vec(), 0, true)
+        ])
+    );
+    let over = pax_of_size(64 * 1024 + 1);
+    let pax = tar_of(&[(b"PaxHeader", &over, b'x'), (b"a.png", b"", b'0')]);
+    assert_eq!(entries(&pax, &limits), Err(RepackError::NameTooLong));
+    let global = tar_of(&[(b"GlobalHead", &over, b'g'), (b"a.png", b"", b'0')]);
+    assert_eq!(entries(&global, &limits), Err(RepackError::Malformed));
 }
 
 #[test]
@@ -689,4 +804,156 @@ fn the_sandbox_sees_only_the_system_and_the_archive() {
             .any(|l| l == "home" || l == "tmp" || l == "var"),
         "{text}"
     );
+}
+
+#[test]
+fn errors_say_what_happened() {
+    assert_eq!(
+        RepackError::Timeout.to_string(),
+        "the archive tool took too long"
+    );
+    assert_eq!(
+        RepackError::Write(io::ErrorKind::StorageFull).to_string(),
+        format!(
+            "cannot write the repacked book: {}",
+            io::ErrorKind::StorageFull
+        )
+    );
+}
+
+#[test]
+fn a_run_cancelled_before_it_starts_never_starts_the_tool() {
+    let dir = stub_dir();
+    let started = dir.path().join("started");
+    let program = stub(
+        dir.path(),
+        &format!("touch '{}'; exit 1", started.display()),
+    );
+    let Ok(tool) = Tool::unsandboxed(&program) else {
+        eprintln!("skipped: the temporary folder is not safe for a stub");
+        return;
+    };
+    let archive = write_fixture(dir.path(), "a.cbr", &rar5(&[]));
+    let repacker = Repacker::new(tool, Limits::default());
+    assert_eq!(
+        repacker.repack(&archive, Vec::new(), &|| true).map(|_| ()),
+        Err(RepackError::Cancelled)
+    );
+    assert!(!started.exists());
+}
+
+#[test]
+fn a_tool_whose_output_ended_has_a_grace_to_exit() {
+    for (script, want) in [
+        // Exits a little after closing its output: waited for.
+        ("exec >&-; sleep 1; exit 0", RepackError::NoPages),
+        // Never exits: killed once the grace is over.
+        ("exec >&-; exec sleep 30", RepackError::ToolFailed),
+    ] {
+        let dir = stub_dir();
+        let program = stub(dir.path(), script);
+        let Ok(tool) = Tool::unsandboxed(&program) else {
+            eprintln!("skipped: the temporary folder is not safe for a stub");
+            return;
+        };
+        let archive = write_fixture(dir.path(), "a.cbr", &rar5(&[]));
+        let repacker = Repacker::new(tool, Limits::default());
+        let started = Instant::now();
+        assert_eq!(
+            repack_to_vec(&repacker, &archive).map(|_| ()),
+            Err(want),
+            "{script}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(20), "{script}");
+    }
+}
+
+/// A stub that writes `first` on its first run and `second` after.
+fn two_streams(dir: &Path, first: &[u8], second: &[u8]) -> Option<Tool> {
+    let (a, b, ran) = (dir.join("a.tar"), dir.join("b.tar"), dir.join("ran"));
+    fs::write(&a, first).unwrap();
+    fs::write(&b, second).unwrap();
+    let program = stub(
+        dir,
+        &format!(
+            "if [ -e '{ran}' ]; then cat '{b}'; else touch '{ran}'; cat '{a}'; fi",
+            ran = ran.display(),
+            a = a.display(),
+            b = b.display()
+        ),
+    );
+    match Tool::unsandboxed(&program) {
+        Ok(tool) => Some(tool),
+        Err(_) => {
+            eprintln!("skipped: the temporary folder is not safe for a stub");
+            None
+        }
+    }
+}
+
+#[test]
+fn a_second_run_that_sees_other_entries_is_refused() {
+    let one = page(1);
+    let text: &[u8] = b"Example Manga";
+    let first = tar_of(&[(b"1.png", &one, b'0'), (b"notes.txt", text, b'0')]);
+    let renamed = tar_of(&[(b"9.png", &one, b'0'), (b"notes.txt", text, b'0')]);
+    let mut longer = one.clone();
+    longer.push(0);
+    let resized = tar_of(&[(b"1.png", &longer, b'0'), (b"notes.txt", text, b'0')]);
+    let shorter = tar_of(&[(b"1.png", &one, b'0')]);
+    for (name, second) in [
+        ("renamed", renamed),
+        ("resized", resized),
+        ("an entry fewer", shorter),
+    ] {
+        let dir = stub_dir();
+        let Some(tool) = two_streams(dir.path(), &first, &second) else {
+            return;
+        };
+        let archive = write_fixture(dir.path(), "a.cbt", b"unused");
+        let repacker = Repacker::new(tool, Limits::default());
+        assert_eq!(
+            repack_to_vec(&repacker, &archive).map(|_| ()),
+            Err(RepackError::Changed),
+            "{name}"
+        );
+    }
+    // The same stream twice is repacked.
+    let dir = stub_dir();
+    let Some(tool) = two_streams(dir.path(), &first, &first) else {
+        return;
+    };
+    let archive = write_fixture(dir.path(), "a.cbt", b"unused");
+    let repacker = Repacker::new(tool, Limits::default());
+    assert_eq!(repack_to_vec(&repacker, &archive).unwrap().1.pages, 1);
+}
+
+#[test]
+fn what_follows_the_end_may_only_be_a_little_padding() {
+    let with = |extra: &[u8]| {
+        let mut bytes = tar_of(&[(b"a.png", b"x", b'0')]);
+        bytes.extend_from_slice(extra);
+        bytes
+    };
+    let drained = |reader: Box<dyn io::Read>| {
+        let mut stream = Stream::new(reader, &Limits::default());
+        while stream.next_entry().unwrap().is_some() {}
+        stream.drain(2048)
+    };
+    let plain = |bytes: Vec<u8>| -> Box<dyn io::Read> { Box::new(Cursor::new(bytes)) };
+    // The second zero block and a little more are padding.
+    assert!(drained(plain(with(&[0; 1000]))));
+    assert!(!drained(plain(with(&[0; 2000]))), "too much");
+    assert!(!drained(plain(with(&[0, 0, 1]))), "not zeros");
+    let near_end = |kind| -> Box<dyn io::Read> {
+        let bytes = with(&[0; 1000]);
+        Box::new(Hiccup {
+            at: bytes.len() as u64 - 10,
+            data: Cursor::new(bytes),
+            kind,
+            done: false,
+        })
+    };
+    assert!(drained(near_end(io::ErrorKind::Interrupted)));
+    assert!(!drained(near_end(io::ErrorKind::Other)));
 }
