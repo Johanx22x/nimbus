@@ -93,8 +93,9 @@ pub struct AppRoot {
     /// The control that opened "Find volumes", to take focus back.
     find_from: Option<FocusHandle>,
     /// The files of the release picked in "Find volumes", chosen in its
-    /// place, when open.
-    files: Option<Entity<FileSelection>>,
+    /// place, when open, and the control that picked it, to take focus
+    /// back.
+    files: Option<(Entity<FileSelection>, Option<FocusHandle>)>,
     /// The user's feeds, which "Find volumes" searches.
     feed_service: FeedsService,
     /// The way back from the last removal, while it can be taken back.
@@ -222,15 +223,18 @@ impl AppRoot {
             work: request.remote,
             local: request.local,
         };
+        // The Download pressed in "Find volumes", before the dialog takes
+        // focus.
+        let pressed = window.focused(cx);
         let view = cx.new(|cx| FileSelection::new(open, backend, window, cx));
         cx.subscribe_in(
             &view,
             window,
             |this, _, event: &FilesEvent, window, cx| match event {
                 FilesEvent::Close => {
-                    this.files = None;
+                    let pressed = this.files.take().and_then(|(_, pressed)| pressed);
                     if let Some((panel, _)) = &this.find {
-                        let focus = panel.read(cx).query_focus(cx);
+                        let focus = pressed.unwrap_or_else(|| panel.read(cx).query_focus(cx));
                         window.focus(&focus, cx);
                     }
                     cx.notify();
@@ -245,7 +249,7 @@ impl AppRoot {
             },
         )
         .detach();
-        self.files = Some(view);
+        self.files = Some((view, pressed));
         cx.notify();
     }
 
@@ -262,7 +266,7 @@ impl AppRoot {
     /// The open file selection, for tests.
     #[must_use]
     pub fn file_selection(&self) -> Option<&Entity<FileSelection>> {
-        self.files.as_ref()
+        self.files.as_ref().map(|(view, _)| view)
     }
 
     /// The open "Find volumes", for tests.
@@ -1088,7 +1092,7 @@ impl AppRoot {
         d: gpui::Stateful<gpui::Div>,
         theme: &Theme,
     ) -> gpui::Stateful<gpui::Div> {
-        let files = self.files.clone();
+        let files = self.files.as_ref().map(|(view, _)| view.clone());
         d.when_some(self.find.clone(), |d, (panel, _)| {
             let backdrop = div()
                 .id("find-backdrop")
@@ -1617,6 +1621,38 @@ mod tests {
                 super::super::settings::Section::Network
             );
         });
+    }
+
+    #[gpui::test]
+    fn leaving_the_files_gives_focus_back_to_the_pressed_download(cx: &mut TestAppContext) {
+        use crate::feeds::find::tests::{Feeds, PLAIN};
+        let feeds = Feeds::new();
+        let (_, a) = feeds.add("Feed A", PLAIN);
+        a.put([
+            sources::fake::release("x", "Example Manga v01", 1),
+            sources::fake::release("y", "Example Manga v02", 1),
+        ]);
+        let (root, cx) = root_with_find(&feeds, cx);
+        cx.run_until_parked();
+        let at = cx.debug_bounds("find-pick-1").expect("a second release");
+        cx.simulate_click(at.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |r, _| r.file_selection().is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        root.read_with(cx, |r, _| {
+            assert!(r.file_selection().is_none() && r.find_volumes().is_some());
+        });
+        // Focus is on the button that was pressed: Enter presses it again.
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        assert!(
+            root.read_with(cx, |r, _| r.file_selection().is_some()),
+            "focus went back to the pressed Download"
+        );
     }
 
     #[gpui::test]
