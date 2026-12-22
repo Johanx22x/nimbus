@@ -289,7 +289,12 @@ pub(crate) fn language_and_label(suffix: &str) -> (Option<String>, Option<String
             rest.push(word.trim().to_owned());
         }
     }
-    let label = domain::text::single_line(&rest.join(" "));
+    // The store refuses every hidden character, the joiner and the
+    // variation selectors the one-line cleanup keeps included.
+    let label: String = domain::text::single_line(&rest.join(" "))
+        .chars()
+        .filter(|&c| !domain::text::is_hidden(c))
+        .collect();
     let label = label.trim();
     let label = (!label.is_empty()).then(|| label.chars().take(MAX_LABEL_LEN).collect());
     (language, label)
@@ -848,6 +853,11 @@ pub(crate) mod tests {
         assert_eq!(ll("en-a_c"), (None, some("en-a_c")));
         // Hidden characters never reach the label.
         assert_eq!(ll("Si\u{202e}gns"), (None, some("Signs")));
+        // Nor do the joiner and variation selectors the one-line cleanup
+        // keeps after a visible character: the store refuses them.
+        assert_eq!(ll("\u{2764}\u{fe0f}.en"), (some("en"), some("\u{2764}")));
+        assert_eq!(ll("a\u{200d}b"), (None, some("ab")));
+        assert_eq!(ll("\u{fe0f}"), (None, None));
         let long = "x".repeat(300);
         assert_eq!(ll(&long).1.unwrap().chars().count(), MAX_LABEL_LEN);
         assert!(!looks_like_language(&"a".repeat(17)));

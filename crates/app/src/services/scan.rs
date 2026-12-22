@@ -1320,4 +1320,27 @@ mod tests {
         let episodes = video::episodes(files, &KnownFiles::new(), &mut budget, &mut skipped);
         assert_eq!((episodes.len(), budget, skipped), (1, 0, 1));
     }
+
+    #[test]
+    fn a_companion_named_with_an_emoji_does_not_stop_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        video(&root.join("Kite/Kite - 01.mkv"), &mkv(), 1);
+        write(&root.join("Kite/Kite - 01.\u{2764}\u{fe0f}.ass"), ASS);
+        write(&root.join("Kite/Kite - 01.a\u{200d}b.en.ass"), ASS);
+        let scan = scan(root, &KnownFiles::new()).unwrap();
+        assert_eq!(
+            scan.works[0].chapters[0]
+                .video
+                .as_ref()
+                .unwrap()
+                .companions
+                .len(),
+            2
+        );
+        let store = storage::Store::open(root.join("db.sqlite3")).unwrap();
+        store
+            .upsert_library(scan, Timestamp::from_millis(1))
+            .unwrap();
+    }
 }
