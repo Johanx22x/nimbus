@@ -553,6 +553,19 @@ fn the_first_download_shows_the_notice_once(cx: &mut TestAppContext) {
         !d.cx
             .update(|_, cx| Prefs::settings(cx).download_notice_seen)
     );
+    // Focus is back on Download: Enter brings the notice again.
+    d.cx.simulate_keystrokes("enter");
+    d.cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    d.cx.run_until_parked();
+    assert_eq!(
+        d.view.read_with(d.cx, |v, _| v.step().clone()),
+        Step::Notice,
+        "focus went back to Download"
+    );
+    d.cx.simulate_keystrokes("escape");
+    d.cx.run_until_parked();
 
     d.click("files-download");
     d.click("files-continue");

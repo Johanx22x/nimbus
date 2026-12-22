@@ -189,6 +189,8 @@ pub struct FileSelection {
     /// Where focus goes at the next frame.
     pending_focus: Option<FocusHandle>,
     trap: FocusHandle,
+    /// "Download", where focus goes back from the notice.
+    download_focus: FocusHandle,
     /// Frames drawn, for tests.
     frames: usize,
     /// Rows drawn, for tests.
@@ -239,6 +241,7 @@ impl FileSelection {
             shown: None,
             pending_focus: None,
             trap,
+            download_focus: cx.focus_handle().tab_stop(true),
             frames: 0,
             rows_drawn: 0,
             starts: 0,
@@ -395,6 +398,9 @@ impl FileSelection {
         }
         Self::notice_seen(cx);
         self.step = Step::Choosing;
+        // Continue goes with the notice: focus to Download, which says
+        // why when the start fails.
+        self.pending_focus = Some(self.download_focus.clone());
         self.start(cx);
     }
 
@@ -453,7 +459,8 @@ impl FileSelection {
         if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
             if self.step == Step::Notice {
                 self.step = Step::Choosing;
-                window.focus(&self.trap, cx);
+                // Back on the Download that brought the notice.
+                window.focus(&self.download_focus, cx);
                 cx.notify();
             } else {
                 self.close(cx);
@@ -840,6 +847,7 @@ impl FileSelection {
             cx,
         )
         .debug_selector(|| "files-download".into())
+        .track_focus(&self.download_focus)
         .when(!can, |b| b.opacity(0.5).cursor_default())
         .on_click(cx.listener(|this, _, window, cx| this.download(window, cx)));
         div()
