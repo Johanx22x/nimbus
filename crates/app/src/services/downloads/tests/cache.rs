@@ -835,3 +835,24 @@ fn play_more_takes_only_a_cached_download_and_its_own_files() {
         Err(DownloadError::NotResumable)
     ));
 }
+
+/// A paused cached episode, as one left unfinished is after a restart,
+/// comes again in the engine when another of its episodes is played.
+#[test]
+fn play_more_resumes_a_paused_cached_batch() {
+    let fx = Fixture::with_cache(ROOMY);
+    let id = fx.start_anime(13, DownloadPurpose::Cache);
+    let fx = fx.restart();
+    assert_eq!(fx.stored(id).state, DownloadState::Paused);
+    fx.service.play_more(id, &[2]).unwrap();
+    assert_eq!(fx.stored(id).state, DownloadState::Downloading);
+    let hash = fx.hash(id);
+    let state = fx
+        .launcher
+        .engine()
+        .stats()
+        .into_iter()
+        .find(|s| s.info_hash == hash)
+        .map(|s| s.state);
+    assert_eq!(state, Some(torrent::TorrentState::Downloading));
+}

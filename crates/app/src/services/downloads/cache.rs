@@ -136,13 +136,8 @@ impl DownloadService {
                 .iter()
                 .map(|&i| u32::try_from(i).map_err(|_| DownloadError::InvalidSelection))
                 .collect::<Result<_, _>>()?;
+            // A file the torrent does not have: the engine refuses it.
             let stored = this.store.download_files(id)?;
-            if indices
-                .iter()
-                .any(|i| !stored.iter().any(|f| f.index == *i))
-            {
-                return Err(DownloadError::InvalidSelection);
-            }
             if indices
                 .iter()
                 .all(|i| stored.iter().any(|f| f.index == *i && f.selected))
