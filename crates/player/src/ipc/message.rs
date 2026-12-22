@@ -34,7 +34,7 @@ impl PlaylistEntryId {
         self.0
     }
 
-    fn decode(v: Option<&Value>) -> Option<Self> {
+    pub(crate) fn decode(v: Option<&Value>) -> Option<Self> {
         let id = v?.as_u64()?;
         (id > 0 && i64::try_from(id).is_ok()).then_some(Self(id))
     }

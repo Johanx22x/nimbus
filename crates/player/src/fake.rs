@@ -20,11 +20,11 @@ use async_channel::{Receiver, Sender, TrySendError};
 use crate::clock::{Sample, WatchClock};
 use crate::contract::{
     Control, EndReason, ExternalTrack, Failure, LoadId, Location, Media, Player, PlayerError,
-    PlayerEvent, SeekTo, Snapshot,
+    PlayerEvent, SeekTo, Snapshot, chapter_target,
 };
 use crate::ipc::{
-    ChapterList, MAX_TAG_BYTES, MAX_TEXT_BYTES, MediaTime, MpvError, Step, TargetError, Track,
-    TrackId, TrackKind, TrackList, TrackSelection,
+    ChapterList, MAX_TAG_BYTES, MAX_TEXT_BYTES, MediaTime, MpvError, TargetError, Track, TrackId,
+    TrackKind, TrackList, TrackSelection,
 };
 
 /// How far one step of [`FakePlayer::advance`] goes at most: the rate at
@@ -421,6 +421,7 @@ impl Inner {
         self.snapshot.running = true;
         self.snapshot.idle = false;
         self.snapshot.loaded = true;
+        self.snapshot.title = Some(media.title().to_owned());
         self.snapshot.position = Some(media.start.unwrap_or(MediaTime::ZERO));
         self.snapshot.duration = script.duration;
         let mut tracks = script.tracks;
@@ -504,26 +505,6 @@ impl Inner {
             self.end_reached();
         }
     }
-}
-
-/// Where a chapter step lands, as mpv's `add chapter` does: the start of
-/// the next chapter, or of the one before the current.
-fn chapter_target(snapshot: &Snapshot, step: Step) -> Option<f64> {
-    let pos = snapshot.position.map_or(0.0, MediaTime::as_secs);
-    let starts: Vec<f64> = snapshot
-        .chapters
-        .chapters
-        .iter()
-        .map(|c| c.time.as_secs())
-        .collect();
-    let current = starts.iter().rposition(|t| *t <= pos);
-    let index = match (step, current) {
-        (Step::Next, None) => 0,
-        (Step::Next, Some(i)) => i + 1,
-        (Step::Previous, Some(i)) => i.checked_sub(1)?,
-        (Step::Previous, None) => return None,
-    };
-    starts.get(index).copied()
 }
 
 fn select(tracks: &mut TrackList, kind: TrackKind, selection: TrackSelection) {

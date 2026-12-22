@@ -9,7 +9,7 @@ use domain::episode::WatchedThreshold;
 use domain::media::Container;
 
 use super::*;
-use crate::ipc::{Chapter, SeekPrecision};
+use crate::ipc::{Chapter, SeekPrecision, Step};
 
 fn media(title: &str) -> Media {
     let location = Location::file(Path::new("/media/Example Show/Example Show - 01.mkv")).unwrap();

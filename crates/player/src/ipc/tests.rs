@@ -726,6 +726,30 @@ fn errors_from_mpv_are_mapped_and_never_kept_as_text() {
 }
 
 #[test]
+fn a_loadfile_reply_carries_the_new_entry() {
+    let input = "{\"request_id\":1,\"error\":\"success\",\"data\":{\"playlist_entry_id\":4}}\n\
+                 {\"request_id\":2,\"error\":\"success\",\"data\":{\"playlist_entry_id\":-4}}\n\
+                 {\"request_id\":3,\"error\":\"success\"}\n\
+                 {\"request_id\":4,\"error\":\"success\",\"data\":{\"playlist_entry_id\":4}}\n";
+    let (client, event_loop) = connect(Cursor::new(input.as_bytes().to_vec()), io::sink());
+    let load = Command::LoadFile {
+        target: Target::file_path(Path::new("/media/a.mkv")).unwrap(),
+        mode: LoadMode::Replace,
+        options: FileOptions::new(title("x")),
+    };
+    let tickets: Vec<Ticket> = (0..3).map(|_| client.send(&load).unwrap()).collect();
+    let stop = client.send(&Command::Stop).unwrap();
+    let _ = event_loop.run(|_| {});
+    let got: Vec<_> = tickets.into_iter().map(|t| t.wait(WAIT).unwrap()).collect();
+    assert_eq!(
+        got,
+        [Some(PropertyValue::Entry(PlaylistEntryId(4))), None, None]
+    );
+    // Other commands ignore the data.
+    assert_eq!(stop.wait(WAIT).unwrap(), None);
+}
+
+#[test]
 fn a_reply_without_data_to_a_get_is_unavailable() {
     let input = "{\"request_id\":1,\"error\":\"success\"}\n";
     let (client, event_loop) = connect(Cursor::new(input.as_bytes().to_vec()), io::sink());

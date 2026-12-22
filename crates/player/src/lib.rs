@@ -17,6 +17,7 @@ mod clock;
 mod contract;
 mod fake;
 pub mod ipc;
+mod mpv;
 pub mod process;
 
 pub use clock::{COVER_SLACK, OVERRUN_SECS, Sample, WatchClock, WatchProgress};
@@ -25,3 +26,4 @@ pub use contract::{
     PlayerError, PlayerEvent, SeekTo, Snapshot,
 };
 pub use fake::{Call, FAKE_TICK, FakeMedia, FakeOutcome, FakePlayer};
+pub use mpv::{MpvPlayer, PUBLISH_EVERY};

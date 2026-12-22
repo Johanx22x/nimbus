@@ -507,6 +507,8 @@ pub enum EndReason {
 pub struct Snapshot {
     /// The current load, until it ends.
     pub load: Option<LoadId>,
+    /// The title mpv shows (`media-title`), cleaned.
+    pub title: Option<String>,
     /// mpv is running.
     pub running: bool,
     /// The file has loaded and not ended.
@@ -545,6 +547,7 @@ impl Default for Snapshot {
     fn default() -> Self {
         Self {
             load: None,
+            title: None,
             running: false,
             loaded: false,
             idle: true,
@@ -687,6 +690,26 @@ pub trait Player: Send + Sync {
     /// queue. If the queue is full, events are dropped (and counted by
     /// the implementation); [`Player::snapshot`] still holds the state.
     fn events(&self) -> async_channel::Receiver<PlayerEvent>;
+}
+
+/// Where a chapter step lands, as mpv's `add chapter` does: the start of
+/// the next chapter, or of the one before the current.
+pub(crate) fn chapter_target(snapshot: &Snapshot, step: Step) -> Option<f64> {
+    let pos = snapshot.position.map_or(0.0, MediaTime::as_secs);
+    let starts: Vec<f64> = snapshot
+        .chapters
+        .chapters
+        .iter()
+        .map(|c| c.time.as_secs())
+        .collect();
+    let current = starts.iter().rposition(|t| *t <= pos);
+    let index = match (step, current) {
+        (Step::Next, None) => 0,
+        (Step::Next, Some(i)) => i + 1,
+        (Step::Previous, Some(i)) => i.checked_sub(1)?,
+        (Step::Previous, None) => return None,
+    };
+    starts.get(index).copied()
 }
 
 #[cfg(test)]

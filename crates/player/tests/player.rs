@@ -1,0 +1,518 @@
+// SPDX-FileCopyrightText: 2026 The Teno contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! `MpvPlayer` against the installed mpv, with no window and no sound
+//! (`--vo=null --ao=null`), on short clips generated with ffmpeg under
+//! the temporary folder and removed afterwards. Skipped when mpv or
+//! ffmpeg is missing.
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use domain::media::Container;
+use player::ipc::{MediaTime, SeekPrecision, Step, TrackKind};
+use player::process::{LaunchOptions, MpvBinary, Output};
+use player::{
+    Control, EndReason, ExternalTrack, Failure, Location, Media, MpvPlayer, Player, PlayerError,
+    PlayerEvent, SeekTo, Snapshot,
+};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// A title with every character mpv's option lists treat specially.
+const TITLE: &str = "Example Show, Part=1 [\"Pilot\"] %4% - 01";
+
+struct Clips {
+    _dir: tempfile::TempDir,
+    mkv: PathBuf,
+    mp4: PathBuf,
+    srt: PathBuf,
+}
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn ffmpeg(args: &[&str]) -> bool {
+    Process::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A 20 s Matroska clip with two audio tracks (Japanese, English) and two
+/// chapters, a 20 s MP4 clip, and an SRT file; or `None` without ffmpeg.
+fn clips() -> Option<Clips> {
+    let dir = private_dir();
+    let path = |name: &str| dir.path().join(name);
+    let meta = path("chapters.txt");
+    fs::write(
+        &meta,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=8000\ntitle=Opening\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=8000\nEND=20000\ntitle=Part A\n",
+    )
+    .unwrap();
+    let (mkv, mp4, srt) = (
+        path("Example Show - 01.mkv"),
+        path("Example Show - 02.mp4"),
+        path("Example Show - 01.srt"),
+    );
+    let made = ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=160x120:rate=10:duration=20",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=20",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:duration=20",
+        "-i",
+        meta.to_str().unwrap(),
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-map",
+        "2",
+        "-map_metadata",
+        "3",
+        "-map_chapters",
+        "3",
+        "-c:v",
+        "mpeg4",
+        "-g",
+        "10",
+        "-c:a",
+        "aac",
+        "-metadata:s:a:0",
+        "language=jpn",
+        "-metadata:s:a:1",
+        "language=eng",
+        mkv.to_str().unwrap(),
+    ]) && ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=160x120:rate=10:duration=20",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=330:duration=20",
+        "-c:v",
+        "mpeg4",
+        "-g",
+        "10",
+        "-c:a",
+        "aac",
+        mp4.to_str().unwrap(),
+    ]);
+    if !made {
+        eprintln!("no usable ffmpeg; skipped");
+        return None;
+    }
+    fs::write(&srt, "1\n00:00:00,000 --> 00:00:19,000\nExample line\n").unwrap();
+    Some(Clips {
+        _dir: dir,
+        mkv,
+        mp4,
+        srt,
+    })
+}
+
+struct Rig {
+    player: MpvPlayer,
+    events: async_channel::Receiver<PlayerEvent>,
+    runtime: tempfile::TempDir,
+    _shots: tempfile::TempDir,
+    _home: tempfile::TempDir,
+}
+
+fn rig() -> Option<Rig> {
+    let binary = match MpvBinary::find(None) {
+        Ok(binary) => binary,
+        Err(e) => {
+            eprintln!("no usable mpv ({e}); skipped");
+            return None;
+        }
+    };
+    let runtime = private_dir();
+    let shots = private_dir();
+    let home = private_dir();
+    let env = vec![
+        (OsString::from("HOME"), home.path().as_os_str().to_owned()),
+        (OsString::from("LANG"), OsString::from("C.UTF-8")),
+    ];
+    let options = LaunchOptions::new(runtime.path(), shots.path())
+        .output(Output::Headless)
+        .environment(env);
+    let player = MpvPlayer::new(binary, options).unwrap();
+    let events = player.events();
+    Some(Rig {
+        player,
+        events,
+        runtime,
+        _shots: shots,
+        _home: home,
+    })
+}
+
+impl Rig {
+    /// Waits for an event `want` accepts, skipping the rest.
+    fn wait(&self, what: &str, want: impl Fn(&PlayerEvent) -> bool) -> PlayerEvent {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self.events.try_recv() {
+                Ok(e) if want(&e) => return e,
+                Ok(_) => {}
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("no {what}: {e}"),
+            }
+        }
+    }
+
+    /// Waits for a published state `want` accepts.
+    fn state(&self, what: &str, want: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        match self.wait(what, |e| matches!(e, PlayerEvent::State(s) if want(s))) {
+            PlayerEvent::State(s) => *s,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The run folders mpv processes have now.
+    fn run_dirs(&self) -> usize {
+        let dir = self
+            .runtime
+            .path()
+            .join(domain::product::BINARY)
+            .join("player");
+        fs::read_dir(dir).map_or(0, Iterator::count)
+    }
+}
+
+fn t(secs: f64) -> MediaTime {
+    MediaTime::from_secs(secs).unwrap()
+}
+
+fn seek(to: f64) -> Control {
+    Control::Seek {
+        to: SeekTo::Absolute(t(to)),
+        precision: SeekPrecision::Exact,
+    }
+}
+
+fn near(a: Option<MediaTime>, b: f64) -> bool {
+    a.is_some_and(|a| (a.as_secs() - b).abs() < 1.0)
+}
+
+/// The PIDs of this process's `mpv` children that run in a folder under
+/// `runtime` (mpv's working folder is its run folder): tests in one
+/// process each have their own.
+fn mpv_children(runtime: &Path) -> Vec<u32> {
+    let me = std::process::id();
+    let runtime = fs::canonicalize(runtime).unwrap();
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            // pid (comm) state ppid ...
+            let Some((comm, rest)) = stat.split_once(") ") else {
+                return false;
+            };
+            let ppid = rest.split_whitespace().nth(1).and_then(|p| p.parse().ok());
+            let cwd = fs::read_link(format!("/proc/{pid}/cwd"));
+            comm.ends_with("(mpv")
+                && ppid == Some(me)
+                && cwd.is_ok_and(|cwd| cwd.starts_with(&runtime))
+        })
+        .collect()
+}
+
+fn mkv(clips: &Clips) -> Media {
+    Media::new(
+        Location::file(&clips.mkv).unwrap(),
+        Container::Matroska,
+        TITLE,
+    )
+    .unwrap()
+}
+
+#[test]
+fn real_mpv_plays_seeks_lists_tracks_and_reaches_the_end() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    let media = mkv(&clips)
+        .subtitle(
+            ExternalTrack::new(Location::file(&clips.srt).unwrap())
+                .titled("Example Subs")
+                .lang("en")
+                .selected(true),
+        )
+        .unwrap()
+        .start_at(t(2.0));
+    // Nothing runs before the first open.
+    assert_eq!(rig.run_dirs(), 0);
+    let load = rig.player.open(media).unwrap();
+    rig.wait("file-loaded", |e| *e == PlayerEvent::FileLoaded { load });
+    let s = rig.state("the tracks", |s| {
+        s.tracks.of_kind(TrackKind::Sub).count() == 1 && s.title.is_some() && s.duration.is_some()
+    });
+    assert!(s.running && s.loaded && !s.idle);
+    assert_eq!(s.load, Some(load));
+    // The title came through whole, commas, brackets and all.
+    assert_eq!(s.title.as_deref(), Some(TITLE));
+    assert!(near(s.duration, 20.0), "{:?}", s.duration);
+    assert!(s.position.is_some_and(|p| p.as_secs() >= 1.0));
+    let audio: Vec<_> = s.tracks.of_kind(TrackKind::Audio).collect();
+    assert_eq!(audio.len(), 2);
+    assert_eq!(audio[0].lang.as_deref(), Some("jpn"));
+    assert_eq!(audio[1].lang.as_deref(), Some("eng"));
+    let sub = s.tracks.of_kind(TrackKind::Sub).next().unwrap();
+    assert!(sub.external && sub.selected);
+    assert_eq!(sub.title.as_deref(), Some("Example Subs"));
+    assert_eq!(s.chapters.chapters.len(), 2);
+    assert_eq!(rig.run_dirs(), 1);
+
+    // Seeks: absolute, then a chapter step forward (both the user's).
+    rig.player.control(seek(5.0)).unwrap();
+    rig.wait("restart", |e| *e == PlayerEvent::PlaybackRestart { load });
+    rig.state("the seek", |s| near(s.position, 5.0) && !s.seeking);
+    rig.player.control(Control::Chapter(Step::Next)).unwrap();
+    let s = rig.state("the chapter", |s| {
+        near(s.position, 8.0) && s.chapter == Some(1)
+    });
+    assert!(s.progress.sought >= Duration::from_secs(5));
+    rig.player.control(Control::Pause).unwrap();
+    rig.state("paused", |s| s.paused);
+    rig.player.control(Control::Volume(40.0)).unwrap();
+    rig.player
+        .control(Control::AudioTrack(player::ipc::TrackSelection::Id(
+            audio[1].id,
+        )))
+        .unwrap();
+    let s = rig.state("the audio switch", |s| {
+        (s.volume - 40.0).abs() < 0.01
+            && s.tracks
+                .selected(TrackKind::Audio)
+                .is_some_and(|t| t.id == audio[1].id)
+    });
+    assert!(s.paused);
+    for control in [
+        Control::SubtitleVisible(false),
+        Control::SubtitleDelay(0.5),
+        Control::FrameStep(Step::Next),
+        Control::KeyframeSeeks(true),
+        Control::Speed(1.5),
+        Control::Play,
+    ] {
+        rig.player.control(control).unwrap();
+    }
+
+    // To the end: mpv holds the last frame, the load goes on.
+    rig.player.control(seek(19.5)).unwrap();
+    rig.wait("the end", |e| *e == PlayerEvent::EndReached { load });
+    let s = rig.state("eof", |s| s.eof);
+    assert_eq!(s.load, Some(load));
+    // A 20 s clip is under the 60 s minimum: never watched.
+    assert!(!s.progress.watched);
+    // No control failed on the way.
+    while let Ok(e) = rig.events.try_recv() {
+        assert!(!matches!(e, PlayerEvent::Failed { .. }), "{e:?}");
+    }
+
+    rig.player.stop().unwrap();
+    let ended = rig.wait("ended", |e| matches!(e, PlayerEvent::Ended { .. }));
+    assert!(matches!(
+        ended,
+        PlayerEvent::Ended { load: l, reason: EndReason::Stopped, .. } if l == load
+    ));
+    rig.state("idle", |s| s.idle && !s.loaded && s.load.is_none());
+    rig.player.shutdown();
+}
+
+#[test]
+fn real_mpv_is_reused_restarted_after_a_kill_and_quits() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    let first = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: first }
+    });
+    let pids = mpv_children(rig.runtime.path());
+    assert_eq!(pids.len(), 1);
+
+    // The next episode goes to the same process.
+    let mp4 = Media::new(
+        Location::file(&clips.mp4).unwrap(),
+        Container::Mp4,
+        "Example Show - 02",
+    )
+    .unwrap();
+    let second = rig.player.open(mp4).unwrap();
+    let ended = rig.wait("replaced", |e| matches!(e, PlayerEvent::Ended { .. }));
+    assert!(matches!(
+        ended,
+        PlayerEvent::Ended { load, reason: EndReason::Replaced, .. } if load == first
+    ));
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: second }
+    });
+    rig.state("the mp4", |s| {
+        s.title.as_deref() == Some("Example Show - 02")
+    });
+    assert_eq!(mpv_children(rig.runtime.path()), pids);
+
+    // Killed from outside: the load ends, the run folder goes.
+    let status = Process::new("kill")
+        .args(["-KILL", &pids[0].to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let ended = rig.wait("ended", |e| matches!(e, PlayerEvent::Ended { .. }));
+    assert!(matches!(
+        ended,
+        PlayerEvent::Ended { load, reason: EndReason::Exited, .. } if load == second
+    ));
+    let exited = rig.wait("exited", |e| matches!(e, PlayerEvent::Exited { .. }));
+    assert_eq!(
+        exited,
+        PlayerEvent::Exited {
+            requested: false,
+            killed: false,
+            signal: Some(9)
+        }
+    );
+    assert!(!rig.player.snapshot().running);
+    assert_eq!(rig.run_dirs(), 0);
+
+    // Controls with no mpv fail without starting one.
+    rig.player.control(Control::Play).unwrap();
+    let failed = rig.wait("failed", |e| matches!(e, PlayerEvent::Failed { .. }));
+    assert_eq!(
+        failed,
+        PlayerEvent::Failed {
+            load: None,
+            what: "play",
+            failure: Failure::NotLoaded
+        }
+    );
+    assert_eq!(mpv_children(rig.runtime.path()), Vec::<u32>::new());
+
+    // The next open starts a new process.
+    let third = rig.player.open(mkv(&clips)).unwrap();
+    rig.wait("file-loaded", |e| {
+        *e == PlayerEvent::FileLoaded { load: third }
+    });
+    let again = mpv_children(rig.runtime.path());
+    assert_eq!(again.len(), 1);
+    assert_ne!(again, pids);
+
+    rig.player.quit().unwrap();
+    let ended = rig.wait("ended", |e| matches!(e, PlayerEvent::Ended { .. }));
+    assert!(matches!(
+        ended,
+        PlayerEvent::Ended { load, reason: EndReason::Quit, .. } if load == third
+    ));
+    let exited = rig.wait("exited", |e| matches!(e, PlayerEvent::Exited { .. }));
+    assert!(matches!(
+        exited,
+        PlayerEvent::Exited {
+            requested: true,
+            killed: false,
+            ..
+        }
+    ));
+    assert_eq!(mpv_children(rig.runtime.path()), Vec::<u32>::new());
+    assert_eq!(rig.run_dirs(), 0);
+    rig.player.shutdown();
+}
+
+#[test]
+fn real_mpv_refuses_what_fails_its_checks() {
+    let (Some(clips), Some(rig)) = (clips(), rig()) else {
+        return;
+    };
+    let dir = clips.mkv.parent().unwrap().to_path_buf();
+    // A folder, which mpv would play as a playlist of its files.
+    let folder = Media::new(Location::file(&dir).unwrap(), Container::Matroska, "x").unwrap();
+    let load = rig.player.open(folder).unwrap();
+    let ended = rig.wait("refused", |e| matches!(e, PlayerEvent::Ended { .. }));
+    assert!(matches!(
+        ended,
+        PlayerEvent::Ended { load: l, reason: EndReason::Refused(_), .. } if l == load
+    ));
+    assert!(
+        mpv_children(rig.runtime.path()).is_empty(),
+        "mpv started for a refused file"
+    );
+    // A fonts "folder" that is a file.
+    let bad_fonts = mkv(&clips).fonts_dir(&clips.srt).unwrap();
+    rig.player.open(bad_fonts).unwrap();
+    let ended = rig.wait("refused", |e| matches!(e, PlayerEvent::Ended { .. }));
+    assert!(matches!(
+        ended,
+        PlayerEvent::Ended {
+            reason: EndReason::Refused(_),
+            ..
+        }
+    ));
+
+    // A file that is not what its container says fails in mpv.
+    let fake = dir.join("Example Show - 03.mkv");
+    fs::write(&fake, b"not a video").unwrap();
+    let load = rig
+        .player
+        .open(Media::new(Location::file(&fake).unwrap(), Container::Matroska, "x").unwrap())
+        .unwrap();
+    let ended = rig.wait("failed", |e| matches!(e, PlayerEvent::Ended { .. }));
+    assert!(matches!(
+        ended,
+        PlayerEvent::Ended { load: l, reason: EndReason::Failed, .. } if l == load
+    ));
+
+    // A missing external track fails alone; the file plays.
+    let media = mkv(&clips)
+        .fonts_dir(&dir)
+        .unwrap()
+        .audio(ExternalTrack::new(
+            Location::file(Path::new("/nonexistent/Example Show - 01.mka")).unwrap(),
+        ))
+        .unwrap();
+    let load = rig.player.open(media).unwrap();
+    let failed = rig.wait("failed", |e| matches!(e, PlayerEvent::Failed { .. }));
+    assert!(matches!(
+        failed,
+        PlayerEvent::Failed {
+            what: "audio-add",
+            failure: Failure::BadLocation(_),
+            ..
+        }
+    ));
+    rig.wait("file-loaded", |e| *e == PlayerEvent::FileLoaded { load });
+    assert_eq!(
+        rig.player.control(Control::Volume(1000.0)),
+        Err(PlayerError::Invalid(player::ipc::EncodeError::OutOfRange(
+            "volume"
+        )))
+    );
+    rig.player.shutdown();
+}
