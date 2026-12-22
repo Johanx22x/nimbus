@@ -1930,15 +1930,31 @@ impl DownloadService {
         }
         let mut roots = present;
         let mut launched = self.launcher.launch(&roots, &inner.network);
-        if let Err(EngineError::UnsafeRoot(why)) = &launched
-            && *why == torrent::engine::CACHE_IN_LIBRARY
+        if let Err(e) = &launched
             && roots.cache.is_some()
         {
-            // The library folders are the user's choice; without the
-            // cache, downloads still work.
-            tracing::warn!("starting the download engine without the stream cache: {why}");
-            roots.cache = None;
-            launched = self.launcher.launch(&roots, &inner.network);
+            // The cache inside a library folder (the library folders are
+            // the user's choice), or a cache folder the engine refuses or
+            // cannot make: without the cache, downloads still work. When
+            // they do not either, the first failure is the one told.
+            let first = e.clone();
+            let without = Roots {
+                cache: None,
+                ..roots.clone()
+            };
+            if without.manga.is_some() || without.anime.is_some() {
+                match self.launcher.launch(&without, &inner.network) {
+                    Ok(engine) => {
+                        tracing::warn!(
+                            "starting the download engine without the stream cache: {}",
+                            engine_log(&first)
+                        );
+                        roots = without;
+                        launched = Ok(engine);
+                    }
+                    Err(_) => launched = Err(first),
+                }
+            }
         }
         let engine = match launched {
             Ok(engine) => engine,

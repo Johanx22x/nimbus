@@ -533,6 +533,29 @@ fn a_cache_inside_a_library_folder_is_left_out() {
     assert!(!fx.dir.path().join("Manga/cache").exists());
 }
 
+/// A cache folder the engine refuses, here one open to others, is left
+/// out as well: a broken cache never stops the library's downloads.
+#[test]
+fn a_cache_folder_the_engine_refuses_is_left_out() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(dir.path().join(CACHE_AT))
+        .unwrap();
+    fs::set_permissions(
+        dir.path().join(CACHE_AT),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let store = Store::open(dir.path().join("library.sqlite3")).unwrap();
+    let fx = Fixture::build(dir, store, Arc::new(NoLibrary), Some((ROOMY, CACHE_AT)));
+    let id = fx.start(3);
+    assert_eq!(fx.service.engine_error(), None);
+    assert_eq!(fx.root_in_engine(id), Some(RootKind::Manga));
+}
+
 /// The default cap is 20 GiB, the settings' default.
 #[test]
 fn the_default_cap_is_twenty_gib() {
